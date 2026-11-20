@@ -1092,7 +1092,6 @@ mod tests {
     }
 
     #[test]
-||||||| ff0bb88e4
     fn cold_checkpoint_work_follows_the_change_not_the_table() {
         use crate::storage::unified::store::take_checkpoint_serialized_rows;
         const ROWS: usize = 400;
