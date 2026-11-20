@@ -143,6 +143,13 @@ thread_local! {
     static CHECKPOINT_BUFFERED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Rows the current thread's checkpoints serialized from collection state,
+/// i.e. the work of the replacement path; zeroes the counter.
+#[cfg(test)]
+pub(crate) fn take_checkpoint_serialized_rows() -> usize {
+    CHECKPOINT_SERIALIZED_ROWS.with(|count| count.replace(0))
+}
+
 fn checkpoint_visibility_matches(
     previous: &CheckpointVersion,
     current: &CheckpointVersion,

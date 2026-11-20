@@ -791,6 +791,70 @@ mod tests {
     }
 
     #[test]
+    fn cold_checkpoint_work_follows_the_change_not_the_table() {
+        use crate::storage::unified::store::take_checkpoint_serialized_rows;
+        const ROWS: usize = 400;
+        let directory = tempfile::tempdir().expect("cold checkpoint fixture");
+        let options = RedDBOptions::persistent(directory.path().join("delta.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query("CREATE TABLE delta_rows (id INTEGER, email TEXT, payload TEXT)")
+            .expect("table");
+        seed.execute_query("CREATE INDEX delta_email ON delta_rows (email) USING HASH")
+            .expect("index");
+        for id in 0..ROWS {
+            seed.execute_query(&format!(
+                "INSERT INTO delta_rows (id, email, payload) VALUES ({id}, 'e{id}', 'p')"
+            ))
+            .expect("row");
+        }
+        seed.flush().expect("seed checkpoint");
+        drop(seed);
+        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(options)
+        })
+        .expect("cold runtime");
+        let checkpoint = |label: &str| {
+            let _ = take_checkpoint_serialized_rows();
+            runtime.flush().expect(label);
+            let serialized = take_checkpoint_serialized_rows();
+            eprintln!("checkpoint after {label}: {serialized} rows serialized");
+            serialized
+        };
+        assert_eq!(checkpoint("nothing"), 0);
+        runtime
+            .execute_query("INSERT INTO delta_rows (id, email, payload) VALUES (9000, 'new', 'p')")
+            .expect("insert");
+        let after_insert = checkpoint("one insert");
+        runtime
+            .execute_query("UPDATE delta_rows SET payload = 'changed' WHERE email = 'e7'")
+            .expect("update");
+        let after_update = checkpoint("one update");
+        runtime
+            .execute_query("DELETE FROM delta_rows WHERE email = 'e9'")
+            .expect("delete");
+        let after_delete = checkpoint("one delete");
+        for (label, serialized) in [
+            ("insert", after_insert),
+            ("update", after_update),
+            ("delete", after_delete),
+        ] {
+            assert!(
+                serialized < ROWS / 4,
+                "one {label} made the checkpoint serialize {serialized} of {ROWS} rows"
+            );
+        }
+        let count = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
+        assert_eq!(count("SELECT id FROM delta_rows WHERE email = 'e7'"), 1);
+        assert_eq!(count("SELECT id FROM delta_rows WHERE email = 'e9'"), 0);
+        assert_eq!(count("SELECT id FROM delta_rows WHERE email = 'new'"), 1);
+    }
+
+    #[test]
     fn paged_hash_candidates_retain_admission_until_iterator_is_dropped() {
         let (_directory, runtime) = fixture();
         let accounting = runtime.memory_accounting();
