@@ -9,7 +9,6 @@
 pub mod append_coordinator;
 pub mod archiver;
 pub mod checkpoint;
-pub mod checkpointer_task;
 pub mod group_commit;
 pub mod reader;
 pub mod record;

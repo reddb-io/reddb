@@ -368,6 +368,17 @@ For a container environment override, set
 | `storage.bm25.k1` | `1.2` | BM25 TF saturation |
 | `storage.bm25.b` | `0.75` | BM25 length normalization |
 
+### Automatic checkpoints
+
+A server without a remote backup backend checkpoints by itself, so the WAL and the resident index overlays do not grow until someone runs `CHECKPOINT`. With a backup backend, `REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS` owns the cadence instead.
+
+| Env | Default | Description |
+|:----|:--------|:------------|
+| `REDDB_CHECKPOINT_INTERVAL_SECS` | `900` | Checkpoint when this long passed since the last one and something changed. `0` turns the time trigger off |
+| `REDDB_CHECKPOINT_MAX_CHANGES` | `100000` | Checkpoint early when this many changes accumulated (at most one every 30s). `0` turns the volume trigger off |
+
+Nothing is checkpointed while nothing changed. Setting both to `0` disables automatic checkpoints.
+
 ### Search & RAG (`search.*`)
 
 | Key | Default | Description |
