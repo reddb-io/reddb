@@ -15,6 +15,7 @@ use crate::{
     GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBServer, ServerOptions, StorageMode,
 };
 
+mod auto_checkpoint;
 mod server_bootstrap;
 pub use server_bootstrap::{bootstrap_server, run_server, transport_set, BootedNode};
 

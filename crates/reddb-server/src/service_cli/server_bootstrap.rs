@@ -128,6 +128,7 @@ pub struct BootedNode {
     rt_config: RuntimeConfig,
     worker_threads: usize,
     _backup_tasks: Option<BackupTasksHandle>,
+    _auto_checkpoint: Option<auto_checkpoint::AutoCheckpointHandle>,
     _telemetry_guard: Option<crate::telemetry::TelemetryGuard>,
 }
 
@@ -176,6 +177,13 @@ impl BootedNode {
         let (runtime, auth_store, telemetry_guard) =
             build_runtime_and_auth_store(&config, db_options.clone())?;
         let backup_tasks = spawn_backup_tasks_if_configured(&db_options, &runtime);
+        // The backup tasks own the checkpoint cadence when they run.
+        let auto_checkpoint = if backup_tasks.is_none() {
+            let config = auto_checkpoint::AutoCheckpointConfig::from_env(env_nonempty)?;
+            auto_checkpoint::spawn(&runtime, config)
+        } else {
+            None
+        };
 
         // `RED_ADMIN_BIND` / `RED_METRICS_BIND` serve an HTTP surface, so only
         // the shapes that already owned one honoured them.
@@ -197,6 +205,7 @@ impl BootedNode {
             rt_config,
             worker_threads,
             _backup_tasks: backup_tasks,
+            _auto_checkpoint: auto_checkpoint,
             _telemetry_guard: telemetry_guard,
         })
     }
