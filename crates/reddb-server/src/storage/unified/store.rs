@@ -423,6 +423,8 @@ mod key_index;
 mod keyed_write;
 mod result_cache_epoch;
 mod row_publication;
+#[cfg(test)]
+pub(crate) use impl_pages::take_checkpoint_serialized_rows;
 pub(crate) use row_publication::RowPublication;
 mod mvcc_reclaim;
 pub(crate) use mvcc_reclaim::MvccReclaimCursor;
