@@ -1166,13 +1166,28 @@ impl<P: PageStore> BTree<P> {
         }
 
         let mut leaf = self.pager.read_page(leaf_id)?;
-        let mut leaf_entries = read_leaf_entries(&leaf)?;
         let min_bytes = leaf_min_bytes();
 
         let parent_id = *path.last().ok_or_else(|| {
             BTreeError::Corrupted("rebalance_leaf: path unexpectedly empty".into())
         })?;
         let mut parent = self.pager.read_page(parent_id)?;
+        // Most deletes leave the leaf full enough and its first key where the
+        // parent says it is. Answer that from the page bytes: decoding the
+        // leaf and its parent for every deleted row was most of a checkpoint
+        // that applied a retention sweep.
+        if leaf_used_bytes(&leaf)? >= min_bytes {
+            match interior_child_slot(&parent, leaf_id)? {
+                None => return Err(BTreeError::Corrupted("Leaf missing from parent".into())),
+                Some((_, None)) => return Ok(None),
+                Some((_, Some(separator))) => {
+                    if read_leaf_cell_borrowed(&leaf, 0)?.0 == separator {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let mut leaf_entries = read_leaf_entries(&leaf)?;
         let (mut parent_keys, mut parent_children) = read_interior_keys_children(&parent)?;
 
         let child_index = parent_children
@@ -1201,18 +1216,30 @@ impl<P: PageStore> BTree<P> {
             let left_id = parent_children[child_index - 1];
             let mut left = self.pager.read_page(left_id)?;
             let mut left_entries = read_leaf_entries(&left)?;
-            let mut borrowed = false;
-
-            while leaf_entries_size(&leaf_entries) < min_bytes {
-                let Some(entry) = left_entries.pop() else {
-                    break;
-                };
-                if leaf_entries_size(&left_entries) < min_bytes {
-                    left_entries.push(entry);
+            // Take entries until the two leaves are even, not only until
+            // this one reaches the minimum: topped up to the minimum, the
+            // next row deleted here borrows again, and a sweep in key order
+            // rewrote both leaves and their parent for every row.
+            let mut leaf_size = leaf_entries_size(&leaf_entries);
+            let mut left_size = leaf_entries_size(&left_entries);
+            let mut taken = 0;
+            for entry in left_entries.iter().rev() {
+                let moved = leaf_entry_size(entry);
+                let left_after = left_size - moved;
+                if left_after < min_bytes
+                    || (leaf_size >= min_bytes && leaf_size + moved > left_after)
+                {
                     break;
                 }
-                leaf_entries.insert(0, entry);
-                borrowed = true;
+                leaf_size += moved;
+                left_size = left_after;
+                taken += 1;
+            }
+            let borrowed = taken > 0;
+            if borrowed {
+                let mut moved = left_entries.split_off(left_entries.len() - taken);
+                moved.append(&mut leaf_entries);
+                leaf_entries = moved;
             }
 
             if borrowed {
@@ -1239,19 +1266,24 @@ impl<P: PageStore> BTree<P> {
             let right_id = parent_children[child_index + 1];
             let mut right = self.pager.read_page(right_id)?;
             let mut right_entries = read_leaf_entries(&right)?;
-            let mut borrowed = false;
-
-            while leaf_entries_size(&leaf_entries) < min_bytes {
-                if right_entries.is_empty() {
+            let mut leaf_size = leaf_entries_size(&leaf_entries);
+            let mut right_size = leaf_entries_size(&right_entries);
+            let mut taken = 0;
+            for entry in &right_entries {
+                let moved = leaf_entry_size(entry);
+                let right_after = right_size - moved;
+                if right_after < min_bytes
+                    || (leaf_size >= min_bytes && leaf_size + moved > right_after)
+                {
                     break;
                 }
-                let entry = right_entries.remove(0);
-                if leaf_entries_size(&right_entries) < min_bytes {
-                    right_entries.insert(0, entry);
-                    break;
-                }
-                leaf_entries.push(entry);
-                borrowed = true;
+                leaf_size += moved;
+                right_size = right_after;
+                taken += 1;
+            }
+            let borrowed = taken > 0;
+            if borrowed {
+                leaf_entries.extend(right_entries.drain(..taken));
             }
 
             if borrowed {

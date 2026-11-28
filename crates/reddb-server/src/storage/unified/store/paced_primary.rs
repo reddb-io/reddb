@@ -174,6 +174,8 @@ impl UnifiedStore {
         let Some(prepared) = prepared else {
             return Ok(None);
         };
+        #[cfg(test)]
+        super::impl_pages::note_staged_copy(&prepared.collection);
         let mut records = Vec::new();
         let mut bytes = 0usize;
         let mut accept = |id: EntityId, value: &[u8]| -> Result<(), StoreError> {

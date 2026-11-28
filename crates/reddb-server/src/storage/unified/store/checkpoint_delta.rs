@@ -202,6 +202,14 @@ impl UnifiedStore {
         large
             .into_iter()
             .find(|(name, manager)| {
+                // A table no checkpoint has published has no delta to
+                // outgrow, and its first checkpoint writes all of it: 358,000
+                // rows loaded in 19 seconds held every writer for 13.6.
+                if self.config.resident_memory_bytes_max.is_some()
+                    && manager.backing_root_page().unwrap_or(0) == 0
+                {
+                    return self.first_publication_due(name, now);
+                }
                 // Mutations first: cheap, and an upper bound on the rows.
                 let mutations = self.checkpoint_mutations(name, manager);
                 let due = if references_nearly_full {
@@ -215,6 +223,21 @@ impl UnifiedStore {
                         .is_some_and(|rows| rows >= due)
             })
             .map(|(name, _)| name)
+    }
+
+    /// Whether to ask for the first publication of a large collection with
+    /// no rows on disk. Twice at most, half a minute apart: the second covers
+    /// a checkpoint that could not be taken, and a collection that a
+    /// checkpoint leaves without a base must not ask before every statement.
+    fn first_publication_due(&self, collection: &str, now: u64) -> bool {
+        let mut asked = self.first_publications.lock();
+        let (times, last) = asked.entry(collection.to_owned()).or_insert((0, 0));
+        if *times >= 2 || (*times > 0 && now.saturating_sub(*last) < VOLUME_CHECKPOINT_WARNING_MS) {
+            return false;
+        }
+        *times += 1;
+        *last = now;
+        true
     }
 
     /// Mutations a collection's segments recorded since its last checkpoint.
@@ -445,6 +468,30 @@ impl UnifiedStore {
             .unwrap_or_else(|| crate::storage::engine::PagerConfig::default().cache_size);
         (slots.saturating_mul(crate::storage::engine::PAGE_SIZE) / 32)
             .clamp(16 * 1024, 8 * 1024 * 1024)
+    }
+
+    /// The WAL records of rows recovery replayed, kept like those of rows
+    /// committed since: without them the first checkpoint after a crash
+    /// copied every large table that had replayed rows.
+    pub(super) fn remember_replayed_rows(
+        &self,
+        references: super::checkpoint_wal::CheckpointWalBatch,
+    ) {
+        if self.pager.is_none() || self.commit.is_none() {
+            return;
+        }
+        let limit = self.checkpoint_rows_budget();
+        self.checkpoint_durable_rows
+            .write()
+            .references
+            .remember(references, limit / 2);
+    }
+
+    pub(super) fn carry_replayed_rows_past_tail_cut(&self, generation: u64) {
+        self.checkpoint_durable_rows
+            .write()
+            .references
+            .carry_past_tail_cut(generation);
     }
 
     /// Called only after the WAL append succeeds. The ordinary inline KV path
