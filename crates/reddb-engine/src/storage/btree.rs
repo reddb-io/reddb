@@ -547,9 +547,9 @@ fn search_leaf(page: &Page, key: &[u8]) -> BTreeResult<SearchResult> {
 
     while low < high {
         let mid = (low + high) / 2;
-        let (cell_key, _) = read_leaf_cell(page, mid)?;
+        let (cell_key, _) = read_leaf_cell_borrowed(page, mid)?;
 
-        match cell_key.as_slice().cmp(key) {
+        match cell_key.cmp(key) {
             Ordering::Less => low = mid + 1,
             Ordering::Greater => high = mid,
             Ordering::Equal => return Ok(SearchResult::Found(mid)),
@@ -560,14 +560,22 @@ fn search_leaf(page: &Page, key: &[u8]) -> BTreeResult<SearchResult> {
 }
 
 fn find_child(page: &Page, key: &[u8]) -> BTreeResult<u32> {
-    let cell_count = page.cell_count() as usize;
-
-    // Binary search for the correct child
-    for i in 0..cell_count {
-        let (cell_key, child) = read_interior_cell(page, i)?;
-        if key < cell_key.as_slice() {
-            return Ok(child);
+    // The child of the first separator above `key`. Every descent of every
+    // tree operation comes through here: it used to walk the separators in
+    // order and copy each one it looked at.
+    let mut low = 0;
+    let mut high = page.cell_count() as usize;
+    while low < high {
+        let mid = (low + high) / 2;
+        let (cell_key, _) = read_interior_cell_borrowed(page, mid)?;
+        if key < cell_key {
+            high = mid;
+        } else {
+            low = mid + 1;
         }
+    }
+    if low < page.cell_count() as usize {
+        return Ok(read_interior_cell_borrowed(page, low)?.1);
     }
 
     // Key is >= all keys, use right child
@@ -599,6 +607,17 @@ fn leaf_entry_size(entry: &(Vec<u8>, Vec<u8>)) -> usize {
 
 fn leaf_entries_size(entries: &[(Vec<u8>, Vec<u8>)]) -> usize {
     entries.iter().map(leaf_entry_size).sum()
+}
+
+/// What `leaf_entries_size` returns for the page's entries, read from the
+/// slots without copying a cell.
+fn leaf_used_bytes(page: &Page) -> BTreeResult<usize> {
+    let mut bytes = 0;
+    for index in 0..page.cell_count() as usize {
+        let (key, value) = read_leaf_cell_borrowed(page, index)?;
+        bytes += 2 + 4 + key.len() + value.len();
+    }
+    Ok(bytes)
 }
 
 #[inline]
@@ -791,8 +810,8 @@ fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()
     let mut high = cell_count;
     while low < high {
         let mid = (low + high) / 2;
-        let (cell_key, _) = read_leaf_cell(page, mid)?;
-        match cell_key.as_slice().cmp(key) {
+        let (cell_key, _) = read_leaf_cell_borrowed(page, mid)?;
+        match cell_key.cmp(key) {
             Ordering::Less => low = mid + 1,
             Ordering::Greater => high = mid,
             Ordering::Equal => {
@@ -985,6 +1004,31 @@ fn interior_free_bytes(page: &Page) -> usize {
 }
 
 fn read_interior_cell(page: &Page, index: usize) -> BTreeResult<(Vec<u8>, u32)> {
+    let (key, child) = read_interior_cell_borrowed(page, index)?;
+    Ok((key.to_vec(), child))
+}
+
+/// Where `child` sits among an interior page's children, in the order
+/// `read_interior_keys_children` lists them, with the separator to its left
+/// (none for the first child). Copies no key.
+fn interior_child_slot(page: &Page, child: u32) -> BTreeResult<Option<(usize, Option<&[u8]>)>> {
+    let cell_count = page.cell_count() as usize;
+    let mut left = None;
+    for index in 0..cell_count {
+        let (key, id) = read_interior_cell_borrowed(page, index)?;
+        if id == child {
+            return Ok(Some((index, left)));
+        }
+        left = Some(key);
+    }
+    let right_child = page.right_child();
+    if right_child == child && (cell_count > 0 || right_child != 0) {
+        return Ok(Some((cell_count, left)));
+    }
+    Ok(None)
+}
+
+fn read_interior_cell_borrowed(page: &Page, index: usize) -> BTreeResult<(&[u8], u32)> {
     let cell_count = page.cell_count() as usize;
     if index >= cell_count {
         return Err(BTreeError::Corrupted("Cell index out of range".into()));
@@ -1003,7 +1047,7 @@ fn read_interior_cell(page: &Page, index: usize) -> BTreeResult<(Vec<u8>, u32)> 
             "interior cell body out of range".into(),
         ));
     }
-    let key = data[offset + 2..offset + 2 + key_len].to_vec();
+    let key = &data[offset + 2..offset + 2 + key_len];
     let child = u32::from_le_bytes([
         data[offset + 2 + key_len],
         data[offset + 2 + key_len + 1],
@@ -1103,8 +1147,8 @@ fn insert_into_interior(
     let mut high = cell_count;
     while low < high {
         let mid = (low + high) / 2;
-        let (cell_key, _) = read_interior_cell(page, mid)?;
-        match cell_key.as_slice().cmp(key) {
+        let (cell_key, _) = read_interior_cell_borrowed(page, mid)?;
+        match cell_key.cmp(key) {
             Ordering::Less => low = mid + 1,
             Ordering::Greater | Ordering::Equal => high = mid,
         }
