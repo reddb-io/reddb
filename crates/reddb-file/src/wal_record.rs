@@ -250,7 +250,7 @@ pub fn encode_main_wal_commit_batch_with_visitor(
     tx_id: u64,
     actions: &[Vec<u8>],
     term: u64,
-    mut visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     encode_main_wal_record_frame_into(
@@ -258,6 +258,19 @@ pub fn encode_main_wal_commit_batch_with_visitor(
         term,
         &mut bytes,
     )?;
+    visit_main_wal_commit_batch_actions(bytes.len(), actions, visit)?;
+    Ok(bytes)
+}
+
+/// Visit each action's offset in an ordinary commit frame of `frame_len`
+/// bytes that carries `actions`: the frame ends with one length-prefixed
+/// entry per action and its checksum. A reader that decoded the frame gets
+/// the offsets the encoder reported when it wrote it.
+pub fn visit_main_wal_commit_batch_actions(
+    frame_len: usize,
+    actions: &[Vec<u8>],
+    mut visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let width = std::mem::size_of::<u32>();
     let suffix = actions.iter().try_fold(width, |size, action| {
         size.checked_add(width)
@@ -266,7 +279,7 @@ pub fn encode_main_wal_commit_batch_with_visitor(
                 io::Error::new(io::ErrorKind::InvalidInput, "WAL action offsets overflow")
             })
     })?;
-    let mut offset = bytes.len().checked_sub(suffix).ok_or_else(|| {
+    let mut offset = frame_len.checked_sub(suffix).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "WAL action offsets exceed frame",
@@ -277,7 +290,7 @@ pub fn encode_main_wal_commit_batch_with_visitor(
         visit(offset as u64, action)?;
         offset += action.len();
     }
-    Ok(bytes)
+    Ok(())
 }
 
 pub fn encode_main_wal_record_frame_with_authority(

@@ -285,6 +285,178 @@ mod tests {
         );
     }
 
+    /// A table no checkpoint has seen is written whole by its first one, with
+    /// every writer waiting, however much was loaded into it meanwhile.
+    #[test]
+    fn a_new_table_is_first_published_by_volume_once_it_is_large() {
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("fresh.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        let load = |from: usize, to: usize| {
+            for start in (from..to).step_by(500) {
+                let values = (start..(start + 500).min(to))
+                    .map(|id| format!("({id}, 'payload-{id}')"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!("INSERT INTO fresh (id, payload) VALUES {values}"))
+                    .unwrap();
+            }
+        };
+        let on_disk = || {
+            runtime
+                .db()
+                .store()
+                .get_collection("fresh")
+                .unwrap()
+                .backing_root_page()
+                .unwrap_or(0)
+                != 0
+        };
+        let large = MAINTENANCE_PACED_FROM_ROWS as usize;
+        load(0, large - 1_000);
+        assert!(!on_disk(), "a small table waits for the schedule");
+        load(large - 1_000, large + 2_000);
+        assert!(
+            on_disk(),
+            "no checkpoint published the table once it was large"
+        );
+
+        // From here on it is a table with a base: the rest of the load goes
+        // out in deltas.
+        take_republished_collections();
+        load(large + 2_000, 2 * large);
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("fresh:"))
+            .collect();
+        assert!(copied.is_empty(), "the load copied the table: {copied:?}");
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM fresh")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            (2 * large).to_string()
+        );
+    }
+
+    const CRASH_CHILD: &str = "REDDB_CRASH_BEFORE_CHECKPOINT_PATH";
+    const CRASH_TEST: &str = "runtime::mvcc_maintenance::tests::the_first_checkpoint_after_a_crash_writes_the_replayed_rows_not_the_table";
+
+    /// Recovery kept the image of at most 1,024 replayed rows of a table, and
+    /// a delta needs every changed row's WAL record: past that the first
+    /// checkpoint after a crash copied the whole table, 17 seconds for
+    /// 110,000 rows with the statement that asked for it waiting.
+    #[test]
+    fn the_first_checkpoint_after_a_crash_writes_the_replayed_rows_not_the_table() {
+        use crate::storage::unified::store::take_republished_collections;
+        let open = |path: &std::path::Path| {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(path)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap();
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let insert = |runtime: &RedDBRuntime, from: usize, to: usize| {
+            for start in (from..to).step_by(500) {
+                let values = (start..(start + 500).min(to))
+                    .map(|id| format!("({id}, 'payload-{id}')"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO crashed (id, payload) VALUES {values}"
+                    ))
+                    .unwrap();
+            }
+        };
+        let count = |runtime: &RedDBRuntime| {
+            runtime
+                .execute_query("SELECT COUNT(*) AS n FROM crashed")
+                .unwrap()
+                .result
+                .records[0]
+                .get("n")
+                .unwrap()
+                .display_string()
+        };
+        if let Some(path) = std::env::var_os(CRASH_CHILD) {
+            // The process dies with these rows in the WAL only.
+            let runtime = open(std::path::Path::new(&path));
+            insert(&runtime, 6_000, 8_000);
+            std::process::exit(0);
+        }
+        // The second crash also tears the last frame, as a kill in the middle
+        // of an append does: recovery cuts it off, which starts a new WAL
+        // generation, and the rows replayed before the cut are still proven.
+        for torn in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("crashed.rdb");
+            {
+                let runtime = open(&path);
+                runtime
+                    .execute_query("CREATE TABLE crashed (id INTEGER PRIMARY KEY, payload TEXT)")
+                    .unwrap();
+                insert(&runtime, 0, 6_000);
+                runtime.checkpoint().unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CRASH_TEST, "--nocapture"])
+                .env(CRASH_CHILD, &path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "writer child failed: {status}");
+            if torn {
+                let wal = std::fs::read_dir(directory.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|file| {
+                        file.file_name()
+                            .is_some_and(|name| name.to_string_lossy().contains("wal"))
+                    })
+                    .max_by_key(|file| std::fs::metadata(file).unwrap().len())
+                    .expect("the store's WAL");
+                let file = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
+                file.set_len(file.metadata().unwrap().len() - 7).unwrap();
+            }
+
+            let rows = {
+                let runtime = open(&path);
+                let rows = count(&runtime);
+                // The torn frame is the last statement, 500 rows.
+                assert_eq!(rows, if torn { "7500" } else { "8000" });
+                take_republished_collections();
+                runtime.checkpoint().unwrap();
+                let copied: Vec<_> = take_republished_collections()
+                    .into_iter()
+                    .filter(|collection| collection.starts_with("crashed:"))
+                    .collect();
+                assert!(
+                    copied.is_empty(),
+                    "the checkpoint after the crash copied the table (torn={torn}): {copied:?}"
+                );
+                assert_eq!(count(&runtime), rows);
+                rows
+            };
+            assert_eq!(count(&open(&path)), rows);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn constant_live_data_churn_reuses_pages_after_cold_gc() {

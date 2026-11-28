@@ -36,55 +36,102 @@ impl CheckpointWalBatch {
             tx_id,
             actions,
             crate::storage::wal::record::WAL_DEFAULT_TERM,
-            |action_offset, action| {
-                reddb_file::visit_store_wal_entity_records(action, |collection, offset, record| {
-                    if batch.incomplete {
-                        return Ok(());
-                    }
-                    let frame =
-                        reddb_file::decode_native_entity_record_frame(record).map_err(|error| {
-                            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                        })?;
-                    let entity = frame.map_or(record, |frame| frame.entity);
-                    let mut position = 0;
-                    let id = read_varu64(entity, &mut position).map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid checkpoint WAL entity ID",
-                        )
-                    })?;
-                    if entity.get(position) != Some(&0) {
-                        return Ok(());
-                    }
-                    let bytes = collection.len().saturating_add(192);
-                    if batch.rows.len() == ROW_REFERENCES_MAX
-                        || batch.bytes.saturating_add(bytes) > REFERENCE_BATCH_BYTES_MAX
-                    {
-                        batch.rows.clear();
-                        batch.incomplete = true;
-                        return Ok(());
-                    }
-                    batch.rows.push(CheckpointWalRow {
-                        collection: collection.to_owned(),
-                        id: EntityId::new(id),
-                        reference: WalRowReference {
-                            generation,
-                            offset: action_offset + offset as u64,
-                            length: u32::try_from(record.len()).map_err(|_| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::InvalidInput,
-                                    "WAL row length exceeds u32",
-                                )
-                            })?,
-                            checksum: crc32fast::hash(record),
-                        },
-                    });
-                    batch.bytes += bytes;
-                    Ok(())
-                })
-            },
+            |action_offset, action| batch.visit_action(action_offset, action, generation),
         )?;
         Ok((bytes, batch))
+    }
+
+    /// The rows of a commit frame recovery read back from the WAL, so the
+    /// first checkpoint after a crash can prove them like rows committed
+    /// since. `frame` is the frame as the file holds it, starting at
+    /// `start_lsn`; a frame that does not hold each action where the encoder
+    /// puts it proves nothing, about these rows or earlier images of them.
+    pub(super) fn replayed(
+        frame: &[u8],
+        start_lsn: u64,
+        actions: &[Vec<u8>],
+        generation: u64,
+    ) -> Self {
+        let mut batch = Self::default();
+        let visited = reddb_file::visit_main_wal_commit_batch_actions(
+            frame.len(),
+            actions,
+            |offset, action| {
+                let start = offset as usize;
+                if frame.get(start..start.saturating_add(action.len())) != Some(action) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "commit frame holds its actions elsewhere",
+                    ));
+                }
+                batch.visit_action(offset, action, generation)
+            },
+        );
+        if visited.is_err() || batch.relocate(start_lsn).is_err() {
+            return Self::unknown();
+        }
+        batch
+    }
+
+    /// A frame whose rows cannot be proven: forget what was known.
+    pub(super) fn unknown() -> Self {
+        Self {
+            incomplete: true,
+            ..Self::default()
+        }
+    }
+
+    fn visit_action(
+        &mut self,
+        action_offset: u64,
+        action: &[u8],
+        generation: u64,
+    ) -> std::io::Result<()> {
+        let batch = self;
+        reddb_file::visit_store_wal_entity_records(action, |collection, offset, record| {
+            if batch.incomplete {
+                return Ok(());
+            }
+            let frame = reddb_file::decode_native_entity_record_frame(record).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+            let entity = frame.map_or(record, |frame| frame.entity);
+            let mut position = 0;
+            let id = read_varu64(entity, &mut position).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid checkpoint WAL entity ID",
+                )
+            })?;
+            if entity.get(position) != Some(&0) {
+                return Ok(());
+            }
+            let bytes = collection.len().saturating_add(192);
+            if batch.rows.len() == ROW_REFERENCES_MAX
+                || batch.bytes.saturating_add(bytes) > REFERENCE_BATCH_BYTES_MAX
+            {
+                batch.rows.clear();
+                batch.incomplete = true;
+                return Ok(());
+            }
+            batch.rows.push(CheckpointWalRow {
+                collection: collection.to_owned(),
+                id: EntityId::new(id),
+                reference: WalRowReference {
+                    generation,
+                    offset: action_offset + offset as u64,
+                    length: u32::try_from(record.len()).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "WAL row length exceeds u32",
+                        )
+                    })?,
+                    checksum: crc32fast::hash(record),
+                },
+            });
+            batch.bytes += bytes;
+            Ok(())
+        })
     }
 
     pub(super) fn relocate(&mut self, start_lsn: u64) -> std::io::Result<()> {
@@ -137,6 +184,15 @@ impl WalRowReferences {
             if self.rows.insert(key, row.reference).is_none() {
                 self.bytes += cost;
             }
+        }
+    }
+
+    /// Recovery cut an incomplete frame off the end of the WAL, which starts
+    /// a new generation. Every row remembered so far was read from a complete
+    /// frame before the cut, and none of them moved.
+    pub(super) fn carry_past_tail_cut(&mut self, generation: u64) {
+        for reference in self.rows.values_mut() {
+            reference.generation = generation;
         }
     }
 

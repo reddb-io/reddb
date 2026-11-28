@@ -242,6 +242,13 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
         runtime.checkpoint().expect(phase);
         let after = pager.cache_stats();
         let reads = after.hits + after.misses - before.hits - before.misses;
+        // This count is 125 for the first checkpoint after the reopen on a
+        // developer machine and has been 130 on some CI runs; print what a
+        // failure needs to tell the two apart.
+        eprintln!(
+            "{phase}: {reads} page reads, {} cache misses",
+            after.misses - before.misses
+        );
         assert!(
             reads < 128,
             "{phase} scanned unchanged history: {reads} page reads"

@@ -153,6 +153,16 @@ pub(crate) fn take_republished_collections() -> Vec<String> {
     CHECKPOINT_REPUBLISHED_COLLECTIONS.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
+/// A copy of a whole collection staged ahead of the checkpoint counts as a
+/// copy too.
+#[cfg(test)]
+pub(super) fn note_staged_copy(collection: &str) {
+    CHECKPOINT_REPUBLISHED_COLLECTIONS.with(|log| {
+        log.borrow_mut()
+            .push(format!("{collection}: copied in staged batches"))
+    });
+}
+
 #[cfg(test)]
 thread_local! {
     static CHECKPOINT_SERIALIZED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1452,6 +1462,7 @@ impl UnifiedStore {
             delta_sampled_ms: std::sync::atomic::AtomicU64::new(0),
             volume_checkpoint_ms: std::sync::atomic::AtomicU64::new(0),
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
+            first_publications: parking_lot::Mutex::new(HashMap::new()),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
             config_reads: parking_lot::RwLock::default(),
             versioned_reads: parking_lot::RwLock::default(),
@@ -1631,6 +1642,7 @@ impl UnifiedStore {
             delta_sampled_ms: std::sync::atomic::AtomicU64::new(0),
             volume_checkpoint_ms: std::sync::atomic::AtomicU64::new(0),
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
+            first_publications: parking_lot::Mutex::new(HashMap::new()),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
             config_reads: parking_lot::RwLock::default(),
             versioned_reads: parking_lot::RwLock::default(),

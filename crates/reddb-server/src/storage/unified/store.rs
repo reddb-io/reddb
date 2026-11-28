@@ -351,6 +351,9 @@ pub struct UnifiedStore {
     delta_sampled_ms: std::sync::atomic::AtomicU64,
     volume_checkpoint_ms: std::sync::atomic::AtomicU64,
     volume_warned_ms: std::sync::atomic::AtomicU64,
+    /// Large collections with no rows on disk whose first publication was
+    /// asked for by volume: how many times, and when last.
+    first_publications: parking_lot::Mutex<HashMap<String, (u8, u64)>>,
     checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
     /// `red.config` values already read, valid for one state of that
     /// collection. Statements consult configuration on every execution and
