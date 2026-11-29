@@ -1983,11 +1983,11 @@ fn diag_trace_record(page_id: u32) {
                 .replace("reddb_server::storage::unified::", "s::")
                 .replace("reddb_server::", "srv::"),
         );
-        if callers.len() == 9 {
+        if callers.len() == 40 {
             break;
         }
     }
-    let name = callers.join(" < ");
+    let name = format!("{:?}|{}", std::thread::current().id(), callers.join(" < "));
     if let Some(trace) = DIAG_TRACE
         .lock()
         .unwrap_or_else(|e| e.into_inner())

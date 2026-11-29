@@ -233,9 +233,15 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     runtime.checkpoint().expect("baseline");
     drop(runtime);
     let runtime = RedDBRuntime::with_options(options()).expect("cold reopen");
+    if let Ok(ms) = std::env::var("DIAG_SLEEP_AFTER_REOPEN_MS") {
+        std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
+    }
     runtime
         .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
         .expect("isolate checkpoint");
+    if let Ok(ms) = std::env::var("DIAG_SLEEP_AFTER_CONFIG_MS") {
+        std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
+    }
     // What the bound catches is a checkpoint that reads the history again:
     // 1,000 rows of 4 KiB are at least 333 pages. A warm checkpoint here reads
     // 43 to 63 pages. The first one after the reopen also pays for opening
@@ -246,29 +252,94 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     // filesystem, parallel tests nor pauses anywhere in this test change it
     // locally, so the first checkpoint gets a bound of its own instead of one
     // three pages above its usual count.
+    let roots = || {
+        let page = runtime
+            .db()
+            .store()
+            .pager()
+            .expect("pager")
+            .read_manifest_page()
+            .expect("published manifest");
+        let data = &page.as_bytes()[reddb_server::storage::engine::HEADER_SIZE..];
+        let header = reddb_file::decode_native_paged_metadata_header(data)
+            .expect("metadata header")
+            .expect("paged metadata");
+        let mut position = reddb_file::METADATA_HEADER_BYTES;
+        let mut roots = Vec::new();
+        for _ in 0..header.collection_count {
+            let collection = reddb_file::decode_native_paged_collection_root(data, &mut position)
+                .expect("collection root");
+            roots.push((collection.collection.to_string(), collection.root_page));
+        }
+        roots.sort();
+        roots
+    };
     let bounded_checkpoint = |phase: &str, limit: u64| {
         let pager = runtime.db().store().pager().expect("pager").clone();
         let before = pager.cache_stats();
+        let roots_before = roots();
         reddb_engine::storage::page_cache::diag_trace_start();
         runtime.checkpoint().expect(phase);
         let trace = reddb_engine::storage::page_cache::diag_trace_take();
         let after = pager.cache_stats();
+        let roots_after = roots();
         let reads = after.hits + after.misses - before.hits - before.misses;
-        let mut by_thread = std::collections::BTreeMap::<String, Vec<u32>>::new();
-        for (page, thread) in &trace {
-            by_thread.entry(thread.clone()).or_default().push(*page);
+        // Classify each read by what asked for it, however the frames between
+        // were inlined.
+        const WHAT: [&str; 16] = [
+            "publish_reclaimable_trees",
+            "reclaimable_pages",
+            "seal_page_proofs",
+            "existing_overflow_chain",
+            "switch_paged_catalog",
+            "read_native_physical_state",
+            "write_physical_metadata",
+            "persist_metadata_with",
+            "apply_sparse_checkpoint_tree",
+            "CheckpointTreeBuilder",
+            "secondary_index",
+            "count_index",
+            "OverflowChain",
+            "bulk_insert_sorted",
+            "allocate_page",
+            "write_page",
+        ];
+        let mut classes = std::collections::BTreeMap::<String, Vec<u32>>::new();
+        let me = format!("{:?}", std::thread::current().id());
+        for (page, callers) in &trace {
+            if !callers.starts_with(&format!("{me}|")) {
+                continue;
+            }
+            let pass = if callers.contains("finish_local_flush") {
+                "pass2"
+            } else if callers.contains("flush_local_data") {
+                "pass1"
+            } else {
+                "other"
+            };
+            let what = WHAT
+                .iter()
+                .filter(|name| callers.contains(*name))
+                .copied()
+                .collect::<Vec<_>>()
+                .join("+");
+            classes
+                .entry(format!("{pass} {what}"))
+                .or_default()
+                .push(*page);
         }
         let mut report = format!(
-            "DIAG {phase}: {reads} page reads, {} cache misses, {} traced, cpus {}\n",
+            "DIAG {phase}: {reads} page reads, {} cache misses, {} traced, cpus {}, thread {me}, file pages {}\n",
             after.misses - before.misses,
             trace.len(),
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(0)
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+            std::fs::metadata(&path).map(|m| m.len() / 4096).unwrap_or(0),
         );
-        for (callers, pages) in &by_thread {
+        report.push_str(&format!("DIAG roots before {roots_before:?}\n"));
+        report.push_str(&format!("DIAG roots after  {roots_after:?}\n"));
+        for (class, pages) in &classes {
             report.push_str(&format!(
-                "DIAG   {:3} reads pages {:?} BY {callers}\n",
+                "DIAG   {:3} reads [{class}] pages {:?}\n",
                 pages.len(),
                 pages
             ));
