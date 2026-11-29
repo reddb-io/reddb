@@ -665,6 +665,28 @@ impl UnifiedStore {
         }
     }
 
+    /// The rows the last checkpoint deferred, by collection: `None` for a
+    /// collection that deferred more rows than it lists. Collections that
+    /// deferred nothing are absent.
+    pub(crate) fn checkpoint_deferred_rows(
+        &self,
+    ) -> crate::storage::unified::hash_index::DeferredRowsByCollection {
+        self.checkpoint_versions
+            .read()
+            .iter()
+            .filter(|(_, version)| version.has_unprojected_rows)
+            .map(|(name, version)| {
+                (
+                    name.clone(),
+                    version
+                        .deferred_rows
+                        .as_ref()
+                        .map(|rows| rows.iter().copied().collect()),
+                )
+            })
+            .collect()
+    }
+
     /// Every changed ID must be accounted for by the bounded segment journal.
     /// An unchanged tree image needs no write; a different image requires an
     /// exact retained WAL record. Deferred MVCC rows are revisited when their
