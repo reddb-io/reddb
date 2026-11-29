@@ -285,6 +285,146 @@ mod tests {
         );
     }
 
+    /// A checkpoint is due by volume at half a delta so that a statement of a
+    /// few thousand rows still fits behind it. On a small page cache the WAL
+    /// references such a delta is proven from did not: they were kept within
+    /// a byte budget of about 4,300 rows, the collection's were dropped past
+    /// it, and the next checkpoint copied the whole table.
+    #[test]
+    fn a_statement_of_a_few_thousand_rows_still_leaves_a_delta() {
+        use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("trailing.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE trailing (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        let insert = |from: usize, to: usize| {
+            let values = (from..to)
+                .map(|id| format!("({id}, 'payload-{id}')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO trailing (id, payload) VALUES {values}"
+                ))
+                .unwrap();
+        };
+        let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        for start in (0..large).step_by(500) {
+            insert(start, (start + 500).min(large));
+        }
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+
+        // One statement, so no checkpoint by volume comes before its rows.
+        // An update journals the version it replaces and the one it writes.
+        let statement = CHECKPOINT_MUTATIONS_MAX * 3 / 8;
+        runtime
+            .execute_query(&format!(
+                "UPDATE trailing SET payload = 'changed' WHERE id < {statement}"
+            ))
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("trailing:"))
+            .collect();
+        assert!(
+            copied.is_empty(),
+            "the statement copied the table: {copied:?}"
+        );
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM trailing WHERE payload = 'changed'")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            statement.to_string()
+        );
+    }
+
+    /// A copy is staged in durable batches so that other statements commit
+    /// between them. A checkpoint taken by a caller that holds the publication
+    /// lock, as one taken at the start of a statement does, leaves them no
+    /// gap: it copies the collection itself, which is the same wait and many
+    /// times shorter.
+    #[test]
+    fn a_checkpoint_under_the_publication_lock_does_not_stage_a_copy() {
+        use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("held.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE held (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        for start in (0..large).step_by(500) {
+            let values = (start..(start + 500).min(large))
+                .map(|id| format!("({id}, 'payload-{id}')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO held (id, payload) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        // More rows in one statement than a delta takes (an update journals
+        // two versions a row): a copy either way.
+        let rows = CHECKPOINT_MUTATIONS_MAX / 2 + 256;
+        let outgrow = |payload: &str| {
+            take_republished_collections();
+            runtime
+                .execute_query(&format!(
+                    "UPDATE held SET payload = '{payload}' WHERE id < {rows}"
+                ))
+                .unwrap();
+        };
+        let copies = || -> Vec<String> {
+            take_republished_collections()
+                .into_iter()
+                .filter(|collection| collection.starts_with("held:"))
+                .collect()
+        };
+
+        outgrow("first");
+        runtime.checkpoint().unwrap();
+        assert_eq!(copies(), ["held: copied in staged batches"]);
+
+        outgrow("second");
+        {
+            let store = runtime.inner.db.store();
+            let _publication = store.vault_publication_lock.lock();
+            runtime.checkpoint_local().unwrap();
+        }
+        assert_eq!(
+            copies(),
+            ["held: the mutation journal no longer reaches the previous checkpoint"]
+        );
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM held WHERE payload = 'second'")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            rows.to_string()
+        );
+    }
+
     /// A table no checkpoint has seen is written whole by its first one, with
     /// every writer waiting, however much was loaded into it meanwhile.
     #[test]

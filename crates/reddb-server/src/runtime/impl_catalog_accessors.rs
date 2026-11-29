@@ -88,7 +88,19 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
         let staging_budget =
             (self.memory_accounting().budget().resolved_bytes / 16).min(32 * 1024 * 1024) as usize;
-        let (prepared, _reservation) = match self.try_reserve_query_buffer(staging_budget) {
+        // A copy is staged in durable batches so that other statements commit
+        // between them. A caller that already holds the publication lock (a
+        // checkpoint taken at the start of a statement) leaves them no gap:
+        // the staged copy of a 362,000-row table then held every reader and
+        // writer of the store for minutes, at about nine fsyncs per 512 rows,
+        // and began again after each restart. The checkpoint's own copy is
+        // the same wait and many times shorter.
+        let staged = if store.vault_publication_lock.is_owned_by_current_thread() {
+            None
+        } else {
+            self.try_reserve_query_buffer(staging_budget)
+        };
+        let (prepared, _reservation) = match staged {
             Some(guard) => match store.prepare_paced_primary(staging_budget)? {
                 Some(prepared) => (Some(prepared), Some(guard)),
                 None => (None, None),

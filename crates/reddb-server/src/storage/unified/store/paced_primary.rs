@@ -144,21 +144,30 @@ impl UnifiedStore {
                 // delta it is certain to have the means to apply, however
                 // many rows that is; anything else keeps the staged copy, so
                 // publishing it does not hold other collections' writers.
-                if manager
-                    .checkpoint_mutations_since(before)
-                    .is_some_and(|ids| {
-                        ids.len() <= CHECKPOINT_BATCH_ROWS
-                            || self.delta_is_ready(&name, &manager, &ids)
-                    })
-                {
-                    continue;
-                }
+                let reason = match manager.checkpoint_mutations_since(before) {
+                    None => "the mutation journal no longer reaches the previous checkpoint",
+                    Some(ids) if ids.len() <= CHECKPOINT_BATCH_ROWS => continue,
+                    Some(ids) => match self.delta_not_ready(&name, &manager, &ids) {
+                        None => continue,
+                        Some(reason) => reason,
+                    },
+                };
                 let Some(input) = Input::capture(self, &manager, &excluded, &pending, limit) else {
                     continue;
                 };
                 if input.overlay.len() <= CHECKPOINT_BATCH_ROWS {
                     continue;
                 }
+                // The copy is made in durable batches between other writers'
+                // commits and says nothing else about itself: without this
+                // line a table copied after every restart looked like a slow
+                // statement.
+                tracing::info!(
+                    collection = %name,
+                    rows = manager.count(),
+                    reason,
+                    "a whole collection is copied ahead of its checkpoint"
+                );
                 chosen = Some(PreparedPrimary {
                     collection: name,
                     tree: Self::new_derived_btree(pager)?,
