@@ -141,8 +141,9 @@ impl RedDBRuntime {
             .db
             .flush_local_only()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        let retired_btrees = btree_checkpoint.publish();
-        self.index_store_ref().hash.clear_paged_retired();
+        let deferred = store.checkpoint_deferred_rows();
+        let retired_btrees = btree_checkpoint.publish(&deferred);
+        self.index_store_ref().hash.clear_paged_retired(&deferred);
         drop(publication);
         drop(retired_btrees);
         if let Err(err) = self.assert_remote_write_allowed("flush") {

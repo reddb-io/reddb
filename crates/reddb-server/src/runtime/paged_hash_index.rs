@@ -344,9 +344,37 @@ impl PagedHashIndex for RuntimeHashIndex {
         self.retired.write().insert(entity_id);
     }
 
-    fn clear_retired(&self) {
-        self.retired.write().clear();
-        *self.overlay.write() = OverlayHash::default();
+    fn clear_retired(&self, deferred: crate::storage::unified::hash_index::DeferredRows<'_>) {
+        use crate::storage::unified::hash_index::DeferredRows;
+        match deferred {
+            DeferredRows::None => {
+                self.retired.write().clear();
+                *self.overlay.write() = OverlayHash::default();
+            }
+            DeferredRows::Unknown => {}
+            DeferredRows::Rows(rows) => {
+                self.retired.write().retain(|id| rows.contains(id));
+                let mut overlay = self.overlay.write();
+                let previous = std::mem::take(&mut *overlay);
+                // An overlay that stopped tracking cannot say what the
+                // deferred rows' keys are: lookups keep scanning.
+                overlay.overflowed = previous.overflowed;
+                for (id, key) in previous.touched {
+                    if !rows.contains(&id) {
+                        continue;
+                    }
+                    match key {
+                        Some(key) => overlay.insert(key, id),
+                        None => overlay.remove(id),
+                    }
+                }
+                for id in previous.scan_required {
+                    if rows.contains(&id) {
+                        overlay.require_scan(id);
+                    }
+                }
+            }
+        }
     }
 
     fn overlay_insert(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
@@ -914,7 +942,7 @@ mod tests {
         );
 
         // After a republication nothing retired earlier may excuse a dangle.
-        hash.clear_paged_retired();
+        hash.clear_paged_retired(&Default::default());
         assert!(lookup(&runtime, "alpha").is_empty());
         assert!(scanned.load(Ordering::SeqCst));
     }

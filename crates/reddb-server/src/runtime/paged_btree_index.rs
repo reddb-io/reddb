@@ -241,8 +241,20 @@ impl OverlayBtree {
         self.touched.insert(id, (self.revision, key));
     }
 
-    fn retire_through(&mut self, cut: u64) -> Option<Self> {
-        if self.revision == cut {
+    /// Drop what the checkpoint at `cut` published, but not the entries of
+    /// the rows it deferred: their postings were not published.
+    fn retire_through(
+        &mut self,
+        cut: u64,
+        deferred: crate::storage::unified::hash_index::DeferredRows<'_>,
+    ) -> Option<Self> {
+        use crate::storage::unified::hash_index::DeferredRows;
+        let kept = match deferred {
+            DeferredRows::Unknown => return None,
+            DeferredRows::Rows(rows) => Some(rows),
+            DeferredRows::None => None,
+        };
+        if self.revision == cut && kept.is_none() {
             // Return the old allocations for destruction outside the publication lock.
             return Some(std::mem::replace(
                 self,
@@ -255,7 +267,7 @@ impl OverlayBtree {
         *self.last_broad_range.get_mut() = 0;
         let mut touched = std::mem::take(&mut self.touched);
         touched.retain(|id, (revision, key)| {
-            if *revision > cut {
+            if *revision > cut || kept.is_some_and(|rows| rows.contains(id)) {
                 return true;
             }
             self.release_touch(*id, key.as_deref());
@@ -969,10 +981,20 @@ impl RuntimeBtreeIndex {
 pub(super) struct BtreeCheckpoint(Vec<(Arc<RuntimeBtreeIndex>, u64)>);
 
 impl BtreeCheckpoint {
-    pub(super) fn publish(self) -> impl Drop {
+    /// `deferred`: the rows the checkpoint did not publish, by collection.
+    pub(super) fn publish(
+        self,
+        deferred: &crate::storage::unified::hash_index::DeferredRowsByCollection,
+    ) -> impl Drop {
         self.0
             .into_iter()
-            .filter_map(|(provider, cut)| provider.overlay.write().retire_through(cut))
+            .filter_map(|(provider, cut)| {
+                let rows = crate::storage::unified::hash_index::deferred_rows_of(
+                    deferred,
+                    &provider.collection,
+                );
+                provider.overlay.write().retire_through(cut, rows)
+            })
             .collect::<Vec<_>>()
     }
 }
@@ -1319,7 +1341,7 @@ mod tests {
         ] {
             runtime.execute_query(stmt).expect(stmt);
         }
-        drop(cut.publish());
+        drop(cut.publish(&Default::default()));
         for key in [40, 50] {
             let filter = Filter::Between {
                 field: FieldRef::column("ordered_rows", "id"),
@@ -1360,7 +1382,9 @@ mod tests {
         overlay.insert(vec![2], ids[3]);
         overlay.insert(vec![super::SCAN_REQUIRED], ids[4]);
 
-        assert!(overlay.retire_through(cut).is_none());
+        assert!(overlay
+            .retire_through(cut, crate::storage::unified::hash_index::DeferredRows::None)
+            .is_none());
         assert!(!overlay.touched.contains_key(&ids[0]));
         assert!(overlay.touched[&ids[1]].1.is_none());
         assert!(!overlay.postings.contains_key(&vec![1]));
@@ -1374,10 +1398,18 @@ mod tests {
         assert!(overlay.scan_required.contains(&ids[4]));
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
         let next = overlay.revision;
-        drop(overlay.retire_through(next));
+        drop(overlay.retire_through(
+            next,
+            crate::storage::unified::hash_index::DeferredRows::None,
+        ));
         assert_eq!(overlay.memory_bytes(), 0);
         overlay.insert(vec![3], ids[0]);
-        assert!(overlay.retire_through(next).is_none());
+        assert!(overlay
+            .retire_through(
+                next,
+                crate::storage::unified::hash_index::DeferredRows::None
+            )
+            .is_none());
         assert!(overlay.postings[&vec![3]].contains(&ids[0]));
     }
 

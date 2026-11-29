@@ -28,6 +28,20 @@ fn classified_row(entity: &UnifiedEntity) -> bool {
         && entity.branch_version().is_none()
 }
 
+/// What a checkpoint publishes for a changed row, as
+/// `apply_sparse_checkpoint_tree` decides it. The postings of the row must be
+/// those of that image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishedImage {
+    /// The row as it is.
+    Row,
+    /// The row without the mark of a delete whose transaction is still open.
+    WithoutPendingDelete,
+    /// Nothing new: the version is written by a transaction still open, and
+    /// is revisited by the next checkpoint.
+    Deferred,
+}
+
 fn key_posting(row: &UnifiedEntity) -> Option<Vec<u8>> {
     let key = SegmentKeyLookup::key(row)?;
     let fingerprint = reddb_file::native_key_index::fingerprint(key);
@@ -152,19 +166,25 @@ impl UnifiedStore {
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
-        // An unpublished/normalized row can have a different set of postings.
-        // Only reconcile the projections of complete, committed row images.
-        if self.commit.is_none()
-            || self.ownership_active_epoch.load(Ordering::Acquire) == 0
-            || !previous.segments.is_empty()
-            || previous.pending_vault != current.pending_vault
-            || previous.has_unprojected_rows
-            || previous
-                .deferred_rows
-                .as_ref()
-                .is_none_or(|ids| !ids.is_empty())
-        {
-            return super::checkpoint_delta::declined("no ownership epoch, or the previous checkpoint left resident, deferred or vault rows");
+        // Postings are reconciled against the image this checkpoint publishes
+        // for each row: a version of a transaction still open is deferred and
+        // a delete it has not committed is left out, as the data tree does.
+        // The rows the previous checkpoint deferred are revisited here; only an
+        // unknown set of them (more than the bounded list) needs the copy.
+        let Some(deferred) = previous.deferred_rows.as_ref() else {
+            return super::checkpoint_delta::declined(
+                "the previous checkpoint deferred more rows than it lists",
+            );
+        };
+        if self.commit.is_none() || self.ownership_active_epoch.load(Ordering::Acquire) == 0 {
+            return super::checkpoint_delta::declined("no ownership epoch");
+        }
+        // A checkpoint that deferred rows leaves the changed rows resident
+        // (its base is not installed again until nothing is deferred). The
+        // delta then covers what changed since that checkpoint's segments
+        // and the rows it deferred: every row whose image can differ.
+        if previous.pending_vault != current.pending_vault {
+            return super::checkpoint_delta::declined("the vault rows changed");
         }
         let keys = self.key_indices.read();
         let Some(keys) = keys.get(collection) else {
@@ -223,7 +243,9 @@ impl UnifiedStore {
                         // The store and the sole backing source are the only tree owners.
                         // Owned cursors can outlive their source: check their separate pin.
                         if Arc::strong_count(tree) != 2 || tree.has_retirement_readers() {
-                            return super::checkpoint_delta::declined("a reader holds the data tree");
+                            return super::checkpoint_delta::declined(
+                                "a reader holds the data tree",
+                            );
                         }
                         let exclusive_keys = keys.indexed
                             && Arc::strong_count(&keys.tree) == 2
@@ -233,8 +255,12 @@ impl UnifiedStore {
                                 Arc::clone(&keys.tree),
                             )
                             .shares_trees_with(source);
-                        let ids: std::collections::BTreeSet<_> =
-                            ids.iter().chain(removed).copied().collect();
+                        let ids: std::collections::BTreeSet<_> = ids
+                            .iter()
+                            .chain(removed)
+                            .chain(deferred.iter())
+                            .copied()
+                            .collect();
                         // Bound projection work separately from retained memory. Visibility
                         // and equality keys are usually much shorter than the codec maximum.
                         let posting_count = ids.len().saturating_mul(keys.secondary.len());
@@ -243,7 +269,9 @@ impl UnifiedStore {
                         if ids.len() > max_changes
                             || posting_count > super::checkpoint_delta::POSTING_CHANGES_MAX
                         {
-                            return super::checkpoint_delta::declined("more than 8192 changed rows, or 65536 index entries");
+                            return super::checkpoint_delta::declined(
+                                "more than 8192 changed rows, or 65536 index entries",
+                            );
                         }
                         let mut data_deletes = Vec::new();
                         let mut postings = PostingPlan::default();
@@ -252,19 +280,32 @@ impl UnifiedStore {
                         let mut published = tree.sorted_probe();
                         for id in &ids {
                             let mut after_key = None;
+                            let mut image = PublishedImage::Row;
                             let eligible = manager.get_with(*id, |entity| {
                                 changed_xid_high_water_mark =
                                     changed_xid_high_water_mark.max(entity.max_transaction_id());
-                                after_key = key_posting(entity);
-                                classified_row(entity)
-                                    && !current.excluded_xids.contains(&entity.xmin)
-                                    && (entity.xmax == 0
-                                        || !current.excluded_xids.contains(&entity.xmax))
-                                    && !current.pending_vault.contains(id)
+                                if !classified_row(entity) || current.pending_vault.contains(id) {
+                                    return false;
+                                }
+                                if current.excluded_xids.contains(&entity.xmin) {
+                                    image = PublishedImage::Deferred;
+                                } else if entity.xmax != 0
+                                    && current.excluded_xids.contains(&entity.xmax)
+                                {
+                                    image = PublishedImage::WithoutPendingDelete;
+                                    let mut published = entity.clone();
+                                    published.xmax = 0;
+                                    after_key = key_posting(&published);
+                                } else {
+                                    after_key = key_posting(entity);
+                                }
+                                true
                             });
                             let deleting = removed.contains(id);
                             if eligible != (if deleting { None } else { Some(true) }) {
-                                return super::checkpoint_delta::declined("a changed row is uncommitted, in the vault, or not a classified table row");
+                                return super::checkpoint_delta::declined(
+                                    "a changed row is in the vault or not a classified table row",
+                                );
                             }
                             // Keep the old image only while comparing this row's projections.
                             let limit = 1024 * 1024;
@@ -274,13 +315,19 @@ impl UnifiedStore {
                                     match record.decode_with_budget(self.format_version(), limit) {
                                         Ok((entity, _)) if classified_row(&entity) => Some(entity),
                                         Ok(_) | Err(StoreError::ReadLimitExceeded { .. }) => {
-                                            return super::checkpoint_delta::declined("a published row is unclassified or over 1 MiB")
+                                            return super::checkpoint_delta::declined(
+                                                "a published row is unclassified or over 1 MiB",
+                                            )
                                         }
                                         Err(error) => return Err(error),
                                     }
                                 }
                                 Ok(None) => None,
-                                Err(BTreeError::ReadLimitExceeded { .. }) => return super::checkpoint_delta::declined("a published row is over 1 MiB"),
+                                Err(BTreeError::ReadLimitExceeded { .. }) => {
+                                    return super::checkpoint_delta::declined(
+                                        "a published row is over 1 MiB",
+                                    )
+                                }
                                 Err(error) => {
                                     return Err(StoreError::Io(std::io::Error::other(
                                         error.to_string(),
@@ -291,11 +338,17 @@ impl UnifiedStore {
                                 data_deletes.push(*id);
                             }
                             let before_key = old.as_ref().and_then(key_posting);
+                            if image == PublishedImage::Deferred {
+                                // The published image of the row stays as it is.
+                                after_key = before_key.clone();
+                            }
                             if before_key != after_key
                                 && (!exclusive_keys
                                     || !postings.add(&keys.tree, before_key, after_key)?)
                             {
-                                return super::checkpoint_delta::declined("the key index is shared with a reader");
+                                return super::checkpoint_delta::declined(
+                                    "the key index is shared with a reader",
+                                );
                             }
                             if let Some(specs) = specs {
                                 for (name, index) in &keys.secondary {
@@ -305,15 +358,24 @@ impl UnifiedStore {
                                         .map(|row| posting(projector, row))
                                         .transpose()?
                                         .flatten();
-                                    let after = if deleting {
-                                        None
-                                    } else {
-                                        manager
+                                    let after = match image {
+                                        _ if deleting => None,
+                                        PublishedImage::Deferred => before.clone(),
+                                        PublishedImage::WithoutPendingDelete => manager
+                                            .get_with(*id, |row| {
+                                                let mut published = row.clone();
+                                                published.xmax = 0;
+                                                posting(projector, &published)
+                                            })
+                                            .ok_or(StoreError::EntityNotFound(*id))??,
+                                        PublishedImage::Row => manager
                                             .get_with(*id, |row| posting(projector, row))
-                                            .ok_or(StoreError::EntityNotFound(*id))??
+                                            .ok_or(StoreError::EntityNotFound(*id))??,
                                     };
                                     if !postings.add(&index.tree, before, after)? {
-                                        return super::checkpoint_delta::declined("an index refused the change");
+                                        return super::checkpoint_delta::declined(
+                                            "an index refused the change",
+                                        );
                                     }
                                 }
                             }

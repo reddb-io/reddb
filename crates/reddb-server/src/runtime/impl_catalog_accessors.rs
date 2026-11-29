@@ -144,8 +144,11 @@ impl RedDBRuntime {
         self.inner
             .db
             .flush_local_after_runtime_snapshots(prepared.as_ref(), || {
-                let retired_btrees = btree_checkpoint.publish();
-                self.index_store_ref().hash.clear_paged_retired();
+                // Rows the checkpoint deferred keep their resident index
+                // entries: their postings were not published.
+                let deferred = self.inner.db.store().checkpoint_deferred_rows();
+                let retired_btrees = btree_checkpoint.publish(&deferred);
+                self.index_store_ref().hash.clear_paged_retired(&deferred);
                 self.inner.probabilistic.replayed_names.lock().clear();
                 parking_lot::ReentrantMutexGuard::unlock_fair(publication);
                 drop(retired_btrees);
