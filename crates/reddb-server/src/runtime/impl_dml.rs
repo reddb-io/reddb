@@ -2404,6 +2404,7 @@ impl RedDBRuntime {
             // starts, finish the prepared statement rather than exposing a
             // timeout with only a prefix of its chunks committed.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
+            let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, prepared.len());
             for chunk in prepared.chunks(UPDATE_APPLY_CHUNK_SIZE) {
                 if compiled_plan.row_touches_unique_columns
                     || compiled_plan
@@ -2602,6 +2603,7 @@ impl RedDBRuntime {
             // Final cooperative checkpoint before the first durable chunk.
             // Cancellation after this point cannot safely abort a prefix.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
+            let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, applied_chunk.len());
             for chunk in applied_chunk.chunks(UPDATE_APPLY_CHUNK_SIZE) {
                 if compiled_plan.row_touches_unique_columns
                     || compiled_plan
