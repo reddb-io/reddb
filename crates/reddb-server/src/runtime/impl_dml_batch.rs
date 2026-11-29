@@ -312,7 +312,7 @@ impl RedDBRuntime {
         if applied.len() <= 1 || UnifiedStore::deferred_store_wal_capture_active() {
             self.persist_applied_entity_mutations(applied)?;
         } else {
-            self.with_deferred_store_wal_for_dml(true, || {
+            self.with_deferred_store_wal_for_dml_chunk(|| {
                 self.persist_applied_entity_mutations(applied)
             })?;
         }
