@@ -15,6 +15,9 @@ use reddb_engine::query::planning::aggregation::{
     prepare_aggregate_runtime_plan, validate_aggregate_projection_shape_with_host,
     AggregateGroupBinding, AggregateShapeHost,
 };
+use reddb_engine::query::runtime::aggregate_results::{
+    finish_aggregate_results_with_host, AggregateGroupRef, AggregateResultContext, AggregateResults,
+};
 use reddb_engine::query::runtime::aggregation::{
     aggregate_argument_key, aggregate_output_name, build_aggregate_group_key, sum_f64_to_value,
     AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot, SlottedAggState,
@@ -68,6 +71,16 @@ impl AggregateHost for NativeAggregateHost {
 }
 struct NativeAggregateResultHost<'a> {
     db: &'a RedDB,
+    materialization_limit: std::cell::OnceCell<usize>,
+}
+
+impl<'a> NativeAggregateResultHost<'a> {
+    fn new(db: &'a RedDB) -> Self {
+        Self {
+            db,
+            materialization_limit: std::cell::OnceCell::new(),
+        }
+    }
 }
 impl AggregateHost for NativeAggregateResultHost<'_> {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
@@ -82,7 +95,18 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
 {
     type Error = RedDBError;
     fn guard_materialization(&self, groups: usize) -> RedDBResult<()> {
-        crate::runtime::materialization_limit::guard(self.db, "aggregation", groups)
+        use crate::runtime::materialization_limit;
+        let limit = match self.materialization_limit.get() {
+            Some(&limit) => limit,
+            None => {
+                let limit = materialization_limit::max_materialized_rows(self.db)?;
+                self.materialization_limit
+                    .set(limit)
+                    .expect("first materialization check");
+                limit
+            }
+        };
+        materialization_limit::check("aggregation", groups, limit)
     }
     fn having_matches(&self, filter: &Filter, record: &UnifiedRecord) -> bool {
         evaluate_runtime_filter_with_db(Some(self.db), record, filter, None, None)
@@ -556,16 +580,16 @@ fn aggregate_rows(
         {
             let mut state = SlottedAggState::new(&agg_plan);
             state.count = count;
-            return reddb_engine::query::runtime::aggregate_results::finish_aggregate_results_with_host(
-                &NativeAggregateResultHost { db },
-                reddb_engine::query::runtime::aggregate_results::AggregateResultContext {
+            return finish_aggregate_results_with_host(
+                &NativeAggregateResultHost::new(db),
+                AggregateResultContext {
                     query,
                     visible_projections: &effective_projections,
                     runtime_plan: &runtime_plan,
                     slots: &agg_plan,
                     sensitivity_source: None,
                 },
-                std::iter::once(reddb_engine::query::runtime::aggregate_results::AggregateGroupRef {
+                std::iter::once(AggregateGroupRef {
                     group_values: &[],
                     state: &state,
                 }),
@@ -574,10 +598,7 @@ fn aggregate_rows(
         }
     }
 
-    // Work-mem cap: 64 MB mirrors PostgreSQL's work_mem GUC default.
-    // When the in-memory HashMap exceeds `max_groups` entries, we flush the
-    // current partial state to a SpilledHashAgg batch file on tmpfs and reset
-    // the local HashMap.  The final drain() merges all on-disk batches back.
+    // Cap the estimated in-memory group state for input and partition merging.
     const WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
     // Approximate per-entry cost: 128 B for AggState + 64 B for group key + overhead
     const ESTIMATED_ENTRY_BYTES: usize = 256;
@@ -846,39 +867,32 @@ fn aggregate_rows(
         return Err(RedDBError::Query(e));
     }
 
-    // Flush the remaining in-memory groups to spill_agg, then drain all
-    // on-disk batches back into a single merged HashMap.
-    // When no spill occurred, spill_agg holds only the in-memory table.
-    let groups = if sensitive_query {
-        groups
-    } else {
-        for (k, v) in groups {
-            spill_agg
-                .accumulate(k, v)
-                .map_err(|e| RedDBError::Query(format!("agg spill flush: {e}")))?;
-        }
-        spill_agg
-            .drain()
-            .map_err(|e| RedDBError::Query(format!("agg spill drain: {e}")))?
-    };
-
-    reddb_engine::query::runtime::aggregate_results::finish_aggregate_results_with_host(
-        &NativeAggregateResultHost { db },
-        reddb_engine::query::runtime::aggregate_results::AggregateResultContext {
+    let host = NativeAggregateResultHost::new(db);
+    let mut results = AggregateResults::new(
+        &host,
+        AggregateResultContext {
             query,
             visible_projections: &effective_projections,
             runtime_plan: &runtime_plan,
             slots: &agg_plan,
             sensitivity_source: sensitive_query.then_some(&sensitivity_source),
         },
-        groups.values().map(|group| {
-            reddb_engine::query::runtime::aggregate_results::AggregateGroupRef {
-                group_values: &group.group_values,
-                state: &group.state,
-            }
-        }),
-    )
-    .map(Some)
+    );
+    if sensitive_query {
+        results.extend(groups.values().map(AggregateGroup::as_ref))?;
+    } else {
+        for (key, state) in groups {
+            spill_agg
+                .accumulate(key, state)
+                .map_err(|e| RedDBError::Query(format!("agg spill flush: {e}")))?;
+        }
+        spill_agg.try_drain_partitions(
+            max_groups,
+            |partition| results.extend(partition.values().map(AggregateGroup::as_ref)),
+            |e| RedDBError::Query(format!("agg spill drain: {e}")),
+        )?;
+    }
+    results.finish().map(Some)
 }
 
 fn projection_from_expr(expr: &Expr) -> Option<Projection> {
@@ -1141,6 +1155,15 @@ fn value_to_bucket_timestamp_ns(value: &Value) -> Option<u64> {
 struct AggregateGroup {
     group_values: Vec<Value>,
     state: SlottedAggState,
+}
+
+impl AggregateGroup {
+    fn as_ref(&self) -> AggregateGroupRef<'_> {
+        AggregateGroupRef {
+            group_values: &self.group_values,
+            state: &self.state,
+        }
+    }
 }
 
 // ── SpillCodec / Mergeable for SlottedAggState + AggregateGroup ─────────────
