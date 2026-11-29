@@ -455,6 +455,22 @@ fn format_upgrade_fences_both_superblocks_and_stops_after_io_failure() {
         );
     }
 
+    // Every ownership epoch begins with this fence. With both copies already
+    // declaring the format there is nothing to publish.
+    pager
+        .with_file(|file| file.operations.borrow_mut().clear())
+        .expect("clear the log");
+    pager
+        .fence_file_format_version(WRITE_VERSION)
+        .expect("fence again");
+    let operations = pager
+        .with_file(|file| file.operations.borrow().clone())
+        .expect("log");
+    assert!(
+        operations.is_empty(),
+        "a fence already in both copies wrote: {operations:?}"
+    );
+
     for fail_at in 1..=4 {
         let pager = create();
         pager

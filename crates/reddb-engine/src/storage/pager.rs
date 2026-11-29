@@ -626,6 +626,26 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.write_superblock_slot(&mut image, next_copy, newest.generation.saturating_add(1))
     }
 
+    /// Whether both superblock copies are valid and already declare `version`
+    /// and, from the version that has them, exactly `required_capabilities`.
+    fn superblock_copies_declare(
+        &self,
+        version: u32,
+        required_capabilities: u64,
+    ) -> Result<bool, PagerError> {
+        let zone = self.read_superblock_zone()?;
+        Ok((0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT).all(|copy| {
+            let start = copy * SUPERBLOCK_SLOT_SIZE;
+            let slot = &zone[start..start + SUPERBLOCK_SLOT_SIZE];
+            reddb_file::paged_superblock_slot_generation(slot, copy).is_some()
+                && reddb_file::decode_published_database_header(slot).is_ok_and(|header| {
+                    header.version == version
+                        && (version < reddb_file::PAGE_REQUIRED_CAPABILITIES_FILE_VERSION
+                            || header.required_capabilities == required_capabilities)
+                })
+        }))
+    }
+
     /// Fence a file-format upgrade in both recoverable superblock copies.
     ///
     /// The caller must exclude other mutators while the fence is in progress
@@ -678,6 +698,18 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .superblock_publication
             .lock()
             .map_err(|_| PagerError::LockPoisoned)?;
+        // Every ownership epoch begins with this fence, and all but the
+        // first find it in place: both copies are valid and declare the
+        // format. Publishing them again cost each checkpoint two synced
+        // superblock writes for every publication it makes.
+        if self.superblock_copies_declare(version, required_capabilities)? {
+            let mut header = self.header_write()?;
+            header.version = version;
+            if version >= reddb_file::PAGE_REQUIRED_CAPABILITIES_FILE_VERSION {
+                header.required_capabilities = required_capabilities;
+            }
+            return Ok(());
+        }
         let result = (|| {
             for _ in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
                 self.commit_superblock_locked(|image| {
@@ -2129,12 +2161,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     }
 
     /// Write header and sync to disk (public for checkpointer).
+    ///
+    /// The superblock write syncs the file after it writes its slot, which
+    /// covers everything written before it; a second sync here found nothing
+    /// to write and still went to the device.
     pub fn write_header_and_sync(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
-        self.write_header()?;
-        let file = self.file_lock()?;
-        file.sync_all()?;
-        Ok(())
+        self.write_header()
     }
 
     /// Set the checkpoint_in_progress flag in the header.
