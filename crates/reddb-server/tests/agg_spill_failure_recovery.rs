@@ -261,7 +261,7 @@ fn partition_drain_merges_each_key_once_across_batches_and_residual() {
 fn partition_drain_releases_files_when_merge_exceeds_its_limit() {
     let directory = tempfile::tempdir().expect("private spill");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
-    for key in 0..128 {
+    for key in 0_u64..128 {
         aggregation
             .accumulate(key, CountState(1))
             .expect("accumulate");
