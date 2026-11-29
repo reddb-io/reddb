@@ -445,6 +445,19 @@ impl SegmentManager {
         Some(result)
     }
 
+    /// Whether a delta could have the backing right now: nothing is reading
+    /// it. For a host that can come back later, where the alternative to the
+    /// delta is to publish every row of the collection again.
+    #[doc(hidden)]
+    pub fn backing_is_free(&self) -> bool {
+        match self.backing.try_write() {
+            Some(mut backing) => backing
+                .as_mut()
+                .is_none_or(|backing| Arc::get_mut(&mut backing.source).is_some()),
+            None => false,
+        }
+    }
+
     /// Why `try_with_unshared_backing_source_delta` declined, for the host's
     /// log. The host still holds its publication fence, so the answer is the
     /// one that call saw unless a reader left in between.

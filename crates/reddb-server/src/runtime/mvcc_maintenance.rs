@@ -547,6 +547,91 @@ mod tests {
         );
     }
 
+    /// A checkpoint by volume is one the store can take at a later statement.
+    /// Taken while a scan held the table it could not write a delta, and
+    /// copied the table with every writer waiting.
+    #[test]
+    fn a_checkpoint_by_volume_is_not_taken_while_a_reader_holds_the_table() {
+        use crate::storage::unified::store::{
+            take_republished_collections, DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("scanned.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE scanned (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        let load = |from: usize, to: usize| {
+            for start in (from..to).step_by(500) {
+                let values = (start..(start + 500).min(to))
+                    .map(|id| format!("({id}, 'payload-{id}')"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO scanned (id, payload) VALUES {values}"
+                    ))
+                    .unwrap();
+            }
+        };
+        let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        load(0, large);
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+        let checkpoints = || {
+            runtime
+                .inner
+                .checkpoint_projection_stats
+                .snapshot(0)
+                .checkpoints_completed
+        };
+        let copies = || -> Vec<String> {
+            take_republished_collections()
+                .into_iter()
+                .filter(|collection| collection.starts_with("scanned:"))
+                .collect()
+        };
+
+        // What a scan holds for as long as it runs.
+        let reader = runtime
+            .inner
+            .db
+            .store()
+            .get_collection("scanned")
+            .unwrap()
+            .checkpoint_backing_view(usize::MAX)
+            .expect("the table has rows on disk");
+        let before = checkpoints();
+        let more = large + DELTA_CHECKPOINT_ROWS + 1_000;
+        load(large, more);
+        assert_eq!(
+            checkpoints() - before,
+            0,
+            "a checkpoint was taken under the scan"
+        );
+        assert_eq!(copies(), Vec::<String>::new());
+
+        drop(reader);
+        load(more, more + 500);
+        assert!(
+            checkpoints() - before >= 1,
+            "no checkpoint once the scan ended"
+        );
+        assert_eq!(copies(), Vec::<String>::new());
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM scanned")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            (more + 500).to_string()
+        );
+    }
+
     const CRASH_CHILD: &str = "REDDB_CRASH_BEFORE_CHECKPOINT_PATH";
     const CRASH_TEST: &str = "runtime::mvcc_maintenance::tests::the_first_checkpoint_after_a_crash_writes_the_replayed_rows_not_the_table";
 

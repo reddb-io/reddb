@@ -106,6 +106,38 @@ impl<P: PageStore> BTree<P> {
         self.get_with_budget(key, usize::MAX)
     }
 
+    /// Point lookups in ascending key order; see [`SortedProbe`].
+    pub fn sorted_probe(&self) -> SortedProbe<'_, P> {
+        SortedProbe {
+            tree: self,
+            leaf: None,
+            last: Vec::new(),
+        }
+    }
+
+    /// The leaf `key` is in if the tree has it: the descent, then the
+    /// right-link hops `get` makes for a leaf split after the descent.
+    pub(super) fn leaf_for(&self, key: &[u8]) -> BTreeResult<Option<Page>> {
+        let root_id = self.root_page_id();
+        if root_id == 0 {
+            return Ok(None);
+        }
+        let (mut leaf_id, _) = self.find_leaf(root_id, key)?;
+        const MAX_RIGHTLINK_HOPS: usize = 32;
+        for _ in 0..MAX_RIGHTLINK_HOPS {
+            let page = self.pager.read_page(leaf_id)?;
+            let right = leaf_right_sibling(&page);
+            let cells = usize::from(page.cell_count());
+            if right != 0 && cells > 0 && key > read_leaf_cell_borrowed(&page, cells - 1)?.0 {
+                leaf_id = right;
+                continue;
+            }
+            return Ok(Some(page));
+        }
+        let (leaf_id, _) = self.find_leaf(self.root_page_id(), key)?;
+        Ok(Some(self.pager.read_page(leaf_id)?))
+    }
+
     /// Bound value materialization before allocating overflow or decode buffers.
     pub fn get_with_budget(&self, key: &[u8], limit_bytes: usize) -> BTreeResult<Option<Vec<u8>>> {
         let root_id = self.root_page_id();
@@ -438,8 +470,7 @@ impl<P: PageStore> BTree<P> {
         if items.is_empty() {
             return Ok(());
         }
-        let root_id = self.root_page_id();
-        if root_id == 0 {
+        if self.root_page_id() == 0 {
             for (k, v) in items {
                 self.upsert(k, v)?;
             }
@@ -448,17 +479,23 @@ impl<P: PageStore> BTree<P> {
 
         let mut current_leaf: Option<(u32, Page, bool)> = None; // (leaf_id, page, dirty)
         for (key, value) in items {
-            // Locate the leaf for this key. If it matches the leaf we
-            // already have in hand, reuse the in-memory page.
-            let (leaf_id, _path) = self.find_leaf(root_id, key)?;
-            if current_leaf.as_ref().map(|(id, _, _)| *id) != Some(leaf_id) {
-                if let Some((id, page, dirty)) = current_leaf.take() {
-                    if dirty {
-                        self.pager.write_page(id, page)?;
+            // The leaf in hand is this key's while it reaches that far: the
+            // descent used to be made for every key, three page reads to
+            // learn what the page already said. A key the leaf cannot hold
+            // is routed from the root, which a split below may have moved.
+            let in_hand = match &current_leaf {
+                Some((_, page, _)) => leaf_holds_ascending(page, key)?,
+                None => false,
+            };
+            if !in_hand {
+                let (leaf_id, _path) = self.find_leaf(self.root_page_id(), key)?;
+                if current_leaf.as_ref().map(|(id, _, _)| *id) != Some(leaf_id) {
+                    if let Some((id, page, dirty)) = current_leaf.take() {
+                        self.write_batch_leaf(id, page, dirty)?;
                     }
+                    let page = self.pager.read_page(leaf_id)?;
+                    current_leaf = Some((leaf_id, page, false));
                 }
-                let page = self.pager.read_page(leaf_id)?;
-                current_leaf = Some((leaf_id, page, false));
             }
 
             // Encode the new value through the spill ladder so the
@@ -483,22 +520,115 @@ impl<P: PageStore> BTree<P> {
                         _ => false,
                     }
                 } else {
-                    false
+                    // A new key that fits joins the leaf and is written with
+                    // it. Each one used to leave the batch for a descent and
+                    // a leaf write of its own.
+                    match value_layout::encode_inline_without_pages(value) {
+                        Ok(Some(stored)) if can_insert_leaf(page, key, &stored) => {
+                            insert_into_leaf(page, key, &stored)?;
+                            *dirty = true;
+                            true
+                        }
+                        _ => false,
+                    }
                 }
             };
             if !applied_in_place {
                 if let Some((id, page, dirty)) = current_leaf.take() {
-                    if dirty {
-                        self.pager.write_page(id, page)?;
-                    }
+                    self.write_batch_leaf(id, page, dirty)?;
                 }
                 self.upsert(key, value)?;
             }
         }
 
         if let Some((id, page, dirty)) = current_leaf.take() {
-            if dirty {
-                self.pager.write_page(id, page)?;
+            self.write_batch_leaf(id, page, dirty)?;
+        }
+        Ok(())
+    }
+
+    /// Write the leaf a sorted batch had in hand, if the batch changed it.
+    fn write_batch_leaf(&self, id: u32, mut page: Page, dirty: bool) -> BTreeResult<()> {
+        if !dirty {
+            return Ok(());
+        }
+        page.update_checksum();
+        if leaf_right_sibling(&page) == 0 {
+            self.cache_rightmost_leaf(&page)?;
+        }
+        self.pager.write_page(id, page)?;
+        Ok(())
+    }
+
+    /// Insert keys given in ascending order, wherever in the tree they belong.
+    ///
+    /// Walks to a leaf once, puts into it every following key that belongs
+    /// there and fits, and writes it once. `insert` walks from the root and
+    /// rewrites the leaf for each key, and `bulk_insert_sorted` batches only
+    /// keys past the end of a leaf. A key that does not fit, or whose value
+    /// leaves the leaf, takes the single-key path, which splits.
+    pub fn insert_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
+        let _writer = self.writer.lock();
+        for (key, _) in items {
+            if key.len() > MAX_KEY_SIZE {
+                return Err(BTreeError::KeyTooLarge(key.len()));
+            }
+        }
+        let mut next = 0;
+        while next < items.len() {
+            let (key, value) = &items[next];
+            let root_id = self.root_page_id();
+            if root_id == 0 {
+                self.insert(key, value)?;
+                next += 1;
+                continue;
+            }
+            let (leaf_id, path) = self.find_leaf(root_id, key)?;
+            let mut page = self.pager.read_page(leaf_id)?;
+            // The next leaf's first key is a hard ceiling; an ancestor
+            // separator can define an earlier routing boundary.
+            let next_min = match leaf_right_sibling(&page) {
+                0 => None,
+                next_id => {
+                    let following = self.pager.read_page(next_id)?;
+                    if following.page_type()? != PageType::BTreeLeaf || following.cell_count() == 0
+                    {
+                        return Err(BTreeError::Corrupted(
+                            "invalid next leaf during sorted insert".into(),
+                        ));
+                    }
+                    Some(read_leaf_cell(&following, 0)?.0)
+                }
+            };
+            let parent_upper = if next_min.is_some() {
+                self.leaf_upper_bound(leaf_id, &path)?
+            } else {
+                None
+            };
+            let mut placed = 0;
+            for (key, value) in &items[next..] {
+                if [&next_min, &parent_upper]
+                    .into_iter()
+                    .flatten()
+                    .any(|bound| key.as_slice() >= bound.as_slice())
+                {
+                    break;
+                }
+                let Some(stored) = value_layout::encode_inline_without_pages(value)? else {
+                    break;
+                };
+                if !can_insert_leaf(&page, key, &stored) {
+                    break;
+                }
+                insert_into_leaf(&mut page, key, &stored)?;
+                placed += 1;
+            }
+            if placed == 0 {
+                self.insert(key, value)?;
+                next += 1;
+            } else {
+                self.write_batch_leaf(leaf_id, page, true)?;
+                next += placed;
             }
         }
         Ok(())

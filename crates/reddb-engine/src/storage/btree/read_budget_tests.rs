@@ -219,3 +219,138 @@ fn deletes_in_any_order_leave_exactly_the_other_rows() {
     }
     assert!(tree.is_empty());
 }
+
+fn entries(tree: &BTree<PublishingPages>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut cursor = tree.cursor_first().expect("cursor");
+    let mut all = Vec::new();
+    while let Some(entry) = cursor.next().expect("entry") {
+        all.push(entry);
+    }
+    all
+}
+
+/// The sorted probe, the sorted insert and the batch upsert are shortcuts
+/// for a run of single-key calls: same answers, same tree contents.
+#[test]
+fn sorted_batches_leave_what_single_key_operations_leave() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    let mut state = 0x2545_f491_u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let key = |n: u32| u64::from(n % 30_000).to_be_bytes().to_vec();
+    for _ in 0..3_000 {
+        let (key, value) = (key(next()), vec![(next() % 251) as u8; 150]);
+        if !model.contains_key(&key) {
+            tree.insert(&key, &value).expect("seed");
+            model.insert(key, value);
+        }
+    }
+    for round in 0..8 {
+        let mut asked: Vec<Vec<u8>> = (0..900).map(|_| key(next())).collect();
+        asked.sort();
+        let mut probe = tree.sorted_probe();
+        for key in &asked {
+            assert_eq!(
+                probe.get(key, usize::MAX).expect("probe"),
+                model.get(key).cloned(),
+                "round {round}"
+            );
+        }
+        // Keys out of order are answered too, from the root.
+        for key in asked.iter().rev().step_by(7) {
+            assert_eq!(
+                probe.contains(key).expect("contains"),
+                model.contains_key(key)
+            );
+        }
+        drop(probe);
+
+        let mut fresh = std::collections::BTreeMap::new();
+        for _ in 0..700 {
+            let key = key(next());
+            if !model.contains_key(&key) {
+                fresh.insert(key, vec![(next() % 251) as u8; 150]);
+            }
+        }
+        let fresh: Vec<_> = fresh.into_iter().collect();
+        tree.insert_sorted(&fresh).expect("sorted insert");
+        model.extend(fresh);
+
+        // Existing keys keep their length; new ones join the batch.
+        let mut mixed = std::collections::BTreeMap::new();
+        for _ in 0..700 {
+            mixed.insert(key(next()), vec![(next() % 251) as u8; 150]);
+        }
+        let mixed: Vec<_> = mixed.into_iter().collect();
+        tree.upsert_batch_sorted(&mixed).expect("batch upsert");
+        model.extend(mixed);
+
+        let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(entries(&tree), expected, "round {round}");
+    }
+}
+
+/// A sorted batch reaches each leaf once. A checkpoint used to ask, insert
+/// and upsert one key at a time: a descent for each, and a leaf write for
+/// each one changed.
+#[test]
+fn a_sorted_batch_reaches_each_leaf_once() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let row = vec![7_u8; 100];
+    for key in (0..8_000_u64).step_by(2) {
+        tree.insert(&key.to_be_bytes(), &row).expect("seed");
+    }
+    let leaves = 4_000 * 112 / 4_096;
+
+    let before = pages.reads.load(AtomicOrdering::Relaxed);
+    let mut probe = tree.sorted_probe();
+    for key in 0..8_000_u64 {
+        assert_eq!(
+            probe.contains(&key.to_be_bytes()).expect("probe"),
+            key % 2 == 0
+        );
+    }
+    drop(probe);
+    let reads = pages.reads.load(AtomicOrdering::Relaxed) - before;
+    assert!(
+        reads < 8 * leaves,
+        "{reads} page reads to ask about 8000 keys"
+    );
+
+    let odd: Vec<_> = (1..8_000_u64)
+        .step_by(2)
+        .map(|key| (key.to_be_bytes().to_vec(), row.clone()))
+        .collect();
+    let before = pages.writes.load(AtomicOrdering::Relaxed);
+    tree.insert_sorted(&odd).expect("sorted insert");
+    let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
+    // Every leaf fills and splits once on the way to twice the rows.
+    assert!(
+        writes < 12 * leaves,
+        "{writes} page writes for 4000 inserts"
+    );
+
+    let grown: Vec<_> = (8_000..12_000_u64)
+        .map(|key| (key.to_be_bytes().to_vec(), row.clone()))
+        .collect();
+    let before = pages.writes.load(AtomicOrdering::Relaxed);
+    tree.upsert_batch_sorted(&grown).expect("batch upsert");
+    let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
+    assert!(
+        writes < 12 * leaves,
+        "{writes} page writes for 4000 appended rows"
+    );
+
+    let keys: Vec<u64> = entries(&tree)
+        .into_iter()
+        .map(|(key, _)| u64::from_be_bytes(key.try_into().expect("key")))
+        .collect();
+    assert_eq!(keys, (0..12_000).collect::<Vec<u64>>());
+}
