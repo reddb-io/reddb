@@ -91,6 +91,8 @@ const SHORT_COPY_ROWS: u64 = 2 * MAINTENANCE_PACED_FROM_ROWS;
 const COPIED_ROWS_PER_UPDATED_ROW: u64 = 12;
 /// How often a statement looks for such a collection.
 const DELTA_SAMPLE_MS: u64 = 5;
+/// A wait for scans before a checkpoint is worth a log line from here.
+const CHECKPOINT_READER_WAIT_REPORTED_FROM_MS: u64 = 100;
 /// WAL references always kept, whatever the page cache: those of one full
 /// delta, at a quarter of a kilobyte a row. The budget below it held about
 /// 4,300 rows on a 256 MiB store, less than the delta they prove; a statement
@@ -244,6 +246,61 @@ impl UnifiedStore {
                     && manager.backing_is_free()
             })
             .map(|(name, _)| name)
+    }
+
+    /// Wait, before a checkpoint holds any writer, for the scans of the large
+    /// collections it is about to write to end, for at most `patience`.
+    ///
+    /// A delta needs its collection's backing to itself, and waits for a scan
+    /// of it: up to three seconds, and then it publishes every row again. It
+    /// waited with every writer already held: on a store whose usage reports
+    /// scan a 146,000-row ledger a quarter of the time, a checkpoint that met
+    /// one held writers twice as long as the others. The same wait costs
+    /// nobody anything here, and a scan that ends in time is not followed by
+    /// a copy of its table. Returns the collection still being read, if any.
+    pub(crate) fn await_readers_of_changed_collections(
+        &self,
+        patience: std::time::Duration,
+    ) -> Option<String> {
+        if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
+            return None;
+        }
+        let changed: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .filter(|(name, manager)| {
+                manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS
+                    && self.checkpoint_mutations(name, manager) > 0
+            })
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        let started = std::time::Instant::now();
+        loop {
+            let Some((read, _)) = changed
+                .iter()
+                .find(|(_, manager)| !manager.backing_is_free())
+            else {
+                let waited_ms = started.elapsed().as_millis() as u64;
+                if waited_ms >= CHECKPOINT_READER_WAIT_REPORTED_FROM_MS {
+                    tracing::info!(
+                        waited_ms,
+                        "checkpoint waited for scans to end before holding writers"
+                    );
+                }
+                return None;
+            };
+            if started.elapsed() >= patience {
+                tracing::info!(
+                    collection = %read,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "checkpoint begins while a scan still holds a collection"
+                );
+                return Some(read.clone());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// Whether a statement about to change `rows` rows of `collection` in

@@ -14,6 +14,14 @@ fn runtime_pool_lock(runtime: &RedDBRuntime) -> std::sync::MutexGuard<'_, PoolSt
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// How long a checkpoint waits for scans before it holds writers, when the
+/// store sets no limit on how long a read may run. A scan that outlasts the
+/// wait is waited for three more seconds with the writers held, and then its
+/// table is published again.
+const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+/// The wait never exceeds this, whatever the read limit is.
+const CHECKPOINT_READER_PATIENCE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl RedDBRuntime {
     pub fn acquire(&self) -> RedDBResult<RuntimeConnection> {
         self.acquire_connection(true)
@@ -107,6 +115,22 @@ impl RedDBRuntime {
             },
             None => (None, None),
         };
+        // Scans of the tables this checkpoint will write are waited for here,
+        // while nobody waits on the checkpoint. A caller that already holds
+        // the publication lock has others waiting on it and does not wait.
+        if !store.vault_publication_lock.is_owned_by_current_thread() {
+            // A read is stopped at the store's limit on its duration: a wait
+            // a little longer than that outlasts every scan there is.
+            let patience = self
+                .resource_limits()
+                .max_query_duration
+                .filter(|limit| !limit.is_zero())
+                .map_or(CHECKPOINT_READER_PATIENCE, |limit| {
+                    (limit + std::time::Duration::from_secs(2))
+                        .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
+                });
+            store.await_readers_of_changed_collections(patience);
+        }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
         let _admission = self.index_store_ref().admit_checkpoint();

@@ -699,6 +699,83 @@ mod tests {
         );
     }
 
+    /// A checkpoint waits for a scan of a large table it is about to write
+    /// before it holds any writer. It used to wait only with the writers
+    /// held, for 25 microseconds a row, and then copied the table.
+    #[test]
+    fn a_checkpoint_waits_for_a_scan_before_it_holds_writers() {
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("awaited.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE awaited (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        let load = |from: usize, to: usize| {
+            for start in (from..to).step_by(500) {
+                let values = (start..(start + 500).min(to))
+                    .map(|id| format!("({id}, 'payload-{id}')"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO awaited (id, payload) VALUES {values}"
+                    ))
+                    .unwrap();
+            }
+        };
+        let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        load(0, large);
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+        load(large, large + 500);
+
+        // What a scan holds, for longer than a delta waits with writers held.
+        let reader = runtime
+            .inner
+            .db
+            .store()
+            .get_collection("awaited")
+            .unwrap()
+            .checkpoint_backing_view(usize::MAX)
+            .expect("the table has rows on disk");
+        let scan = std::time::Duration::from_millis(1_500);
+        let scanning = std::thread::spawn(move || {
+            std::thread::sleep(scan);
+            drop(reader);
+        });
+        let started = std::time::Instant::now();
+        runtime.checkpoint().unwrap();
+        let waited = started.elapsed();
+        scanning.join().unwrap();
+        assert!(
+            waited >= scan,
+            "the checkpoint did not wait for the scan: {waited:?}"
+        );
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("awaited:"))
+            .collect();
+        assert!(
+            copied.is_empty(),
+            "the checkpoint copied the table: {copied:?}"
+        );
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM awaited")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            (large + 500).to_string()
+        );
+    }
+
     const CRASH_CHILD: &str = "REDDB_CRASH_BEFORE_CHECKPOINT_PATH";
     const CRASH_TEST: &str = "runtime::mvcc_maintenance::tests::the_first_checkpoint_after_a_crash_writes_the_replayed_rows_not_the_table";
 
