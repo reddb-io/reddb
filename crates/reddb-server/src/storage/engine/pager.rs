@@ -121,6 +121,7 @@ std::thread_local! {
             syncs: 0,
         }) };
     pub(crate) static FAIL_NATIVE_HOME_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_BTREE_INTERIOR_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl reddb_file::VfsFile for NativePagerFile {
@@ -212,6 +213,14 @@ impl reddb_engine::storage::page_store::PageStore for Pager {
         self.core.read_page(id)
     }
     fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
+        #[cfg(test)]
+        if matches!(page.page_type(), Ok(PageType::BTreeInterior))
+            && FAIL_BTREE_INTERIOR_WRITE.replace(false)
+        {
+            return Err(PagerError::Io(std::io::Error::other(
+                "injected B-tree interior write failure",
+            )));
+        }
         self.core.write_page(id, page)
     }
     fn allocate_page(&self, kind: super::page::PageType) -> Result<Page, PagerError> {

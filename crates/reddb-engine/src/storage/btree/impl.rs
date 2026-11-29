@@ -285,7 +285,7 @@ impl<P: PageStore> BTree<P> {
         // would scribble raw bytes over a flag-prefixed cell.
         let new_stored = value_layout::encode(self.pager.as_ref(), value)?;
 
-        let (leaf_id, _path) = self.find_leaf(root_id, key)?;
+        let (leaf_id, path) = self.find_leaf(root_id, key)?;
         let mut page = self.pager.read_page(leaf_id)?;
 
         if let SearchResult::Found(pos) = search_leaf(&page, key)? {
@@ -299,10 +299,39 @@ impl<P: PageStore> BTree<P> {
                 self.free_chain_if_pointer(&old_value)?;
                 return Ok(());
             }
-            // Grow case: fall through to delete+insert for a proper
-            // reallocation + potential rebalance.
-            let _ = self.delete(key);
-            return self.insert_encoded(key, &new_stored);
+            // Rebuild the leaf in a private page first. When the replacement
+            // fits, publish it with one leaf write instead of deleting the
+            // old key and risking an intermediate missing value.
+            let original_entries = read_leaf_entries(&page)?;
+            let mut updated_entries = original_entries.clone();
+            updated_entries[pos].1 = new_stored.clone();
+            if leaf_entries_size(&updated_entries) <= PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET {
+                write_leaf_entries(&mut page, &updated_entries)?;
+                let page_id = page.page_id();
+                self.pager.write_page(page_id, page)?;
+                self.free_chain_if_pointer(&old_value)?;
+                return Ok(());
+            }
+            // First split the original entries. The separator and boundaries
+            // are chosen for the replacement so either side can accept it,
+            // but the old value remains in the tree until the parent exists.
+            let mid = Self::leaf_split_index(&updated_entries)?;
+            let (new_leaf, separator) = self.split_leaf_at(&mut page, &original_entries, mid)?;
+            let new_leaf_id = new_leaf.page_id();
+            page.update_checksum();
+            let page_id = page.page_id();
+            self.pager.write_page(page_id, page)?;
+            self.cache_rightmost_leaf(&new_leaf)?;
+            self.insert_into_parent(path, page_id, &separator, new_leaf_id)?;
+            let target_id = if pos < mid { page_id } else { new_leaf_id };
+            let mut target = self.pager.read_page(target_id)?;
+            let mut target_entries = read_leaf_entries(&target)?;
+            let target_pos = if pos < mid { pos } else { pos - mid };
+            target_entries[target_pos].1 = new_stored;
+            write_leaf_entries(&mut target, &target_entries)?;
+            self.pager.write_page(target_id, target)?;
+            self.free_chain_if_pointer(&old_value)?;
+            return Ok(());
         }
 
         // Key is new — plain insert path. Reuse the bytes we already
@@ -469,7 +498,8 @@ impl<P: PageStore> BTree<P> {
                 if sibling != 0 {
                     let sib_page = self.pager.read_page(sibling)?;
                     match leaf_high_key(&sib_page)? {
-                        None => Some(sibling), // empty sibling — free real estate
+                        None if leaf_right_sibling(&sib_page) == 0 => Some(sibling),
+                        None => None,
                         Some(hk)
                             if leaf_right_sibling(&sib_page) == 0 && items[i].0 > hk.as_slice() =>
                         {
@@ -484,11 +514,30 @@ impl<P: PageStore> BTree<P> {
                 None
             };
 
-            let (leaf_id, _path) = match hint_leaf_id {
+            let (leaf_id, path) = match hint_leaf_id {
                 Some(id) => (id, Vec::new()),
                 None => self.find_leaf(root_id, items[i].0)?,
             };
             let mut page = self.pager.read_page(leaf_id)?;
+            // The next leaf's first key is a hard ceiling; an ancestor
+            // separator can define an earlier routing boundary.
+            let next_min = match leaf_right_sibling(&page) {
+                0 => None,
+                next_id => {
+                    let next = self.pager.read_page(next_id)?;
+                    if next.page_type()? != PageType::BTreeLeaf || next.cell_count() == 0 {
+                        return Err(BTreeError::Corrupted(
+                            "invalid next leaf during bulk insert".into(),
+                        ));
+                    }
+                    Some(read_leaf_cell(&next, 0)?.0)
+                }
+            };
+            let parent_upper = if next_min.is_some() {
+                self.leaf_upper_bound(leaf_id, &path)?
+            } else {
+                None
+            };
 
             // Snapshot the leaf's last key (via the O(1) slot lookup)
             // and current free bytes. Both drive the append fast path
@@ -511,6 +560,15 @@ impl<P: PageStore> BTree<P> {
             let mut inserted = 0usize;
             while i + inserted < items.len() {
                 let (key, value) = items[i + inserted];
+                if next_min
+                    .as_ref()
+                    .is_some_and(|bound| key >= bound.as_slice())
+                    || parent_upper
+                        .as_ref()
+                        .is_some_and(|bound| key >= bound.as_slice())
+                {
+                    break;
+                }
 
                 // Strictly-ascending check, doubles as duplicate
                 // detection without a leaf binary search.
@@ -763,6 +821,28 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
+    /// Find the first upper separator on the path from a leaf to the root.
+    /// A separator may be lower than the next leaf's current minimum after
+    /// deletion, so the neighboring leaf alone is not a routing boundary.
+    fn leaf_upper_bound(&self, leaf_id: u32, path: &[u32]) -> BTreeResult<Option<Vec<u8>>> {
+        let mut child_id = leaf_id;
+        for &parent_id in path.iter().rev() {
+            let parent = self.pager.read_page(parent_id)?;
+            let (keys, children) = read_interior_keys_children(&parent)?;
+            let position = children
+                .iter()
+                .position(|id| *id == child_id)
+                .ok_or_else(|| {
+                    BTreeError::Corrupted("bulk insert path is missing its child".into())
+                })?;
+            if let Some(upper) = keys.get(position) {
+                return Ok(Some(upper.clone()));
+            }
+            child_id = parent_id;
+        }
+        Ok(None)
+    }
+
     /// Find the leaf page containing the key
     fn find_leaf(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Vec<u32>)> {
         let mut current_id = page_id;
@@ -836,6 +916,11 @@ impl<P: PageStore> BTree<P> {
         let insert_pos = entries.partition_point(|(k, _)| k.as_slice() < new_key);
         entries.insert(insert_pos, (new_key.to_vec(), new_value.to_vec()));
 
+        let mid = Self::leaf_split_index(&entries)?;
+        self.split_leaf_at(page, &entries, mid)
+    }
+
+    fn leaf_split_index(entries: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<usize> {
         // Balance occupied bytes, including slots. A count midpoint can put
         // almost every wide cell on one side of a mixed-width leaf.
         let capacity = PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET;
@@ -854,8 +939,16 @@ impl<P: PageStore> BTree<P> {
                 }
             }
         }
-        let mid = split
-            .ok_or_else(|| BTreeError::Corrupted("leaf entries cannot fit in two pages".into()))?;
+        split.ok_or_else(|| BTreeError::Corrupted("leaf entries cannot fit in two pages".into()))
+    }
+
+    fn split_leaf_at(
+        &self,
+        page: &mut Page,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        mid: usize,
+    ) -> BTreeResult<(Page, Vec<u8>)> {
+        assert!(mid > 0 && mid < entries.len());
 
         // Create new leaf
         let mut new_page = self.pager.allocate_page(PageType::BTreeLeaf)?;
@@ -1324,5 +1417,160 @@ impl<P: PageStore> BTree<P> {
         }
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod routing_invariant_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MemoryPages {
+        pages: RefCell<HashMap<u32, Page>>,
+        next: Cell<u32>,
+    }
+
+    impl PageStore for MemoryPages {
+        fn read_page(&self, id: u32) -> Result<Page, PagerError> {
+            self.pages
+                .borrow()
+                .get(&id)
+                .cloned()
+                .ok_or(PagerError::PageNotFound(id))
+        }
+        fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
+            self.pages.borrow_mut().insert(id, page);
+            Ok(())
+        }
+        fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
+            let id = self.next.get().max(1);
+            self.next.set(id + 1);
+            Ok(Page::new(kind, id))
+        }
+        fn free_page(&self, id: u32) -> Result<(), PagerError> {
+            self.pages.borrow_mut().remove(&id);
+            Ok(())
+        }
+        fn page_count(&self) -> Result<u32, PagerError> {
+            Ok(self.next.get().max(1))
+        }
+    }
+
+    fn key(id: u32) -> Vec<u8> {
+        format!("{id:08}{}", "x".repeat(512)).into_bytes()
+    }
+
+    #[test]
+    fn healthy_multilevel_routing_stays_before_right_neighbor_minimum() {
+        let pages = Arc::new(MemoryPages::default());
+        let tree = BTree::new(pages.clone());
+        for id in (0..3200).step_by(2) {
+            tree.insert(&key(id), &[42; 300]).expect("seed sorted key");
+        }
+        let mut max_depth = 0;
+        let mut boundaries = 0;
+        for id in 0..=3200 {
+            let candidate = key(id);
+            let (leaf_id, path) = tree
+                .find_leaf(tree.root_page_id(), &candidate)
+                .expect("descent");
+            max_depth = max_depth.max(path.len());
+            let leaf = pages.read_page(leaf_id).expect("leaf");
+            let right = leaf_right_sibling(&leaf);
+            if right != 0 {
+                let sibling = pages.read_page(right).expect("right leaf");
+                let (first, _) = read_leaf_cell(&sibling, 0).expect("first right key");
+                assert!(
+                    candidate < first,
+                    "healthy route crosses right boundary for key {id}"
+                );
+                boundaries += 1;
+            }
+            let actual = tree.get(&candidate).expect("lookup");
+            assert_eq!(actual.is_some(), id < 3200 && id % 2 == 0, "key {id}");
+        }
+        assert!(max_depth >= 2, "fixture must include interior levels");
+        eprintln!("healthy multilevel routing: queries=3201, max_depth={max_depth}, right_boundaries={boundaries}");
+        for id in (0..3200).step_by(6) {
+            assert!(tree.delete(&key(id)).expect("delete key"));
+        }
+        let mut after_delete_boundaries = 0;
+        for id in 0..=3200 {
+            let candidate = key(id);
+            let (leaf_id, _) = tree
+                .find_leaf(tree.root_page_id(), &candidate)
+                .expect("descent after deletion");
+            let leaf = pages.read_page(leaf_id).expect("leaf after deletion");
+            let right = leaf_right_sibling(&leaf);
+            if right != 0 {
+                let sibling = pages.read_page(right).expect("right leaf after deletion");
+                let (first, _) =
+                    read_leaf_cell(&sibling, 0).expect("first right key after deletion");
+                assert!(
+                    candidate < first,
+                    "healthy route crosses right boundary after deletion for key {id}"
+                );
+                after_delete_boundaries += 1;
+            }
+            let actual = tree.get(&candidate).expect("lookup after deletion");
+            assert_eq!(
+                actual.is_some(),
+                id < 3200 && id % 2 == 0 && id % 6 != 0,
+                "key {id} after deletion"
+            );
+        }
+        eprintln!(
+            "routing after 534 deletions: queries=3201, right_boundaries={after_delete_boundaries}"
+        );
+    }
+
+    #[test]
+    fn missing_parent_separator_is_detectable_by_right_neighbor_minimum() {
+        let pages = Arc::new(MemoryPages::default());
+        let tree = BTree::new(pages.clone());
+        for id in (0..3200).step_by(2) {
+            tree.insert(&key(id), &[42; 300]).expect("seed sorted key");
+        }
+        let root = tree.root_page_id();
+        let leaf_id = tree.find_first_leaf(root).expect("first leaf");
+        let mut leaf = pages.read_page(leaf_id).expect("leaf");
+        let entries = read_leaf_entries(&leaf).expect("leaf entries");
+        let mid = BTree::<MemoryPages>::leaf_split_index(&entries).expect("valid split");
+        let (right, separator) = tree
+            .split_leaf_at(&mut leaf, &entries, mid)
+            .expect("stage split");
+        pages
+            .write_page(leaf_id, leaf)
+            .expect("publish left leaf without parent separator");
+        let (routed, path) = tree.find_leaf(root, &separator).expect("descent");
+        assert!(
+            path.len() >= 2,
+            "fixture must have multiple interior levels"
+        );
+        assert_eq!(routed, leaf_id, "parent still routes to the old leaf");
+        let routed_leaf = pages.read_page(routed).expect("routed leaf");
+        assert_eq!(leaf_right_sibling(&routed_leaf), right.page_id());
+        let (next_first, _) = read_leaf_cell(&right, 0).expect("first right key");
+        assert!(
+            separator >= next_first,
+            "write-boundary check detects missing separator"
+        );
+        assert_eq!(
+            tree.get(&separator).expect("right-link lookup"),
+            Some(vec![42; 300])
+        );
+        let mut cursor = tree.cursor_first().expect("cursor");
+        let mut count = 0;
+        while cursor
+            .next()
+            .expect("ordered scan before another mutation")
+            .is_some()
+        {
+            count += 1;
+        }
+        assert_eq!(count, 1600);
+        eprintln!("missing parent separator detected at depth={}, existing reads and 1600-row scan remain intact", path.len());
     }
 }

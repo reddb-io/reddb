@@ -128,6 +128,36 @@ fn portable_pager_io_conformance() {
     }
 }
 
+#[test]
+fn portable_pager_two_page_frame_recovery() {
+    pager::pager_two_page_frame_recovery_is_atomic();
+}
+
+#[test]
+fn portable_pager_multiple_frames_recovery() {
+    pager::pager_multiple_frames_are_not_one_atomic_batch();
+}
+
+#[test]
+fn portable_btree_round_trip_independent() {
+    pager::btree_persisted_round_trip_for_targeted_test();
+}
+
+#[test]
+fn portable_btree_growing_upsert_success() {
+    pager::btree_growing_upsert_success_for_targeted_test();
+}
+
+#[test]
+fn portable_btree_growing_upsert_faults() {
+    pager::btree_growing_faults_for_targeted_test();
+}
+
+#[test]
+fn portable_btree_bulk_respects_leaf_boundaries() {
+    pager::btree_bulk_boundaries_for_targeted_test();
+}
+
 #[path = "support/transaction.rs"]
 mod transaction;
 

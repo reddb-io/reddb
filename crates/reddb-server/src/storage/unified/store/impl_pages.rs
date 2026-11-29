@@ -1420,6 +1420,301 @@ mod checkpoint_work_tests {
     use super::*;
 
     #[test]
+    fn failed_growing_paged_upsert_preserves_committed_row_after_reopen() {
+        use crate::storage::engine::pager::FAIL_BTREE_INTERIOR_WRITE;
+
+        fn text(id: u64, len: usize) -> String {
+            let mut state = id.wrapping_add(0x9e3779b97f4a7c15);
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    char::from(b'!' + (state % 90) as u8)
+                })
+                .collect()
+        }
+        fn text_row(id: u64, value: String) -> UnifiedEntity {
+            UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::text(value)])
+        }
+
+        let directory = tempfile::tempdir().expect("temporary store");
+        let path = directory.path().join("data.rdb");
+        let store = UnifiedStore::open(&path).expect("paged store");
+        store
+            .insert_auto("rows", text_row(1, "old".into()))
+            .expect("seed");
+        let mut expected_rows = vec![(1, "old".to_string())];
+        let root = store.collection_root_page("rows").expect("root leaf");
+        let pager = store.pager().expect("pager");
+        let free_target = std::env::var("REDD_TEST_SPLIT_FREE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(300);
+        let replacement_len = std::env::var("REDD_TEST_SPLIT_VALUE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(800);
+        let mut id = 2;
+        loop {
+            let page = pager.read_page(root).expect("root page");
+            let free = usize::from(page.free_end()) - usize::from(page.free_start());
+            if free <= free_target {
+                break;
+            }
+            let filler = if free > 950 { 300 } else { 80 };
+            let payload = text(id, filler);
+            store
+                .insert_auto("rows", text_row(id, payload.clone()))
+                .expect("fill leaf");
+            expected_rows.push((id, payload));
+            assert_eq!(store.collection_root_page("rows"), Some(root));
+            id += 1;
+            assert!(id < 200);
+        }
+        store.persist().expect("durable baseline checkpoint");
+        assert_eq!(store.collection_root_page("rows"), Some(root));
+        let manager = store.get_collection("rows").expect("rows");
+        let mut changed = manager.get(EntityId::new(1)).expect("old entity");
+        let metadata_mode = std::env::var_os("REDD_TEST_SPLIT_METADATA").is_some();
+        let wal_only = metadata_mode && std::env::var_os("REDD_TEST_WAL_ONLY").is_some();
+        let mut metadata = Metadata::new();
+        metadata.set("probe", MetadataValue::String(text(999, replacement_len)));
+        if !metadata_mode {
+            changed.data = text_row(1, text(999, replacement_len)).data;
+        }
+        let record = UnifiedStore::serialize_entity_record(
+            &changed,
+            metadata_mode.then_some(&metadata),
+            store.format_version(),
+        );
+        let encoded = reddb_engine::storage::btree::value_layout::projected_cell_len(&record);
+        let page = pager.read_page(root).expect("full root page");
+        let free = usize::from(page.free_end()) - usize::from(page.free_start());
+        eprintln!(
+            "fixture: rows={}, free={free}, record_len={}, projected_cell_len={encoded}",
+            id - 1,
+            record.len()
+        );
+        assert!(
+            encoded > free + 200,
+            "fixture replacement must force a split"
+        );
+        if !metadata_mode {
+            manager.update(changed.clone()).expect("stage update");
+        }
+        FAIL_BTREE_INTERIOR_WRITE.set(true);
+        let result = if wal_only {
+            manager
+                .set_metadata(EntityId::new(1), metadata)
+                .expect("stage metadata");
+            store.persist_entities_to_pager_wal_only("rows", &[changed])
+        } else if metadata_mode {
+            store.set_metadata("rows", EntityId::new(1), metadata)
+        } else {
+            store.persist_entities_to_pager("rows", &[changed])
+        };
+        if wal_only {
+            result.expect("WAL-only metadata publication");
+            assert!(
+                FAIL_BTREE_INTERIOR_WRITE.replace(false),
+                "WAL-only update must not write an interior page"
+            );
+            let tree = store
+                .btree_indices
+                .read()
+                .get("rows")
+                .cloned()
+                .expect("tree");
+            let bytes = tree
+                .get(&1u64.to_be_bytes())
+                .expect("lookup")
+                .expect("record");
+            let (_, prior) =
+                UnifiedStore::deserialize_entity_record(&bytes, store.format_version())
+                    .expect("decode");
+            assert!(
+                prior.and_then(|m| m.get("probe").cloned()).is_none(),
+                "published tree must stay unchanged before checkpoint"
+            );
+            drop(tree);
+            if std::env::var_os("REDD_TEST_CHECKPOINT_PARENT_FAILURE").is_some() {
+                FAIL_BTREE_INTERIOR_WRITE.set(true);
+                let error = store.persist().expect_err("checkpoint parent failure");
+                assert!(error
+                    .to_string()
+                    .contains("injected B-tree interior write failure"));
+                let tree = store
+                    .btree_indices
+                    .read()
+                    .get("rows")
+                    .cloned()
+                    .expect("published tree");
+                let bytes = tree
+                    .get(&1u64.to_be_bytes())
+                    .expect("lookup")
+                    .expect("record");
+                let (_, persisted) =
+                    UnifiedStore::deserialize_entity_record(&bytes, store.format_version())
+                        .expect("decode");
+                let partial = persisted.and_then(|m| m.get("probe").cloned()).is_some();
+                eprintln!("checkpoint failure changed published tree: {partial}");
+                assert!(partial, "fixture must exercise in-place sparse checkpoint");
+                let mut missing = Vec::new();
+                for (id, _) in &expected_rows {
+                    if tree
+                        .get(&id.to_be_bytes())
+                        .expect("live tree lookup")
+                        .is_none()
+                    {
+                        missing.push(*id);
+                    }
+                }
+                eprintln!(
+                    "live tree point-lookups missing {} of {} rows: {missing:?}",
+                    missing.len(),
+                    expected_rows.len()
+                );
+                assert!(missing.is_empty(), "live keys must remain readable");
+                if std::env::var_os("REDD_TEST_AFTER_FAILED_CHECKPOINT_UPSERT").is_some() {
+                    let id = expected_rows.last().expect("neighbor").0;
+                    let value = tree
+                        .get(&id.to_be_bytes())
+                        .expect("lookup last")
+                        .expect("last row");
+                    tree.upsert(&id.to_be_bytes(), &value)
+                        .expect("idempotent update");
+                    let mut cursor = tree.cursor_first().expect("live cursor");
+                    let mut count = 0;
+                    while cursor
+                        .next()
+                        .expect("leaf chain after idempotent update")
+                        .is_some()
+                    {
+                        count += 1;
+                    }
+                    eprintln!("after idempotent update: scanned {count} rows");
+                    assert_eq!(
+                        count,
+                        expected_rows.len(),
+                        "idempotent update cannot duplicate or lose rows"
+                    );
+                }
+            }
+        } else {
+            let error = result.expect_err("fail parent");
+            assert!(error
+                .to_string()
+                .contains("injected B-tree interior write failure"));
+        }
+        pager.sync().expect("simulate a later page flush");
+
+        let recovery = tempfile::tempdir().expect("recovery copy");
+        let copy = recovery.path().join("data.rdb");
+        std::fs::copy(&path, &copy).expect("copy database");
+        std::fs::copy(
+            reddb_file::layout::unified_wal_path(&path),
+            reddb_file::layout::unified_wal_path(&copy),
+        )
+        .expect("copy WAL");
+        let before_reopen = std::fs::metadata(&copy).expect("copied database metadata");
+        let reopened = UnifiedStore::open(&copy).expect("open independent copy");
+        let after_reopen = std::fs::metadata(&copy).expect("recovered database metadata");
+        eprintln!(
+            "recovery root before={root}, after={:?}; logical bytes before={}, after={}",
+            reopened.collection_root_page("rows"),
+            before_reopen.len(),
+            after_reopen.len()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            eprintln!(
+                "recovery allocated bytes before={}, after={}",
+                before_reopen.blocks() * 512,
+                after_reopen.blocks() * 512
+            );
+        }
+        for (id, payload) in &expected_rows {
+            let row = reopened
+                .get("rows", EntityId::new(*id))
+                .expect("recovered neighbor");
+            assert_eq!(
+                row.data.as_row().expect("table row").columns,
+                [Value::text(payload.clone())],
+                "row {id} must survive recovery"
+            );
+        }
+        if wal_only && std::env::var_os("REDD_TEST_CHECKPOINT_PARENT_FAILURE").is_some() {
+            let tree = reopened
+                .btree_indices
+                .read()
+                .get("rows")
+                .cloned()
+                .expect("recovered tree");
+            let mut missing = Vec::new();
+            for (id, payload) in &expected_rows {
+                let Some(bytes) = tree.get(&id.to_be_bytes()).expect("tree lookup") else {
+                    missing.push(*id);
+                    continue;
+                };
+                let (entity, _) =
+                    UnifiedStore::deserialize_entity_record(&bytes, reopened.format_version())
+                        .expect("decode tree row");
+                assert_eq!(
+                    entity.data.as_row().expect("table row").columns,
+                    [Value::text(payload.clone())],
+                    "tree row {id}"
+                );
+            }
+            eprintln!(
+                "recovered tree point-lookups missing {} of {} rows: {missing:?}",
+                missing.len(),
+                expected_rows.len()
+            );
+            assert!(
+                missing.is_empty(),
+                "all recovered rows must remain reachable through the tree"
+            );
+        }
+        if metadata_mode {
+            let persisted = reopened
+                .get_metadata("rows", EntityId::new(1))
+                .and_then(|metadata| metadata.get("probe").cloned());
+            eprintln!(
+                "metadata update persisted: {}, WAL-only: {wal_only}",
+                persisted.is_some()
+            );
+            if wal_only {
+                assert_eq!(
+                    persisted,
+                    Some(MetadataValue::String(text(999, replacement_len))),
+                    "WAL replay must recover the committed metadata"
+                );
+            } else {
+                assert!(
+                    persisted.is_none(),
+                    "failed metadata update must not persist"
+                );
+            }
+            return;
+        }
+        let recovered = reopened
+            .get("rows", EntityId::new(1))
+            .expect("recovered row");
+        let actual = &recovered.data.as_row().expect("table row").columns;
+        eprintln!(
+            "failed paged upsert recovered original: {}",
+            *actual == [Value::text("old")]
+        );
+        assert_eq!(
+            *actual,
+            [Value::text("old")],
+            "failed update must not overwrite the committed row"
+        );
+    }
+
+    #[test]
     fn retired_tree_pages_remain_pinned_by_a_cursor() {
         let directory = tempfile::tempdir().expect("temporary store");
         let store = UnifiedStore::open(&directory.path().join("data.rdb")).expect("paged store");

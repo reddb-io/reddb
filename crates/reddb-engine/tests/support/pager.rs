@@ -14,6 +14,23 @@ mod orchestration_restart;
 #[path = "btree.rs"]
 mod btree;
 
+pub fn btree_persisted_round_trip_for_targeted_test() {
+    btree::btree_persisted_round_trip();
+}
+
+pub fn btree_growing_upsert_success_for_targeted_test() {
+    btree::btree_growing_upsert_success_round_trip();
+}
+
+pub fn btree_growing_faults_for_targeted_test() {
+    btree::btree_growing_upsert_never_hides_delete_failure();
+    btree::btree_growing_split_preserves_preimage_when_existing_parent_fails();
+}
+
+pub fn btree_bulk_boundaries_for_targeted_test() {
+    btree::btree_bulk_insert_preserves_leaf_boundaries();
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
     Write(u64, usize),
@@ -30,6 +47,8 @@ pub(crate) struct MemoryFile {
     pub(crate) fail_prefix: Option<usize>,
     pub(crate) fail_write_range: Option<std::ops::Range<u64>>,
     pub(crate) failed_write_offset: Option<u64>,
+    pub(crate) fail_read_range: Option<std::ops::Range<u64>>,
+    pub(crate) failed_read_offset: Option<u64>,
     pub(crate) fail_len: Cell<bool>,
 }
 
@@ -101,6 +120,15 @@ impl VfsFile for MemoryFile {
     }
 
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self
+            .fail_read_range
+            .as_ref()
+            .is_some_and(|range| range.contains(&self.position))
+        {
+            self.fail_read_range = None;
+            self.failed_read_offset = Some(self.position);
+            return Err(io::Error::other("injected backing-file read failure"));
+        }
         let start = usize::try_from(self.position).map_err(|_| io::ErrorKind::InvalidInput)?;
         let bytes = self.bytes.borrow();
         let count = bytes.len().saturating_sub(start).min(buffer.len()).min(31);
@@ -241,6 +269,120 @@ pub fn pager_failure_boundaries() {
             assert_eq!(*reopened.bytes.borrow(), before);
         }
     }
+}
+
+pub fn pager_two_page_frame_recovery_is_atomic() {
+    fn fixture(id: u32, value: &[u8]) -> (u32, Page) {
+        let mut page = Page::new(PageType::BTreeLeaf, id);
+        page.insert_cell(b"key", value).expect("fixture value fits");
+        page.update_checksum();
+        (id, page)
+    }
+    let ids = [restart::PAGE_ID, restart::PAGE_ID + 1];
+    let mut initial = MemoryFile::default();
+    restart::create(&mut initial).expect("create initial fixture");
+    pager_io::write_pages(&mut initial, &ids.map(|id| fixture(id, b"before")), true)
+        .expect("persist both original pages");
+    let baseline = initial.durable.into_inner();
+    let after = ids.map(|id| fixture(id, b"after"));
+    let mut successful = MemoryFile::from_bytes(baseline.clone());
+    pager_io::write_pages(&mut successful, &after, true).expect("count write boundaries");
+    let count = successful.operations.borrow().len();
+    for fail_at in 1..=count {
+        for retain_pending in [false, true] {
+            let mut interrupted = MemoryFile::from_bytes(baseline.clone());
+            interrupted.fail_at = Some(fail_at);
+            assert!(pager_io::write_pages(&mut interrupted, &after, true).is_err());
+            let image = if retain_pending {
+                interrupted.bytes.into_inner()
+            } else {
+                interrupted.durable.into_inner()
+            };
+            let mut reopened = MemoryFile::from_bytes(image);
+            pager_io::recover_from_dwb(&mut reopened).expect("recover frame");
+            let values = ids.map(|id| {
+                pager_io::read_page(&mut reopened, id, true)
+                    .expect("valid page")
+                    .read_cell(0)
+                    .expect("cell")
+                    .1
+                    .to_vec()
+            });
+            assert_eq!(values[0], values[1], "one frame must recover both pages to the same generation: boundary {fail_at}, retain_pending={retain_pending}");
+            assert!(values[0] == b"before" || values[0] == b"after");
+            let recovered = reopened.bytes.borrow().clone();
+            pager_io::recover_from_dwb(&mut reopened).expect("repeat recovery");
+            assert_eq!(
+                *reopened.bytes.borrow(),
+                recovered,
+                "recovery must be idempotent"
+            );
+        }
+    }
+    assert!(
+        matches!(successful.operations.borrow()[0], Operation::Write(offset, _) if offset == pager_io::dwb_zone_offset())
+    );
+    assert_eq!(successful.operations.borrow()[1], Operation::Sync);
+    assert!(
+        matches!(successful.operations.borrow()[2], Operation::Write(offset, _) if offset == u64::from(ids[0]) * PAGE_SIZE as u64)
+    );
+    let mut failed_home = MemoryFile::from_bytes(baseline);
+    failed_home.fail_at = Some(3);
+    assert!(pager_io::write_pages(&mut failed_home, &after, true).is_err());
+    let mut reopened = MemoryFile::from_bytes(failed_home.durable.into_inner());
+    pager_io::recover_from_dwb(&mut reopened)
+        .expect("recover synced frame after failed home write");
+    for id in ids {
+        let page = pager_io::read_page(&mut reopened, id, true).expect("recovered page");
+        assert_eq!(page.read_cell(0).expect("cell").1, b"after");
+    }
+    eprintln!("failed home write after frame sync recovers both new pages");
+    eprintln!("two-page DWB frame: {count} injected boundaries, both durable-only and retained-pending images");
+}
+
+pub fn pager_multiple_frames_are_not_one_atomic_batch() {
+    fn fixture(id: u32, value: &[u8]) -> (u32, Page) {
+        let mut page = Page::new(PageType::BTreeLeaf, id);
+        page.insert_cell(b"key", value).expect("fixture value fits");
+        page.update_checksum();
+        (id, page)
+    }
+    let count = pager_io::DWB_MAX_PAGES_PER_FRAME + 1;
+    let ids: Vec<u32> = (0..count)
+        .map(|index| restart::PAGE_ID + u32::try_from(index).expect("bounded fixture ID"))
+        .collect();
+    let mut initial = MemoryFile::default();
+    restart::create(&mut initial).expect("create fixture");
+    let before: Vec<_> = ids.iter().map(|id| fixture(*id, b"before")).collect();
+    pager_io::write_pages(&mut initial, &before, true).expect("seed baseline");
+    let baseline = initial.durable.into_inner();
+    let after: Vec<_> = ids.iter().map(|id| fixture(*id, b"after")).collect();
+    let mut successful = MemoryFile::from_bytes(baseline.clone());
+    pager_io::write_pages(&mut successful, &after, true).expect("observe frame boundaries");
+    let second_frame_write = successful
+        .operations
+        .borrow()
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| matches!(op, Operation::Write(offset, len) if *offset == pager_io::dwb_zone_offset() && *len > PAGE_SIZE))
+        .nth(1)
+        .expect("second staged frame")
+        .0 + 1;
+    let mut interrupted = MemoryFile::from_bytes(baseline);
+    interrupted.fail_at = Some(second_frame_write);
+    interrupted.fail_prefix = Some(0);
+    assert!(pager_io::write_pages(&mut interrupted, &after, true).is_err());
+    let mut reopened = MemoryFile::from_bytes(interrupted.durable.into_inner());
+    pager_io::recover_from_dwb(&mut reopened).expect("recover first durable frame");
+    let first = pager_io::read_page(&mut reopened, ids[0], true).expect("first page");
+    let last =
+        pager_io::read_page(&mut reopened, *ids.last().expect("last id"), true).expect("last page");
+    assert_eq!(first.read_cell(0).expect("first cell").1, b"after");
+    assert_eq!(last.read_cell(0).expect("last cell").1, b"before");
+    eprintln!(
+        "DWB frame capacity={}, interrupted batch pages={count}: first frame new, last page old",
+        pager_io::DWB_MAX_PAGES_PER_FRAME
+    );
 }
 
 pub fn pager_frame_bounds_and_read_errors() {
@@ -786,7 +928,11 @@ pub fn pager_orchestration_allocation_fence() {
 #[path = "pager_eviction.rs"]
 mod eviction;
 
-pub const CASES: [(&str, fn()); 20] = [
+pub const CASES: [(&str, fn()); 23] = [
+    (
+        "btree_parent_read_failure_cannot_corrupt_later_update",
+        btree::btree_parent_read_failure_cannot_corrupt_later_update,
+    ),
     (
         "pager_eviction_batch_stays_within_one_frame",
         eviction::pager_eviction_batch_stays_within_one_frame,
@@ -814,6 +960,14 @@ pub const CASES: [(&str, fn()); 20] = [
     (
         "btree_failed_delete_keeps_referenced_overflow_owned",
         btree::btree_failed_delete_keeps_referenced_overflow_owned,
+    ),
+    (
+        "btree_growing_split_preserves_preimage_when_existing_parent_fails",
+        btree::btree_growing_split_preserves_preimage_when_existing_parent_fails,
+    ),
+    (
+        "btree_growing_upsert_never_hides_delete_failure",
+        btree::btree_growing_upsert_never_hides_delete_failure,
     ),
     (
         "btree_bounds_and_corruption",
