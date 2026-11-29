@@ -632,6 +632,73 @@ mod tests {
         );
     }
 
+    /// On a table too large to copy in a delta's time the same statement does
+    /// take its deltas between chunks: leaving it to the next checkpoint held
+    /// every writer for 8.3 seconds while 172,800 rows were copied.
+    #[test]
+    fn a_statement_on_a_table_too_large_to_copy_checkpoints_between_its_chunks() {
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("wide.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)")
+            .unwrap();
+        let rows = 2 * MAINTENANCE_PACED_FROM_ROWS as usize + 500;
+        for start in (0..rows).step_by(500) {
+            let values = (start..(start + 500).min(rows))
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO wide (id, grp) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+        let checkpoints = || {
+            runtime
+                .inner
+                .checkpoint_projection_stats
+                .snapshot(0)
+                .checkpoints_completed
+        };
+        let before = checkpoints();
+        // More rows than one delta takes: an update journals two versions a row.
+        let changed = runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 7000")
+            .unwrap()
+            .affected_rows;
+        assert_eq!(changed, 7_000);
+        assert!(
+            checkpoints() - before >= 1,
+            "the statement took no checkpoint between its chunks"
+        );
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("wide:"))
+            .collect();
+        assert!(
+            copied.is_empty(),
+            "the statement copied the table: {copied:?}"
+        );
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM wide WHERE grp = 1")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            "7000"
+        );
+    }
+
     const CRASH_CHILD: &str = "REDDB_CRASH_BEFORE_CHECKPOINT_PATH";
     const CRASH_TEST: &str = "runtime::mvcc_maintenance::tests::the_first_checkpoint_after_a_crash_writes_the_replayed_rows_not_the_table";
 

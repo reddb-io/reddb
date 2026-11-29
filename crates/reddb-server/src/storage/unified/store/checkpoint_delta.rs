@@ -82,6 +82,13 @@ const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_se
 /// delta, so that a statement of a few thousand rows still fits behind it.
 pub(crate) const DELTA_CHECKPOINT_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+/// A collection up to this size is copied by a checkpoint in two or three
+/// seconds (30 to 50 microseconds a row): about what its deltas would hold
+/// writers for, and one stretch instead of several.
+const SHORT_COPY_ROWS: u64 = 2 * MAINTENANCE_PACED_FROM_ROWS;
+/// Rows a checkpoint copies in the time a delta takes to write one updated
+/// row, both versions: about 0.3 milliseconds. Rounded up, towards the copy.
+const COPIED_ROWS_PER_UPDATED_ROW: u64 = 12;
 /// How often a statement looks for such a collection.
 const DELTA_SAMPLE_MS: u64 = 5;
 /// WAL references always kept, whatever the page cache: those of one full
@@ -237,6 +244,33 @@ impl UnifiedStore {
                     && manager.backing_is_free()
             })
             .map(|(name, _)| name)
+    }
+
+    /// Whether a statement about to change `rows` rows of `collection` in
+    /// chunks should let a checkpoint by volume come between them.
+    ///
+    /// A statement that changes more rows than a delta takes leaves the next
+    /// checkpoint to copy the whole collection. Deltas taken between its
+    /// chunks avoid that, at the price of the statement, and every other
+    /// writer, waiting through each of them: an UPDATE of 24,000 rows of a
+    /// 60,000-row table took 24 seconds that way instead of 10.6, and the copy
+    /// it avoided takes three. So they are taken only where the copy is the
+    /// worse deal: a collection too large to copy in a delta's time, or one so
+    /// much larger than the statement that the deltas cost less than the copy.
+    /// An UPDATE of 12,800 rows of a 160,000-row table takes 7.9 seconds with
+    /// them instead of 4.2, and saves a checkpoint that held every writer for
+    /// 5.6 while it copied the table.
+    pub(crate) fn chunks_checkpoint_by_volume(&self, collection: &str, rows: usize) -> bool {
+        if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
+            return false;
+        }
+        let Some(manager) = self.get_collection(collection) else {
+            return false;
+        };
+        let stored = manager.count() as u64;
+        stored > SHORT_COPY_ROWS
+            || (stored > MAINTENANCE_PACED_FROM_ROWS
+                && (rows as u64).saturating_mul(COPIED_ROWS_PER_UPDATED_ROW) <= stored)
     }
 
     /// Whether to ask for the first publication of a large collection with
