@@ -133,19 +133,15 @@ impl UnifiedStore {
                     );
                     run.push(&candidate);
                     if run.bytes() >= run_bytes {
-                        run.load(&keys)?;
+                        run.spill(pager)?;
                     }
                 }
             }
             if indexed {
-                run.load(&keys)?;
-            }
-            let keys = if indexed {
-                keys
+                run.finish(self, pager, &keys)?;
             } else {
-                self.retire_btree(keys);
-                Self::new_derived_btree(pager)?
-            };
+                run.discard(self);
+            }
             next.insert(
                 name.clone(),
                 PublishedKeyIndex {

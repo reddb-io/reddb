@@ -806,6 +806,14 @@ impl<P: PageStore> BTree<P> {
         Ok(false)
     }
 
+    /// Create a cursor at the first entry of a tree that nothing writes while
+    /// the cursor lives, such as a sorted run about to be merged. It keeps the
+    /// leaf it is on; a cursor from [`Self::cursor_first`] reads its leaf
+    /// again, and proves it again, for every entry.
+    pub fn cursor_first_frozen(&self) -> BTreeResult<BTreeCursor<P>> {
+        Ok(self.cursor_first()?.with_immutable_leaves())
+    }
+
     /// Create a cursor starting at the first entry
     pub fn cursor_first(&self) -> BTreeResult<BTreeCursor<P>> {
         let root_id = self.root_page_id();
