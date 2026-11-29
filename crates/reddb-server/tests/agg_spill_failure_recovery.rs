@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use reddb_server::storage::query::executors::agg_spill::{
-    CountState, Mergeable, SpillCodec, SpillError, SpilledHashAgg,
+    CountState, Mergeable, SpillCodec, SpillError, SpilledHashAgg, SumState,
 };
 
 fn batches(limit: usize) -> (tempfile::TempDir, SpilledHashAgg<u64, CountState>) {
@@ -272,6 +272,24 @@ fn partition_drain_releases_files_when_merge_exceeds_its_limit() {
         result,
         Err(SpillError::PartitionTooLarge { limit: 1 })
     ));
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
+fn partition_drain_preserves_the_float_fold_order() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
+    for value in [-1e16_f64, 1.0] {
+        aggregation
+            .accumulate(7_u64, SumState(value))
+            .expect("partial sum");
+        aggregation.spill_partition().expect("write batch");
+    }
+    aggregation
+        .accumulate(7, SumState(1e16))
+        .expect("residual sum");
+    let groups = aggregation.drain().expect("merge partial sums");
+    assert_eq!(groups[&7].0, 1.0, "residual, first batch, second batch");
     assert_no_owned_files(directory.path());
 }
 
