@@ -962,6 +962,108 @@ mod tests {
         check(&runtime, &model, "after a restart");
     }
 
+    fn deferral_runtime(directory: &tempfile::TempDir) -> RedDBRuntime {
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("deferral.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        for query in [
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)",
+            "CREATE INDEX wide_grp ON wide (grp)",
+        ] {
+            runtime.execute_query(query).unwrap();
+        }
+        for start in (0..6_000).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, {})", id % 5))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO wide (id, grp) VALUES {values}"))
+                .unwrap();
+        }
+        runtime
+    }
+
+    /// The rows of group `grp` by a walk of the table, by its index, and the
+    /// group of row `id` by its key.
+    fn groups_by_walk_index_and_key(
+        runtime: &RedDBRuntime,
+        grp: i64,
+        id: i64,
+    ) -> (usize, usize, Option<String>) {
+        let walked = runtime
+            .execute_query("SELECT id, grp FROM wide")
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .filter(|record| {
+                record.get("grp").map(|value| value.display_string()) == Some(grp.to_string())
+            })
+            .count();
+        let indexed = runtime
+            .execute_query(&format!("SELECT id FROM wide WHERE grp = {grp}"))
+            .unwrap()
+            .result
+            .records
+            .len();
+        let by_key = runtime
+            .execute_query(&format!("SELECT grp FROM wide WHERE id = {id}"))
+            .unwrap()
+            .result
+            .records
+            .first()
+            .and_then(|record| record.get("grp").map(|value| value.display_string()));
+        (walked, indexed, by_key)
+    }
+
+    #[test]
+    fn a_table_whose_first_checkpoint_meets_an_open_transaction_keeps_its_indexes() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = deferral_runtime(&directory);
+        // The table's first checkpoints run while a transaction has rows of
+        // it open: it gets no base until they are published. Its 800
+        // deferred versions are few enough for the checkpoint to list them.
+        set_current_connection_id(81);
+        runtime.execute_query("BEGIN").unwrap();
+        runtime
+            .execute_query("UPDATE wide SET grp = 7 WHERE id < 400")
+            .unwrap();
+        set_current_connection_id(82);
+        runtime.checkpoint().unwrap();
+        runtime
+            .execute_query("UPDATE wide SET grp = 3 WHERE id = 5000")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        set_current_connection_id(81);
+        runtime.execute_query("COMMIT").unwrap();
+        set_current_connection_id(82);
+        assert_eq!(
+            groups_by_walk_index_and_key(&runtime, 7, 10),
+            (400, 400, Some("7".to_string())),
+            "committed, before the checkpoint"
+        );
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            groups_by_walk_index_and_key(&runtime, 7, 10),
+            (400, 400, Some("7".to_string())),
+            "after the checkpoint that publishes them"
+        );
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            groups_by_walk_index_and_key(&runtime, 3, 5000),
+            // 1,200 rows of group 3, less the 80 the transaction moved to 7,
+            // and row 5000.
+            (1121, 1121, Some("3".to_string())),
+            "the other connection's rows"
+        );
+    }
+
     #[test]
     fn a_checkpoint_waits_for_a_scan_before_it_holds_writers() {
         use crate::storage::unified::store::{
