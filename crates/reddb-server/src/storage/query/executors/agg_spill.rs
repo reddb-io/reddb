@@ -458,9 +458,9 @@ where
         } else {
             self.mem_limit_bytes
         };
-        // A caller collecting the entire map still gets the legacy per-file
-        // allowance. A partition visitor holds one merge map, so its allowance
-        // covers that partition across all input files.
+        // Collecting the entire map keeps the legacy per-file allowance. A
+        // partition visitor bounds its merge map by group count and budgets
+        // each input range independently, since decoding can allocate scratch.
         let partitioned = groups_max.is_some();
         let groups_max = groups_max.unwrap_or(usize::MAX);
         let mut batch_budgets = Vec::new();
@@ -476,11 +476,11 @@ where
                 }));
             }
             let mut groups = HashMap::<K, S>::from_iter(residual);
-            let mut partition_budget = SpillDecodeBudget::new(decode_limit);
             for (batch_index, batch) in self.spilled_batches.iter().enumerate() {
+                let mut range_budget = SpillDecodeBudget::new(decode_limit);
                 let budget = batch_budgets
                     .get_mut(batch_index)
-                    .unwrap_or(&mut partition_budget);
+                    .unwrap_or(&mut range_budget);
                 let size = if partitioned {
                     batch.partitions[index].bytes
                 } else {

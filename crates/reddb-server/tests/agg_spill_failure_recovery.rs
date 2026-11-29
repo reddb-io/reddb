@@ -331,6 +331,37 @@ fn partition_drain_admits_a_batch_larger_than_its_decoded_window() {
 }
 
 #[test]
+fn partition_drain_budgets_decoding_per_input_range() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 48, 1);
+    let fail = Arc::new(AtomicBool::new(false));
+    for value in [5, 6] {
+        aggregation
+            .accumulate(
+                7_u64,
+                FlakyState {
+                    value,
+                    fail: Arc::clone(&fail),
+                },
+            )
+            .expect("partial state");
+        aggregation.spill_partition().expect("write batch");
+    }
+    aggregation
+        .try_drain_partitions(
+            1,
+            |groups| {
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[&7].value, 11);
+                Ok(())
+            },
+            std::convert::identity,
+        )
+        .expect("each range fits the decode budget, and their key merges in place");
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
 fn decoders_accept_short_reads_and_interrupted_reads_without_losing_records() {
     struct ShortReader<'a> {
         bytes: &'a [u8],
