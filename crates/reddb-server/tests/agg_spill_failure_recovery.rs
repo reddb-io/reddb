@@ -294,6 +294,43 @@ fn partition_drain_preserves_the_float_fold_order() {
 }
 
 #[test]
+fn partition_drain_admits_a_batch_larger_than_its_decoded_window() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 3000, 1);
+    let fail = Arc::new(AtomicBool::new(false));
+    for key in 0_u64..128 {
+        aggregation
+            .accumulate(
+                key,
+                FlakyState {
+                    value: key,
+                    fail: Arc::clone(&fail),
+                },
+            )
+            .expect("partial state");
+    }
+    // The file encodes 2048 bytes, and decoding all at once charges 4096.
+    aggregation.spill_partition().expect("write batch");
+    assert_eq!(aggregation.total_spilled_bytes, 2048);
+    let mut count = 0;
+    aggregation
+        .try_drain_partitions(
+            128,
+            |groups| {
+                count += groups.len();
+                for (key, state) in groups {
+                    assert_eq!(key, state.value);
+                }
+                Ok(())
+            },
+            std::convert::identity,
+        )
+        .expect("the budget covers each decoded partition");
+    assert_eq!(count, 128);
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
 fn decoders_accept_short_reads_and_interrupted_reads_without_losing_records() {
     struct ShortReader<'a> {
         bytes: &'a [u8],

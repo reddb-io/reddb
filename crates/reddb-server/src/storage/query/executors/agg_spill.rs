@@ -416,8 +416,8 @@ where
             return Ok(self.table);
         }
         let mut groups = HashMap::new();
-        self.try_drain_partitions(
-            usize::MAX,
+        self.drain_partitions(
+            None,
             |partition| {
                 groups.extend(partition);
                 Ok(())
@@ -433,6 +433,15 @@ where
     pub fn try_drain_partitions<E>(
         self,
         groups_max: usize,
+        visit: impl FnMut(HashMap<K, S>) -> Result<(), E>,
+        spill_error: impl Fn(SpillError) -> E,
+    ) -> Result<(), E> {
+        self.drain_partitions(Some(groups_max), visit, spill_error)
+    }
+
+    fn drain_partitions<E>(
+        self,
+        groups_max: Option<usize>,
         mut visit: impl FnMut(HashMap<K, S>) -> Result<(), E>,
         spill_error: impl Fn(SpillError) -> E,
     ) -> Result<(), E> {
@@ -449,12 +458,17 @@ where
         } else {
             self.mem_limit_bytes
         };
-        // Every range of a file still shares its original per-batch decode allowance.
-        let mut budgets: Vec<_> = self
-            .spilled_batches
-            .iter()
-            .map(|_| SpillDecodeBudget::new(decode_limit))
-            .collect();
+        // A caller collecting the entire map still gets the legacy per-file
+        // allowance. A partition visitor holds one merge map, so its allowance
+        // covers that partition across all input files.
+        let partitioned = groups_max.is_some();
+        let groups_max = groups_max.unwrap_or(usize::MAX);
+        let mut batch_budgets = Vec::new();
+        if !partitioned {
+            batch_budgets.resize_with(self.spilled_batches.len(), || {
+                SpillDecodeBudget::new(decode_limit)
+            });
+        }
         for (index, residual) in residual.into_iter().enumerate() {
             if residual.len() > groups_max {
                 return Err(spill_error(SpillError::PartitionTooLarge {
@@ -462,16 +476,25 @@ where
                 }));
             }
             let mut groups = HashMap::<K, S>::from_iter(residual);
-            for (batch, budget) in self.spilled_batches.iter().zip(&mut budgets) {
-                Self::merge_range(
-                    batch,
-                    index,
-                    self.mem_limit_bytes,
-                    groups_max,
-                    budget,
-                    &mut groups,
-                )
-                .map_err(&spill_error)?;
+            let mut partition_budget = SpillDecodeBudget::new(decode_limit);
+            for (batch_index, batch) in self.spilled_batches.iter().enumerate() {
+                let budget = batch_budgets
+                    .get_mut(batch_index)
+                    .unwrap_or(&mut partition_budget);
+                let size = if partitioned {
+                    batch.partitions[index].bytes
+                } else {
+                    batch.bytes
+                };
+                let size = usize::try_from(size).unwrap_or(usize::MAX);
+                if self.mem_limit_bytes > 0 && size > self.mem_limit_bytes {
+                    return Err(spill_error(SpillError::BatchTooLarge {
+                        size,
+                        limit: self.mem_limit_bytes,
+                    }));
+                }
+                Self::merge_range(batch, index, groups_max, budget, &mut groups)
+                    .map_err(&spill_error)?;
             }
             if !groups.is_empty() {
                 visit(groups)?;
@@ -483,7 +506,6 @@ where
     fn merge_range(
         batch: &SpillBatch,
         index: usize,
-        mem_limit_bytes: usize,
         groups_max: usize,
         budget: &mut SpillDecodeBudget,
         groups: &mut HashMap<K, S>,
@@ -496,13 +518,6 @@ where
         }
         let mut file = File::open(&batch.path)?;
         let file_bytes = file.metadata()?.len();
-        let size = usize::try_from(file_bytes).unwrap_or(usize::MAX);
-        if mem_limit_bytes > 0 && size > mem_limit_bytes {
-            return Err(SpillError::BatchTooLarge {
-                size,
-                limit: mem_limit_bytes,
-            });
-        }
         if file_bytes != batch.bytes {
             return Err(SpillError::Codec(
                 "spill batch length changed after publication".into(),
