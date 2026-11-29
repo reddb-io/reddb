@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.43.12
+
+### Patch Changes
+
+- [#3028](https://github.com/reddb-io/reddb/pull/3028) [`617b19a`](https://github.com/reddb-io/reddb/commit/617b19a0c5ccd35cc34badfed008d9924a293909) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A multi-row INSERT into a table that gained a column through ALTER TABLE ADD COLUMN keeps that column's values; they were stored as NULL. A GROUP BY puts rows that lack a grouped column (such as rows written before the column was added) in the NULL group instead of leaving them out.
+
 ## 1.43.11
 
 ### Patch Changes
