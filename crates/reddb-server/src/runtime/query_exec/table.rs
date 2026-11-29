@@ -106,7 +106,7 @@ fn optional_compiled_entity_filter_matches(
 /// Batch visitors may visit growing rows before sealed rows, so restore the
 /// index's order explicitly. A finite window uses ordered single-ID visits to
 /// avoid copying or evaluating candidates beyond the accepted prefix.
-fn indexed_table_records(
+pub(super) fn indexed_table_records(
     db: &RedDB,
     table: &str,
     entity_ids: &[EntityId],

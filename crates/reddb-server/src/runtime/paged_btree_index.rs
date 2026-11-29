@@ -425,6 +425,48 @@ impl Range {
         ))
     }
 
+    /// The part of this one-column range that `other`, a range over the same
+    /// column, also admits. Bounds of another family, and bounds that admit
+    /// nothing together, leave this range as it is: the complete filter is
+    /// applied to every candidate either way.
+    fn narrowed_by(mut self, other: Self) -> Self {
+        if self.families[0].family != other.families[0].family {
+            return self;
+        }
+        // Of two lower bounds the later one admits less, and at the same key
+        // the one that excludes it; upper bounds mirror that.
+        let lower_rank = |bound: &std::ops::Bound<Vec<u8>>| match bound {
+            Unbounded => None,
+            Included(key) => Some((key.clone(), false)),
+            Excluded(key) => Some((key.clone(), true)),
+        };
+        let upper_rank = |bound: &std::ops::Bound<Vec<u8>>| match bound {
+            Unbounded => None,
+            Included(key) => Some((key.clone(), true)),
+            Excluded(key) => Some((key.clone(), false)),
+        };
+        let lower = match (lower_rank(&self.lower), lower_rank(&other.lower)) {
+            (Some(mine), Some(theirs)) if theirs > mine => other.lower,
+            (None, Some(_)) => other.lower,
+            _ => self.lower.clone(),
+        };
+        let upper = match (upper_rank(&self.upper), upper_rank(&other.upper)) {
+            (Some(mine), Some(theirs)) if theirs < mine => other.upper,
+            (None, Some(_)) => other.upper,
+            _ => self.upper.clone(),
+        };
+        let admits_a_key = match (&lower, &upper) {
+            (Included(low), Included(high)) => low <= high,
+            (Included(low) | Excluded(low), Included(high) | Excluded(high)) => low < high,
+            _ => true,
+        };
+        if admits_a_key {
+            self.lower = lower;
+            self.upper = upper;
+        }
+        self
+    }
+
     fn for_index(columns: &[String], filter: &Filter) -> Option<Self> {
         if columns.is_empty() {
             return None;
@@ -457,11 +499,16 @@ impl Range {
             exact_columns += 1;
         }
 
+        // `c >= x AND c < y` are two conditions on the range column: the
+        // rows of interest lie in both.
         let trailing_range = columns.get(exact_columns).and_then(|range_column| {
-            leaves.iter().find_map(|filter| {
-                let (column, range) = Self::from_filter(filter)?;
-                (column == range_column).then_some(range)
-            })
+            leaves
+                .iter()
+                .filter_map(|filter| {
+                    let (column, range) = Self::from_filter(filter)?;
+                    (column == range_column).then_some(range)
+                })
+                .reduce(Self::narrowed_by)
         });
         if let Some(mut range) = trailing_range {
             let family = range.families[0].family;
@@ -2188,6 +2235,76 @@ mod tests {
             Value::Null,
             Value::text("2026-11-06T00:00:00Z"),
         ])));
+    }
+
+    #[test]
+    fn two_conditions_on_the_range_column_bound_it_on_both_sides() {
+        use reddb_rql::ast::{CompareOp, FieldRef, Filter};
+
+        let compare = |column: &str, op: CompareOp, value: &str| Filter::Compare {
+            field: FieldRef::column("usage_ratings", column),
+            op,
+            value: Value::text(value),
+        };
+        let within = |from: Filter, to: Filter| {
+            Filter::And(
+                Box::new(compare("environment", CompareOp::Eq, "stg")),
+                Box::new(Filter::And(
+                    Box::new(compare("organization_id", CompareOp::Eq, "org-main")),
+                    Box::new(Filter::And(Box::new(from), Box::new(to))),
+                )),
+            )
+        };
+        let columns = [
+            "environment".to_string(),
+            "organization_id".to_string(),
+            "occurred_at".to_string(),
+        ];
+        let key = |occurred_at: &str| {
+            ["stg", "org-main", occurred_at]
+                .iter()
+                .flat_map(|value| encode_bound(&Value::text(*value)).expect("ordered value"))
+                .collect::<Vec<_>>()
+        };
+
+        let day = Range::for_index(
+            &columns,
+            &within(
+                compare("occurred_at", CompareOp::Ge, "2026-11-20"),
+                compare("occurred_at", CompareOp::Lt, "2026-11-21"),
+            ),
+        )
+        .expect("prefix and both bounds");
+        assert!(day.contains(&key("2026-11-20")));
+        assert!(day.contains(&key("2026-11-20T23:59:59Z")));
+        assert!(!day.contains(&key("2026-11-19T23:59:59Z")));
+        assert!(!day.contains(&key("2026-11-21")));
+        assert!(!day.contains(&key("2026-11-22")));
+        // The same bounds in the other order.
+        let day = Range::for_index(
+            &columns,
+            &within(
+                compare("occurred_at", CompareOp::Lt, "2026-11-21"),
+                compare("occurred_at", CompareOp::Ge, "2026-11-20"),
+            ),
+        )
+        .expect("prefix and both bounds");
+        assert!(day.contains(&key("2026-11-20")));
+        assert!(!day.contains(&key("2026-11-19")));
+        assert!(!day.contains(&key("2026-11-21")));
+
+        // Bounds that admit nothing together still leave a range that can be
+        // walked: the first condition's.
+        let nothing = Range::for_index(
+            &columns,
+            &within(
+                compare("occurred_at", CompareOp::Ge, "2026-11-21"),
+                compare("occurred_at", CompareOp::Lt, "2026-11-20"),
+            ),
+        )
+        .expect("prefix and one bound");
+        assert!(nothing.contains(&key("2026-11-22")));
+        assert!(!nothing.contains(&key("2026-11-19")));
     }
 
     #[test]

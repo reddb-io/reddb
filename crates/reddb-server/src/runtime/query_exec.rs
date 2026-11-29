@@ -166,7 +166,7 @@ fn execute_runtime_table_query_materialized(
         || !effective_group_by.is_empty()
         || effective_having.is_some()
     {
-        return execute_aggregate_query(db, query);
+        return execute_aggregate_query(db, query, index_store);
     }
 
     // ── FAST ENTITY-ID PATH: O(1) lookup for WHERE _entity_id = N ──

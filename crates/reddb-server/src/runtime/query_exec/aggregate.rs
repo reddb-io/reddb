@@ -41,6 +41,7 @@ use reddb_rql::sql_lowering::{
 use reddb_types::Value;
 
 use super::TableQuery;
+use crate::runtime::index_store::IndexStore;
 
 struct NativeAggregateShapeHost;
 impl AggregateShapeHost for NativeAggregateShapeHost {
@@ -167,11 +168,141 @@ mod query_temp_dir_tests {
     }
 }
 
+/// The rows an index names for an aggregate's filter, and what proves after
+/// the read that no change of the table ran beside it.
+struct IndexedAggregateRows<'a> {
+    index_store: &'a IndexStore,
+    ids: crate::storage::unified::hash_index::HashCandidates,
+    generation: u64,
+}
+
+/// A filter an indexed read may evaluate twice: once over the candidates and,
+/// when a writer raced that read, again over the collection.
+fn aggregate_filter_can_repeat(filter: &Filter) -> bool {
+    match filter {
+        Filter::Compare { .. }
+        | Filter::In { .. }
+        | Filter::Between { .. }
+        | Filter::IsNull(_)
+        | Filter::IsNotNull(_) => true,
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            aggregate_filter_can_repeat(left) && aggregate_filter_can_repeat(right)
+        }
+        Filter::Not(inner) => aggregate_filter_can_repeat(inner),
+        _ => false,
+    }
+}
+
+/// The candidates of an aggregate whose filter an index bounds to a small
+/// part of the table, under the guard a DML target read uses. `None` leaves
+/// the aggregate to walk the collection, as it always did.
+fn indexed_aggregate_rows<'a>(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &'a IndexStore,
+) -> RedDBResult<Option<IndexedAggregateRows<'a>>> {
+    use reddb_rql::ast::TableSource;
+
+    let table = query.table.as_str();
+    let Some(filter) = effective_table_filter(query) else {
+        return Ok(None);
+    };
+    let Some(manager) = db.store().get_collection(table) else {
+        return Ok(None);
+    };
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    if !matches!(query.source, None | Some(TableSource::Name(_)))
+        || query.as_of.is_some()
+        || query.expand.is_some()
+        || query.sessionize.is_some()
+        || !aggregate_filter_can_repeat(&filter)
+        || crate::runtime::function_budget::stored_function_active()
+        || snapshot.as_ref().is_some_and(|ctx| {
+            crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(ctx, table)
+        })
+        || !super::runtime_indexes_queryable(table, index_store)
+        || index_store.indexed_mutation_active_for(table)
+        || !index_store.await_insert_publications(table, snapshot.as_ref().map(|ctx| &ctx.snapshot))
+        || snapshot
+            .as_ref()
+            .is_some_and(|ctx| ctx.manager.real_writer_of_began_after(&ctx.snapshot, table))
+    {
+        return Ok(None);
+    }
+    let generation = index_store.indexed_mutation_generation_for(table);
+    let ids = match index_store.paged_btree_lookup(table, &filter)? {
+        Some(ids) => Some(ids),
+        None => match super::helpers::try_hash_eq_lookup(&filter, table, index_store)? {
+            // No row under the key answers the filter only when the literal
+            // has the column's declared type.
+            Some(ids)
+                if ids.is_empty()
+                    && !super::helpers::hash_miss_answers_filter(db, table, &filter) =>
+            {
+                None
+            }
+            Some(ids) => Some(ids),
+            None => super::try_sorted_index_lookup(&filter, table, index_store, None)?,
+        },
+    };
+    // A candidate is read on its own, which costs many times what the same
+    // row costs a walk of the collection: past a small part of the table the
+    // walk is the cheaper read.
+    Ok(ids
+        .filter(|ids| {
+            ids.len()
+                <= (manager.count() / INDEXED_AGGREGATE_SELECTIVITY).max(INDEXED_AGGREGATE_ROWS_MIN)
+        })
+        .map(|ids| IndexedAggregateRows {
+            index_store,
+            ids,
+            generation,
+        }))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Aggregates this thread answered from the rows an index named.
+    pub(crate) static INDEXED_AGGREGATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// An aggregate reads through an index at most one row in this many of the
+/// table, and never fewer than [`INDEXED_AGGREGATE_ROWS_MIN`]: the bound a
+/// range read through a paged index has.
+const INDEXED_AGGREGATE_SELECTIVITY: usize = 32;
+const INDEXED_AGGREGATE_ROWS_MIN: usize = 64;
+
 /// Execute a query with aggregate functions (COUNT, AVG, SUM, MIN, MAX, GROUP BY).
+///
+/// A filter that an index bounds is answered from the rows the index names,
+/// each one still checked against the complete filter. When a change of the
+/// table ran beside that read, what it gathered is dropped and the collection
+/// is walked instead.
 pub(crate) fn execute_aggregate_query(
     db: &RedDB,
     query: &TableQuery,
+    index_store: Option<&IndexStore>,
 ) -> RedDBResult<UnifiedResult> {
+    if let Some(index_store) = index_store {
+        if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
+            if let Some(result) = aggregate_rows(db, query, Some(indexed))? {
+                #[cfg(test)]
+                INDEXED_AGGREGATES.with(|answered| answered.set(answered.get() + 1));
+                return Ok(result);
+            }
+        }
+    }
+    aggregate_rows(db, query, None)?.ok_or_else(|| {
+        RedDBError::Internal("an aggregate over the collection has no result".to_string())
+    })
+}
+
+/// `None` only for `indexed` rows that a change of the table raced.
+fn aggregate_rows(
+    db: &RedDB,
+    query: &TableQuery,
+    indexed: Option<IndexedAggregateRows<'_>>,
+) -> RedDBResult<Option<UnifiedResult>> {
     validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
     let mut sensitivity_source = UnifiedRecord::new();
     let contract = db.collection_contract(&query.table);
@@ -256,11 +387,11 @@ pub(crate) fn execute_aggregate_query(
     // Unsupported shapes return None and fall through to the legacy
     // path below — this is a strict subset, so behaviour is identical
     // for queries it accepts.
-    if declared_schema && !sensitive_query {
+    if declared_schema && !sensitive_query && indexed.is_none() {
         if let Some(result) =
             super::aggregate_pushdown_dispatch::try_execute_pushdown_aggregate(db, query)?
         {
-            return Ok(result);
+            return Ok(Some(result));
         }
     }
 
@@ -268,9 +399,13 @@ pub(crate) fn execute_aggregate_query(
     // parallelised across segments via rayon. This is the mini-duel
     // aggregate_group shape and avoids the generic Vec<GroupKeyPart> +
     // spill-capable accumulator for low-cardinality group scans.
-    if declared_schema && !sensitive_query && !crate::runtime::function_budget::active() {
+    if declared_schema
+        && !sensitive_query
+        && indexed.is_none()
+        && !crate::runtime::function_budget::active()
+    {
         if let Some(result) = try_execute_parallel_single_col_numeric_aggs(db, query)? {
-            return Ok(result);
+            return Ok(Some(result));
         }
     }
 
@@ -434,7 +569,8 @@ pub(crate) fn execute_aggregate_query(
                     group_values: &[],
                     state: &state,
                 }),
-            );
+            )
+            .map(Some);
         }
     }
 
@@ -461,218 +597,249 @@ pub(crate) fn execute_aggregate_query(
     >::new(spill_dir.path(), WORK_MEM_BYTES, ESTIMATED_ENTRY_BYTES);
     let mut spill_err: Option<String> = None;
 
-    crate::runtime::function_budget::try_scan_result(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
-        |entity| {
-            if !db.entity_visible_at_read(table_name, entity) {
+    let consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
+        if !db.entity_visible_at_read(table_name, entity) {
+            return Ok(true);
+        }
+        // ── Lazy record materialisation ──────────────────────────────────
+        // We defer `runtime_table_record_from_entity` until we actually
+        // need it (complex filters, GROUP BY exprs or aggregate args that
+        // can't be read directly from the entity).
+        let mut record_cache: Option<UnifiedRecord> = None;
+
+        macro_rules! get_or_make_record {
+            () => {{
+                if record_cache.is_none() {
+                    record_cache = runtime_table_record_from_entity_ref(entity);
+                }
+                record_cache.as_ref()
+            }};
+        }
+
+        if !declared_schema {
+            if let Some(record) = get_or_make_record!() {
+                let mut discovered = false;
+                for column in record.column_names() {
+                    if record
+                        .get(&column)
+                        .is_some_and(|value| matches!(value, Value::Secret(_)))
+                        && sensitivity_source.get(&column).is_none()
+                    {
+                        sensitivity_source.set(&column, Value::Secret(Vec::new()));
+                        discovered = true;
+                    }
+                }
+                if discovered {
+                    sensitive_query = uses_secrets(&sensitivity_source);
+                }
+            }
+        }
+
+        if let Some(c) = compiled_filter.as_ref() {
+            let matches = c.try_evaluate(entity)?.try_resolve_with_fallback(|| {
+                let Some(record) = get_or_make_record!() else {
+                    return Ok(false);
+                };
+                effective_filter
+                    .as_ref()
+                    .map(|filter| {
+                        evaluate_runtime_filter_result_with_db(
+                            Some(db),
+                            record,
+                            filter,
+                            Some(table_name),
+                            Some(table_alias),
+                        )
+                    })
+                    .transpose()
+                    .map(|result| result.unwrap_or(false))
+            })?;
+            if !matches {
                 return Ok(true);
             }
-            // ── Lazy record materialisation ──────────────────────────────────
-            // We defer `runtime_table_record_from_entity` until we actually
-            // need it (complex filters, GROUP BY exprs or aggregate args that
-            // can't be read directly from the entity).
-            let mut record_cache: Option<UnifiedRecord> = None;
+        }
 
-            macro_rules! get_or_make_record {
-                () => {{
-                    if record_cache.is_none() {
-                        record_cache = runtime_table_record_from_entity_ref(entity);
-                    }
-                    record_cache.as_ref()
-                }};
-            }
-
-            if !declared_schema {
-                if let Some(record) = get_or_make_record!() {
-                    let mut discovered = false;
-                    for column in record.column_names() {
-                        if record
-                            .get(&column)
-                            .is_some_and(|value| matches!(value, Value::Secret(_)))
-                            && sensitivity_source.get(&column).is_none()
-                        {
-                            sensitivity_source.set(&column, Value::Secret(Vec::new()));
-                            discovered = true;
-                        }
-                    }
-                    if discovered {
-                        sensitive_query = uses_secrets(&sensitivity_source);
-                    }
-                }
-            }
-
-            if let Some(c) = compiled_filter.as_ref() {
-                let matches = c.try_evaluate(entity)?.try_resolve_with_fallback(|| {
-                    let Some(record) = get_or_make_record!() else {
-                        return Ok(false);
+        let group_values = if has_group_by {
+            if group_by_all_fast {
+                // Fast path: all GROUP BY are simple columns → read from entity.
+                let mut values = Vec::with_capacity(effective_group_by.len());
+                for (resolver_opt, expr) in group_by_kinds.iter().zip(effective_group_by) {
+                    let value = if let Some(resolver) = resolver_opt {
+                        resolver
+                            .get_value(0, entity)
+                            .map(|v| v.into_owned())
+                            .map(try_secret_runtime_input)
+                            .transpose()?
+                            .flatten()
+                    } else {
+                        None
                     };
-                    effective_filter
-                        .as_ref()
-                        .map(|filter| {
-                            evaluate_runtime_filter_result_with_db(
-                                Some(db),
-                                record,
-                                filter,
-                                Some(table_name),
-                                Some(table_alias),
-                            )
-                        })
-                        .transpose()
-                        .map(|result| result.unwrap_or(false))
-                })?;
-                if !matches {
-                    return Ok(true);
-                }
-            }
-
-            let group_values = if has_group_by {
-                if group_by_all_fast {
-                    // Fast path: all GROUP BY are simple columns → read from entity.
-                    let mut values = Vec::with_capacity(effective_group_by.len());
-                    for (resolver_opt, expr) in group_by_kinds.iter().zip(effective_group_by) {
-                        let value = if let Some(resolver) = resolver_opt {
-                            resolver
-                                .get_value(0, entity)
-                                .map(|v| v.into_owned())
-                                .map(try_secret_runtime_input)
-                                .transpose()?
-                                .flatten()
-                        } else {
-                            None
-                        };
-                        if let Some(v) = value {
-                            values.push(v);
-                        } else {
-                            // Shouldn't happen (group_by_all_fast is true) but
-                            // fall back gracefully.
-                            let Some(rec) = get_or_make_record!() else {
-                                return Ok(true);
-                            };
-                            let Some(v) = resolve_group_by_value(db, expr, rec)? else {
-                                return Ok(true);
-                            };
-                            values.push(v);
-                        }
-                    }
-                    values
-                } else {
-                    // Slow path: at least one complex GROUP BY expr.
-                    let Some(rec) = get_or_make_record!() else {
-                        return Ok(true);
-                    };
-                    let mut values = Vec::with_capacity(effective_group_by.len());
-                    for group_expr in effective_group_by {
-                        let Some(value) = resolve_group_by_value(db, group_expr, rec)? else {
+                    if let Some(v) = value {
+                        values.push(v);
+                    } else {
+                        // Shouldn't happen (group_by_all_fast is true) but
+                        // fall back gracefully.
+                        let Some(rec) = get_or_make_record!() else {
                             return Ok(true);
                         };
-                        values.push(value);
+                        let Some(v) = resolve_group_by_value(db, expr, rec)? else {
+                            return Ok(true);
+                        };
+                        values.push(v);
                     }
-                    values
                 }
+                values
             } else {
-                Vec::new()
-            };
-            // Build the group-by key in a single String buffer instead
-            // of `iter().map().collect::<Vec<_>>().join("|")`, which used
-            // to pay N+1 String allocations per row. See sibling
-            // `aggregation.rs::make_group_key` for the same optimisation
-            // on the executor path.
-            let group_key = if has_group_by {
-                build_aggregate_group_key(&group_values)
-            } else {
-                Vec::new()
-            };
-
-            // One-probe entry dispatch. The old code did `contains_key`
-            // (hash probe #1) + `entry()` (hash probe #2) on every row —
-            // doubling the HashMap cost on the hot aggregate hit path.
-            // Now: one probe, one match; the spill check only runs for
-            // Vacant entries and only when the map is already at cap.
-            use std::collections::hash_map::Entry;
-            let need_spill_check = groups.len() >= max_groups;
-            let group = match groups.entry(group_key) {
-                Entry::Occupied(occ) => occ.into_mut(),
-                Entry::Vacant(vac) => {
-                    if need_spill_check {
-                        if sensitive_query {
-                            spill_err = Some(
-                                "secret aggregation exceeded its in-memory group limit".into(),
-                            );
-                            return Ok(false);
-                        }
-                        // Re-extract the key (consumed by the insert) and
-                        // flush every existing group to the spill file,
-                        // then start a fresh in-memory batch holding this
-                        // new group.
-                        let fresh_key = vac.key().clone();
-                        drop(vac);
-                        let batch = std::mem::take(&mut groups);
-                        for (k, v) in batch {
-                            if let Err(e) = spill_agg.accumulate(k, v) {
-                                spill_err = Some(format!("agg spill error: {e}"));
-                                return Ok(false); // stop iteration
-                            }
-                        }
-                        groups.entry(fresh_key).or_insert_with(|| AggregateGroup {
-                            group_values: group_values.clone(),
-                            state: SlottedAggState::new(&agg_plan),
-                        })
-                    } else {
-                        vac.insert(AggregateGroup {
-                            group_values: group_values.clone(),
-                            state: SlottedAggState::new(&agg_plan),
-                        })
-                    }
-                }
-            };
-            let state = &mut group.state;
-            state.count += 1;
-
-            // Accumulate values — slot-indexed, zero HashMap/String overhead per row.
-            for (proj_idx, proj) in all_aggregate_projections.iter().enumerate() {
-                let Projection::Function(func, args) = proj else {
-                    continue;
+                // Slow path: at least one complex GROUP BY expr.
+                let Some(rec) = get_or_make_record!() else {
+                    return Ok(true);
                 };
-                let func_name = base_function_name(func);
-                if !is_aggregate_function(func_name) {
-                    continue;
+                let mut values = Vec::with_capacity(effective_group_by.len());
+                for group_expr in effective_group_by {
+                    let Some(value) = resolve_group_by_value(db, group_expr, rec)? else {
+                        return Ok(true);
+                    };
+                    values.push(value);
                 }
+                values
+            }
+        } else {
+            Vec::new()
+        };
+        // Build the group-by key in a single String buffer instead
+        // of `iter().map().collect::<Vec<_>>().join("|")`, which used
+        // to pay N+1 String allocations per row. See sibling
+        // `aggregation.rs::make_group_key` for the same optimisation
+        // on the executor path.
+        let group_key = if has_group_by {
+            build_aggregate_group_key(&group_values)
+        } else {
+            Vec::new()
+        };
 
-                let slot = match agg_plan.proj_slots.get(proj_idx) {
-                    Some(s) => s,
-                    None => continue,
-                };
-
-                // COUNT(*) is already counted; shared slots are updated by their owner.
-                if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
-                    continue;
-                }
-
-                // Resolve argument value: entity fast path first, then record.
-                let val = if let Some(kind) = agg_arg_kinds.get(proj_idx).and_then(|k| k.as_ref()) {
-                    match super::filter_compiled::resolve_kind(kind, entity) {
-                        Some(value) => Some(value.into_owned()),
-                        None => match get_or_make_record!() {
-                            Some(record) => {
-                                resolve_aggregate_argument_value(db, args.first(), record)?
-                            }
-                            None => continue,
-                        },
+        // One-probe entry dispatch. The old code did `contains_key`
+        // (hash probe #1) + `entry()` (hash probe #2) on every row —
+        // doubling the HashMap cost on the hot aggregate hit path.
+        // Now: one probe, one match; the spill check only runs for
+        // Vacant entries and only when the map is already at cap.
+        use std::collections::hash_map::Entry;
+        let need_spill_check = groups.len() >= max_groups;
+        let group = match groups.entry(group_key) {
+            Entry::Occupied(occ) => occ.into_mut(),
+            Entry::Vacant(vac) => {
+                if need_spill_check {
+                    if sensitive_query {
+                        spill_err =
+                            Some("secret aggregation exceeded its in-memory group limit".into());
+                        return Ok(false);
                     }
+                    // Re-extract the key (consumed by the insert) and
+                    // flush every existing group to the spill file,
+                    // then start a fresh in-memory batch holding this
+                    // new group.
+                    let fresh_key = vac.key().clone();
+                    drop(vac);
+                    let batch = std::mem::take(&mut groups);
+                    for (k, v) in batch {
+                        if let Err(e) = spill_agg.accumulate(k, v) {
+                            spill_err = Some(format!("agg spill error: {e}"));
+                            return Ok(false); // stop iteration
+                        }
+                    }
+                    groups.entry(fresh_key).or_insert_with(|| AggregateGroup {
+                        group_values: group_values.clone(),
+                        state: SlottedAggState::new(&agg_plan),
+                    })
                 } else {
-                    match get_or_make_record!() {
-                        Some(rec) => resolve_aggregate_argument_value(db, args.first(), rec)?,
-                        None => continue,
-                    }
-                };
-                let val = val.map(try_secret_runtime_input).transpose()?.flatten();
-                let Some(val) = val else { continue };
-                state.accumulate(&NativeAggregateHost, slot, val);
+                    vac.insert(AggregateGroup {
+                        group_values: group_values.clone(),
+                        state: SlottedAggState::new(&agg_plan),
+                    })
+                }
+            }
+        };
+        let state = &mut group.state;
+        state.count += 1;
+
+        // Accumulate values — slot-indexed, zero HashMap/String overhead per row.
+        for (proj_idx, proj) in all_aggregate_projections.iter().enumerate() {
+            let Projection::Function(func, args) = proj else {
+                continue;
+            };
+            let func_name = base_function_name(func);
+            if !is_aggregate_function(func_name) {
+                continue;
             }
 
-            Ok(true)
-        },
-    )?;
+            let slot = match agg_plan.proj_slots.get(proj_idx) {
+                Some(s) => s,
+                None => continue,
+            };
+
+            // COUNT(*) is already counted; shared slots are updated by their owner.
+            if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
+                continue;
+            }
+
+            // Resolve argument value: entity fast path first, then record.
+            let val = if let Some(kind) = agg_arg_kinds.get(proj_idx).and_then(|k| k.as_ref()) {
+                match super::filter_compiled::resolve_kind(kind, entity) {
+                    Some(value) => Some(value.into_owned()),
+                    None => match get_or_make_record!() {
+                        Some(record) => resolve_aggregate_argument_value(db, args.first(), record)?,
+                        None => continue,
+                    },
+                }
+            } else {
+                match get_or_make_record!() {
+                    Some(rec) => resolve_aggregate_argument_value(db, args.first(), rec)?,
+                    None => continue,
+                }
+            };
+            let val = val.map(try_secret_runtime_input).transpose()?.flatten();
+            let Some(val) = val else { continue };
+            state.accumulate(&NativeAggregateHost, slot, val);
+        }
+
+        Ok(true)
+    };
+    match &indexed {
+        None => crate::runtime::function_budget::try_scan_result(
+            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+            consume,
+        )?,
+        Some(rows) => {
+            let mut consume = consume;
+            let mut wanted = true;
+            // Each candidate is resolved to the version this statement sees,
+            // once per row, as an indexed SELECT reads it. `None` is an index
+            // entry whose row is gone.
+            let complete = super::table::indexed_table_records(
+                db,
+                table_name,
+                &rows.ids,
+                &[],
+                usize::MAX,
+                |entity| {
+                    if wanted {
+                        wanted = consume(entity)?;
+                    }
+                    Ok(false)
+                },
+            )?
+            .is_some();
+            if !complete
+                || rows.index_store.indexed_mutation_active_for(table_name)
+                || rows.generation != rows.index_store.indexed_mutation_generation_for(table_name)
+                || snapshot.as_ref().is_some_and(|ctx| {
+                    ctx.manager
+                        .real_writer_of_began_after(&ctx.snapshot, table_name)
+                })
+            {
+                return Ok(None);
+            }
+        }
+    }
 
     // Propagate any spill I/O error from the iteration callback
     if let Some(e) = spill_err {
@@ -711,6 +878,7 @@ pub(crate) fn execute_aggregate_query(
             }
         }),
     )
+    .map(Some)
 }
 
 fn projection_from_expr(expr: &Expr) -> Option<Projection> {
@@ -3457,5 +3625,404 @@ mod streaming_group_memory_tests {
             result.result.records[0].get("COUNT(*)"),
             Some(&Value::Integer(8192))
         );
+    }
+}
+
+#[cfg(test)]
+mod indexed_aggregate_tests {
+    use super::INDEXED_AGGREGATES;
+    use crate::runtime::mvcc::set_current_connection_id;
+    use crate::storage::query::unified::UnifiedRecord;
+    use crate::{RedDBOptions, RedDBRuntime};
+    use reddb_types::Value;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone)]
+    struct Row {
+        id: String,
+        organization: &'static str,
+        occurred_at: String,
+        item: &'static str,
+        amount: i64,
+    }
+
+    const ITEMS: [&str; 4] = ["cpu", "ram", "disk", "net"];
+
+    /// 6,410 rows: `big` has 200 on each of thirty days, `small` 20 on each
+    /// of twenty, and ten rows carry an item of their own. An index may name
+    /// 200 of them (one in 32) for an aggregate.
+    fn ledger() -> Vec<Row> {
+        let at = |day: usize, k: usize| {
+            format!(
+                "2026-11-{day:02}T{:02}:{:02}:00.000Z",
+                k * 7 / 60,
+                k * 7 % 60
+            )
+        };
+        let mut rows = Vec::new();
+        for day in 1..=30 {
+            for k in 0..200 {
+                rows.push(Row {
+                    id: format!("b-{day:02}-{k:03}"),
+                    organization: "big",
+                    occurred_at: at(day, k),
+                    item: ITEMS[k % 4],
+                    amount: (day * 1000 + k) as i64,
+                });
+            }
+        }
+        for day in 1..=20 {
+            for k in 0..20 {
+                rows.push(Row {
+                    id: format!("s-{day:02}-{k:03}"),
+                    organization: "small",
+                    occurred_at: at(day, k),
+                    item: ITEMS[k % 4],
+                    amount: (day * 10 + k) as i64,
+                });
+            }
+        }
+        for k in 0..10 {
+            rows.push(Row {
+                id: format!("x-{k:03}"),
+                organization: "small",
+                occurred_at: at(25, k),
+                item: "rare",
+                amount: 7,
+            });
+        }
+        rows
+    }
+
+    fn load(runtime: &RedDBRuntime, rows: &[Row]) {
+        for query in [
+            "CREATE TABLE ledger (id TEXT PRIMARY KEY, environment TEXT, organization_id TEXT, \
+             occurred_at TEXT, item TEXT, amount INTEGER)",
+            "CREATE INDEX ledger_period ON ledger (environment, organization_id, occurred_at)",
+            "CREATE INDEX ledger_item ON ledger (item) USING HASH",
+        ] {
+            runtime.execute_query(query).expect("schema");
+        }
+        for batch in rows.chunks(250) {
+            let values = batch
+                .iter()
+                .map(|row| {
+                    format!(
+                        "('{}','stg','{}','{}','{}',{})",
+                        row.id, row.organization, row.occurred_at, row.item, row.amount
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO ledger (id, environment, organization_id, occurred_at, item, \
+                     amount) VALUES {values}"
+                ))
+                .expect("rows");
+        }
+    }
+
+    fn integer(record: &UnifiedRecord, alias: &str, expression: &str) -> Option<i64> {
+        match record.get(alias).or_else(|| record.get(expression))? {
+            Value::Integer(n) => Some(*n),
+            Value::UnsignedInteger(n) => Some(*n as i64),
+            Value::BigInt(n) => Some(*n),
+            Value::Float(n) => Some(*n as i64),
+            Value::Null => None,
+            other => panic!("{alias}: expected a number, got {other:?}"),
+        }
+    }
+
+    fn text(record: &UnifiedRecord, alias: &str, expression: &str) -> Option<String> {
+        match record.get(alias).or_else(|| record.get(expression))? {
+            Value::Text(text) => Some(text.to_string()),
+            Value::Null => None,
+            other => panic!("{alias}: expected text, got {other:?}"),
+        }
+    }
+
+    fn period(organization: &str, from: &str, to: &str) -> String {
+        format!(
+            "environment = 'stg' AND organization_id = '{organization}' \
+             AND occurred_at >= '{from}' AND occurred_at < '{to}'"
+        )
+    }
+
+    /// What the rows say, and what the engine says, about one period of one
+    /// organization: totals, per item, and per organization and item.
+    fn check(runtime: &RedDBRuntime, rows: &[Row], organization: &str, from: &str, to: &str) {
+        let within = rows
+            .iter()
+            .filter(|row| {
+                row.organization == organization
+                    && row.occurred_at.as_str() >= from
+                    && row.occurred_at.as_str() < to
+            })
+            .collect::<Vec<_>>();
+        let filter = period(organization, from, to);
+
+        let result = runtime
+            .execute_query(&format!(
+                "SELECT COUNT(*) AS n, SUM(amount) AS total, MIN(occurred_at) AS first_at, \
+                 MAX(occurred_at) AS last_at FROM ledger WHERE {filter}"
+            ))
+            .expect("totals");
+        assert_eq!(result.result.records.len(), 1, "{filter}");
+        let record = &result.result.records[0];
+        assert_eq!(
+            integer(record, "n", "COUNT(*)").unwrap_or(0),
+            within.len() as i64,
+            "{filter}"
+        );
+        assert_eq!(
+            integer(record, "total", "SUM(amount)").unwrap_or(0),
+            within.iter().map(|row| row.amount).sum::<i64>(),
+            "{filter}"
+        );
+        assert_eq!(
+            text(record, "first_at", "MIN(occurred_at)"),
+            within.iter().map(|row| row.occurred_at.clone()).min(),
+            "{filter}"
+        );
+        assert_eq!(
+            text(record, "last_at", "MAX(occurred_at)"),
+            within.iter().map(|row| row.occurred_at.clone()).max(),
+            "{filter}"
+        );
+
+        let mut expected = BTreeMap::<String, (i64, i64)>::new();
+        for row in &within {
+            let entry = expected.entry(row.item.to_string()).or_default();
+            entry.0 += 1;
+            entry.1 += row.amount;
+        }
+        for grouping in ["item", "organization_id, item"] {
+            let result = runtime
+                .execute_query(&format!(
+                    "SELECT {grouping}, COUNT(*) AS n, SUM(amount) AS total FROM ledger \
+                     WHERE {filter} GROUP BY {grouping}"
+                ))
+                .expect("groups");
+            let got = result
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    (
+                        text(record, "item", "item").expect("item"),
+                        (
+                            integer(record, "n", "COUNT(*)").expect("n"),
+                            integer(record, "total", "SUM(amount)").expect("total"),
+                        ),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(got, expected, "{filter} GROUP BY {grouping}");
+        }
+    }
+
+    fn indexed_aggregates() -> u64 {
+        INDEXED_AGGREGATES.with(|answered| answered.get())
+    }
+
+    fn count(runtime: &RedDBRuntime, filter: &str) -> i64 {
+        let result = runtime
+            .execute_query(&format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}"))
+            .expect("count");
+        integer(&result.result.records[0], "n", "COUNT(*)").unwrap_or(0)
+    }
+
+    fn disk_resident(directory: &tempfile::TempDir) -> RedDBRuntime {
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("ledger.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("runtime");
+        drop(runtime.background_tasks.take());
+        runtime
+    }
+
+    #[test]
+    fn an_aggregate_over_a_small_part_of_a_table_reads_the_rows_its_index_names() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = disk_resident(&directory);
+        let rows = ledger();
+        load(&runtime, &rows);
+        runtime.checkpoint().expect("rows on disk");
+
+        // One row by its key, a day of the small organization, a day of the
+        // large one: each within what an index may name.
+        let before = indexed_aggregates();
+        assert_eq!(count(&runtime, "id = 'b-17-042'"), 1);
+        assert_eq!(count(&runtime, "id = 'absent'"), 0);
+        assert_eq!(indexed_aggregates(), before + 2, "a key names its row");
+
+        let before = indexed_aggregates();
+        check(&runtime, &rows, "small", "2026-11-05", "2026-11-06");
+        assert_eq!(indexed_aggregates(), before + 3, "a day of twenty rows");
+        let before = indexed_aggregates();
+        check(&runtime, &rows, "big", "2026-11-17", "2026-11-18");
+        assert_eq!(
+            indexed_aggregates(),
+            before + 3,
+            "a day of two hundred rows"
+        );
+        // A period no row is in.
+        let before = indexed_aggregates();
+        check(&runtime, &rows, "small", "2026-12-01", "2026-12-02");
+        assert_eq!(indexed_aggregates(), before + 3, "an empty period");
+
+        // Two days of the large organization are more than one row in 32,
+        // and a month is most of the table: the collection is walked.
+        let before = indexed_aggregates();
+        check(&runtime, &rows, "big", "2026-11-17", "2026-11-19");
+        check(&runtime, &rows, "big", "2026-11-01", "2026-12-01");
+        assert_eq!(indexed_aggregates(), before, "wide periods walk the table");
+
+        // An equality that a hash index answers.
+        let before = indexed_aggregates();
+        assert_eq!(count(&runtime, "item = 'rare'"), 10);
+        assert_eq!(count(&runtime, "item = 'unknown'"), 0);
+        assert_eq!(
+            indexed_aggregates(),
+            before + 2,
+            "a hash index names its rows"
+        );
+        assert_eq!(count(&runtime, "item = 'cpu'"), 1600);
+    }
+
+    #[test]
+    fn an_indexed_aggregate_sees_what_a_walk_of_the_table_sees_as_rows_change() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = disk_resident(&directory);
+        let mut rows = ledger();
+        load(&runtime, &rows);
+        runtime.checkpoint().expect("rows on disk");
+        let day = |runtime: &RedDBRuntime, rows: &[Row]| {
+            check(runtime, rows, "small", "2026-11-05", "2026-11-06");
+            check(runtime, rows, "small", "2026-11-06", "2026-11-07");
+        };
+        day(&runtime, &rows);
+
+        // New versions of rows, a row that leaves the period, one that
+        // enters it, one that is deleted and one that is new: first only in
+        // memory, then on disk.
+        let change = |runtime: &RedDBRuntime, rows: &mut Vec<Row>, round: i64| {
+            runtime
+                .execute_query(&format!(
+                    "UPDATE ledger SET amount = amount + {round} WHERE organization_id = 'small' \
+                     AND occurred_at >= '2026-11-05' AND occurred_at < '2026-11-06'"
+                ))
+                .expect("new versions");
+            for row in rows.iter_mut().filter(|row| {
+                row.organization == "small"
+                    && row.occurred_at.as_str() >= "2026-11-05"
+                    && row.occurred_at.as_str() < "2026-11-06"
+            }) {
+                row.amount += round;
+            }
+            let leaves = format!("s-05-{:03}", round);
+            let enters = format!("s-06-{:03}", round);
+            let moved_out = format!("2026-11-06T23:{:02}:00.000Z", round);
+            let moved_in = format!("2026-11-05T23:{:02}:00.000Z", round);
+            for (id, occurred_at) in [(&leaves, &moved_out), (&enters, &moved_in)] {
+                runtime
+                    .execute_query(&format!(
+                        "UPDATE ledger SET occurred_at = '{occurred_at}' WHERE id = '{id}'"
+                    ))
+                    .expect("moved row");
+                rows.iter_mut()
+                    .find(|row| &row.id == id)
+                    .expect("row")
+                    .occurred_at = occurred_at.clone();
+            }
+            let deleted = format!("s-05-{:03}", 10 + round);
+            runtime
+                .execute_query(&format!("DELETE FROM ledger WHERE id = '{deleted}'"))
+                .expect("deleted row");
+            rows.retain(|row| row.id != deleted);
+            let added = Row {
+                id: format!("n-{round:03}"),
+                organization: "small",
+                occurred_at: format!("2026-11-05T12:{:02}:30.000Z", round),
+                item: "cpu",
+                amount: 5,
+            };
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO ledger (id, environment, organization_id, occurred_at, item, \
+                     amount) VALUES ('{}','stg','small','{}','cpu',5)",
+                    added.id, added.occurred_at
+                ))
+                .expect("new row");
+            rows.push(added);
+        };
+        change(&runtime, &mut rows, 1);
+        day(&runtime, &rows);
+        runtime.checkpoint().expect("changes on disk");
+        day(&runtime, &rows);
+        change(&runtime, &mut rows, 2);
+        day(&runtime, &rows);
+
+        // A change another connection has not committed is not counted, and
+        // is once it commits.
+        set_current_connection_id(11);
+        runtime.execute_query("BEGIN").expect("writer");
+        runtime
+            .execute_query("UPDATE ledger SET amount = amount + 100 WHERE id = 's-05-005'")
+            .expect("pending change");
+        runtime
+            .execute_query(
+                "INSERT INTO ledger (id, environment, organization_id, occurred_at, item, amount) \
+                 VALUES ('pending','stg','small','2026-11-05T13:00:00.000Z','ram',9)",
+            )
+            .expect("pending row");
+        set_current_connection_id(12);
+        day(&runtime, &rows);
+
+        // A reader's transaction keeps what it saw when it began.
+        set_current_connection_id(13);
+        runtime.execute_query("BEGIN").expect("reader");
+        day(&runtime, &rows);
+        let seen = rows.clone();
+        set_current_connection_id(11);
+        runtime.execute_query("COMMIT").expect("writer commits");
+        rows.iter_mut()
+            .find(|row| row.id == "s-05-005")
+            .expect("row")
+            .amount += 100;
+        rows.push(Row {
+            id: "pending".to_string(),
+            organization: "small",
+            occurred_at: "2026-11-05T13:00:00.000Z".to_string(),
+            item: "ram",
+            amount: 9,
+        });
+        set_current_connection_id(13);
+        day(&runtime, &seen);
+        runtime.execute_query("COMMIT").expect("reader ends");
+        set_current_connection_id(12);
+        day(&runtime, &rows);
+
+        // And after a restart.
+        drop(runtime);
+        let runtime = disk_resident(&directory);
+        day(&runtime, &rows);
+    }
+
+    #[test]
+    fn an_indexed_aggregate_agrees_with_the_walk_for_rows_held_in_memory() {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let rows = ledger();
+        load(&runtime, &rows);
+        check(&runtime, &rows, "small", "2026-11-05", "2026-11-06");
+        check(&runtime, &rows, "big", "2026-11-17", "2026-11-18");
+        check(&runtime, &rows, "big", "2026-11-01", "2026-12-01");
+        assert_eq!(count(&runtime, "id = 'b-17-042'"), 1);
+        assert_eq!(count(&runtime, "item = 'rare'"), 10);
+        assert_eq!(count(&runtime, "item = 'unknown'"), 0);
     }
 }
