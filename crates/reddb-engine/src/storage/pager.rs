@@ -262,6 +262,15 @@ pub trait WalBarrier {
     fn unpublished_reservation(&self, _page_id: u32) -> bool {
         false
     }
+
+    /// Whether the first image of `page_id` was captured, durably, for a
+    /// generation that is not published. Recovery puts every such image back
+    /// before it follows a root, and a generation is synced before its
+    /// manifest names it: a torn home write of the page's replacement is
+    /// undone or was never torn, so it needs no double-write frame either.
+    fn unpublished_overwrite(&self, _page_id: u32) -> bool {
+        false
+    }
 }
 
 /// A pager without a WAL may only publish pages whose LSN is zero.
@@ -2028,13 +2037,19 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 // writes mostly pages of the generation it is building: nine
                 // frames for one that changed 20 small tables. Those pages
                 // go straight home; `sync` makes them durable before the
-                // manifest names them. The catalog root, the page the
-                // manifest will name, keeps its frame. The frames borrow their
-                // pages: a flush must not hold a second copy of its batch.
+                // manifest names them. So do the published pages a delta
+                // rewrites in place: their first images are in the WAL before
+                // this write, and recovery restores them for a generation
+                // that was not published. A store with 173 tables paid one
+                // frame for every 63 of those, most of a second on its disk.
+                // The catalog root, the page the manifest will name, keeps
+                // its frame. The frames borrow their pages: a flush must not
+                // hold a second copy of its batch.
                 let mut guarded: Vec<(u32, &Page)> = Vec::new();
                 for (id, page) in pages {
                     if page.page_type().ok() != Some(PageType::Header)
-                        && self.wal.unpublished_reservation(*id)
+                        && (self.wal.unpublished_reservation(*id)
+                            || self.wal.unpublished_overwrite(*id))
                     {
                         pager_io::write_page(&mut *file, *id, page)?;
                     } else {

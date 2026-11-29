@@ -557,6 +557,10 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
     fn unpublished_reservation(&self, page_id: u32) -> bool {
         !self.published.load(Ordering::Acquire) && self.images.lock().reserved.contains(page_id)
     }
+
+    fn unpublished_overwrite(&self, page_id: u32) -> bool {
+        !self.published.load(Ordering::Acquire) && self.images.lock().captured.contains(page_id)
+    }
 }
 
 impl StoreCommitCoordinator {
@@ -3001,6 +3005,51 @@ mod tests {
             .finish_page_ownership_epoch(&store, 2)
             .expect("finish epoch");
         assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+    }
+
+    /// A published page a checkpoint rewrites has its first image in the WAL
+    /// before the file is touched, and recovery restores it for a generation
+    /// that was not published: until then its home write needs no
+    /// double-write frame. Once the generation is published nothing undoes it.
+    #[test]
+    fn a_rewritten_page_is_undoable_until_its_generation_is_published() {
+        use crate::storage::engine::pager::PageOwnershipRecorder;
+
+        let directory = tempfile::tempdir().expect("temporary store");
+        let coordinator = Arc::new(
+            StoreCommitCoordinator::open(
+                directory.path().join("ownership.wal"),
+                DurabilityMode::Strict,
+                GroupCommitOptions::default(),
+            )
+            .expect("open WAL"),
+        );
+        let recorder =
+            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
+        recorder.reserve_pages(90, 1).expect("reserve");
+        let mut rewritten =
+            crate::storage::engine::Page::new(crate::storage::engine::PageType::BTreeLeaf, 80);
+        rewritten.update_checksum();
+        assert!(recorder.needs_page_image(80).expect("ask"));
+        assert!(!recorder.unpublished_overwrite(80), "not captured yet");
+        recorder.capture_page_image(&rewritten).expect("capture");
+        recorder.flush_page_ownership().expect("flush the image");
+        assert!(recorder.unpublished_overwrite(80));
+        assert!(!recorder.unpublished_overwrite(81), "never captured");
+        assert!(
+            !recorder.unpublished_overwrite(90),
+            "reserved, not rewritten"
+        );
+        assert!(
+            !recorder.unpublished_overwrite(3),
+            "the manifest pages are never an undo target"
+        );
+
+        recorder.generation_published();
+        assert!(
+            !recorder.unpublished_overwrite(80),
+            "a page of a published generation is double-written again"
+        );
     }
 
     /// A checkpoint frees a page for every node it replaces. Recovery acts on

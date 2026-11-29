@@ -273,6 +273,11 @@ pub(crate) trait PageOwnershipRecorder: Send + Sync {
     fn unpublished_reservation(&self, _page_id: u32) -> bool {
         false
     }
+    /// Whether the page's first image was captured for a generation not yet
+    /// published, so that recovery restores it.
+    fn unpublished_overwrite(&self, _page_id: u32) -> bool {
+        false
+    }
     fn needs_page_image(&self, _page_id: u32) -> std::io::Result<bool> {
         Ok(false)
     }
@@ -402,6 +407,13 @@ impl WalBarrier for NativeWalBarrier {
         matches!(
             self.ownership_recorder(),
             Ok(Some(recorder)) if recorder.unpublished_reservation(page_id)
+        )
+    }
+
+    fn unpublished_overwrite(&self, page_id: u32) -> bool {
+        matches!(
+            self.ownership_recorder(),
+            Ok(Some(recorder)) if recorder.unpublished_overwrite(page_id)
         )
     }
 }
