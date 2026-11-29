@@ -236,21 +236,28 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     runtime
         .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
         .expect("isolate checkpoint");
-    let bounded_checkpoint = |phase: &str| {
+    // What the bound catches is a checkpoint that reads the history again:
+    // 1,000 rows of 4 KiB are at least 333 pages. A warm checkpoint here reads
+    // 43 to 63 pages. The first one after the reopen also pays for opening
+    // the file, 125 pages on a developer machine, and that count moves by a
+    // few pages with what touched the table before it: 130 on some CI runs,
+    // 132 here after one SELECT over the table, with the same twelve cache
+    // misses. Neither fsync or read latency, CPU count, memory, the
+    // filesystem, parallel tests nor pauses anywhere in this test change it
+    // locally, so the first checkpoint gets a bound of its own instead of one
+    // three pages above its usual count.
+    let bounded_checkpoint = |phase: &str, limit: u64| {
         let pager = runtime.db().store().pager().expect("pager").clone();
         let before = pager.cache_stats();
         runtime.checkpoint().expect(phase);
         let after = pager.cache_stats();
         let reads = after.hits + after.misses - before.hits - before.misses;
-        // This count is 125 for the first checkpoint after the reopen on a
-        // developer machine and has been 130 on some CI runs; print what a
-        // failure needs to tell the two apart.
         eprintln!(
             "{phase}: {reads} page reads, {} cache misses",
             after.misses - before.misses
         );
         assert!(
-            reads < 128,
+            reads < limit,
             "{phase} scanned unchanged history: {reads} page reads"
         );
     };
@@ -264,11 +271,11 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     runtime
         .execute_query("UPDATE pending_payload SET n=2 WHERE id=2")
         .expect("acknowledged row");
-    bounded_checkpoint("committed row beside pending row");
+    bounded_checkpoint("committed row beside pending row", 192);
     set_current_connection_id(101);
     runtime.execute_query("ROLLBACK").expect("rollback");
     set_current_connection_id(202);
-    bounded_checkpoint("rollback visibility");
+    bounded_checkpoint("rollback visibility", 128);
 
     set_current_connection_id(303);
     runtime.execute_query("BEGIN").expect("later commit");
@@ -276,13 +283,13 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
         .execute_query("UPDATE pending_payload SET n=3 WHERE id=3")
         .expect("later row");
     set_current_connection_id(202);
-    bounded_checkpoint("second pending row");
+    bounded_checkpoint("second pending row", 128);
     set_current_connection_id(303);
     runtime
         .execute_query("COMMIT")
         .expect("commit after checkpoint");
     set_current_connection_id(202);
-    bounded_checkpoint("committed visibility without a new row mutation");
+    bounded_checkpoint("committed visibility without a new row mutation", 128);
     drop(runtime);
     clear_current_connection_id();
 
