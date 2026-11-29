@@ -230,7 +230,13 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
             ))
             .expect("history");
     }
+    if let Ok(ms) = std::env::var("DIAG_SLEEP_BEFORE_BASELINE_MS") {
+        std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
+    }
     runtime.checkpoint().expect("baseline");
+    if let Ok(ms) = std::env::var("DIAG_SLEEP_AFTER_BASELINE_MS") {
+        std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
+    }
     drop(runtime);
     let runtime = RedDBRuntime::with_options(options()).expect("cold reopen");
     if let Ok(ms) = std::env::var("DIAG_SLEEP_AFTER_REOPEN_MS") {
