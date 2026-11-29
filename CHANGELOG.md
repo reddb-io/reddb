@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.43.7
+
+### Patch Changes
+
+- [#3016](https://github.com/reddb-io/reddb/pull/3016) [`f27d4c2`](https://github.com/reddb-io/reddb/commit/f27d4c2a7762bfcb87fe791ca46b2c1b2b4cb900) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A checkpoint no longer double-writes the published pages a delta rewrites in place. Their first images are already in the WAL before the file is touched, and recovery restores them for a generation that was not published, so the double-write frame protected them a second time at nine fsync calls for every 63 pages. A checkpoint that adds 800 rows across 20 tables makes about 100 fsync calls instead of 109 to 121.
+
 ## 1.43.6
 
 ### Patch Changes
