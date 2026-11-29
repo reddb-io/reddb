@@ -100,6 +100,25 @@ impl Drop for DeferredUpdate {
 
 struct DeferredUpdates;
 
+/// What a commit needs of a resident version of a row it wrote.
+struct RowVersion {
+    id: crate::storage::unified::entity::EntityId,
+    xmin: crate::storage::transaction::snapshot::Xid,
+    xmax: crate::storage::transaction::snapshot::Xid,
+    branch_origin: Option<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Collections this thread's commits walked for the other versions of
+    /// the rows they wrote.
+    pub(crate) static COMMIT_CONFLICT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Resident versions by collection and logical row.
+type WrittenRowVersions =
+    HashMap<String, HashMap<crate::storage::unified::entity::EntityId, Vec<RowVersion>>>;
+
 impl DeferredUpdates {
     fn begin() -> Self {
         DEFERRED_UPDATES.with(|slot| {
@@ -732,30 +751,67 @@ impl RedDBRuntime {
         ))
     }
 
+    /// The resident versions of the rows a transaction wrote, by collection
+    /// and logical row, from one walk of each collection. A walk for each
+    /// written row made the commit of n rows cost n walks of the collection,
+    /// each copying every row it passed.
+    fn written_row_versions<'a>(
+        &self,
+        written: impl Iterator<Item = (&'a str, crate::storage::unified::entity::EntityId)>,
+    ) -> WrittenRowVersions {
+        let mut rows = HashMap::<&str, HashSet<crate::storage::unified::entity::EntityId>>::new();
+        for (collection, logical_id) in written {
+            rows.entry(collection).or_default().insert(logical_id);
+        }
+        let store = self.inner.db.store();
+        let mut versions = WrittenRowVersions::new();
+        for (collection, rows) in rows {
+            let Some(manager) = store.get_collection(collection) else {
+                continue;
+            };
+            #[cfg(test)]
+            COMMIT_CONFLICT_WALKS.with(|walks| walks.set(walks.get() + 1));
+            let of_collection = versions.entry(collection.to_string()).or_default();
+            for candidate in manager.query_all(|entity| rows.contains(&entity.logical_id())) {
+                of_collection
+                    .entry(candidate.logical_id())
+                    .or_default()
+                    .push(RowVersion {
+                        id: candidate.id,
+                        xmin: candidate.xmin,
+                        xmax: candidate.xmax,
+                        branch_origin: candidate.branch_version().map(|version| version.origin),
+                    });
+            }
+        }
+        versions
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_logical_row_conflict(
         &self,
         collection: &str,
         logical_id: crate::storage::unified::entity::EntityId,
         excluded_ids: &[crate::storage::unified::entity::EntityId],
+        versions: &WrittenRowVersions,
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
         branch_epoch: Option<u64>,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
-        let Some(manager) = store.get_collection(collection) else {
-            return Ok(());
-        };
-
-        for candidate in manager.query_all(|_| true) {
+        let candidates = versions
+            .get(collection)
+            .and_then(|rows| rows.get(&logical_id))
+            .map_or(&[][..], Vec::as_slice);
+        for candidate in candidates {
             if let Some(epoch) = branch_epoch {
                 if candidate
-                    .branch_version()
-                    .is_some_and(|version| version.origin != epoch)
+                    .branch_origin
+                    .is_some_and(|origin| origin != epoch)
                 {
                     continue;
                 }
             }
-            if excluded_ids.contains(&candidate.id) || candidate.logical_id() != logical_id {
+            if excluded_ids.contains(&candidate.id) {
                 continue;
             }
             if self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids) {
@@ -792,18 +848,58 @@ impl RedDBRuntime {
 
         let mut serializable_write_set = std::collections::HashSet::new();
         let store = self.inner.db.store();
-        for (collection, old_id, new_id, xid, previous_xmax) in versioned_updates {
-            let Some(manager) = store.get_collection(&collection) else {
-                continue;
-            };
-            let Some(old) = manager.get(old_id) else {
-                continue;
-            };
-            let logical_id = old.logical_id();
-            let epoch = manager
-                .get(new_id)
-                .and_then(|entity| entity.branch_version().map(|version| version.origin));
-            let old_xmax = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
+        // Resolve what was written first, so that the other versions of every
+        // written row come from one walk of its collection.
+        let versioned_updates = versioned_updates
+            .into_iter()
+            .filter_map(|(collection, old_id, new_id, xid, previous_xmax)| {
+                let manager = store.get_collection(&collection)?;
+                let old = manager.get(old_id)?;
+                let epoch = manager
+                    .get(new_id)
+                    .and_then(|entity| entity.branch_version().map(|version| version.origin));
+                let old_xmax = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
+                Some((
+                    collection,
+                    old.logical_id(),
+                    old_id,
+                    new_id,
+                    xid,
+                    previous_xmax,
+                    old_xmax,
+                    epoch,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let tombstones = tombstones
+            .into_iter()
+            .filter_map(|(collection, id, xid, previous_xmax, epoch)| {
+                let entity = store.get_collection(&collection)?.get(id)?;
+                let xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+                Some((
+                    collection,
+                    entity.logical_id(),
+                    id,
+                    xid,
+                    previous_xmax,
+                    xmax,
+                    epoch,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let versions = self.written_row_versions(
+            versioned_updates
+                .iter()
+                .map(|update| (update.0.as_str(), update.1))
+                .chain(
+                    tombstones
+                        .iter()
+                        .map(|tombstone| (tombstone.0.as_str(), tombstone.1)),
+                ),
+        );
+        for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
+            versioned_updates
+        {
             serializable_write_set.insert((collection.clone(), logical_id));
             if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
                 return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
@@ -815,21 +911,14 @@ impl RedDBRuntime {
                 &collection,
                 logical_id,
                 &[old_id, new_id],
+                &versions,
                 snapshot,
                 own_xids,
                 epoch,
             )?;
         }
 
-        for (collection, id, xid, previous_xmax, epoch) in tombstones {
-            let Some(manager) = store.get_collection(&collection) else {
-                continue;
-            };
-            let Some(entity) = manager.get(id) else {
-                continue;
-            };
-            let logical_id = entity.logical_id();
-            let xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+        for (collection, logical_id, id, xid, previous_xmax, xmax, epoch) in tombstones {
             serializable_write_set.insert((collection.clone(), logical_id));
             if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
                 return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
@@ -841,6 +930,7 @@ impl RedDBRuntime {
                 &collection,
                 logical_id,
                 &[id],
+                &versions,
                 snapshot,
                 own_xids,
                 epoch,
