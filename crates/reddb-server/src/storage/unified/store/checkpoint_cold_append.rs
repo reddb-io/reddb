@@ -23,14 +23,14 @@ impl UnifiedStore {
                 .as_ref()
                 .is_none_or(|ids| !ids.is_empty())
         {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:26 collection={}", collection); return Ok(None); }
         }
         let keys = self.key_indices.read();
         let Some(keys) = keys.get(collection) else {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:30 collection={}", collection); return Ok(None); }
         };
         if !keys.source.ptr_eq(&Arc::downgrade(tree)) {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:33 collection={}", collection); return Ok(None); }
         }
         let specs = self.secondary_index_specs.read();
         let specs = specs.get(collection);
@@ -46,10 +46,10 @@ impl UnifiedStore {
                 })
             })
         {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:49 collection={}", collection); return Ok(None); }
         }
         let Some(ids) = manager.checkpoint_mutations_since(&previous.segments) else {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:52 collection={}", collection); return Ok(None); }
         };
         // Bound both retained posting bytes and projection work before allocation.
         // Larger batches keep the existing bounded streaming replacement path.
@@ -60,7 +60,7 @@ impl UnifiedStore {
                 + std::mem::size_of::<(&Arc<BTree>, Vec<u8>)>(),
         );
         if posting_bytes > 1024 * 1024 {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:63 collection={}", collection); return Ok(None); }
         }
         let root_before = tree.root_page_id();
         manager
@@ -70,7 +70,7 @@ impl UnifiedStore {
                     // The store and the sole backing source are the only tree owners.
                     // Owned cursors can outlive their source: check their separate pin.
                     if Arc::strong_count(tree) != 2 || tree.has_retirement_readers() {
-                        return Ok(None);
+                        { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:73 collection={}", collection); return Ok(None); }
                     }
                     let mut postings = Vec::with_capacity(posting_count);
                     for id in &ids {
@@ -94,7 +94,7 @@ impl UnifiedStore {
                                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
                                 .is_some()
                         {
-                            return Ok(None);
+                            { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:97 collection={}", collection); return Ok(None); }
                         }
                         if let Some(specs) = specs {
                             for (name, index) in &keys.secondary {
@@ -122,7 +122,7 @@ impl UnifiedStore {
                                     })?
                                     .is_some()
                                 {
-                                    return Ok(None);
+                                    { eprintln!("SPARSE-REJECT checkpoint_cold_append.rs:125 collection={}", collection); return Ok(None); }
                                 }
                                 postings.push((&index.tree, posting));
                             }

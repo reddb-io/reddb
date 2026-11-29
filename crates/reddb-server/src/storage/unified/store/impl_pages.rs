@@ -2866,6 +2866,17 @@ impl UnifiedStore {
                     }
                 }
             }
+            eprintln!(
+                "FULL-REBUILD collection={} previous={} tree={} proofs={} hidden_graph={} same_manager={} same_format={} entities={}",
+                name,
+                previous_versions.contains_key(name),
+                btree_indices.contains_key(name),
+                btree_indices.get(name).is_some_and(|tree| tree.has_page_proofs()),
+                hidden_graph_ids.len(),
+                previous_versions.get(name).is_some_and(|previous| previous.manager.ptr_eq(&version.manager)),
+                previous_versions.get(name).is_some_and(|previous| previous.format_version == version.format_version),
+                manager.count(),
+            );
             let btree = self.checkpoint_tree(
                 pager,
                 manager,
@@ -3023,6 +3034,7 @@ impl UnifiedStore {
                 commit.truncate().map_err(StoreError::Io)?;
             }
         }
+        eprintln!("REMEMBER reset at checkpoint");
         *self.checkpoint_durable_rows.write() = Default::default();
 
         if let Some(limit) = self.config.resident_memory_bytes_max {

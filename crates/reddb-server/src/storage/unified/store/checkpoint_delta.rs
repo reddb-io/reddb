@@ -58,7 +58,7 @@ impl DurableRows {
     fn remember(&mut self, collection: &str, record: Vec<u8>, limit: usize) {
         let frame = match reddb_file::decode_native_entity_record_frame(&record) {
             Ok(frame) => frame,
-            Err(_) => return,
+            Err(_) => { eprintln!("REMEMBER skip frame-error {collection}"); return },
         };
         let entity = frame.map_or(record.as_slice(), |frame| frame.entity);
         let mut position = 0;
@@ -68,6 +68,7 @@ impl DurableRows {
         // The existing entity codec's table-row discriminator follows its ID.
         // Other models keep their existing inline/checkpoint paths.
         if entity.get(position) != Some(&0) {
+            eprintln!("REMEMBER skip not-table-row {collection} kind={:?}", entity.get(position));
             return;
         }
         let key = (collection.to_owned(), EntityId::new(id));
@@ -75,6 +76,7 @@ impl DurableRows {
             .capacity()
             .saturating_add(2 * (collection.len() + 128));
         if standalone_bytes > limit {
+            eprintln!("REMEMBER skip too-large {collection} bytes={standalone_bytes} limit={limit}");
             return;
         }
         if !self.rows.contains_key(&key)
@@ -116,6 +118,7 @@ impl UnifiedStore {
         actions: Vec<StoreWalAction>,
         references: super::checkpoint_wal::CheckpointWalBatch,
     ) {
+        eprintln!("REMEMBER enter pager={} commit={} actions={:?}", self.pager.is_some(), self.commit.is_some(), actions.iter().map(|a| match a { StoreWalAction::UpsertEntityRecord{collection,..} => format!("upsert:{collection}"), StoreWalAction::BulkUpsertEntityRecords{collection,records} => format!("bulk:{collection}:{}", records.len()), _ => "other".to_string() }).collect::<Vec<_>>());
         if self.pager.is_none() || self.commit.is_none() {
             return;
         }
@@ -164,7 +167,7 @@ impl UnifiedStore {
             return self.sparse_cold_append_tree(collection, manager, tree, previous, current);
         }
         if Arc::strong_count(tree) != 1 || tree.has_retirement_readers() {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_delta.rs:167 collection={}", collection); return Ok(None); }
         }
         self.apply_sparse_checkpoint_tree(collection, manager, tree, previous, current)
     }
@@ -178,13 +181,13 @@ impl UnifiedStore {
         current: &mut CheckpointVersion,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         if previous.untracked_visibility_revision != current.untracked_visibility_revision {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_delta.rs:181 collection={}", collection); return Ok(None); }
         }
         let Some(deferred) = previous.deferred_rows.as_ref() else {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_delta.rs:184 collection={}", collection); return Ok(None); }
         };
         let Some(ids) = manager.checkpoint_mutations_since(&previous.segments) else {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_delta.rs:187 collection={}", collection); return Ok(None); }
         };
         let mut ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
         ids.extend(deferred.iter().copied());
@@ -195,7 +198,7 @@ impl UnifiedStore {
                 .copied(),
         );
         if ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_delta.rs:198 collection={}", collection); return Ok(None); }
         }
         let retained = self.checkpoint_durable_rows.read();
         let mut upserts = Vec::new();
@@ -246,13 +249,13 @@ impl UnifiedStore {
             }
             let Some(row) = row else {
                 if existing.is_some() {
-                    return Ok(None);
+                    { eprintln!("SPARSE-REJECT checkpoint_delta.rs:249 collection={}", collection); return Ok(None); }
                 }
                 continue;
             };
             let Some((raw, projected)) = row else {
                 if existing.is_some() {
-                    return Ok(None);
+                    { eprintln!("SPARSE-REJECT checkpoint_delta.rs:255 collection={}", collection); return Ok(None); }
                 }
                 continue;
             };
@@ -268,16 +271,38 @@ impl UnifiedStore {
                     .checkpoint_row_matches(reference, &raw)
                     .map_err(StoreError::Io)?
                 {
-                    return Ok(None);
+                    { eprintln!("SPARSE-REJECT checkpoint_delta.rs:271 collection={}", collection); return Ok(None); }
                 }
                 SparseCheckpointValue::Wal(reference)
             } else {
-                return Ok(None);
+                {
+                    let cached = retained.rows.get(&(collection.to_owned(), id));
+                    let diff = cached.map(|cached| {
+                        cached
+                            .iter()
+                            .zip(raw.iter())
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(cached.len().min(raw.len()))
+                    });
+                    eprintln!(
+                        "SPARSE-REJECT 275 collection={} id={} raw_len={} cached_len={:?} first_diff={:?} cached_rows_total={} existing_len={:?} tail_raw={:?} tail_cached={:?}",
+                        collection,
+                        id.raw(),
+                        raw.len(),
+                        cached.map(Vec::len),
+                        diff,
+                        retained.rows.len(),
+                        existing.as_ref().map(Vec::len),
+                        &raw[raw.len().saturating_sub(12)..],
+                        cached.map(|cached| cached[cached.len().saturating_sub(12)..].to_vec()),
+                    );
+                    return Ok(None);
+                }
             };
             let source = if let Some(projected) = projected {
                 projected_bytes = projected_bytes.saturating_add(projected.capacity());
                 if projected_bytes > 8 * 1024 * 1024 {
-                    return Ok(None);
+                    { eprintln!("SPARSE-REJECT checkpoint_delta.rs:280 collection={}", collection); return Ok(None); }
                 }
                 SparseCheckpointValue::Projected(projected)
             } else {
@@ -286,7 +311,7 @@ impl UnifiedStore {
             upserts.push((id, source));
         }
         if manager.checkpoint_revisions() != current.segments {
-            return Ok(None);
+            { eprintln!("SPARSE-REJECT checkpoint_delta.rs:289 collection={}", collection); return Ok(None); }
         }
         current.has_unprojected_rows = !deferred.is_empty();
         current.deferred_rows = Some(Arc::new(deferred));
