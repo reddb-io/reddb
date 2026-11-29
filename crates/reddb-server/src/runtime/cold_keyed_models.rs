@@ -1713,6 +1713,147 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
     }
 }
 
+/// A published page a delta rewrites in place goes home without a
+/// double-write frame: its first image is in the WAL before the file is
+/// touched. Tear that home write and stop. Recovery must put the first image
+/// back, and replay the rows the checkpoint was writing.
+#[test]
+fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
+    const CHILD_PATH: &str = "REDDB_TORN_REWRITE_PATH";
+    const CHILD_PAGE: &str = "REDDB_TORN_REWRITE_PAGE";
+    let open = |path: std::path::PathBuf| {
+        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_storage_profile(
+                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                    )
+                    .expect("profile"),
+            )
+        })
+        .expect("open runtime");
+        runtime
+            .background_tasks
+            .as_ref()
+            .expect("workers")
+            .shutdown();
+        runtime
+    };
+    let payloads = |runtime: &RedDBRuntime| -> Vec<String> {
+        let mut found = Vec::new();
+        for id in 1..=3 {
+            let rows = runtime
+                .execute_query(&format!("SELECT payload FROM torn_rows WHERE id = {id}"))
+                .expect("HASH read")
+                .result
+                .records;
+            assert_eq!(rows.len(), 1, "id {id}");
+            found.push(rows[0].get("payload").expect("payload").display_string());
+        }
+        let scan = runtime
+            .execute_query("SELECT id FROM torn_rows")
+            .expect("scan");
+        assert_eq!(scan.result.records.len(), 3);
+        found
+    };
+
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let runtime = open(path.into());
+        for sql in [
+            "UPDATE torn_rows SET payload = 'second' WHERE id = 1",
+            "INSERT INTO torn_rows (id,payload) VALUES (3,'third')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let page: u64 = std::env::var(CHILD_PAGE)
+            .expect("page")
+            .parse()
+            .expect("page id");
+        crate::storage::engine::pager::test_fail_next_pager_write(
+            Some(page * crate::storage::engine::PAGE_SIZE as u64),
+            17,
+        );
+        let error = runtime
+            .checkpoint()
+            .expect_err("the torn write must fail the checkpoint");
+        assert!(
+            error.to_string().contains("injected pager disk full"),
+            "{error}"
+        );
+        drop(runtime);
+        std::process::exit(197);
+    }
+
+    let directory = tempfile::tempdir().expect("torn rewrite fixture");
+    let path = directory.path().join("torn-rewrite.rdb");
+    let page = {
+        let runtime = open(path.clone());
+        for sql in [
+            "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
+            "CREATE TABLE torn_rows (id INT, payload TEXT)",
+            "CREATE UNIQUE INDEX torn_rows_id ON torn_rows (id) USING HASH",
+            "INSERT INTO torn_rows (id,payload) VALUES (1,'first'),(2,'keep')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        runtime.checkpoint().expect("baseline checkpoint");
+        // A table this small is one leaf: the page the delta rewrites.
+        runtime
+            .db()
+            .store()
+            .get_collection("torn_rows")
+            .expect("collection")
+            .backing_root_page()
+            .expect("rows on disk")
+    };
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "runtime::cold_keyed_models::a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery",
+            "--nocapture",
+        ])
+        .env(CHILD_PATH, &path)
+        .env(CHILD_PAGE, page.to_string())
+        .output()
+        .expect("torn rewrite child");
+    assert_eq!(
+        output.status.code(),
+        Some(197),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The file holds 17 bytes of the new image over the old one.
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&path).expect("database file");
+        let mut image = [0_u8; crate::storage::engine::PAGE_SIZE];
+        file.seek(SeekFrom::Start(
+            u64::from(page) * crate::storage::engine::PAGE_SIZE as u64,
+        ))
+        .expect("seek");
+        file.read_exact(&mut image).expect("page");
+        assert!(
+            crate::storage::engine::Page::from_bytes(image)
+                .verify_checksum()
+                .is_err(),
+            "the home write was not torn"
+        );
+    }
+    {
+        let runtime = open(path.clone());
+        assert_eq!(payloads(&runtime), ["'second'", "'keep'", "'third'"]);
+        runtime.checkpoint().expect("checkpoint after recovery");
+        assert!(runtime
+            .verify_persisted_indexes("torn_rows")
+            .expect("index integrity")
+            .is_empty());
+    }
+    let runtime = open(path.clone());
+    assert_eq!(payloads(&runtime), ["'second'", "'keep'", "'third'"]);
+}
+
 #[test]
 fn repeated_cold_boot_reuses_published_index_pages() {
     let directory = tempfile::tempdir().expect("cold growth fixture");
