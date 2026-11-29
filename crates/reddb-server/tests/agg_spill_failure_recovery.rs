@@ -214,6 +214,68 @@ fn repeated_failures_and_successes_reuse_one_directory_without_growth() {
 }
 
 #[test]
+fn partition_drain_merges_each_key_once_across_batches_and_residual() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
+    for batch in 1..=4 {
+        for key in 0..128 {
+            // Key zero is present even in the residual, and some keys are
+            // absent from alternate batches.
+            if key == 0 || (key + batch) % 3 != 0 {
+                aggregation
+                    .accumulate(key, CountState(batch))
+                    .expect("accumulate");
+            }
+        }
+        if batch < 4 {
+            aggregation.spill_partition().expect("write batch");
+        }
+    }
+    let mut seen = std::collections::HashMap::new();
+    let mut partitions = 0;
+    aggregation
+        .try_drain_partitions(
+            128,
+            |groups| {
+                partitions += 1;
+                for (key, count) in groups {
+                    assert!(seen.insert(key, count.0).is_none(), "duplicate group {key}");
+                }
+                Ok(())
+            },
+            std::convert::identity,
+        )
+        .expect("drain partitioned groups");
+    assert!(partitions > 1);
+    assert_eq!(seen.len(), 128);
+    for key in 0..128 {
+        let expected: u64 = (1..=4)
+            .filter(|batch| key == 0 || (key + batch) % 3 != 0)
+            .sum();
+        assert_eq!(seen[&key], expected);
+    }
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
+fn partition_drain_releases_files_when_merge_exceeds_its_limit() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
+    for key in 0..128 {
+        aggregation
+            .accumulate(key, CountState(1))
+            .expect("accumulate");
+    }
+    aggregation.spill_partition().expect("write batch");
+    let result = aggregation.try_drain_partitions(1, |_| Ok(()), std::convert::identity);
+    assert!(matches!(
+        result,
+        Err(SpillError::PartitionTooLarge { limit: 1 })
+    ));
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
 fn decoders_accept_short_reads_and_interrupted_reads_without_losing_records() {
     struct ShortReader<'a> {
         bytes: &'a [u8],

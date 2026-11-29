@@ -94,17 +94,7 @@ fn run_query(
     let runtime = prepare_aggregate_runtime_plan(query).expect("fixture aggregate planning");
     let slots = CompiledAggPlan::compile(&runtime.aggregate_projections).expect("fixture slots");
     let projections = effective_table_projections(query);
-    let groups: Vec<_> = inputs
-        .iter()
-        .map(|(tenant, input)| {
-            let values: Vec<_> = input.iter().copied().map(Value::Integer).collect();
-            let (_, state) = state(&runtime.aggregate_projections, &values);
-            Group {
-                values: vec![Value::text(*tenant)],
-                state,
-            }
-        })
-        .collect();
+    let groups = make_groups(&runtime.aggregate_projections, inputs);
     finish_aggregate_results_with_host(
         host,
         AggregateResultContext {
@@ -114,11 +104,70 @@ fn run_query(
             slots: &slots,
             sensitivity_source: sensitive,
         },
-        groups.iter().map(|group| AggregateGroupRef {
-            group_values: &group.values,
-            state: &group.state,
-        }),
+        groups.iter().map(group_ref),
     )
+}
+
+fn make_groups(projections: &[Projection], inputs: &[(&str, &[i64])]) -> Vec<Group> {
+    inputs
+        .iter()
+        .map(|(tenant, input)| {
+            let values: Vec<_> = input.iter().copied().map(Value::Integer).collect();
+            let (_, state) = state(projections, &values);
+            Group {
+                values: vec![Value::text(*tenant)],
+                state,
+            }
+        })
+        .collect()
+}
+
+fn group_ref(group: &Group) -> AggregateGroupRef<'_> {
+    AggregateGroupRef {
+        group_values: &group.values,
+        state: &group.state,
+    }
+}
+
+pub(super) fn partitioned_groups_use_global_order_and_pagination() {
+    let host = ResultHost::default();
+    let query = query("SELECT tenant, SUM(quantity) AS total FROM orders GROUP BY tenant HAVING MAX(quantity) > 2 ORDER BY total DESC LIMIT 1 OFFSET 1");
+    let runtime = prepare_aggregate_runtime_plan(&query).expect("fixture aggregate planning");
+    let slots = CompiledAggPlan::compile(&runtime.aggregate_projections).expect("fixture slots");
+    let projections = effective_table_projections(&query);
+    let groups = make_groups(
+        &runtime.aggregate_projections,
+        &[
+            ("blue", &[4]),
+            ("green", &[2]),
+            ("red", &[10]),
+            ("yellow", &[5]),
+        ],
+    );
+    let mut results = AggregateResults::new(
+        &host,
+        AggregateResultContext {
+            query: &query,
+            visible_projections: &projections,
+            runtime_plan: &runtime,
+            slots: &slots,
+            sensitivity_source: None,
+        },
+    );
+    for partition in groups.chunks(2) {
+        results
+            .extend(partition.iter().map(group_ref))
+            .expect("append partition");
+    }
+    let result = results.finish().expect("finalize all partitions");
+    assert_eq!(result.columns, ["tenant", "total"]);
+    assert_eq!(result.records.len(), 1);
+    assert_eq!(
+        result.records[0].get("tenant"),
+        Some(&Value::text("yellow"))
+    );
+    assert_eq!(result.records[0].get("total"), Some(&Value::Integer(5)));
+    assert_eq!(&*host.group_counts.borrow(), &[2, 4]);
 }
 
 pub(super) fn grouped_columns_and_hidden_values() {
