@@ -497,7 +497,7 @@ impl UnifiedStore {
             if checkpoint_skips_secondary_index_entity(collection, entity.id.raw()) {
                 continue;
             }
-            for ((_, spec, tree), run) in builds.iter().zip(&mut runs) {
+            for ((_, spec, _), run) in builds.iter().zip(&mut runs) {
                 let Some(length) = spec.projector.project(&entity, &mut key)? else {
                     continue;
                 };
@@ -511,12 +511,12 @@ impl UnifiedStore {
                 posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
                 run.push(&posting[..length + 8]);
                 if run.bytes() >= run_bytes {
-                    run.load(tree)?;
+                    run.spill(pager)?;
                 }
             }
         }
-        for ((_, _, tree), run) in builds.iter().zip(&mut runs) {
-            run.load(tree)?;
+        for ((_, _, tree), run) in builds.iter().zip(runs) {
+            run.finish(self, pager, tree)?;
         }
         for (name, spec, tree) in builds {
             next.insert(
@@ -539,13 +539,18 @@ pub(super) const POSTING_RUNS_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// A tree filled one posting at a time pays a root-to-leaf walk and a leaf
 /// rewrite per posting, each page proven on the way: about a millisecond per
 /// posting, which made the rebuild the cost of the checkpoint. Sorted, the
-/// same postings fill each leaf once. A rebuild larger than its run keeps the
-/// old path for what follows the first run.
+/// same postings fill each leaf once.
+///
+/// A rebuild larger than one run sorts each run into a tree of its own and
+/// merges them at the end. It used to go back to one posting at a time for
+/// everything after the first run: past about 120,000 rows on a 256 MiB
+/// store, where copying a 172,800-row table rebuilt its indexes for 14
+/// seconds with every writer waiting.
 #[derive(Default)]
 pub(super) struct PostingRun {
     bytes: Vec<u8>,
     spans: Vec<(u32, u16)>,
-    loaded: bool,
+    spilled: Vec<Arc<BTree>>,
 }
 
 impl PostingRun {
@@ -559,7 +564,67 @@ impl PostingRun {
         self.bytes.len() + self.spans.len() * std::mem::size_of::<(u32, u16)>()
     }
 
-    pub(super) fn load(&mut self, tree: &BTree) -> Result<(), StoreError> {
+    /// Set the postings collected so far aside, sorted, in a tree of their own.
+    pub(super) fn spill(&mut self, pager: &Arc<Pager>) -> Result<(), StoreError> {
+        if self.spans.is_empty() {
+            return Ok(());
+        }
+        let tree = UnifiedStore::new_derived_btree(pager)?;
+        self.write_sorted(&tree)?;
+        self.spilled.push(tree);
+        #[cfg(test)]
+        POSTING_RUNS_SPILLED.with(|spilled| spilled.set(spilled.get() + 1));
+        Ok(())
+    }
+
+    /// Load every posting pushed into `tree`, which must be empty.
+    pub(super) fn finish(
+        mut self,
+        store: &UnifiedStore,
+        pager: &Arc<Pager>,
+        tree: &BTree,
+    ) -> Result<(), StoreError> {
+        if self.spilled.is_empty() {
+            return self.write_sorted(tree);
+        }
+        self.spill(pager)?;
+        let failed = |error: reddb_engine::storage::btree::BTreeError| {
+            StoreError::Io(std::io::Error::other(error.to_string()))
+        };
+        let mut cursors = Vec::with_capacity(self.spilled.len());
+        let mut heads = std::collections::BinaryHeap::with_capacity(self.spilled.len());
+        for (run, spilled) in self.spilled.iter().enumerate() {
+            let mut cursor = spilled.cursor_first_frozen().map_err(failed)?;
+            if let Some((posting, _)) = cursor.next().map_err(failed)? {
+                heads.push(std::cmp::Reverse((posting, run)));
+            }
+            cursors.push(cursor);
+        }
+        let mut batch = Vec::with_capacity(POSTING_BATCH);
+        while let Some(std::cmp::Reverse((posting, run))) = heads.pop() {
+            batch.push((posting, Vec::new()));
+            if batch.len() == POSTING_BATCH {
+                tree.bulk_insert_sorted(&batch).map_err(failed)?;
+                batch.clear();
+            }
+            if let Some((posting, _)) = cursors[run].next().map_err(failed)? {
+                heads.push(std::cmp::Reverse((posting, run)));
+            }
+        }
+        tree.bulk_insert_sorted(&batch).map_err(failed)?;
+        drop(cursors);
+        self.discard(store);
+        Ok(())
+    }
+
+    /// Give back the trees of a rebuild that is not going to be loaded.
+    pub(super) fn discard(self, store: &UnifiedStore) {
+        for spilled in self.spilled {
+            store.retire_btree(spilled);
+        }
+    }
+
+    fn write_sorted(&mut self, tree: &BTree) -> Result<(), StoreError> {
         let failed = |error: reddb_engine::storage::btree::BTreeError| {
             StoreError::Io(std::io::Error::other(error.to_string()))
         };
@@ -569,24 +634,25 @@ impl PostingRun {
         };
         self.spans
             .sort_unstable_by(|a, b| posting(a).cmp(posting(b)));
-        if self.loaded {
-            for span in &self.spans {
-                tree.insert(posting(span), &[]).map_err(failed)?;
-            }
-        } else {
-            for chunk in self.spans.chunks(4096) {
-                let items: Vec<_> = chunk
-                    .iter()
-                    .map(|span| (posting(span).to_vec(), Vec::new()))
-                    .collect();
-                tree.bulk_insert_sorted(&items).map_err(failed)?;
-            }
+        for chunk in self.spans.chunks(POSTING_BATCH) {
+            let items: Vec<_> = chunk
+                .iter()
+                .map(|span| (posting(span).to_vec(), Vec::new()))
+                .collect();
+            tree.bulk_insert_sorted(&items).map_err(failed)?;
         }
-        self.loaded |= !self.spans.is_empty();
         self.spans.clear();
         self.bytes.clear();
         Ok(())
     }
+}
+
+/// Postings handed to a tree in one sorted call.
+const POSTING_BATCH: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static POSTING_RUNS_SPILLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

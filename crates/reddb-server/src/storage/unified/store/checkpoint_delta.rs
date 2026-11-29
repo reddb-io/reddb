@@ -84,6 +84,13 @@ pub(crate) const DELTA_CHECKPOINT_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
 /// How often a statement looks for such a collection.
 const DELTA_SAMPLE_MS: u64 = 5;
+/// WAL references always kept, whatever the page cache: those of one full
+/// delta, at a quarter of a kilobyte a row. The budget below it held about
+/// 4,300 rows on a 256 MiB store, less than the delta they prove; a statement
+/// that arrived just under the volume trigger went past it, the collection's
+/// references were dropped and the next checkpoint copied the whole table.
+const ROW_REFERENCES_FLOOR_BYTES: usize =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 256;
 /// Checkpoints by volume closer together than this are worth a warning,
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
@@ -198,7 +205,7 @@ impl UnifiedStore {
             .read()
             .references
             .memory_bytes()
-            >= self.checkpoint_rows_budget() / 2 / 4 * 3;
+            >= self.row_references_limit() / 4 * 3;
         large
             .into_iter()
             .find(|(name, manager)| {
@@ -427,34 +434,39 @@ impl UnifiedStore {
     /// delta within its bounds, and a retained WAL image for every changed row
     /// that still exists. It can still decline for other reasons, and then
     /// publishes the collection again inside the checkpoint.
-    pub(super) fn delta_is_ready(
+    ///
+    /// Answers with what is missing, or `None` when nothing is.
+    pub(super) fn delta_not_ready(
         &self,
         collection: &str,
         manager: &SegmentManager,
         changed: &[EntityId],
-    ) -> bool {
+    ) -> Option<&'static str> {
         let indexes = self
             .key_indices
             .read()
             .get(collection)
             .map_or(0, |keys| keys.secondary.len());
-        if !delta_fits(changed.len(), indexes)
-            || !self
-                .btree_indices
-                .read()
-                .get(collection)
-                .is_some_and(|tree| tree.has_page_proofs() && tree.root_page_id() != 0)
+        if !delta_fits(changed.len(), indexes) {
+            return Some("more changed rows than a delta takes");
+        }
+        if !self
+            .btree_indices
+            .read()
+            .get(collection)
+            .is_some_and(|tree| tree.has_page_proofs() && tree.root_page_id() != 0)
         {
-            return false;
+            return Some("no published tree to apply a delta to");
         }
         let retained = self.checkpoint_durable_rows.read();
         let mut key = (collection.to_owned(), EntityId::new(0));
-        changed.iter().all(|&id| {
+        let proven = changed.iter().all(|&id| {
             key.1 = id;
             manager.get_with(id, |_| ()).is_none()
                 || retained.rows.contains_key(&key)
                 || retained.references.get(collection, id).is_some()
-        })
+        });
+        (!proven).then_some("a changed row has no retained WAL record")
     }
 
     /// Bytes of WAL images and references kept for the next delta.
@@ -470,6 +482,11 @@ impl UnifiedStore {
             .clamp(16 * 1024, 8 * 1024 * 1024)
     }
 
+    /// Bytes of WAL references kept for the next delta.
+    fn row_references_limit(&self) -> usize {
+        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
+    }
+
     /// The WAL records of rows recovery replayed, kept like those of rows
     /// committed since: without them the first checkpoint after a crash
     /// copied every large table that had replayed rows.
@@ -480,11 +497,11 @@ impl UnifiedStore {
         if self.pager.is_none() || self.commit.is_none() {
             return;
         }
-        let limit = self.checkpoint_rows_budget();
+        let limit = self.row_references_limit();
         self.checkpoint_durable_rows
             .write()
             .references
-            .remember(references, limit / 2);
+            .remember(references, limit);
     }
 
     pub(super) fn carry_replayed_rows_past_tail_cut(&self, generation: u64) {
@@ -509,7 +526,9 @@ impl UnifiedStore {
         let mut removed: Vec<(String, EntityId)> = Vec::new();
         {
             let mut retained = self.checkpoint_durable_rows.write();
-            retained.references.remember(references, limit / 2);
+            retained
+                .references
+                .remember(references, self.row_references_limit());
             let limit = limit / 2;
             for action in actions {
                 match action {
