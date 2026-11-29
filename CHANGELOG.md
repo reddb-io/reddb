@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.43.10
+
+### Patch Changes
+
+- [#3022](https://github.com/reddb-io/reddb/pull/3022) [`f67f3ec`](https://github.com/reddb-io/reddb/commit/f67f3ecfd52984d63c0297db24fcb397eb2b0646) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The commit of an explicit transaction no longer walks a collection once for every row it wrote.
+
+  - At commit, the check for other versions of each written row walked the whole collection, copying every resident row, once per written row. The other versions of all written rows now come from one walk of each collection. On a debug build, the commit of 6,000 updated rows in a 66,000-row table takes 0.19 s instead of 451 s.
+
 ## 1.43.9
 
 ### Patch Changes
