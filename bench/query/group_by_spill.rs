@@ -3,9 +3,8 @@
 //! To measure the baseline, point the module path at the baseline agg_spill.rs
 //! and compile with `--cfg legacy_spill`.
 
-#[allow(dead_code)]
 #[path = "../../crates/reddb-server/src/storage/query/executors/agg_spill.rs"]
-mod agg_spill;
+pub mod agg_spill;
 
 use agg_spill::{AvgState, SpilledHashAgg};
 use std::alloc::{GlobalAlloc, Layout, System};
