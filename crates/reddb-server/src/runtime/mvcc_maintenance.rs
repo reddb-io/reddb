@@ -703,6 +703,90 @@ mod tests {
     /// before it holds any writer. It used to wait only with the writers
     /// held, for 25 microseconds a row, and then copied the table.
     #[test]
+    fn a_commit_walks_each_collection_it_wrote_once() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        for table in ["ledger", "audit"] {
+            runtime
+                .execute_query(&format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"
+                ))
+                .unwrap();
+            let values = (0..600)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO {table} (id, grp) VALUES {values}"))
+                .unwrap();
+        }
+        let walks = || COMMIT_CONFLICT_WALKS.with(|walks| walks.get());
+        let count = |query: &str| {
+            let result = runtime.execute_query(query).unwrap();
+            result.result.records[0].get("n").unwrap().display_string()
+        };
+
+        // Four hundred rows of one table and a hundred of another, updated
+        // and deleted: the commit looks for other versions of those rows with
+        // one walk of each table, not one for each row.
+        set_current_connection_id(41);
+        runtime.execute_query("BEGIN").unwrap();
+        runtime
+            .execute_query("UPDATE ledger SET grp = 1 WHERE id < 300")
+            .unwrap();
+        runtime
+            .execute_query("DELETE FROM ledger WHERE id >= 500")
+            .unwrap();
+        runtime
+            .execute_query("UPDATE audit SET grp = 1 WHERE id < 100")
+            .unwrap();
+        let before = walks();
+        runtime.execute_query("COMMIT").unwrap();
+        assert_eq!(walks() - before, 2, "one walk for each written table");
+        set_current_connection_id(42);
+        assert_eq!(
+            count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 1"),
+            "300"
+        );
+        assert_eq!(count("SELECT COUNT(*) AS n FROM ledger"), "500");
+        assert_eq!(
+            count("SELECT COUNT(*) AS n FROM audit WHERE grp = 1"),
+            "100"
+        );
+
+        // A row another transaction changed and committed after this one
+        // began still fails the commit, whichever of the two wrote it first.
+        set_current_connection_id(43);
+        runtime.execute_query("BEGIN").unwrap();
+        runtime
+            .execute_query("UPDATE ledger SET grp = 7 WHERE id = 10")
+            .unwrap();
+        set_current_connection_id(44);
+        runtime.execute_query("BEGIN").unwrap();
+        let second = runtime.execute_query("UPDATE ledger SET grp = 8 WHERE id = 10");
+        set_current_connection_id(43);
+        runtime.execute_query("COMMIT").unwrap();
+        set_current_connection_id(44);
+        let lost = match second {
+            Err(error) => Some(error.to_string()),
+            Ok(_) => runtime
+                .execute_query("COMMIT")
+                .err()
+                .map(|error| error.to_string()),
+        };
+        let _ = runtime.execute_query("ROLLBACK");
+        assert!(
+            lost.as_deref()
+                .is_some_and(|error| error.contains("conflict")),
+            "the second writer of a row was not refused: {lost:?}"
+        );
+        set_current_connection_id(42);
+        assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 7"), "1");
+        assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 8"), "0");
+    }
+
+    #[test]
     fn a_checkpoint_waits_for_a_scan_before_it_holds_writers() {
         use crate::storage::unified::store::{
             take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
