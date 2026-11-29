@@ -249,13 +249,35 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     let bounded_checkpoint = |phase: &str, limit: u64| {
         let pager = runtime.db().store().pager().expect("pager").clone();
         let before = pager.cache_stats();
+        reddb_engine::storage::page_cache::diag_trace_start();
         runtime.checkpoint().expect(phase);
+        let trace = reddb_engine::storage::page_cache::diag_trace_take();
         let after = pager.cache_stats();
         let reads = after.hits + after.misses - before.hits - before.misses;
-        eprintln!(
-            "{phase}: {reads} page reads, {} cache misses",
-            after.misses - before.misses
+        let mut by_thread = std::collections::BTreeMap::<String, Vec<u32>>::new();
+        for (page, thread) in &trace {
+            by_thread.entry(thread.clone()).or_default().push(*page);
+        }
+        let mut report = format!(
+            "DIAG {phase}: {reads} page reads, {} cache misses, {} traced, cpus {}\n",
+            after.misses - before.misses,
+            trace.len(),
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(0)
         );
+        for (thread, pages) in &by_thread {
+            report.push_str(&format!(
+                "DIAG   {thread}: {} reads, pages {:?}\n",
+                pages.len(),
+                pages
+            ));
+        }
+        eprintln!("{report}");
+        // DIAGNOSTIC ONLY: fail so that CI prints the trace of the first phase.
+        if limit == 192 {
+            panic!("{report}");
+        }
         assert!(
             reads < limit,
             "{phase} scanned unchanged history: {reads} page reads"

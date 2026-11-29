@@ -992,6 +992,7 @@ impl PageCache {
     }
 
     pub fn get(&self, page_id: u32) -> Option<Page> {
+        diag_trace_record(page_id);
         self.shard_for(page_id).get(page_id)
     }
 
@@ -1938,5 +1939,38 @@ mod tests {
             WORKERS,
             legacy_parallel
         );
+    }
+}
+
+// DIAGNOSTIC ONLY (branch diag/sparse-page-reads): who reads which page.
+static DIAG_TRACE: std::sync::Mutex<Option<Vec<(u32, String)>>> = std::sync::Mutex::new(None);
+static DIAG_TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn diag_trace_start() {
+    *DIAG_TRACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    DIAG_TRACE_ON.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn diag_trace_take() -> Vec<(u32, String)> {
+    DIAG_TRACE_ON.store(false, std::sync::atomic::Ordering::Release);
+    DIAG_TRACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
+}
+
+fn diag_trace_record(page_id: u32) {
+    if !DIAG_TRACE_ON.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let thread = std::thread::current();
+    let name = format!("{}#{:?}", thread.name().unwrap_or("?"), thread.id());
+    if let Some(trace) = DIAG_TRACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        trace.push((page_id, name));
     }
 }
