@@ -352,6 +352,61 @@ mod tests {
         );
     }
 
+    /// A checkpoint is due by volume before a statement, not between the
+    /// chunks of one: an UPDATE of 24,000 rows took 24 s instead of 10.6,
+    /// with every other writer waiting through six checkpoints inside it.
+    #[test]
+    fn a_statement_does_not_checkpoint_by_volume_between_its_own_chunks() {
+        use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("swept.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE swept (id INTEGER PRIMARY KEY, grp INTEGER)")
+            .unwrap();
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 2_000;
+        for start in (0..rows).step_by(500) {
+            let values = (start..(start + 500).min(rows))
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO swept (id, grp) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        let checkpoints = || {
+            runtime
+                .inner
+                .checkpoint_projection_stats
+                .snapshot(0)
+                .checkpoints_completed
+        };
+        let before = checkpoints();
+        let changed = runtime
+            .execute_query("UPDATE swept SET grp = 1 WHERE id < 12000")
+            .unwrap()
+            .affected_rows;
+        assert_eq!(changed, 12_000);
+        assert_eq!(
+            checkpoints() - before,
+            0,
+            "the statement took checkpoints between its own chunks"
+        );
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM swept WHERE grp = 1")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            "12000"
+        );
+    }
+
     const CRASH_CHILD: &str = "REDDB_CRASH_BEFORE_CHECKPOINT_PATH";
     const CRASH_TEST: &str = "runtime::mvcc_maintenance::tests::the_first_checkpoint_after_a_crash_writes_the_replayed_rows_not_the_table";
 

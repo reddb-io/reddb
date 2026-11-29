@@ -361,7 +361,7 @@ impl RedDBRuntime {
             });
             return result;
         }
-        self.drain_committed_writes_under_pressure(0)?;
+        self.checkpoint_before_statement()?;
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
@@ -545,11 +545,34 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
+        self.with_deferred_store_wal(capture_autocommit_events, true, f)
+    }
+
+    /// One chunk of a statement that is already running. The statement took
+    /// its checkpoint by volume, if one was due, before it began; between its
+    /// chunks only memory can ask for another.
+    pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
+        &self,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        self.with_deferred_store_wal(true, false, f)
+    }
+
+    fn with_deferred_store_wal<T>(
+        &self,
+        capture_autocommit_events: bool,
+        statement_begins: bool,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
         if self.inner.transaction_state.in_transaction(conn_id) {
             return self.with_deferred_store_wal_if_transaction(f);
         }
-        self.drain_committed_writes_under_pressure(0)?;
+        if statement_begins {
+            self.checkpoint_before_statement()?;
+        } else {
+            self.drain_committed_writes_under_pressure(0)?;
+        }
         if !capture_autocommit_events {
             return f();
         }

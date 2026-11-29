@@ -295,10 +295,24 @@ impl crate::RedDBRuntime {
     /// shared ceiling by starting at three quarters of the resident arena share.
     /// A checkpoint is also taken here when a large collection's changes are
     /// about to outgrow a delta.
+    /// Before an autocommit statement: a checkpoint may be due by memory or
+    /// by write volume.
+    pub(super) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
+        self.checkpoint_when_due(0, true)
+    }
+
+    /// While a statement admits the growth of its own rows: by memory only.
+    /// By volume there too, one UPDATE of 24,000 rows took six checkpoints
+    /// between its chunks: 24 s instead of 10.6, with every other writer
+    /// held through each of them.
     pub(super) fn drain_committed_writes_under_pressure(
         &self,
         growth_bytes: u64,
     ) -> RedDBResult<()> {
+        self.checkpoint_when_due(growth_bytes, false)
+    }
+
+    fn checkpoint_when_due(&self, growth_bytes: u64, by_volume: bool) -> RedDBResult<()> {
         let store = self.inner.db.store();
         if self.inner.db.options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
@@ -320,7 +334,7 @@ impl crate::RedDBRuntime {
                 >= threshold
         });
         // By volume too: see `collection_outgrowing_its_delta`.
-        let outgrowing = if memory {
+        let outgrowing = if memory || !by_volume {
             None
         } else {
             store.collection_outgrowing_its_delta()

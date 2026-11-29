@@ -2129,12 +2129,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     }
 
     /// Write header and sync to disk (public for checkpointer).
+    ///
+    /// The superblock write syncs the file after it writes its slot, which
+    /// covers everything written before it; a second sync here found nothing
+    /// to write and still went to the device.
     pub fn write_header_and_sync(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
-        self.write_header()?;
-        let file = self.file_lock()?;
-        file.sync_all()?;
-        Ok(())
+        self.write_header()
     }
 
     /// Set the checkpoint_in_progress flag in the header.
