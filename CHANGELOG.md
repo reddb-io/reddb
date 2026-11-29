@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.43.4
+
+### Patch Changes
+
+- [#3010](https://github.com/reddb-io/reddb/pull/3010) [`67ff562`](https://github.com/reddb-io/reddb/commit/67ff562d7c554bccb1c245845dddf34205331e4d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A statement no longer takes a checkpoint by write volume between its own chunks: an UPDATE of 24,000 rows took 23.9 s instead of 10.6 s since 1.43.2, with every writer held through six checkpoints inside it.
+
+  A header write no longer syncs the file twice: a checkpoint makes about ten fewer fsync calls.
+
 ## 1.43.3
 
 ### Patch Changes
