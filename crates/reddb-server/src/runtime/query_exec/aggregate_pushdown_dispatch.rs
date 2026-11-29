@@ -153,9 +153,10 @@ pub(super) fn try_execute_pushdown_aggregate(
                     return Ok(true);
                 }
             }
+            // A row without the column holds NULL in it: the NULL group.
             let group_key = match resolve_kind(&group_kind, entity) {
                 Some(v) => v.into_owned(),
-                None => return Ok(true),
+                None => Value::Null,
             };
             agg_inputs.clear();
             for slot in &lowered {
