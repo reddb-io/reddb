@@ -266,9 +266,9 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
                 .map(|n| n.get())
                 .unwrap_or(0)
         );
-        for (thread, pages) in &by_thread {
+        for (callers, pages) in &by_thread {
             report.push_str(&format!(
-                "DIAG   {thread}: {} reads, pages {:?}\n",
+                "DIAG   {:3} reads pages {:?} BY {callers}\n",
                 pages.len(),
                 pages
             ));

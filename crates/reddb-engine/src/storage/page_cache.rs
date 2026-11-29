@@ -1964,8 +1964,30 @@ fn diag_trace_record(page_id: u32) {
     if !DIAG_TRACE_ON.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let thread = std::thread::current();
-    let name = format!("{}#{:?}", thread.name().unwrap_or("?"), thread.id());
+    // Who asked: the nearest callers inside the engine and the server.
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let mut callers = Vec::new();
+    for line in backtrace.lines() {
+        let line = line.trim();
+        let Some((_, name)) = line.split_once(": ") else {
+            continue;
+        };
+        if !name.starts_with("reddb") && !name.starts_with("<reddb") {
+            continue;
+        }
+        if name.contains("page_cache::") || name.contains("diag_trace") {
+            continue;
+        }
+        callers.push(
+            name.replace("reddb_engine::storage::", "e::")
+                .replace("reddb_server::storage::unified::", "s::")
+                .replace("reddb_server::", "srv::"),
+        );
+        if callers.len() == 9 {
+            break;
+        }
+    }
+    let name = callers.join(" < ");
     if let Some(trace) = DIAG_TRACE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
