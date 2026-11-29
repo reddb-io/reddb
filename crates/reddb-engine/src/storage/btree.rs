@@ -199,6 +199,77 @@ pub struct BTreeCursor<P: PageStore> {
     immutable_leaf: Option<Box<Page>>,
 }
 
+/// Point lookups in ascending key order that keep the leaf of the last one.
+///
+/// `get` walks from the root for every key. A checkpoint asks about
+/// thousands of keys of one tree in order, most of them neighbours: this
+/// answers from the leaf in hand while the next key can only be there.
+/// It reads the tree as each leaf was when it was read, so it is for a caller
+/// that owns the tree's writes while it asks, as a checkpoint does.
+pub struct SortedProbe<'a, P: PageStore> {
+    tree: &'a BTree<P>,
+    leaf: Option<Page>,
+    last: Vec<u8>,
+}
+
+impl<P: PageStore> SortedProbe<'_, P> {
+    /// The value under `key`, which is not lower than the previous call's.
+    pub fn get(&mut self, key: &[u8], limit_bytes: usize) -> BTreeResult<Option<Vec<u8>>> {
+        if !self.holds(key)? {
+            self.leaf = self.tree.leaf_for(key)?;
+        }
+        let Some(page) = &self.leaf else {
+            return Ok(None);
+        };
+        match search_leaf(page, key)? {
+            SearchResult::Found(position) => {
+                let (_, stored) = read_leaf_cell_borrowed(page, position)?;
+                Ok(Some(value_layout::decode_with_budget(
+                    self.tree.pager.as_ref(),
+                    stored,
+                    limit_bytes,
+                )?))
+            }
+            SearchResult::NotFound(_) => Ok(None),
+        }
+    }
+
+    /// Whether `key` is in the tree; see [`Self::get`] for the order of keys.
+    pub fn contains(&mut self, key: &[u8]) -> BTreeResult<bool> {
+        if !self.holds(key)? {
+            self.leaf = self.tree.leaf_for(key)?;
+        }
+        Ok(match &self.leaf {
+            Some(page) => matches!(search_leaf(page, key)?, SearchResult::Found(_)),
+            None => false,
+        })
+    }
+
+    /// Whether the leaf in hand is the only one `key` can be in. Keys ascend,
+    /// so `key` is not before this leaf; it is not after it if the leaf holds
+    /// a key at least as high, or is the last one. A key that does not ascend
+    /// is looked up from the root like any first one.
+    fn holds(&mut self, key: &[u8]) -> BTreeResult<bool> {
+        let ascends = key >= self.last.as_slice();
+        self.last.clear();
+        self.last.extend_from_slice(key);
+        match &self.leaf {
+            Some(page) if ascends => leaf_holds_ascending(page, key),
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Whether `key`, not lower than a key already routed to `page`, belongs to
+/// that leaf too: the leaf has a key at least as high, or no leaf follows it.
+fn leaf_holds_ascending(page: &Page, key: &[u8]) -> BTreeResult<bool> {
+    if leaf_right_sibling(page) == 0 {
+        return Ok(true);
+    }
+    let cells = usize::from(page.cell_count());
+    Ok(cells > 0 && key <= read_leaf_cell_borrowed(page, cells - 1)?.0)
+}
+
 impl<P: PageStore> BTreeCursor<P> {
     /// Copy the position of an immutable cursor without advancing the original.
     pub(crate) fn fork_immutable(&self) -> Self {

@@ -224,10 +224,17 @@ impl UnifiedStore {
                 } else {
                     DELTA_CHECKPOINT_ROWS
                 };
+                // A checkpoint by volume can be taken at a later statement.
+                // Taken while a scan holds the collection it cannot write a
+                // delta and copies every row instead, with the writers
+                // waiting on it and the scan waiting too: after a restart, a
+                // COUNT of 379,000 rows and the first checkpoint did that to
+                // each other for more than thirty seconds.
                 mutations >= due as u64
                     && self
                         .checkpoint_pending_rows(name, manager)
                         .is_some_and(|rows| rows >= due)
+                    && manager.backing_is_free()
             })
             .map(|(name, _)| name)
     }
@@ -629,14 +636,16 @@ impl UnifiedStore {
         let mut upserts = Vec::new();
         let mut projected_bytes = 0_usize;
         let mut deferred = Vec::new();
+        // `ids` ascend, and so do their keys.
+        let mut published = tree.sorted_probe();
         for id in ids {
             // The cold path validates and applies these physical deletes with their postings.
             if logged_removals.contains(&id) {
                 continue;
             }
             let key = id.raw().to_be_bytes().to_vec();
-            let existing = tree
-                .get(&key)
+            let existing = published
+                .get(&key, usize::MAX)
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             let metadata = manager.get_metadata(id);
             let mut defer = false;
@@ -717,6 +726,7 @@ impl UnifiedStore {
             };
             upserts.push((id, source));
         }
+        drop(published);
         if manager.checkpoint_revisions() != current.segments {
             return declined("rows changed while the checkpoint read them");
         }

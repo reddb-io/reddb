@@ -72,20 +72,74 @@ impl<'a> PostingPlan<'a> {
                 "the changed index entries exceed 8 MiB",
             ));
         }
-        for (key, expected) in [(before.as_ref(), true), (after.as_ref(), false)] {
-            if let Some(key) = key {
-                let found = tree
-                    .get(key)
+        self.changes.push((tree, before, after));
+        Ok(true)
+    }
+
+    /// The trees the plan changes, each once.
+    fn trees(&self) -> Vec<&'a Arc<BTree>> {
+        let mut trees: Vec<&'a Arc<BTree>> = Vec::new();
+        for (tree, _, _) in &self.changes {
+            if !trees.iter().any(|known| Arc::ptr_eq(known, tree)) {
+                trees.push(tree);
+            }
+        }
+        trees
+    }
+
+    /// Whether every entry to remove is in its tree and every entry to add is
+    /// not. Asked per tree in key order, so a leaf answers for its
+    /// neighbours: one descent per entry was a quarter of a delta's time.
+    fn matches_its_trees(&self) -> Result<bool, StoreError> {
+        for tree in self.trees() {
+            let mut expected: Vec<(&[u8], bool)> = Vec::new();
+            for (owner, before, after) in &self.changes {
+                if Arc::ptr_eq(owner, tree) {
+                    expected.extend(before.as_deref().map(|key| (key, true)));
+                    expected.extend(after.as_deref().map(|key| (key, false)));
+                }
+            }
+            expected.sort_unstable();
+            let mut probe = tree.sorted_probe();
+            for (key, present) in expected {
+                let found = probe
+                    .contains(key)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                if found.is_some() != expected {
+                if found != present {
                     return Ok(super::checkpoint_delta::refused(
                         "an index entry does not match its row",
                     ));
                 }
             }
         }
-        self.changes.push((tree, before, after));
         Ok(true)
+    }
+
+    /// Add and remove the planned entries, each tree's additions in one
+    /// sorted pass instead of a descent and a leaf write for every entry.
+    fn apply(self) -> Result<(), StoreError> {
+        let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
+        for tree in self.trees() {
+            let mut added: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut removed: Vec<&[u8]> = Vec::new();
+            for (owner, before, after) in &self.changes {
+                if Arc::ptr_eq(owner, tree) {
+                    added.extend(after.iter().map(|key| (key.clone(), Vec::new())));
+                    removed.extend(before.as_deref());
+                }
+            }
+            added.sort_unstable();
+            tree.insert_sorted(&added).map_err(failed)?;
+            removed.sort_unstable();
+            for key in removed {
+                if !tree.delete(key).map_err(failed)? {
+                    return Err(StoreError::Serialization(
+                        "validated index posting disappeared".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -193,6 +247,9 @@ impl UnifiedStore {
                         }
                         let mut data_deletes = Vec::new();
                         let mut postings = PostingPlan::default();
+                        // `ids` ascend, and so do their keys: one leaf answers
+                        // for the rows that follow it.
+                        let mut published = tree.sorted_probe();
                         for id in &ids {
                             let mut after_key = None;
                             let eligible = manager.get_with(*id, |entity| {
@@ -211,7 +268,7 @@ impl UnifiedStore {
                             }
                             // Keep the old image only while comparing this row's projections.
                             let limit = 1024 * 1024;
-                            let old = match tree.get_with_budget(&id.raw().to_be_bytes(), limit) {
+                            let old = match published.get(&id.raw().to_be_bytes(), limit) {
                                 Ok(Some(bytes)) => {
                                     let record = EncodedRecord { id: *id, bytes };
                                     match record.decode_with_budget(self.format_version(), limit) {
@@ -261,6 +318,12 @@ impl UnifiedStore {
                                 }
                             }
                         }
+                        drop(published);
+                        if !postings.matches_its_trees()? {
+                            return super::checkpoint_delta::declined(
+                                "an index entry does not match its row",
+                            );
+                        }
                         let applied = self.apply_sparse_checkpoint_tree(
                             collection, manager, tree, previous, current, removed,
                         )?;
@@ -276,23 +339,7 @@ impl UnifiedStore {
                                     ));
                                 }
                             }
-                            for (index, before, after) in postings.changes {
-                                if let Some(key) = after {
-                                    index.insert(&key, &[]).map_err(|e| {
-                                        StoreError::Io(std::io::Error::other(e.to_string()))
-                                    })?;
-                                }
-                                if let Some(key) = before {
-                                    let removed = index.delete(&key).map_err(|e| {
-                                        StoreError::Io(std::io::Error::other(e.to_string()))
-                                    })?;
-                                    if !removed {
-                                        return Err(StoreError::Serialization(
-                                            "validated index posting disappeared".into(),
-                                        ));
-                                    }
-                                }
-                            }
+                            postings.apply()?;
                         }
                         Ok(applied)
                     })();
