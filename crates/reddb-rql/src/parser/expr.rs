@@ -218,14 +218,15 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            let Some((op, prec)) = self.peek_binop() else {
+            let operator = if self.starts_is_not_distinct_from()? {
+                let op = BinOp::IsNotDistinctFrom;
+                Some((op, op.precedence()))
+            } else {
+                self.peek_binop()
+            };
+            let Some((op, prec)) = operator else {
                 // Not a standard infix op — check for postfix forms.
                 if min_prec <= 32 {
-                    if min_prec > BinOp::IsNotDistinctFrom.precedence()
-                        && self.starts_is_not_distinct_from()?
-                    {
-                        break;
-                    }
                     let (node, consumed_postfix) = self.try_parse_postfix(left)?;
                     left = node;
                     if consumed_postfix {
@@ -253,6 +254,10 @@ impl<'a> Parser<'a> {
                     self.max_tokens,
                     self.position(),
                 ));
+            }
+            if op == BinOp::IsNotDistinctFrom {
+                left = self.parse_is_predicate(left)?;
+                continue;
             }
             self.advance()?; // consume the operator token
             let start_span = self.span_start_of(&left);
