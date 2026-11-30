@@ -690,10 +690,11 @@ async fn handle_parse<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    let inferred_param_type_oids = infer_pg_cast_param_type_oids(&msg.query);
-    let mut sql = rewrite_pg_parameter_casts(&msg.query);
-    if sql != msg.query
-        && reddb_rql::parser::parse_pg_temporary_sql(&msg.query, false)
+    let query = strip_statement_terminator(&msg.query);
+    let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
+    let mut sql = rewrite_pg_parameter_casts(query);
+    if sql != query
+        && reddb_rql::parser::parse_pg_temporary_sql(query, false)
             .is_ok_and(|parsed| {
                 parsed.is_some_and(|parsed| {
                     matches!(parsed.query, QueryExpr::CreateTable(table) if table.as_select.is_some())
@@ -701,7 +702,7 @@ where
             })
     {
         // The CTAS projection uses the cast type even when its parameter is NULL.
-        sql = msg.query;
+        sql = query.to_string();
     }
     let prepared_query = match prepared_registry.prepare(runtime, &sql) {
         Ok(prepared_query) => prepared_query,
@@ -1421,6 +1422,7 @@ async fn handle_simple_query<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    let sql = strip_statement_terminator(sql);
     // Empty query convention: PG emits EmptyQueryResponse instead of a
     // CommandComplete. Some clients (psql `\;`) rely on this.
     if sql.trim().is_empty() {
@@ -1488,6 +1490,10 @@ where
     )
     .await?;
     Ok(())
+}
+
+fn strip_statement_terminator(sql: &str) -> &str {
+    sql.trim_end().strip_suffix(';').unwrap_or(sql)
 }
 
 fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
@@ -2027,7 +2033,7 @@ mod tests {
         assert_row(&query(&mut first, "SELECT n FROM copied").await, b'1');
         let frames = query(
             &mut first,
-            "CREATE TEMP TABLE typed_null AS SELECT NULL::INT AS n",
+            "CREATE TEMP TABLE typed_null AS SELECT NULL::INT AS n;",
         )
         .await;
         assert_eq!(frames, vec![(b'C', b"SELECT 1\0".to_vec())]);
