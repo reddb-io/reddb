@@ -67,10 +67,31 @@ pub(in crate::runtime) fn collect_nested_read_tables(
             for e in &t.group_by_exprs {
                 collect_expr_subqueries(e, out);
             }
+            for order in &t.order_by {
+                if let Some(e) = &order.expr {
+                    collect_expr_subqueries(e, out);
+                }
+            }
         }
         QueryExpr::Join(j) => {
             walk_nested(&j.left, out);
             walk_nested(&j.right, out);
+            for item in &j.return_items {
+                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                    collect_expr_subqueries(expr, out);
+                }
+            }
+            if let Some(filter) = &j.filter {
+                collect_expr_subqueries(&reddb_rql::sql_lowering::filter_to_expr(filter), out);
+            }
+            if let Some(e) = &j.having {
+                collect_expr_subqueries(e, out);
+            }
+            for order in &j.order_by {
+                if let Some(e) = &order.expr {
+                    collect_expr_subqueries(e, out);
+                }
+            }
         }
         QueryExpr::Hybrid(h) => {
             walk_nested(&h.structured, out);

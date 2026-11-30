@@ -4,7 +4,7 @@ use super::authz::privilege::collect_nested_read_tables;
 use super::impl_core_result_cache_scopes::collect_table_refs;
 use super::{RedDBRuntime, RuntimeQueryResult};
 use crate::{RedDBError, RedDBResult};
-use reddb_rql::ast::{InsertEntityType, QueryExpr};
+use reddb_rql::ast::{Expr, FieldRef, InsertEntityType, QueryExpr, SelectItem, Span, TableSource};
 use reddb_types::Value;
 use std::collections::HashSet;
 
@@ -17,22 +17,22 @@ pub(crate) struct TemporaryTables {
 }
 
 impl TemporaryTables {
+    pub(crate) fn may_handle(&self, sql: &str) -> bool {
+        let start = sql.trim_start();
+        !self.names.is_empty()
+            || start
+                .get(..6)
+                .is_some_and(|verb| verb.eq_ignore_ascii_case("CREATE"))
+            || start.starts_with("--")
+            || start.starts_with("/*")
+    }
+
     pub(crate) fn try_execute(
         &mut self,
         primary: &RedDBRuntime,
         sql: &str,
         parameters: &[Value],
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
-        let start = sql.trim_start();
-        if self.names.is_empty()
-            && !start
-                .get(..6)
-                .is_some_and(|verb| verb.eq_ignore_ascii_case("CREATE"))
-            && !start.starts_with("--")
-            && !start.starts_with("/*")
-        {
-            return Ok(None);
-        }
         let Ok(Some(parsed)) =
             reddb_rql::parser::parse_pg_temporary_sql(sql, !self.names.is_empty())
         else {
@@ -49,6 +49,9 @@ impl TemporaryTables {
                 return Err(RedDBError::Query(
                     "temporary tables require an unqualified relation name".into(),
                 ));
+            }
+            if table.partition_by.is_some() {
+                return Err(unsupported("partitioned temporary tables"));
             }
             primary.check_write(super::write_gate::WriteKind::Ddl)?;
             primary
@@ -98,7 +101,32 @@ impl TemporaryTables {
                 result.statement_type = "drop table";
                 return Ok(Some(result));
             }
-            QueryExpr::Truncate(table) => return engine.execute_truncate(sql, table).map(Some),
+            QueryExpr::Truncate(table) => {
+                let mut result = engine.execute_truncate(sql, table)?;
+                result.statement_type = "truncate table";
+                return Ok(Some(result));
+            }
+            QueryExpr::Table(table)
+                if matches!(table.select_items.as_slice(), [SelectItem::Wildcard])
+                    && matches!(&table.source, None | Some(TableSource::Name(_))) =>
+            {
+                let contract = engine
+                    .db()
+                    .collection_contract_arc(&table.table)
+                    .ok_or_else(|| RedDBError::NotFound(table.table.clone()))?;
+                table.select_items = contract
+                    .declared_columns
+                    .iter()
+                    .map(|column| SelectItem::Expr {
+                        expr: Expr::Column {
+                            field: FieldRef::column("", &column.name),
+                            span: Span::synthetic(),
+                        },
+                        alias: None,
+                    })
+                    .collect();
+                table.columns.clear();
+            }
             QueryExpr::Insert(insert)
                 if insert.entity_type == InsertEntityType::Row && insert.columns.is_empty() =>
             {

@@ -92,6 +92,9 @@ impl PgQueryScope<'_> {
         sql: &str,
         params: &[ParamValue],
     ) -> crate::RedDBResult<Option<crate::runtime::OwnedQueryResult>> {
+        if !self.temporary_tables.may_handle(sql) {
+            return Ok(None);
+        }
         run_runtime_blocking(|| {
             execute_with_pg_auth_context(self.auth_context, || {
                 let values = params.iter().cloned().map(Value::from).collect::<Vec<_>>();
@@ -1959,6 +1962,9 @@ mod tests {
             .execute_query("CREATE TABLE shared_name (n INT)")
             .unwrap();
         runtime
+            .execute_query("CREATE TABLE persistent_only (n INT)")
+            .unwrap();
+        runtime
             .execute_query("INSERT INTO shared_name (n) VALUES (7)")
             .unwrap();
         let (mut first, first_handle) = connect(&runtime).await;
@@ -1976,8 +1982,33 @@ mod tests {
         )
         .await;
         query(&mut second, "INSERT INTO shared_name VALUES (2)").await;
-        assert_row(&query(&mut first, "SELECT n FROM SHARED_NAME").await, b'1');
+        assert_row(&query(&mut first, "SELECT * FROM SHARED_NAME").await, b'1');
         assert_row(&query(&mut second, "SELECT n FROM shared_name").await, b'2');
+        for sql in [
+            "SELECT a.n FROM shared_name a JOIN persistent_only b ON a.n=b.n",
+            "SELECT n FROM persistent_only ORDER BY (SELECT n FROM shared_name)",
+        ] {
+            write_frontend_frame(&mut first, b'Q', cstring_body(sql)).await;
+            let (tag, body) = read_backend_frame(&mut first).await;
+            assert_eq!(tag, b'E', "{sql}");
+            assert_eq!(error_response_field(&body, b'C'), Some("0A000"));
+            assert_eq!(read_backend_frame(&mut first).await.0, b'Z');
+        }
+
+        query(&mut first, "BEGIN").await;
+        write_frontend_frame(
+            &mut first,
+            b'Q',
+            cstring_body("INSERT INTO shared_name VALUES (9)"),
+        )
+        .await;
+        let (tag, body) = read_backend_frame(&mut first).await;
+        assert_eq!(tag, b'E');
+        assert_eq!(error_response_field(&body, b'C'), Some("0A000"));
+        assert_eq!(read_backend_frame(&mut first).await.0, b'Z');
+        query(&mut first, "ROLLBACK").await;
+        assert_row(&query(&mut first, "SELECT n FROM shared_name").await, b'1');
+
         query(&mut first, "DROP TABLE shared_name").await;
         assert_row(&query(&mut first, "SELECT n FROM shared_name").await, b'7');
 
