@@ -276,6 +276,11 @@ pub fn collect_indices(expr: &QueryExpr) -> Vec<usize> {
 #[allow(clippy::collapsible_match)]
 fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
     match expr {
+        QueryExpr::CreateTable(table) => {
+            if let Some(source) = &table.as_select {
+                collect_non_expr_indices(&source.query, out);
+            }
+        }
         QueryExpr::SearchCommand(SearchCommand::Similar {
             vector_param,
             limit_param,
@@ -425,6 +430,17 @@ fn bind_validated_parameters(
 ) -> Result<QueryExpr, UserParamError> {
     if !has_parameters {
         return Ok(expr.clone());
+    }
+
+    if let QueryExpr::CreateTable(table) = expr {
+        if let Some(source) = &table.as_select {
+            let mut bound = table.clone();
+            bound.as_select = Some(reddb_rql::ast::CreateTableSelect {
+                query: Box::new(bind_validated_parameters(&source.query, params, true)?),
+                sql: source.sql.clone(),
+            });
+            return Ok(QueryExpr::CreateTable(bound));
+        }
     }
 
     if let QueryExpr::Function(command) = expr {
@@ -1178,6 +1194,11 @@ fn visit_projection_parameters<F: FnMut(&Expr)>(
 
 fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
     match expr {
+        QueryExpr::CreateTable(table) => {
+            if let Some(source) = &table.as_select {
+                visit_query_expr(&source.query, visit);
+            }
+        }
         QueryExpr::Function(command) => {
             if let reddb_rql::stored_function::FunctionCommand::Call { arguments, .. } =
                 command.as_ref()

@@ -446,6 +446,7 @@ impl RedDBRuntime {
         };
         let create = CreateTableQuery {
             temporary: false,
+            as_select: None,
             collection_model: model,
             name: query.name.clone(),
             description: query.description.clone(),
