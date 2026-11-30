@@ -1157,7 +1157,7 @@ mod tests {
                 String::from_utf8_lossy(&child.stderr)
             );
             // The kind of frame the file ends inside.
-            let wal = directory.path().join("torn.rdb-uwal");
+            let wal = reddb_file::layout::unified_wal_path(&path);
             let mut records = crate::storage::wal::WalReader::open(&wal).unwrap().iter();
             for record in records.by_ref() {
                 if record.is_err() {

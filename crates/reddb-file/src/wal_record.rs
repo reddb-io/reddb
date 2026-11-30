@@ -824,8 +824,12 @@ mod tests {
         }
     }
 
+    /// A file that ends inside an ownership record reads as a WAL tail, like
+    /// any other frame: whether recovery may continue from it is decided by
+    /// the store, which knows that no page is written before its ownership
+    /// record is durable.
     #[test]
-    fn incomplete_page_ownership_wal_record_is_not_a_skippable_tail() {
+    fn incomplete_page_ownership_wal_record_reads_as_a_wal_tail() {
         let frame = MainWalRecordFrame::PageOwnership {
             record: crate::page_ownership_journal::PageOwnershipRecord::Reserve {
                 epoch: 9,
@@ -837,8 +841,8 @@ mod tests {
         for end in 1..bytes.len() {
             let error =
                 decode_main_wal_record_frame(&mut Cursor::new(&bytes[..end]), WAL_FILE_VERSION, 0)
-                    .expect_err("a partial ownership record must fail closed");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "prefix {end}");
+                    .expect_err("a partial ownership record is not a record");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "prefix {end}");
         }
     }
 
