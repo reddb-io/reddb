@@ -486,6 +486,7 @@ where
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
     let prepared_registry = PreparedRegistry::new();
+    let mut discard_until_sync = false;
 
     // Main query loop.
     loop {
@@ -494,6 +495,12 @@ where
             Err(PgWireError::Eof) => return Ok(()),
             Err(e) => return Err(e),
         };
+        // Keep the Parse error as the only response to this extended-query batch.
+        if discard_until_sync
+            && !matches!(&frame, FrontendMessage::Sync | FrontendMessage::Terminate)
+        {
+            continue;
+        }
 
         // PG sessions are serial, but every session competes for the same
         // runtime-wide engine budget as HTTP, gRPC and RedWire. Admission is
@@ -534,7 +541,7 @@ where
             FrontendMessage::Parse(msg) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_parse(
+                discard_until_sync = !handle_parse(
                     &mut response,
                     &runtime,
                     &prepared_registry,
@@ -598,6 +605,7 @@ where
                 continue;
             }
             FrontendMessage::Sync => {
+                discard_until_sync = false;
                 write_frame(
                     &mut stream,
                     &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
@@ -645,7 +653,7 @@ async fn handle_parse<S>(
     prepared: &mut HashMap<String, PgPreparedStatement>,
     portals: &HashMap<String, PgPortal>,
     msg: super::protocol::ParseMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -660,7 +668,7 @@ where
                 _ => "42601",
             };
             send_error(stream, code, &message).await?;
-            return Ok(());
+            return Ok(false);
         }
     };
     let mut param_type_oids = msg.param_type_oids;
@@ -691,7 +699,8 @@ where
             portals,
         );
     }
-    write_frame(stream, &BackendMessage::ParseComplete).await
+    write_frame(stream, &BackendMessage::ParseComplete).await?;
+    Ok(true)
 }
 
 async fn handle_bind<S>(
@@ -2021,6 +2030,23 @@ mod tests {
 
         write_startup(&mut client_io).await;
         read_until_ready(&mut client_io).await;
+
+        write_frontend_frame(
+            &mut client_io,
+            b'P',
+            parse_body("", "SELECT 1 ORDER BY 2", &[]),
+        )
+        .await;
+        write_frontend_frame(&mut client_io, b'B', bind_body("", "", &[], &[], &[])).await;
+        write_frontend_frame(&mut client_io, b'D', describe_body(b'P', "")).await;
+        write_frontend_frame(&mut client_io, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client_io, b'S', Vec::new()).await;
+        let frames = read_until_ready(&mut client_io).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"EZ"
+        );
+        assert!(frames[0].1.windows(7).any(|field| field == b"C42P10\0"));
 
         write_frontend_frame(
             &mut client_io,
