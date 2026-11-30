@@ -10,6 +10,7 @@ pub const PARAMETER_PROJECTION_PREFIX: &str = "__user_param_projection__:";
 // A trailing argument carried by the compatibility AST. Keeping the predicate
 // as an Expr retains ordinary parameter binding and column authorization.
 pub const AGGREGATE_FILTER: &str = "__AGG_FILTER";
+const SUM_DISTINCT_INPUT: &str = "__SUM_DISTINCT_INPUT";
 
 pub fn aggregate_filter_expr(args: &[Expr]) -> Option<(&[Expr], &Expr)> {
     let (Expr::FunctionCall { name, args, .. }, inputs) = args.split_last()? else {
@@ -29,6 +30,33 @@ pub fn aggregate_filter_projection(args: &[Projection]) -> Option<(&[Projection]
         return None;
     };
     Some((inputs, condition_projection_expr(condition)?))
+}
+
+/// SUM(DISTINCT) retains its typed input through legacy projection lowering.
+pub fn sum_distinct_input(projection: &Projection) -> Option<&Expr> {
+    let Projection::Function(name, args) = projection else {
+        return None;
+    };
+    let (SUM_DISTINCT_INPUT, [input]) = (name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    condition_projection_expr(input)
+}
+
+pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
+    args.iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            if index == 0 && name.eq_ignore_ascii_case("SUM_DISTINCT") {
+                Some(Projection::Function(
+                    SUM_DISTINCT_INPUT.to_string(),
+                    vec![case_condition_projection(arg.clone())],
+                ))
+            } else {
+                expr_to_projection(arg)
+            }
+        })
+        .collect()
 }
 
 /// Recursively check whether `expr` contains any `Expr::Parameter` node.
@@ -128,9 +156,7 @@ pub fn expr_to_projection(expr: &Expr) -> Option<Projection> {
         }
         Expr::FunctionCall { name, args, .. } => Some(Projection::Function(
             name.to_uppercase(),
-            args.iter()
-                .map(expr_to_projection)
-                .collect::<Option<Vec<_>>>()?,
+            function_args_to_projections(name, args)?,
         )),
         Expr::Case {
             branches, else_, ..
@@ -283,6 +309,9 @@ pub fn effective_vector_filter(query: &VectorQuery) -> Option<MetadataFilter> {
 }
 
 pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<String>)> {
+    if let Some(input) = sum_distinct_input(projection) {
+        return Some((input.clone(), None));
+    }
     match projection {
         Projection::All => Some((
             Expr::Column {
@@ -1001,23 +1030,26 @@ fn render_expr_label_prec(expr: &Expr, parent_prec: u8) -> String {
             format!("CAST({} AS {target})", render_expr_label(inner))
         }
         Expr::FunctionCall { name, args, .. } => {
-            if let Some((inputs, predicate)) = aggregate_filter_expr(args) {
+            let format_call = |inputs: &[Expr]| {
                 let inputs = inputs
                     .iter()
                     .map(render_expr_label)
                     .collect::<Vec<_>>()
                     .join(", ");
+                if name.eq_ignore_ascii_case("SUM_DISTINCT") {
+                    format!("SUM(DISTINCT {inputs})")
+                } else {
+                    format!("{name}({inputs})")
+                }
+            };
+            if let Some((inputs, predicate)) = aggregate_filter_expr(args) {
                 return format!(
-                    "{name}({inputs}) FILTER (WHERE {})",
+                    "{} FILTER (WHERE {})",
+                    format_call(inputs),
                     render_expr_label(predicate)
                 );
             }
-            let args = args
-                .iter()
-                .map(render_expr_label)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{name}({args})")
+            format_call(args)
         }
         Expr::Case {
             branches, else_, ..

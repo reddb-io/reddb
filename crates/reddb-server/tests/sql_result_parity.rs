@@ -15,6 +15,52 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE distinct_values (bucket INT, n BIGINT, divisor INT, keep BOOLEAN)",
+        "INSERT INTO distinct_values (bucket, n, divisor, keep) VALUES (1,9007199254740993,2,TRUE),(1,9007199254740993,2,TRUE),(1,9007199254740994,1,TRUE),(1,NULL,NULL,TRUE),(1,100,0,FALSE),(2,1,0,NULL)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT bucket, SUM(DISTINCT n) FILTER (WHERE keep) AS exact, SUM(DISTINCT n) FILTER (WHERE NOT keep) AS rejected, SUM(DISTINCT 6 / divisor + 1) FILTER (WHERE keep) AS quotients FROM distinct_values GROUP BY bucket ORDER BY bucket")
+        .expect("sum separate sets of admitted values");
+    let [first, second] = result.result.records.as_slice() else {
+        panic!("expected two groups");
+    };
+    assert_eq!(
+        first.get("exact"),
+        Some(&Value::Integer(18_014_398_509_481_987))
+    );
+    assert_eq!(first.get("rejected"), Some(&Value::Integer(100)));
+    assert_eq!(first.get("quotients"), Some(&Value::Integer(11)));
+    assert_eq!(second.get("exact"), Some(&Value::Null));
+    assert_eq!(second.get("quotients"), Some(&Value::Null));
+
+    let result = runtime
+        .execute_query("SELECT bucket, SUM(DISTINCT divisor) FILTER (WHERE keep) AS total FROM distinct_values GROUP BY bucket HAVING SUM(DISTINCT divisor) FILTER (WHERE keep) > 0 ORDER BY SUM(DISTINCT n) FILTER (WHERE keep)")
+        .expect("use filtered sums in HAVING and ORDER BY");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(3))
+    );
+}
+
+#[test]
+fn sum_distinct_over_a_join_counts_repeated_values_once() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT SUM(DISTINCT r.r_no) FILTER (WHERE l.row_no > 0) AS unique_right, SUM(r.r_no) AS all_right, SUM(DISTINCT l.row_no) AS unique_left FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code")
+        .expect("aggregate distinct join values");
+    let record = &result.result.records[0];
+    assert_eq!(record.get("unique_right"), Some(&Value::Integer(30)));
+    assert_eq!(record.get("all_right"), Some(&Value::Integer(60)));
+    assert_eq!(record.get("unique_left"), Some(&Value::Integer(5)));
+}
+
+#[test]
 fn aggregate_filters_skip_rows_before_argument_evaluation() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -449,6 +495,9 @@ fn group_by_join_authorizes_unprojected_group_columns() {
     let denied_filter = runtime.execute_query("SELECT SUM(l.row_no) FILTER (WHERE r.r_no > 0) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code");
     let denied_table_filter =
         runtime.execute_query("SELECT SUM(join_code) FILTER (WHERE r_no > 0) FROM compat_r");
+    let denied_distinct = runtime.execute_query("SELECT SUM(DISTINCT r.r_no + 1) FILTER (WHERE FALSE) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code");
+    let denied_table_distinct =
+        runtime.execute_query("SELECT SUM(DISTINCT r_no + 1) FILTER (WHERE FALSE) FROM compat_r");
     clear_current_auth_identity();
 
     assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
@@ -457,7 +506,12 @@ fn group_by_join_authorizes_unprojected_group_columns() {
         error.contains("cannot select column `compat_r.r_no`"),
         "{error}"
     );
-    for denied in [denied_filter, denied_table_filter] {
+    for denied in [
+        denied_filter,
+        denied_table_filter,
+        denied_distinct,
+        denied_table_distinct,
+    ] {
         let error = denied
             .expect_err("protected aggregate filter column")
             .to_string();
