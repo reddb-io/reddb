@@ -101,7 +101,10 @@ fn child(case_path: &Path) -> ! {
         .map(|id| format!("({id}, 0)"))
         .collect::<Vec<_>>();
     runtime
-        .execute_query(&format!("INSERT INTO counters VALUES {}", rows.join(",")))
+        .execute_query(&format!(
+            "INSERT INTO counters (id, n) VALUES {}",
+            rows.join(",")
+        ))
         .expect("seed counters");
     runtime.checkpoint().expect("checkpoint fixture");
     let store = runtime.db().store();
