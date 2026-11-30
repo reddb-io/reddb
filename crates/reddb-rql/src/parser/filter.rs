@@ -339,9 +339,13 @@ impl<'a> Parser<'a> {
             self.peek(),
             Token::Eq | Token::Ne | Token::Lt | Token::Le | Token::Gt | Token::Ge
         );
-        if (at_clause_boundary && expr_is_booleanish(&lhs))
-            || (!compared && expr_is_boolean_function_call(&lhs))
-        {
+        if at_clause_boundary && expr_is_booleanish(&lhs) {
+            // Parentheses carry no meaning of their own: `(id = $1)` and
+            // `(id = $1 OR id = $2)` lower to the typed form they have
+            // without them, which index selection and DML targeting match.
+            return Ok(crate::sql_lowering::expr_to_filter(&lhs));
+        }
+        if !compared && expr_is_boolean_function_call(&lhs) {
             return Ok(Filter::CompareExpr {
                 lhs,
                 op: CompareOp::Eq,
@@ -658,6 +662,22 @@ mod tests {
             "filter did not consume all input: {input:?}"
         );
         filter
+    }
+
+    #[test]
+    fn a_parenthesised_predicate_parses_to_its_typed_form() {
+        let Filter::And(left, right) = parse("completed_at IS NULL AND (id = 7)") else {
+            panic!("expected AND");
+        };
+        assert!(matches!(*left, Filter::IsNull(_)));
+        assert_compare_integer(&right, "id", CompareOp::Eq, 7);
+        let Filter::Or(first, second) = parse("(id = 1 OR id = 2)") else {
+            panic!("expected OR");
+        };
+        assert_compare_integer(&first, "id", CompareOp::Eq, 1);
+        assert_compare_integer(&second, "id", CompareOp::Eq, 2);
+        assert_eq!(parse("(id = 1 OR id = 2)"), parse("id = 1 OR id = 2"));
+        assert_eq!(parse("NOT (id = 3)"), parse("NOT id = 3"));
     }
 
     fn parse_err(input: &str) -> ParseError {

@@ -462,6 +462,39 @@ fn for_each_merged_posting(
 
 // A bounded, iterative AND walk. Unsupported predicates remain residual SQL
 // checks; never extract a candidate restriction from inside an OR.
+/// The column and values of `column IN (v, …)`, or of a disjunction of
+/// equalities and `IN` lists over one column, which means the same list.
+/// `None` past [`IN_LOOKUP_VALUES_MAX`] values or for any other disjunct.
+fn equality_disjunction(filter: &Filter) -> Option<(&FieldRef, Vec<reddb_types::Value>)> {
+    let mut pending = vec![filter];
+    let mut column: Option<&FieldRef> = None;
+    let mut values = Vec::new();
+    while let Some(filter) = pending.pop() {
+        let (field, more) = match filter {
+            Filter::Or(left, right) => {
+                pending.push(right);
+                pending.push(left);
+                continue;
+            }
+            Filter::Compare {
+                field,
+                op: CompareOp::Eq,
+                value,
+            } => (field, std::slice::from_ref(value)),
+            Filter::In { field, values } => (field, values.as_slice()),
+            _ => return None,
+        };
+        if !matches!(field, FieldRef::TableColumn { .. }) || *column.get_or_insert(field) != field {
+            return None;
+        }
+        values.extend_from_slice(more);
+        if values.len() > IN_LOOKUP_VALUES_MAX {
+            return None;
+        }
+    }
+    Some((column?, values))
+}
+
 fn conjuncts(filter: &Filter) -> Option<Vec<&Filter>> {
     let mut pending = vec![filter];
     let mut leaves = Vec::new();
@@ -1453,7 +1486,8 @@ impl IndexStore {
         self.paged_btree_in_lookup(collection, filter)
     }
 
-    /// `column IN (v, …)`, a conjunct of `filter`, as the union of the rows
+    /// `column IN (v, …)` or `column = v OR column = w …`, a conjunct of
+    /// `filter`, as the union of the rows
     /// an index names for each value: at most [`IN_LOOKUP_VALUES_MAX`]
     /// values, and no more rows in all than one range read admits. `None`
     /// when any value is not answered by an index. The complete filter is
@@ -1466,14 +1500,11 @@ impl IndexStore {
         let Some(leaves) = conjuncts(filter) else {
             return Ok(None);
         };
-        let Some((field, values)) = leaves.iter().find_map(|leaf| match leaf {
-            Filter::In {
-                field: field @ FieldRef::TableColumn { .. },
-                values,
-            } if !values.is_empty() && values.len() <= IN_LOOKUP_VALUES_MAX => {
-                Some((field, values))
-            }
-            _ => None,
+        let Some((field, values)) = leaves.iter().find_map(|leaf| {
+            matches!(leaf, Filter::In { .. } | Filter::Or(..))
+                .then(|| equality_disjunction(leaf))
+                .flatten()
+                .filter(|(_, values)| !values.is_empty())
         }) else {
             return Ok(None);
         };
@@ -1816,6 +1847,45 @@ mod tests {
         assert_eq!(
             affected("UPDATE ordered_rows SET payload = 'equal' WHERE label = 'key-05'"),
             1
+        );
+        // A parenthesised key predicate is the same predicate.
+        let mut grouped = ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE payload <> 'none' AND (label = 'key-04' OR label = 'key-06')",
+        );
+        grouped.sort();
+        assert_eq!(grouped, vec![4, 6]);
+        assert_eq!(
+            ids(&runtime, "SELECT id FROM ordered_rows WHERE (id = 8)"),
+            [8]
+        );
+        assert_eq!(
+            affected(
+                "UPDATE ordered_rows SET payload = 'grouped' WHERE payload <> 'grouped' \
+                 AND (label = 'key-04' OR label = 'key-06')"
+            ),
+            2
+        );
+        let bound = |sql: &str, params: &[Value]| {
+            runtime
+                .execute_query_with_params(sql, params)
+                .expect(sql)
+                .affected_rows
+        };
+        assert_eq!(
+            bound(
+                "UPDATE ordered_rows SET payload = $1 WHERE payload <> $1 AND (id = $2)",
+                &[Value::text("bound"), Value::Integer(8)]
+            ),
+            1
+        );
+        assert_eq!(
+            bound(
+                "UPDATE ordered_rows SET payload = $1 WHERE payload <> $1 AND (id = $2 OR id = $3)",
+                &[Value::text("bound"), Value::Integer(8), Value::Integer(9)]
+            ),
+            1,
+            "row 8 already holds the value"
         );
         // Rows written after the published tree, in the overlay.
         runtime

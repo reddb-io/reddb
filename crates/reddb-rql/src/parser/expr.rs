@@ -748,22 +748,20 @@ impl<'a> Parser<'a> {
             });
         }
 
-        if function_name.eq_ignore_ascii_case("COUNT") {
-            if self.consume(&Token::Star)? {
-                self.expect(Token::RParen)?;
-                let end = self.position();
-                return Ok(Expr::FunctionCall {
-                    name: function_name,
-                    args: vec![Expr::Column {
-                        field: FieldRef::TableColumn {
-                            table: String::new(),
-                            column: "*".to_string(),
-                        },
-                        span: Span::synthetic(),
-                    }],
-                    span: Span::new(start, end),
-                });
-            }
+        if function_name.eq_ignore_ascii_case("COUNT") && self.consume(&Token::Star)? {
+            self.expect(Token::RParen)?;
+            let end = self.position();
+            return Ok(Expr::FunctionCall {
+                name: function_name,
+                args: vec![Expr::Column {
+                    field: FieldRef::TableColumn {
+                        table: String::new(),
+                        column: "*".to_string(),
+                    },
+                    span: Span::synthetic(),
+                }],
+                span: Span::new(start, end),
+            });
         }
 
         // CONFIG()/KV() take bare dotted config paths as arguments
