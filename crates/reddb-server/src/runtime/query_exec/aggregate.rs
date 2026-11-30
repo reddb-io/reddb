@@ -1973,11 +1973,17 @@ mod agg_spill_codec {
         let mut sets = Vec::with_capacity(length);
         for _ in 0..length {
             let size = r_len(r).map_err(SpillError::Io)?;
-            // Account for partially filled nodes and their child pointers.
-            let slots = size.checked_mul(4).ok_or_else(|| {
-                SpillError::Codec("SUM DISTINCT spill decode allocation overflow".into())
-            })?;
-            budget.charge_elements::<CanonicalKey>(slots)?;
+            if size != 0 {
+                // Even a singleton allocates a root node. Also account for
+                // partially filled descendant nodes and their child pointers.
+                let slots = size
+                    .checked_mul(4)
+                    .and_then(|n| n.checked_add(12))
+                    .ok_or_else(|| {
+                        SpillError::Codec("SUM DISTINCT spill decode allocation overflow".into())
+                    })?;
+                budget.charge_elements::<CanonicalKey>(slots)?;
+            }
             let mut set = BTreeSet::new();
             for _ in 0..size {
                 let key = r_canonical_key(r, budget)?;
@@ -3366,7 +3372,7 @@ mod materialization_limit_tests {
 #[cfg(test)]
 mod shared_kernel_spill_tests {
     use super::*;
-    use crate::storage::query::executors::agg_spill::{Mergeable, SpillCodec};
+    use crate::storage::query::executors::agg_spill::{Mergeable, SpillCodec, SpillDecodeBudget};
 
     #[test]
     fn native_spill_prefixes_do_not_treat_truncation_as_clean_eof() {
@@ -3451,6 +3457,44 @@ mod shared_kernel_spill_tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn sum_distinct_spill_charges_the_root_node_for_a_single_value() {
+        let projection = Projection::Function("SUM_DISTINCT".into(), vec![Projection::column("n")]);
+        let plan = CompiledAggPlan::compile(&[projection]).expect("SUM DISTINCT plan");
+        let mut state = SlottedAggState::new(&plan);
+        state.accumulate(
+            &NativeAggregateHost,
+            &plan.proj_slots[0],
+            Value::Integer(42),
+        );
+        let group = AggregateGroup {
+            group_values: Vec::new(),
+            state,
+        };
+        let mut encoded = Vec::new();
+        group
+            .encode(&mut encoded)
+            .expect("encode SUM DISTINCT state");
+
+        let small_budget = 8 * std::mem::size_of::<reddb_types::CanonicalKey>();
+        assert!(encoded.len() < small_budget);
+        let decoded = AggregateGroup::decode_with_budget(
+            &mut encoded.as_slice(),
+            &mut SpillDecodeBudget::new(small_budget),
+        );
+        assert!(decoded.is_err(), "decoding must admit the root allocation");
+        let decoded = AggregateGroup::decode_with_budget(
+            &mut encoded.as_slice(),
+            &mut SpillDecodeBudget::new(4096),
+        )
+        .expect("enough room to decode SUM DISTINCT state")
+        .expect("group");
+        assert_eq!(
+            decoded.state.sum_distinct_values,
+            group.state.sum_distinct_values
+        );
     }
 }
 
