@@ -432,6 +432,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&first),
+                enqueued_at: None,
             },
             Request {
                 prepare: Box::new(|_, previous| {
@@ -440,6 +441,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&invalid),
+                enqueued_at: None,
             },
             Request {
                 prepare: Box::new(|_, previous| {
@@ -452,6 +454,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&second),
+                enqueued_at: None,
             },
         ]);
         assert!(first.lock().as_ref().expect("first result").is_err());
@@ -487,6 +490,7 @@ mod tests {
                 prepare: Box::new(|_, _| Err(StoreError::Io(std::io::Error::other("rejected")))),
                 bytes: 0,
                 result: Arc::clone(&invalid),
+                enqueued_at: None,
             },
             Request {
                 prepare: Box::new(|_, previous| {
@@ -499,6 +503,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&valid),
+                enqueued_at: None,
             },
         ]);
         assert!(invalid.lock().as_ref().expect("invalid result").is_err());
@@ -534,6 +539,7 @@ mod tests {
                     }),
                     bytes: 0,
                     result: Arc::clone(result),
+                    enqueued_at: None,
                 })
                 .collect(),
         );

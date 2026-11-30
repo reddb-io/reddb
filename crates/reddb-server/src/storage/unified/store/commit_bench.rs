@@ -1,7 +1,8 @@
 //! File-backed commit diagnostic. Run in release with `persistent_commit_matrix -- --ignored --nocapture`.
 
+use crate::api::DurabilityMode;
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use crate::{DurabilityMode, RedDBOptions, RedDBRuntime};
+use crate::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
