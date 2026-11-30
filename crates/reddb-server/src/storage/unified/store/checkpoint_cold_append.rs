@@ -166,6 +166,7 @@ impl UnifiedStore {
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
+        let started = std::time::Instant::now();
         // Postings are reconciled against the image this checkpoint publishes
         // for each row: a version of a transaction still open is deferred and
         // a delete it has not committed is left out, as the data tree does.
@@ -397,6 +398,7 @@ impl UnifiedStore {
                                 "an index entry does not match its row",
                             );
                         }
+                        let projecting = std::time::Instant::now();
                         let applied = self.apply_sparse_checkpoint_tree(
                             collection, manager, tree, previous, current, removed,
                         )?;
@@ -412,7 +414,27 @@ impl UnifiedStore {
                                     ));
                                 }
                             }
+                            let updating_indexes = std::time::Instant::now();
+                            let posting_changes = postings.changes.len();
                             postings.apply()?;
+                            let finished = std::time::Instant::now();
+                            let held_ms = finished.duration_since(started).as_millis() as u64;
+                            if held_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
+                                tracing::info!(
+                                    collection,
+                                    held_ms,
+                                    validate_ms =
+                                        projecting.duration_since(started).as_millis() as u64,
+                                    data_ms =
+                                        updating_indexes.duration_since(projecting).as_millis()
+                                            as u64,
+                                    postings_ms =
+                                        finished.duration_since(updating_indexes).as_millis()
+                                            as u64,
+                                    posting_changes,
+                                    "checkpoint applied cold delta"
+                                );
+                            }
                         }
                         Ok(applied)
                     })();

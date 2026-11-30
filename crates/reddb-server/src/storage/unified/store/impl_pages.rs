@@ -6,7 +6,7 @@ pub(super) const CHECKPOINT_BATCH_ROWS: usize = 512;
 
 /// A checkpoint that held writers for at least this long logs where the time
 /// went. Shorter ones, such as the second pass of a flush, are not worth a line.
-const CHECKPOINT_PHASES_REPORTED_FROM_MS: u64 = 200;
+pub(super) const CHECKPOINT_PHASES_REPORTED_FROM_MS: u64 = 200;
 
 #[path = "paced_primary.rs"]
 pub(super) mod paced_primary;
@@ -280,6 +280,7 @@ fn switch_paged_catalog(
     mut retired: Vec<u32>,
     released_deferred: &[u32],
 ) -> Result<Vec<u32>, PagerError> {
+    let started = std::time::Instant::now();
     retired.extend(existing_overflow_chain(pager)?);
     let previous_root = pager.manifest_page_id()?;
     if previous_root >= reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE {
@@ -306,13 +307,17 @@ fn switch_paged_catalog(
         );
     }
     // Publish only after all children, data pages and proof paths are durable.
+    let dirty_pages = pager.dirty_page_count();
+    let syncing = std::time::Instant::now();
     pager.sync()?;
+    let sync_ms = syncing.elapsed().as_millis() as u64;
     #[cfg(test)]
     checkpoint_overlap::pause_catalog_publication();
     #[cfg(test)]
     if std::env::var_os("REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION").is_some() {
         std::process::exit(197);
     }
+    let publishing = std::time::Instant::now();
     pager.publish_manifest_reference(reddb_file::page_proof::PageReference {
         page_id: root,
         digest,
@@ -320,6 +325,17 @@ fn switch_paged_catalog(
     #[cfg(test)]
     if std::env::var_os("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION").is_some() {
         std::process::exit(198);
+    }
+    let prepare_ms = syncing.duration_since(started).as_millis() as u64;
+    let root_ms = publishing.elapsed().as_millis() as u64;
+    if prepare_ms + sync_ms + root_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
+        tracing::info!(
+            prepare_ms,
+            sync_ms,
+            root_ms,
+            dirty_pages,
+            "checkpoint catalog switch"
+        );
     }
     Ok(retired)
 }
