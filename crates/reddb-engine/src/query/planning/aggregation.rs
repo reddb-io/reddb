@@ -10,7 +10,7 @@ use reddb_rql::ast::{
 };
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
-    projection_to_expr,
+    function_args_to_projections, projection_to_expr, sum_distinct_input,
 };
 use reddb_types::Value;
 
@@ -39,10 +39,7 @@ impl HiddenAggregateRegistry {
             return Some(output_name.clone());
         }
 
-        let projection_args = args
-            .iter()
-            .map(reddb_rql::sql_lowering::expr_to_projection)
-            .collect::<Option<Vec<_>>>()?;
+        let projection_args = function_args_to_projections(func_name, args)?;
         if validate_nodes(projection_args.iter().map(Node::Projection)).is_err() {
             self.depth_error = true;
             return None;
@@ -135,7 +132,8 @@ pub fn prepare_aggregate_runtime_plan(
         };
         let name = base_function_name(name).to_uppercase();
         is_aggregate_function(&name)
-            && (reddb_rql::sql_lowering::aggregate_filter_projection(arguments).is_some()
+            && (name == "SUM_DISTINCT"
+                || reddb_rql::sql_lowering::aggregate_filter_projection(arguments).is_some()
                 || seen.insert(aggregate_projection_signature(&name, arguments)))
     });
     Ok(AggregateRuntimePlan {
@@ -377,6 +375,9 @@ fn aggregate_expr_signature(func_name: &str, args: &[Expr]) -> Option<String> {
 }
 
 fn render_projection_signature_unchecked(projection: &Projection) -> String {
+    if let Some(input) = sum_distinct_input(projection) {
+        return render_expr_signature_unchecked(input).unwrap_or_else(|| format!("{input:?}"));
+    }
     match projection {
         Projection::All => "*".to_string(),
         Projection::Column(column) => column

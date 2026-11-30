@@ -219,7 +219,8 @@ fn join_aggregate_argument(
                 })
             }
             (_, [argument])
-                if matches!(name, "SUM" | "AVG") || (name == "COUNT" && filter.is_some()) =>
+                if matches!(name, "SUM" | "AVG" | "SUM_DISTINCT")
+                    || (name == "COUNT" && filter.is_some()) =>
             {
                 let expression = expression
                     .cloned()
@@ -235,7 +236,7 @@ fn join_aggregate_argument(
         }
     }
     Err(RedDBError::Query(
-        "join aggregates support grouping columns, COUNT(*) and SUM or AVG of a numeric expression"
+        "join aggregates support grouping columns, COUNT(*) and SUM, SUM(DISTINCT) or AVG of a numeric expression"
             .into(),
     ))
 }
@@ -600,12 +601,19 @@ fn aggregate_join_records(
         .iter()
         .filter(|slot| matches!(slot, ProjSlot::CountOnly(_)))
         .count();
+    let sum_distinct_slots = plan
+        .proj_slots
+        .iter()
+        .filter(|slot| matches!(slot, ProjSlot::SumDistinct(_)))
+        .count();
+    let sum_distinct_offset = numeric_slots + count_slots;
     let sensitivity_index = |slot: &ProjSlot| match *slot {
         ProjSlot::SumCount(index) => Some(index),
         ProjSlot::CountOnly(index) => Some(numeric_slots + index),
+        ProjSlot::SumDistinct(index) => Some(sum_distinct_offset + index),
         _ => None,
     };
-    let mut sensitive = vec![false; numeric_slots + count_slots];
+    let mut sensitive = vec![false; sum_distinct_offset + sum_distinct_slots];
     for (slot, input) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
         if let Some(index) = sensitivity_index(slot) {
             for argument in input.expressions() {
@@ -752,6 +760,10 @@ fn aggregate_join_records(
                     if func == "COUNT" {
                         if let Some(index) = plan.count_slot(args) {
                             sensitive = group.sensitive[numeric_slots + index];
+                        }
+                    } else if func == "SUM_DISTINCT" {
+                        if let Some(index) = plan.sum_distinct_slot(args) {
+                            sensitive = group.sensitive[sum_distinct_offset + index];
                         }
                     } else if let Some(index) = plan.sum_count_slot(args) {
                         if let Some(total) = group.integer_sums[index] {

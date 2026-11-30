@@ -711,18 +711,19 @@ impl<'a> Parser<'a> {
             });
         }
 
-        if function_name.eq_ignore_ascii_case("COUNT") {
-            if self.consume(&Token::Distinct)? {
-                let arg = self.parse_expr_prec(0)?;
-                self.expect(Token::RParen)?;
-                let end = self.position();
-                return Ok(Expr::FunctionCall {
-                    name: "COUNT_DISTINCT".to_string(),
-                    args: vec![arg],
-                    span: Span::new(start, end),
-                });
-            }
+        if matches!(function_name.to_ascii_uppercase().as_str(), "COUNT" | "SUM")
+            && self.consume(&Token::Distinct)?
+        {
+            let arg = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: format!("{}_DISTINCT", function_name.to_ascii_uppercase()),
+                args: vec![arg],
+                span: Span::new(start, self.position()),
+            });
+        }
 
+        if function_name.eq_ignore_ascii_case("COUNT") {
             if self.consume(&Token::Star)? {
                 self.expect(Token::RParen)?;
                 let end = self.position();

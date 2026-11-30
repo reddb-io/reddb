@@ -52,6 +52,7 @@ fn is_scalar_function(name: &str) -> bool {
             | "LAST"
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
+            | "SUM_DISTINCT"
             | "MONEY"
             | "MONEY_ASSET"
             | "MONEY_MINOR"
@@ -80,6 +81,7 @@ pub(super) fn is_aggregate_function(name: &str) -> bool {
             | "LAST"
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
+            | "SUM_DISTINCT"
     )
 }
 
