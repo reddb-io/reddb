@@ -136,7 +136,8 @@ pub fn coerce(
     }
 }
 
-fn parse_signed_integer(input: &str) -> Result<i64, String> {
+/// Parse a signed decimal integer with optional surrounding SQL whitespace.
+pub fn parse_signed_integer(input: &str) -> Result<i64, String> {
     // PostgreSQL's integer input accepts the C-locale whitespace characters.
     input
         .trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
