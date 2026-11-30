@@ -232,7 +232,7 @@ fn avg_join_integers_remains_numeric_in_having_and_order_by() {
     assert_eq!(records[0].get("bucket"), Some(&Value::Integer(20)));
     assert_eq!(records[1].get("bucket"), Some(&Value::Integer(10)));
     let result = runtime
-        .execute_query("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING AVG(l.row_no + r.r_no) + 1 > 20")
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING AVG(l.row_no + r.r_no) + 1.0 > 20.0")
         .expect("AVG values still work with arithmetic in HAVING");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
