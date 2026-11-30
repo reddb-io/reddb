@@ -346,6 +346,16 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                     _ => None,
                 };
             }
+            if let ("DIV", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
+                return Some((
+                    Expr::binop(
+                        BinOp::Div,
+                        projection_to_expr(lhs)?.0,
+                        projection_to_expr(rhs)?.0,
+                    ),
+                    alias,
+                ));
+            }
             let args = args
                 .iter()
                 .map(projection_to_expr)

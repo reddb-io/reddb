@@ -55,7 +55,7 @@ pub fn total_compare_values(a: &Value, b: &Value) -> Ordering {
 
 fn numeric_value_text(value: &Value) -> Option<String> {
     match value {
-        Value::Integer(n) => Some(n.to_string()),
+        Value::Integer(n) | Value::BigInt(n) => Some(n.to_string()),
         Value::UnsignedInteger(n) => Some(n.to_string()),
         Value::Float(n) if n.is_finite() => Some(n.to_string()),
         Value::Decimal(n) => Some(format_scaled_i64(*n, 4)),
@@ -83,7 +83,7 @@ fn compare_decimal_text(left: &str, right: &str) -> Option<Ordering> {
 struct ParsedDecimal {
     negative: bool,
     digits: String,
-    scale: i32,
+    scale: i64,
 }
 
 impl ParsedDecimal {
@@ -111,7 +111,7 @@ impl ParsedDecimal {
         let mut digits = String::with_capacity(int_part.len() + frac_part.len());
         digits.push_str(int_part);
         digits.push_str(frac_part);
-        let mut scale = frac_part.len() as i32 - exponent;
+        let mut scale = frac_part.len() as i64 - i64::from(exponent);
         trim_decimal(&mut digits, &mut scale);
         if digits == "0" {
             negative = false;
@@ -124,25 +124,30 @@ impl ParsedDecimal {
     }
 
     fn cmp_abs(&self, other: &Self) -> Ordering {
-        let left_int = self.digits.len() as i32 - self.scale;
-        let right_int = other.digits.len() as i32 - other.scale;
+        if self.digits == "0" || other.digits == "0" {
+            return (self.digits != "0").cmp(&(other.digits != "0"));
+        }
+        let left_int = self.digits.len() as i64 - self.scale;
+        let right_int = other.digits.len() as i64 - other.scale;
         match left_int.cmp(&right_int) {
             Ordering::Equal => {}
             ord => return ord,
         }
 
-        let scale = self.scale.max(other.scale).max(0) as usize;
-        let mut left = self.digits.clone();
-        let mut right = other.digits.clone();
-        left.extend(std::iter::repeat_n(
-            '0',
-            scale.saturating_sub(self.scale.max(0) as usize),
-        ));
-        right.extend(std::iter::repeat_n(
-            '0',
-            scale.saturating_sub(other.scale.max(0) as usize),
-        ));
-        left.cmp(&right)
+        // Equal magnitudes align the leading digits. Pad only to the longer
+        // significand, regardless of the exponent written in either input.
+        let len = self.digits.len().max(other.digits.len());
+        self.digits
+            .bytes()
+            .chain(std::iter::repeat(b'0'))
+            .take(len)
+            .cmp(
+                other
+                    .digits
+                    .bytes()
+                    .chain(std::iter::repeat(b'0'))
+                    .take(len),
+            )
     }
 }
 
@@ -182,29 +187,43 @@ fn split_decimal_base(input: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn trim_decimal(digits: &mut String, scale: &mut i32) {
-    while digits.len() > 1 && digits.starts_with('0') {
-        digits.remove(0);
-    }
-    while *scale > 0 && digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-        *scale -= 1;
-    }
-    if digits.is_empty() || digits.bytes().all(|b| b == b'0') {
+fn trim_decimal(digits: &mut String, scale: &mut i64) {
+    let leading = digits.len() - digits.trim_start_matches('0').len();
+    if leading == digits.len() {
         digits.clear();
         digits.push('0');
         *scale = 0;
+        return;
     }
-    if *scale < 0 {
-        digits.extend(std::iter::repeat_n('0', (-*scale) as usize));
-        *scale = 0;
+    if leading > 0 {
+        digits.drain(..leading);
     }
+    let significant = digits.trim_end_matches('0').len();
+    *scale -= (digits.len() - significant) as i64;
+    digits.truncate(significant);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::value_codec;
+
+    #[test]
+    fn exact_decimals_compare_zero_and_exponents_without_expansion() {
+        assert_eq!(compare_decimal_text("0", "0.0001"), Some(Ordering::Less));
+        assert_eq!(
+            compare_decimal_text("0", "-1e-2147483648"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_decimal_text("1e2147483647", "1"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_decimal_text("12000", "1.20e4"),
+            Some(Ordering::Equal)
+        );
+    }
 
     /// Cross-type ordering must consult the registry's tag space, not a
     /// local copy. If a new `Value` variant is added without registering

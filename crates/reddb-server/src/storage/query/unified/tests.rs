@@ -378,6 +378,8 @@ fn test_join_query_execution() {
             right_field: FieldRef::node_prop("s", "id"),
         },
         filter: None,
+        group_by: Vec::new(),
+        having: None,
         order_by: Vec::new(),
         limit: None,
         offset: None,

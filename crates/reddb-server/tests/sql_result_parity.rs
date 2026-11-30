@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn runtime_with_rows() -> RedDBRuntime {
@@ -41,6 +41,353 @@ fn count_star_aggregates_filtered_join_rows_before_pagination() {
             );
         }
     }
+}
+
+#[test]
+fn sum_and_avg_aggregate_join_matches_before_pagination() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT SUM(l.row_no) AS total, AVG(r.r_no) AS average, COUNT(*) AS pairs FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code WHERE l.row_no > 1 LIMIT 1")
+        .expect("aggregate joined rows");
+    assert_eq!(result.result.records.len(), 1);
+    let record = &result.result.records[0];
+    assert_eq!(record.get("total"), Some(&Value::Integer(8)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("15.0000000000000000".into()))
+    );
+    assert_eq!(record.get("pairs"), Some(&Value::Integer(2)));
+    for predicate in ["l.row_no < 0", "l.row_no = 2"] {
+        let result = runtime
+            .execute_query(&format!(
+                "SELECT SUM(r.r_no) AS total, AVG(r.r_no) AS average FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code WHERE {predicate}"
+            ))
+            .expect("aggregate join with no non-null inputs");
+        assert_eq!(result.result.records.len(), 1);
+        assert_eq!(result.result.records[0].get("total"), Some(&Value::Null));
+        assert_eq!(result.result.records[0].get("average"), Some(&Value::Null));
+    }
+}
+
+#[test]
+fn outer_join_aggregates_keep_same_named_columns_on_their_own_side() {
+    let runtime = runtime_with_rows();
+    for sql in [
+        "CREATE TABLE compat_amt_l (id INT, amount INT)",
+        "INSERT INTO compat_amt_l (id, amount) VALUES (1,8),(2,17),(3,4)",
+        "CREATE TABLE compat_amt_r (id INT, amount INT)",
+        "INSERT INTO compat_amt_r (id, amount) VALUES (1,3),(1,6),(2,NULL),(4,31)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT SUM(l.amount) AS lhs, SUM(r.amount) AS rhs, AVG(r.amount) AS average FROM compat_amt_l l FULL OUTER JOIN compat_amt_r r ON l.id = r.id")
+        .expect("aggregate each side of the full outer join");
+    assert_eq!(result.result.records.len(), 1);
+    let record = &result.result.records[0];
+    assert_eq!(record.get("lhs"), Some(&Value::Integer(37)));
+    assert_eq!(record.get("rhs"), Some(&Value::Integer(40)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("13.3333333333333333".into()))
+    );
+    let result = runtime
+        .execute_query("SELECT SUM(l.amount) AS lhs FROM compat_amt_l l LEFT JOIN compat_amt_r r ON l.id = r.id WHERE r.amount IS NULL")
+        .expect("filter null-extended and explicitly null inputs");
+    assert_eq!(
+        result.result.records[0].get("lhs"),
+        Some(&Value::Integer(21))
+    );
+    let result = runtime
+        .execute_query("SELECT SUM(l.amount + r.amount) AS total FROM compat_amt_l l LEFT JOIN compat_amt_r r ON l.id = r.id")
+        .expect("arithmetic uses the input scope and preserves NULL");
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(25))
+    );
+}
+
+#[test]
+fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT SUM(l.row_no + r.r_no) AS total, AVG(r.r_no - l.row_no) AS average, SUM(5 / 2) AS integer_division, SUM(5.0 / 2) AS float_division FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code")
+        .expect("numeric expressions over both inputs");
+    let record = &result.result.records[0];
+    assert_eq!(record.get("total"), Some(&Value::Integer(70)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("12.5000000000000000".into()))
+    );
+    assert_eq!(record.get("integer_division"), Some(&Value::Integer(8)));
+    assert_eq!(record.get("float_division"), Some(&Value::Integer(10)));
+}
+
+#[test]
+fn integer_division_preserves_precision_in_aggregates_and_updates() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE quotients (n BIGINT, d INTEGER)",
+        "INSERT INTO quotients (n, d) VALUES (9007199254740995,2),(5,2),(NULL,2)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT SUM(n / d) AS total FROM quotients")
+        .expect("aggregate the quotients");
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(4_503_599_627_370_499))
+    );
+    runtime
+        .execute_query("UPDATE quotients SET n = n / d WHERE n / d = 4503599627370497")
+        .expect("update the matching row");
+    let result = runtime
+        .execute_query("SELECT n FROM quotients WHERE n > 100")
+        .expect("read the updated quotient");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("n"),
+        Some(&Value::BigInt(4_503_599_627_370_497))
+    );
+}
+
+#[test]
+fn sum_join_integers_preserves_values_beyond_float_and_signed_integer_ranges() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT AVG(9007199254740993) AS large_avg, SUM(9007199254740993) AS total, SUM(9223372036854775807) AS wide, SUM(9007199254740993 + 0) AS integer_total, SUM(9007199254740993 + 0.0) AS float_total FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code")
+        .expect("integer SUM remains exact even when sharing an AVG input");
+    let record = &result.result.records[0];
+    assert_eq!(
+        record.get("large_avg"),
+        Some(&Value::DecimalText("9007199254740993.0000".into()))
+    );
+    assert_eq!(
+        record.get("total"),
+        Some(&Value::Integer(36_028_797_018_963_972))
+    );
+    assert_eq!(
+        record.get("wide"),
+        Some(&Value::DecimalText("36893488147419103228".into()))
+    );
+    assert_eq!(
+        record.get("integer_total"),
+        Some(&Value::Integer(36_028_797_018_963_972))
+    );
+    assert_eq!(
+        record.get("float_total"),
+        Some(&Value::Integer(36_028_797_018_963_968))
+    );
+}
+
+#[test]
+fn group_by_join_aggregates_orders_and_paginates_groups() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket, SUM(l.row_no + r.r_no) AS total, AVG(l.row_no) AS average, COUNT(*) AS pairs FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code WHERE l.row_no > 0 GROUP BY r_no ORDER BY total DESC, 1 DESC LIMIT 1 OFFSET 1")
+        .expect("grouping, then ordering and pagination");
+    assert_eq!(result.result.records.len(), 1);
+    let record = &result.result.records[0];
+    assert_eq!(record.get("bucket"), Some(&Value::Integer(10)));
+    assert_eq!(record.get("total"), Some(&Value::Integer(25)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("2.5000000000000000".into()))
+    );
+    assert_eq!(record.get("pairs"), Some(&Value::Integer(2)));
+    assert!(runtime
+        .execute_query("SELECT l.row_no, COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no")
+        .expect_err("invalid ungrouped projection")
+        .to_string()
+        .contains("must appear in GROUP BY"));
+}
+
+#[test]
+fn having_on_join_filters_with_hidden_aggregates_before_pagination() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(l.row_no + r.r_no) > 25 AND COUNT(*) = 2 ORDER BY bucket LIMIT 1")
+        .expect("HAVING uses aggregates outside SELECT");
+    assert_eq!(result.result.columns, vec!["bucket"]);
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("bucket"),
+        Some(&Value::Integer(20))
+    );
+    assert_eq!(result.result.records[0].column_names().len(), 1);
+
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(r.r_no) >= 20 ORDER BY bucket NULLS FIRST LIMIT 1 OFFSET 1")
+        .expect("exclude unknown HAVING before OFFSET");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("bucket"),
+        Some(&Value::Integer(20))
+    );
+}
+
+#[test]
+fn avg_join_integers_keeps_fractional_precision_after_cancellation() {
+    let runtime = runtime_with_rows();
+    runtime
+        .execute_query("CREATE TABLE compat_avg (row_no INT, amount BIGINT)")
+        .expect("table");
+    runtime.execute_query("INSERT INTO compat_avg (row_no, amount) VALUES (1,9007199254740993),(1,-9007199254740992),(1,0),(1,NULL)").expect("amounts");
+    let result = runtime
+        .execute_query("SELECT AVG(a.amount) AS average, AVG(-a.amount) AS negative, AVG(l.row_no + 0.5) AS float_avg FROM compat_avg a JOIN compat_l l ON l.row_no = a.row_no")
+        .expect("average exact inputs before rounding");
+    let record = &result.result.records[0];
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("0.33333333333333333333".into()))
+    );
+    assert_eq!(
+        record.get("negative"),
+        Some(&Value::DecimalText("-0.33333333333333333333".into()))
+    );
+    assert_eq!(record.get("float_avg"), Some(&Value::Float(1.5)));
+}
+
+#[test]
+fn avg_join_integers_remains_numeric_in_having_and_order_by() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket, AVG(l.row_no + r.r_no) AS average FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING AVG(l.row_no + r.r_no) BETWEEN 12.49 AND 22.51 AND AVG(9007199254740993) > 9007199254740992 ORDER BY average DESC")
+        .expect("decimal averages compare numerically");
+    let records = &result.result.records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].get("bucket"), Some(&Value::Integer(20)));
+    assert_eq!(records[1].get("bucket"), Some(&Value::Integer(10)));
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING AVG(l.row_no + r.r_no) + 1.0 > 20.0")
+        .expect("AVG values still work with arithmetic in HAVING");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("bucket"),
+        Some(&Value::Integer(20))
+    );
+}
+
+#[test]
+fn having_on_join_checks_group_columns_nulls_and_wide_integer_sums() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT COUNT(*) AS pairs FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING r_no IS NULL AND SUM(r.r_no) IS NULL")
+        .expect("HAVING can inspect a hidden group key and NULL aggregate");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("pairs"),
+        Some(&Value::Integer(2))
+    );
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(9223372036854775807) > 9223372036854775807")
+        .expect("HAVING preserves exact comparison of sums above i64");
+    assert_eq!(result.result.records.len(), 2);
+
+    let error = runtime
+        .execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING l.row_no > 1")
+        .expect_err("HAVING must reject ungrouped input columns");
+    assert!(error.to_string().contains("must appear in GROUP BY"));
+}
+
+#[test]
+fn group_by_outer_join_combines_null_keys_and_omits_empty_groups() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT COUNT(*) AS pairs FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no, l.join_code ORDER BY r.r_no DESC NULLS FIRST, l.join_code DESC NULLS LAST")
+        .expect("sort by unprojected keys, including NULL");
+    let actual: Vec<_> = result
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("pairs").cloned())
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            Some(Value::Integer(1)),
+            Some(Value::Integer(1)),
+            Some(Value::Integer(2)),
+            Some(Value::Integer(2)),
+        ]
+    );
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket, COUNT(*) AS pairs FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no ORDER BY bucket DESC NULLS FIRST")
+        .expect("all missing right keys form a single NULL group");
+    let records = &result.result.records;
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].get("bucket"), Some(&Value::Null));
+    assert_eq!(records[0].get("pairs"), Some(&Value::Integer(2)));
+    assert_eq!(records[1].get("bucket"), Some(&Value::Integer(20)));
+    assert_eq!(records[2].get("bucket"), Some(&Value::Integer(10)));
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code WHERE l.row_no < 0 GROUP BY r.r_no")
+        .expect("empty grouped input");
+    assert!(result.result.records.is_empty());
+    runtime
+        .execute_query("SET CONFIG stream.executor.max_materialized_rows = 1")
+        .expect("set group limit");
+    let error = runtime
+        .execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no")
+        .expect_err("second group exceeds the materialization limit");
+    assert!(matches!(
+        error,
+        RedDBError::MaterializationLimitExceeded {
+            executor: "aggregation",
+            limit: 1,
+            current: 2,
+        }
+    ));
+}
+
+#[test]
+fn group_by_join_authorizes_unprojected_group_columns() {
+    use reddb_server::auth::{
+        policies::Policy, store::PrincipalRef, AuthConfig, AuthStore, Role, UserId,
+    };
+    use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
+    use std::sync::Arc;
+
+    let runtime = runtime_with_rows();
+    let store = Arc::new(AuthStore::new(AuthConfig::default()));
+    store
+        .create_user("reader", "p", Role::Write)
+        .expect("reader");
+    let policy = Policy::from_json_str(r#"{
+        "id":"join-group-columns","version":1,"statements":[
+            {"effect":"allow","actions":["select"],"resources":["database:*","table:compat_l","table:compat_r"]},
+            {"effect":"deny","actions":["select"],"resources":["column:compat_r.r_no"]}
+        ]
+    }"#).expect("policy");
+    store.put_policy(policy).expect("store policy");
+    store
+        .attach_policy(
+            PrincipalRef::User(UserId::platform("reader")),
+            "join-group-columns",
+        )
+        .expect("attach policy");
+    runtime.set_auth_store(store);
+
+    set_current_auth_identity("reader".to_string(), Role::Write);
+    let allowed = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no");
+    let denied = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no");
+    let denied_having = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no HAVING SUM(r.r_no) > 0");
+    clear_current_auth_identity();
+
+    assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
+    let error = denied.expect_err("protected grouping column").to_string();
+    assert!(
+        error.contains("cannot select column `compat_r.r_no`"),
+        "{error}"
+    );
+    let error = denied_having
+        .expect_err("protected aggregate argument in HAVING")
+        .to_string();
+    assert!(
+        error.contains("cannot select column `compat_r.r_no`"),
+        "{error}"
+    );
 }
 
 #[test]
