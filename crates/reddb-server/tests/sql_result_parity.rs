@@ -29,6 +29,29 @@ fn native_temporary_ddl_does_not_create_a_persistent_relation() {
 }
 
 #[test]
+fn signed_integer_assignment_and_cast_accept_padded_text() {
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    for sql in [
+        "CREATE TABLE signed_values (n INT4, wide INT8)",
+        "INSERT INTO signed_values (n, wide) VALUES ('   -123456 ', ' +4567890123456789 ')",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    assert!(runtime
+        .execute_query("INSERT INTO signed_values (n, wide) VALUES ('5', '6'), (' 4 2 ', '7')")
+        .is_err());
+    let result = runtime
+        .execute_query("SELECT n, wide, CAST('  +42 ' AS INT) AS parsed FROM signed_values")
+        .expect("read assignment and cast results");
+    let [record] = result.result.records.as_slice() else {
+        panic!("expected only the valid statement to insert a row");
+    };
+    assert_eq!(record.get("n"), Some(&Value::Integer(-123456)));
+    assert_eq!(record.get("wide"), Some(&Value::BigInt(4567890123456789)));
+    assert_eq!(record.get("parsed"), Some(&Value::Integer(42)));
+}
+
+#[test]
 fn is_distinct_from_returns_a_boolean_for_nulls_and_values() {
     let runtime = runtime_with_rows();
     let result = runtime
