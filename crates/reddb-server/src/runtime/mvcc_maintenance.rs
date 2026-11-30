@@ -290,6 +290,112 @@ mod tests {
     /// references such a delta is proven from did not: they were kept within
     /// a byte budget of about 4,300 rows, the collection's were dropped past
     /// it, and the next checkpoint copied the whole table.
+    /// ALTER TABLE ADD COLUMN moves the identity of every index of the
+    /// table, and after a restart the published trees still carry the old
+    /// one. Every row keeps its key under the new identity: the next
+    /// checkpoint applies its delta to those trees and publishes them under
+    /// it, instead of copying the table inside the writers' wait.
+    #[test]
+    fn a_checkpoint_after_add_column_and_a_restart_leaves_a_delta() {
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("altered.rdb");
+        let open = || {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap();
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let count = |runtime: &RedDBRuntime, filter: &str| {
+            runtime
+                .execute_query(&format!("SELECT COUNT(*) AS n FROM altered WHERE {filter}"))
+                .unwrap()
+                .result
+                .records[0]
+                .get("n")
+                .unwrap()
+                .display_string()
+        };
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        {
+            let runtime = open();
+            runtime
+                .execute_query(
+                    "CREATE TABLE altered (id INTEGER PRIMARY KEY, org TEXT, payload TEXT)",
+                )
+                .unwrap();
+            runtime
+                .execute_query("CREATE INDEX altered_org ON altered (org) USING BTREE")
+                .unwrap();
+            for start in (0..rows).step_by(500) {
+                let values = (start..(start + 500).min(rows))
+                    .map(|id| format!("({id}, 'org-{}', 'payload-{id}')", id % 50))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO altered (id, org, payload) VALUES {values}"
+                    ))
+                    .unwrap();
+            }
+            runtime.checkpoint().unwrap();
+            runtime
+                .execute_query("ALTER TABLE altered ADD COLUMN extra TEXT")
+                .unwrap();
+            runtime
+                .execute_query("UPDATE altered SET payload = 'before' WHERE id < 10")
+                .unwrap();
+            runtime.checkpoint().unwrap();
+        }
+        let runtime = open();
+        take_republished_collections();
+        runtime
+            .execute_query(
+                "UPDATE altered SET payload = 'after', extra = 'x', org = 'moved' WHERE id < 20",
+            )
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("altered:"))
+            .collect();
+        assert!(
+            copied.is_empty(),
+            "the checkpoint copied the table: {copied:?}"
+        );
+        assert_eq!(count(&runtime, "org = 'moved'"), "20");
+        assert_eq!(
+            count(&runtime, "org = 'org-7'"),
+            ((0..rows).filter(|id| id % 50 == 7 && *id >= 20).count()).to_string()
+        );
+        // The trees are published under the current identity: another
+        // checkpoint and another restart keep them, still as deltas.
+        runtime
+            .execute_query("UPDATE altered SET org = 'again' WHERE id < 5")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        drop(runtime);
+        let runtime = open();
+        take_republished_collections();
+        runtime
+            .execute_query("UPDATE altered SET payload = 'later' WHERE id < 3")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("altered:"))
+            .collect();
+        assert!(copied.is_empty(), "after another restart: {copied:?}");
+        assert_eq!(count(&runtime, "org = 'again'"), "5");
+        assert_eq!(count(&runtime, "org = 'moved'"), "15");
+    }
+
     #[test]
     fn a_statement_of_a_few_thousand_rows_still_leaves_a_delta() {
         use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
