@@ -62,6 +62,7 @@ impl RuntimeSchemaPort for RedDBRuntime {
         } = input;
         let raw_query = api_query("create_table", &name);
         let query = CreateTableQuery {
+            temporary: false,
             collection_model: crate::catalog::CollectionModel::Table,
             name,
             description: None,

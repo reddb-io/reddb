@@ -2973,6 +2973,15 @@ impl<'a> Parser<'a> {
         let pos = self.position();
         self.advance()?;
 
+        if self.consume_ident_ci("TEMP")? || self.consume_ident_ci("TEMPORARY")? {
+            self.expect(Token::Table)?;
+            let QueryExpr::CreateTable(mut table) = self.parse_create_table_body()? else {
+                unreachable!("CREATE TABLE body must produce a table");
+            };
+            table.temporary = true;
+            return Ok(SqlCommand::CreateTable(table));
+        }
+
         // CREATE [OR REPLACE] [MATERIALIZED] VIEW [IF NOT EXISTS] name AS <select>
         // Detect the VIEW path early so OR REPLACE / MATERIALIZED modifiers
         // don't collide with other CREATE variants (TABLE, INDEX, etc.).

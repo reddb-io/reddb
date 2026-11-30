@@ -2069,6 +2069,8 @@ pub struct CreateUniqueConstraint {
 /// CREATE TABLE name (columns) or CREATE {KV|CONFIG|VAULT} name
 #[derive(Debug, Clone)]
 pub struct CreateTableQuery {
+    /// The table belongs to the SQL session that creates it.
+    pub temporary: bool,
     /// Declared collection model. Defaults to Table for CREATE TABLE.
     pub collection_model: CollectionModel,
     /// Table name

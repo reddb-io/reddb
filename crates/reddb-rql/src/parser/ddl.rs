@@ -62,6 +62,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
+            temporary: false,
             collection_model: CollectionModel::Table,
             name,
             description: None,
@@ -336,6 +337,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
+            temporary: false,
             collection_model: CollectionModel::Table,
             name,
             description,
@@ -485,6 +487,7 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(QueryExpr::CreateTable(CreateTableQuery {
+            temporary: false,
             collection_model: model,
             name,
             description,

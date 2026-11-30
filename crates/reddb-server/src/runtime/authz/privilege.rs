@@ -14,7 +14,10 @@ use super::policy_columns::*;
 /// hybrid search, and vector sources. The top-level table is the caller's
 /// business; synthetic subquery wrappers (`__subq_N`) and the source-free
 /// scalar table (`any`) name no real table and are skipped.
-fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<String>) {
+pub(in crate::runtime) fn collect_nested_read_tables(
+    expr: &reddb_rql::ast::QueryExpr,
+    out: &mut Vec<String>,
+) {
     use reddb_rql::ast::{QueryExpr, TableSource, VectorSource};
 
     fn push_table(name: &str, out: &mut Vec<String>) {
