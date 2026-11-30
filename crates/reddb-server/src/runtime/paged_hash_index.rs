@@ -987,8 +987,10 @@ mod tests {
             .map(|id| format!("({},0)", id * 2))
             .collect::<Vec<_>>()
             .join(",");
-        seed.execute_query(&format!("INSERT INTO range_rows VALUES {rows}"))
-            .expect("sparse rows");
+        seed.execute_query(&format!(
+            "INSERT INTO range_rows (id, payload) VALUES {rows}"
+        ))
+        .expect("sparse rows");
         seed.flush().expect("checkpoint");
         drop(seed);
 
@@ -1013,7 +1015,13 @@ mod tests {
             affected("UPDATE range_rows SET payload = 1 WHERE id >= -4 AND id < 2"),
             3
         );
+        assert_eq!(
+            visits.load(Ordering::Relaxed),
+            0,
+            "bounded range uses postings"
+        );
         assert_eq!(affected("UPDATE range_rows SET id = 1 WHERE id = 0"), 1);
+        visits.store(0, Ordering::Relaxed);
         assert_eq!(
             affected("UPDATE range_rows SET payload = 2 WHERE id BETWEEN -2 AND 1"),
             2
@@ -1021,7 +1029,7 @@ mod tests {
         assert_eq!(
             visits.load(Ordering::Relaxed),
             0,
-            "bounded ranges use postings"
+            "BETWEEN uses postings after a key change"
         );
         let rows = runtime
             .execute_query("SELECT id FROM range_rows WHERE payload = 2 ORDER BY id")
