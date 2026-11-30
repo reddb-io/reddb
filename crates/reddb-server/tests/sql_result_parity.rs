@@ -243,10 +243,11 @@ fn group_by_join_authorizes_unprojected_group_columns() {
     clear_current_auth_identity();
 
     assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
-    assert!(denied
-        .expect_err("protected grouping column")
-        .to_string()
-        .contains("column:compat_r.r_no"));
+    let error = denied.expect_err("protected grouping column").to_string();
+    assert!(
+        error.contains("cannot select column `compat_r.r_no`"),
+        "{error}"
+    );
 }
 
 #[test]
