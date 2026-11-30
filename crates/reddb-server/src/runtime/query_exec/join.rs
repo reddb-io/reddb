@@ -836,7 +836,9 @@ fn attach_join_aggregate_columns(
     let mut bound = [vec![None; fields.len()], vec![None; fields.len()]];
     for (field, index) in fields {
         let FieldRef::TableColumn { table, column } = field else {
-            unreachable!("join arithmetic binds table columns");
+            return Err(RedDBError::Query(
+                "join aggregate expressions require table columns".into(),
+            ));
         };
         let has_column = |side: usize| {
             contracts[side].as_ref().is_some_and(|contract| {

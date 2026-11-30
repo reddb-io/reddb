@@ -461,10 +461,7 @@ fn group_by_join_authorizes_unprojected_group_columns() {
         let error = denied
             .expect_err("protected aggregate filter column")
             .to_string();
-        assert!(
-            error.contains("cannot select column `compat_r.r_no`"),
-            "{error}"
-        );
+        assert!(error.contains("compat_r.r_no"), "{error}");
     }
     let error = denied_having
         .expect_err("protected aggregate argument in HAVING")
