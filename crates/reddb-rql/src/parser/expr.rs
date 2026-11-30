@@ -28,7 +28,7 @@
 //!  10   OR
 //!  20   AND
 //!  25   NOT                      (prefix)
-//!  28   IS NOT DISTINCT FROM
+//!  28   IS [NOT] DISTINCT FROM
 //!  30   = <> < <= > >=           (comparison)
 //!  32   IS NULL / IS NOT NULL    (postfix)
 //!  33   BETWEEN … AND …          (postfix)
@@ -218,12 +218,10 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            let operator = if self.starts_is_not_distinct_from()? {
-                let op = BinOp::IsNotDistinctFrom;
-                Some((op, op.precedence()))
-            } else {
-                self.peek_binop()
-            };
+            let operator = self
+                .peek_distinctness_comparison()?
+                .map(|op| (op, op.precedence()))
+                .or_else(|| self.peek_binop());
             let Some((op, prec)) = operator else {
                 // Not a standard infix op — check for postfix forms.
                 if min_prec <= 32 {
@@ -255,7 +253,7 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-            if op == BinOp::IsNotDistinctFrom {
+            if op.is_distinctness_comparison() {
                 left = self.parse_is_predicate(left)?;
                 continue;
             }
@@ -1346,22 +1344,33 @@ impl<'a> Parser<'a> {
         self.parse_between_or_in_postfix(left, start, false)
     }
 
-    pub(super) fn starts_is_not_distinct_from(&mut self) -> Result<bool, ParseError> {
-        if !self.check(&Token::Is) || !matches!(self.peek_next()?, Token::Not) {
-            return Ok(false);
+    pub(super) fn peek_distinctness_comparison(&mut self) -> Result<Option<BinOp>, ParseError> {
+        if !self.check(&Token::Is) {
+            return Ok(None);
         }
-        let mut lookahead = self.lexer.clone();
-        lookahead.next_token()?;
-        Ok(matches!(lookahead.next_token()?.token, Token::Distinct))
+        match self.peek_next()? {
+            Token::Distinct => Ok(Some(BinOp::IsDistinctFrom)),
+            Token::Not => {
+                let mut lookahead = self.lexer.clone();
+                lookahead.next_token()?;
+                Ok(matches!(lookahead.next_token()?.token, Token::Distinct)
+                    .then_some(BinOp::IsNotDistinctFrom))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn parse_is_predicate(&mut self, left: Expr) -> Result<Expr, ParseError> {
         let start = self.span_start_of(&left);
         self.expect(Token::Is)?;
         let negated = self.consume(&Token::Not)?;
-        if negated && self.consume(&Token::Distinct)? {
+        if self.consume(&Token::Distinct)? {
             self.expect(Token::From)?;
-            let op = BinOp::IsNotDistinctFrom;
+            let op = if negated {
+                BinOp::IsNotDistinctFrom
+            } else {
+                BinOp::IsDistinctFrom
+            };
             let right = self.parse_expr_prec(op.precedence() + 1)?;
             let span = Span::new(start, self.span_end_of(&right));
             return Ok(Expr::BinaryOp {

@@ -361,8 +361,9 @@ fn eval_binary(
     }
 
     if l.is_null() || r.is_null() {
-        if op == BinOp::IsNotDistinctFrom {
-            return Ok(Value::Boolean(l.is_null() && r.is_null()));
+        if op.is_distinctness_comparison() {
+            let both_null = l.is_null() && r.is_null();
+            return Ok(Value::Boolean(both_null != (op == BinOp::IsDistinctFrom)));
         }
         return Ok(Value::Null);
     }
@@ -377,12 +378,13 @@ fn eval_binary(
             | BinOp::Le
             | BinOp::Gt
             | BinOp::Ge
+            | BinOp::IsDistinctFrom
             | BinOp::IsNotDistinctFrom
     ) {
         if let Some(order) = runtime_exact_numeric_cmp(&l, &r) {
             return Ok(Value::Boolean(match op {
                 BinOp::Eq | BinOp::IsNotDistinctFrom => order.is_eq(),
-                BinOp::Ne => !order.is_eq(),
+                BinOp::Ne | BinOp::IsDistinctFrom => !order.is_eq(),
                 BinOp::Lt => order.is_lt(),
                 BinOp::Le => !order.is_gt(),
                 BinOp::Gt => order.is_gt(),
@@ -439,7 +441,7 @@ fn dispatch_binop(
             }),
         },
         BinOp::Eq | BinOp::IsNotDistinctFrom => Ok(Value::Boolean(values_equal(&l, &r))),
-        BinOp::Ne => Ok(Value::Boolean(!values_equal(&l, &r))),
+        BinOp::Ne | BinOp::IsDistinctFrom => Ok(Value::Boolean(!values_equal(&l, &r))),
         BinOp::Lt => cmp_op(op, l, r, |o| o == std::cmp::Ordering::Less),
         BinOp::Le => cmp_op(op, l, r, |o| o != std::cmp::Ordering::Greater),
         BinOp::Gt => cmp_op(op, l, r, |o| o == std::cmp::Ordering::Greater),

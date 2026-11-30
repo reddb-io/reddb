@@ -1823,6 +1823,7 @@ fn classify_sqlstate(msg: &str) -> &'static str {
     } else if detail == "invalid regular expression" {
         "2201B" // invalid_regular_expression
     } else if detail == "operator ~ requires text operands"
+        || detail.starts_with("operator isdistinctfrom not defined for ")
         || detail.starts_with("operator isnotdistinctfrom not defined for ")
         || detail.starts_with("unary neg not defined for ")
     {

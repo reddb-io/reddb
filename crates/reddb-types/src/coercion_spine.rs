@@ -291,7 +291,7 @@ fn binop_symbol(op: BinOp) -> &'static str {
         BinOp::Div => "/",
         BinOp::Mod => "%",
         BinOp::Concat => "||",
-        BinOp::Eq | BinOp::IsNotDistinctFrom => "=",
+        BinOp::Eq | BinOp::IsDistinctFrom | BinOp::IsNotDistinctFrom => "=",
         BinOp::Ne => "<>",
         BinOp::Lt => "<",
         BinOp::Le => "<=",

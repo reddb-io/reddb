@@ -268,11 +268,13 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
     a: Value,
     b: Value,
 ) -> Result<Option<Value>, H::Error> {
-    if op == BinOp::IsNotDistinctFrom && (a.is_null() || b.is_null()) {
-        return Ok(Some(Value::Boolean(a.is_null() && b.is_null())));
+    let distinct = op == BinOp::IsDistinctFrom;
+    if op.is_distinctness_comparison() && (a.is_null() || b.is_null()) {
+        let both_null = a.is_null() && b.is_null();
+        return Ok(Some(Value::Boolean(both_null != distinct)));
     }
     let comparison = match op {
-        BinOp::Eq | BinOp::IsNotDistinctFrom => Some(CompareOp::Eq),
+        BinOp::Eq | BinOp::IsDistinctFrom | BinOp::IsNotDistinctFrom => Some(CompareOp::Eq),
         BinOp::Ne => Some(CompareOp::Ne),
         BinOp::Lt => Some(CompareOp::Lt),
         BinOp::Le => Some(CompareOp::Le),
@@ -281,9 +283,9 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
         _ => None,
     };
     if let Some(comparison) = comparison {
-        return Ok(Some(Value::Boolean(compare_values(
-            host, &a, &b, comparison,
-        )?)));
+        return Ok(Some(Value::Boolean(
+            compare_values(host, &a, &b, comparison)? != distinct,
+        )));
     }
     Ok(match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arith(op, a, b),

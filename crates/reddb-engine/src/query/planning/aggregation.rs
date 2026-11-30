@@ -490,6 +490,7 @@ fn render_expr_signature_unchecked(expr: &Expr) -> Option<String> {
             | BinOp::Le
             | BinOp::Gt
             | BinOp::Ge
+            | BinOp::IsDistinctFrom
             | BinOp::IsNotDistinctFrom => Some(format!(
                 "({}{}{})",
                 render_expr_signature_unchecked(lhs)?,
@@ -596,6 +597,7 @@ fn render_binop_signature_name(op: BinOp) -> &'static str {
         | BinOp::Le
         | BinOp::Gt
         | BinOp::Ge
+        | BinOp::IsDistinctFrom
         | BinOp::IsNotDistinctFrom => "CMP",
         BinOp::And => "AND",
         BinOp::Or => "OR",
@@ -610,6 +612,7 @@ fn render_binop_compare_symbol(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsDistinctFrom => " IS DISTINCT FROM ",
         BinOp::IsNotDistinctFrom => " IS NOT DISTINCT FROM ",
         _ => "?",
     }
