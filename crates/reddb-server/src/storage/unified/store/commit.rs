@@ -46,11 +46,14 @@ fn validate_incomplete_wal_tail(
     if ownership_journal.is_empty() {
         return Ok(());
     }
-    // A complete Finish closes the pager's obligations. A later torn SQL
-    // batch has no replayable actions and cannot contain a physical intent.
-    if reddb_file::page_ownership_journal::pending_epoch(ownership_journal)?.is_none()
-        && records.incomplete_frame_is_commit_batch()?
-    {
+    // The file ends inside this frame: the process stopped while writing it.
+    // Nothing waits on a frame before it is durable. A commit batch is
+    // acknowledged only then, and the page images and ownership records a
+    // checkpoint queues are made durable (`flush_page_ownership`) before the
+    // pages they describe are written, so a torn one describes no write the
+    // file holds. Recovery then sees the WAL as it was just before this frame
+    // was written, pending epoch included, which it already recovers.
+    if records.incomplete_frame_is_written_before_its_effects()? {
         return Ok(());
     }
     Err(io::Error::new(
@@ -3581,17 +3584,25 @@ mod tests {
                 wal.sync_all().expect("sync truncation");
             }
             let before = std::fs::read(&path).expect("baseline data");
-            let error = match UnifiedStore::open(&path) {
-                Ok(_) => panic!("unresolved ownership must prevent opening"),
-                Err(error) => error,
-            };
-            let expected = if truncated {
-                "incomplete page ownership WAL record"
+            let opened = UnifiedStore::open(&path);
+            if truncated {
+                // The pager writes no page before its ownership is durable: a
+                // record the file ends inside was never acted on.
+                let store = opened.expect("a torn ownership record has no effect to recover");
+                assert!(store.get_collection("rows").is_some());
             } else {
-                "page ownership journal requires recovery"
-            };
-            assert!(error.to_string().contains(expected), "{error}");
-            assert_eq!(std::fs::read(&path).expect("preserved data"), before);
+                let error = match opened {
+                    Ok(_) => panic!("unresolved ownership must prevent opening"),
+                    Err(error) => error,
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("page ownership journal requires recovery"),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read(&path).expect("preserved data"), before);
+            }
         }
     }
 

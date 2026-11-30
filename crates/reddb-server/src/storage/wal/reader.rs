@@ -78,12 +78,21 @@ impl WalIterator {
     }
 
     /// Inspect the frame that failed to decode at EOF, on this same WAL handle.
-    pub(crate) fn incomplete_frame_is_commit_batch(&mut self) -> io::Result<bool> {
+    /// Whether the frame the file ends inside is one that nothing acts on
+    /// before it is durable: a commit batch, a checkpoint's page image, or an
+    /// ownership record. A file that ends before the frame's type is the same.
+    pub(crate) fn incomplete_frame_is_written_before_its_effects(&mut self) -> io::Result<bool> {
+        use reddb_file::MainWalRecordType as Type;
         self.reader.seek(SeekFrom::Start(self.position))?;
         let mut tag = [0];
-        self.reader.read_exact(&mut tag)?;
-        Ok(reddb_file::MainWalRecordType::from_u8(tag[0])
-            == Some(reddb_file::MainWalRecordType::TxCommitBatch))
+        match self.reader.read_exact(&mut tag) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
+            result => result?,
+        }
+        Ok(matches!(
+            Type::from_u8(tag[0]),
+            Some(Type::TxCommitBatch | Type::FullPageImage | Type::PageOwnership)
+        ))
     }
 }
 

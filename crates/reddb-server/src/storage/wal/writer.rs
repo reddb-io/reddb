@@ -75,16 +75,24 @@ impl<F: VfsFile> VfsBufWriter<F> {
         self.check_write_error()?;
         if !self.buffer.is_empty() {
             #[cfg(test)]
-            let result = if let Some(limit) = self.test_fail_flush_after.take() {
-                let prefix = limit.min(self.buffer.len().saturating_sub(1));
-                self.file.write_all(&self.buffer[..prefix]).and_then(|_| {
-                    Err(io::Error::new(
-                        io::ErrorKind::StorageFull,
-                        "injected disk full",
-                    ))
-                })
-            } else {
-                self.file.write_all(&self.buffer)
+            // The fault tears the flush that crosses `limit` bytes written
+            // since it was armed; earlier flushes are written whole.
+            let result = match self.test_fail_flush_after {
+                Some(limit) if self.buffer.len() <= limit => {
+                    self.test_fail_flush_after = Some(limit - self.buffer.len());
+                    self.file.write_all(&self.buffer)
+                }
+                Some(limit) => {
+                    self.test_fail_flush_after = None;
+                    let prefix = limit.min(self.buffer.len().saturating_sub(1));
+                    self.file.write_all(&self.buffer[..prefix]).and_then(|_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::StorageFull,
+                            "injected disk full",
+                        ))
+                    })
+                }
+                None => self.file.write_all(&self.buffer),
             };
             #[cfg(not(test))]
             let result = self.file.write_all(&self.buffer);

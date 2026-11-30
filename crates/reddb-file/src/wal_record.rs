@@ -472,26 +472,10 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
     let record_type = MainWalRecordType::from_u8(type_buf[0])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid record type"))?;
 
-    // Unlike ordinary WAL tails, an incomplete ownership intent cannot be
-    // ignored: the pager may already have acted on an earlier durable record.
-    let strict_ownership = |error: io::Error| {
-        if record_type == MainWalRecordType::PageOwnership
-            && error.kind() == io::ErrorKind::UnexpectedEof
-        {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incomplete page ownership WAL record",
-            )
-        } else {
-            error
-        }
-    };
-
     let authority = match format_version {
         WAL_FILE_VERSION => {
-            let term = read_u64_tracked(reader, &mut checksum_bytes).map_err(strict_ownership)?;
-            let ownership_epoch =
-                read_u64_tracked(reader, &mut checksum_bytes).map_err(strict_ownership)?;
+            let term = read_u64_tracked(reader, &mut checksum_bytes)?;
+            let ownership_epoch = read_u64_tracked(reader, &mut checksum_bytes)?;
             MainWalRecordAuthority {
                 term,
                 ownership_epoch: if ownership_epoch == 0 {
@@ -521,8 +505,7 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             let payload = read_array_tracked::<_, { crate::page_ownership_journal::RECORD_SIZE }>(
                 reader,
                 &mut checksum_bytes,
-            )
-            .map_err(strict_ownership)?;
+            )?;
             MainWalRecordFrame::PageOwnership {
                 record: crate::page_ownership_journal::decode(&payload)?,
             }
@@ -646,7 +629,7 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         },
     };
 
-    let stored_crc = read_u32_untracked(reader).map_err(strict_ownership)?;
+    let stored_crc = read_u32_untracked(reader)?;
     if crc32(&checksum_bytes) != stored_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
