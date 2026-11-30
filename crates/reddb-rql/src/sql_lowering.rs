@@ -7,6 +7,30 @@ use reddb_types::vector_metadata::MetadataFilter;
 
 pub const PARAMETER_PROJECTION_PREFIX: &str = "__user_param_projection__:";
 
+// A trailing argument carried by the compatibility AST. Keeping the predicate
+// as an Expr retains ordinary parameter binding and column authorization.
+pub const AGGREGATE_FILTER: &str = "__AGG_FILTER";
+
+pub fn aggregate_filter_expr(args: &[Expr]) -> Option<(&[Expr], &Expr)> {
+    let (Expr::FunctionCall { name, args, .. }, inputs) = args.split_last()? else {
+        return None;
+    };
+    match (name.as_str(), args.as_slice()) {
+        (AGGREGATE_FILTER, [predicate]) => Some((inputs, predicate)),
+        _ => None,
+    }
+}
+
+pub fn aggregate_filter_projection(args: &[Projection]) -> Option<(&[Projection], &Expr)> {
+    let (Projection::Function(name, args), inputs) = args.split_last()? else {
+        return None;
+    };
+    let (AGGREGATE_FILTER, [condition]) = (name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    Some((inputs, condition_projection_expr(condition)?))
+}
+
 /// Recursively check whether `expr` contains any `Expr::Parameter` node.
 /// Used by the INSERT parser to know when to defer literal folding to
 /// the user_params binder.
@@ -93,6 +117,15 @@ pub fn expr_to_projection(expr: &Expr) -> Option<Projection> {
                 Projection::Column(format!("TYPE:{target}")),
             ],
         )),
+        Expr::FunctionCall { name, args, .. } if name == AGGREGATE_FILTER => {
+            let [predicate] = args.as_slice() else {
+                return None;
+            };
+            Some(Projection::Function(
+                name.clone(),
+                vec![case_condition_projection(predicate.clone())],
+            ))
+        }
         Expr::FunctionCall { name, args, .. } => Some(Projection::Function(
             name.to_uppercase(),
             args.iter()
@@ -267,27 +300,26 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
         }
         Projection::Function(name, args) => {
             let (name, alias) = split_projection_function_alias(name);
+            if name == AGGREGATE_FILTER {
+                let [condition] = args.as_slice() else {
+                    return None;
+                };
+                return Some((
+                    Expr::FunctionCall {
+                        name,
+                        args: vec![condition_projection_expr(condition)?.clone()],
+                        span: Span::synthetic(),
+                    },
+                    alias,
+                ));
+            }
             if name == "CASE" {
                 if args.len() < 2 {
                     return None;
                 }
                 let mut branches = Vec::with_capacity(args.len() / 2);
                 for pair in args.chunks_exact(2) {
-                    let Projection::Expression(filter, None) = &pair[0] else {
-                        return None;
-                    };
-                    let Filter::CompareExpr {
-                        lhs,
-                        op: CompareOp::Eq,
-                        rhs:
-                            Expr::Literal {
-                                value: Value::Boolean(true),
-                                ..
-                            },
-                    } = filter.as_ref()
-                    else {
-                        return None;
-                    };
+                    let lhs = condition_projection_expr(&pair[0])?;
                     branches.push((lhs.clone(), projection_to_expr(&pair[1])?.0));
                 }
                 let else_ = if args.len() % 2 == 1 {
@@ -816,6 +848,24 @@ pub fn case_condition_projection(condition: Expr) -> Projection {
     )
 }
 
+fn condition_projection_expr(projection: &Projection) -> Option<&Expr> {
+    let Projection::Expression(filter, None) = projection else {
+        return None;
+    };
+    match filter.as_ref() {
+        Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs:
+                Expr::Literal {
+                    value: Value::Boolean(true),
+                    ..
+                },
+        } => Some(lhs),
+        _ => None,
+    }
+}
+
 pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
     match expr {
         Expr::Literal { value, .. } => Ok(value),
@@ -919,7 +969,7 @@ fn projection_binop_name(op: BinOp) -> &'static str {
 // the pre-move module (no live caller today); kept for the upcoming Fase 2
 // projection-aliasing work rather than dropped during the byte-faithful move.
 #[allow(dead_code)]
-fn render_expr_label(expr: &Expr) -> String {
+pub fn render_expr_label(expr: &Expr) -> String {
     render_expr_label_prec(expr, 0)
 }
 
@@ -951,6 +1001,17 @@ fn render_expr_label_prec(expr: &Expr, parent_prec: u8) -> String {
             format!("CAST({} AS {target})", render_expr_label(inner))
         }
         Expr::FunctionCall { name, args, .. } => {
+            if let Some((inputs, predicate)) = aggregate_filter_expr(args) {
+                let inputs = inputs
+                    .iter()
+                    .map(render_expr_label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return format!(
+                    "{name}({inputs}) FILTER (WHERE {})",
+                    render_expr_label(predicate)
+                );
+            }
             let args = args
                 .iter()
                 .map(render_expr_label)

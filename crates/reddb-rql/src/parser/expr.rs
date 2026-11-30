@@ -554,7 +554,55 @@ impl<'a> Parser<'a> {
         start: crate::lexer::Position,
         function_name: String,
     ) -> Result<Expr, ParseError> {
-        let call = self.parse_function_call_expr_with_name_inner(start, function_name)?;
+        if function_name.eq_ignore_ascii_case(crate::sql_lowering::AGGREGATE_FILTER) {
+            return Err(ParseError::new("invalid SQL function name", start));
+        }
+        let mut call = self.parse_function_call_expr_with_name_inner(start, function_name)?;
+        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FILTER")) {
+            let Expr::FunctionCall { name, args, span } = &mut call else {
+                return Err(ParseError::new(
+                    "FILTER requires an aggregate function",
+                    self.position(),
+                ));
+            };
+            if !super::table::is_aggregate_function(&name.to_ascii_uppercase()) {
+                return Err(ParseError::new(
+                    "FILTER requires an aggregate function",
+                    self.position(),
+                ));
+            }
+            let filter_start = self.position();
+            self.advance()?;
+            self.expect(Token::LParen)?;
+            self.expect(Token::Where)?;
+            let predicate = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            if super::table::contains_nested_aggregate(&predicate) {
+                return Err(ParseError::new(
+                    "aggregate functions are not allowed in FILTER",
+                    filter_start,
+                ));
+            }
+            if matches!(&predicate, Expr::Literal { value, .. } if !matches!(value, Value::Boolean(_) | Value::Null | Value::Secret(_)))
+            {
+                return Err(ParseError::new(
+                    "FILTER requires a boolean expression",
+                    filter_start,
+                ));
+            }
+            if self.check(&Token::Over) {
+                return Err(ParseError::new(
+                    "FILTER on window functions is not supported",
+                    self.position(),
+                ));
+            }
+            *span = Span::new(start, self.position());
+            args.push(Expr::FunctionCall {
+                name: crate::sql_lowering::AGGREGATE_FILTER.into(),
+                args: vec![predicate],
+                span: Span::new(filter_start, self.position()),
+            });
+        }
         // Issue #589 slice 7a: `fn(args) OVER (...)` lifts a plain
         // FunctionCall into a WindowFunctionCall carrying the OVER
         // clause. CAST and other shapes that don't return a

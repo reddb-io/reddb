@@ -135,7 +135,8 @@ pub fn prepare_aggregate_runtime_plan(
         };
         let name = base_function_name(name).to_uppercase();
         is_aggregate_function(&name)
-            && seen.insert(aggregate_projection_signature(&name, arguments))
+            && (reddb_rql::sql_lowering::aggregate_filter_projection(arguments).is_some()
+                || seen.insert(aggregate_projection_signature(&name, arguments)))
     });
     Ok(AggregateRuntimePlan {
         group_bindings,
@@ -341,21 +342,38 @@ fn aggregate_output_expr(output_name: String, span: Span) -> Expr {
 }
 
 fn aggregate_projection_signature(func_name: &str, args: &[Projection]) -> String {
-    let rendered = args
+    use reddb_rql::sql_lowering::aggregate_filter_projection;
+    let (inputs, filter) = aggregate_filter_projection(args)
+        .map_or((args, None), |(inputs, filter)| (inputs, Some(filter)));
+    let rendered = inputs
         .iter()
         .map(render_projection_signature_unchecked)
         .collect::<Vec<_>>()
         .join(",");
-    format!("{func_name}({rendered})")
+    let signature = format!("{func_name}({rendered})");
+    let Some(filter) = filter else {
+        return signature;
+    };
+    let predicate =
+        render_expr_signature_unchecked(filter).unwrap_or_else(|| format!("{filter:?}"));
+    format!("{signature} FILTER (WHERE {predicate})")
 }
 
 fn aggregate_expr_signature(func_name: &str, args: &[Expr]) -> Option<String> {
-    let rendered = args
+    use reddb_rql::sql_lowering::aggregate_filter_expr;
+    let (inputs, filter) =
+        aggregate_filter_expr(args).map_or((args, None), |(inputs, filter)| (inputs, Some(filter)));
+    let rendered = inputs
         .iter()
         .map(render_expr_signature_unchecked)
         .collect::<Option<Vec<_>>>()?
         .join(",");
-    Some(format!("{func_name}({rendered})"))
+    let signature = format!("{func_name}({rendered})");
+    let Some(filter) = filter else {
+        return Some(signature);
+    };
+    let predicate = render_expr_signature_unchecked(filter)?;
+    Some(format!("{signature} FILTER (WHERE {predicate})"))
 }
 
 fn render_projection_signature_unchecked(projection: &Projection) -> String {
