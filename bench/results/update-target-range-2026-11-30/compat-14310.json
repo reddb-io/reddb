@@ -1,0 +1,145 @@
+{
+  "status": "valid",
+  "host": "Windows-10-10.0.22621-SP0",
+  "logical_cpus": 12,
+  "classification": "loopback HTTP, shared-host diagnostic, no competitive claim",
+  "conditions": {
+    "rows": 256,
+    "updated": 8,
+    "batch": 4,
+    "rounds": 1,
+    "durability": "sync",
+    "storage": "embedded",
+    "bounded_disk_residency": true,
+    "memory_budget": "1GiB",
+    "target_predicate": "id",
+    "recovery_handler_timeout_ms": 120000,
+    "seed_binary": {
+      "revision": null,
+      "sha256": "5e124001cc09d163d77ac85641b4b850390f7f15a02c210ebbea630917c62601",
+      "version": "reddb 1.43.10"
+    }
+  },
+  "baseline": {
+    "revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+    "sha256": "829ae4e2358e7496ec6368c0d9264a2c218ca21bd493c0bbc21be8c6d606e6f9",
+    "version": "reddb 1.43.19"
+  },
+  "candidate": {
+    "revision": "65859a3d16170b58fa54a0ff6f009fb087abcb3a",
+    "sha256": "05bb36c87feb6db8591b6d7d3dc5a6b158b53dc5218bf9a02905412540389833",
+    "version": "reddb 1.43.19"
+  },
+  "runs": [
+    [
+      "4-btree-batch-payload-r0",
+      "baseline",
+      0,
+      {
+        "update_rows": 8,
+        "statement_ns": [
+          12339800,
+          11678400
+        ],
+        "p50_ms": 12.0091,
+        "p95_ms": 12.3398,
+        "p99_ms": 12.3398,
+        "wall_ns": 24020600,
+        "rows_per_second": 333.0474675903183,
+        "server_cpu_seconds": 0.0,
+        "server_sampled_peak_rss_bytes": 53985280,
+        "server_write_bytes": 2362,
+        "reader_verified_queries": 0,
+        "verified": "live, after process kill, and after checkpoint/reopen"
+      }
+    ],
+    [
+      "4-btree-batch-payload-r0",
+      "candidate",
+      0,
+      {
+        "update_rows": 8,
+        "statement_ns": [
+          16868900,
+          12481600
+        ],
+        "p50_ms": 14.67525,
+        "p95_ms": 16.8689,
+        "p99_ms": 16.8689,
+        "wall_ns": 29352800,
+        "rows_per_second": 272.54640102477447,
+        "server_cpu_seconds": 0.0,
+        "server_sampled_peak_rss_bytes": 53977088,
+        "server_write_bytes": 2362,
+        "reader_verified_queries": 0,
+        "verified": "live, after process kill, and after checkpoint/reopen"
+      }
+    ]
+  ],
+  "summary": {
+    "4-btree-batch-payload-r0": {
+      "baseline": {
+        "p50_ms": 12.0091,
+        "p95_ms": 12.3398,
+        "p99_ms": 12.3398,
+        "rows_per_second": 333.0474675903183,
+        "server_cpu_seconds": 0.0,
+        "server_sampled_peak_rss_bytes": 53985280,
+        "server_write_bytes": 2362
+      },
+      "candidate": {
+        "p50_ms": 14.67525,
+        "p95_ms": 16.8689,
+        "p99_ms": 16.8689,
+        "rows_per_second": 272.54640102477447,
+        "server_cpu_seconds": 0.0,
+        "server_sampled_peak_rss_bytes": 53977088,
+        "server_write_bytes": 2362
+      },
+      "candidate_to_baseline": {
+        "p50_ms": {
+          "median": 1.2220108084702435,
+          "bootstrap_95": [
+            1.2220108084702435,
+            1.2220108084702435
+          ]
+        },
+        "p95_ms": {
+          "median": 1.367031880581533,
+          "bootstrap_95": [
+            1.367031880581533,
+            1.367031880581533
+          ]
+        },
+        "p99_ms": {
+          "median": 1.367031880581533,
+          "bootstrap_95": [
+            1.367031880581533,
+            1.367031880581533
+          ]
+        },
+        "rows_per_second": {
+          "median": 0.8183410100569621,
+          "bootstrap_95": [
+            0.8183410100569621,
+            0.8183410100569621
+          ]
+        },
+        "server_sampled_peak_rss_bytes": {
+          "median": 0.9998482549317147,
+          "bootstrap_95": [
+            0.9998482549317147,
+            0.9998482549317147
+          ]
+        },
+        "server_write_bytes": {
+          "median": 1.0,
+          "bootstrap_95": [
+            1.0,
+            1.0
+          ]
+        }
+      }
+    }
+  }
+}
