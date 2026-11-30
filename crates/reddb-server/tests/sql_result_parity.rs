@@ -15,6 +15,69 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn is_distinct_from_returns_a_boolean_for_nulls_and_values() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query(
+            "SELECT NULL IS DISTINCT FROM NULL AS both_null,
+                    2 IS DISTINCT FROM NULL AS right_null,
+                    NULL IS DISTINCT FROM 2 AS left_null,
+                    2 IS DISTINCT FROM 2.0 AS equal,
+                    9007199254740992::bigint IS DISTINCT FROM 9007199254740993::bigint AS unequal,
+                    2 = 2 IS DISTINCT FROM TRUE AS left_comparison,
+                    FALSE IS DISTINCT FROM 2 = 2 AS right_comparison",
+        )
+        .expect("scalar distinctness comparisons");
+    let [record] = result.result.records.as_slice() else {
+        panic!("expected one scalar row");
+    };
+    for name in ["right_null", "left_null", "unequal", "right_comparison"] {
+        assert_eq!(record.get(name), Some(&Value::Boolean(true)), "{name}");
+    }
+    for name in ["both_null", "equal", "left_comparison"] {
+        assert_eq!(record.get(name), Some(&Value::Boolean(false)), "{name}");
+    }
+}
+
+#[test]
+fn is_distinct_from_filters_nulls_in_prepared_and_grouped_queries() {
+    let runtime = runtime_with_rows();
+    let prepared = runtime
+        .execute_query_with_params(
+            "SELECT row_no FROM compat_l WHERE (join_code IS DISTINCT FROM $1) ORDER BY row_no",
+            &[Value::Null],
+        )
+        .expect("parameterized distinctness comparison");
+    let row_numbers: Vec<_> = prepared
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("row_no").cloned())
+        .collect();
+    assert_eq!(
+        row_numbers,
+        [1, 2, 4].map(|row_no| Some(Value::Integer(row_no)))
+    );
+
+    let aggregated = runtime
+        .execute_query(
+            "SELECT join_code AS code,
+                    COUNT(*) FILTER (WHERE join_code IS DISTINCT FROM NULL) AS present
+             FROM compat_l GROUP BY join_code
+             HAVING (COUNT(*) IS DISTINCT FROM 2)
+             ORDER BY code",
+        )
+        .expect("distinctness in aggregate predicates");
+    let [with_code, no_code] = aggregated.result.records.as_slice() else {
+        panic!("expected two groups with one row each");
+    };
+    assert_eq!(with_code.get("code"), Some(&Value::Integer(8)));
+    assert_eq!(with_code.get("present"), Some(&Value::Integer(1)));
+    assert_eq!(no_code.get("code"), Some(&Value::Null));
+    assert_eq!(no_code.get("present"), Some(&Value::Integer(0)));
+}
+
+#[test]
 fn is_not_distinct_from_returns_a_boolean_for_nulls_and_values() {
     let runtime = runtime_with_rows();
     let result = runtime

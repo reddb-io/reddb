@@ -105,7 +105,7 @@ impl<'a> Parser<'a> {
     /// Parse primary filter (comparison, parenthesized, etc.)
     fn parse_primary_filter(&mut self) -> Result<Filter, ParseError> {
         let filter = self.parse_primary_filter_leaf()?;
-        if self.starts_is_not_distinct_from()? {
+        if self.peek_distinctness_comparison()?.is_some() {
             let left = crate::sql_lowering::filter_to_expr(&filter);
             let expression = self.parse_is_predicate(left)?;
             return Ok(crate::sql_lowering::expr_to_filter(&expression));
@@ -333,10 +333,7 @@ impl<'a> Parser<'a> {
             || (!compared
                 && matches!(
                     lhs,
-                    Expr::BinaryOp {
-                        op: BinOp::IsNotDistinctFrom,
-                        ..
-                    }
+                    Expr::BinaryOp { op, .. } if op.is_distinctness_comparison()
                 ))
         {
             // Parentheses carry no meaning of their own: `(id = $1)` and

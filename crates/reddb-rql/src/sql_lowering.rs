@@ -539,6 +539,7 @@ pub fn expr_to_filter(expr: &Expr) -> Filter {
             | BinOp::Div
             | BinOp::Mod
             | BinOp::Concat
+            | BinOp::IsDistinctFrom
             | BinOp::IsNotDistinctFrom => Filter::CompareExpr {
                 lhs: expr.clone(),
                 op: CompareOp::Eq,
@@ -991,6 +992,7 @@ fn projection_binop_name(op: BinOp) -> &'static str {
         | BinOp::Le
         | BinOp::Gt
         | BinOp::Ge
+        | BinOp::IsDistinctFrom
         | BinOp::IsNotDistinctFrom
         | BinOp::And
         | BinOp::Or => {
@@ -1135,6 +1137,7 @@ fn render_binop_label(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsDistinctFrom => "IS DISTINCT FROM",
         BinOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
         BinOp::And => "AND",
         BinOp::Or => "OR",
