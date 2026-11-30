@@ -1,0 +1,70 @@
+{
+  "status": "valid",
+  "host": "Windows-10-10.0.22621-SP0",
+  "logical_cpus": 12,
+  "classification": "loopback HTTP, shared-host diagnostic, no competitive claim",
+  "conditions": {
+    "rows": 256,
+    "updated": 64,
+    "batch": 8,
+    "rounds": 1,
+    "durability": "sync",
+    "storage": "embedded",
+    "bounded_disk_residency": true,
+    "memory_budget": "1GiB",
+    "seed_binary": {
+      "revision": null,
+      "sha256": "5e124001cc09d163d77ac85641b4b850390f7f15a02c210ebbea630917c62601",
+      "version": "reddb 1.43.10"
+    }
+  },
+  "baseline": {
+    "revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+    "sha256": "829ae4e2358e7496ec6368c0d9264a2c218ca21bd493c0bbc21be8c6d606e6f9",
+    "version": "reddb 1.43.19"
+  },
+  "candidate": null,
+  "runs": [
+    [
+      "4-btree-batch-payload-r0",
+      "baseline",
+      0,
+      {
+        "update_rows": 64,
+        "statement_ns": [
+          80974800,
+          16581800,
+          16097400,
+          15957200,
+          30958400,
+          15588000,
+          9298800,
+          31265400
+        ],
+        "p50_ms": 16.3396,
+        "p95_ms": 80.9748,
+        "p99_ms": 80.9748,
+        "wall_ns": 216732100,
+        "rows_per_second": 295.2954361628942,
+        "server_cpu_seconds": 0.0,
+        "server_sampled_peak_rss_bytes": 56119296,
+        "server_write_bytes": 18632,
+        "reader_verified_queries": 0,
+        "verified": "live, after process kill, and after checkpoint/reopen"
+      }
+    ]
+  ],
+  "summary": {
+    "4-btree-batch-payload-r0": {
+      "baseline": {
+        "p50_ms": 16.3396,
+        "p95_ms": 80.9748,
+        "p99_ms": 80.9748,
+        "rows_per_second": 295.2954361628942,
+        "server_cpu_seconds": 0.0,
+        "server_sampled_peak_rss_bytes": 56119296,
+        "server_write_bytes": 18632
+      }
+    }
+  }
+}

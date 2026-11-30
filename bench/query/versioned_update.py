@@ -26,6 +26,7 @@ from compare import ProtocolError, RedClient, percentile
 TABLE = "update_bench"
 COLUMNS = "id,k1,k2,k3,k4,payload"
 MEMORY_BUDGET = "1GiB"
+CHECKPOINT_HANDLER_TIMEOUT_MS = 120_000
 REPORT = "versioned_update.json"
 PROBE_PREFIX = "versioned_update_probe "
 
@@ -59,7 +60,7 @@ def connect(port):
 
 
 @contextlib.contextmanager
-def server(binary, folder, log_path):
+def server(binary, folder, log_path, handler_timeout_ms=30_000):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -74,7 +75,8 @@ def server(binary, folder, log_path):
     with log_path.open("wb") as log:
         process = subprocess.Popen(
             [str(binary), "server", "--bind", f"127.0.0.1:{port}",
-             "--path", str(folder / "data.rdb"), "--storage-preset", "serverless",
+             "--path", str(folder / "data.rdb"), "--storage-preset", "embedded",
+             "--bounded-disk-residency", "--http-handler-timeout-ms", str(handler_timeout_ms),
              "--no-log-file"],
             cwd=folder, stdout=log, stderr=subprocess.STDOUT, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -106,8 +108,7 @@ def server(binary, folder, log_path):
             finally:
                 client.close()
         finally:
-            # The caller explicitly checkpoints seed fixtures. Measured writes
-            # are killed without checkpointing to exercise WAL recovery.
+            # Measured writes use forced exit before the harness requests a checkpoint.
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=30)
@@ -125,20 +126,13 @@ def expected_row(row_id, count, updated, changed):
 
 
 def verify(client, count, updated, changed, indexes):
-    actual_count = values(client, f"SELECT COUNT(*) AS n FROM {TABLE}")
-    if actual_count != [{"n": count}]:
-        raise AssertionError(f"row count {actual_count!r}; expected {count}")
-    for first in range(0, count, 2048):
-        last = min(first + 2048, count)
-        expected = [expected_row(i, count, updated, changed) for i in range(first, last)]
-        actual = values(
-            client, f"SELECT {COLUMNS} FROM {TABLE} WHERE id >= {first} AND id < {last} ORDER BY id"
-        )
-        if actual != expected:
-            mismatch = next(
-                (i for i, (a, b) in enumerate(zip(actual, expected), first) if a != b), None
-            )
-            raise AssertionError(f"row mismatch in [{first}, {last}): {mismatch=}, {len(actual)=}")
+    actual = values(client, f"SELECT {COLUMNS} FROM {TABLE} ORDER BY id")
+    if len(actual) != count:
+        raise AssertionError(f"row count {len(actual)}; expected {count}")
+    for row_id, row in enumerate(actual):
+        expected = expected_row(row_id, count, updated, changed)
+        if row != expected:
+            raise AssertionError(f"row {row_id} mismatch: expected {expected}, got {row}")
     if indexes:
         last = min(updated, 4)
         offset = count if changed else 0
@@ -199,10 +193,12 @@ def process_peak(process, stop):
     return peak
 
 
-def measure(client, port, process, count, updated, batch, changed, reader):
+def measure(client, port, process, count, updated, batch, changed, reader, indexed_target):
     assignment = f"k1 = k1 + {count}" if changed else "payload = payload + 1"
+    target, factor = ("k2", 3) if indexed_target else ("id", 1)
     statements = [
-        (f"UPDATE {TABLE} SET {assignment} WHERE id >= {i} AND id < {min(i + batch, updated)}",
+        (f"UPDATE {TABLE} SET {assignment} WHERE {target} >= {factor * i} "
+         f"AND {target} < {factor * min(i + batch, updated)}",
          min(batch, updated - i))
         for i in range(0, updated, batch)
     ]
@@ -269,11 +265,13 @@ def run_case(binary, fixture, log, recovery_log, args, indexes, profile, changed
     try:
         with server(binary, folder, log) as (client, port, process):
             rid = first_row_rid(client)
-            record = measure(client, port, process, args.rows, args.updated, batch, changed, reader)
+            record = measure(
+                client, port, process, args.rows, args.updated, batch, changed, reader, args.indexed_target
+            )
             if first_row_rid(client) != rid:
                 raise AssertionError("UPDATE changed the logical identity of row 0")
             verify(client, args.rows, args.updated, changed, indexes)
-        with server(binary, folder, recovery_log) as (client, _, _):
+        with server(binary, folder, recovery_log, CHECKPOINT_HANDLER_TIMEOUT_MS) as (client, _, _):
             verify(client, args.rows, args.updated, changed, indexes)
             client.request("POST", "/checkpoint")
         with server(binary, folder, recovery_log.with_suffix(".checkpoint.log")) as (client, _, _):
@@ -351,6 +349,7 @@ def main():
     parser.add_argument("--updated", type=int, default=8192)
     parser.add_argument("--batch", type=int, default=64)
     parser.add_argument("--main-only", action="store_true")
+    parser.add_argument("--indexed-target", action="store_true", help="select the same rows via k2's B-tree")
     args = parser.parse_args()
     if not (args.rounds >= 1 and 0 < args.batch <= args.updated < args.rows):
         parser.error("require positive rounds and 0 < batch <= updated < rows")
@@ -358,6 +357,8 @@ def main():
         parser.error("--candidate and --candidate-revision must be supplied together")
     if args.seed_with and args.fixtures_from:
         parser.error("--seed-with and --fixtures-from are mutually exclusive")
+    if args.indexed_target and not args.main_only:
+        parser.error("--indexed-target requires --main-only")
     args.out = args.out.resolve()
     args.baseline = args.baseline.resolve()
     candidate = args.candidate.resolve() if args.candidate else None
@@ -367,8 +368,10 @@ def main():
         "status": "running", "host": platform.platform(), "logical_cpus": psutil.cpu_count(),
         "classification": "loopback HTTP, shared-host diagnostic, no competitive claim",
         "conditions": {"rows": args.rows, "updated": args.updated, "batch": args.batch,
-                       "rounds": args.rounds, "durability": "sync", "storage": "serverless",
-                       "memory_budget": MEMORY_BUDGET,
+                       "rounds": args.rounds, "durability": "sync", "storage": "embedded",
+                       "bounded_disk_residency": True, "memory_budget": MEMORY_BUDGET,
+                       "target_predicate": "k2" if args.indexed_target else "id",
+                       "recovery_handler_timeout_ms": CHECKPOINT_HANDLER_TIMEOUT_MS,
                        "seed_binary": engine(seed_binary, args.baseline_revision if not args.seed_with else None)},
         "baseline": engine(args.baseline, args.baseline_revision),
         "candidate": engine(candidate, args.candidate_revision) if candidate else None,
@@ -385,7 +388,9 @@ def main():
         fixtures = {indexes: fixture_root / f"seed-{indexes}" for indexes in {cell[0] for cell in matrix}}
         if args.fixtures_from:
             previous = json.loads((fixture_root / REPORT).read_text(encoding="utf-8"))
-            if previous["conditions"]["rows"] != args.rows or any(not p.is_dir() for p in fixtures.values()):
+            conditions = previous["conditions"]
+            if (conditions["rows"] != args.rows or not conditions.get("bounded_disk_residency")
+                    or any(not p.is_dir() for p in fixtures.values())):
                 raise RuntimeError("the supplied output does not contain the requested fixtures")
             report["conditions"]["seed_binary"] = previous["conditions"]["seed_binary"]
         else:
@@ -394,8 +399,8 @@ def main():
             for indexes, folder in sorted(fixtures.items()):
                 if indexes:
                     add_indexes(seed_binary, folder, args.out / f"seed-{indexes}.log", base, indexes)
-        print(f"Fixtures ready under {fixture_root}", flush=True)
         save()
+        print(f"Fixtures ready under {fixture_root}", flush=True)
         for indexes, profile, changed, reader in matrix:
             case = f"{indexes}-btree-{profile}-{'key' if changed else 'payload'}-r{int(reader)}"
             for index in range(args.rounds):
