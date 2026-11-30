@@ -513,6 +513,11 @@ impl CompiledAggPlan {
             .get(&(group, argument_key.to_string()))
             .copied()
     }
+
+    /// Resolve the shared accumulator for a SUM or AVG argument.
+    pub fn sum_count_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(AggStorageGroup::SumCount, &aggregate_storage_key(arguments))
+    }
 }
 
 /// Vec-indexed replacement for the old HashMap-based `AggState`.

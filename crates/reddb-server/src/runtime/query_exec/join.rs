@@ -13,12 +13,19 @@ use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
 use crate::runtime::record_search::{JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS};
+use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
+use reddb_engine::query::parameters::visit_expr;
 use reddb_engine::query::runtime::aggregation::{
-    aggregate_projection_result_with_host, base_function_name, CompiledAggPlan, ProjSlot,
-    SlottedAggState,
+    aggregate_projection_result_with_host, aggregate_value_to_f64, base_function_name,
+    CompiledAggPlan, ProjSlot, SlottedAggState,
 };
-use reddb_rql::sql_lowering::{effective_join_filter, effective_join_projections};
+use reddb_rql::ast::{BinOp, UnaryOp};
+use reddb_rql::sql_lowering::{
+    case_condition_projection, effective_join_filter, effective_join_projections,
+    projection_to_expr, select_item_to_projection,
+};
+use std::cell::Cell;
 
 pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
@@ -75,9 +82,9 @@ pub(crate) fn execute_runtime_canonical_join_node(
         }
         "join_aggregate" => {
             let projections = effective_join_projections(query);
-            let arguments = join_aggregate_arguments(&projections)?;
+            let arguments = join_aggregate_arguments(query, &projections)?;
             let records = execute_runtime_canonical_join_child(runtime, node, query)?;
-            aggregate_join_records(db, &projections, &arguments, &records)
+            aggregate_join_records(&projections, &arguments, &records)
         }
         "sort" | "document_sort" | "entity_sort" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
@@ -145,49 +152,160 @@ pub(crate) fn execute_runtime_canonical_join_node(
     }
 }
 
-fn join_aggregate_arguments(projections: &[Projection]) -> RedDBResult<Vec<Option<&Projection>>> {
+fn join_aggregate_arguments(
+    query: &JoinQuery,
+    projections: &[Projection],
+) -> RedDBResult<Vec<Option<Expr>>> {
+    let mut items = query
+        .return_items
+        .iter()
+        .filter(|item| select_item_to_projection(item).is_some());
     projections
         .iter()
-        .map(|projection| match projection {
-            Projection::Function(name, args) => match (base_function_name(name), args.as_slice()) {
-                ("COUNT", [Projection::All]) => Ok(None),
-                (
-                    "SUM" | "AVG",
-                    [argument @ Projection::Field(FieldRef::TableColumn { .. }, _)],
-                ) => Ok(Some(argument)),
-                ("SUM" | "AVG", [argument @ Projection::Column(value)])
-                    if value.starts_with("LIT:") =>
-                {
-                    Ok(Some(argument))
+        .map(|projection| {
+            let item = items.next();
+            if let Projection::Function(name, args) = projection {
+                match (base_function_name(name), args.as_slice()) {
+                    ("COUNT", [Projection::All]) => return Ok(None),
+                    ("SUM" | "AVG", [argument]) => {
+                        let expression = match item {
+                            Some(SelectItem::Expr {
+                                expr: Expr::FunctionCall { args, .. },
+                                ..
+                            }) => args.first().cloned(),
+                            _ => projection_to_expr(argument).map(|(expr, _)| expr),
+                        };
+                        if let Some(expression) = expression.and_then(join_arithmetic_expression) {
+                            return Ok(Some(expression));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => Err(RedDBError::Query(
-                    "join aggregates support COUNT(*) and SUM or AVG of a column or literal".into(),
-                )),
-            },
-            _ => Err(RedDBError::Query(
-                "join aggregates support COUNT(*) and SUM or AVG of a column or literal".into(),
-            )),
+            }
+            Err(RedDBError::Query(
+                "join aggregates support COUNT(*) and SUM or AVG of a numeric expression".into(),
+            ))
         })
         .collect()
 }
 
+fn join_arithmetic_expression(expression: Expr) -> Option<Expr> {
+    match expression {
+        Expr::Literal { value, .. } => Some(Expr::lit(value)),
+        Expr::Column { field, .. } if matches!(&field, FieldRef::TableColumn { column, .. } if column != "*") => {
+            Some(Expr::col(field))
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => Some(Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand: Box::new(join_arithmetic_expression(*operand)?),
+            span: reddb_rql::ast::Span::synthetic(),
+        }),
+        Expr::BinaryOp { op, lhs, rhs, .. }
+            if matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+            ) =>
+        {
+            Some(Expr::binop(
+                op,
+                join_arithmetic_expression(*lhs)?,
+                join_arithmetic_expression(*rhs)?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn join_aggregate_fields(arguments: &[Option<Expr>]) -> HashMap<FieldRef, usize> {
+    let mut fields = HashMap::new();
+    for argument in arguments.iter().flatten() {
+        visit_expr(argument, &mut |expr| {
+            if let Expr::Column { field, .. } = expr {
+                let next = fields.len();
+                fields.entry(field.clone()).or_insert(next);
+            }
+        });
+    }
+    fields
+}
+
+struct JoinAggregateRow<'a> {
+    fields: &'a HashMap<FieldRef, usize>,
+    inputs: [&'a [Value]; 2],
+    sensitive: Cell<bool>,
+}
+
+impl Row for JoinAggregateRow<'_> {
+    fn get(&self, field: &FieldRef) -> Option<Value> {
+        self.try_get(field).ok().flatten()
+    }
+
+    fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
+        let Some(index) = self.fields.get(field) else {
+            return Ok(None);
+        };
+        let value = self
+            .inputs
+            .iter()
+            .filter_map(|values| values.get(*index))
+            .find(|value| !value.is_null())
+            .cloned()
+            .unwrap_or(Value::Null);
+        if matches!(&value, Value::Secret(_)) {
+            self.sensitive.set(true);
+        }
+        super::super::execution_context::try_secret_query_input(value)
+            .map(|value| Some(value.unwrap_or(Value::Null)))
+            .map_err(|limit| EvalError::ReadLimitExceeded {
+                required_bytes: limit.required_bytes,
+                limit_bytes: limit.limit_bytes,
+            })
+    }
+}
+
 fn aggregate_join_records(
-    db: &RedDB,
     projections: &[Projection],
-    arguments: &[Option<&Projection>],
+    arguments: &[Option<Expr>],
     records: &[UnifiedRecord],
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let plan = CompiledAggPlan::compile(projections).ok_or_else(|| {
+    // Storage slots must distinguish typed operands such as 5 and 5.0.
+    let typed_projections: Vec<_> = projections
+        .iter()
+        .zip(arguments)
+        .map(|(projection, argument)| match (projection, argument) {
+            (Projection::Function(name, _), Some(argument)) => Projection::Function(
+                name.clone(),
+                vec![case_condition_projection(argument.clone())],
+            ),
+            _ => projection.clone(),
+        })
+        .collect();
+    let plan = CompiledAggPlan::compile(&typed_projections).ok_or_else(|| {
         RedDBError::Query("join aggregate projections are too deeply nested".into())
     })?;
     let mut state = SlottedAggState::new(&plan);
     state.count = records.len() as u64;
-    let mut sensitive = vec![false; projections.len()];
-    let numeric_records = if arguments.iter().any(Option::is_some) {
-        records
-    } else {
-        &[]
-    };
+    let mut sensitive = vec![false; state.sums.len()];
+    let mut integer_sums = vec![Some(0_i128); state.sums.len()];
+    for (slot, argument) in plan.proj_slots.iter().zip(arguments) {
+        if let (ProjSlot::SumCount(index), Some(argument)) = (slot, argument) {
+            visit_expr(argument, &mut |expr| {
+                sensitive[*index] |= matches!(
+                    expr,
+                    Expr::Literal {
+                        value: Value::Secret(_),
+                        ..
+                    }
+                );
+            });
+        }
+    }
+    let fields = join_aggregate_fields(arguments);
+    let numeric_records = if state.sums.is_empty() { &[] } else { records };
     for record in numeric_records {
         let inputs = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS].map(|key| {
             match record.get(key) {
@@ -195,59 +313,78 @@ fn aggregate_join_records(
                 _ => &[],
             }
         });
-        for (index, (slot, argument)) in plan.proj_slots.iter().zip(arguments).enumerate() {
-            let Some(argument) = argument else { continue };
-            let value = if matches!(argument, Projection::Field(..)) {
-                inputs
-                    .iter()
-                    .filter_map(|values| values.get(index))
-                    .find(|value| !value.is_null())
-                    .cloned()
-            } else {
-                super::super::join_filter::try_eval_projection_value_with_db(
-                    Some(db),
-                    argument,
-                    record,
-                )?
-            };
-            let Some(value) = value else { continue };
-            sensitive[index] |= matches!(&value, Value::Secret(_));
-            if matches!(slot, ProjSlot::Shared) {
+        let row = JoinAggregateRow {
+            fields: &fields,
+            inputs,
+            sensitive: Cell::new(false),
+        };
+        for (slot, argument) in plan.proj_slots.iter().zip(arguments) {
+            let (ProjSlot::SumCount(index), Some(argument)) = (slot, argument) else {
                 continue;
+            };
+            row.sensitive.set(false);
+            let value =
+                super::super::expr_eval::evaluate_typed_expr_with_secret_literals(argument, &row);
+            sensitive[*index] |= row.sensitive.get();
+            let value = value.map_err(|error| {
+                RedDBError::Query(
+                    if sensitive[*index] && !matches!(error, EvalError::ReadLimitExceeded { .. }) {
+                        "secret expression evaluation failed".into()
+                    } else {
+                        error.to_string()
+                    },
+                )
+            })?;
+            if let Some(total) = &mut integer_sums[*index] {
+                // A materialized Vec has at most isize::MAX inputs. Even
+                // the largest u64 addends fit in an i128 at that bound.
+                match value {
+                    Value::Integer(value) | Value::BigInt(value) => *total += i128::from(value),
+                    Value::UnsignedInteger(value) => *total += i128::from(value),
+                    _ if aggregate_value_to_f64(&value).is_some() => integer_sums[*index] = None,
+                    _ => {}
+                }
             }
-            if let Some(value) = super::super::join_filter::try_secret_runtime_input(value)? {
-                state.accumulate(&NativeAggregateHost, slot, value);
-            }
+            state.accumulate(&NativeAggregateHost, slot, value);
         }
     }
 
     let mut result = UnifiedRecord::new();
-    for (index, projection) in projections.iter().enumerate() {
-        let (_, value) =
-            aggregate_projection_result_with_host(&NativeAggregateHost, projection, &state, &plan)
+    for (projection, typed) in projections.iter().zip(&typed_projections) {
+        let (_, mut value) =
+            aggregate_projection_result_with_host(&NativeAggregateHost, typed, &state, &plan)
                 .expect("validated join aggregate has a result slot");
-        let value = if sensitive[index] {
-            super::super::execution_context::secret_query_output(value)?
-        } else {
-            value
-        };
+        if let Projection::Function(name, args) = typed {
+            if let Some(index) = plan.sum_count_slot(args) {
+                if base_function_name(name) == "SUM" && !value.is_null() {
+                    if let Some(total) = integer_sums[index] {
+                        value = i64::try_from(total)
+                            .map(Value::Integer)
+                            .unwrap_or_else(|_| Value::DecimalText(total.to_string()));
+                    }
+                }
+                if sensitive[index] {
+                    value = super::super::execution_context::secret_query_output(value)?;
+                }
+            }
+        }
         result.set(&projection_name(projection), value);
     }
     Ok(vec![result])
 }
 
 fn attach_join_aggregate_columns(
-    arguments: &[Option<&Projection>],
+    fields: &HashMap<FieldRef, usize>,
     db: &RedDB,
     mut inputs: [(&mut [UnifiedRecord], Option<&str>, Option<&str>); 2],
 ) -> RedDBResult<()> {
     let contracts = inputs
         .each_ref()
         .map(|(_, name, _)| name.and_then(|name| db.collection_contract_arc(name)));
-    let mut bound = [vec![None; arguments.len()], vec![None; arguments.len()]];
-    for (index, argument) in arguments.iter().enumerate() {
-        let Some(Projection::Field(FieldRef::TableColumn { table, column }, _)) = argument else {
-            continue;
+    let mut bound = [vec![None; fields.len()], vec![None; fields.len()]];
+    for (field, index) in fields {
+        let FieldRef::TableColumn { table, column } = field else {
+            unreachable!("join arithmetic binds table columns");
         };
         let has_column = |side: usize| {
             contracts[side].as_ref().is_some_and(|contract| {
@@ -290,7 +427,7 @@ fn attach_join_aggregate_columns(
                 "join aggregate column {column} does not exist"
             )));
         }
-        bound[side][index] = Some(column.as_str());
+        bound[side][*index] = Some(column.as_str());
     }
     // Carry each source's inputs separately. An absent outer-join source
     // contributes NULL even when the other source has a column of the same name.
@@ -364,10 +501,10 @@ pub(crate) fn execute_runtime_canonical_join_base(
 
     let projections = effective_join_projections(query);
     if has_aggregate_projections(&projections) {
-        let arguments = join_aggregate_arguments(&projections)?;
+        let arguments = join_aggregate_arguments(query, &projections)?;
         if arguments.iter().any(Option::is_some) {
             attach_join_aggregate_columns(
-                &arguments,
+                &join_aggregate_fields(&arguments),
                 &runtime.inner.db,
                 [
                     (&mut left_records, left_table_name, left_table_alias),
