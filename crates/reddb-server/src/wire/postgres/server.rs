@@ -1816,7 +1816,11 @@ where
 fn classify_sqlstate(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
-    if lower.contains("order by position ") && lower.contains(" is not in the select list") {
+    if detail.starts_with("join aggregate column ") && detail.ends_with(" is ambiguous") {
+        "42702" // ambiguous_column
+    } else if detail.starts_with("join aggregate column ") && detail.ends_with(" does not exist") {
+        "42703" // undefined_column
+    } else if lower.contains("order by position ") && lower.contains(" is not in the select list") {
         "42P10" // invalid_column_reference
     } else if detail.starts_with("function ") && detail.ends_with(" does not exist") {
         "42883" // undefined_function

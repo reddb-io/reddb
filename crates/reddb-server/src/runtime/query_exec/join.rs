@@ -10,9 +10,14 @@
 //! [`execute_runtime_join_query`].
 
 use super::super::*;
+use super::aggregate::NativeAggregateHost;
 use super::*;
+use crate::runtime::record_search::{JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS};
 use reddb_engine::query::labels::projection_name;
-use reddb_engine::query::runtime::aggregation::base_function_name;
+use reddb_engine::query::runtime::aggregation::{
+    aggregate_projection_result_with_host, base_function_name, CompiledAggPlan, ProjSlot,
+    SlottedAggState,
+};
 use reddb_rql::sql_lowering::{effective_join_filter, effective_join_projections};
 
 pub(crate) fn execute_runtime_join_query(
@@ -70,24 +75,9 @@ pub(crate) fn execute_runtime_canonical_join_node(
         }
         "join_aggregate" => {
             let projections = effective_join_projections(query);
-            if !projections.iter().all(|projection| {
-                matches!(projection, Projection::Function(name, args)
-                    if base_function_name(name) == "COUNT"
-                        && matches!(args.as_slice(), [Projection::All]))
-            }) {
-                return Err(RedDBError::Query(
-                    "join aggregate projections currently support COUNT(*) only".into(),
-                ));
-            }
+            let arguments = join_aggregate_arguments(&projections)?;
             let records = execute_runtime_canonical_join_child(runtime, node, query)?;
-            let mut result = UnifiedRecord::new();
-            for projection in &projections {
-                result.set(
-                    &projection_name(projection),
-                    Value::Integer(records.len() as i64),
-                );
-            }
-            Ok(vec![result])
+            aggregate_join_records(db, &projections, &arguments, &records)
         }
         "sort" | "document_sort" | "entity_sort" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
@@ -155,6 +145,181 @@ pub(crate) fn execute_runtime_canonical_join_node(
     }
 }
 
+fn join_aggregate_arguments(projections: &[Projection]) -> RedDBResult<Vec<Option<&Projection>>> {
+    projections
+        .iter()
+        .map(|projection| match projection {
+            Projection::Function(name, args) => match (base_function_name(name), args.as_slice()) {
+                ("COUNT", [Projection::All]) => Ok(None),
+                (
+                    "SUM" | "AVG",
+                    [argument @ Projection::Field(FieldRef::TableColumn { .. }, _)],
+                ) => Ok(Some(argument)),
+                ("SUM" | "AVG", [argument @ Projection::Column(value)])
+                    if value.starts_with("LIT:") =>
+                {
+                    Ok(Some(argument))
+                }
+                _ => Err(RedDBError::Query(
+                    "join aggregates support COUNT(*) and SUM or AVG of a column or literal".into(),
+                )),
+            },
+            _ => Err(RedDBError::Query(
+                "join aggregates support COUNT(*) and SUM or AVG of a column or literal".into(),
+            )),
+        })
+        .collect()
+}
+
+fn aggregate_join_records(
+    db: &RedDB,
+    projections: &[Projection],
+    arguments: &[Option<&Projection>],
+    records: &[UnifiedRecord],
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let plan = CompiledAggPlan::compile(projections).ok_or_else(|| {
+        RedDBError::Query("join aggregate projections are too deeply nested".into())
+    })?;
+    let mut state = SlottedAggState::new(&plan);
+    state.count = records.len() as u64;
+    let mut sensitive = vec![false; projections.len()];
+    let numeric_records = if arguments.iter().any(Option::is_some) {
+        records
+    } else {
+        &[]
+    };
+    for record in numeric_records {
+        let inputs = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS].map(|key| {
+            match record.get(key) {
+                Some(Value::Array(values)) => values.as_slice(),
+                _ => &[],
+            }
+        });
+        for (index, (slot, argument)) in plan.proj_slots.iter().zip(arguments).enumerate() {
+            let Some(argument) = argument else { continue };
+            let value = if matches!(argument, Projection::Field(..)) {
+                inputs
+                    .iter()
+                    .filter_map(|values| values.get(index))
+                    .find(|value| !value.is_null())
+                    .cloned()
+            } else {
+                super::super::join_filter::try_eval_projection_value_with_db(
+                    Some(db),
+                    argument,
+                    record,
+                )?
+            };
+            let Some(value) = value else { continue };
+            sensitive[index] |= matches!(&value, Value::Secret(_));
+            if matches!(slot, ProjSlot::Shared) {
+                continue;
+            }
+            if let Some(value) = super::super::join_filter::try_secret_runtime_input(value)? {
+                state.accumulate(&NativeAggregateHost, slot, value);
+            }
+        }
+    }
+
+    let mut result = UnifiedRecord::new();
+    for (index, projection) in projections.iter().enumerate() {
+        let (_, value) =
+            aggregate_projection_result_with_host(&NativeAggregateHost, projection, &state, &plan)
+                .expect("validated join aggregate has a result slot");
+        let value = if sensitive[index] {
+            super::super::execution_context::secret_query_output(value)?
+        } else {
+            value
+        };
+        result.set(&projection_name(projection), value);
+    }
+    Ok(vec![result])
+}
+
+fn attach_join_aggregate_columns(
+    arguments: &[Option<&Projection>],
+    db: &RedDB,
+    mut inputs: [(&mut [UnifiedRecord], Option<&str>, Option<&str>); 2],
+) -> RedDBResult<()> {
+    let contracts = inputs
+        .each_ref()
+        .map(|(_, name, _)| name.and_then(|name| db.collection_contract_arc(name)));
+    let mut bound = [vec![None; arguments.len()], vec![None; arguments.len()]];
+    for (index, argument) in arguments.iter().enumerate() {
+        let Some(Projection::Field(FieldRef::TableColumn { table, column }, _)) = argument else {
+            continue;
+        };
+        let has_column = |side: usize| {
+            contracts[side].as_ref().is_some_and(|contract| {
+                contract
+                    .declared_columns
+                    .iter()
+                    .any(|declared| declared.name == *column)
+            }) || inputs[side]
+                .0
+                .iter()
+                .any(|record| record.contains_column(column))
+        };
+        let matching = if table.is_empty() {
+            std::array::from_fn(has_column)
+        } else {
+            inputs
+                .each_ref()
+                .map(|(_, name, alias)| runtime_table_context_matches(table, *name, *alias))
+        };
+        let side = match matching {
+            [true, false] => 0,
+            [false, true] => 1,
+            [true, true] => {
+                return Err(RedDBError::Query(format!(
+                    "join aggregate column {column} is ambiguous"
+                )))
+            }
+            [false, false] => {
+                return Err(RedDBError::Query(format!(
+                    "join aggregate column {column} does not exist"
+                )))
+            }
+        };
+        if contracts[side]
+            .as_ref()
+            .is_some_and(|contract| !contract.declared_columns.is_empty())
+            && !has_column(side)
+        {
+            return Err(RedDBError::Query(format!(
+                "join aggregate column {column} does not exist"
+            )));
+        }
+        bound[side][index] = Some(column.as_str());
+    }
+    // Carry each source's inputs separately. An absent outer-join source
+    // contributes NULL even when the other source has a column of the same name.
+    let keys = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS];
+    for (side, (records, _, _)) in inputs.iter_mut().enumerate() {
+        let has_inputs = bound[side].iter().any(Option::is_some);
+        for record in records.iter_mut() {
+            if keys.iter().any(|key| record.contains_column(key)) {
+                return Err(RedDBError::Query(
+                    "join input uses a reserved aggregate column".into(),
+                ));
+            }
+            if has_inputs {
+                let values = bound[side]
+                    .iter()
+                    .map(|column| {
+                        column
+                            .and_then(|column| record.get(column))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                record.set(keys[side], Value::Array(values));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_runtime_canonical_join_base(
     runtime: &RedDBRuntime,
     node: &crate::storage::query::planner::CanonicalLogicalNode,
@@ -189,12 +354,29 @@ pub(crate) fn execute_runtime_canonical_join_base(
         }
     };
 
-    let left_records =
+    let mut left_records =
         execute_runtime_canonical_expr_node(runtime, &node.children[0], query.left.as_ref())?;
 
-    let right_records =
+    let mut right_records =
         execute_runtime_canonical_expr_node(runtime, &node.children[1], query.right.as_ref())?;
 
+    let projections = effective_join_projections(query);
+    if has_aggregate_projections(&projections) {
+        let arguments = join_aggregate_arguments(&projections)?;
+        if arguments
+            .iter()
+            .any(|argument| matches!(argument, Some(Projection::Field(..))))
+        {
+            attach_join_aggregate_columns(
+                &arguments,
+                &runtime.inner.db,
+                [
+                    (&mut left_records, left_table_name, left_table_alias),
+                    (&mut right_records, right_table_name, right_table_alias),
+                ],
+            )?;
+        }
+    }
     // Auto-upgrade to hash join for large datasets
     let join_strategy = if matches!(join_strategy, CanonicalJoinStrategy::NestedLoop)
         && left_records.len() * right_records.len() > 10_000

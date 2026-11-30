@@ -1135,6 +1135,9 @@ pub(super) fn merge_hybrid_records(
     merged
 }
 
+pub(super) const JOIN_LEFT_AGGREGATE_INPUTS: &str = "_\0join_left_aggregate_inputs";
+pub(super) const JOIN_RIGHT_AGGREGATE_INPUTS: &str = "_\0join_right_aggregate_inputs";
+
 pub(super) fn merge_join_records(
     left: Option<&UnifiedRecord>,
     right: Option<&UnifiedRecord>,
@@ -1154,6 +1157,9 @@ pub(super) fn merge_join_records(
             false,
             false,
         );
+        if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
+            merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
+        }
     }
 
     if let Some(right_record) = right {

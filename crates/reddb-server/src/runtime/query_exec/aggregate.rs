@@ -57,7 +57,7 @@ impl AggregateShapeHost for NativeAggregateShapeHost {
     }
 }
 
-struct NativeAggregateHost;
+pub(super) struct NativeAggregateHost;
 impl AggregateHost for NativeAggregateHost {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
         crate::runtime::join_filter::runtime_partial_cmp(left, right)

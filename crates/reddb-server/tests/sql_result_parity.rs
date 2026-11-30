@@ -44,6 +44,50 @@ fn count_star_aggregates_filtered_join_rows_before_pagination() {
 }
 
 #[test]
+fn sum_and_avg_aggregate_join_matches_before_pagination() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT SUM(l.row_no) AS total, AVG(r.r_no) AS average, COUNT(*) AS pairs FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code WHERE l.row_no > 1 LIMIT 1")
+        .expect("aggregate joined rows");
+    assert_eq!(result.result.records.len(), 1);
+    let record = &result.result.records[0];
+    assert_eq!(record.get("total"), Some(&Value::Integer(8)));
+    assert_eq!(record.get("average"), Some(&Value::Float(15.0)));
+    assert_eq!(record.get("pairs"), Some(&Value::Integer(2)));
+    for predicate in ["l.row_no < 0", "l.row_no = 2"] {
+        let result = runtime
+            .execute_query(&format!(
+                "SELECT SUM(r.r_no) AS total, AVG(r.r_no) AS average FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code WHERE {predicate}"
+            ))
+            .expect("aggregate join with no non-null inputs");
+        assert_eq!(result.result.records.len(), 1);
+        assert_eq!(result.result.records[0].get("total"), Some(&Value::Null));
+        assert_eq!(result.result.records[0].get("average"), Some(&Value::Null));
+    }
+}
+
+#[test]
+fn outer_join_aggregates_keep_same_named_columns_on_their_own_side() {
+    let runtime = runtime_with_rows();
+    for sql in [
+        "CREATE TABLE compat_amt_l (id INT, amount INT)",
+        "INSERT INTO compat_amt_l (id, amount) VALUES (1,8),(2,17),(3,4)",
+        "CREATE TABLE compat_amt_r (id INT, amount INT)",
+        "INSERT INTO compat_amt_r (id, amount) VALUES (1,3),(1,6),(2,NULL),(4,31)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT SUM(l.amount) AS lhs, SUM(r.amount) AS rhs, AVG(r.amount) AS average FROM compat_amt_l l FULL OUTER JOIN compat_amt_r r ON l.id = r.id")
+        .expect("aggregate each side of the full outer join");
+    assert_eq!(result.result.records.len(), 1);
+    let record = &result.result.records[0];
+    assert_eq!(record.get("lhs"), Some(&Value::Integer(37)));
+    assert_eq!(record.get("rhs"), Some(&Value::Integer(40)));
+    assert_eq!(record.get("average"), Some(&Value::Float(40.0 / 3.0)));
+}
+
+#[test]
 fn join_order_uses_select_aliases_before_pagination() {
     let runtime = runtime_with_rows();
     for order in ["left_id DESC, right_id DESC", "1 DESC, 2 DESC"] {
