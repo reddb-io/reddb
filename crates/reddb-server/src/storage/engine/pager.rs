@@ -1352,6 +1352,9 @@ mod tests {
             pager
                 .allocate_page(PageType::BTreeLeaf)
                 .expect("second page"),
+            pager
+                .allocate_page(PageType::BTreeLeaf)
+                .expect("third page"),
         ];
         pager.sync().expect("persist original pages");
         let manifest = pager.manifest_page_id().expect("manifest");
@@ -1372,9 +1375,9 @@ mod tests {
         }
 
         assert_eq!(pager.flush_some_dirty(1).expect("first batch"), 1);
-        assert_eq!(pager.dirty_page_count(), 1);
+        assert_eq!(pager.dirty_page_count(), 2);
         assert!(wal.lock().unwrap().durable_lsn() >= lsn);
-        assert_eq!(pager.flush_some_dirty(8).expect("second batch"), 1);
+        assert_eq!(pager.flush_some_dirty(8).expect("second batch"), 2);
         assert_eq!(pager.flush_some_dirty(8).expect("drained"), 0);
         assert_eq!(pager.manifest_page_id().expect("manifest"), manifest);
 
