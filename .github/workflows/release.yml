@@ -1197,17 +1197,54 @@ jobs:
 
   publish-docker:
     name: Docker image (GHCR)
+    # The image holds only the two Linux binaries. Depending on `build` made it
+    # wait for every leg of the matrix: on v1.43.18 the Linux legs were done at
+    # 20-24 min and Windows was still building at 40+, which held every
+    # deployment of the release. The first step waits for those two legs only.
     needs:
       - plan
-      - build
       - platforms
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       id-token: write
       packages: write
-    if: ${{ !inputs.build_only && !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true') && (needs.platforms.outputs.docker_platforms != '')) }}
+    # Runs exactly when `build` does, plus its own image conditions.
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true') && (needs.platforms.outputs.docker_platforms != '')) }}
     steps:
+      - name: Wait for the Linux binaries of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          legs=()
+          if [[ "$ENABLE_LINUX_X64" == true ]]; then legs+=("Build linux-x86_64"); fi
+          if [[ "$ENABLE_LINUX_ARM64" == true ]]; then legs+=("Build linux-aarch64"); fi
+          for attempt in $(seq 1 240); do
+            jobs="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+              --jq '.jobs[] | [.name, .status, (.conclusion // "")] | @tsv')"
+            done_legs=0
+            for leg in "${legs[@]}"; do
+              conclusion="$(printf '%s\n' "${jobs}" | awk -F'\t' -v leg="${leg}" '$1 == leg { print $3 }')"
+              case "${conclusion}" in
+                success) done_legs=$((done_legs + 1)) ;;
+                failure|cancelled|timed_out|skipped)
+                  echo "::error::${leg} ended ${conclusion}; no image without its binary"
+                  exit 1 ;;
+              esac
+            done
+            if [[ "${done_legs}" -eq "${#legs[@]}" ]]; then
+              echo "Linux binaries ready after $((attempt - 1)) polls"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::the Linux binaries were not built within an hour"
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
