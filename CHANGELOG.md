@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.43.16
+
+### Patch Changes
+
+- [#3044](https://github.com/reddb-io/reddb/pull/3044) [`50b263a`](https://github.com/reddb-io/reddb/commit/50b263ae61ae4269631d41a7a87e698c819cc694) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The first checkpoint after a restart that follows ALTER TABLE ADD COLUMN no longer copies the table inside the writers' wait. Its indexes, including the internal COUNT projection, were published under the identity they had before the column was appended; every row keeps its key under the new identity, so the checkpoint applies its delta to those trees and publishes them under the new one. On STG this copy held platform-db writers for 36 s.
+
+- [#3045](https://github.com/reddb-io/reddb/pull/3045) [`ad0904c`](https://github.com/reddb-io/reddb/commit/ad0904c674b24a3419cb61900c76b89eb712dc81) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A parenthesised predicate is the same predicate: `WHERE completed_at IS NULL AND (id = $1)` and `... AND (id = $1 OR id = $2)` lower to the typed filter they have without parentheses, so SELECT, UPDATE and DELETE find their rows through the key and BTREE indexes instead of walking the table. UPDATE and DELETE also read a disjunction of equalities on one column through a BTREE index, as they read `IN (...)`. On STG these statements took about 1 s each on `park_usage_allocations`.
+
 ## 1.43.15
 
 ### Patch Changes
