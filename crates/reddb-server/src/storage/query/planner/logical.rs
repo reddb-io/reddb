@@ -80,7 +80,10 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             let mut details = BTreeMap::new();
             let estimate = estimate_cardinality(expr);
             let effective_projections = effective_join_projections(query);
-            let aggregate = has_aggregate_projections(&effective_projections);
+            let grouped = !query.group_by.is_empty();
+            let aggregate = grouped
+                || query.having.is_some()
+                || has_aggregate_projections(&effective_projections);
             let effective_filter = effective_join_filter(query);
             let join_strategy = join_strategy_hint(query);
             details.insert(
@@ -159,12 +162,26 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             if aggregate {
                 node = wrap_unary_plan(
                     "join_aggregate",
-                    btree_details([("columns", projection_summary(&effective_projections))]),
-                    Some(CardinalityEstimate::new(1.0, 1.0)),
+                    btree_details([
+                        ("columns", projection_summary(&effective_projections)),
+                        (
+                            "group_by",
+                            query
+                                .group_by
+                                .iter()
+                                .map(field_ref_canonical_string)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                        ("order_by", order_by_summary(&query.order_by)),
+                        ("having", query.having.is_some().to_string()),
+                    ]),
+                    (!grouped).then(|| CardinalityEstimate::new(1.0, 1.0)),
                     node,
                 );
             }
-            if !query.order_by.is_empty() || requires_implicit_entity_sort_join(query) {
+            if !grouped && (!query.order_by.is_empty() || requires_implicit_entity_sort_join(query))
+            {
                 node = wrap_unary_plan(
                     if uses_document_path_join_sort(query) {
                         "document_sort"

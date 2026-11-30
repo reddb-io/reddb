@@ -1816,7 +1816,21 @@ where
 fn classify_sqlstate(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
-    if lower.contains("order by position ") && lower.contains(" is not in the select list") {
+    if detail == "division by zero" {
+        "22012" // division_by_zero
+    } else if detail == "arithmetic overflow in div" {
+        "22003" // numeric_value_out_of_range
+    } else if detail.starts_with("join aggregate column ") && detail.ends_with(" is ambiguous") {
+        "42702" // ambiguous_column
+    } else if detail.starts_with("join aggregate column ")
+        && detail.contains(" must appear in group by")
+    {
+        "42803" // grouping_error
+    } else if detail == "having requires a boolean expression" {
+        "42804" // datatype_mismatch
+    } else if detail.starts_with("join aggregate column ") && detail.ends_with(" does not exist") {
+        "42703" // undefined_column
+    } else if lower.contains("order by position ") && lower.contains(" is not in the select list") {
         "42P10" // invalid_column_reference
     } else if detail.starts_with("function ") && detail.ends_with(" does not exist") {
         "42883" // undefined_function

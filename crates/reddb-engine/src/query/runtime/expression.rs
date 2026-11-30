@@ -294,6 +294,12 @@ fn arith(op: BinOp, a: Value, b: Value) -> Option<Value> {
         return Some(value);
     }
 
+    if op == BinOp::Div {
+        if let Some(result) = super::super::evaluator::divide_signed_integers(&a, &b) {
+            return result.ok();
+        }
+    }
+
     let (la, lb) = (value_as_number(&a)?, value_as_number(&b)?);
     let force_float = matches!(op, BinOp::Div) || la.1 || lb.1;
     let out = match op {
