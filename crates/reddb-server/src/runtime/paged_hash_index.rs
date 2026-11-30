@@ -478,9 +478,81 @@ impl PagedHashIndex for RuntimeHashIndex {
             }
         }
     }
+
+    fn lookup_integer_range(
+        &self,
+        keys: std::ops::RangeInclusive<i64>,
+    ) -> Result<Option<HashCandidates>, HashIndexError> {
+        let Some(key_count) =
+            crate::storage::unified::hash_index::bounded_integer_range_size(&keys)
+        else {
+            return Ok(None);
+        };
+        let inner = self
+            .runtime
+            .upgrade()
+            .ok_or_else(|| read_error("runtime closed"))?;
+        let runtime = RedDBRuntime {
+            inner,
+            background_tasks: None,
+        };
+        let store = runtime.db().store();
+        let manager = store
+            .get_collection(&self.collection)
+            .ok_or_else(|| read_error("indexed collection missing"))?;
+        let read_bytes_max = 64 * 1024;
+        let Some(_scratch) = runtime
+            .try_reserve_query_buffer(read_bytes_max * self.projection.probe_workspace_factor())
+        else {
+            return Ok(None);
+        };
+        let Some(output) = runtime
+            .try_reserve_query_buffer_from_sample(key_count * std::mem::size_of::<EntityId>())
+        else {
+            return Ok(None);
+        };
+        let mut ids = Vec::with_capacity(key_count);
+        for value in keys {
+            let key = value.to_le_bytes();
+            let matches =
+                |entity: &UnifiedEntity| self.matches_probe_key(entity, &key, read_bytes_max);
+            match self.unfenced_lookup(&store, &manager, &key, &matches, read_bytes_max) {
+                Ok(Unfenced::Found(postings)) if postings.len() <= key_count - ids.len() => {
+                    ids.extend(postings);
+                }
+                Ok(_) | Err(HashIndexError::ReadLimit { .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        // Keep the same physical ID order as the merged collection scan.
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(HashCandidates::owned(ids, Box::new(output))))
+    }
 }
 
 impl RuntimeHashIndex {
+    fn matches_probe_key(
+        &self,
+        entity: &UnifiedEntity,
+        key: &[u8],
+        read_bytes_max: usize,
+    ) -> Result<bool, HashIndexError> {
+        let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
+        if required_bytes > read_bytes_max {
+            return Err(HashIndexError::ReadLimit {
+                required_bytes,
+                limit_bytes: read_bytes_max,
+            });
+        }
+        Ok(self
+            .projection
+            .raw_key(entity, read_bytes_max)
+            .map_err(storage_error)?
+            .as_deref()
+            == Some(key))
+    }
+
     /// The postings path of the fenced lookup, without the publication lock.
     ///
     /// A checkpoint publishes the new index and only then resets the overlay
@@ -575,21 +647,7 @@ impl RuntimeHashIndex {
         let (_scratch, read_bytes_max) = runtime
             .reserve_index_probe_with_limit(limit, self.projection.probe_workspace_factor())
             .map_err(read_error)?;
-        let matches = |entity: &UnifiedEntity| -> Result<bool, HashIndexError> {
-            let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
-            if required_bytes > read_bytes_max {
-                return Err(HashIndexError::ReadLimit {
-                    required_bytes,
-                    limit_bytes: read_bytes_max,
-                });
-            }
-            Ok(self
-                .projection
-                .raw_key(entity, read_bytes_max)
-                .map_err(storage_error)?
-                .as_deref()
-                == Some(key))
-        };
+        let matches = |entity: &UnifiedEntity| self.matches_probe_key(entity, key, read_bytes_max);
         // A lookup by key does not wait for a checkpoint: it reads the
         // published postings and the overlay without the publication lock and
         // takes it only when that read cannot answer on its own.
@@ -911,6 +969,87 @@ mod tests {
             .hash
             .lookup_owned("hash_rows", "by_email", key.as_bytes())
             .expect("lookup")
+    }
+
+    #[test]
+    fn cold_update_uses_bounded_integer_primary_key_postings() {
+        use crate::runtime::index_store::MutationTestPhase;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("range fixture");
+        let options = RedDBOptions::persistent(directory.path().join("range.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query("CREATE TABLE range_rows (id INTEGER PRIMARY KEY, payload INTEGER)")
+            .expect("table");
+        let rows = (-128..128)
+            .map(|id| format!("({},0)", id * 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        seed.execute_query(&format!("INSERT INTO range_rows VALUES {rows}"))
+            .expect("sparse rows");
+        seed.flush().expect("checkpoint");
+        drop(seed);
+
+        let runtime = RedDBRuntime::with_options(options).expect("cold runtime");
+        assert!(runtime
+            .index_store_ref()
+            .hash
+            .is_paged("range_rows", "idx_id"));
+        let visits = Arc::new(AtomicUsize::new(0));
+        let scanned = Arc::clone(&visits);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == "range_rows"
+                    && matches!(phase, MutationTestPhase::DmlTargetScanCandidate)
+                {
+                    scanned.fetch_add(1, Ordering::Relaxed);
+                }
+            })));
+        let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
+        assert_eq!(
+            affected("UPDATE range_rows SET payload = 1 WHERE id >= -4 AND id < 2"),
+            3
+        );
+        assert_eq!(affected("UPDATE range_rows SET id = 1 WHERE id = 0"), 1);
+        assert_eq!(
+            affected("UPDATE range_rows SET payload = 2 WHERE id BETWEEN -2 AND 1"),
+            2
+        );
+        assert_eq!(
+            visits.load(Ordering::Relaxed),
+            0,
+            "bounded ranges use postings"
+        );
+        let rows = runtime
+            .execute_query("SELECT id FROM range_rows WHERE payload = 2 ORDER BY id")
+            .expect("read updated rows");
+        let ids: Vec<_> = rows
+            .result
+            .records
+            .iter()
+            .map(|record| record.get("id").cloned().expect("id"))
+            .collect();
+        assert_eq!(ids, [Value::Integer(-2), Value::Integer(1)]);
+        assert_eq!(
+            affected("UPDATE range_rows SET payload = 3 WHERE id >= 0 AND id < 200"),
+            100
+        );
+        assert!(visits.load(Ordering::Relaxed) >= 256, "broad range scans");
+        runtime
+            .execute_query("ALTER TABLE range_rows ADD COLUMN note TEXT")
+            .expect("schema-on-read ALTER");
+        visits.store(0, Ordering::Relaxed);
+        assert_eq!(
+            affected("UPDATE range_rows SET payload = 4 WHERE id BETWEEN -2 AND 1"),
+            2
+        );
+        assert!(
+            visits.load(Ordering::Relaxed) >= 256,
+            "revised contracts use the scan"
+        );
     }
 
     #[test]
