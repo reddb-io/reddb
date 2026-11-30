@@ -1869,30 +1869,29 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.cache.dirty_count() as f64 / capacity
     }
 
-    /// Flush up to `max` dirty pages from the cache. Returns the
-    /// number actually written. Background-writer entry point —
-    /// reuses the same persistence path as `flush()` but bounded.
+    /// Write back at most one protected batch of already-dirty pages.
+    /// An active owner or staged write batch can defer the work.
     pub fn flush_some_dirty(&self, max: usize) -> Result<usize, PagerError> {
-        let _ownership = self.lock_ownership_mutations();
+        let Some(_ownership) = self.ownership_mutations.try_lock() else {
+            return Ok(0);
+        };
         self.ensure_writeback_available()?;
-        if self.config.read_only || max == 0 {
+        if self.config.read_only || max == 0 || self.batch_active()? {
             return Ok(0);
         }
-        let dirty_pages = self.cache.flush_some_dirty(max);
-        if dirty_pages.is_empty() {
-            return Ok(0);
-        }
-        let count = dirty_pages.len();
-        // WAL-first: every cached dirty page carries an LSN that the
-        // WAL must have already persisted. The full `flush()` path
-        // enforces this with `wal.flush(max_lsn)`; here we simply
-        // write through the pager — safe because callers only reach
-        // this path via the bgwriter, which runs asynchronously
-        // alongside normal commits that already respect WAL-first.
-        for (page_id, page) in dirty_pages {
-            self.write_page(page_id, page)?;
-        }
-        Ok(count)
+        let limit = if self.bounded_writeback()? {
+            1
+        } else {
+            max.min(pager_io::DWB_MAX_PAGES_PER_FRAME)
+        };
+        let mut ids = self.cache.dirty_page_ids(limit);
+        ids.sort_unstable();
+        let pages = self.cache.flush_dirty_pages(&ids);
+        // Like flush(), the batch waits for the maximum page LSN before any
+        // home write and fences the pager on failure. The ownership guard
+        // keeps new writes from replacing the extracted images in this batch.
+        self.write_dirty_page_batch(&pages)?;
+        Ok(pages.len())
     }
 
     /// Get database file path

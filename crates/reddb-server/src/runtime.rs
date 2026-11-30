@@ -1160,6 +1160,7 @@ struct RuntimeInner {
     pub(crate) checkpoint_projection_stats: CheckpointProjectionStats,
     pub(crate) scrub_state: parking_lot::Mutex<ScrubRuntimeState>,
     pub(crate) checkpoint_columnar_emission_budget_chunks: usize,
+    checkpoint_preflush: bool,
     pub(crate) columnar_projection_size_floor_rows: usize,
     backup_scheduler: crate::replication::scheduler::BackupScheduler,
     query_cache: parking_lot::RwLock<crate::storage::query::planner::cache::PlanCache>,
