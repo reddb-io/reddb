@@ -116,7 +116,7 @@ fn having_exists_checks_inner_row_policies_and_cache_dependencies() {
     runtime
         .execute_query("ALTER TABLE compat_r ENABLE ROW LEVEL SECURITY")
         .unwrap();
-    let sql = "SELECT l.join_code AS code FROM compat_l l GROUP BY join_code
+    let sql = "SELECT l.join_code AS code FROM compat_l l GROUP BY l.join_code
                HAVING EXISTS (SELECT 1 FROM compat_r r WHERE r.join_code = l.join_code)";
     assert!(runtime
         .execute_query(sql)
