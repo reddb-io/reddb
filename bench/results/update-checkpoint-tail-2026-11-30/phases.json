@@ -1,0 +1,966 @@
+{
+  "ab-traced": {
+    "engines": {
+      "baseline": {
+        "revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+        "sha256": "829ae4e2358e7496ec6368c0d9264a2c218ca21bd493c0bbc21be8c6d606e6f9",
+        "version": "reddb 1.43.19"
+      },
+      "candidate": {
+        "revision": "65859a3d16170b58fa54a0ff6f009fb087abcb3a",
+        "sha256": "05bb36c87feb6db8591b6d7d3dc5a6b158b53dc5218bf9a02905412540389833",
+        "version": "reddb 1.43.19"
+      }
+    },
+    "conditions": {
+      "rows": 100000,
+      "updated": 8192,
+      "batch": 64,
+      "rounds": 1,
+      "durability": "sync",
+      "storage": "embedded",
+      "bounded_disk_residency": true,
+      "memory_budget": "1GiB",
+      "target_predicate": "id",
+      "recovery_handler_timeout_ms": 120000,
+      "seed_binary": {
+        "revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+        "sha256": "829ae4e2358e7496ec6368c0d9264a2c218ca21bd493c0bbc21be8c6d606e6f9",
+        "version": "reddb 1.43.19"
+      }
+    },
+    "runs": [
+      {
+        "case": "4-btree-batch-payload-r0",
+        "engine_role": "baseline",
+        "round": 1,
+        "verified": "live, after process kill, and after checkpoint/reopen",
+        "metrics": {
+          "p50_ms": 266.745,
+          "p95_ms": 565.0606,
+          "p99_ms": 4713.4854,
+          "rows_per_second": 154.20380107814321,
+          "wall_ns": 53124501100
+        },
+        "checkpoint_phase_events": [
+          {
+            "held_ms": 4546,
+            "wal_sync_ms": 178,
+            "collections_ms": 2036,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 2237,
+            "wal_truncation_ms": 91,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 2183,
+              "release_ms": 50,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 2048,
+              "server_ms": 4853
+            }
+          },
+          {
+            "held_ms": 2288,
+            "wal_sync_ms": 14,
+            "collections_ms": 1960,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 257,
+            "wal_truncation_ms": 55,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 211,
+              "release_ms": 41,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 3840,
+              "server_ms": 2604
+            }
+          },
+          {
+            "held_ms": 4306,
+            "wal_sync_ms": 51,
+            "collections_ms": 2228,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 1976,
+            "wal_truncation_ms": 47,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 1924,
+              "release_ms": 47,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 5760,
+              "server_ms": 4712
+            }
+          },
+          {
+            "held_ms": 2470,
+            "wal_sync_ms": 14,
+            "collections_ms": 1751,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 645,
+            "wal_truncation_ms": 57,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 542,
+              "release_ms": 99,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 7488,
+              "server_ms": 2771
+            }
+          }
+        ],
+        "full_collection_republications": []
+      },
+      {
+        "case": "4-btree-batch-payload-r0",
+        "engine_role": "candidate",
+        "round": 1,
+        "verified": "live, after process kill, and after checkpoint/reopen",
+        "metrics": {
+          "p50_ms": 31.6081,
+          "p95_ms": 58.4619,
+          "p99_ms": 4457.4269,
+          "rows_per_second": 516.4263320516542,
+          "wall_ns": 15862862700
+        },
+        "checkpoint_phase_events": [
+          {
+            "held_ms": 4381,
+            "wal_sync_ms": 298,
+            "collections_ms": 1832,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 2174,
+            "wal_truncation_ms": 74,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 4,
+              "resume_ms": 0,
+              "catalog_switch_ms": 2116,
+              "release_ms": 53,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 2048,
+              "server_ms": 4456
+            }
+          },
+          {
+            "held_ms": 4860,
+            "wal_sync_ms": 70,
+            "collections_ms": 1747,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 2992,
+            "wal_truncation_ms": 47,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 2935,
+              "release_ms": 53,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 4096,
+              "server_ms": 4947
+            }
+          },
+          {
+            "held_ms": 2089,
+            "wal_sync_ms": 15,
+            "collections_ms": 1747,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 270,
+            "wal_truncation_ms": 53,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 4,
+              "resume_ms": 0,
+              "catalog_switch_ms": 213,
+              "release_ms": 52,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 6144,
+              "server_ms": 2169
+            }
+          }
+        ],
+        "full_collection_republications": []
+      },
+      {
+        "case": "4-btree-batch-key-r0",
+        "engine_role": "baseline",
+        "round": 1,
+        "verified": "live, after process kill, and after checkpoint/reopen",
+        "metrics": {
+          "p50_ms": 254.64625,
+          "p95_ms": 504.7317,
+          "p99_ms": 4715.6788,
+          "rows_per_second": 160.38951156753552,
+          "wall_ns": 51075659000
+        },
+        "checkpoint_phase_events": [
+          {
+            "held_ms": 4414,
+            "wal_sync_ms": 169,
+            "collections_ms": 1851,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 2312,
+            "wal_truncation_ms": 78,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 2202,
+              "release_ms": 106,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 2048,
+              "server_ms": 4728
+            }
+          },
+          {
+            "held_ms": 3916,
+            "wal_sync_ms": 59,
+            "collections_ms": 1647,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 2153,
+            "wal_truncation_ms": 54,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 2016,
+              "release_ms": 133,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 3840,
+              "server_ms": 4243
+            }
+          },
+          {
+            "held_ms": 4378,
+            "wal_sync_ms": 14,
+            "collections_ms": 1593,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 2711,
+            "wal_truncation_ms": 57,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 2662,
+              "release_ms": 44,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 5504,
+              "server_ms": 4714
+            }
+          },
+          {
+            "held_ms": 2114,
+            "wal_sync_ms": 19,
+            "collections_ms": 1784,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 255,
+            "wal_truncation_ms": 53,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 4,
+              "resume_ms": 0,
+              "catalog_switch_ms": 209,
+              "release_ms": 42,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 7424,
+              "server_ms": 2417
+            }
+          }
+        ],
+        "full_collection_republications": []
+      },
+      {
+        "case": "4-btree-batch-key-r0",
+        "engine_role": "candidate",
+        "round": 1,
+        "verified": "live, after process kill, and after checkpoint/reopen",
+        "metrics": {
+          "p50_ms": 31.5313,
+          "p95_ms": 49.9712,
+          "p99_ms": 2396.5928,
+          "rows_per_second": 670.8112901634441,
+          "wall_ns": 12212078300
+        },
+        "checkpoint_phase_events": [
+          {
+            "held_ms": 3096,
+            "wal_sync_ms": 848,
+            "collections_ms": 1862,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 298,
+            "wal_truncation_ms": 85,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 4,
+              "resume_ms": 0,
+              "catalog_switch_ms": 244,
+              "release_ms": 49,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 2048,
+              "server_ms": 3172
+            }
+          },
+          {
+            "held_ms": 2283,
+            "wal_sync_ms": 14,
+            "collections_ms": 1711,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 487,
+            "wal_truncation_ms": 67,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 437,
+              "release_ms": 47,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 4096,
+              "server_ms": 2362
+            }
+          },
+          {
+            "held_ms": 2324,
+            "wal_sync_ms": 16,
+            "collections_ms": 1774,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 481,
+            "wal_truncation_ms": 50,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 437,
+              "release_ms": 40,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 6144,
+              "server_ms": 2395
+            }
+          }
+        ],
+        "full_collection_republications": []
+      }
+    ]
+  },
+  "controls-traced": {
+    "engines": {
+      "baseline": {
+        "revision": "65859a3d16170b58fa54a0ff6f009fb087abcb3a",
+        "sha256": "05bb36c87feb6db8591b6d7d3dc5a6b158b53dc5218bf9a02905412540389833",
+        "version": "reddb 1.43.19"
+      }
+    },
+    "conditions": {
+      "rows": 100000,
+      "updated": 8192,
+      "batch": 64,
+      "rounds": 1,
+      "durability": "sync",
+      "storage": "embedded",
+      "bounded_disk_residency": true,
+      "memory_budget": "1GiB",
+      "target_predicate": "id",
+      "recovery_handler_timeout_ms": 120000,
+      "seed_binary": {
+        "revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+        "sha256": "829ae4e2358e7496ec6368c0d9264a2c218ca21bd493c0bbc21be8c6d606e6f9",
+        "version": "reddb 1.43.19"
+      }
+    },
+    "runs": [
+      {
+        "case": "0-btree-batch-payload-r0",
+        "engine_role": "baseline",
+        "round": 1,
+        "verified": "live, after process kill, and after checkpoint/reopen",
+        "metrics": {
+          "p50_ms": 35.279849999999996,
+          "p95_ms": 125.6899,
+          "p99_ms": 1373.4186,
+          "rows_per_second": 776.370496738372,
+          "wall_ns": 10551663200
+        },
+        "checkpoint_phase_events": [
+          {
+            "held_ms": 1279,
+            "wal_sync_ms": 190,
+            "collections_ms": 708,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 349,
+            "wal_truncation_ms": 29,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 1,
+              "resume_ms": 0,
+              "catalog_switch_ms": 299,
+              "release_ms": 48,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 2048,
+              "server_ms": 1372
+            }
+          },
+          {
+            "held_ms": 1083,
+            "wal_sync_ms": 15,
+            "collections_ms": 715,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 315,
+            "wal_truncation_ms": 35,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 1,
+              "resume_ms": 0,
+              "catalog_switch_ms": 262,
+              "release_ms": 51,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 4096,
+              "server_ms": 1161
+            }
+          },
+          {
+            "held_ms": 1133,
+            "wal_sync_ms": 25,
+            "collections_ms": 611,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 433,
+            "wal_truncation_ms": 59,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 1,
+              "resume_ms": 0,
+              "catalog_switch_ms": 362,
+              "release_ms": 69,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 6144,
+              "server_ms": 1219
+            }
+          },
+          {
+            "held_ms": 1415,
+            "wal_sync_ms": 35,
+            "collections_ms": 685,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 647,
+            "wal_truncation_ms": 45,
+            "bases_ms": 1,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 1,
+              "resume_ms": 0,
+              "catalog_switch_ms": 568,
+              "release_ms": 77,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 7872,
+              "server_ms": 1491
+            }
+          }
+        ],
+        "full_collection_republications": []
+      },
+      {
+        "case": "1-btree-batch-payload-r0",
+        "engine_role": "baseline",
+        "round": 1,
+        "verified": "live, after process kill, and after checkpoint/reopen",
+        "metrics": {
+          "p50_ms": 32.427350000000004,
+          "p95_ms": 70.5708,
+          "p99_ms": 1752.7143,
+          "rows_per_second": 721.0451542469352,
+          "wall_ns": 11361285700
+        },
+        "checkpoint_phase_events": [
+          {
+            "held_ms": 1852,
+            "wal_sync_ms": 173,
+            "collections_ms": 903,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 731,
+            "wal_truncation_ms": 41,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 2,
+              "resume_ms": 0,
+              "catalog_switch_ms": 683,
+              "release_ms": 45,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 2048,
+              "server_ms": 1930
+            }
+          },
+          {
+            "held_ms": 1562,
+            "wal_sync_ms": 15,
+            "collections_ms": 896,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 616,
+            "wal_truncation_ms": 32,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 2,
+              "resume_ms": 0,
+              "catalog_switch_ms": 569,
+              "release_ms": 43,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 4096,
+              "server_ms": 1633
+            }
+          },
+          {
+            "held_ms": 1649,
+            "wal_sync_ms": 39,
+            "collections_ms": 894,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 680,
+            "wal_truncation_ms": 32,
+            "bases_ms": 2,
+            "collections": 20,
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 2,
+              "resume_ms": 0,
+              "catalog_switch_ms": 635,
+              "release_ms": 42,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 6144,
+              "server_ms": 1751
+            }
+          },
+          {
+            "held_ms": 1119,
+            "wal_sync_ms": 15,
+            "collections_ms": 909,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 158,
+            "wal_truncation_ms": 33,
+            "bases_ms": 1,
+            "collections": 20,
+            "overlapping_update": {
+              "lower_id": 7680,
+              "server_ms": 1222
+            }
+          }
+        ],
+        "full_collection_republications": []
+      }
+    ]
+  },
+  "subphases-traced": {
+    "engines": {
+      "baseline": {
+        "revision": "bab6a9ebcee023f88cad61de74d1ceee5c918ee0",
+        "sha256": "6ce89438ea84fb06a55ff03613061e69b92170205610204bddd304e0cf797e11",
+        "version": "reddb 1.43.19"
+      }
+    },
+    "conditions": {
+      "rows": 100000,
+      "updated": 8192,
+      "batch": 64,
+      "rounds": 1,
+      "durability": "sync",
+      "storage": "embedded",
+      "bounded_disk_residency": true,
+      "memory_budget": "1GiB",
+      "target_predicate": "id",
+      "recovery_handler_timeout_ms": 120000,
+      "seed_binary": {
+        "revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+        "sha256": "829ae4e2358e7496ec6368c0d9264a2c218ca21bd493c0bbc21be8c6d606e6f9",
+        "version": "reddb 1.43.19"
+      }
+    },
+    "runs": [
+      {
+        "case": "4-btree-batch-payload-r0",
+        "engine_role": "baseline",
+        "round": 1,
+        "verified": "live, after process kill, and after checkpoint/reopen",
+        "metrics": {
+          "p50_ms": 31.482149999999997,
+          "p95_ms": 57.7584,
+          "p99_ms": 2108.9532,
+          "rows_per_second": 732.008858379465,
+          "wall_ns": 11191121400
+        },
+        "checkpoint_phase_events": [
+          {
+            "held_ms": 2569,
+            "wal_sync_ms": 372,
+            "collections_ms": 1825,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 277,
+            "wal_truncation_ms": 91,
+            "bases_ms": 2,
+            "collections": 20,
+            "cold_deltas": [
+              {
+                "held_ms": 1805,
+                "validate_ms": 186,
+                "data_ms": 304,
+                "postings_ms": 1314,
+                "posting_changes": 40960
+              }
+            ],
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 209,
+              "release_ms": 63,
+              "trees": 20
+            },
+            "catalog_switch_detail": {
+              "prepare_ms": 3,
+              "sync_ms": 203,
+              "root_ms": 3
+            },
+            "overlapping_update": {
+              "lower_id": 2048,
+              "server_ms": 2638
+            }
+          },
+          {
+            "held_ms": 2014,
+            "wal_sync_ms": 15,
+            "collections_ms": 1710,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 231,
+            "wal_truncation_ms": 54,
+            "bases_ms": 2,
+            "collections": 20,
+            "cold_deltas": [
+              {
+                "held_ms": 1692,
+                "validate_ms": 102,
+                "data_ms": 296,
+                "postings_ms": 1292,
+                "posting_changes": 40960
+              }
+            ],
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 189,
+              "release_ms": 39,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 4096,
+              "server_ms": 2107
+            }
+          },
+          {
+            "held_ms": 2026,
+            "wal_sync_ms": 15,
+            "collections_ms": 1715,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 235,
+            "wal_truncation_ms": 56,
+            "bases_ms": 2,
+            "collections": 20,
+            "cold_deltas": [
+              {
+                "held_ms": 1695,
+                "validate_ms": 101,
+                "data_ms": 311,
+                "postings_ms": 1283,
+                "posting_changes": 40960
+              }
+            ],
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 195,
+              "release_ms": 36,
+              "trees": 20
+            },
+            "overlapping_update": {
+              "lower_id": 6144,
+              "server_ms": 2108
+            }
+          }
+        ],
+        "full_collection_republications": []
+      },
+      {
+        "case": "4-btree-batch-key-r0",
+        "engine_role": "baseline",
+        "round": 1,
+        "verified": "live, after process kill, and after checkpoint/reopen",
+        "metrics": {
+          "p50_ms": 33.706050000000005,
+          "p95_ms": 77.9986,
+          "p99_ms": 7140.5538,
+          "rows_per_second": 209.71280611992964,
+          "wall_ns": 39062945900
+        },
+        "checkpoint_phase_events": [
+          {
+            "held_ms": 4650,
+            "wal_sync_ms": 311,
+            "collections_ms": 1974,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 2239,
+            "wal_truncation_ms": 122,
+            "bases_ms": 2,
+            "collections": 20,
+            "cold_deltas": [
+              {
+                "held_ms": 1942,
+                "validate_ms": 195,
+                "data_ms": 392,
+                "postings_ms": 1355,
+                "posting_changes": 40960
+              }
+            ],
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 2176,
+              "release_ms": 58,
+              "trees": 20
+            },
+            "catalog_switch_detail": {
+              "prepare_ms": 32,
+              "sync_ms": 2135,
+              "root_ms": 8
+            },
+            "overlapping_update": {
+              "lower_id": 2048,
+              "server_ms": 4781
+            }
+          },
+          {
+            "held_ms": 5028,
+            "wal_sync_ms": 31,
+            "collections_ms": 1766,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 3164,
+            "wal_truncation_ms": 63,
+            "bases_ms": 3,
+            "collections": 20,
+            "cold_deltas": [
+              {
+                "held_ms": 1736,
+                "validate_ms": 112,
+                "data_ms": 285,
+                "postings_ms": 1338,
+                "posting_changes": 40960
+              }
+            ],
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 3,
+              "resume_ms": 0,
+              "catalog_switch_ms": 3110,
+              "release_ms": 50,
+              "trees": 20
+            },
+            "catalog_switch_detail": {
+              "prepare_ms": 709,
+              "sync_ms": 2395,
+              "root_ms": 5
+            },
+            "overlapping_update": {
+              "lower_id": 4096,
+              "server_ms": 5154
+            }
+          },
+          {
+            "held_ms": 7043,
+            "wal_sync_ms": 14,
+            "collections_ms": 1836,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 5051,
+            "wal_truncation_ms": 138,
+            "bases_ms": 2,
+            "collections": 20,
+            "cold_deltas": [
+              {
+                "held_ms": 1815,
+                "validate_ms": 114,
+                "data_ms": 377,
+                "postings_ms": 1323,
+                "posting_changes": 40960
+              }
+            ],
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 4,
+              "resume_ms": 0,
+              "catalog_switch_ms": 4775,
+              "release_ms": 272,
+              "trees": 20
+            },
+            "catalog_switch_detail": {
+              "prepare_ms": 1009,
+              "sync_ms": 3700,
+              "root_ms": 65
+            },
+            "overlapping_update": {
+              "lower_id": 6144,
+              "server_ms": 7139
+            }
+          },
+          {
+            "held_ms": 16982,
+            "wal_sync_ms": 14,
+            "collections_ms": 1444,
+            "catalog_ms": 0,
+            "indexes_ms": 0,
+            "publication_ms": 15257,
+            "wal_truncation_ms": 264,
+            "bases_ms": 1,
+            "collections": 20,
+            "cold_deltas": [
+              {
+                "held_ms": 1423,
+                "validate_ms": 99,
+                "data_ms": 270,
+                "postings_ms": 1053,
+                "posting_changes": 31744
+              }
+            ],
+            "publication_detail": {
+              "retired_ms": 0,
+              "proofs_ms": 4,
+              "resume_ms": 0,
+              "catalog_switch_ms": 15155,
+              "release_ms": 98,
+              "trees": 20
+            },
+            "catalog_switch_detail": {
+              "prepare_ms": 3177,
+              "sync_ms": 11973,
+              "root_ms": 3
+            },
+            "overlapping_update": {
+              "lower_id": 7680,
+              "server_ms": 17102
+            }
+          }
+        ],
+        "full_collection_republications": []
+      }
+    ]
+  }
+}
