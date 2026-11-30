@@ -41,7 +41,7 @@ pub(crate) use json_writers::{decode_stored_tag_value, TIMESERIES_TAG_JSON_PREFI
 pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
 
 // Private imports used by functions still in query_exec.rs.
-use aggregate::{execute_aggregate_query, has_aggregate_projections};
+use aggregate::has_aggregate_projections;
 use table::{
     execute_runtime_canonical_table_node, execute_runtime_canonical_table_query_indexed,
     take_last_segment_scan_stats, RuntimeTableExecutionContext,
@@ -88,7 +88,18 @@ pub(super) fn execute_runtime_table_query_in(
     index_store: Option<&super::index_store::IndexStore>,
     arena: Option<std::rc::Rc<std::cell::RefCell<RowBufferArena>>>,
 ) -> RedDBResult<UnifiedResult> {
-    let materialized = execute_runtime_table_query_materialized(db, query, index_store)?;
+    execute_runtime_table_query_with_exists(db, query, index_store, arena, None)
+}
+
+pub(super) fn execute_runtime_table_query_with_exists(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: Option<&super::index_store::IndexStore>,
+    arena: Option<std::rc::Rc<std::cell::RefCell<RowBufferArena>>>,
+    exists: Option<&super::join_filter::ExistsEvaluator<'_>>,
+) -> RedDBResult<UnifiedResult> {
+    let materialized =
+        execute_runtime_table_query_materialized_with_exists(db, query, index_store, exists)?;
     let stream = RowStream::from_unified(materialized, DEFAULT_HIGH_WATER_MARK);
     let stream = match arena {
         Some(arena) => stream.with_arena(arena),
@@ -101,6 +112,15 @@ fn execute_runtime_table_query_materialized(
     db: &RedDB,
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
+) -> RedDBResult<UnifiedResult> {
+    execute_runtime_table_query_materialized_with_exists(db, query, index_store, None)
+}
+
+fn execute_runtime_table_query_materialized_with_exists(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: Option<&super::index_store::IndexStore>,
+    exists: Option<&super::join_filter::ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
     validate_projection_functions(&query.select_items)?;
     let effective_projections = effective_table_projections(query);
@@ -167,7 +187,7 @@ fn execute_runtime_table_query_materialized(
         || !effective_group_by.is_empty()
         || effective_having.is_some()
     {
-        return execute_aggregate_query(db, query, index_store);
+        return aggregate::execute_aggregate_query(db, query, index_store, exists);
     }
 
     // ── FAST ENTITY-ID PATH: O(1) lookup for WHERE _entity_id = N ──

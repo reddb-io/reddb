@@ -132,6 +132,17 @@ pub(super) fn scan_runtime_table_source_records_window(
         .collect());
     }
 
+    scan_runtime_table_source_records_matching(db, table, offset, limit, |_| Ok(true))
+}
+
+/// Apply the predicate before counting OFFSET and LIMIT.
+pub(super) fn scan_runtime_table_source_records_matching(
+    db: &RedDB,
+    table: &str,
+    offset: usize,
+    limit: usize,
+    mut matches: impl FnMut(&UnifiedRecord) -> RedDBResult<bool>,
+) -> RedDBResult<Vec<UnifiedRecord>> {
     let store = db.store();
     let manager = store
         .get_collection(table)
@@ -144,28 +155,31 @@ pub(super) fn scan_runtime_table_source_records_window(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let schema = manager.column_schema();
     let mut remaining_offset = offset;
-    crate::runtime::function_budget::try_scan(
+    crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
         |entity| {
             if !db.entity_visible_at_read(table, entity) {
-                return true;
+                return Ok(true);
             }
             let hydrated =
                 crate::runtime::impl_timeseries::hydrate_timeseries_entity(store.as_ref(), entity);
             if let Some(mut record) =
                 runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
             {
+                set_source_collection(&mut record, table);
+                if !matches(&record)? {
+                    return Ok(true);
+                }
                 if remaining_offset > 0 {
                     remaining_offset -= 1;
-                    return true;
+                    return Ok(true);
                 }
-                set_source_collection(&mut record, table);
                 records.push(record);
                 if records.len() >= limit {
-                    return false;
+                    return Ok(false);
                 }
             }
-            true
+            Ok(true)
         },
     )?;
     Ok(records)

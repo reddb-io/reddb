@@ -92,6 +92,16 @@ pub trait Row {
     fn regex_cache(&self) -> Option<&RegexCache> {
         None
     }
+
+    fn evaluate_exists(
+        &self,
+        _query: &reddb_rql::ast::QueryExpr,
+        _parameters: &[Value],
+    ) -> Result<bool, EvalError> {
+        Err(EvalError::ExistsFailed(
+            "EXISTS is only supported in HAVING over a single table".into(),
+        ))
+    }
 }
 
 /// Trivial `Row` impl over a flat `(table, column) -> Value` closure
@@ -170,6 +180,7 @@ pub enum EvalError {
     InvalidRegularExpression,
     RegexArgumentType,
     CronFailed(String),
+    ExistsFailed(String),
     /// Decoding an expression input would exceed the host's read allowance.
     ReadLimitExceeded {
         required_bytes: usize,
@@ -211,6 +222,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "invalid numeric result in {function}: {reason}")
             }
             EvalError::CronFailed(message) => f.write_str(message),
+            EvalError::ExistsFailed(message) => f.write_str(message),
             EvalError::JsonParseFailed { reason } => {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
             }
@@ -735,6 +747,20 @@ fn eval_function(
     row: &dyn Row,
     decode_literal: &impl Fn(&Value) -> Result<Value, EvalError>,
 ) -> Result<Value, EvalError> {
+    if name == reddb_rql::ast::EXISTS_EXPR {
+        let Some((Expr::Subquery { query, .. }, parameters)) = args.split_first() else {
+            return Err(EvalError::ExistsFailed(
+                "EXISTS requires a SELECT subquery".into(),
+            ));
+        };
+        let parameters = parameters
+            .iter()
+            .map(|arg| evaluate_with_literal_decoder(arg, row, decode_literal))
+            .collect::<Result<Vec<_>, _>>()?;
+        return row
+            .evaluate_exists(&query.query, &parameters)
+            .map(Value::Boolean);
+    }
     if name.eq_ignore_ascii_case("CRON_OCCURRENCES") {
         return Err(EvalError::CronFailed(
             "cron_occurrences requires a top-level SELECT projection".into(),

@@ -15,6 +15,124 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn having_exists_binds_outer_aggregates_and_group_keys() {
+    let runtime = runtime_with_rows();
+    for sql in [
+        "CREATE TABLE exists_targets (total INT, match_code INT)",
+        "INSERT INTO exists_targets (total, match_code) VALUES (5,7),(5,7),(2,8),(3,99),(NULL,NULL)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+
+    let sql = "SELECT l.join_code AS code, SUM(DISTINCT row_no) FILTER (WHERE row_no > 10) AS total
+               FROM compat_l l GROUP BY code
+               HAVING EXISTS (SELECT 1 / 0 FROM exists_targets r
+                   WHERE r.total = SUM(DISTINCT l.row_no) AND r.match_code = l.join_code)
+               ORDER BY code";
+    let result = runtime.execute_query(sql).expect("correlated aggregate");
+    let [first, second] = result.result.records.as_slice() else {
+        panic!("expected only the two matching groups");
+    };
+    assert_eq!(first.get("code"), Some(&Value::Integer(7)));
+    assert_eq!(second.get("code"), Some(&Value::Integer(8)));
+    assert_eq!(first.get("total"), Some(&Value::Null));
+    assert_eq!(second.get("total"), Some(&Value::Null));
+
+    let result = runtime
+        .execute_query_with_params(
+            "SELECT join_code AS code FROM compat_l l GROUP BY join_code
+             HAVING EXISTS (SELECT 1 FROM exists_targets r
+                 WHERE r.match_code = l.join_code AND r.total = $1)",
+            &[Value::Integer(2)],
+        )
+        .expect("prepared inner predicate");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("code"),
+        Some(&Value::Integer(8))
+    );
+
+    let result = runtime
+        .execute_query(
+            "SELECT COUNT(*) AS total FROM compat_l
+             HAVING EXISTS (SELECT 1 FROM exists_targets r
+                 WHERE r.total = SUM(DISTINCT compat_l.join_code) - 10)",
+        )
+        .expect("single implicit group without GROUP BY");
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(4))
+    );
+
+    let result = runtime
+        .execute_query(
+            "SELECT l.join_code AS code FROM compat_l l GROUP BY l.join_code
+             HAVING EXISTS (SELECT 1 FROM exists_targets r WHERE r.match_code = l.join_code OFFSET 1)
+                AND NOT EXISTS (SELECT 1 FROM exists_targets r WHERE r.match_code = l.join_code LIMIT 0)",
+        )
+        .expect("pagination and qualified group key");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("code"),
+        Some(&Value::Integer(7))
+    );
+}
+
+#[test]
+fn having_exists_rejects_inner_aggregates_and_ungrouped_columns() {
+    let runtime = runtime_with_rows();
+    for (predicate, message) in [
+        (
+            "SUM(DISTINCT l.row_no + r.r_no) = r.r_no",
+            "aggregate functions are not allowed in WHERE",
+        ),
+        (
+            "SUM(r.r_no) > 0",
+            "aggregate functions are not allowed in WHERE",
+        ),
+        ("l.row_no = r.r_no", "subquery uses ungrouped column row_no"),
+    ] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM compat_l l GROUP BY join_code
+             HAVING EXISTS (SELECT 1 FROM compat_r r WHERE {predicate})"
+        );
+        let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
+fn having_exists_checks_inner_row_policies_and_cache_dependencies() {
+    let runtime = runtime_with_rows();
+    runtime
+        .execute_query("SET CONFIG runtime.result_cache.enabled = true")
+        .unwrap();
+    runtime
+        .execute_query("CREATE POLICY visible ON compat_r FOR SELECT USING (r_no = 30)")
+        .unwrap();
+    runtime
+        .execute_query("ALTER TABLE compat_r ENABLE ROW LEVEL SECURITY")
+        .unwrap();
+    let sql = "SELECT l.join_code AS code FROM compat_l l GROUP BY join_code
+               HAVING EXISTS (SELECT 1 FROM compat_r r WHERE r.join_code = l.join_code)";
+    assert!(runtime
+        .execute_query(sql)
+        .unwrap()
+        .result
+        .records
+        .is_empty());
+    runtime
+        .execute_query("INSERT INTO compat_r (r_no, join_code) VALUES (30,8)")
+        .unwrap();
+    let result = runtime.execute_query(sql).unwrap();
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("code"),
+        Some(&Value::Integer(8))
+    );
+}
+
+#[test]
 fn text_cast_regex_filters_distinct_aggregate_inputs() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -559,6 +677,14 @@ fn group_by_join_authorizes_unprojected_group_columns() {
     let denied_distinct = runtime.execute_query("SELECT SUM(DISTINCT r.r_no + 1) FILTER (WHERE FALSE) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code");
     let denied_table_distinct =
         runtime.execute_query("SELECT SUM(DISTINCT r_no + 1) FILTER (WHERE FALSE) FROM compat_r");
+    let denied_exists_inner = runtime.execute_query(
+        "SELECT COUNT(*) FROM compat_l l GROUP BY join_code
+         HAVING EXISTS (SELECT 1 FROM compat_r r WHERE r.r_no = l.join_code)",
+    );
+    let denied_exists_outer = runtime.execute_query(
+        "SELECT COUNT(*) FROM compat_r r GROUP BY join_code
+         HAVING EXISTS (SELECT 1 FROM compat_l l WHERE SUM(r.r_no) = l.join_code)",
+    );
     clear_current_auth_identity();
 
     assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
@@ -572,6 +698,8 @@ fn group_by_join_authorizes_unprojected_group_columns() {
         denied_table_filter,
         denied_distinct,
         denied_table_distinct,
+        denied_exists_inner,
+        denied_exists_outer,
     ] {
         let error = denied
             .expect_err("protected aggregate filter column")

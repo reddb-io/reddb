@@ -65,7 +65,12 @@ fn collect_path_selector_scopes(
 
 fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &QueryExpr) {
     match expr {
-        QueryExpr::Table(query) => collect_table_source_scopes(scopes, query),
+        QueryExpr::Table(query) => {
+            collect_table_source_scopes(scopes, query);
+            super::having_exists::visit_having_exists(query, |inner| {
+                collect_query_expr_result_cache_scopes(scopes, inner);
+            });
+        }
         QueryExpr::Join(query) => {
             collect_query_expr_result_cache_scopes(scopes, &query.left);
             collect_query_expr_result_cache_scopes(scopes, &query.right);
