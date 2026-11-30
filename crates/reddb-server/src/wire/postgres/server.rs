@@ -691,7 +691,18 @@ where
     S: AsyncWrite + Unpin,
 {
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(&msg.query);
-    let sql = rewrite_pg_parameter_casts(&msg.query);
+    let mut sql = rewrite_pg_parameter_casts(&msg.query);
+    if sql != msg.query
+        && reddb_rql::parser::parse_pg_temporary_sql(&msg.query, false)
+            .is_ok_and(|parsed| {
+                parsed.is_some_and(|parsed| {
+                    matches!(parsed.query, QueryExpr::CreateTable(table) if table.as_select.is_some())
+                })
+            })
+    {
+        // The CTAS projection uses the cast type even when its parameter is NULL.
+        sql = msg.query;
+    }
     let prepared_query = match prepared_registry.prepare(runtime, &sql) {
         Ok(prepared_query) => prepared_query,
         Err(err) => {
@@ -1514,6 +1525,7 @@ where
         // "<CMD> [<OID>] <COUNT>"; we keep the count where
         // applicable and fall back to the runtime's message.
         let tag = match result.statement_type {
+            "create table as populated" => format!("SELECT {}", result.affected_rows),
             "insert" => format!("INSERT 0 {}", result.affected_rows),
             "update" => format!("UPDATE {}", result.affected_rows),
             "delete" => format!("DELETE {}", result.affected_rows),
@@ -1549,6 +1561,7 @@ where
         .await?;
     } else {
         let tag = match result.statement_type {
+            "create table as populated" => format!("SELECT {}", result.affected_rows),
             "insert" => format!("INSERT 0 {}", result.affected_rows),
             "update" => format!("UPDATE {}", result.affected_rows),
             "delete" => format!("DELETE {}", result.affected_rows),
@@ -1884,6 +1897,8 @@ fn classify_sqlstate(msg: &str) -> &'static str {
         "42804" // datatype_mismatch
     } else if detail.starts_with("temporary tables do not support ") {
         "0A000" // feature_not_supported
+    } else if detail == "duplicate column in create table as" {
+        "42701" // duplicate_column
     } else if lower.contains("aggregate functions are not allowed in filter")
         || detail == "aggregate functions are not allowed in where"
         || detail.starts_with("subquery uses ungrouped column ")
@@ -1984,6 +1999,32 @@ mod tests {
         query(&mut second, "INSERT INTO shared_name VALUES (2)").await;
         assert_row(&query(&mut first, "SELECT * FROM SHARED_NAME").await, b'1');
         assert_row(&query(&mut second, "SELECT n FROM shared_name").await, b'2');
+
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE copied AS SELECT * FROM shared_name",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 1\0".to_vec())]);
+        assert_row(&query(&mut first, "SELECT n FROM copied").await, b'1');
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE empty_copy AS SELECT n + 1 AS next_n FROM persistent_only",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 0\0".to_vec())]);
+        query(&mut first, "INSERT INTO empty_copy VALUES (4)").await;
+        assert_row(
+            &query(&mut first, "SELECT next_n + 1 FROM empty_copy").await,
+            b'5',
+        );
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE IF NOT EXISTS copied AS SELECT 1 / 0 AS n",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"CREATE TABLE AS\0".to_vec())]);
+        assert_row(&query(&mut first, "SELECT n FROM copied").await, b'1');
         for sql in [
             "SELECT a.n FROM shared_name a JOIN persistent_only b ON a.n=b.n",
             "SELECT n FROM persistent_only ORDER BY (SELECT n FROM shared_name)",

@@ -63,6 +63,7 @@ impl<'a> Parser<'a> {
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
             temporary: false,
+            as_select: None,
             collection_model: CollectionModel::Table,
             name,
             description: None,
@@ -158,6 +159,13 @@ impl<'a> Parser<'a> {
 
     /// Parse the body of CREATE TABLE after CREATE TABLE has been consumed
     pub fn parse_create_table_body(&mut self) -> Result<QueryExpr, ParseError> {
+        self.parse_create_table_body_with_persistence(false)
+    }
+
+    pub(crate) fn parse_create_table_body_with_persistence(
+        &mut self,
+        temporary: bool,
+    ) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
 
@@ -168,7 +176,22 @@ impl<'a> Parser<'a> {
             return Err(ParseError::document_create_table(self.position()));
         }
 
-        let (columns, unique_constraints) = self.parse_create_table_elements()?;
+        let as_select = if temporary && self.consume(&Token::As)? {
+            let start = self.position().offset as usize;
+            let query = self.parse_select_query()?;
+            let end = self.position().offset as usize;
+            Some(crate::ast::CreateTableSelect {
+                query: Box::new(query),
+                sql: self.lexer.source()[start..end].trim_end().to_string(),
+            })
+        } else {
+            None
+        };
+        let (columns, unique_constraints) = if as_select.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.parse_create_table_elements()?
+        };
 
         let mut default_ttl_ms = None;
         let mut context_index_fields = Vec::new();
@@ -180,7 +203,7 @@ impl<'a> Parser<'a> {
         let mut ai_policy = reddb_types::catalog::AiPolicy::default();
         let mut description = None;
 
-        while self.consume(&Token::With)? {
+        while as_select.is_none() && self.consume(&Token::With)? {
             if self.consume_ident_ci("EVENTS")? {
                 subscriptions.push(self.parse_subscription_descriptor(name.clone())?);
                 continue;
@@ -337,7 +360,8 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
-            temporary: false,
+            temporary,
+            as_select,
             collection_model: CollectionModel::Table,
             name,
             description,
@@ -488,6 +512,7 @@ impl<'a> Parser<'a> {
         };
         Ok(QueryExpr::CreateTable(CreateTableQuery {
             temporary: false,
+            as_select: None,
             collection_model: model,
             name,
             description,

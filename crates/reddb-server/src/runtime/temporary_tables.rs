@@ -10,6 +10,8 @@ use reddb_rql::ast::{
 use reddb_types::Value;
 use std::collections::HashSet;
 
+mod ctas;
+
 #[derive(Default)]
 pub(crate) struct TemporaryTables {
     // A private in-memory runtime keeps table data and schema out of the
@@ -61,6 +63,11 @@ impl TemporaryTables {
                 .map_err(RedDBError::Query)?;
             if self.engine.is_none() {
                 self.engine = Some(RedDBRuntime::in_memory()?);
+            }
+            if let Some(source) = table.as_select.take() {
+                return self
+                    .create_as(primary, sql, table, source, parameters)
+                    .map(Some);
             }
             let engine = self.engine.as_ref().expect("temporary runtime initialized");
             table.temporary = false;
@@ -126,17 +133,7 @@ impl TemporaryTables {
                     .db()
                     .collection_contract_arc(&table.table)
                     .ok_or_else(|| RedDBError::NotFound(table.table.clone()))?;
-                table.select_items = contract
-                    .declared_columns
-                    .iter()
-                    .map(|column| SelectItem::Expr {
-                        expr: Expr::Column {
-                            field: FieldRef::column("", &column.name),
-                            span: Span::synthetic(),
-                        },
-                        alias: None,
-                    })
-                    .collect();
+                table.select_items = declared_projection(&contract.declared_columns);
                 table.columns.clear();
             }
             QueryExpr::Insert(insert)
@@ -171,6 +168,21 @@ impl TemporaryTables {
         }
         engine.execute_prepared_query(sql, expr).map(Some)
     }
+}
+
+fn declared_projection(
+    columns: &[reddb_engine::catalog::DeclaredColumnContract],
+) -> Vec<SelectItem> {
+    columns
+        .iter()
+        .map(|column| SelectItem::Expr {
+            expr: Expr::Column {
+                field: FieldRef::column("", &column.name),
+                span: Span::synthetic(),
+            },
+            alias: None,
+        })
+        .collect()
 }
 
 fn relation_refs(expr: &QueryExpr) -> Vec<String> {
