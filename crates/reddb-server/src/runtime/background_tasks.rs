@@ -1,17 +1,46 @@
 //! Foreground handles own periodic workers and drain them before releasing storage.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
-use std::thread::{Builder, JoinHandle};
+use std::thread::{self, Builder, JoinHandle, Thread};
+
+use super::RedDBRuntime;
 
 #[derive(Default)]
 pub(super) struct RuntimeBackgroundTasks {
     stopped: Arc<AtomicBool>,
     workers: parking_lot::Mutex<Vec<JoinHandle<()>>>,
+    volume_checkpointer: OnceLock<Arc<VolumeCheckpointer>>,
+}
+
+#[derive(Default)]
+pub(super) struct VolumeCheckpointer {
+    worker: OnceLock<Thread>,
+    requested: AtomicBool,
+}
+
+impl VolumeCheckpointer {
+    pub(super) fn request(&self) {
+        if let Some(worker) = self.worker.get() {
+            if !self.requested.swap(true, Ordering::AcqRel) {
+                worker.unpark();
+            }
+        }
+    }
 }
 
 impl RuntimeBackgroundTasks {
+    pub(super) fn volume_checkpointer(&self) -> Option<&VolumeCheckpointer> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        self.volume_checkpointer
+            .get()
+            .map(Arc::as_ref)
+            .filter(|checkpointer| checkpointer.worker.get().is_some())
+    }
+
     pub(super) fn spawn(
         &self,
         builder: Builder,
@@ -44,6 +73,57 @@ impl RuntimeBackgroundTasks {
     }
 }
 
+impl RedDBRuntime {
+    pub(super) fn start_volume_checkpointer(&self) {
+        let store = self.inner.db.store();
+        if self.inner.db.options().read_only
+            || !store.is_paged()
+            || store.config().resident_memory_bytes_max.is_none()
+            || self.inner.db.remote_backend.is_some()
+        {
+            return;
+        }
+        let Some(tasks) = &self.background_tasks else {
+            return;
+        };
+        let checkpointer = Arc::new(VolumeCheckpointer::default());
+        if tasks
+            .volume_checkpointer
+            .set(Arc::clone(&checkpointer))
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        tasks.spawn(
+            Builder::new().name("reddb-volume-checkpoint".into()),
+            move |stopped| {
+                let _ = checkpointer.worker.set(thread::current());
+                while !stopped.load(Ordering::Acquire) {
+                    if !checkpointer.requested.load(Ordering::Acquire) {
+                        thread::park();
+                        continue;
+                    }
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let runtime = RedDBRuntime { inner, background_tasks: None };
+                    if runtime.inner.lifecycle.phase() == super::lifecycle::Phase::Ready
+                        && runtime.inner.db.store().background_checkpoint_due()
+                    {
+                        if let Err(error) = runtime.checkpoint_background_volume() {
+                            tracing::warn!(target: "reddb::checkpoint", %error, "background volume checkpoint failed");
+                        }
+                    }
+                    // Requests during a checkpoint are covered by the next
+                    // foreground sample if the checkpoint left work behind.
+                    checkpointer.requested.store(false, Ordering::Release);
+                }
+            },
+        );
+    }
+}
+
 impl Drop for RuntimeBackgroundTasks {
     fn drop(&mut self) {
         self.shutdown();
@@ -56,7 +136,67 @@ mod tests {
     use crate::storage::cache::{BlobCachePolicy, BlobCachePut, L1Admission};
     use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn volume_checkpointer_publishes_before_the_inline_threshold() {
+        use crate::storage::unified::store::{
+            BACKGROUND_DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS,
+        };
+
+        let directory = tempfile::tempdir().expect("checkpoint fixture");
+        let options = RedDBOptions::persistent(directory.path().join("volume.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE volume_rows (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let insert = |from: usize, to: usize| {
+            for start in (from..to).step_by(512) {
+                let rows = (start..(start + 512).min(to))
+                    .map(|id| format!("({id})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!("INSERT INTO volume_rows (id) VALUES {rows}"))
+                    .unwrap();
+            }
+        };
+        let published = MAINTENANCE_PACED_FROM_ROWS as usize + 256;
+        insert(0, published);
+        runtime.checkpoint().unwrap();
+        let checkpoints = || {
+            runtime
+                .inner
+                .checkpoint_projection_stats
+                .snapshot(0)
+                .checkpoints_completed
+        };
+        let before = checkpoints();
+        let total = published + BACKGROUND_DELTA_CHECKPOINT_ROWS;
+        insert(published, total);
+        assert_eq!(checkpoints(), before, "the inline checkpoint is not due");
+
+        runtime.start_volume_checkpointer();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while checkpoints() == before && Instant::now() < deadline {
+            runtime
+                .checkpoint_before_statement()
+                .expect("signal checkpoint");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(checkpoints(), before + 1);
+        drop(runtime);
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let count = reopened
+            .execute_query("SELECT COUNT(*) AS n FROM volume_rows")
+            .unwrap();
+        assert_eq!(
+            count.result.records[0].get("n").unwrap().display_string(),
+            total.to_string()
+        );
+    }
 
     #[test]
     fn last_foreground_handle_drains_a_worker_that_owns_the_storage_lock() {

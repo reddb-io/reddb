@@ -313,6 +313,8 @@ impl crate::RedDBRuntime {
     }
 
     fn checkpoint_when_due(&self, growth_bytes: u64, by_volume: bool) -> RedDBResult<()> {
+        use crate::storage::unified::store::VolumeCheckpoint;
+
         let store = self.inner.db.store();
         if self.inner.db.options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
@@ -333,11 +335,23 @@ impl crate::RedDBRuntime {
                 .saturating_add(growth_bytes)
                 >= threshold
         });
-        // By volume too: see `collection_outgrowing_its_delta`.
+        let checkpointer = self
+            .background_tasks
+            .as_ref()
+            .and_then(|tasks| tasks.volume_checkpointer());
         let outgrowing = if memory || !by_volume {
             None
         } else {
-            store.collection_outgrowing_its_delta()
+            match store.checkpoint_volume_due(checkpointer.is_some()) {
+                Some(VolumeCheckpoint::Background) => {
+                    if let Some(checkpointer) = checkpointer {
+                        checkpointer.request();
+                    }
+                    return Ok(());
+                }
+                Some(VolumeCheckpoint::Inline(collection)) => Some(collection),
+                None => None,
+            }
         };
         if !memory && outgrowing.is_none() {
             return Ok(());

@@ -82,6 +82,8 @@ const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_se
 /// delta, so that a statement of a few thousand rows still fits behind it.
 pub(crate) const DELTA_CHECKPOINT_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+pub(crate) const BACKGROUND_DELTA_CHECKPOINT_ROWS: usize =
+    DELTA_CHECKPOINT_ROWS - DELTA_CHECKPOINT_ROWS / 8;
 /// A collection up to this size is copied by a checkpoint in two or three
 /// seconds (30 to 50 microseconds a row): about what its deltas would hold
 /// writers for, and one stretch instead of several.
@@ -104,6 +106,11 @@ const ROW_REFERENCES_FLOOR_BYTES: usize =
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
 const VOLUME_WARNING_EVERY_MS: u64 = 60_000;
+
+pub(crate) enum VolumeCheckpoint {
+    Background,
+    Inline(String),
+}
 
 pub(in crate::storage::unified) struct MaintenanceSpend {
     since: std::time::Instant,
@@ -184,7 +191,7 @@ impl UnifiedStore {
     /// due in PostgreSQL (`max_wal_size`): taken while the delta still fits,
     /// it costs the changed rows instead of the table. Smaller collections are
     /// left alone; copying one costs about what a full delta does.
-    pub(crate) fn collection_outgrowing_its_delta(&self) -> Option<String> {
+    pub(crate) fn checkpoint_volume_due(&self, background: bool) -> Option<VolumeCheckpoint> {
         use std::sync::atomic::Ordering;
         self.pager.as_ref()?;
         let now = crate::utils::now_unix_millis();
@@ -197,6 +204,18 @@ impl UnifiedStore {
         {
             return None;
         }
+        self.checkpoint_volume(background, Some(now))
+    }
+
+    pub(crate) fn background_checkpoint_due(&self) -> bool {
+        self.checkpoint_volume(true, None).is_some()
+    }
+
+    fn checkpoint_volume(
+        &self,
+        background: bool,
+        foreground_sample: Option<u64>,
+    ) -> Option<VolumeCheckpoint> {
         let large: Vec<(String, Arc<SegmentManager>)> = self
             .resident
             .collections
@@ -215,37 +234,56 @@ impl UnifiedStore {
             .references
             .memory_bytes()
             >= self.row_references_limit() / 4 * 3;
-        large
-            .into_iter()
-            .find(|(name, manager)| {
-                // A table no checkpoint has published has no delta to
-                // outgrow, and its first checkpoint writes all of it: 358,000
-                // rows loaded in 19 seconds held every writer for 13.6.
-                if self.config.resident_memory_bytes_max.is_some()
-                    && manager.backing_root_page().unwrap_or(0) == 0
-                {
-                    return self.first_publication_due(name, now);
+        let mut background_due = false;
+        for (name, manager) in large {
+            // A table no checkpoint has published has no delta to
+            // outgrow, and its first checkpoint writes all of it: 358,000
+            // rows loaded in 19 seconds held every writer for 13.6.
+            if self.config.resident_memory_bytes_max.is_some()
+                && manager.backing_root_page().unwrap_or(0) == 0
+            {
+                if foreground_sample.is_some_and(|now| self.first_publication_due(&name, now)) {
+                    return Some(VolumeCheckpoint::Inline(name));
                 }
-                // Mutations first: cheap, and an upper bound on the rows.
-                let mutations = self.checkpoint_mutations(name, manager);
-                let due = if references_nearly_full {
-                    super::impl_pages::CHECKPOINT_BATCH_ROWS
-                } else {
-                    DELTA_CHECKPOINT_ROWS
-                };
-                // A checkpoint by volume can be taken at a later statement.
-                // Taken while a scan holds the collection it cannot write a
-                // delta and copies every row instead, with the writers
-                // waiting on it and the scan waiting too: after a restart, a
-                // COUNT of 379,000 rows and the first checkpoint did that to
-                // each other for more than thirty seconds.
-                mutations >= due as u64
-                    && self
-                        .checkpoint_pending_rows(name, manager)
-                        .is_some_and(|rows| rows >= due)
-                    && manager.backing_is_free()
-            })
-            .map(|(name, _)| name)
+                continue;
+            }
+            // Mutations first: cheap, and an upper bound on the rows.
+            let mutations = self.checkpoint_mutations(&name, &manager);
+            let due = if references_nearly_full {
+                super::impl_pages::CHECKPOINT_BATCH_ROWS
+            } else {
+                DELTA_CHECKPOINT_ROWS
+            };
+            // A checkpoint by volume can be taken at a later statement.
+            // Taken while a scan holds the collection it cannot write a
+            // delta and copies every row instead, with the writers
+            // waiting on it and the scan waiting too: after a restart, a
+            // COUNT of 379,000 rows and the first checkpoint did that to
+            // each other for more than thirty seconds.
+            // Leave one eighth of the existing volume threshold for writes
+            // made while the worker is being scheduled. Under WAL-reference
+            // pressure the existing inline threshold applies immediately.
+            let can_schedule = background && !references_nearly_full && manager.has_backing();
+            let threshold = if can_schedule {
+                BACKGROUND_DELTA_CHECKPOINT_ROWS
+            } else {
+                due
+            };
+            if mutations < threshold as u64 {
+                continue;
+            }
+            let Some(rows) = self.checkpoint_pending_rows(&name, &manager) else {
+                continue;
+            };
+            if rows < threshold || !manager.backing_is_free() {
+                continue;
+            }
+            if rows >= due {
+                return Some(VolumeCheckpoint::Inline(name));
+            }
+            background_due = true;
+        }
+        background_due.then_some(VolumeCheckpoint::Background)
     }
 
     /// Wait, before a checkpoint holds any writer, for the scans of the large
