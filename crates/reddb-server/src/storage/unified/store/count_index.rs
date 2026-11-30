@@ -37,6 +37,24 @@ pub(super) fn identity(schema: Option<&[String]>) -> SecondaryIndexIdentity {
     }
 }
 
+/// The identities of this projection under the schemas the collection had
+/// before columns were appended to it. Its key holds a row's visibility; the
+/// schema only locates the moderation marker, so a prefix that holds the
+/// marker exactly when the schema does gives every row the same key. A
+/// projection built without any schema is replaced, not continued.
+fn predecessors(schema: Option<&[String]>) -> Vec<SecondaryIndexIdentity> {
+    use reddb_engine::storage::visibility::MODERATION_STATUS_FIELD;
+    let Some(schema) = schema else {
+        return Vec::new();
+    };
+    let marked = |columns: &[String]| columns.iter().any(|name| name == MODERATION_STATUS_FIELD);
+    (1..schema.len())
+        .map(|columns| &schema[..columns])
+        .filter(|prefix| marked(prefix) == marked(schema))
+        .map(|prefix| identity(Some(prefix)))
+        .collect()
+}
+
 pub(super) struct VisibilityProjection {
     pub(super) schema: Option<Arc<Vec<String>>>,
 }
@@ -49,6 +67,7 @@ pub(super) struct CountProjectionSeed {
 
 pub(super) struct CountProjectionSeedCollector {
     identity: SecondaryIndexIdentity,
+    predecessors: Vec<SecondaryIndexIdentity>,
     projector: Arc<dyn SecondaryIndexProjector>,
     postings: Vec<[u8; 25]>,
     max_rows: usize,
@@ -59,6 +78,7 @@ impl CountProjectionSeedCollector {
         let max_rows = max_bytes / 25;
         (max_rows != 0).then(|| Self {
             identity: identity(schema.as_deref().map(Vec::as_slice)),
+            predecessors: predecessors(schema.as_deref().map(Vec::as_slice)),
             projector: Arc::new(VisibilityProjection { schema }),
             postings: Vec::new(),
             max_rows,
@@ -418,7 +438,7 @@ impl UnifiedStore {
                 NAME.to_owned(),
                 super::secondary_index::SecondaryIndexSpec {
                     identity: seed.identity.clone(),
-                    predecessors: Vec::new(),
+                    predecessors: seed.predecessors,
                     projector: seed.projector,
                     deferred: false,
                     optional: false,
@@ -564,10 +584,11 @@ impl UnifiedStore {
         let schema = self
             .get_collection(collection)
             .and_then(|manager| manager.column_schema());
-        self.register_secondary_index(
+        self.register_secondary_index_after(
             collection,
             NAME,
             identity(schema.as_deref().map(Vec::as_slice)),
+            predecessors(schema.as_deref().map(Vec::as_slice)),
             Arc::new(VisibilityProjection { schema }),
         )
     }
