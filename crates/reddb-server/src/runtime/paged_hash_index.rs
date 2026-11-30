@@ -952,6 +952,10 @@ mod tests {
         }
         seed.flush().expect("seed checkpoint");
         drop(seed);
+        (directory, open_cold(options))
+    }
+
+    fn open_cold(options: RedDBOptions) -> RedDBRuntime {
         let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options)
         })
@@ -960,7 +964,7 @@ mod tests {
             .index_store_ref()
             .hash
             .is_paged("hash_rows", "by_email"));
-        (directory, runtime)
+        runtime
     }
 
     fn lookup(runtime: &RedDBRuntime, key: &str) -> HashCandidates {
@@ -2301,6 +2305,7 @@ mod tests {
     fn paged_hash_page_errors_reach_select_update_delete_and_unique_admission() {
         use crate::storage::engine::{Page, PageType};
         let (_directory, runtime) = fixture();
+        let options = runtime.db().options().clone();
         let store = runtime.db().store();
         let schema = store
             .get_collection("hash_rows")
@@ -2316,8 +2321,9 @@ mod tests {
         pager
             .write_page(root, Page::new(PageType::Overflow, root))
             .expect("corrupt fixture index");
+        let read = "SELECT id FROM hash_rows WHERE email = 'alpha'";
         for sql in [
-            "SELECT id FROM hash_rows WHERE email = 'alpha'",
+            read,
             "UPDATE hash_rows SET email = 'changed' WHERE email = 'alpha'",
             "DELETE FROM hash_rows WHERE email = 'alpha'",
             "INSERT INTO hash_rows (id, email) VALUES (3, 'alpha')",
@@ -2332,6 +2338,17 @@ mod tests {
             );
         }
         pager.write_page(root, original).expect("restore");
+        let error = runtime
+            .execute_query(read)
+            .expect_err("failed proof stays fenced");
+        assert!(
+            error.to_string().contains("reopen before further access"),
+            "{error}"
+        );
+        drop(native);
+        drop(store);
+        drop(runtime);
+        let runtime = open_cold(options);
         assert_eq!(lookup(&runtime, "alpha").len(), 1);
     }
 }
