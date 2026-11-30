@@ -124,15 +124,24 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
 }
 
 #[test]
-fn integer_division_in_row_predicates_and_updates_preserves_precision() {
+fn integer_division_preserves_precision_in_aggregates_and_updates() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
         "CREATE TABLE quotients (n BIGINT, d INTEGER)",
         "INSERT INTO quotients (n, d) VALUES (9007199254740995,2),(5,2),(NULL,2)",
-        "UPDATE quotients SET n = n / d WHERE n / d = 4503599627370497",
     ] {
         runtime.execute_query(sql).expect(sql);
     }
+    let result = runtime
+        .execute_query("SELECT SUM(n / d) AS total FROM quotients")
+        .expect("aggregate the quotients");
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(4_503_599_627_370_499))
+    );
+    runtime
+        .execute_query("UPDATE quotients SET n = n / d WHERE n / d = 4503599627370497")
+        .expect("update the matching row");
     let result = runtime
         .execute_query("SELECT n FROM quotients WHERE n > 100")
         .expect("read the updated quotient");
