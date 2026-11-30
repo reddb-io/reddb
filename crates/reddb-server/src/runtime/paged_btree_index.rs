@@ -838,12 +838,8 @@ impl RuntimeBtreeIndex {
             inner,
             background_tasks: None,
         };
-        let rows = runtime
-            .db()
-            .store()
-            .get_collection(&self.collection)
-            .map(|manager| manager.count());
-        rows
+        let manager = runtime.db().store().get_collection(&self.collection)?;
+        Some(manager.count())
     }
 
     fn lookup(
