@@ -19,6 +19,8 @@ struct Request {
     prepare: RowPreparation,
     bytes: u64,
     result: PublicationResult,
+    #[cfg(test)]
+    enqueued_at: Option<std::time::Instant>,
 }
 
 type PublicationResult = Arc<parking_lot::Mutex<Option<Result<(), String>>>>;
@@ -127,11 +129,17 @@ impl UnifiedStore {
         }
         let result = Arc::new(parking_lot::Mutex::new(None));
         let queue = &self.row_publications;
+        #[cfg(test)]
+        let probe = super::commit_bench::probe();
+        #[cfg(test)]
+        let mut woke = false;
         let mut state = queue.state.lock();
         state.requests.push_back(Request {
             prepare,
             bytes,
             result: Arc::clone(&result),
+            #[cfg(test)]
+            enqueued_at: probe.map(|_| std::time::Instant::now()),
         });
         queue.changed.notify_all();
         loop {
@@ -139,7 +147,16 @@ impl UnifiedStore {
                 return result.map_err(|error| StoreError::Io(std::io::Error::other(error)));
             }
             if state.active {
+                #[cfg(test)]
+                if let Some(probe) = probe.filter(|_| woke) {
+                    probe.row_empty_wakes.fetch_add(1, Ordering::Relaxed);
+                }
                 queue.changed.wait(&mut state);
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.row_wakes.fetch_add(1, Ordering::Relaxed);
+                    woke = true;
+                }
                 continue;
             }
             state.active = true;
@@ -169,10 +186,19 @@ impl UnifiedStore {
                     break;
                 }
                 let request = state.requests.pop_front().expect("front exists");
+                #[cfg(test)]
+                if let (Some(probe), Some(started)) = (probe, request.enqueued_at) {
+                    probe.row_requests.fetch_add(1, Ordering::Relaxed);
+                    super::commit_bench::add_elapsed(&probe.row_queue_ns, started);
+                }
                 bytes = bytes.saturating_add(request.bytes);
                 requests.push(request);
             }
             drop(state);
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe.row_groups.fetch_add(1, Ordering::Relaxed);
+            }
             self.publish_prepared_group(requests);
             state = queue.state.lock();
             state.active = false;

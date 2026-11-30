@@ -1812,6 +1812,10 @@ impl StoreCommitCoordinator {
                 Ok(())
             }
             DurabilityMode::WalDurableGrouped => {
+                #[cfg(test)]
+                let probe = super::commit_bench::probe();
+                #[cfg(test)]
+                let wait_started = probe.map(|_| Instant::now());
                 let (state_lock, cond) = &*self.state;
                 let mut state = state_lock.lock();
                 state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
@@ -1830,11 +1834,23 @@ impl StoreCommitCoordinator {
                         return Err(io::Error::other(err));
                     }
                     if state.durable_lsn >= target_lsn {
+                        #[cfg(test)]
+                        if let (Some(probe), Some(started)) = (probe, wait_started) {
+                            probe.wal_waiters.fetch_add(1, Ordering::Relaxed);
+                            super::commit_bench::add_elapsed(&probe.wal_wait_ns, started);
+                        }
                         return Ok(());
                     }
                     // parking_lot::Condvar mutates the guard in place —
                     // no LockResult to unwrap, no poisoning to fold.
                     cond.wait(&mut state);
+                    #[cfg(test)]
+                    if let Some(probe) = probe {
+                        probe.wal_wakes.fetch_add(1, Ordering::Relaxed);
+                        if state.durable_lsn < target_lsn && state.last_error.is_none() {
+                            probe.wal_empty_wakes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -1917,14 +1933,25 @@ impl StoreCommitCoordinator {
                 }
                 match write_err {
                     Some(e) => Err(e),
-                    None => wal.sync().map(|_| {
-                        // Count the fsync exactly once per drain
-                        // cycle so tests can compare it against the
-                        // number of `append_actions` callers that
-                        // entered the queue.
-                        fsync_count.fetch_add(1, Ordering::Relaxed);
-                        wal.durable_lsn()
-                    }),
+                    None => {
+                        #[cfg(test)]
+                        let probe = super::commit_bench::probe();
+                        #[cfg(test)]
+                        let started = probe.map(|_| Instant::now());
+                        wal.sync().map(|_| {
+                            #[cfg(test)]
+                            if let (Some(probe), Some(started)) = (probe, started) {
+                                probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
+                                super::commit_bench::add_elapsed(&probe.wal_sync_ns, started);
+                            }
+                            // Count the fsync exactly once per drain
+                            // cycle so tests can compare it against the
+                            // number of `append_actions` callers that
+                            // entered the queue.
+                            fsync_count.fetch_add(1, Ordering::Relaxed);
+                            wal.durable_lsn()
+                        })
+                    }
                 }
             };
 
