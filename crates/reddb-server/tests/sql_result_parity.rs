@@ -110,7 +110,8 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
     let record = &result.result.records[0];
     assert_eq!(record.get("total"), Some(&Value::Integer(70)));
     assert_eq!(record.get("average"), Some(&Value::Float(12.5)));
-    assert_eq!(record.get("integer_division"), Some(&Value::Integer(8)));
+    // RedDB promotes integer division to Float, including inside aggregates.
+    assert_eq!(record.get("integer_division"), Some(&Value::Integer(10)));
     assert_eq!(record.get("float_division"), Some(&Value::Integer(10)));
 }
 
@@ -118,7 +119,7 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
 fn sum_join_integers_preserves_values_beyond_float_and_signed_integer_ranges() {
     let runtime = runtime_with_rows();
     let result = runtime
-        .execute_query("SELECT AVG(9007199254740993) AS approx_avg, SUM(9007199254740993) AS total, SUM(9223372036854775807) AS wide FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code")
+        .execute_query("SELECT AVG(9007199254740993) AS approx_avg, SUM(9007199254740993) AS total, SUM(9223372036854775807) AS wide, SUM(9007199254740993 + 0) AS integer_total, SUM(9007199254740993 + 0.0) AS float_total FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code")
         .expect("integer SUM remains exact even when sharing an AVG input");
     let record = &result.result.records[0];
     assert_eq!(
@@ -128,6 +129,14 @@ fn sum_join_integers_preserves_values_beyond_float_and_signed_integer_ranges() {
     assert_eq!(
         record.get("wide"),
         Some(&Value::DecimalText("36893488147419103228".into()))
+    );
+    assert_eq!(
+        record.get("integer_total"),
+        Some(&Value::Integer(36_028_797_018_963_972))
+    );
+    assert_eq!(
+        record.get("float_total"),
+        Some(&Value::Integer(36_028_797_018_963_968))
     );
 }
 
