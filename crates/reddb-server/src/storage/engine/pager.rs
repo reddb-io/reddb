@@ -1322,17 +1322,15 @@ mod tests {
 
         assert!(pager.flush_some_dirty(8).is_err());
         assert_eq!(pager.dirty_page_count(), 1);
-        let mut file = fs::File::open(&path).expect("read home image");
-        file.seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))
-            .unwrap();
-        let mut home = [0; PAGE_SIZE];
-        file.read_exact(&mut home).unwrap();
-        assert_eq!(&home, original.as_bytes());
+        let home = pager
+            .with_file(|file| reddb_engine::storage::pager_io::read_page(file, id, true))
+            .expect("lock file")
+            .expect("read home image");
+        assert_eq!(home.as_bytes(), original.as_bytes());
         assert!(
             pager.flush_some_dirty(8).is_err(),
             "writeback remains fenced"
         );
-        drop(file);
         drop(pager);
         cleanup(&path);
     }
@@ -1381,19 +1379,16 @@ mod tests {
         assert_eq!(pager.flush_some_dirty(8).expect("drained"), 0);
         assert_eq!(pager.manifest_page_id().expect("manifest"), manifest);
 
-        let mut file = fs::File::open(&path).expect("read home images");
         for page in pages {
-            file.seek(SeekFrom::Start(
-                u64::from(page.page_id()) * PAGE_SIZE as u64,
-            ))
-            .unwrap();
-            let mut home = [0; PAGE_SIZE];
-            file.read_exact(&mut home).unwrap();
-            let expected = pager.read_page(page.page_id()).expect("cache image");
-            assert_eq!(&home, expected.as_bytes());
-            assert_eq!(expected.lsn(), lsn);
+            let id = page.page_id();
+            let home = pager
+                .with_file(|file| reddb_engine::storage::pager_io::read_page(file, id, true))
+                .expect("lock file")
+                .expect("read home image");
+            let expected = pager.read_page(id).expect("cache image");
+            assert_eq!(home.as_bytes(), expected.as_bytes());
+            assert_eq!(home.lsn(), lsn);
         }
-        drop(file);
         drop(pager);
         drop(wal);
         let _ = fs::remove_file(&wal_path);
