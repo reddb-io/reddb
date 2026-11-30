@@ -20,6 +20,7 @@ use reddb_engine::query::runtime::aggregation::{
     aggregate_projection_result_with_host, aggregate_value_to_f64, base_function_name,
     build_aggregate_group_key, CompiledAggPlan, ProjSlot, SlottedAggState,
 };
+use reddb_engine::query::runtime::text::RegexCache;
 use reddb_rql::ast::{BinOp, UnaryOp};
 use reddb_rql::sql_lowering::{
     aggregate_filter_projection, case_condition_projection, effective_join_filter,
@@ -219,7 +220,8 @@ fn join_aggregate_argument(
                 })
             }
             (_, [argument])
-                if matches!(name, "SUM" | "AVG") || (name == "COUNT" && filter.is_some()) =>
+                if matches!(name, "SUM" | "AVG" | "SUM_DISTINCT")
+                    || (name == "COUNT" && filter.is_some()) =>
             {
                 let expression = expression
                     .cloned()
@@ -235,7 +237,7 @@ fn join_aggregate_argument(
         }
     }
     Err(RedDBError::Query(
-        "join aggregates support grouping columns, COUNT(*) and SUM or AVG of a numeric expression"
+        "join aggregates support grouping columns, COUNT(*) and SUM, SUM(DISTINCT) or AVG of a numeric expression"
             .into(),
     ))
 }
@@ -464,11 +466,16 @@ struct JoinAggregateRow<'a> {
     fields: &'a HashMap<FieldRef, usize>,
     inputs: [&'a [Value]; 2],
     sensitive: Cell<bool>,
+    regex_cache: &'a RegexCache,
 }
 
 impl Row for JoinAggregateRow<'_> {
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.try_get(field).ok().flatten()
+    }
+
+    fn regex_cache(&self) -> Option<&RegexCache> {
+        Some(self.regex_cache)
     }
 
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
@@ -600,12 +607,19 @@ fn aggregate_join_records(
         .iter()
         .filter(|slot| matches!(slot, ProjSlot::CountOnly(_)))
         .count();
+    let sum_distinct_slots = plan
+        .proj_slots
+        .iter()
+        .filter(|slot| matches!(slot, ProjSlot::SumDistinct(_)))
+        .count();
+    let sum_distinct_offset = numeric_slots + count_slots;
     let sensitivity_index = |slot: &ProjSlot| match *slot {
         ProjSlot::SumCount(index) => Some(index),
         ProjSlot::CountOnly(index) => Some(numeric_slots + index),
+        ProjSlot::SumDistinct(index) => Some(sum_distinct_offset + index),
         _ => None,
     };
-    let mut sensitive = vec![false; numeric_slots + count_slots];
+    let mut sensitive = vec![false; sum_distinct_offset + sum_distinct_slots];
     for (slot, input) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
         if let Some(index) = sensitivity_index(slot) {
             for argument in input.expressions() {
@@ -636,6 +650,7 @@ fn aggregate_join_records(
     } else {
         records
     };
+    let regex_cache = RegexCache::default();
     for record in inputs {
         let inputs = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS].map(|key| {
             match record.get(key) {
@@ -647,6 +662,7 @@ fn aggregate_join_records(
             fields: &fields,
             inputs,
             sensitive: Cell::new(false),
+            regex_cache: &regex_cache,
         };
         let group = if grouped {
             let keys = query
@@ -752,6 +768,10 @@ fn aggregate_join_records(
                     if func == "COUNT" {
                         if let Some(index) = plan.count_slot(args) {
                             sensitive = group.sensitive[numeric_slots + index];
+                        }
+                    } else if func == "SUM_DISTINCT" {
+                        if let Some(index) = plan.sum_distinct_slot(args) {
+                            sensitive = group.sensitive[sum_distinct_offset + index];
                         }
                     } else if let Some(index) = plan.sum_count_slot(args) {
                         if let Some(total) = group.integer_sums[index] {

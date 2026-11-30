@@ -2,8 +2,10 @@
 //! Hosts retain scan/visibility, secret input/output policy, memory admission and spill I/O.
 use crate::query::runtime::projection::field_ref_name;
 use reddb_rql::ast::Projection;
-use reddb_rql::sql_lowering::{aggregate_filter_projection, render_expr_label};
-use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
+use reddb_rql::sql_lowering::{aggregate_filter_projection, render_expr_label, sum_distinct_input};
+use reddb_types::types::DECIMAL_SCALE;
+use reddb_types::{value_to_canonical_key, CanonicalKey, CanonicalKeyFamily, Value};
+use std::collections::BTreeSet;
 
 pub trait AggregateHost {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering>;
@@ -42,6 +44,7 @@ pub fn is_aggregate_function(name: &str) -> bool {
             | "LAST"
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
+            | "SUM_DISTINCT"
     )
 }
 
@@ -83,6 +86,10 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             } else {
                 sum_f64_to_value(state.sums[idx])
             }
+        }
+        "SUM_DISTINCT" => {
+            let idx = plan.slot_for(AggStorageGroup::SumDistinct, &slot_key)?;
+            sum_distinct_values(&state.sum_distinct_values[idx])
         }
         "AVG" => {
             let idx = plan.slot_for(AggStorageGroup::SumCount, &slot_key)?;
@@ -213,13 +220,22 @@ pub fn aggregate_output_name(
         if let Some((_, alias)) = name.split_once(':') {
             return alias.to_string();
         }
+        let invocation = if func_name == "SUM_DISTINCT" {
+            let input = args
+                .first()
+                .and_then(sum_distinct_input)
+                .map(render_expr_label);
+            format!("sum(DISTINCT {})", input.as_deref().unwrap_or(column_name))
+        } else {
+            format!("{}({column_name})", func_name.to_lowercase())
+        };
         if let Some((_, predicate)) = aggregate_filter_projection(args) {
             return format!(
-                "{}({column_name}) FILTER (WHERE {})",
-                func_name.to_lowercase(),
+                "{invocation} FILTER (WHERE {})",
                 render_expr_label(predicate)
             );
         }
+        return invocation;
     }
 
     if column_name == "*" {
@@ -359,6 +375,7 @@ enum AggStorageGroup {
     Last = 7,
     Array = 8,    // ARRAY_AGG
     Distinct = 9, // COUNT_DISTINCT
+    SumDistinct = 10,
 }
 
 fn func_storage_group(func_name: &str) -> Option<AggStorageGroup> {
@@ -373,6 +390,7 @@ fn func_storage_group(func_name: &str) -> Option<AggStorageGroup> {
         "LAST" => Some(AggStorageGroup::Last),
         "ARRAY_AGG" => Some(AggStorageGroup::Array),
         "COUNT_DISTINCT" => Some(AggStorageGroup::Distinct),
+        "SUM_DISTINCT" => Some(AggStorageGroup::SumDistinct),
         _ => None,
     }
 }
@@ -399,6 +417,7 @@ pub enum ProjSlot {
     Last(usize),
     Array(usize),
     Distinct(usize),
+    SumDistinct(usize),
 }
 
 /// Compiled per-query aggregation plan: slot assignments for all projections.
@@ -416,6 +435,7 @@ pub struct CompiledAggPlan {
     n_last: usize,
     n_array: usize,
     n_distinct: usize,
+    n_sum_distinct: usize,
     /// Reverse lookup for result building: (group, typed argument key) → slot_idx.
     result_slot_map: std::collections::HashMap<(AggStorageGroup, String), usize>,
 }
@@ -427,7 +447,7 @@ impl CompiledAggPlan {
         }
         use std::collections::HashMap;
         let mut slot_key_to_idx: HashMap<(AggStorageGroup, String), usize> = HashMap::new();
-        let mut counters = [0usize; 10];
+        let mut counters = [0usize; 11];
         let mut proj_slots = Vec::with_capacity(projections.len());
         // Tracks whether each SumCount slot needs sum_squares.
         let mut sum_count_needs_sq: Vec<bool> = Vec::new();
@@ -495,6 +515,7 @@ impl CompiledAggPlan {
                 AggStorageGroup::Last => ProjSlot::Last(idx),
                 AggStorageGroup::Array => ProjSlot::Array(idx),
                 AggStorageGroup::Distinct => ProjSlot::Distinct(idx),
+                AggStorageGroup::SumDistinct => ProjSlot::SumDistinct(idx),
             };
             proj_slots.push(ps);
         }
@@ -521,6 +542,7 @@ impl CompiledAggPlan {
             n_last: counters[7],
             n_array: counters[8],
             n_distinct: counters[9],
+            n_sum_distinct: counters[10],
             result_slot_map: slot_key_to_idx,
         })
     }
@@ -541,12 +563,19 @@ impl CompiledAggPlan {
     pub fn count_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(AggStorageGroup::Count, &aggregate_storage_key(arguments))
     }
+
+    pub fn sum_distinct_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(
+            AggStorageGroup::SumDistinct,
+            &aggregate_storage_key(arguments),
+        )
+    }
 }
 
 /// Vec-indexed replacement for the old HashMap-based `AggState`.
 /// Allocated once per group; hot-path writes are direct array assignments.
 #[derive(Clone)]
-// Public fields are retained for the native spill codec's unchanged wire layout.
+// Public fields are retained for the native spill codec.
 // Hosts must reconstruct this state from the same compiled plan before use.
 #[doc(hidden)]
 pub struct SlottedAggState {
@@ -563,6 +592,7 @@ pub struct SlottedAggState {
     pub last_values: Vec<Option<Value>>,
     pub array_values: Vec<Vec<Value>>,
     pub distinct_sets: Vec<Option<std::collections::HashSet<String>>>,
+    pub sum_distinct_values: Vec<BTreeSet<CanonicalKey>>,
 }
 
 impl SlottedAggState {
@@ -581,6 +611,7 @@ impl SlottedAggState {
             last_values: vec![None; plan.n_last],
             array_values: vec![Vec::new(); plan.n_array],
             distinct_sets: vec![None; plan.n_distinct],
+            sum_distinct_values: vec![BTreeSet::new(); plan.n_sum_distinct],
         }
     }
 }
@@ -615,6 +646,85 @@ pub fn sum_f64_to_value(f: f64) -> Value {
     } else {
         Value::Float(f)
     }
+}
+
+const DECIMAL_FACTOR: i64 = 10_i64.pow(DECIMAL_SCALE as u32);
+
+fn sum_distinct_key(value: &Value) -> Option<CanonicalKey> {
+    use CanonicalKeyFamily::Integer;
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(CanonicalKey::Signed(Integer, *n)),
+        Value::UnsignedInteger(n) => i64::try_from(*n)
+            .ok()
+            .map(|n| CanonicalKey::Signed(Integer, n))
+            .or_else(|| value_to_canonical_key(value)),
+        Value::Decimal(n) if n % DECIMAL_FACTOR == 0 => {
+            Some(CanonicalKey::Signed(Integer, n / DECIMAL_FACTOR))
+        }
+        Value::Decimal(_) => value_to_canonical_key(value),
+        Value::Float(n) => {
+            let n = if *n == 0.0 {
+                0.0
+            } else if n.is_nan() {
+                f64::NAN
+            } else {
+                *n
+            };
+            Some(CanonicalKey::Float(n.to_bits()))
+        }
+        _ => None,
+    }
+}
+
+fn sum_distinct_values(values: &BTreeSet<CanonicalKey>) -> Value {
+    use CanonicalKeyFamily::{Decimal, Integer, UnsignedInteger};
+    if values.is_empty() {
+        return Value::Null;
+    }
+    let mut integers = 0_i128;
+    let mut decimals = 0_i128;
+    let mut floats = None;
+    let mut has_decimal = false;
+    for key in values {
+        match key {
+            CanonicalKey::Signed(Integer, value) => integers += i128::from(*value),
+            CanonicalKey::Unsigned(UnsignedInteger, value) => integers += i128::from(*value),
+            CanonicalKey::Signed(Decimal, value) => {
+                has_decimal = true;
+                decimals += i128::from(*value);
+            }
+            CanonicalKey::Float(bits) => *floats.get_or_insert(0.0) += f64::from_bits(*bits),
+            _ => unreachable!("SUM DISTINCT stores numeric keys"),
+        }
+    }
+    if let Some(floats) = floats {
+        return Value::Float(floats + integers as f64 + decimals as f64 / DECIMAL_FACTOR as f64);
+    }
+    if !has_decimal {
+        return i64::try_from(integers)
+            .map(Value::Integer)
+            .unwrap_or_else(|_| Value::DecimalText(integers.to_string()));
+    }
+
+    let scale = i128::from(DECIMAL_FACTOR);
+    let whole = integers + decimals.div_euclid(scale);
+    let fraction = decimals.rem_euclid(scale);
+    if let Some(scaled) = whole
+        .checked_mul(scale)
+        .and_then(|n| n.checked_add(fraction))
+        .and_then(|n| i64::try_from(n).ok())
+    {
+        return Value::Decimal(scaled);
+    }
+    let (sign, whole, fraction) = match (whole, fraction) {
+        (whole, fraction) if whole < 0 && fraction != 0 => {
+            ("-", (whole + 1).unsigned_abs(), scale - fraction)
+        }
+        (whole, fraction) if whole < 0 => ("-", whole.unsigned_abs(), fraction),
+        (whole, fraction) => ("", whole.unsigned_abs(), fraction),
+    };
+    let digits = usize::from(DECIMAL_SCALE);
+    Value::DecimalText(format!("{sign}{whole}.{fraction:0digits$}"))
 }
 
 /// Convert values accepted by `SUM` and `AVG` into their accumulator form.
@@ -729,6 +839,11 @@ impl SlottedAggState {
                         .insert(group_value_key(&val));
                 }
             }
+            ProjSlot::SumDistinct(idx) => {
+                if let Some(key) = sum_distinct_key(&val) {
+                    state.sum_distinct_values[*idx].insert(key);
+                }
+            }
         }
     }
     /// Merge states from the same plan in batch order, retaining native FIRST/LAST rules.
@@ -810,6 +925,9 @@ impl SlottedAggState {
                         .extend(set);
                 }
             }
+        }
+        for (left, mut right) in s.sum_distinct_values.iter_mut().zip(o.sum_distinct_values) {
+            left.append(&mut right);
         }
     }
 }

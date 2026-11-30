@@ -183,6 +183,40 @@ impl<'a> Parser<'a> {
         let max_infix_chain = self.depth.max_depth.saturating_mul(8).max(1);
         let mut infix_chain = 0usize;
         loop {
+            // PostgreSQL casts bind tighter than unary operators. Regex uses
+            // the same generic operator precedence as concatenation.
+            let regex_precedence = BinOp::Concat.precedence();
+            let is_cast = self.check(&Token::DoubleColon);
+            let is_regex = min_prec <= regex_precedence && self.check(&Token::Tilde);
+            if is_cast || is_regex {
+                infix_chain += 1;
+                if infix_chain > max_infix_chain {
+                    return Err(ParseError::token_limit(
+                        "max_tokens",
+                        self.max_tokens,
+                        self.position(),
+                    ));
+                }
+                let start = self.span_start_of(&left);
+                self.advance()?;
+                left = if is_cast {
+                    let target = self.parse_cast_target()?;
+                    Expr::Cast {
+                        inner: Box::new(left),
+                        target,
+                        span: Span::new(start, self.position()),
+                    }
+                } else {
+                    let right = self.parse_expr_prec(regex_precedence + 1)?;
+                    let end = self.span_end_of(&right);
+                    Expr::FunctionCall {
+                        name: "REGEXP_LIKE".into(),
+                        args: vec![left, right],
+                        span: Span::new(start, end),
+                    }
+                };
+                continue;
+            }
             let Some((op, prec)) = self.peek_binop() else {
                 // Not a standard infix op — check for postfix forms.
                 if min_prec <= 32 {
@@ -624,18 +658,9 @@ impl<'a> Parser<'a> {
         if function_name.eq_ignore_ascii_case("CAST") {
             let inner = self.parse_expr_prec(0)?;
             self.expect(Token::As)?;
-            let type_name = self.expect_ident_or_keyword()?;
+            let target = self.parse_cast_target()?;
             self.expect(Token::RParen)?;
             let end = self.position();
-            let Some(target) = DataType::from_sql_name(&type_name) else {
-                return Err(ParseError::new(
-                    // F-05: `type_name` is caller-controlled identifier text.
-                    // Render via `{:?}` so embedded CR/LF/NUL/quotes are
-                    // escaped before reaching downstream serialization sinks.
-                    format!("unknown type name {type_name:?} in CAST"),
-                    self.position(),
-                ));
-            };
             return Ok(Expr::Cast {
                 inner: Box::new(inner),
                 target,
@@ -711,18 +736,19 @@ impl<'a> Parser<'a> {
             });
         }
 
-        if function_name.eq_ignore_ascii_case("COUNT") {
-            if self.consume(&Token::Distinct)? {
-                let arg = self.parse_expr_prec(0)?;
-                self.expect(Token::RParen)?;
-                let end = self.position();
-                return Ok(Expr::FunctionCall {
-                    name: "COUNT_DISTINCT".to_string(),
-                    args: vec![arg],
-                    span: Span::new(start, end),
-                });
-            }
+        if matches!(function_name.to_ascii_uppercase().as_str(), "COUNT" | "SUM")
+            && self.consume(&Token::Distinct)?
+        {
+            let arg = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: format!("{}_DISTINCT", function_name.to_ascii_uppercase()),
+                args: vec![arg],
+                span: Span::new(start, self.position()),
+            });
+        }
 
+        if function_name.eq_ignore_ascii_case("COUNT") {
             if self.consume(&Token::Star)? {
                 self.expect(Token::RParen)?;
                 let end = self.position();
@@ -785,6 +811,17 @@ impl<'a> Parser<'a> {
             name: function_name,
             args,
             span: Span::new(start, end),
+        })
+    }
+
+    fn parse_cast_target(&mut self) -> Result<DataType, ParseError> {
+        let type_name = self.expect_ident_or_keyword()?;
+        DataType::from_sql_name(&type_name).ok_or_else(|| {
+            // Quote caller-controlled type names in wire and log diagnostics.
+            ParseError::new(
+                format!("unknown type name {type_name:?} in CAST"),
+                self.position(),
+            )
         })
     }
 

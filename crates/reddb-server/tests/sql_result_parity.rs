@@ -15,6 +15,113 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn text_cast_regex_filters_distinct_aggregate_inputs() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE regex_values (bucket INT, n INT, pattern TEXT)",
+        "INSERT INTO regex_values (bucket, n, pattern) VALUES (1,123,'^123$'),(1,123,'never'),(1,9123,'123'),(1,8,'8'),(2,NULL,'.'),(2,42,'^9'),(3,-123,'^-')",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT bucket, SUM(DISTINCT n) FILTER (WHERE n::text ~ '123') AS total, COUNT(*) FILTER (WHERE n::text ~ pattern) AS matched FROM regex_values GROUP BY bucket ORDER BY bucket")
+        .expect("regex in independent aggregate filters");
+    let [first, second, third] = result.result.records.as_slice() else {
+        panic!("expected three groups");
+    };
+    assert_eq!(first.get("total"), Some(&Value::Integer(9246)));
+    assert_eq!(first.get("matched"), Some(&Value::Integer(3)));
+    assert_eq!(second.get("total"), Some(&Value::Null));
+    assert_eq!(second.get("matched"), Some(&Value::Integer(0)));
+    assert_eq!(third.get("total"), Some(&Value::Integer(-123)));
+    assert_eq!(third.get("matched"), Some(&Value::Integer(1)));
+
+    let result = runtime
+        .execute_query(
+            "SELECT COUNT(*) AS matched FROM regex_values WHERE n::text ~ '^12' AND bucket = 1",
+        )
+        .expect("regex in a WHERE predicate");
+    assert_eq!(
+        result.result.records[0].get("matched"),
+        Some(&Value::Integer(2))
+    );
+
+    let result = runtime
+        .execute_query("SELECT 'Alpha' ~ '(?i)^a' AS matched")
+        .expect("quoted regex flags remain in SQL mode");
+    assert_eq!(
+        result.result.records[0].get("matched"),
+        Some(&Value::Boolean(true))
+    );
+
+    let error = runtime
+        .execute_query("SELECT COUNT(*) FILTER (WHERE n::text ~ '[') FROM regex_values")
+        .expect_err("malformed regex must fail");
+    assert!(
+        error.to_string().contains("invalid regular expression"),
+        "{error}"
+    );
+}
+
+#[test]
+fn text_cast_regex_in_a_join_filter_uses_qualified_columns() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT SUM(DISTINCT r.r_no) FILTER (WHERE r.r_no::text ~ '^1') AS total FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code")
+        .expect("regex filter on a joined aggregate");
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(10))
+    );
+}
+
+#[test]
+fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE distinct_values (bucket INT, n BIGINT, divisor INT, keep BOOLEAN)",
+        "INSERT INTO distinct_values (bucket, n, divisor, keep) VALUES (1,9007199254740993,2,TRUE),(1,9007199254740993,2,TRUE),(1,9007199254740994,1,TRUE),(1,NULL,NULL,TRUE),(1,100,0,FALSE),(2,1,0,NULL)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT bucket, SUM(DISTINCT n) FILTER (WHERE keep) AS exact, SUM(DISTINCT n) FILTER (WHERE NOT keep) AS rejected, SUM(DISTINCT 6 / divisor + 1) FILTER (WHERE keep) AS quotients FROM distinct_values GROUP BY bucket ORDER BY bucket")
+        .expect("sum separate sets of admitted values");
+    let [first, second] = result.result.records.as_slice() else {
+        panic!("expected two groups");
+    };
+    assert_eq!(
+        first.get("exact"),
+        Some(&Value::Integer(18_014_398_509_481_987))
+    );
+    assert_eq!(first.get("rejected"), Some(&Value::Integer(100)));
+    assert_eq!(first.get("quotients"), Some(&Value::Integer(11)));
+    assert_eq!(second.get("exact"), Some(&Value::Null));
+    assert_eq!(second.get("quotients"), Some(&Value::Null));
+
+    let result = runtime
+        .execute_query("SELECT bucket, SUM(DISTINCT divisor) FILTER (WHERE keep) AS total FROM distinct_values GROUP BY bucket HAVING SUM(DISTINCT divisor) FILTER (WHERE keep) > 0 ORDER BY SUM(DISTINCT n) FILTER (WHERE keep)")
+        .expect("use filtered sums in HAVING and ORDER BY");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(3))
+    );
+}
+
+#[test]
+fn sum_distinct_over_a_join_counts_repeated_values_once() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT SUM(DISTINCT r.r_no) FILTER (WHERE l.row_no > 0) AS unique_right, SUM(r.r_no) AS all_right, SUM(DISTINCT l.row_no) AS unique_left FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code")
+        .expect("aggregate distinct join values");
+    let record = &result.result.records[0];
+    assert_eq!(record.get("unique_right"), Some(&Value::Integer(30)));
+    assert_eq!(record.get("all_right"), Some(&Value::Integer(60)));
+    assert_eq!(record.get("unique_left"), Some(&Value::Integer(5)));
+}
+
+#[test]
 fn aggregate_filters_skip_rows_before_argument_evaluation() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -449,6 +556,9 @@ fn group_by_join_authorizes_unprojected_group_columns() {
     let denied_filter = runtime.execute_query("SELECT SUM(l.row_no) FILTER (WHERE r.r_no > 0) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code");
     let denied_table_filter =
         runtime.execute_query("SELECT SUM(join_code) FILTER (WHERE r_no > 0) FROM compat_r");
+    let denied_distinct = runtime.execute_query("SELECT SUM(DISTINCT r.r_no + 1) FILTER (WHERE FALSE) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code");
+    let denied_table_distinct =
+        runtime.execute_query("SELECT SUM(DISTINCT r_no + 1) FILTER (WHERE FALSE) FROM compat_r");
     clear_current_auth_identity();
 
     assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
@@ -457,7 +567,12 @@ fn group_by_join_authorizes_unprojected_group_columns() {
         error.contains("cannot select column `compat_r.r_no`"),
         "{error}"
     );
-    for denied in [denied_filter, denied_table_filter] {
+    for denied in [
+        denied_filter,
+        denied_table_filter,
+        denied_distinct,
+        denied_table_distinct,
+    ] {
         let error = denied
             .expect_err("protected aggregate filter column")
             .to_string();

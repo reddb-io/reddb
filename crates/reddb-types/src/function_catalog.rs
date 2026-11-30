@@ -299,6 +299,13 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
         false,
     ),
     entry(
+        "REGEXP_LIKE",
+        ARGS_TWO_TEXT,
+        DataType::Boolean,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
         "LOWER",
         ARGS_TEXT,
         DataType::Text,

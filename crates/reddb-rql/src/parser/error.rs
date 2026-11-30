@@ -271,6 +271,7 @@ fn recognized_keyword_name(token: &Token) -> Option<String> {
         | Token::Star
         | Token::Slash
         | Token::Percent
+        | Token::Tilde
         | Token::LParen
         | Token::RParen
         | Token::LBracket
@@ -280,6 +281,7 @@ fn recognized_keyword_name(token: &Token) -> Option<String> {
         | Token::Comma
         | Token::Dot
         | Token::Colon
+        | Token::DoubleColon
         | Token::Semi
         | Token::Dollar
         | Token::Question
