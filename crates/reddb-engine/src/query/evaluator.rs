@@ -527,8 +527,8 @@ fn arith_div(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
 }
 
 pub(crate) fn divide_signed_integers(l: &Value, r: &Value) -> Option<Result<Value, EvalError>> {
-    let (numerator, denominator, result) = match (l, r) {
-        (Value::Integer(a), Value::Integer(b)) => (*a, *b, Value::Integer as fn(i64) -> Value),
+    let (numerator, denominator, result): (i64, i64, fn(i64) -> Value) = match (l, r) {
+        (Value::Integer(a), Value::Integer(b)) => (*a, *b, Value::Integer),
         (Value::BigInt(a), Value::Integer(b) | Value::BigInt(b))
         | (Value::Integer(a), Value::BigInt(b)) => (*a, *b, Value::BigInt),
         _ => return None,
