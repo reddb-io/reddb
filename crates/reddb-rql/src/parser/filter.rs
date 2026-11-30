@@ -31,6 +31,8 @@ fn token_can_start_field_ref(token: &Token) -> bool {
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus
@@ -373,11 +375,11 @@ impl<'a> Parser<'a> {
                         field: right,
                         span: Span::new(start, self.position()),
                     },
-                    0,
+                    35,
                 )?;
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
-            if self.rhs_looks_like_expression() {
+            if self.rhs_looks_like_expression()? {
                 let rhs = self.parse_filter_operand_expr()?;
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
@@ -385,7 +387,7 @@ impl<'a> Parser<'a> {
             return Ok(Filter::Compare { field, op, value });
         }
 
-        let rhs = if self.rhs_looks_like_bare_field_ref()? || self.rhs_looks_like_expression() {
+        let rhs = if self.rhs_looks_like_bare_field_ref()? || self.rhs_looks_like_expression()? {
             self.parse_filter_operand_expr()?
         } else {
             Expr::Literal {
@@ -420,15 +422,15 @@ impl<'a> Parser<'a> {
     /// any identifier that isn't already in the literal-value set).
     /// Used by `parse_primary_filter` to decide between the fast
     /// `Compare` form and the general `CompareExpr` form.
-    fn rhs_looks_like_expression(&self) -> bool {
-        match self.peek() {
+    fn rhs_looks_like_expression(&mut self) -> Result<bool, ParseError> {
+        Ok(match self.peek() {
             // Literal tokens stay on the fast path.
             Token::Integer(_)
             | Token::Float(_)
             | Token::String(_)
             | Token::True
             | Token::False
-            | Token::Null => false,
+            | Token::Null => matches!(self.peek_next()?, Token::DoubleColon | Token::Tilde),
             // Minus is ambiguous — `-5` is a literal, `-col` is an
             // expression. The legacy `parse_value` already handles
             // the literal case, so err on the literal side.
@@ -439,7 +441,7 @@ impl<'a> Parser<'a> {
             Token::LParen => true,
             token if token_can_start_field_ref(token) => true,
             _ => false,
-        }
+        })
     }
 
     /// Bare RHS identifiers should stay on the `CompareFields` fast
@@ -471,6 +473,8 @@ impl<'a> Parser<'a> {
                 | Token::Slash
                 | Token::Percent
                 | Token::DoublePipe
+                | Token::DoubleColon
+                | Token::Tilde
                 | Token::Is
                 | Token::Between
                 | Token::In
@@ -556,6 +560,8 @@ impl<'a> Parser<'a> {
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus
@@ -631,7 +637,9 @@ fn expr_is_booleanish(expr: &Expr) -> bool {
 /// needs no `= TRUE` to be a filter.
 fn expr_is_boolean_function_call(expr: &Expr) -> bool {
     matches!(expr, Expr::FunctionCall { name, .. }
-        if name.eq_ignore_ascii_case("GEO_WITHIN") || name.eq_ignore_ascii_case("CRON_OVERLAPS"))
+        if name.eq_ignore_ascii_case("GEO_WITHIN")
+            || name.eq_ignore_ascii_case("CRON_OVERLAPS")
+            || name.eq_ignore_ascii_case("REGEXP_LIKE"))
 }
 
 #[cfg(test)]

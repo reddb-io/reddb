@@ -22,6 +22,7 @@ use reddb_engine::query::runtime::aggregation::{
 pub(crate) use reddb_engine::query::runtime::aggregation::{
     base_function_name, has_aggregate_projections, is_aggregate_function,
 };
+use reddb_engine::query::runtime::text::RegexCache;
 
 use super::filter_compiled::{classify_field, EntityColumnResolver};
 use crate::api::{RedDBError, RedDBResult};
@@ -627,6 +628,7 @@ fn aggregate_rows(
             _ => None,
         })
         .collect();
+    let regex_cache = RegexCache::default();
 
     // COUNT(*) needs visibility, not row payloads. Keep filters (including
     // injected tenant/RLS predicates), expressions, SSI and CALL work budgets
@@ -889,6 +891,7 @@ fn aggregate_rows(
                     predicate,
                     table_name,
                     table_alias,
+                    &regex_cache,
                 )? {
                     continue;
                 }

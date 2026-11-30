@@ -387,6 +387,8 @@ impl<'a> Parser<'a> {
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus

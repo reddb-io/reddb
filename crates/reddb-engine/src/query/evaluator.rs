@@ -62,6 +62,7 @@
 
 use std::sync::Arc;
 
+use super::runtime::text::{regex_is_match, RegexCache};
 use super::runtime::values::runtime_exact_numeric_cmp;
 use reddb_rql::ast::{BinOp, Expr, FieldRef, UnaryOp};
 use reddb_types::coerce::coerce_via_catalog;
@@ -86,6 +87,10 @@ pub trait Row {
     /// of treating a denied read as an unknown or NULL column.
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         Ok(self.get(field))
+    }
+
+    fn regex_cache(&self) -> Option<&RegexCache> {
+        None
     }
 }
 
@@ -162,6 +167,8 @@ pub enum EvalError {
     JsonParseFailed {
         reason: String,
     },
+    InvalidRegularExpression,
+    RegexArgumentType,
     CronFailed(String),
     /// Decoding an expression input would exceed the host's read allowance.
     ReadLimitExceeded {
@@ -207,6 +214,8 @@ impl std::fmt::Display for EvalError {
             EvalError::JsonParseFailed { reason } => {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
             }
+            EvalError::InvalidRegularExpression => f.write_str("invalid regular expression"),
+            EvalError::RegexArgumentType => f.write_str("operator ~ requires text operands"),
             EvalError::ReadLimitExceeded {
                 required_bytes,
                 limit_bytes,
@@ -750,6 +759,22 @@ fn eval_function(
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
+    if name.eq_ignore_ascii_case("REGEXP_LIKE") {
+        return match arg_values.as_slice() {
+            [Value::Text(text), Value::Text(pattern)] => row
+                .regex_cache()
+                .map_or_else(
+                    || regex_is_match(text, pattern),
+                    |cache| cache.is_match(text, pattern),
+                )
+                .map(Value::Boolean)
+                .map_err(|_| EvalError::InvalidRegularExpression),
+            [Value::Null, Value::Null | Value::Text(_)] | [Value::Text(_), Value::Null] => {
+                Ok(Value::Null)
+            }
+            _ => Err(EvalError::RegexArgumentType),
+        };
+    }
     let arg_types: Vec<DataType> = arg_values.iter().map(|v| v.data_type()).collect();
 
     // Strict NULL propagation applies only to non-variadic built-ins.

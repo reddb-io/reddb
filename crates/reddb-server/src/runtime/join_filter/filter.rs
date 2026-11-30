@@ -1,5 +1,6 @@
 //! Runtime filter evaluation and LIKE/metadata helpers.
 use super::*;
+use reddb_engine::query::runtime::text::RegexCache;
 
 pub(in crate::runtime) fn evaluate_runtime_filter(
     record: &UnifiedRecord,
@@ -19,6 +20,7 @@ pub(in crate::runtime) struct RecordRow<'a> {
     pub(in crate::runtime) record: &'a UnifiedRecord,
     pub(in crate::runtime) table_name: Option<&'a str>,
     pub(in crate::runtime) table_alias: Option<&'a str>,
+    pub(in crate::runtime) regex_cache: Option<&'a RegexCache>,
 }
 
 impl crate::storage::query::evaluator::Row for RecordRow<'_> {
@@ -43,6 +45,10 @@ impl crate::storage::query::evaluator::Row for RecordRow<'_> {
                     limit_bytes: limit.limit_bytes,
                 },
             )
+    }
+
+    fn regex_cache(&self) -> Option<&RegexCache> {
+        self.regex_cache
     }
 }
 
@@ -95,6 +101,7 @@ pub(in crate::runtime) fn evaluate_runtime_filter_result_with_db(
         record,
         table_name,
         table_alias,
+        regex_cache: None,
     };
     reddb_engine::query::runtime::filter::evaluate_runtime_filter_result_with_host(
         &host,
@@ -111,6 +118,7 @@ pub(in crate::runtime) fn evaluate_aggregate_filter_with_db(
     predicate: &reddb_rql::ast::Expr,
     table_name: &str,
     table_alias: &str,
+    regex_cache: &RegexCache,
 ) -> crate::RedDBResult<bool> {
     use reddb_engine::query::runtime::filter::FilterHost;
     let host = RuntimeFilterHost {
@@ -118,6 +126,7 @@ pub(in crate::runtime) fn evaluate_aggregate_filter_with_db(
         record,
         table_name: Some(table_name),
         table_alias: Some(table_alias),
+        regex_cache: Some(regex_cache),
     };
     aggregate_filter_accepts(host.evaluate_expression(predicate)?)
 }
@@ -139,6 +148,7 @@ struct RuntimeFilterHost<'a> {
     record: &'a UnifiedRecord,
     table_name: Option<&'a str>,
     table_alias: Option<&'a str>,
+    regex_cache: Option<&'a RegexCache>,
 }
 impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> {
     type Error = crate::RedDBError;
@@ -165,6 +175,7 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
             record: self.record,
             table_name: self.table_name,
             table_alias: self.table_alias,
+            regex_cache: self.regex_cache,
         };
         match crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(expr, &row) {
             Ok(value) => Ok(Some(value)),

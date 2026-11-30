@@ -1,5 +1,43 @@
 //! Canonical native Unicode text helpers for typed and legacy scalar paths.
 //! Wide SQL bounds saturate on wasm32 to preserve native 64-bit results.
+use std::cell::RefCell;
+use std::sync::Arc;
+
+/// Reuse the last pattern during a scan without keeping it after the query.
+#[derive(Default)]
+pub struct RegexCache {
+    last: RefCell<Option<(Arc<str>, regex::Regex)>>,
+}
+
+impl RegexCache {
+    pub fn is_match(&self, text: &str, pattern: &Arc<str>) -> Result<bool, regex::Error> {
+        if let Some((cached, regex)) = self.last.borrow().as_ref() {
+            if cached == pattern {
+                return Ok(regex.is_match(text));
+            }
+        }
+        let regex = compile_match_regex(pattern)?;
+        let matched = regex.is_match(text);
+        self.last.replace(Some((Arc::clone(pattern), regex)));
+        Ok(matched)
+    }
+}
+
+pub fn regex_is_match(text: &str, pattern: &str) -> Result<bool, regex::Error> {
+    Ok(compile_match_regex(pattern)?.is_match(text))
+}
+
+fn compile_match_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    // PostgreSQL's default mode lets a dot match a newline.
+    regex_builder(pattern).dot_matches_new_line(true).build()
+}
+
+fn regex_builder(pattern: &str) -> regex::RegexBuilder {
+    let mut builder = regex::RegexBuilder::new(pattern);
+    builder.nest_limit(250);
+    builder
+}
+
 pub fn substring_text(text: &str, start: i64, count: Option<i64>) -> Option<String> {
     if count.is_some_and(|count| count < 0) {
         return None;
@@ -28,10 +66,7 @@ pub fn substring_text(text: &str, start: i64, count: Option<i64>) -> Option<Stri
 
 pub fn substring_pattern_text(text: &str, pattern: &str) -> Option<String> {
     // Keep the existing regex parser's default cap explicit for untrusted input.
-    let regex = regex::RegexBuilder::new(pattern)
-        .nest_limit(250)
-        .build()
-        .ok()?;
+    let regex = regex_builder(pattern).build().ok()?;
     let captures = regex.captures(text)?;
     if captures.len() > 1 {
         return captures.get(1).map(|capture| capture.as_str().to_string());
