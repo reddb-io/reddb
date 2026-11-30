@@ -85,6 +85,13 @@ fn outer_join_aggregates_keep_same_named_columns_on_their_own_side() {
     assert_eq!(record.get("lhs"), Some(&Value::Integer(37)));
     assert_eq!(record.get("rhs"), Some(&Value::Integer(40)));
     assert_eq!(record.get("average"), Some(&Value::Float(40.0 / 3.0)));
+    let result = runtime
+        .execute_query("SELECT SUM(l.amount) AS lhs FROM compat_amt_l l LEFT JOIN compat_amt_r r ON l.id = r.id WHERE r.amount IS NULL")
+        .expect("filter null-extended and explicitly null inputs");
+    assert_eq!(
+        result.result.records[0].get("lhs"),
+        Some(&Value::Integer(21))
+    );
 }
 
 #[test]

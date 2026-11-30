@@ -303,8 +303,8 @@ fn attach_join_aggregate_columns(
                     "join input uses a reserved aggregate column".into(),
                 ));
             }
-            if has_inputs {
-                let values = bound[side]
+            let values = if has_inputs {
+                bound[side]
                     .iter()
                     .map(|column| {
                         column
@@ -312,9 +312,11 @@ fn attach_join_aggregate_columns(
                             .cloned()
                             .unwrap_or(Value::Null)
                     })
-                    .collect();
-                record.set(keys[side], Value::Array(values));
-            }
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            record.set(keys[side], Value::Array(values));
         }
     }
     Ok(())
@@ -363,10 +365,7 @@ pub(crate) fn execute_runtime_canonical_join_base(
     let projections = effective_join_projections(query);
     if has_aggregate_projections(&projections) {
         let arguments = join_aggregate_arguments(&projections)?;
-        if arguments
-            .iter()
-            .any(|argument| matches!(argument, Some(Projection::Field(..))))
-        {
+        if arguments.iter().any(Option::is_some) {
             attach_join_aggregate_columns(
                 &arguments,
                 &runtime.inner.db,
@@ -578,14 +577,23 @@ pub(crate) fn resolve_runtime_join_field(
 ) -> Option<Value> {
     match field {
         FieldRef::TableColumn { table, column } if !table.is_empty() => {
-            if let Some(value) = record.get(format!("{table}.{column}").as_str()) {
-                return Some(value.clone());
-            }
-
             let matches_left =
                 runtime_table_context_matches(table.as_str(), left_table_name, left_table_alias);
             let matches_right =
                 runtime_table_context_matches(table.as_str(), right_table_name, right_table_alias);
+            // Numeric aggregates carry source presence through null extension,
+            // so a qualified WHERE field cannot fall through to the other side.
+            let left_present = record.contains_column(JOIN_LEFT_AGGREGATE_INPUTS);
+            let right_present = record.contains_column(JOIN_RIGHT_AGGREGATE_INPUTS);
+            if (matches_left && right_present && !left_present)
+                || (matches_right && left_present && !right_present)
+            {
+                return None;
+            }
+            if let Some(value) = record.get(format!("{table}.{column}").as_str()) {
+                return Some(value.clone());
+            }
+
             if !(matches_left || matches_right) {
                 if left_table_name.is_none() && left_table_alias.is_none() {
                     if let Some(value) = record.get(column.as_str()) {
