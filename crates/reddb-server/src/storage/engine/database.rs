@@ -252,15 +252,8 @@ impl Database {
             .map_err(DatabaseError::Io)?,
         );
 
-        // P6.T1 — bgwriter wiring is gated behind `REDDB_BGWRITER=1`
-        // for now. The current `PagerDirtyFlusher::flush_some` calls
-        // `write_page` directly without enforcing WAL-first ordering;
-        // bench `update_single` triggered "B-tree insert error: Pager
-        // error: I/O error: failed to fill whole buffer" when the
-        // background flusher raced with the foreground commit on the
-        // same dirty page. Off by default until the flusher is
-        // taught to respect the per-page LSN gate the commit path
-        // uses (max_lsn → wal.flush(max_lsn) → write_page).
+        // Opt in to opportunistic batches through the pager's WAL-first
+        // writeback path.
         let bgwriter = if config.read_only
             || !matches!(
                 std::env::var("REDDB_BGWRITER").ok().as_deref(),

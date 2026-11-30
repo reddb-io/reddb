@@ -342,6 +342,9 @@ impl crate::RedDBRuntime {
         if !memory && outgrowing.is_none() {
             return Ok(());
         }
+        if outgrowing.is_some() {
+            self.preflush_checkpoint_pages()?;
+        }
         // Never wait while a caller may hold row/index locks. A competing
         // publisher can complete first; ordinary admission remains authoritative.
         let Some(_publication) = store.vault_publication_lock.try_lock() else {

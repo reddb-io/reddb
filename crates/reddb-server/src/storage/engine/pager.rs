@@ -1306,6 +1306,98 @@ mod tests {
     }
 
     #[test]
+    fn dirty_writeback_does_not_write_home_without_the_wal_barrier() {
+        let path = temp_db_path();
+        let pager = Pager::open(&path, PagerConfig::default()).expect("open pager");
+        let page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+        let id = page.page_id();
+        pager.sync().expect("persist the original image");
+        let original = pager.read_page(id).expect("original image");
+        let mut changed = original.clone();
+        changed
+            .insert_cell(b"k", b"unconfirmed")
+            .expect("changed cell");
+        changed.set_lsn(42);
+        pager.write_page(id, changed).expect("dirty image");
+
+        assert!(pager.flush_some_dirty(8).is_err());
+        assert_eq!(pager.dirty_page_count(), 1);
+        let mut file = fs::File::open(&path).expect("read home image");
+        file.seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))
+            .unwrap();
+        let mut home = [0; PAGE_SIZE];
+        file.read_exact(&mut home).unwrap();
+        assert_eq!(&home, original.as_bytes());
+        assert!(
+            pager.flush_some_dirty(8).is_err(),
+            "writeback remains fenced"
+        );
+        drop(file);
+        drop(pager);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn dirty_writeback_persists_a_bounded_batch_before_checkpoint() {
+        use crate::storage::wal::{record::WalRecord, writer::WalWriter};
+        use std::sync::{Arc, Mutex};
+
+        let path = temp_db_path();
+        let wal_path = reddb_file::layout::pager_legacy_wal_path(&path);
+        let pager = Pager::open(&path, PagerConfig::default()).expect("open pager");
+        let mut pages = [
+            pager
+                .allocate_page(PageType::BTreeLeaf)
+                .expect("first page"),
+            pager
+                .allocate_page(PageType::BTreeLeaf)
+                .expect("second page"),
+        ];
+        pager.sync().expect("persist original pages");
+        let manifest = pager.manifest_page_id().expect("manifest");
+        let wal = Arc::new(Mutex::new(WalWriter::open(&wal_path).expect("open WAL")));
+        pager.set_wal_writer(Arc::clone(&wal));
+        let lsn = {
+            let mut wal = wal.lock().unwrap();
+            wal.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+            wal.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+            wal.current_lsn()
+        };
+        for page in &mut pages {
+            page.insert_cell(b"k", b"committed").expect("write cell");
+            page.set_lsn(lsn);
+            pager
+                .write_page(page.page_id(), page.clone())
+                .expect("dirty image");
+        }
+
+        assert_eq!(pager.flush_some_dirty(1).expect("first batch"), 1);
+        assert_eq!(pager.dirty_page_count(), 1);
+        assert!(wal.lock().unwrap().durable_lsn() >= lsn);
+        assert_eq!(pager.flush_some_dirty(8).expect("second batch"), 1);
+        assert_eq!(pager.flush_some_dirty(8).expect("drained"), 0);
+        assert_eq!(pager.manifest_page_id().expect("manifest"), manifest);
+
+        let mut file = fs::File::open(&path).expect("read home images");
+        for page in pages {
+            file.seek(SeekFrom::Start(
+                u64::from(page.page_id()) * PAGE_SIZE as u64,
+            ))
+            .unwrap();
+            let mut home = [0; PAGE_SIZE];
+            file.read_exact(&mut home).unwrap();
+            let expected = pager.read_page(page.page_id()).expect("cache image");
+            assert_eq!(&home, expected.as_bytes());
+            assert_eq!(expected.lsn(), lsn);
+        }
+        drop(file);
+        drop(pager);
+        drop(wal);
+        let _ = fs::remove_file(&wal_path);
+        cleanup(&path);
+    }
+
+    #[test]
     fn set_wal_writer_attaches_handle() {
         use crate::storage::wal::writer::WalWriter;
         use std::sync::{Arc, Mutex};

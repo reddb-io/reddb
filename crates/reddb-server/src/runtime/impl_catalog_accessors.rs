@@ -130,6 +130,7 @@ impl RedDBRuntime {
                         .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
                 });
             store.await_readers_of_changed_collections(patience);
+            self.preflush_checkpoint_pages()?;
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
@@ -176,6 +177,47 @@ impl RedDBRuntime {
         self.inner
             .checkpoint_projection_stats
             .record_checkpoint(checkpoint_lsn, started.elapsed().as_millis() as u64);
+        Ok(())
+    }
+
+    pub(super) fn preflush_checkpoint_pages(&self) -> RedDBResult<()> {
+        if !self.inner.checkpoint_preflush || self.inner.db.remote_backend.is_some() {
+            return Ok(());
+        }
+        let store = self.inner.db.store();
+        if self.inner.db.options().read_only || store.config().resident_memory_bytes_max.is_none() {
+            return Ok(());
+        }
+        let Some(pager) = store.pager() else {
+            return Ok(());
+        };
+        let max_pages = reddb_engine::storage::pager_io::DWB_MAX_PAGES_PER_FRAME;
+        let Some(_scratch) =
+            self.try_reserve_query_buffer(2 * max_pages * crate::storage::engine::PAGE_SIZE)
+        else {
+            return Ok(());
+        };
+        let started = std::time::Instant::now();
+        let mut pages = 0;
+        let mut batches = 0;
+        // Each call releases pager ownership before the next batch.
+        for _ in 0..4 {
+            let count = pager
+                .flush_some_dirty(max_pages)
+                .map_err(|error| RedDBError::Engine(error.to_string()))?;
+            pages += count;
+            batches += usize::from(count != 0);
+            if count < max_pages {
+                break;
+            }
+        }
+        tracing::info!(
+            target: "reddb::checkpoint",
+            pages,
+            batches,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "checkpoint preflush"
+        );
         Ok(())
     }
 
