@@ -1064,6 +1064,149 @@ mod tests {
         );
     }
 
+    /// A process killed while it writes the WAL during a checkpoint leaves the
+    /// file ending inside a frame: an ownership record, a page image the
+    /// checkpoint captured before overwriting a page, or a commit batch. The
+    /// store must open with every committed row, the checkpoint undone.
+    #[test]
+    fn a_checkpoint_whose_wal_write_is_torn_leaves_a_store_that_opens() {
+        const CHILD_PATH: &str = "REDDB_TEST_TORN_CHECKPOINT_WAL_PATH";
+        const CHILD_BYTES: &str = "REDDB_TEST_TORN_CHECKPOINT_WAL_BYTES";
+        let open = |path: &std::path::Path| {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(path)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .expect("runtime");
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let count = |runtime: &RedDBRuntime| {
+            runtime
+                .execute_query("SELECT COUNT(*) AS n FROM torn")
+                .expect("count")
+                .result
+                .records[0]
+                .get("n")
+                .expect("n")
+                .display_string()
+        };
+        let rows = |from: usize, to: usize| {
+            (from..to)
+                .map(|id| format!("({id}, 'row-{id}-{}')", "x".repeat(400)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let runtime = open(std::path::Path::new(&path));
+            runtime
+                .execute_query("CREATE TABLE torn (id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            runtime
+                .execute_query("CREATE INDEX torn_v ON torn (v) USING BTREE")
+                .unwrap();
+            for chunk in 0..4 {
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO torn (id, v) VALUES {}",
+                        rows(chunk * 500, chunk * 500 + 500)
+                    ))
+                    .unwrap();
+            }
+            runtime.checkpoint().unwrap();
+            // Changes spread over the published pages, so the next checkpoint
+            // captures their images before it overwrites them.
+            runtime
+                .execute_query("UPDATE torn SET v = 'changed' WHERE id % 7 = 0")
+                .unwrap();
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO torn (id, v) VALUES {}",
+                    rows(2000, 2050)
+                ))
+                .unwrap();
+            let bytes = std::env::var(CHILD_BYTES).unwrap().parse().unwrap();
+            // The checkpoint's WAL writes stop `bytes` into it, as a process
+            // killed in the middle of a write would leave the file.
+            runtime.db().store().test_fail_wal_flush_after(bytes);
+            let outcome = runtime.checkpoint();
+            eprintln!("TORN checkpoint after {bytes} bytes: {outcome:?}");
+            std::process::exit(73);
+        }
+        let mut torn_kinds = std::collections::BTreeSet::new();
+        for bytes in [
+            0usize, 17, 200, 3_000, 12_000, 30_000, 60_000, 120_000, 250_000,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("torn.rdb");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::mvcc_maintenance::tests::a_checkpoint_whose_wal_write_is_torn_leaves_a_store_that_opens",
+                    "--nocapture",
+                ])
+                .env(CHILD_PATH, &path)
+                .env(CHILD_BYTES, bytes.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(73),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            // The kind of frame the file ends inside.
+            let wal = reddb_file::layout::unified_wal_path(&path);
+            let mut records = crate::storage::wal::WalReader::open(&wal).unwrap().iter();
+            for record in records.by_ref() {
+                if record.is_err() {
+                    break;
+                }
+            }
+            let file = std::fs::read(&wal).unwrap();
+            let at = records.next_record_lsn() as usize;
+            if at < file.len() {
+                torn_kinds.insert(file[at]);
+            }
+            let recovered = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "a WAL torn after {bytes} bytes (frame type {:?}): {error}; child: {}",
+                    file.get(at),
+                    String::from_utf8_lossy(&child.stderr)
+                        .lines()
+                        .filter(|line| line.contains("TORN"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            });
+            assert_eq!(count(&recovered), "2050", "torn after {bytes} bytes");
+            let changed = recovered
+                .execute_query("SELECT COUNT(*) AS n FROM torn WHERE v = 'changed'")
+                .unwrap()
+                .result
+                .records[0]
+                .get("n")
+                .unwrap()
+                .display_string();
+            assert_eq!(changed, "286", "torn after {bytes} bytes");
+            recovered.checkpoint().unwrap();
+            drop(recovered);
+            let reopened = open(&path);
+            assert_eq!(count(&reopened), "2050", "reopened after {bytes} bytes");
+        }
+        // The offsets reach into the page images of the checkpoint.
+        assert!(
+            torn_kinds.contains(&(reddb_file::MainWalRecordType::FullPageImage as u8)),
+            "no tear landed in a page image: {torn_kinds:?}"
+        );
+    }
+
     #[test]
     fn a_checkpoint_waits_for_a_scan_before_it_holds_writers() {
         use crate::storage::unified::store::{
