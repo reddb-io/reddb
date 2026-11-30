@@ -264,6 +264,21 @@ impl UnifiedStore {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, false)
     }
 
+    /// As [`Self::register_secondary_index`], for an index whose identity
+    /// moved because columns were appended to the collection's schema: a
+    /// tree published under one of `predecessors` holds the same key for
+    /// every row.
+    pub(super) fn register_secondary_index_after(
+        &self,
+        collection: &str,
+        name: &str,
+        identity: SecondaryIndexIdentity,
+        predecessors: Vec<SecondaryIndexIdentity>,
+        projector: Arc<dyn SecondaryIndexProjector>,
+    ) -> Result<(), StoreError> {
+        self.register_secondary_index_as(collection, name, identity, predecessors, projector, false)
+    }
+
     /// Register an index that statements can do without: one a user declared.
     /// A missing tree for it does not hold up opening the store.
     pub fn register_optional_secondary_index(

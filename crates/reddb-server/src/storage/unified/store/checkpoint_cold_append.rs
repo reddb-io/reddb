@@ -186,8 +186,8 @@ impl UnifiedStore {
         if previous.pending_vault != current.pending_vault {
             return super::checkpoint_delta::declined("the vault rows changed");
         }
-        let keys = self.key_indices.read();
-        let Some(keys) = keys.get(collection) else {
+        let generations = self.key_indices.read();
+        let Some(keys) = generations.get(collection) else {
             return super::checkpoint_delta::declined("the collection has no published key index");
         };
         if !keys.source.ptr_eq(&Arc::downgrade(tree)) {
@@ -195,16 +195,19 @@ impl UnifiedStore {
                 "the key index was built from another data tree",
             );
         }
-        let specs = self.secondary_index_specs.read();
-        let specs = specs.get(collection);
+        let declared = self.secondary_index_specs.read();
+        let specs = declared.get(collection);
         // Include internal visibility/count projections, not just declared SQL
         // indexes. Every published tree needs its exact deterministic projector.
         // Missing/new definitions and pinned generations retain replacement.
+        // An index published before columns were appended to the schema has
+        // the same key for every row under its current identity: the delta
+        // applies to it, and it is published under that identity.
         if keys.secondary.len() != specs.map_or(0, |s| s.len())
             || keys.secondary.iter().any(|(name, index)| {
-                specs
-                    .and_then(|s| s.get(name))
-                    .is_none_or(|spec| spec.identity != index.identity)
+                specs.and_then(|s| s.get(name)).is_none_or(|spec| {
+                    spec.identity != index.identity && !spec.predecessors.contains(&index.identity)
+                })
             })
         {
             // A projection built in the background is declared before it is
@@ -220,6 +223,14 @@ impl UnifiedStore {
                 "the published indexes are not the declared ones"
             });
         }
+        let relabeled: Vec<(String, super::secondary_index::SecondaryIndexIdentity)> = keys
+            .secondary
+            .iter()
+            .filter_map(|(name, index)| {
+                let spec = specs?.get(name)?;
+                (spec.identity != index.identity).then(|| (name.clone(), spec.identity.clone()))
+            })
+            .collect();
         if !super::checkpoint_delta::readers_leave(|| {
             keys.secondary.iter().any(|(_, index)| {
                 Arc::strong_count(&index.tree) != 1 || index.tree.has_retirement_readers()
@@ -233,7 +244,7 @@ impl UnifiedStore {
             );
         };
         let root_before = tree.root_page_id();
-        manager
+        let outcome = manager
             .try_with_unshared_backing_source_delta(
                 root_before,
                 crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
@@ -429,6 +440,21 @@ impl UnifiedStore {
                     root_before,
                     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
                 ))
-            })
+            });
+        drop(declared);
+        drop(generations);
+        if matches!(outcome, Ok(Some(_))) && !relabeled.is_empty() {
+            // The trees now hold this checkpoint's postings, computed by the
+            // current projectors; the catalog this checkpoint writes names them
+            // by their current identity.
+            if let Some(generation) = self.key_indices.write().get_mut(collection) {
+                for (name, identity) in relabeled {
+                    if let Some(index) = generation.secondary.get_mut(&name) {
+                        index.identity = identity;
+                    }
+                }
+            }
+        }
+        outcome
     }
 }
