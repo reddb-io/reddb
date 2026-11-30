@@ -2025,6 +2025,12 @@ mod tests {
         .await;
         assert_eq!(frames, vec![(b'C', b"CREATE TABLE AS\0".to_vec())]);
         assert_row(&query(&mut first, "SELECT n FROM copied").await, b'1');
+        let frames = query(
+            &mut first,
+            "CREATE TEMP TABLE typed_null AS SELECT NULL::INT AS n",
+        )
+        .await;
+        assert_eq!(frames, vec![(b'C', b"SELECT 1\0".to_vec())]);
         for sql in [
             "SELECT a.n FROM shared_name a JOIN persistent_only b ON a.n=b.n",
             "SELECT n FROM persistent_only ORDER BY (SELECT n FROM shared_name)",

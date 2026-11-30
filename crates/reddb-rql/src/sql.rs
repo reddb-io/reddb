@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn temporary_table_as_select_keeps_a_typed_source() {
-        let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS copied AS SELECT $1::INT AS value;";
+        let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS copied AS SELECT $1::INT AS value";
         let QueryExpr::CreateTable(table) = expr(sql) else {
             panic!("expected a CREATE TABLE statement");
         };
