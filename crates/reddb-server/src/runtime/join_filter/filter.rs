@@ -105,6 +105,35 @@ pub(in crate::runtime) fn evaluate_runtime_filter_result_with_db(
     )
 }
 
+pub(in crate::runtime) fn evaluate_aggregate_filter_with_db(
+    db: &RedDB,
+    record: &UnifiedRecord,
+    predicate: &reddb_rql::ast::Expr,
+    table_name: &str,
+    table_alias: &str,
+) -> crate::RedDBResult<bool> {
+    use reddb_engine::query::runtime::filter::FilterHost;
+    let host = RuntimeFilterHost {
+        db: Some(db),
+        record,
+        table_name: Some(table_name),
+        table_alias: Some(table_alias),
+    };
+    aggregate_filter_accepts(host.evaluate_expression(predicate)?)
+}
+
+pub(in crate::runtime) fn aggregate_filter_accepts(
+    value: Option<Value>,
+) -> crate::RedDBResult<bool> {
+    match value {
+        Some(Value::Boolean(value)) => Ok(value),
+        Some(Value::Null) | None => Ok(false),
+        Some(_) => Err(crate::RedDBError::Query(
+            "FILTER requires a boolean expression".into(),
+        )),
+    }
+}
+
 struct RuntimeFilterHost<'a> {
     db: Option<&'a RedDB>,
     record: &'a UnifiedRecord,

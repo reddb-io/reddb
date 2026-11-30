@@ -74,6 +74,13 @@ fn projection_arg_label(projection: &Projection) -> String {
 /// projection: operators render infix (`id * 2`), other functions render as
 /// calls (`UPPER(name)`, `COALESCE(name, 'fb')`).
 fn render_projection_label(name: &str, args: &[Projection]) -> String {
+    if let Some((inputs, predicate)) = reddb_rql::sql_lowering::aggregate_filter_projection(args) {
+        let invocation = render_projection_label(name, inputs);
+        return format!(
+            "{invocation} FILTER (WHERE {})",
+            reddb_rql::sql_lowering::render_expr_label(predicate)
+        );
+    }
     if let Some(symbol) = projection_operator_symbol(name) {
         args.iter()
             .map(projection_arg_label)

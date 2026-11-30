@@ -2,6 +2,7 @@
 //! Hosts retain scan/visibility, secret input/output policy, memory admission and spill I/O.
 use crate::query::runtime::projection::field_ref_name;
 use reddb_rql::ast::Projection;
+use reddb_rql::sql_lowering::{aggregate_filter_projection, render_expr_label};
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
 pub trait AggregateHost {
@@ -61,10 +62,14 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
     let col_name = aggregate_argument_key(args)?;
     let result_name = aggregate_output_name(projection, func_name, &col_name);
     let slot_key = aggregate_storage_key(args);
+    let (inputs, filter) = aggregate_filter_projection(args)
+        .map_or((args.as_slice(), None), |(inputs, filter)| {
+            (inputs, Some(filter))
+        });
 
     let result_value = match func_name {
         "COUNT" => {
-            if col_name == "*" {
+            if col_name == "*" && filter.is_none() {
                 Value::Integer(state.count as i64)
             } else {
                 let idx = plan.slot_for(AggStorageGroup::Count, &slot_key)?;
@@ -135,7 +140,7 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             }
         }
         "PERCENTILE" => {
-            let pct = resolve_static_projection_number(host, args.get(1))
+            let pct = resolve_static_projection_number(host, inputs.get(1))
                 .unwrap_or(0.5)
                 .clamp(0.0, 1.0);
             let idx = plan.slot_for(AggStorageGroup::AllValues, &slot_key)?;
@@ -155,7 +160,7 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             if values.is_empty() {
                 Value::Null
             } else {
-                let separator = resolve_static_projection_text(host, args.get(1))
+                let separator = resolve_static_projection_text(host, inputs.get(1))
                     .unwrap_or_else(|| ", ".to_string());
                 Value::text(values.join(separator.as_str()))
             }
@@ -204,9 +209,16 @@ pub fn aggregate_output_name(
     func_name: &str,
     column_name: &str,
 ) -> String {
-    if let Projection::Function(name, _) = projection {
+    if let Projection::Function(name, args) = projection {
         if let Some((_, alias)) = name.split_once(':') {
             return alias.to_string();
+        }
+        if let Some((_, predicate)) = aggregate_filter_projection(args) {
+            return format!(
+                "{}({column_name}) FILTER (WHERE {})",
+                func_name.to_lowercase(),
+                render_expr_label(predicate)
+            );
         }
     }
 
@@ -221,6 +233,9 @@ pub fn aggregate_output_name(
 // instead of its display label. Derived Debug distinguishes literals/fields and
 // remains reflexive for NaN; it is never persisted or exposed as an output name.
 fn aggregate_storage_key(arguments: &[Projection]) -> String {
+    if let Some((inputs, predicate)) = aggregate_filter_projection(arguments) {
+        return format!("{:?} FILTER {predicate:?}", inputs.first());
+    }
     format!("{:?}", arguments.first())
 }
 
@@ -425,7 +440,10 @@ impl CompiledAggPlan {
             let func_name = base_function_name(func);
             let col_name = aggregate_argument_key(args).unwrap_or_default();
 
-            if func_name == "COUNT" && col_name == "*" {
+            if func_name == "COUNT"
+                && col_name == "*"
+                && aggregate_filter_projection(args).is_none()
+            {
                 proj_slots.push(ProjSlot::CountStar);
                 continue;
             }
@@ -517,6 +535,11 @@ impl CompiledAggPlan {
     /// Resolve the shared accumulator for a SUM or AVG argument.
     pub fn sum_count_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(AggStorageGroup::SumCount, &aggregate_storage_key(arguments))
+    }
+
+    /// Resolve the count slot for COUNT(expr) or a filtered COUNT(*).
+    pub fn count_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(AggStorageGroup::Count, &aggregate_storage_key(arguments))
     }
 }
 

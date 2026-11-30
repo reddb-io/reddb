@@ -307,6 +307,9 @@ fn lower_projections(
 /// Lower one `Projection::Function(name, args)` into an aggregate
 /// piece, or return `None` if the shape is unsupported.
 fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPiece> {
+    if reddb_rql::sql_lowering::aggregate_filter_projection(args).is_some() {
+        return None;
+    }
     let base = name.split(':').next().unwrap_or(name);
     let upper = base.to_ascii_uppercase();
     let op = match upper.as_str() {

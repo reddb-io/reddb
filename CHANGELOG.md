@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.43.15
+
+### Patch Changes
+
+- [#3036](https://github.com/reddb-io/reddb/pull/3036) [`ee01146`](https://github.com/reddb-io/reddb/commit/ee011469049eaec4ae83dc7b3a30fc4e266dd24a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - On a store that keeps its tables on disk, UPDATE and DELETE find their target rows through BTREE indexes instead of walking the table, and `column IN (…)` is read through a BTREE index value by value (at most 64 values, no more rows than a range read admits).
+
+## 1.43.14
+
+### Patch Changes
+
+- [#3035](https://github.com/reddb-io/reddb/pull/3035) [`636ef71`](https://github.com/reddb-io/reddb/commit/636ef71925e56d9fd92c18c28ad5e08c97986dd2) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A store killed while it writes its WAL during a checkpoint opens again. The file then ends inside a page image, an ownership record or a commit batch; none of those is acted on before it is durable, so recovery treats the WAL as it was before that frame and undoes the pending checkpoint, instead of refusing to open ("incomplete WAL prevents ownership recovery").
+
 ## 1.43.13
 
 ### Patch Changes
