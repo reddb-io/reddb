@@ -1348,6 +1348,10 @@ impl RedDBRuntime {
                 crate::storage::FIRST_USER_ENTITY_ID - 1,
             ));
 
+        if std::env::var("REDDB_EXPERIMENTAL_BACKGROUND_CHECKPOINT").as_deref() == Ok("1") {
+            runtime.start_volume_checkpointer();
+        }
+
         Ok(runtime)
     }
 

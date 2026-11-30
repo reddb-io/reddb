@@ -89,6 +89,14 @@ impl RedDBRuntime {
     }
 
     pub(super) fn checkpoint_local(&self) -> RedDBResult<()> {
+        self.checkpoint_local_inner(false)
+    }
+
+    pub(super) fn checkpoint_background_volume(&self) -> RedDBResult<()> {
+        self.checkpoint_local_inner(true)
+    }
+
+    fn checkpoint_local_inner(&self, background_volume: bool) -> RedDBResult<()> {
         let started = std::time::Instant::now();
         self.seal_hypertable_chunks_for_checkpoint(
             self.inner.checkpoint_columnar_emission_budget_chunks,
@@ -133,8 +141,22 @@ impl RedDBRuntime {
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
-        let _admission = self.index_store_ref().admit_checkpoint();
-        let publication = store.vault_publication_lock.lock();
+        let admission = self.index_store_ref().admit_checkpoint();
+        let publication = if background_volume {
+            if admission.is_none() {
+                return Ok(());
+            }
+            let Some(publication) = store.vault_publication_lock.try_lock() else {
+                return Ok(());
+            };
+            if !store.background_checkpoint_due() {
+                return Ok(());
+            }
+            tracing::info!(target: "reddb::checkpoint", "background volume checkpoint started");
+            publication
+        } else {
+            store.vault_publication_lock.lock()
+        };
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         // Collections created since startup need the compact visibility
         // inventory before their first resident-to-disk publication too.
@@ -173,9 +195,13 @@ impl RedDBRuntime {
                 .emit_global();
                 RedDBError::Engine(msg)
             })?;
+        let duration_ms = started.elapsed().as_millis() as u64;
         self.inner
             .checkpoint_projection_stats
-            .record_checkpoint(checkpoint_lsn, started.elapsed().as_millis() as u64);
+            .record_checkpoint(checkpoint_lsn, duration_ms);
+        if background_volume {
+            tracing::info!(target: "reddb::checkpoint", duration_ms, "background volume checkpoint completed");
+        }
         Ok(())
     }
 

@@ -436,9 +436,11 @@ mod impl_native_a;
 mod impl_native_b;
 mod impl_native_c;
 mod impl_pages;
+pub(crate) use checkpoint_delta::VolumeCheckpoint;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{
-    DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
+    BACKGROUND_DELTA_CHECKPOINT_ROWS, DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS,
+    MAINTENANCE_ROWS_PER_CHECKPOINT,
 };
 pub(crate) use impl_pages::paced_primary::PreparedPrimary;
 #[cfg(test)]
