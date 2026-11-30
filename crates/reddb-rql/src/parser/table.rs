@@ -826,7 +826,10 @@ impl<'a> Parser<'a> {
 
         // Without GROUP BY, HAVING filters the single implicit group.
         if self.consume_ident_ci("HAVING")? {
-            let having = self.parse_filter()?;
+            let previous = std::mem::replace(&mut self.allow_having_exists, true);
+            let having = self.parse_filter();
+            self.allow_having_exists = previous;
+            let having = having?;
             query.having_expr = Some(filter_to_expr(&having));
             query.having = Some(having);
         }

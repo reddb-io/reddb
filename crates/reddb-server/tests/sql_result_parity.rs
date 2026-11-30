@@ -81,6 +81,9 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
 #[test]
 fn having_exists_rejects_inner_aggregates_and_ungrouped_columns() {
     let runtime = runtime_with_rows();
+    assert!(runtime
+        .execute_query("SELECT row_no FROM compat_l WHERE EXISTS (SELECT 1 FROM compat_r)")
+        .is_err());
     for (predicate, message) in [
         (
             "SUM(DISTINCT l.row_no + r.r_no) = r.r_no",
