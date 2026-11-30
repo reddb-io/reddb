@@ -886,6 +886,19 @@ impl RedDB {
         flush_local_only_qualification_phase(&qualification_started, "ec-consolidation");
         if let Some(path) = &self.path {
             if self.paged_mode {
+                // The physical metadata of the checkpoint is written first, so
+                // that its record and native pages go out in the same catalog
+                // publication as the data: one publication per checkpoint
+                // instead of a second one for the metadata alone. Nothing in
+                // the metadata depends on the data publication.
+                self.persist_metadata_with(
+                    super::impl_metadata::CatalogPublication::WithCheckpoint,
+                )?;
+                #[cfg(test)]
+                flush_local_only_qualification_phase(
+                    &qualification_started,
+                    "metadata-publication",
+                );
                 if runtime_snapshots_durable {
                     self.store.persist_after_runtime_snapshots(prepared)?;
                 } else {
@@ -908,16 +921,19 @@ impl RedDB {
             let _publication = self.store.vault_publication_lock.lock();
             #[cfg(test)]
             let qualification_started = std::time::Instant::now();
-            self.persist_metadata_with(super::impl_metadata::CatalogPublication::WithCheckpoint)?;
-            if self.paged_mode {
-                // A writer may have committed after the runtime snapshot cut.
-                // Fold in the physical metadata but preserve runtime-only WAL
-                // until its own snapshot is durable.
-                self.store.persist()?;
+            // A paged store published its metadata with the data. Writes
+            // committed after that cut stay in the WAL until the next one.
+            if !self.paged_mode {
+                self.persist_metadata_with(
+                    super::impl_metadata::CatalogPublication::WithCheckpoint,
+                )?;
+                #[cfg(test)]
+                flush_local_only_qualification_phase(
+                    &qualification_started,
+                    "metadata-publication",
+                );
             }
             self.remove_imported_metadata_sidecars(path)?;
-            #[cfg(test)]
-            flush_local_only_qualification_phase(&qualification_started, "metadata-publication");
             // Issue #674 — tie `vector.turbo` `.tv` snapshot dumps to
             // the WAL checkpoint cycle. Each turbo collection with a
             // resolved snapshot path spawns at most one in-flight

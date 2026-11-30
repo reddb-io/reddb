@@ -245,7 +245,12 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     // misses. Neither fsync or read latency, CPU count, memory, the
     // filesystem, parallel tests nor pauses anywhere in this test change it
     // locally, so the first checkpoint gets a bound of its own instead of one
-    // three pages above its usual count.
+    // three pages above its usual count. Since a checkpoint publishes data and
+    // metadata together, the trees a publication retires are reclaimed by the
+    // next one: the first checkpoint after the reopen reclaims those of the
+    // last two publications before it (six small system trees, 46 pages), and
+    // a debug build also walks each retired tree to check its proof. It reads
+    // about 275 pages; history read again would add at least 333.
     let bounded_checkpoint = |phase: &str, limit: u64| {
         let pager = runtime.db().store().pager().expect("pager").clone();
         let before = pager.cache_stats();
@@ -271,7 +276,7 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     runtime
         .execute_query("UPDATE pending_payload SET n=2 WHERE id=2")
         .expect("acknowledged row");
-    bounded_checkpoint("committed row beside pending row", 192);
+    bounded_checkpoint("committed row beside pending row", 320);
     set_current_connection_id(101);
     runtime.execute_query("ROLLBACK").expect("rollback");
     set_current_connection_id(202);

@@ -1747,13 +1747,16 @@ mod cache_boot_tests {
                 .expect("expired L2 payload");
         }
         runtime.checkpoint().expect("initial L2 checkpoint");
-        let initial_pages = runtime
-            .db()
-            .store()
-            .pager()
-            .expect("pager")
-            .page_count()
-            .expect("initial page count");
+        let (initial_pages, initial_in_use) = {
+            let db = runtime.db();
+            let store = db.store();
+            let pager = store.pager().expect("pager");
+            let pages = pager.page_count().expect("initial page count");
+            (
+                pages,
+                pages - pager.free_page_count().expect("initial free pages"),
+            )
+        };
         drop(runtime);
 
         let mut runtime = RedDBRuntime::with_options(options).expect("reopened runtime");
@@ -1790,6 +1793,7 @@ mod cache_boot_tests {
             runtime.checkpoint().expect("publish reusable L2 pages");
         }
         let free_before_reuse = pager.free_page_count().expect("free pages");
+        let pages_before_reuse = pager.page_count().expect("page count before reuse");
 
         for id in 0..8 {
             runtime
@@ -1807,9 +1811,18 @@ mod cache_boot_tests {
         }
         runtime.checkpoint().expect("replacement L2 checkpoint");
         let pages_after_reuse = pager.page_count().expect("page count after reuse");
+        let in_use_after_reuse =
+            pages_after_reuse - pager.free_page_count().expect("free pages after reuse");
+        // Pages a checkpoint retires are free from the next publication, so
+        // the file may grow by one checkpoint's rewrite after the sweep. The
+        // replacement payloads must fit in the pages the reclaim returned,
+        // and no reclaimed page may stay in use.
         assert!(
-            pages_after_reuse <= initial_pages.saturating_add(16),
-            "expired L2 pages were not reused: initial={initial_pages}, free_before={free_before_reuse}, after={pages_after_reuse}"
+            pages_after_reuse <= pages_before_reuse.saturating_add(16)
+                && in_use_after_reuse <= initial_in_use.saturating_add(16),
+            "expired L2 pages were not reused: initial={initial_pages} (in use {initial_in_use}), \
+             before reuse={pages_before_reuse} (free {free_before_reuse}), \
+             after={pages_after_reuse} (in use {in_use_after_reuse})"
         );
     }
 

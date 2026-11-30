@@ -775,13 +775,16 @@ mod tests {
                 .expect("TTL payload");
         }
         runtime.checkpoint().expect("initial checkpoint");
-        let initial_page_count = runtime
-            .db()
-            .store()
-            .pager()
-            .expect("pager")
-            .page_count()
-            .expect("initial page count");
+        let (initial_page_count, initial_in_use) = {
+            let db = runtime.db();
+            let store = db.store();
+            let pager = store.pager().expect("pager");
+            let pages = pager.page_count().expect("initial page count");
+            (
+                pages,
+                pages - pager.free_page_count().expect("initial free pages"),
+            )
+        };
         let mut swept = 0;
         while swept < 8 {
             swept += runtime.sweep_individual_ttl_tick_at(2, 2);
@@ -828,9 +831,18 @@ mod tests {
         }
         runtime.checkpoint().expect("reuse checkpoint");
         let total_after_reuse = pager.page_count().expect("page count after reuse");
+        let in_use_after_reuse =
+            total_after_reuse - pager.free_page_count().expect("free pages after reuse");
+        // Pages a checkpoint retires are free from the next publication, so
+        // the file may grow by one checkpoint's rewrite after the sweep. The
+        // replacement payloads must fit in the pages the reclaim returned,
+        // and no reclaimed page may stay in use.
         assert!(
-            total_after_reuse <= initial_page_count.saturating_add(16),
-            "replacement TTL payloads failed to reuse the initial allocation: initial={initial_page_count}, before reuse={total_before_reuse}, free before reuse={free_before_reuse}, after reuse={total_after_reuse}"
+            total_after_reuse <= total_before_reuse.saturating_add(16)
+                && in_use_after_reuse <= initial_in_use.saturating_add(16),
+            "replacement TTL payloads failed to reuse the initial allocation: \
+             initial={initial_page_count} (in use {initial_in_use}), before reuse={total_before_reuse} \
+             (free {free_before_reuse}), after reuse={total_after_reuse} (in use {in_use_after_reuse})"
         );
     }
 
