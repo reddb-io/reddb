@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn runtime_with_rows() -> RedDBRuntime {
@@ -138,6 +138,115 @@ fn sum_join_integers_preserves_values_beyond_float_and_signed_integer_ranges() {
         record.get("float_total"),
         Some(&Value::Integer(36_028_797_018_963_968))
     );
+}
+
+#[test]
+fn group_by_join_aggregates_orders_and_paginates_groups() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket, SUM(l.row_no + r.r_no) AS total, AVG(l.row_no) AS average, COUNT(*) AS pairs FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code WHERE l.row_no > 0 GROUP BY r_no ORDER BY total DESC, 1 DESC LIMIT 1 OFFSET 1")
+        .expect("grouping, then ordering and pagination");
+    assert_eq!(result.result.records.len(), 1);
+    let record = &result.result.records[0];
+    assert_eq!(record.get("bucket"), Some(&Value::Integer(10)));
+    assert_eq!(record.get("total"), Some(&Value::Integer(25)));
+    assert_eq!(record.get("average"), Some(&Value::Float(2.5)));
+    assert_eq!(record.get("pairs"), Some(&Value::Integer(2)));
+    assert!(runtime
+        .execute_query("SELECT l.row_no, COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no")
+        .expect_err("invalid ungrouped projection")
+        .to_string()
+        .contains("must appear in GROUP BY"));
+}
+
+#[test]
+fn group_by_outer_join_combines_null_keys_and_omits_empty_groups() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT COUNT(*) AS pairs FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no, l.join_code ORDER BY r.r_no DESC NULLS FIRST, l.join_code DESC NULLS LAST")
+        .expect("sort by unprojected keys, including NULL");
+    let actual: Vec<_> = result
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("pairs").cloned())
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            Some(Value::Integer(1)),
+            Some(Value::Integer(1)),
+            Some(Value::Integer(2)),
+            Some(Value::Integer(2)),
+        ]
+    );
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket, COUNT(*) AS pairs FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no ORDER BY bucket DESC NULLS FIRST")
+        .expect("all missing right keys form a single NULL group");
+    let records = &result.result.records;
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].get("bucket"), Some(&Value::Null));
+    assert_eq!(records[0].get("pairs"), Some(&Value::Integer(2)));
+    assert_eq!(records[1].get("bucket"), Some(&Value::Integer(20)));
+    assert_eq!(records[2].get("bucket"), Some(&Value::Integer(10)));
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code WHERE l.row_no < 0 GROUP BY r.r_no")
+        .expect("empty grouped input");
+    assert!(result.result.records.is_empty());
+    runtime
+        .execute_query("SET CONFIG stream.executor.max_materialized_rows = 1")
+        .expect("set group limit");
+    let error = runtime
+        .execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no")
+        .expect_err("second group exceeds the materialization limit");
+    assert!(matches!(
+        error,
+        RedDBError::MaterializationLimitExceeded {
+            executor: "aggregation",
+            limit: 1,
+            current: 2,
+        }
+    ));
+}
+
+#[test]
+fn group_by_join_authorizes_unprojected_group_columns() {
+    use reddb_server::auth::{
+        policies::Policy, store::PrincipalRef, AuthConfig, AuthStore, Role, UserId,
+    };
+    use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
+    use std::sync::Arc;
+
+    let runtime = runtime_with_rows();
+    let store = Arc::new(AuthStore::new(AuthConfig::default()));
+    store
+        .create_user("reader", "p", Role::Write)
+        .expect("reader");
+    let policy = Policy::from_json_str(r#"{
+        "id":"join-group-columns","version":1,"statements":[
+            {"effect":"allow","actions":["select"],"resources":["database:*","table:compat_l","table:compat_r"]},
+            {"effect":"deny","actions":["select"],"resources":["column:compat_r.r_no"]}
+        ]
+    }"#).expect("policy");
+    store.put_policy(policy).expect("store policy");
+    store
+        .attach_policy(
+            PrincipalRef::User(UserId::platform("reader")),
+            "join-group-columns",
+        )
+        .expect("attach policy");
+    runtime.set_auth_store(store);
+
+    set_current_auth_identity("reader".to_string(), Role::Write);
+    let allowed = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no");
+    let denied = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no");
+    clear_current_auth_identity();
+
+    assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
+    assert!(denied
+        .expect_err("protected grouping column")
+        .to_string()
+        .contains("column:compat_r.r_no"));
 }
 
 #[test]

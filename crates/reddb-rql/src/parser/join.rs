@@ -3,8 +3,8 @@
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
-    FieldRef, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection, QueryExpr, SelectItem,
-    TableQuery,
+    Expr, FieldRef, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection, QueryExpr,
+    SelectItem, TableQuery,
 };
 use crate::lexer::Token;
 use crate::sql_lowering::{filter_to_expr, projection_to_select_item};
@@ -174,7 +174,7 @@ impl<'a> Parser<'a> {
         // Parse ON condition
         self.expect(Token::On)?;
         let on = self.parse_graph_join_condition()?;
-        let (filter, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, order_by, limit, offset, return_items, return_) =
             self.parse_join_post_clauses()?;
         let graph_query = GraphQuery {
             alias,
@@ -190,6 +190,7 @@ impl<'a> Parser<'a> {
             join_type,
             on,
             filter,
+            group_by,
             order_by,
             limit,
             offset,
@@ -249,6 +250,7 @@ impl<'a> Parser<'a> {
             join_type,
             on,
             filter: None,
+            group_by: Vec::new(),
             order_by: Vec::new(),
             limit: None,
             offset: None,
@@ -260,7 +262,8 @@ impl<'a> Parser<'a> {
             return self.parse_join_query(expr);
         }
 
-        let (filter, order_by, limit, offset, _, return_) = self.parse_join_post_clauses()?;
+        let (filter, group_by, order_by, limit, offset, _, return_) =
+            self.parse_join_post_clauses()?;
         let return_ = normalize_table_join_return_projections(return_);
         let return_items = return_
             .iter()
@@ -268,6 +271,7 @@ impl<'a> Parser<'a> {
             .collect();
         if let QueryExpr::Join(join) = &mut expr {
             join.filter = filter;
+            join.group_by = group_by;
             join.order_by = order_by;
             join.limit = limit;
             join.offset = offset;
@@ -289,7 +293,7 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, order_by, limit, offset, return_items, return_) =
             self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
@@ -298,6 +302,7 @@ impl<'a> Parser<'a> {
             join_type,
             on,
             filter,
+            group_by,
             order_by,
             limit,
             offset,
@@ -318,7 +323,7 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, order_by, limit, offset, return_items, return_) =
             self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
@@ -327,6 +332,7 @@ impl<'a> Parser<'a> {
             join_type,
             on,
             filter,
+            group_by,
             order_by,
             limit,
             offset,
@@ -347,7 +353,7 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, order_by, limit, offset, return_items, return_) =
             self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
@@ -356,6 +362,7 @@ impl<'a> Parser<'a> {
             join_type,
             on,
             filter,
+            group_by,
             order_by,
             limit,
             offset,
@@ -369,6 +376,7 @@ impl<'a> Parser<'a> {
     ) -> Result<
         (
             Option<crate::ast::Filter>,
+            Vec<FieldRef>,
             Vec<crate::ast::OrderByClause>,
             Option<u64>,
             Option<u64>,
@@ -378,6 +386,7 @@ impl<'a> Parser<'a> {
         ParseError,
     > {
         let mut filter = None;
+        let mut group_by = Vec::new();
         let mut order_by = Vec::new();
         let mut limit = None;
         let mut offset = None;
@@ -387,6 +396,27 @@ impl<'a> Parser<'a> {
         loop {
             if self.consume(&Token::Where)? {
                 filter = Some(self.parse_filter()?);
+            } else if self.consume(&Token::Group)? {
+                self.expect(Token::By)?;
+                loop {
+                    match self.parse_expr()? {
+                        Expr::Column {
+                            field: field @ FieldRef::TableColumn { .. },
+                            ..
+                        } => {
+                            group_by.push(field);
+                        }
+                        _ => {
+                            return Err(ParseError::new(
+                                "GROUP BY on joins requires column references",
+                                self.position(),
+                            ))
+                        }
+                    }
+                    if !self.consume(&Token::Comma)? {
+                        break;
+                    }
+                }
             } else if self.consume(&Token::Order)? {
                 self.expect(Token::By)?;
                 order_by = self.parse_order_by_list()?;
@@ -405,7 +435,15 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok((filter, order_by, limit, offset, return_items, return_))
+        Ok((
+            filter,
+            group_by,
+            order_by,
+            limit,
+            offset,
+            return_items,
+            return_,
+        ))
     }
 
     fn parse_join_rhs_alias(&mut self) -> Result<Option<String>, ParseError> {

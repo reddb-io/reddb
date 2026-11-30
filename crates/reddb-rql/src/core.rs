@@ -1454,6 +1454,8 @@ pub struct JoinQuery {
     pub on: JoinCondition,
     /// Post-join filter condition
     pub filter: Option<Filter>,
+    /// Columns used to group the filtered join rows.
+    pub group_by: Vec<FieldRef>,
     /// Post-join ordering
     pub order_by: Vec<OrderByClause>,
     /// Post-join limit
@@ -1475,6 +1477,7 @@ impl JoinQuery {
             join_type: JoinType::Inner,
             on,
             filter: None,
+            group_by: Vec::new(),
             order_by: Vec::new(),
             limit: None,
             offset: None,

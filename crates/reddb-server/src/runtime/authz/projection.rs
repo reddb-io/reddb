@@ -153,7 +153,13 @@ impl RedDBRuntime {
         frame: &dyn super::super::statement_frame::ReadFrame,
     ) -> RedDBResult<()> {
         let mut by_table: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let projections = reddb_rql::sql_lowering::effective_join_projections(join);
+        let mut projections = reddb_rql::sql_lowering::effective_join_projections(join);
+        projections.extend(
+            join.group_by
+                .iter()
+                .cloned()
+                .map(|field| Projection::Field(field, None)),
+        );
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
         for (table, columns) in by_table {

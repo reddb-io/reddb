@@ -404,6 +404,7 @@ impl JoinQueryBuilder {
             join_type: self.join_type,
             on: self.on,
             filter: self.filter,
+            group_by: Vec::new(),
             order_by: self.order_by,
             limit: self.limit,
             offset: self.offset,

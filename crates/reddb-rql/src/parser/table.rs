@@ -468,7 +468,14 @@ impl<'a> Parser<'a> {
             let return_ = std::mem::take(&mut query.columns);
             let mut expr = self.parse_join_query(QueryExpr::Table(query))?;
             if let QueryExpr::Join(join) = &mut expr {
-                self.bind_select_order_by(&mut join.order_by, &return_items, true)?;
+                if join.group_by.is_empty() {
+                    self.bind_select_order_by(&mut join.order_by, &return_items, true)?;
+                } else if distinct {
+                    return Err(ParseError::new(
+                        "SELECT DISTINCT with GROUP BY on joins is unsupported",
+                        self.position(),
+                    ));
+                }
                 join.return_items = return_items;
                 join.return_ = return_;
             }
