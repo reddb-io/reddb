@@ -268,8 +268,11 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
     a: Value,
     b: Value,
 ) -> Result<Option<Value>, H::Error> {
+    if op == BinOp::IsNotDistinctFrom && (a.is_null() || b.is_null()) {
+        return Ok(Some(Value::Boolean(a.is_null() && b.is_null())));
+    }
     let comparison = match op {
-        BinOp::Eq => Some(CompareOp::Eq),
+        BinOp::Eq | BinOp::IsNotDistinctFrom => Some(CompareOp::Eq),
         BinOp::Ne => Some(CompareOp::Ne),
         BinOp::Lt => Some(CompareOp::Lt),
         BinOp::Le => Some(CompareOp::Le),

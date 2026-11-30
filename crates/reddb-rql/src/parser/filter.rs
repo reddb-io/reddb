@@ -104,33 +104,23 @@ impl<'a> Parser<'a> {
 
     /// Parse primary filter (comparison, parenthesized, etc.)
     fn parse_primary_filter(&mut self) -> Result<Filter, ParseError> {
+        let filter = self.parse_primary_filter_leaf()?;
+        if self.starts_is_not_distinct_from()? {
+            let left = crate::sql_lowering::filter_to_expr(&filter);
+            let expression = self.parse_is_predicate(left)?;
+            return Ok(crate::sql_lowering::expr_to_filter(&expression));
+        }
+        Ok(filter)
+    }
+
+    fn parse_primary_filter_leaf(&mut self) -> Result<Filter, ParseError> {
         let lhs = self.parse_filter_operand_expr()?;
         let lhs_field = expr_as_field_ref(&lhs);
 
-        // IS NULL / IS NOT NULL
-        if self.consume(&Token::Is)? {
-            let negated = self.consume(&Token::Not)?;
-            self.expect(Token::Null)?;
-            return Ok(if let Some(field) = lhs_field.clone() {
-                if negated {
-                    Filter::IsNotNull(field)
-                } else {
-                    Filter::IsNull(field)
-                }
-            } else {
-                Filter::CompareExpr {
-                    lhs: Expr::IsNull {
-                        operand: Box::new(lhs),
-                        negated,
-                        span: Span::synthetic(),
-                    },
-                    op: CompareOp::Eq,
-                    rhs: Expr::Literal {
-                        value: Value::Boolean(true),
-                        span: Span::synthetic(),
-                    },
-                }
-            });
+        if self.check(&Token::Is) {
+            return self
+                .parse_is_predicate(lhs)
+                .map(|expression| crate::sql_lowering::expr_to_filter(&expression));
         }
 
         // Infix `NOT IN` / `NOT LIKE`. A prefix `NOT` is consumed earlier at
@@ -339,7 +329,16 @@ impl<'a> Parser<'a> {
             self.peek(),
             Token::Eq | Token::Ne | Token::Lt | Token::Le | Token::Gt | Token::Ge
         );
-        if at_clause_boundary && expr_is_booleanish(&lhs) {
+        if (at_clause_boundary && expr_is_booleanish(&lhs))
+            || (!compared
+                && matches!(
+                    lhs,
+                    Expr::BinaryOp {
+                        op: BinOp::IsNotDistinctFrom,
+                        ..
+                    }
+                ))
+        {
             // Parentheses carry no meaning of their own: `(id = $1)` and
             // `(id = $1 OR id = $2)` lower to the typed form they have
             // without them, which index selection and DML targeting match.

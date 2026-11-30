@@ -2666,15 +2666,12 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
             }
 
         // ── DEFAULT: Full scan with LIMIT pushdown ──
-        // A calendar test runs above the source. LIMIT cannot truncate its input
-        // when a dense window or an older snapshot needs a scan.
-        let scan_cap = if effective_filter
-            .as_ref()
-            .is_some_and(|f| cron_filter_window(f, context.query).is_some())
-        {
-            None
-        } else {
+        // Fallback predicates run above the source, so a scan cap may
+        // only count raw rows for an unfiltered query.
+        let scan_cap = if effective_filter.is_none() {
             reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
+        } else {
+            None
         };
         scan_runtime_table_source_records_limited(db, context.query.table.as_str(), scan_cap)
     }

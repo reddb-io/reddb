@@ -15,6 +15,89 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn is_not_distinct_from_returns_a_boolean_for_nulls_and_values() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query(
+            "SELECT NULL IS NOT DISTINCT FROM NULL AS both_null,
+                    2 IS NOT DISTINCT FROM NULL AS right_null,
+                    NULL IS NOT DISTINCT FROM 2 AS left_null,
+                    2 IS NOT DISTINCT FROM 2.0 AS equal,
+                    9007199254740992::bigint IS NOT DISTINCT FROM 9007199254740993::bigint AS unequal,
+                    2 = 2 IS NOT DISTINCT FROM TRUE AS left_comparison,
+                    FALSE IS NOT DISTINCT FROM 2 = 3 AS right_comparison",
+        )
+        .expect("scalar null-safe comparisons");
+    let [record] = result.result.records.as_slice() else {
+        panic!("expected one scalar row");
+    };
+    for name in ["both_null", "equal", "left_comparison", "right_comparison"] {
+        assert_eq!(record.get(name), Some(&Value::Boolean(true)), "{name}");
+    }
+    for name in ["right_null", "left_null", "unequal"] {
+        assert_eq!(record.get(name), Some(&Value::Boolean(false)), "{name}");
+    }
+}
+
+#[test]
+fn is_not_distinct_from_filters_before_limit_and_binds_parameters() {
+    let runtime = runtime_with_rows();
+    for result in [
+        runtime.execute_query(
+            "SELECT row_no FROM compat_l
+             WHERE join_code IS NOT DISTINCT FROM NULL LIMIT 1",
+        ),
+        runtime.execute_query_with_params(
+            "SELECT row_no FROM compat_l WHERE join_code IS NOT DISTINCT FROM $1",
+            &[Value::Null],
+        ),
+        runtime.execute_query(
+            "SELECT row_no FROM compat_l
+             WHERE row_no = 3 IS NOT DISTINCT FROM TRUE",
+        ),
+    ] {
+        let result = result.expect("null-safe WHERE comparison");
+        let [row] = result.result.records.as_slice() else {
+            panic!("expected only the NULL join key");
+        };
+        assert_eq!(row.get("row_no"), Some(&Value::Integer(3)));
+    }
+}
+
+#[test]
+fn is_not_distinct_from_works_with_filtered_and_correlated_aggregates() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query(
+            "SELECT l.join_code AS code,
+                    COUNT(*) FILTER (WHERE l.join_code IS NOT DISTINCT FROM NULL) AS missing
+             FROM compat_l l GROUP BY l.join_code
+             HAVING EXISTS (SELECT 1 FROM compat_r r
+                 WHERE r.join_code IS NOT DISTINCT FROM l.join_code)
+             ORDER BY code",
+        )
+        .expect("null-safe correlated predicate");
+    let [with_code, no_code] = result.result.records.as_slice() else {
+        panic!("expected the non-null and NULL matches");
+    };
+    assert_eq!(with_code.get("code"), Some(&Value::Integer(7)));
+    assert_eq!(with_code.get("missing"), Some(&Value::Integer(0)));
+    assert_eq!(no_code.get("code"), Some(&Value::Null));
+    assert_eq!(no_code.get("missing"), Some(&Value::Integer(1)));
+
+    let result = runtime
+        .execute_query(
+            "SELECT COUNT(*) AS total FROM compat_l l CROSS JOIN compat_r r
+             WHERE l.join_code IS NOT DISTINCT FROM r.join_code",
+        )
+        .expect("null-safe comparison on joined rows");
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(5))
+    );
+}
+
+#[test]
 fn having_exists_binds_outer_aggregates_and_group_keys() {
     let runtime = runtime_with_rows();
     for sql in [

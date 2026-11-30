@@ -533,13 +533,17 @@ pub fn expr_to_filter(expr: &Expr) -> Filter {
                     }
                 })
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat => {
-                Filter::CompareExpr {
-                    lhs: expr.clone(),
-                    op: CompareOp::Eq,
-                    rhs: Expr::lit(Value::Boolean(true)),
-                }
-            }
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Concat
+            | BinOp::IsNotDistinctFrom => Filter::CompareExpr {
+                lhs: expr.clone(),
+                op: CompareOp::Eq,
+                rhs: Expr::lit(Value::Boolean(true)),
+            },
         },
         Expr::UnaryOp {
             op: UnaryOp::Not,
@@ -987,6 +991,7 @@ fn projection_binop_name(op: BinOp) -> &'static str {
         | BinOp::Le
         | BinOp::Gt
         | BinOp::Ge
+        | BinOp::IsNotDistinctFrom
         | BinOp::And
         | BinOp::Or => {
             unreachable!("boolean operators are lowered through Projection::Expression")
@@ -1130,6 +1135,7 @@ fn render_binop_label(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
         BinOp::And => "AND",
         BinOp::Or => "OR",
     }

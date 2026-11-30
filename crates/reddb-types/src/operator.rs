@@ -35,6 +35,7 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    IsNotDistinctFrom,
     // Logical
     And,
     Or,
@@ -47,6 +48,7 @@ impl BinOp {
         match self {
             BinOp::Or => 10,
             BinOp::And => 20,
+            BinOp::IsNotDistinctFrom => 28,
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 30,
             BinOp::Concat => 40,
             BinOp::Add | BinOp::Sub => 50,
