@@ -486,6 +486,7 @@ where
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
     let prepared_registry = PreparedRegistry::new();
+    let mut discard_until_sync = false;
 
     // Main query loop.
     loop {
@@ -494,6 +495,12 @@ where
             Err(PgWireError::Eof) => return Ok(()),
             Err(e) => return Err(e),
         };
+        // Keep the Parse error as the only response to this extended-query batch.
+        if discard_until_sync
+            && !matches!(&frame, FrontendMessage::Sync | FrontendMessage::Terminate)
+        {
+            continue;
+        }
 
         // PG sessions are serial, but every session competes for the same
         // runtime-wide engine budget as HTTP, gRPC and RedWire. Admission is
@@ -534,7 +541,7 @@ where
             FrontendMessage::Parse(msg) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_parse(
+                discard_until_sync = !handle_parse(
                     &mut response,
                     &runtime,
                     &prepared_registry,
@@ -598,6 +605,7 @@ where
                 continue;
             }
             FrontendMessage::Sync => {
+                discard_until_sync = false;
                 write_frame(
                     &mut stream,
                     &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
@@ -645,7 +653,7 @@ async fn handle_parse<S>(
     prepared: &mut HashMap<String, PgPreparedStatement>,
     portals: &HashMap<String, PgPortal>,
     msg: super::protocol::ParseMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -654,8 +662,13 @@ where
     let prepared_query = match prepared_registry.prepare(runtime, &sql) {
         Ok(prepared_query) => prepared_query,
         Err(err) => {
-            send_error(stream, "42601", &err.to_string()).await?;
-            return Ok(());
+            let message = err.to_string();
+            let code = match classify_sqlstate(&message) {
+                "42P10" => "42P10",
+                _ => "42601",
+            };
+            send_error(stream, code, &message).await?;
+            return Ok(false);
         }
     };
     let mut param_type_oids = msg.param_type_oids;
@@ -686,7 +699,8 @@ where
             portals,
         );
     }
-    write_frame(stream, &BackendMessage::ParseComplete).await
+    write_frame(stream, &BackendMessage::ParseComplete).await?;
+    Ok(true)
 }
 
 async fn handle_bind<S>(
@@ -1801,7 +1815,26 @@ where
 /// common psql / JDBC paths.
 fn classify_sqlstate(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("not found") || lower.contains("does not exist") {
+    let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
+    if detail == "division by zero" {
+        "22012" // division_by_zero
+    } else if detail == "arithmetic overflow in div" {
+        "22003" // numeric_value_out_of_range
+    } else if detail.starts_with("join aggregate column ") && detail.ends_with(" is ambiguous") {
+        "42702" // ambiguous_column
+    } else if detail.starts_with("join aggregate column ")
+        && detail.contains(" must appear in group by")
+    {
+        "42803" // grouping_error
+    } else if detail == "having requires a boolean expression" {
+        "42804" // datatype_mismatch
+    } else if detail.starts_with("join aggregate column ") && detail.ends_with(" does not exist") {
+        "42703" // undefined_column
+    } else if lower.contains("order by position ") && lower.contains(" is not in the select list") {
+        "42P10" // invalid_column_reference
+    } else if detail.starts_with("function ") && detail.ends_with(" does not exist") {
+        "42883" // undefined_function
+    } else if lower.contains("not found") || lower.contains("does not exist") {
         // 42P01 undefined_table; close enough for collection-not-found.
         "42P01"
     } else if lower.contains("parse") || lower.contains("expected") || lower.contains("syntax") {
@@ -2011,6 +2044,23 @@ mod tests {
 
         write_startup(&mut client_io).await;
         read_until_ready(&mut client_io).await;
+
+        write_frontend_frame(
+            &mut client_io,
+            b'P',
+            parse_body("", "SELECT 1 ORDER BY 2", &[]),
+        )
+        .await;
+        write_frontend_frame(&mut client_io, b'B', bind_body("", "", &[], &[], &[])).await;
+        write_frontend_frame(&mut client_io, b'D', describe_body(b'P', "")).await;
+        write_frontend_frame(&mut client_io, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client_io, b'S', Vec::new()).await;
+        let frames = read_until_ready(&mut client_io).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"EZ"
+        );
+        assert!(frames[0].1.windows(7).any(|field| field == b"C42P10\0"));
 
         write_frontend_frame(
             &mut client_io,

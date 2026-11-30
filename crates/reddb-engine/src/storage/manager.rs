@@ -984,22 +984,30 @@ impl SegmentManager {
 
         // Convert named HashMap → positional Vec (compact memory representation)
         // The schema (column order) is shared across all rows in the collection.
+        // A row with a field the schema does not name (a column added after the
+        // schema was fixed) stays named: its positional form would lose it.
         if let Some(first_row) = entities.first() {
             if let super::entity::EntityData::Row(ref row) = first_row.data {
                 if let Some(ref named) = row.named {
                     let schema = self.get_or_init_schema(named);
                     for entity in &mut entities {
                         if let super::entity::EntityData::Row(ref mut row) = entity.data {
-                            if let Some(named) = row.named.take() {
-                                let mut cols = Vec::with_capacity(schema.len());
-                                for col_name in schema.iter() {
-                                    cols.push(
-                                        named
-                                            .get(col_name)
-                                            .cloned()
-                                            .unwrap_or(reddb_types::Value::Null),
-                                    );
+                            let Some(named) = row.named.as_ref() else {
+                                continue;
+                            };
+                            let mut cols = Vec::with_capacity(schema.len());
+                            let mut named_in_schema = 0usize;
+                            for col_name in schema.iter() {
+                                match named.get(col_name) {
+                                    Some(value) => {
+                                        named_in_schema += 1;
+                                        cols.push(value.clone());
+                                    }
+                                    None => cols.push(reddb_types::Value::Null),
                                 }
+                            }
+                            if named_in_schema == named.len() {
+                                row.named = None;
                                 row.columns = cols;
                                 row.schema = Some(Arc::clone(&schema));
                             }

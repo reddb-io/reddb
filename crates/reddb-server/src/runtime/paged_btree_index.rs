@@ -333,6 +333,133 @@ fn successor(mut key: Vec<u8>) -> Option<Vec<u8>> {
     Some(key)
 }
 
+/// The bytes of the first `values` values of an ordered key, for the families
+/// an equality prefix or a range of [`Range::for_index`] admits. `None` for
+/// any other family, or a key shorter than those values.
+fn encoded_prefix_len(key: &[u8], values: usize) -> Option<usize> {
+    let mut at = 0;
+    for _ in 0..values {
+        let family = *key.get(at)?;
+        at += 1;
+        match family {
+            0 => {}
+            2..=4 => at += 8,
+            6 => loop {
+                let byte = *key.get(at)?;
+                at += 1;
+                if byte == 0 {
+                    // NUL is escaped as 0, 255; 0, 0 ends the text.
+                    match *key.get(at)? {
+                        0 => {
+                            at += 1;
+                            break;
+                        }
+                        255 => at += 1,
+                        _ => return None,
+                    }
+                }
+            },
+            _ => return None,
+        }
+    }
+    (at <= key.len()).then_some(at)
+}
+
+/// `range`, a range over one column, below `prefix`: the keys that begin
+/// with `prefix` and whose next value `range` admits. `has_suffix` when
+/// other columns follow that one in the key.
+fn bounds_below(
+    prefix: &[u8],
+    range: &Range,
+    has_suffix: bool,
+) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    let with_prefix = |key: &Vec<u8>| -> Option<Vec<u8>> {
+        if prefix.len() + key.len() > SECONDARY_KEY_BYTES_MAX {
+            return None;
+        }
+        let mut joined = prefix.to_vec();
+        joined.extend_from_slice(key);
+        Some(joined)
+    };
+    let lower = match &range.lower {
+        Included(key) => Included(with_prefix(key)?),
+        Excluded(key) => Excluded(with_prefix(key)?),
+        Unbounded if !prefix.is_empty() => Included(prefix.to_vec()),
+        Unbounded => Unbounded,
+    };
+    let upper = match &range.upper {
+        Included(key) if has_suffix => successor(with_prefix(key)?)
+            .map(Excluded)
+            .unwrap_or(Unbounded),
+        Included(key) => Included(with_prefix(key)?),
+        Excluded(key) => Excluded(with_prefix(key)?),
+        Unbounded => successor(prefix.to_vec())
+            .map(Excluded)
+            .unwrap_or(Unbounded),
+    };
+    Some((lower, upper))
+}
+
+fn as_slices(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    bound.as_ref().map(Vec::as_slice)
+}
+
+/// Visit the postings of `[lower, upper)` in key order: the published ones
+/// the overlay does not supersede, merged with the overlay's own, until
+/// `visit` returns false.
+fn for_each_merged_posting(
+    index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+    overlay: &OverlayBtree,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    mut visit: impl FnMut(&[u8], EntityId) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    let admits_a_key = match (lower, upper) {
+        (Included(low), Included(high)) => low <= high,
+        (Included(low) | Excluded(low), Included(high) | Excluded(high)) => low < high,
+        _ => true,
+    };
+    if !admits_a_key {
+        return Ok(());
+    }
+    let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
+    let mut cursor = index.ordered_range(lower, upper)?;
+    let mut physical = cursor.next_posting(&mut posting)?;
+    let mut live = overlay
+        .postings
+        .range::<[u8], _>((lower, upper))
+        .flat_map(|(key, entity_ids)| {
+            entity_ids
+                .iter()
+                .copied()
+                .map(move |entity_id| (key.as_slice(), entity_id))
+        })
+        .peekable();
+    loop {
+        let take_physical = match (physical, live.peek()) {
+            (Some((length, _)), Some((live_key, _))) => posting[..length] <= **live_key,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return Ok(()),
+        };
+        let go_on = if take_physical {
+            let (length, entity_id) = physical.expect("physical posting is present");
+            let key = posting[..length].to_vec();
+            physical = cursor.next_posting(&mut posting)?;
+            if overlay.touched.contains_key(&entity_id) {
+                continue;
+            }
+            visit(&key, entity_id)?
+        } else {
+            let (key, entity_id) = live.next().expect("live posting is present");
+            visit(key, entity_id)?
+        };
+        if !go_on {
+            return Ok(());
+        }
+    }
+}
+
 // A bounded, iterative AND walk. Unsupported predicates remain residual SQL
 // checks; never extract a candidate restriction from inside an OR.
 fn conjuncts(filter: &Filter) -> Option<Vec<&Filter>> {
@@ -387,9 +514,16 @@ fn exact_prefix_bound(column: &str, filter: &Filter) -> Option<(Vec<u8>, bool)> 
     }
 }
 
+/// The family of a range that admits every value but NULL (`IS NOT NULL`):
+/// no SQL comparison is involved, so the values of any family qualify.
+const ANY_NON_NULL_FAMILY: u8 = u8::MAX;
+
 impl Range {
     fn from_filter(filter: &Filter) -> Option<(&str, Self)> {
         let (field, lower, upper, family) = match filter {
+            // NULL encodes with the lowest family tag (0): every other value
+            // sorts after it.
+            Filter::IsNotNull(field) => (field, Included(vec![1]), Unbounded, ANY_NON_NULL_FAMILY),
             Filter::Between { field, low, high } => {
                 let low = encode_bound(low)?;
                 let high = encode_bound(high)?;
@@ -415,7 +549,7 @@ impl Range {
         };
         // Start with integral and text ranges. Other families keep the SQL scan
         // until their coercions (including floating signed zero) are qualified.
-        if !matches!(family, 2 | 3 | 4 | 6) {
+        if !matches!(family, 2 | 3 | 4 | 6 | ANY_NON_NULL_FAMILY) {
             return None;
         }
         let FieldRef::TableColumn { column, .. } = field else {
@@ -442,6 +576,13 @@ impl Range {
     /// nothing together, leave this range as it is: the complete filter is
     /// applied to every candidate either way.
     fn narrowed_by(mut self, other: Self) -> Self {
+        // A comparison already excludes NULL: it is the narrower range.
+        if self.families[0].family == ANY_NON_NULL_FAMILY {
+            return other;
+        }
+        if other.families[0].family == ANY_NON_NULL_FAMILY {
+            return self;
+        }
         if self.families[0].family != other.families[0].family {
             return self;
         }
@@ -524,33 +665,15 @@ impl Range {
         });
         if let Some(mut range) = trailing_range {
             let family = range.families[0].family;
-            families.push(ScopedFamily {
-                prefix: prefix.clone(),
-                family,
-            });
-            let with_prefix = |key: Vec<u8>| -> Option<Vec<u8>> {
-                if prefix.len() + key.len() > SECONDARY_KEY_BYTES_MAX {
-                    return None;
-                }
-                let mut joined = prefix.clone();
-                joined.extend_from_slice(&key);
-                Some(joined)
-            };
+            // Values of any family qualify for IS NOT NULL: nothing to scope.
+            if family != ANY_NON_NULL_FAMILY {
+                families.push(ScopedFamily {
+                    prefix: prefix.clone(),
+                    family,
+                });
+            }
             let has_suffix = exact_columns + 1 < columns.len();
-            range.lower = match range.lower {
-                Included(key) => Included(with_prefix(key)?),
-                Excluded(key) => Excluded(with_prefix(key)?),
-                Unbounded if !prefix.is_empty() => Included(prefix.clone()),
-                Unbounded => Unbounded,
-            };
-            range.upper = match range.upper {
-                Included(key) if has_suffix => successor(with_prefix(key)?)
-                    .map(Excluded)
-                    .unwrap_or(Unbounded),
-                Included(key) => Included(with_prefix(key)?),
-                Excluded(key) => Excluded(with_prefix(key)?),
-                Unbounded => successor(prefix).map(Excluded).unwrap_or(Unbounded),
-            };
+            (range.lower, range.upper) = bounds_below(&prefix, &range, has_suffix)?;
             range.families = families;
             range.matched_columns = exact_columns + 1;
             range.order_start = exact_columns;
@@ -713,6 +836,7 @@ impl RuntimeBtreeIndex {
         range: &Range,
         preserve_index_order: bool,
         not_selective: &std::cell::Cell<bool>,
+        distinct: Option<&DistinctWalk<'_>>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
         let inner = self
             .runtime
@@ -733,6 +857,7 @@ impl RuntimeBtreeIndex {
                 limit,
                 preserve_index_order,
                 not_selective,
+                distinct,
             ) {
                 Err(StoreError::ReadLimitExceeded { required_bytes, .. })
                     if limit < ceiling && required_bytes <= ceiling =>
@@ -744,6 +869,160 @@ impl RuntimeBtreeIndex {
         }
     }
 
+    /// The walk of [`DistinctWalk`] under the publication fence: for each
+    /// group of `range` the first rows that its inner window admits.
+    /// `None` when the index cannot vouch for a group it skipped or for a
+    /// posting it read, or when the walk outgrows a range read's bound.
+    #[allow(clippy::too_many_arguments)]
+    fn distinct_walk(
+        &self,
+        manager: &crate::storage::unified::SegmentManager,
+        index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+        overlay: &OverlayBtree,
+        range: &Range,
+        walk: &DistinctWalk<'_>,
+        read_bytes_max: usize,
+        ids_max: usize,
+        ids: &mut Vec<EntityId>,
+    ) -> Result<Option<()>, StoreError> {
+        // Each group sought and each row read count: a walk that visits more
+        // than a range read would admit is answered by the walk of the
+        // collection. The family probes of a group are seeks that find nothing.
+        let budget = (manager.count() / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let mut spent = 0usize;
+        let mut key = [0; SECONDARY_KEY_BYTES_MAX];
+        let mut groups = 0usize;
+        let mut seek = range.lower.clone();
+        let exhausted = loop {
+            if groups == walk.groups_max {
+                break false;
+            }
+            spent += 1;
+            let mut next = None;
+            for_each_merged_posting(
+                index,
+                overlay,
+                as_slices(&seek),
+                as_slices(&range.upper),
+                |posting, _| {
+                    next = Some(posting.to_vec());
+                    Ok(false)
+                },
+            )?;
+            if spent > budget {
+                return Ok(None);
+            }
+            let Some(next) = next else {
+                break true;
+            };
+            let Some(length) = encoded_prefix_len(&next, range.matched_columns) else {
+                return Ok(None);
+            };
+            let group = next[..length].to_vec();
+            let group_end = successor(group.clone());
+            let (lower, upper) = match walk.inner {
+                Some(inner) => {
+                    let family = inner.families[0].family;
+                    if family != ANY_NON_NULL_FAMILY {
+                        // SQL may coerce a value of another family into the
+                        // window: such a value under this group needs the walk.
+                        let mut family_start = group.clone();
+                        family_start.push(family);
+                        let mut family_end = group.clone();
+                        family_end.push(family + 1);
+                        let group_upper = group_end.clone().map(Excluded).unwrap_or(Unbounded);
+                        for (lower, upper) in [
+                            (Included(group.clone()), Excluded(family_start)),
+                            (Included(family_end), group_upper),
+                        ] {
+                            let mut other = false;
+                            for_each_merged_posting(
+                                index,
+                                overlay,
+                                as_slices(&lower),
+                                as_slices(&upper),
+                                |_, _| {
+                                    other = true;
+                                    Ok(false)
+                                },
+                            )?;
+                            if other {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    let Some(bounds) = bounds_below(&group, inner, walk.inner_has_suffix) else {
+                        return Ok(None);
+                    };
+                    bounds
+                }
+                None => (
+                    Included(group.clone()),
+                    group_end.clone().map(Excluded).unwrap_or(Unbounded),
+                ),
+            };
+            let before = ids.len();
+            let mut refused = false;
+            for_each_merged_posting(
+                index,
+                overlay,
+                as_slices(&lower),
+                as_slices(&upper),
+                |posting, entity_id| {
+                    spent += 1;
+                    if spent > budget {
+                        refused = true;
+                        return Ok(false);
+                    }
+                    let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
+                        // A posting without its row cannot vouch for its group.
+                        refused = true;
+                        return Ok(false);
+                    };
+                    let required_bytes =
+                        crate::storage::unified::memory_size::entity_bytes(&entity);
+                    if required_bytes > read_bytes_max {
+                        return Err(StoreError::ReadLimitExceeded {
+                            required_bytes,
+                            limit_bytes: read_bytes_max,
+                        });
+                    }
+                    // The row must still carry the key it is filed under: a retired
+                    // version or a stale posting leaves its group to the walk, as a
+                    // range read leaves its range.
+                    let current = self.projection.project(&entity, &mut key)?;
+                    if (matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0)
+                        || current.map(|length| &key[..length]) != Some(posting)
+                    {
+                        refused = true;
+                        return Ok(false);
+                    }
+                    if ids.len() == ids_max {
+                        return Err(StoreError::ReadLimitExceeded {
+                            required_bytes: read_bytes_max
+                                .saturating_add(std::mem::size_of::<EntityId>()),
+                            limit_bytes: read_bytes_max,
+                        });
+                    }
+                    ids.push(entity_id);
+                    Ok(ids.len() - before < DISTINCT_ROWS_PER_GROUP)
+                },
+            )?;
+            if refused {
+                return Ok(None);
+            }
+            if ids.len() > before {
+                groups += 1;
+            }
+            match group_end {
+                Some(end) => seek = Included(end),
+                None => break true,
+            }
+        };
+        walk.found.set(Some((groups, exhausted)));
+        Ok(Some(()))
+    }
+
     fn lookup_with_limit(
         &self,
         runtime: &RedDBRuntime,
@@ -751,6 +1030,7 @@ impl RuntimeBtreeIndex {
         limit: usize,
         preserve_index_order: bool,
         not_selective: &std::cell::Cell<bool>,
+        distinct: Option<&DistinctWalk<'_>>,
     ) -> Result<Option<HashCandidates>, StoreError> {
         let store = runtime.db().store();
         let manager = store
@@ -772,6 +1052,8 @@ impl RuntimeBtreeIndex {
         // candidate memory charged through result assembly and error paths.
         let _publication = match store.vault_publication_lock.try_lock() {
             Some(guard) => guard,
+            // A walk of groups reads a few rows per group, never the range.
+            None if distinct.is_some() => store.vault_publication_lock.lock(),
             None => {
                 // The normal plan already walks this range. Under contention skip
                 // the repeated selectivity probe, without opening any unfenced pages.
@@ -818,6 +1100,52 @@ impl RuntimeBtreeIndex {
                 }
             }
         }
+        if !overlay.scan_required.is_empty() {
+            return Ok(None);
+        }
+        for scope in &range.families {
+            let mut family_start = scope.prefix.clone();
+            family_start.push(scope.family);
+            let mut family_end = scope.prefix.clone();
+            family_end.push(scope.family + 1);
+            if overlay
+                .postings
+                .range((Included(scope.prefix.clone()), Excluded(family_start)))
+                .next()
+                .is_some()
+            {
+                return Ok(None);
+            }
+            let outside_family = match successor(scope.prefix.clone()) {
+                Some(prefix_end) => overlay
+                    .postings
+                    .range((Included(family_end), Excluded(prefix_end)))
+                    .next()
+                    .is_some(),
+                None => overlay
+                    .postings
+                    .range((Included(family_end), Unbounded))
+                    .next()
+                    .is_some(),
+            };
+            if outside_family {
+                return Ok(None);
+            }
+        }
+
+        if let Some(walk) = distinct {
+            let found = self.distinct_walk(
+                &manager,
+                &index,
+                &overlay,
+                range,
+                walk,
+                read_bytes_max,
+                ids_max,
+                &mut ids,
+            )?;
+            return Ok(found.map(|()| HashCandidates::owned(ids, Box::new(output))));
+        }
         let needs_scan = std::cell::Cell::new(false);
         let mut accept = |entity: &UnifiedEntity| -> Result<(), StoreError> {
             let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
@@ -858,38 +1186,6 @@ impl RuntimeBtreeIndex {
             }
             Ok(())
         };
-        if !overlay.scan_required.is_empty() {
-            return Ok(None);
-        }
-        for scope in &range.families {
-            let mut family_start = scope.prefix.clone();
-            family_start.push(scope.family);
-            let mut family_end = scope.prefix.clone();
-            family_end.push(scope.family + 1);
-            if overlay
-                .postings
-                .range((Included(scope.prefix.clone()), Excluded(family_start)))
-                .next()
-                .is_some()
-            {
-                return Ok(None);
-            }
-            let outside_family = match successor(scope.prefix.clone()) {
-                Some(prefix_end) => overlay
-                    .postings
-                    .range((Included(family_end), Excluded(prefix_end)))
-                    .next()
-                    .is_some(),
-                None => overlay
-                    .postings
-                    .range((Included(family_end), Unbounded))
-                    .next()
-                    .is_some(),
-            };
-            if outside_family {
-                return Ok(None);
-            }
-        }
 
         let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
         // Every candidate costs a separate verified read of its row, far more
@@ -976,6 +1272,32 @@ impl RuntimeBtreeIndex {
         }
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
     }
+}
+
+/// Rows read from each group by a walk of groups: one vouches for the group,
+/// the second spares the walk of the collection when the first is a version
+/// this statement does not see.
+const DISTINCT_ROWS_PER_GROUP: usize = 2;
+
+/// A walk of the distinct values of a range's last column, its group: from
+/// each group the first rows that `inner`, a range over the next column,
+/// admits, until `groups_max` groups have rows.
+struct DistinctWalk<'a> {
+    inner: Option<&'a Range>,
+    inner_has_suffix: bool,
+    groups_max: usize,
+    /// The groups with rows, and whether the range holds no group after them.
+    found: std::cell::Cell<Option<(usize, bool)>>,
+}
+
+/// Rows of the first groups of a [`IndexStore::paged_btree_distinct_groups`]
+/// walk, in index order.
+pub(crate) struct DistinctGroups {
+    pub(crate) ids: HashCandidates,
+    /// Groups with rows among `ids`.
+    pub(crate) groups: usize,
+    /// No other group of the range follows them.
+    pub(crate) exhausted: bool,
 }
 
 pub(super) struct BtreeCheckpoint(Vec<(Arc<RuntimeBtreeIndex>, u64)>);
@@ -1108,13 +1430,84 @@ impl IndexStore {
         // Release descriptor guards before admission samples memory pools.
         for (provider, range) in self.paged_btree_choices(collection, filter) {
             let not_selective = std::cell::Cell::new(false);
-            match provider.lookup(&range, false, &not_selective)? {
+            match provider.lookup(&range, false, &not_selective, None)? {
                 Some(candidates) => return Ok(Some(candidates)),
                 None if not_selective.get() => {}
                 None => break,
             }
         }
         Ok(None)
+    }
+
+    /// The first `groups_max` distinct values of `column` among the rows
+    /// `filter` admits, in index order, with up to [`DISTINCT_ROWS_PER_GROUP`]
+    /// rows filed under each. `column` must be the column a composite index
+    /// bounds by range after an equality prefix: those values are then the
+    /// groups of `GROUP BY column` in ascending order, no NULL among them.
+    /// Each row is still to be checked against the complete filter and
+    /// resolved for visibility; a group none of whose rows passes leaves the
+    /// statement to the walk.
+    pub(crate) fn paged_btree_distinct_groups(
+        &self,
+        collection: &str,
+        filter: &Filter,
+        column: &str,
+        groups_max: usize,
+    ) -> crate::RedDBResult<Option<DistinctGroups>> {
+        if self.paged_btrees.read().is_empty() || groups_max == 0 {
+            return Ok(None);
+        }
+        let Some(leaves) = conjuncts(filter) else {
+            return Ok(None);
+        };
+        let column_range = |column: &str| {
+            leaves
+                .iter()
+                .filter_map(|filter| {
+                    let (candidate, range) = Range::from_filter(filter)?;
+                    (candidate == column).then_some(range)
+                })
+                .reduce(Range::narrowed_by)
+        };
+        // A comparison keeps NULL and the values of other families out of
+        // the groups; IS NOT NULL alone admits every family.
+        if column_range(column).is_none_or(|range| range.families[0].family == ANY_NON_NULL_FAMILY)
+        {
+            return Ok(None);
+        }
+        let mut walks = Vec::new();
+        for (provider, range) in self.paged_btree_choices(collection, filter) {
+            let columns = &provider.projection.columns;
+            if !range.range_column || columns[range.matched_columns - 1] != column {
+                continue;
+            }
+            let inner = columns
+                .get(range.matched_columns)
+                .and_then(|next| column_range(next));
+            let inner_has_suffix = range.matched_columns + 1 < columns.len();
+            walks.push((provider, range, inner, inner_has_suffix));
+        }
+        // An index whose next column the filter bounds finds each group's
+        // rows where the filter wants them.
+        walks.sort_by_key(|(_, _, inner, _)| inner.is_none());
+        let Some((provider, range, inner, inner_has_suffix)) = walks.into_iter().next() else {
+            return Ok(None);
+        };
+        let walk = DistinctWalk {
+            inner: inner.as_ref(),
+            inner_has_suffix,
+            groups_max,
+            found: std::cell::Cell::new(None),
+        };
+        let not_selective = std::cell::Cell::new(false);
+        let Some(ids) = provider.lookup(&range, true, &not_selective, Some(&walk))? else {
+            return Ok(None);
+        };
+        Ok(walk.found.get().map(|(groups, exhausted)| DistinctGroups {
+            ids,
+            groups,
+            exhausted,
+        }))
     }
 
     pub(crate) fn paged_btree_lookup_for_query(
@@ -1129,7 +1522,7 @@ impl IndexStore {
         for (provider, range) in self.paged_btree_choices(collection, filter) {
             let ordered = provider.supports_order(&range, order_by);
             let not_selective = std::cell::Cell::new(false);
-            match provider.lookup(&range, ordered, &not_selective)? {
+            match provider.lookup(&range, ordered, &not_selective, None)? {
                 Some(candidates) => return Ok((Some(candidates), ordered)),
                 None if not_selective.get() => {}
                 None => break,
@@ -2267,6 +2660,81 @@ mod tests {
             Value::Null,
             Value::text("2026-11-06T00:00:00Z"),
         ])));
+    }
+
+    #[test]
+    fn is_not_null_bounds_the_column_after_an_equal_prefix() {
+        use reddb_rql::ast::{CompareOp, FieldRef, Filter};
+
+        let field = |column: &str| FieldRef::column("allocations", column);
+        let equality = |column: &str, value: Value| Filter::Compare {
+            field: field(column),
+            op: CompareOp::Eq,
+            value,
+        };
+        // environment = 'stg' AND park_id = 'p1' AND completed_at IS NULL
+        // AND streamed_at IS NOT NULL
+        let filter = Filter::And(
+            Box::new(equality("environment", Value::text("stg"))),
+            Box::new(Filter::And(
+                Box::new(equality("park_id", Value::text("p1"))),
+                Box::new(Filter::And(
+                    Box::new(Filter::IsNull(field("completed_at"))),
+                    Box::new(Filter::IsNotNull(field("streamed_at"))),
+                )),
+            )),
+        );
+        let columns = [
+            "environment".to_string(),
+            "park_id".to_string(),
+            "completed_at".to_string(),
+            "streamed_at".to_string(),
+            "window_start".to_string(),
+        ];
+        let range = Range::for_index(&columns, &filter).expect("prefix and IS NOT NULL");
+        assert_eq!(range.matched_columns, 4);
+        let key = |values: &[Value]| {
+            values
+                .iter()
+                .flat_map(|value| encode_bound(value).expect("ordered value"))
+                .collect::<Vec<_>>()
+        };
+        let streamed = |streamed_at: Value| {
+            key(&[
+                Value::text("stg"),
+                Value::text("p1"),
+                Value::Null,
+                streamed_at,
+                Value::text("2026-11-29T00:00:00Z"),
+            ])
+        };
+        assert!(range.contains(&streamed(Value::text("2026-11-29T00:05:00Z"))));
+        assert!(range.contains(&streamed(Value::Integer(5))));
+        assert!(!range.contains(&streamed(Value::Null)));
+        assert!(!range.contains(&key(&[
+            Value::text("stg"),
+            Value::text("p1"),
+            Value::text("2026-11-29T00:06:00Z"),
+            Value::text("2026-11-29T00:05:00Z"),
+        ])));
+        assert!(!range.contains(&key(&[
+            Value::text("stg"),
+            Value::text("p2"),
+            Value::Null,
+            Value::text("2026-11-29T00:05:00Z"),
+        ])));
+        // Combined with a comparison on the same column, the comparison bounds it.
+        let bounded = Filter::And(
+            Box::new(filter.clone()),
+            Box::new(Filter::Compare {
+                field: field("streamed_at"),
+                op: CompareOp::Lt,
+                value: Value::text("2026-11-29T00:01:00Z"),
+            }),
+        );
+        let range = Range::for_index(&columns, &bounded).expect("prefix and both");
+        assert!(range.contains(&streamed(Value::text("2026-11-29T00:00:30Z"))));
+        assert!(!range.contains(&streamed(Value::text("2026-11-29T00:05:00Z"))));
     }
 
     #[test]

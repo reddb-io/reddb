@@ -10,8 +10,26 @@
 //! [`execute_runtime_join_query`].
 
 use super::super::*;
+use super::aggregate::NativeAggregateHost;
 use super::*;
-use reddb_rql::sql_lowering::{effective_join_filter, effective_join_projections};
+use crate::runtime::record_search::{JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS};
+use reddb_engine::query::evaluator::{EvalError, Row};
+use reddb_engine::query::labels::projection_name;
+use reddb_engine::query::parameters::visit_expr;
+use reddb_engine::query::runtime::aggregation::{
+    aggregate_projection_result_with_host, aggregate_value_to_f64, base_function_name,
+    build_aggregate_group_key, CompiledAggPlan, ProjSlot, SlottedAggState,
+};
+use reddb_rql::ast::{BinOp, UnaryOp};
+use reddb_rql::sql_lowering::{
+    case_condition_projection, effective_join_filter, effective_join_projections,
+    projection_to_expr, select_item_to_projection,
+};
+use std::cell::Cell;
+
+#[path = "join_having.rs"]
+mod having;
+use having::JoinHaving;
 
 pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
@@ -33,6 +51,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    validate_projection_functions(&query.return_items)?;
     let db = &runtime.inner.db;
     let plan = CanonicalPlanner::new(db).build(&QueryExpr::Join(query.clone()));
     execute_runtime_canonical_join_node(runtime, &plan.root, query)
@@ -64,6 +83,13 @@ pub(crate) fn execute_runtime_canonical_join_node(
                 });
             }
             Ok(records)
+        }
+        "join_aggregate" => {
+            let projections = effective_join_projections(query);
+            let arguments = join_aggregate_arguments(query, &projections)?;
+            let output = JoinGroupOutput::compile(query, &projections)?;
+            let records = execute_runtime_canonical_join_child(runtime, node, query)?;
+            aggregate_join_records(db, query, &projections, &arguments, &output, &records)
         }
         "sort" | "document_sort" | "entity_sort" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
@@ -131,6 +157,707 @@ pub(crate) fn execute_runtime_canonical_join_node(
     }
 }
 
+fn join_aggregate_arguments(
+    query: &JoinQuery,
+    projections: &[Projection],
+) -> RedDBResult<Vec<Option<Expr>>> {
+    let mut items = query
+        .return_items
+        .iter()
+        .filter(|item| select_item_to_projection(item).is_some());
+    projections
+        .iter()
+        .map(|projection| {
+            let item = items.next();
+            if !query.group_by.is_empty()
+                && matches!(
+                    projection,
+                    Projection::Field(FieldRef::TableColumn { .. }, _)
+                )
+            {
+                return Ok(None);
+            }
+            let expression = match item {
+                Some(SelectItem::Expr {
+                    expr: Expr::FunctionCall { args, .. },
+                    ..
+                }) => args.first(),
+                _ => None,
+            };
+            join_aggregate_argument(projection, expression)
+        })
+        .collect()
+}
+
+fn join_aggregate_argument(
+    projection: &Projection,
+    expression: Option<&Expr>,
+) -> RedDBResult<Option<Expr>> {
+    if let Projection::Function(name, args) = projection {
+        match (base_function_name(name), args.as_slice()) {
+            ("COUNT", [Projection::All]) => return Ok(None),
+            ("SUM" | "AVG", [argument]) => {
+                let expression = expression
+                    .cloned()
+                    .or_else(|| projection_to_expr(argument).map(|(expr, _)| expr));
+                if let Some(expression) = expression.and_then(join_arithmetic_expression) {
+                    return Ok(Some(expression));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(RedDBError::Query(
+        "join aggregates support grouping columns, COUNT(*) and SUM or AVG of a numeric expression"
+            .into(),
+    ))
+}
+
+fn join_arithmetic_expression(expression: Expr) -> Option<Expr> {
+    match expression {
+        Expr::Literal { value, .. } => Some(Expr::lit(value)),
+        Expr::Column { field, .. } if matches!(&field, FieldRef::TableColumn { column, .. } if column != "*") => {
+            Some(Expr::col(field))
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => Some(Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand: Box::new(join_arithmetic_expression(*operand)?),
+            span: reddb_rql::ast::Span::synthetic(),
+        }),
+        Expr::BinaryOp { op, lhs, rhs, .. }
+            if matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+            ) =>
+        {
+            Some(Expr::binop(
+                op,
+                join_arithmetic_expression(*lhs)?,
+                join_arithmetic_expression(*rhs)?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn join_aggregate_fields(
+    arguments: &[Option<Expr>],
+    group_by: &[FieldRef],
+    output: &JoinGroupOutput<'_>,
+) -> HashMap<FieldRef, usize> {
+    let mut fields = HashMap::new();
+    for field in group_by
+        .iter()
+        .chain(output.column_references().map(|column| column.field))
+    {
+        let next = fields.len();
+        fields.entry(field.clone()).or_insert(next);
+    }
+    for argument in output.arguments(arguments).flatten() {
+        visit_expr(argument, &mut |expr| {
+            if let Expr::Column { field, .. } = expr {
+                let next = fields.len();
+                fields.entry(field.clone()).or_insert(next);
+            }
+        });
+    }
+    fields
+}
+
+struct JoinGroupColumn<'a> {
+    field: &'a FieldRef,
+    index: usize,
+}
+
+enum JoinGroupOrder<'a> {
+    Key(JoinGroupColumn<'a>),
+    Projection(usize),
+}
+
+struct JoinGroupOutput<'a> {
+    keys: Vec<Option<JoinGroupColumn<'a>>>,
+    order: Vec<JoinGroupOrder<'a>>,
+    having: Option<JoinHaving<'a>>,
+}
+
+impl<'a> JoinGroupOutput<'a> {
+    fn compile(query: &'a JoinQuery, projections: &'a [Projection]) -> RedDBResult<Self> {
+        let mut output = Self {
+            keys: Vec::new(),
+            order: Vec::new(),
+            having: None,
+        };
+        if query.group_by.is_empty() {
+            if query.having.is_some() {
+                return Err(RedDBError::Query(
+                    "HAVING on joins requires GROUP BY".into(),
+                ));
+            }
+            return Ok(output);
+        }
+        if !matches!(query.left.as_ref(), QueryExpr::Table(_))
+            || !matches!(query.right.as_ref(), QueryExpr::Table(_))
+        {
+            return Err(RedDBError::Query(
+                "GROUP BY on joins requires two table inputs".into(),
+            ));
+        }
+
+        let group_column = |field: &'a FieldRef| {
+            query
+                .group_by
+                .iter()
+                .position(|key| key == field)
+                .or_else(|| {
+                    let FieldRef::TableColumn { table, column } = field else {
+                        return None;
+                    };
+                    query.group_by.iter().position(|key| {
+                        matches!(key, FieldRef::TableColumn { table: key_table, column: key_column }
+                        if column == key_column && (table.is_empty() || key_table.is_empty()))
+                    })
+                })
+                .map(|index| JoinGroupColumn { field, index })
+                .ok_or_else(|| {
+                    let label = reddb_engine::query::labels::field_ref_name(field);
+                    RedDBError::Query(format!(
+                        "join aggregate column {label} must appear in GROUP BY or be an aggregate"
+                    ))
+                })
+        };
+        let labels: Vec<_> = projections.iter().map(projection_name).collect();
+        if let Some(having) = &query.having {
+            output.having = Some(JoinHaving::compile(
+                having,
+                &group_column,
+                projections.len(),
+            )?);
+        }
+        for projection in projections {
+            let key = match projection {
+                Projection::Field(field, _) => Some(group_column(field)?),
+                _ => None,
+            };
+            output.keys.push(key);
+        }
+        for clause in &query.order_by {
+            let ordinal = |position: i64| {
+                usize::try_from(position)
+                    .ok()
+                    .and_then(|position| position.checked_sub(1))
+                    .filter(|index| *index < projections.len())
+                    .map(JoinGroupOrder::Projection)
+                    .ok_or_else(|| {
+                        RedDBError::Query(format!(
+                            "ORDER BY position {position} is not in the select list"
+                        ))
+                    })
+            };
+            let key = match &clause.expr {
+                Some(Expr::Literal {
+                    value: Value::Integer(position),
+                    ..
+                }) => ordinal(*position)?,
+                Some(Expr::UnaryOp {
+                    op: UnaryOp::Neg,
+                    operand,
+                    ..
+                }) if matches!(
+                    operand.as_ref(),
+                    Expr::Literal {
+                        value: Value::Integer(_),
+                        ..
+                    }
+                ) =>
+                {
+                    let Expr::Literal {
+                        value: Value::Integer(position),
+                        ..
+                    } = operand.as_ref()
+                    else {
+                        unreachable!("matched a negative ORDER BY position");
+                    };
+                    ordinal(position.saturating_neg())?
+                }
+                None => {
+                    let mut matches = labels.iter().enumerate().filter(|(_, label)| {
+                        matches!(&clause.field, FieldRef::TableColumn { table, column }
+                            if table.is_empty() && column == *label)
+                    });
+                    if let Some((index, label)) = matches.next() {
+                        if matches.next().is_some() {
+                            return Err(RedDBError::Query(format!(
+                                "join aggregate column {label} is ambiguous"
+                            )));
+                        }
+                        JoinGroupOrder::Projection(index)
+                    } else {
+                        JoinGroupOrder::Key(group_column(&clause.field)?)
+                    }
+                }
+                _ => return Err(RedDBError::Query(
+                    "ORDER BY on grouped joins requires a group column, SELECT alias, or position"
+                        .into(),
+                )),
+            };
+            output.order.push(key);
+        }
+        Ok(output)
+    }
+
+    fn column_references(&self) -> impl Iterator<Item = &JoinGroupColumn<'a>> {
+        self.keys
+            .iter()
+            .flatten()
+            .chain(self.order.iter().filter_map(|order| match order {
+                JoinGroupOrder::Key(column) => Some(column),
+                JoinGroupOrder::Projection(_) => None,
+            }))
+            .chain(self.having.iter().flat_map(JoinHaving::group_columns))
+    }
+
+    fn arguments<'b>(
+        &'b self,
+        visible: &'b [Option<Expr>],
+    ) -> impl Iterator<Item = &'b Option<Expr>> {
+        visible
+            .iter()
+            .chain(self.having.iter().flat_map(|having| &having.arguments))
+    }
+}
+
+struct JoinAggregateRow<'a> {
+    fields: &'a HashMap<FieldRef, usize>,
+    inputs: [&'a [Value]; 2],
+    sensitive: Cell<bool>,
+}
+
+impl Row for JoinAggregateRow<'_> {
+    fn get(&self, field: &FieldRef) -> Option<Value> {
+        self.try_get(field).ok().flatten()
+    }
+
+    fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
+        let Some(index) = self.fields.get(field) else {
+            return Ok(None);
+        };
+        let value = self
+            .inputs
+            .iter()
+            .filter_map(|values| values.get(*index))
+            .find(|value| !value.is_null())
+            .cloned()
+            .unwrap_or(Value::Null);
+        if matches!(&value, Value::Secret(_)) {
+            self.sensitive.set(true);
+        }
+        super::super::execution_context::try_secret_query_input(value)
+            .map(|value| Some(value.unwrap_or(Value::Null)))
+            .map_err(|limit| EvalError::ReadLimitExceeded {
+                required_bytes: limit.required_bytes,
+                limit_bytes: limit.limit_bytes,
+            })
+    }
+}
+
+struct JoinAggregateGroup {
+    values: Vec<Value>,
+    sensitive_keys: Vec<bool>,
+    state: SlottedAggState,
+    sensitive: Vec<bool>,
+    integer_sums: Vec<Option<i128>>,
+}
+
+impl JoinAggregateGroup {
+    fn new(plan: &CompiledAggPlan, values: Vec<Value>, sensitive: &[bool]) -> Self {
+        Self {
+            sensitive_keys: vec![false; values.len()],
+            values,
+            state: SlottedAggState::new(plan),
+            sensitive: sensitive.to_vec(),
+            integer_sums: vec![Some(0); sensitive.len()],
+        }
+    }
+}
+
+fn join_integer_average(total: i128, count: u64) -> Value {
+    if count == 0 {
+        return Value::Null;
+    }
+    let leading_group = |mut number: u128| {
+        let mut weight = 0_i32;
+        while number >= 10_000 {
+            number /= 10_000;
+            weight += 1;
+        }
+        (weight, number)
+    };
+    let magnitude = total.unsigned_abs();
+    let count = u128::from(count);
+    let (sum_weight, sum_digit) = leading_group(magnitude);
+    let (count_weight, count_digit) = leading_group(count);
+    // PostgreSQL estimates the quotient's weight in groups of four digits
+    // and aims for at least 16 significant decimal digits.
+    let quotient_weight = sum_weight - count_weight - i32::from(sum_digit <= count_digit);
+    let scale = (16 - 4 * quotient_weight).max(0) as usize;
+
+    // Divide one decimal digit at a time so scaling the full i128 sum
+    // cannot overflow. The u64 divisor bounds the scale to 36 digits.
+    let mut whole = magnitude / count;
+    let mut remainder = magnitude % count;
+    let mut fraction = 0_u128;
+    for _ in 0..scale {
+        remainder *= 10;
+        fraction = fraction * 10 + remainder / count;
+        remainder %= count;
+    }
+    if remainder * 2 >= count {
+        fraction += 1;
+        if fraction == 10_u128.pow(scale as u32) {
+            whole += 1;
+            fraction = 0;
+        }
+    }
+    let sign = if total < 0 && (whole != 0 || fraction != 0) {
+        "-"
+    } else {
+        ""
+    };
+    if scale == 0 {
+        Value::DecimalText(format!("{sign}{whole}"))
+    } else {
+        Value::DecimalText(format!("{sign}{whole}.{fraction:0scale$}"))
+    }
+}
+
+fn aggregate_join_records(
+    db: &RedDB,
+    query: &JoinQuery,
+    projections: &[Projection],
+    arguments: &[Option<Expr>],
+    output: &JoinGroupOutput<'_>,
+    records: &[UnifiedRecord],
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    // Storage slots must distinguish typed operands such as 5 and 5.0.
+    let typed_projections: Vec<_> = projections
+        .iter()
+        .chain(output.having.iter().flat_map(|having| &having.aggregates))
+        .zip(output.arguments(arguments))
+        .map(|(projection, argument)| match (projection, argument) {
+            (Projection::Function(name, _), Some(argument)) => Projection::Function(
+                name.clone(),
+                vec![case_condition_projection(argument.clone())],
+            ),
+            _ => projection.clone(),
+        })
+        .collect();
+    let plan = CompiledAggPlan::compile(&typed_projections).ok_or_else(|| {
+        RedDBError::Query("join aggregate projections are too deeply nested".into())
+    })?;
+    let numeric_slots = plan
+        .proj_slots
+        .iter()
+        .filter(|slot| matches!(slot, ProjSlot::SumCount(_)))
+        .count();
+    let mut sensitive = vec![false; numeric_slots];
+    for (slot, argument) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
+        if let (ProjSlot::SumCount(index), Some(argument)) = (slot, argument) {
+            visit_expr(argument, &mut |expr| {
+                sensitive[*index] |= matches!(
+                    expr,
+                    Expr::Literal {
+                        value: Value::Secret(_),
+                        ..
+                    }
+                );
+            });
+        }
+    }
+    let fields = join_aggregate_fields(arguments, &query.group_by, output);
+    let grouped = !query.group_by.is_empty();
+    let mut scalar = JoinAggregateGroup::new(&plan, Vec::new(), &sensitive);
+    let mut groups = HashMap::new();
+    let group_limit = if grouped {
+        crate::runtime::materialization_limit::max_materialized_rows(db)?
+    } else {
+        usize::MAX
+    };
+    let inputs = if !grouped && numeric_slots == 0 {
+        scalar.state.count = records.len() as u64;
+        &[]
+    } else {
+        records
+    };
+    for record in inputs {
+        let inputs = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS].map(|key| {
+            match record.get(key) {
+                Some(Value::Array(values)) => values.as_slice(),
+                _ => &[],
+            }
+        });
+        let row = JoinAggregateRow {
+            fields: &fields,
+            inputs,
+            sensitive: Cell::new(false),
+        };
+        let group = if grouped {
+            let keys = query
+                .group_by
+                .iter()
+                .map(|field| {
+                    row.sensitive.set(false);
+                    row.try_get(field)
+                        .map(|value| (value.unwrap_or(Value::Null), row.sensitive.get()))
+                        .map_err(|error| RedDBError::Query(error.to_string()))
+                })
+                .collect::<RedDBResult<Vec<_>>>()?;
+            let (values, sensitivity): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+            let key = build_aggregate_group_key(&values);
+            let next = groups.len() + 1;
+            let group = match groups.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    crate::runtime::materialization_limit::check("aggregation", next, group_limit)?;
+                    entry.insert(JoinAggregateGroup::new(&plan, values, &sensitive))
+                }
+            };
+            for (sensitive, key_sensitive) in group.sensitive_keys.iter_mut().zip(sensitivity) {
+                *sensitive |= key_sensitive;
+            }
+            group
+        } else {
+            &mut scalar
+        };
+        group.state.count += 1;
+        for (slot, argument) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
+            let (ProjSlot::SumCount(index), Some(argument)) = (slot, argument) else {
+                continue;
+            };
+            row.sensitive.set(false);
+            let value =
+                super::super::expr_eval::evaluate_typed_expr_with_secret_literals(argument, &row);
+            group.sensitive[*index] |= row.sensitive.get();
+            let value = value.map_err(|error| {
+                RedDBError::Query(
+                    if group.sensitive[*index]
+                        && !matches!(error, EvalError::ReadLimitExceeded { .. })
+                    {
+                        "secret expression evaluation failed".into()
+                    } else {
+                        error.to_string()
+                    },
+                )
+            })?;
+            if let Some(total) = &mut group.integer_sums[*index] {
+                // A materialized Vec has at most isize::MAX inputs. Even
+                // the largest u64 addends fit in an i128 at that bound.
+                match value {
+                    Value::Integer(value) | Value::BigInt(value) => *total += i128::from(value),
+                    Value::UnsignedInteger(value) => *total += i128::from(value),
+                    _ if aggregate_value_to_f64(&value).is_some() => {
+                        group.integer_sums[*index] = None
+                    }
+                    _ => {}
+                }
+            }
+            group.state.accumulate(&NativeAggregateHost, slot, value);
+        }
+    }
+
+    let mut records = Vec::with_capacity(if grouped { groups.len() } else { 1 });
+    for group in groups.into_values().chain((!grouped).then_some(scalar)) {
+        let mut values = Vec::with_capacity(typed_projections.len());
+        for (position, typed) in typed_projections.iter().enumerate() {
+            let (value, sensitive) = if let Some(Some(key)) = output.keys.get(position) {
+                (
+                    group.values[key.index].clone(),
+                    group.sensitive_keys[key.index],
+                )
+            } else {
+                let (_, mut value) = aggregate_projection_result_with_host(
+                    &NativeAggregateHost,
+                    typed,
+                    &group.state,
+                    &plan,
+                )
+                .expect("validated join aggregate has a result slot");
+                let mut sensitive = false;
+                if let Projection::Function(name, args) = typed {
+                    if let Some(index) = plan.sum_count_slot(args) {
+                        if let Some(total) = group.integer_sums[index] {
+                            match base_function_name(name) {
+                                "SUM" if !value.is_null() => {
+                                    value = i64::try_from(total)
+                                        .map(Value::Integer)
+                                        .unwrap_or_else(|_| Value::DecimalText(total.to_string()))
+                                }
+                                "AVG" => {
+                                    value = join_integer_average(
+                                        total,
+                                        group.state.sum_agg_counts[index],
+                                    )
+                                }
+                                _ => {}
+                            }
+                        }
+                        sensitive = group.sensitive[index];
+                    }
+                }
+                (value, sensitive)
+            };
+            values.push((value, sensitive));
+        }
+        if let Some(having) = &output.having {
+            if !having.matches(&group, &values)? {
+                continue;
+            }
+        }
+        let mut record = UnifiedRecord::new();
+        for (projection, (value, sensitive)) in projections.iter().zip(&values) {
+            let output_value = if *sensitive {
+                super::super::execution_context::secret_query_output(value.clone())?
+            } else {
+                value.clone()
+            };
+            record.set(&projection_name(projection), output_value);
+        }
+        let sort_keys: Vec<_> = output
+            .order
+            .iter()
+            .map(|key| match key {
+                JoinGroupOrder::Key(column) => group.values[column.index].clone(),
+                JoinGroupOrder::Projection(index) => values[*index].0.clone(),
+            })
+            .collect();
+        records.push((record, sort_keys));
+    }
+    if !output.order.is_empty() {
+        records.sort_by(|(_, left), (_, right)| {
+            for ((left, right), clause) in left.iter().zip(right).zip(&query.order_by) {
+                let order = compare_runtime_optional_values(
+                    Some(left),
+                    Some(right),
+                    clause.nulls_first == clause.ascending,
+                );
+                if order != Ordering::Equal {
+                    return if clause.ascending {
+                        order
+                    } else {
+                        order.reverse()
+                    };
+                }
+            }
+            Ordering::Equal
+        });
+    }
+    Ok(records.into_iter().map(|(record, _)| record).collect())
+}
+
+fn attach_join_aggregate_columns(
+    fields: &HashMap<FieldRef, usize>,
+    group_by: &[FieldRef],
+    output: &JoinGroupOutput<'_>,
+    db: &RedDB,
+    mut inputs: [(&mut [UnifiedRecord], Option<&str>, Option<&str>); 2],
+) -> RedDBResult<()> {
+    let contracts = inputs
+        .each_ref()
+        .map(|(_, name, _)| name.and_then(|name| db.collection_contract_arc(name)));
+    let mut bound = [vec![None; fields.len()], vec![None; fields.len()]];
+    for (field, index) in fields {
+        let FieldRef::TableColumn { table, column } = field else {
+            unreachable!("join arithmetic binds table columns");
+        };
+        let has_column = |side: usize| {
+            contracts[side].as_ref().is_some_and(|contract| {
+                contract
+                    .declared_columns
+                    .iter()
+                    .any(|declared| declared.name == *column)
+            }) || inputs[side]
+                .0
+                .iter()
+                .any(|record| record.contains_column(column))
+        };
+        let matching = if table.is_empty() {
+            std::array::from_fn(has_column)
+        } else {
+            inputs
+                .each_ref()
+                .map(|(_, name, alias)| runtime_table_context_matches(table, *name, *alias))
+        };
+        let side = match matching {
+            [true, false] => 0,
+            [false, true] => 1,
+            [true, true] => {
+                return Err(RedDBError::Query(format!(
+                    "join aggregate column {column} is ambiguous"
+                )))
+            }
+            [false, false] => {
+                return Err(RedDBError::Query(format!(
+                    "join aggregate column {column} does not exist"
+                )))
+            }
+        };
+        if contracts[side]
+            .as_ref()
+            .is_some_and(|contract| !contract.declared_columns.is_empty())
+            && !has_column(side)
+        {
+            return Err(RedDBError::Query(format!(
+                "join aggregate column {column} does not exist"
+            )));
+        }
+        bound[side][*index] = Some(column.as_str());
+    }
+    for column in output.column_references() {
+        let projected = fields[column.field];
+        let grouped = fields[&group_by[column.index]];
+        if !bound
+            .iter()
+            .any(|side| side[projected].is_some() && side[projected] == side[grouped])
+        {
+            let label = reddb_engine::query::labels::field_ref_name(column.field);
+            return Err(RedDBError::Query(format!(
+                "join aggregate column {label} must appear in GROUP BY or be an aggregate"
+            )));
+        }
+    }
+    // Carry each source's inputs separately. An absent outer-join source
+    // contributes NULL even when the other source has a column of the same name.
+    let keys = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS];
+    for (side, (records, _, _)) in inputs.iter_mut().enumerate() {
+        let has_inputs = bound[side].iter().any(Option::is_some);
+        for record in records.iter_mut() {
+            if keys.iter().any(|key| record.contains_column(key)) {
+                return Err(RedDBError::Query(
+                    "join input uses a reserved aggregate column".into(),
+                ));
+            }
+            let values = if has_inputs {
+                bound[side]
+                    .iter()
+                    .map(|column| {
+                        column
+                            .and_then(|column| record.get(column))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            record.set(keys[side], Value::Array(values));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_runtime_canonical_join_base(
     runtime: &RedDBRuntime,
     node: &crate::storage::query::planner::CanonicalLogicalNode,
@@ -165,12 +892,32 @@ pub(crate) fn execute_runtime_canonical_join_base(
         }
     };
 
-    let left_records =
+    let mut left_records =
         execute_runtime_canonical_expr_node(runtime, &node.children[0], query.left.as_ref())?;
 
-    let right_records =
+    let mut right_records =
         execute_runtime_canonical_expr_node(runtime, &node.children[1], query.right.as_ref())?;
 
+    let projections = effective_join_projections(query);
+    if !query.group_by.is_empty()
+        || query.having.is_some()
+        || has_aggregate_projections(&projections)
+    {
+        let arguments = join_aggregate_arguments(query, &projections)?;
+        let output = JoinGroupOutput::compile(query, &projections)?;
+        if !query.group_by.is_empty() || arguments.iter().any(Option::is_some) {
+            attach_join_aggregate_columns(
+                &join_aggregate_fields(&arguments, &query.group_by, &output),
+                &query.group_by,
+                &output,
+                &runtime.inner.db,
+                [
+                    (&mut left_records, left_table_name, left_table_alias),
+                    (&mut right_records, right_table_name, right_table_alias),
+                ],
+            )?;
+        }
+    }
     // Auto-upgrade to hash join for large datasets
     let join_strategy = if matches!(join_strategy, CanonicalJoinStrategy::NestedLoop)
         && left_records.len() * right_records.len() > 10_000
@@ -372,14 +1119,23 @@ pub(crate) fn resolve_runtime_join_field(
 ) -> Option<Value> {
     match field {
         FieldRef::TableColumn { table, column } if !table.is_empty() => {
-            if let Some(value) = record.get(format!("{table}.{column}").as_str()) {
-                return Some(value.clone());
-            }
-
             let matches_left =
                 runtime_table_context_matches(table.as_str(), left_table_name, left_table_alias);
             let matches_right =
                 runtime_table_context_matches(table.as_str(), right_table_name, right_table_alias);
+            // Numeric aggregates carry source presence through null extension,
+            // so a qualified WHERE field cannot fall through to the other side.
+            let left_present = record.contains_column(JOIN_LEFT_AGGREGATE_INPUTS);
+            let right_present = record.contains_column(JOIN_RIGHT_AGGREGATE_INPUTS);
+            if (matches_left && right_present && !left_present)
+                || (matches_right && left_present && !right_present)
+            {
+                return None;
+            }
+            if let Some(value) = record.get(format!("{table}.{column}").as_str()) {
+                return Some(value.clone());
+            }
+
             if !(matches_left || matches_right) {
                 if left_table_name.is_none() && left_table_alias.is_none() {
                     if let Some(value) = record.get(column.as_str()) {

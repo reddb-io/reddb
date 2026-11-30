@@ -1218,6 +1218,9 @@ fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
         QueryExpr::Join(q) => {
             visit_query_expr(&q.left, visit);
             visit_query_expr(&q.right, visit);
+            if let Some(having) = &q.having {
+                visit_expr(having, visit);
+            }
             for item in &q.return_items {
                 if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
                     visit_expr(expr, visit);
@@ -1277,7 +1280,8 @@ fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
     }
 }
 
-fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, visit: &mut F) {
+/// Visit an expression and its children in the current query scope.
+pub fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, visit: &mut F) {
     visit(expr);
     match expr {
         Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => {}

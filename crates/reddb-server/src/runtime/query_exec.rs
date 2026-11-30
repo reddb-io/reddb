@@ -102,6 +102,7 @@ fn execute_runtime_table_query_materialized(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<UnifiedResult> {
+    validate_projection_functions(&query.select_items)?;
     let effective_projections = effective_table_projections(query);
     if let Some(index) = cron_occurrences::projection_index(query) {
         return cron_occurrences::execute(db, query, index_store, index, &effective_projections);
@@ -178,6 +179,7 @@ fn execute_runtime_table_query_materialized(
     // a `UnifiedRecord` as well — JSON callers still get the fast
     // pre-serialized blob, but non-HTTP callers see the row too.
     if effective_filter.is_some()
+        && !query.distinct
         && query.order_by.is_empty()
         && effective_group_by.is_empty()
         && effective_having.is_none()
@@ -228,8 +230,25 @@ fn execute_runtime_table_query_materialized(
         }
     }
 
+    // The table scan applies its own pagination. Feed DISTINCT the entire
+    // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
+    let unpaginated = if query.distinct
+        && query.limit != Some(0)
+        && (query.limit.is_some() || query.offset.is_some())
+    {
+        let mut unpaginated = query.clone();
+        unpaginated.limit = None;
+        unpaginated.offset = None;
+        Some(unpaginated)
+    } else {
+        None
+    };
     let _ = take_last_segment_scan_stats();
-    let mut records = table::execute_runtime_canonical_table_query_current(db, query, index_store)?;
+    let mut records = table::execute_runtime_canonical_table_query_current(
+        db,
+        unpaginated.as_ref().unwrap_or(query),
+        index_store,
+    )?;
     let segment_scan_stats = take_last_segment_scan_stats();
     // Issue #580 — DeclarativeRetention slice 1. Lazy-on-scan: drop
     // rows older than `now - retention_duration_ms` after the scan
@@ -249,13 +268,17 @@ fn execute_runtime_table_query_materialized(
     }
     let columns = projected_columns(&records, &effective_projections);
 
-    // `SELECT DISTINCT` — collapse duplicate projected rows (issue
-    // #1126). Runs after projection (so dedup keys off the projected
-    // columns) and before the caller's ORDER BY / LIMIT semantics would
-    // slice the set. First occurrence wins, so any upstream ordering the
-    // scan already applied survives.
     if query.distinct {
         dedup_distinct_records(&mut records, &columns);
+        if let Some(offset) = query.offset {
+            let offset = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(records.len());
+            records.drain(..offset);
+        }
+        if let Some(limit) = query.limit {
+            records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
     }
 
     Ok(UnifiedResult {
@@ -269,6 +292,59 @@ fn execute_runtime_table_query_materialized(
         },
         pre_serialized_json: None,
     })
+}
+
+fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
+    for item in items {
+        let SelectItem::Expr { expr, .. } = item else {
+            continue;
+        };
+        let mut unknown = None;
+        reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
+            if unknown.is_some() {
+                return;
+            }
+            if let Expr::FunctionCall { name, .. } = expr {
+                if !is_projection_function(name) {
+                    unknown = Some(name.to_ascii_lowercase());
+                }
+            }
+        });
+        if let Some(name) = unknown {
+            return Err(RedDBError::Query(format!("function {name} does not exist")));
+        }
+    }
+    Ok(())
+}
+
+fn is_projection_function(name: &str) -> bool {
+    if reddb_types::function_catalog::FUNCTION_CATALOG
+        .iter()
+        .any(|entry| entry.name.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+
+    let name = name.to_ascii_uppercase();
+    reddb_engine::query::runtime::aggregation::is_aggregate_function(&name)
+        // Legacy scalar dispatch and native contextual calls outside the signature catalog.
+        || matches!(
+            name.as_str(),
+            "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
+                | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
+                | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
+                | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
+                | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"
+                | "EMBED" | "ML_CLASSIFY" | "ML_PREDICT_PROBA"
+                | "SEMANTIC_CACHE_GET" | "SEMANTIC_CACHE_PUT"
+                | "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY"
+                | "LIST_HYPERTABLES" | "SHOW_HYPERTABLES" | "LIST_MODELS" | "SHOW_MODELS"
+                | "HYPERTABLE_PRUNE_CHUNKS" | "HYPERTABLE_DROP_CHUNKS_BEFORE"
+                | "HYPERTABLE_SWEEP_EXPIRED" | "HYPERTABLE_SHOW_CHUNKS"
+                | "HYPERTABLE_SWEEP_ALL_EXPIRED" | "HYPERTABLE_SET_TTL"
+                | "HYPERTABLE_GET_TTL" | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
+                | "MODEL_REGISTER" | "MODEL_DROP" | "RED.LCA"
+        )
 }
 
 /// Collapse duplicate rows for a `SELECT DISTINCT` projection (issue

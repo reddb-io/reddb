@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.43.13
+
+### Patch Changes
+
+- [#3029](https://github.com/reddb-io/reddb/pull/3029) [`5624e28`](https://github.com/reddb-io/reddb/commit/5624e28b924efd45aae5bd8c5f26f89c348ab34e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `SELECT c FROM t WHERE … GROUP BY c ORDER BY c LIMIT n` over a composite index whose columns are an equality prefix, `c` bounded by a comparison and then the column the rest of the filter bounds is answered by walking the index from group to group, reading a row or two of each, instead of walking the table. Each row is still checked against the complete filter; a group none of whose rows passes sends the statement back to the walk. `IS NOT NULL` now bounds a composite index after an equality prefix.
+
+## 1.43.12
+
+### Patch Changes
+
+- [#3028](https://github.com/reddb-io/reddb/pull/3028) [`617b19a`](https://github.com/reddb-io/reddb/commit/617b19a0c5ccd35cc34badfed008d9924a293909) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A multi-row INSERT into a table that gained a column through ALTER TABLE ADD COLUMN keeps that column's values; they were stored as NULL. A GROUP BY puts rows that lack a grouped column (such as rows written before the column was added) in the NULL group instead of leaving them out.
+
 ## 1.43.11
 
 ### Patch Changes
