@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.43.19
+
+### Patch Changes
+
+- [#3054](https://github.com/reddb-io/reddb/pull/3054) [`f896642`](https://github.com/reddb-io/reddb/commit/f896642905130f6c2460ce22fa8ec85cd3eb17fd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Range and IN reads through a paged BTREE index no longer wait for a checkpoint, and a checkpoint no longer waits for them: the postings and the overlay are read without the publication lock and checked against a generation the checkpoint bumps before it retires the overlay, and the candidate rows are read with no lock held. A range with no key between its bounds (`BETWEEN 5 AND 3`) answers no rows instead of panicking once a row of the table is resident.
+
 ## 1.43.18
 
 ### Patch Changes
