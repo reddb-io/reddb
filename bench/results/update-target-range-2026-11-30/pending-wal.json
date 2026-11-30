@@ -1,0 +1,18 @@
+{
+  "fixture_engine": "RedDB v1.43.10",
+  "fixture_rows": 256,
+  "secondary_btrees": 4,
+  "affected_rows": 4,
+  "sides": {
+    "baseline": {
+      "checkpointed_wal_bytes": 8,
+      "wal_bytes_after_process_kill": 1588,
+      "verified": "rows, sampled RID, and indexed lookups"
+    },
+    "candidate": {
+      "checkpointed_wal_bytes": 8,
+      "wal_bytes_after_process_kill": 1588,
+      "verified": "rows, sampled RID, and indexed lookups"
+    }
+  }
+}
