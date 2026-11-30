@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.43.13
+
+### Patch Changes
+
+- [#3029](https://github.com/reddb-io/reddb/pull/3029) [`5624e28`](https://github.com/reddb-io/reddb/commit/5624e28b924efd45aae5bd8c5f26f89c348ab34e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `SELECT c FROM t WHERE … GROUP BY c ORDER BY c LIMIT n` over a composite index whose columns are an equality prefix, `c` bounded by a comparison and then the column the rest of the filter bounds is answered by walking the index from group to group, reading a row or two of each, instead of walking the table. Each row is still checked against the complete filter; a group none of whose rows passes sends the statement back to the walk. `IS NOT NULL` now bounds a composite index after an equality prefix.
+
 ## 1.43.12
 
 ### Patch Changes
