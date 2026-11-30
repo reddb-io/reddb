@@ -1801,7 +1801,12 @@ where
 /// common psql / JDBC paths.
 fn classify_sqlstate(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("not found") || lower.contains("does not exist") {
+    let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
+    if lower.contains("order by position ") && lower.contains(" is not in the select list") {
+        "42P10" // invalid_column_reference
+    } else if detail.starts_with("function ") && detail.ends_with(" does not exist") {
+        "42883" // undefined_function
+    } else if lower.contains("not found") || lower.contains("does not exist") {
         // 42P01 undefined_table; close enough for collection-not-found.
         "42P01"
     } else if lower.contains("parse") || lower.contains("expected") || lower.contains("syntax") {

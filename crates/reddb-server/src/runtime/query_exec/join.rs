@@ -11,6 +11,8 @@
 
 use super::super::*;
 use super::*;
+use reddb_engine::query::labels::projection_name;
+use reddb_engine::query::runtime::aggregation::base_function_name;
 use reddb_rql::sql_lowering::{effective_join_filter, effective_join_projections};
 
 pub(crate) fn execute_runtime_join_query(
@@ -33,6 +35,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    validate_projection_functions(&query.return_items)?;
     let db = &runtime.inner.db;
     let plan = CanonicalPlanner::new(db).build(&QueryExpr::Join(query.clone()));
     execute_runtime_canonical_join_node(runtime, &plan.root, query)
@@ -64,6 +67,27 @@ pub(crate) fn execute_runtime_canonical_join_node(
                 });
             }
             Ok(records)
+        }
+        "join_aggregate" => {
+            let projections = effective_join_projections(query);
+            if !projections.iter().all(|projection| {
+                matches!(projection, Projection::Function(name, args)
+                    if base_function_name(name) == "COUNT"
+                        && matches!(args.as_slice(), [Projection::All]))
+            }) {
+                return Err(RedDBError::Query(
+                    "join aggregate projections currently support COUNT(*) only".into(),
+                ));
+            }
+            let records = execute_runtime_canonical_join_child(runtime, node, query)?;
+            let mut result = UnifiedRecord::new();
+            for projection in &projections {
+                result.set(
+                    &projection_name(projection),
+                    Value::Integer(records.len() as i64),
+                );
+            }
+            Ok(vec![result])
         }
         "sort" | "document_sort" | "entity_sort" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
