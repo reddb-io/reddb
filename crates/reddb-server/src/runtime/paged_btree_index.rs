@@ -831,6 +831,17 @@ impl RuntimeBtreeIndex {
     /// the only reason is that the range covers too much of the collection:
     /// another index may bound the same statement by a different column. Any
     /// other refusal means the statement needs the collection itself.
+    /// Rows of the collection, for the bound of a read through the index.
+    fn collection_rows(&self) -> Option<usize> {
+        let inner = self.runtime.upgrade()?;
+        let runtime = RedDBRuntime {
+            inner,
+            background_tasks: None,
+        };
+        let manager = runtime.db().store().get_collection(&self.collection)?;
+        Some(manager.count())
+    }
+
     fn lookup(
         &self,
         range: &Range,
@@ -1274,6 +1285,9 @@ impl RuntimeBtreeIndex {
     }
 }
 
+/// Values of an IN list read through an index one by one.
+const IN_LOOKUP_VALUES_MAX: usize = 64;
+
 /// Rows read from each group by a walk of groups: one vouches for the group,
 /// the second spares the walk of the collection when the first is a version
 /// this statement does not see.
@@ -1436,7 +1450,63 @@ impl IndexStore {
                 None => break,
             }
         }
-        Ok(None)
+        self.paged_btree_in_lookup(collection, filter)
+    }
+
+    /// `column IN (v, …)`, a conjunct of `filter`, as the union of the rows
+    /// an index names for each value: at most [`IN_LOOKUP_VALUES_MAX`]
+    /// values, and no more rows in all than one range read admits. `None`
+    /// when any value is not answered by an index. The complete filter is
+    /// still applied to every row.
+    fn paged_btree_in_lookup(
+        &self,
+        collection: &str,
+        filter: &Filter,
+    ) -> crate::RedDBResult<Option<HashCandidates>> {
+        let Some(leaves) = conjuncts(filter) else {
+            return Ok(None);
+        };
+        let Some((field, values)) = leaves.iter().find_map(|leaf| match leaf {
+            Filter::In {
+                field: field @ FieldRef::TableColumn { .. },
+                values,
+            } if !values.is_empty() && values.len() <= IN_LOOKUP_VALUES_MAX => {
+                Some((field, values))
+            }
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let Some(rows) = self
+            .paged_btrees
+            .read()
+            .values()
+            .find(|provider| provider.collection == collection)
+            .and_then(|provider| provider.collection_rows())
+        else {
+            return Ok(None);
+        };
+        let rows_max = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let mut ids = Vec::new();
+        let mut parts = Vec::with_capacity(values.len());
+        for value in values {
+            let equal = Filter::Compare {
+                field: field.clone(),
+                op: CompareOp::Eq,
+                value: value.clone(),
+            };
+            let Some(candidates) = self.paged_btree_lookup(collection, &equal)? else {
+                return Ok(None);
+            };
+            ids.extend_from_slice(&candidates);
+            if ids.len() > rows_max {
+                return Ok(None);
+            }
+            parts.push(candidates);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(HashCandidates::owned(ids, Box::new(parts))))
     }
 
     /// The first `groups_max` distinct values of `column` among the rows
@@ -1528,7 +1598,7 @@ impl IndexStore {
                 None => break,
             }
         }
-        Ok((None, false))
+        Ok((self.paged_btree_in_lookup(collection, filter)?, false))
     }
 }
 
@@ -1721,6 +1791,64 @@ mod tests {
                 other => panic!("unexpected id {other:?}"),
             })
             .collect()
+    }
+
+    /// `column IN (…)` and the targets of UPDATE and DELETE are found
+    /// through the paged BTREE indexes: the collection itself cannot be walked.
+    #[test]
+    fn in_lists_and_dml_targets_are_answered_by_paged_indexes() {
+        let (_directory, runtime, _options) = fixture();
+        deny_scan(&runtime);
+        let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
+        let mut found = ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE label IN ('key-03', 'key-07', 'missing')",
+        );
+        found.sort();
+        assert_eq!(found, vec![3, 7]);
+        assert_eq!(
+            affected(
+                "UPDATE ordered_rows SET payload = 'in' WHERE label IN ('key-03', 'key-07') \
+                 AND payload <> 'in'"
+            ),
+            2
+        );
+        assert_eq!(
+            affected("UPDATE ordered_rows SET payload = 'equal' WHERE label = 'key-05'"),
+            1
+        );
+        // Rows written after the published tree, in the overlay.
+        runtime
+            .execute_query(
+                "INSERT INTO ordered_rows (id, label, payload) VALUES (90, 'key-90', 'new')",
+            )
+            .expect("insert");
+        assert_eq!(
+            affected(
+                "UPDATE ordered_rows SET payload = 'later' WHERE label IN ('key-90', 'key-03')"
+            ),
+            2
+        );
+        let mut later = ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE label IN ('key-90', 'key-03') AND payload = 'later'",
+        );
+        later.sort();
+        assert_eq!(later, vec![3, 90]);
+        assert_eq!(
+            affected("DELETE FROM ordered_rows WHERE id IN (1, 2, 90)"),
+            3
+        );
+        assert!(ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE id IN (1, 2, 90)"
+        )
+        .is_empty());
+        assert_eq!(
+            ids(&runtime, "SELECT id FROM ordered_rows WHERE id IN (5, 6)").len(),
+            2,
+            "the untouched rows remain"
+        );
     }
 
     #[test]
