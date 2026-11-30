@@ -142,10 +142,12 @@ pub const OPERATOR_CATALOG: &[OperatorEntry] = &[
     infix("*", DataType::Integer, DataType::Integer, DataType::Integer),
     infix("*", DataType::Float, DataType::Float, DataType::Float),
     infix("*", DataType::BigInt, DataType::BigInt, DataType::BigInt),
-    // ── Arithmetic: / (always produces Float) ──
-    infix("/", DataType::Integer, DataType::Integer, DataType::Float),
+    // ── Arithmetic: / ──
+    infix("/", DataType::Integer, DataType::Integer, DataType::Integer),
+    infix("/", DataType::Integer, DataType::BigInt, DataType::BigInt),
+    infix("/", DataType::BigInt, DataType::Integer, DataType::BigInt),
+    infix("/", DataType::BigInt, DataType::BigInt, DataType::BigInt),
     infix("/", DataType::Float, DataType::Float, DataType::Float),
-    infix("/", DataType::BigInt, DataType::BigInt, DataType::Float),
     // ── Arithmetic: % (modulo) ──
     infix("%", DataType::Integer, DataType::Integer, DataType::Integer),
     infix("%", DataType::BigInt, DataType::BigInt, DataType::BigInt),

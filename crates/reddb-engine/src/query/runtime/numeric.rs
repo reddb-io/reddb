@@ -13,13 +13,16 @@ pub fn arith_binop(op: &str, a: Value, b: Value) -> Value {
         return value;
     }
 
+    if op == "DIV" {
+        if let Some(result) = super::super::evaluator::divide_signed_integers(&a, &b) {
+            return result.unwrap_or(Value::Null);
+        }
+    }
+
     let (lhs, rhs) = match (value_as_number(&a), value_as_number(&b)) {
         (Some(l), Some(r)) => (l, r),
         _ => return Value::Null,
     };
-    // Integer fast path when both operands are integers and the op
-    // doesn't force a float (division always floats for predictability
-    // — avoids surprising truncation).
     let force_float = matches!(op, "DIV") || lhs.is_float || rhs.is_float;
     let out = match op {
         "ADD" => lhs.as_f64() + rhs.as_f64(),

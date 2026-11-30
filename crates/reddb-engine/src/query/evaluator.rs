@@ -49,8 +49,8 @@
 //!   surfaces as [`EvalError::ArithmeticOverflow`] rather than wrap
 //!   or panic.
 //! - **Division.** Division by zero surfaces as
-//!   [`EvalError::DivisionByZero`]. Integer `/` always promotes to
-//!   `Float` per the operator catalog; integer `%` stays integer.
+//!   [`EvalError::DivisionByZero`]. Integer `/` truncates towards zero
+//!   and returns an integer, as does integer `%`.
 //! - **Implicit cast triggers.** When the operator catalog has no
 //!   exact-type overload, the spine returns the per-operand
 //!   coercions; this evaluator applies them via
@@ -508,9 +508,9 @@ fn arith_mul(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
 }
 
 fn arith_div(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalError> {
-    // Operator catalog promotes integer / integer to Float —
-    // mirror that here so behavior stays identical to the typer.
     match entry.return_type {
+        DataType::Integer | DataType::BigInt => divide_signed_integers(&l, &r)
+            .expect("integer division overload must have signed integer operands"),
         DataType::Float => {
             let denom = as_f64(&r);
             if denom == 0.0 {
@@ -524,6 +524,24 @@ fn arith_div(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
             rhs: other,
         }),
     }
+}
+
+pub(crate) fn divide_signed_integers(l: &Value, r: &Value) -> Option<Result<Value, EvalError>> {
+    let (numerator, denominator, result) = match (l, r) {
+        (Value::Integer(a), Value::Integer(b)) => (*a, *b, Value::Integer as fn(i64) -> Value),
+        (Value::BigInt(a), Value::Integer(b) | Value::BigInt(b))
+        | (Value::Integer(a), Value::BigInt(b)) => (*a, *b, Value::BigInt),
+        _ => return None,
+    };
+    if denominator == 0 {
+        return Some(Err(EvalError::DivisionByZero));
+    }
+    Some(
+        numerator
+            .checked_div(denominator)
+            .map(result)
+            .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Div }),
+    )
 }
 
 fn arith_mod(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalError> {
@@ -1506,10 +1524,38 @@ mod tests {
     }
 
     #[test]
-    fn integer_division_promotes_to_float() {
-        let expr = binop(BinOp::Div, lit(Value::Integer(7)), lit(Value::Integer(2)));
-        let v = evaluate(&expr, &empty_row()).unwrap();
-        assert_eq!(v, Value::Float(3.5));
+    fn integer_division_truncates_towards_zero() {
+        let cases = [
+            (Value::Integer(7), Value::Integer(2), Value::Integer(3)),
+            (Value::Integer(-7), Value::Integer(2), Value::Integer(-3)),
+            (Value::Integer(7), Value::BigInt(-2), Value::BigInt(-3)),
+            (
+                Value::BigInt(9_007_199_254_740_995),
+                Value::Integer(2),
+                Value::BigInt(4_503_599_627_370_497),
+            ),
+            (Value::BigInt(-7), Value::BigInt(-2), Value::BigInt(3)),
+            (Value::Integer(7), Value::Float(2.0), Value::Float(3.5)),
+            (Value::Float(7.0), Value::BigInt(2), Value::Float(3.5)),
+            (Value::Null, Value::Integer(0), Value::Null),
+        ];
+        for (lhs, rhs, expected) in cases {
+            let expr = binop(BinOp::Div, lit(lhs), lit(rhs));
+            assert_eq!(evaluate(&expr, &empty_row()), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn integer_division_overflow_is_eval_error() {
+        let expr = binop(
+            BinOp::Div,
+            lit(Value::BigInt(i64::MIN)),
+            lit(Value::Integer(-1)),
+        );
+        assert_eq!(
+            evaluate(&expr, &empty_row()),
+            Err(EvalError::ArithmeticOverflow { op: BinOp::Div })
+        );
     }
 
     #[test]

@@ -119,9 +119,28 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
         record.get("average"),
         Some(&Value::DecimalText("12.5000000000000000".into()))
     );
-    // RedDB promotes integer division to Float, including inside aggregates.
-    assert_eq!(record.get("integer_division"), Some(&Value::Integer(10)));
+    assert_eq!(record.get("integer_division"), Some(&Value::Integer(8)));
     assert_eq!(record.get("float_division"), Some(&Value::Integer(10)));
+}
+
+#[test]
+fn integer_division_in_row_predicates_and_updates_preserves_precision() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE quotients (n BIGINT, d INTEGER)",
+        "INSERT INTO quotients (n, d) VALUES (9007199254740995,2),(5,2),(NULL,2)",
+        "UPDATE quotients SET n = n / d WHERE n / d = 4503599627370497",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT n FROM quotients WHERE n > 100")
+        .expect("read the updated quotient");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("n"),
+        Some(&Value::BigInt(4_503_599_627_370_497))
+    );
 }
 
 #[test]
