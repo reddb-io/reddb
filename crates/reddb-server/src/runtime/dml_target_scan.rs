@@ -416,10 +416,9 @@ impl<'a> DmlTargetScan<'a> {
         let Some(contract) = db.collection_contract_arc(self.table) else {
             return Ok(None);
         };
-        // The original strict type makes the range complete on its discrete
-        // domain. ALTER can change the catalog without rewriting old rows.
+        // Declared columns are normalized to their types on writes. ALTER can
+        // change the catalog without rewriting old rows.
         if contract.origin != reddb_engine::catalog::ContractOrigin::Explicit
-            || contract.schema_mode != crate::catalog::SchemaMode::Strict
             || contract.version != 1
             || !contract.table_def.as_ref().is_some_and(|table| {
                 table.primary_key == [column]
