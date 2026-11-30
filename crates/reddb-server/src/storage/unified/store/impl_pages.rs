@@ -307,7 +307,6 @@ fn switch_paged_catalog(
         );
     }
     // Publish only after all children, data pages and proof paths are durable.
-    let dirty_pages = pager.dirty_page_count();
     let syncing = std::time::Instant::now();
     pager.sync()?;
     let sync_ms = syncing.elapsed().as_millis() as u64;
@@ -329,13 +328,7 @@ fn switch_paged_catalog(
     let prepare_ms = syncing.duration_since(started).as_millis() as u64;
     let root_ms = publishing.elapsed().as_millis() as u64;
     if prepare_ms + sync_ms + root_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
-        tracing::info!(
-            prepare_ms,
-            sync_ms,
-            root_ms,
-            dirty_pages,
-            "checkpoint catalog switch"
-        );
+        tracing::info!(prepare_ms, sync_ms, root_ms, "checkpoint catalog switch");
     }
     Ok(retired)
 }
