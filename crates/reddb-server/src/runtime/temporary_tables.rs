@@ -4,7 +4,9 @@ use super::authz::privilege::collect_nested_read_tables;
 use super::impl_core_result_cache_scopes::collect_table_refs;
 use super::{RedDBRuntime, RuntimeQueryResult};
 use crate::{RedDBError, RedDBResult};
-use reddb_rql::ast::{Expr, FieldRef, InsertEntityType, QueryExpr, SelectItem, Span, TableSource};
+use reddb_rql::ast::{
+    Expr, FieldRef, InsertEntityType, MaintenanceCommand, QueryExpr, SelectItem, Span, TableSource,
+};
 use reddb_types::Value;
 use std::collections::HashSet;
 
@@ -105,6 +107,16 @@ impl TemporaryTables {
                 let mut result = engine.execute_truncate(sql, table)?;
                 result.statement_type = "truncate table";
                 return Ok(Some(result));
+            }
+            QueryExpr::MaintenanceCommand(MaintenanceCommand::Analyze {
+                target: Some(table),
+            }) => {
+                engine.refresh_table_planner_stats(table);
+                return Ok(Some(RuntimeQueryResult::ok_message(
+                    sql.to_string(),
+                    "ANALYZE refreshed stats for 1 table(s)",
+                    "analyze",
+                )));
             }
             QueryExpr::Table(table)
                 if matches!(table.select_items.as_slice(), [SelectItem::Wildcard])
