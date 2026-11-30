@@ -312,6 +312,23 @@ struct RuntimeHashIndex {
     /// dangle by construction and say nothing about the rest of the index.
     retired: parking_lot::RwLock<std::collections::HashSet<EntityId>>,
     overlay: parking_lot::RwLock<OverlayHash>,
+    /// Bumped before a checkpoint resets `retired` and `overlay` for the
+    /// index it published. A lookup that reads the published index without
+    /// the publication lock checks it around its reads of both: an unchanged
+    /// generation means the overlay it saw belongs with the tree it read.
+    generation: std::sync::atomic::AtomicU64,
+}
+
+/// Attempts of a lookup without the publication lock before it takes it.
+const UNFENCED_ATTEMPTS: usize = 3;
+
+/// What a lookup without the publication lock found.
+enum Unfenced {
+    Found(Vec<EntityId>),
+    /// A checkpoint reset the overlay during the reads: try again.
+    Retry,
+    /// Only the fenced lookup can answer.
+    Fenced,
 }
 
 /// True while no row of the collection is on disk: it has no base, or the
@@ -346,6 +363,10 @@ impl PagedHashIndex for RuntimeHashIndex {
 
     fn clear_retired(&self, deferred: crate::storage::unified::hash_index::DeferredRows<'_>) {
         use crate::storage::unified::hash_index::DeferredRows;
+        if !matches!(deferred, DeferredRows::Unknown) {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         match deferred {
             DeferredRows::None => {
                 self.retired.write().clear();
@@ -460,6 +481,85 @@ impl PagedHashIndex for RuntimeHashIndex {
 }
 
 impl RuntimeHashIndex {
+    /// The postings path of the fenced lookup, without the publication lock.
+    ///
+    /// A checkpoint publishes the new index and only then resets the overlay
+    /// and the retired rows, bumping `generation` first. The published tree is
+    /// read first and released before any row is read, so a reader never keeps
+    /// a checkpoint's delta waiting for its tree; the overlay and the retired
+    /// rows are read next, and an unchanged generation proves they belong with
+    /// that tree (the overlay still holds every change the tree may lack). A
+    /// row this read cannot vouch for sends the lookup to the fenced path.
+    fn unfenced_lookup(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::unified::SegmentManager,
+        key: &[u8],
+        matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
+        read_bytes_max: usize,
+    ) -> Result<Unfenced, HashIndexError> {
+        use std::sync::atomic::Ordering;
+        let generation = self.generation.load(Ordering::Acquire);
+        let Some(index) =
+            store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+        else {
+            return Ok(Unfenced::Fenced);
+        };
+        let mut candidates = Vec::new();
+        {
+            let mut cursor = index
+                .candidates(&self.projection.digest(key))
+                .map_err(storage_error)?;
+            while let Some(id) = cursor.next_id().map_err(storage_error)? {
+                candidates.try_reserve(1).map_err(read_error)?;
+                candidates.push(id);
+            }
+        }
+        drop(index);
+        let (untouched_published, retired) = {
+            let overlay = self.overlay.read();
+            if !overlay.is_authoritative() {
+                return Ok(Unfenced::Fenced);
+            }
+            candidates.retain(|id| !overlay.touched.contains_key(id));
+            let untouched_published = candidates.len();
+            if let Some(ids) = overlay.postings.get(key) {
+                candidates.try_reserve(ids.len()).map_err(read_error)?;
+                candidates.extend(ids.iter().copied());
+            }
+            let retired = self.retired.read();
+            let retired: Vec<EntityId> = candidates
+                .iter()
+                .copied()
+                .filter(|id| retired.contains(id))
+                .collect();
+            (untouched_published, retired)
+        };
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Ok(Unfenced::Retry);
+        }
+        let mut ids = Vec::new();
+        for (position, id) in candidates.iter().enumerate() {
+            match manager
+                .try_get(*id, read_bytes_max)
+                .map_err(storage_error)?
+            {
+                Some(entity) if position < untouched_published && entity.xmax != 0 => {
+                    return Ok(Unfenced::Fenced);
+                }
+                Some(entity) => {
+                    if matches(&entity)? {
+                        ids.try_reserve(1).map_err(read_error)?;
+                        ids.push(entity.id);
+                    }
+                }
+                None if retired.contains(id) => {}
+                None => return Ok(Unfenced::Fenced),
+            }
+        }
+        Ok(Unfenced::Found(ids))
+    }
+
     fn lookup_with_limit(
         &self,
         runtime: &RedDBRuntime,
@@ -490,6 +590,25 @@ impl RuntimeHashIndex {
                 .as_deref()
                 == Some(key))
         };
+        // A lookup by key does not wait for a checkpoint: it reads the
+        // published postings and the overlay without the publication lock and
+        // takes it only when that read cannot answer on its own.
+        for _ in 0..UNFENCED_ATTEMPTS {
+            match self.unfenced_lookup(&store, &manager, key, &matches, read_bytes_max)? {
+                Unfenced::Found(mut ids) => {
+                    let output = runtime
+                        .try_reserve_query_buffer(
+                            ids.len().saturating_mul(std::mem::size_of::<EntityId>()),
+                        )
+                        .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
+                    ids.sort_unstable();
+                    ids.dedup();
+                    return Ok(HashCandidates::owned(ids, Box::new(output)));
+                }
+                Unfenced::Retry => continue,
+                Unfenced::Fenced => break,
+            }
+        }
         // Freeze publication across base capture, source recheck and overlay.
         // Native handles additionally pin both trees against page reclamation.
         let _publication = store.vault_publication_lock.lock();
@@ -742,6 +861,7 @@ impl RedDBRuntime {
                 projection,
                 retired: parking_lot::RwLock::new(retired),
                 overlay: parking_lot::RwLock::new(overlay),
+                generation: std::sync::atomic::AtomicU64::new(0),
             }),
         );
         Ok(())
@@ -997,6 +1117,110 @@ mod tests {
         }
         for worker in workers {
             worker.join().expect("worker");
+        }
+    }
+
+    /// A checkpoint holds the publication lock while it writes; a lookup by
+    /// key, on disk or resident, answers meanwhile instead of waiting for it.
+    #[test]
+    fn key_lookups_do_not_wait_for_the_publication_lock() {
+        let (_directory, runtime) = fixture();
+        runtime
+            .execute_query("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')")
+            .expect("resident row");
+        // A store that has served statements has its result-cache format
+        // fenced, as every running store does; the first statement fences it.
+        runtime
+            .execute_query("SELECT id FROM hash_rows WHERE email = 'beta'")
+            .expect("first statement");
+        assert!(runtime.db().store().result_cache_format_fenced());
+        let (held, wait_held) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                let store = runtime.db().store();
+                let _publication = store.vault_publication_lock.lock();
+                held.send(()).expect("held");
+                let _ = wait_release.recv();
+            })
+        };
+        wait_held.recv().expect("lock taken");
+        let (done, finished) = std::sync::mpsc::channel();
+        let reader = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                let found = ["alpha", "gamma", "absent"].map(|key| lookup(&runtime, key).len());
+                let selected = ["alpha", "gamma"].map(|key| {
+                    runtime
+                        .execute_query(&format!("SELECT id FROM hash_rows WHERE email = '{key}'"))
+                        .expect("select by key")
+                        .result
+                        .records
+                        .len()
+                });
+                let _ = done.send((found, selected));
+            })
+        };
+        let found = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a lookup by key waited for the publication lock");
+        release.send(()).expect("release");
+        holder.join().expect("holder");
+        reader.join().expect("reader");
+        assert_eq!(found, ([1, 1, 0], [1, 1]));
+    }
+
+    /// Lookups without the publication lock see the published index and the
+    /// overlay as one: every committed key is found while checkpoints publish
+    /// new indexes and reset the overlay under them.
+    #[test]
+    fn unfenced_lookups_find_every_committed_key_across_checkpoints() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (_directory, runtime) = fixture();
+        let inserted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let runtime = runtime.clone();
+                let inserted = Arc::clone(&inserted);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut lookups = 0usize;
+                    while !stop.load(Ordering::SeqCst) {
+                        let upto = inserted.load(Ordering::SeqCst);
+                        for n in upto.saturating_sub(6)..upto {
+                            assert_eq!(
+                                lookup(&runtime, &format!("key-{n}")).len(),
+                                1,
+                                "committed key-{n} not found"
+                            );
+                            lookups += 1;
+                        }
+                        assert_eq!(lookup(&runtime, "alpha").len(), 1);
+                    }
+                    lookups
+                })
+            })
+            .collect();
+        for n in 0..40 {
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO hash_rows (id, email) VALUES ({}, 'key-{n}')",
+                    100 + n
+                ))
+                .expect("insert");
+            inserted.store(n + 1, Ordering::SeqCst);
+            if n % 4 == 3 {
+                runtime.flush().expect("checkpoint");
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        for reader in readers {
+            assert!(reader.join().expect("reader") > 0);
+        }
+        for n in 0..40 {
+            assert_eq!(lookup(&runtime, &format!("key-{n}")).len(), 1);
         }
     }
 
@@ -1917,6 +2141,7 @@ mod tests {
                 projection,
                 retired: parking_lot::RwLock::new(std::collections::HashSet::new()),
                 overlay: parking_lot::RwLock::new(OverlayHash::default()),
+                generation: std::sync::atomic::AtomicU64::new(0),
             }),
         );
         assert_eq!(lookup(&runtime, "alpha").len(), 1);
