@@ -503,6 +503,23 @@ impl<'a> Parser<'a> {
         bind_aliases: bool,
     ) -> Result<(), ParseError> {
         for clause in clauses {
+            if let Some(Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                operand,
+                ..
+            }) = &clause.expr
+            {
+                if let Expr::Literal {
+                    value: Value::Integer(position),
+                    ..
+                } = operand.as_ref()
+                {
+                    return Err(ParseError::new(
+                        format!("ORDER BY position -{position} is not in the select list"),
+                        self.position(),
+                    ));
+                }
+            }
             let selected = match (&clause.expr, &clause.field) {
                 (
                     Some(Expr::Literal {

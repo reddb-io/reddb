@@ -654,7 +654,12 @@ where
     let prepared_query = match prepared_registry.prepare(runtime, &sql) {
         Ok(prepared_query) => prepared_query,
         Err(err) => {
-            send_error(stream, "42601", &err.to_string()).await?;
+            let message = err.to_string();
+            let code = match classify_sqlstate(&message) {
+                "42P10" => "42P10",
+                _ => "42601",
+            };
+            send_error(stream, code, &message).await?;
             return Ok(());
         }
     };

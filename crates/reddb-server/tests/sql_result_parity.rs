@@ -81,9 +81,14 @@ fn distinct_order_by_ordinal_respects_projection_and_limit() {
         result.result.records[0].get("code"),
         Some(&Value::Integer(8))
     );
-    assert!(runtime
-        .execute_query("SELECT DISTINCT join_code FROM compat_l ORDER BY 2")
-        .is_err());
+    for position in [-1, 0, 2] {
+        let error = runtime
+            .execute_query(&format!(
+                "SELECT DISTINCT join_code FROM compat_l ORDER BY {position}"
+            ))
+            .expect_err("position outside the SELECT list");
+        assert!(error.to_string().contains("is not in the select list"));
+    }
 }
 
 #[test]

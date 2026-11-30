@@ -232,7 +232,10 @@ fn execute_runtime_table_query_materialized(
 
     // The table scan applies its own pagination. Feed DISTINCT the entire
     // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
-    let unpaginated = if query.distinct && (query.limit.is_some() || query.offset.is_some()) {
+    let unpaginated = if query.distinct
+        && query.limit != Some(0)
+        && (query.limit.is_some() || query.offset.is_some())
+    {
         let mut unpaginated = query.clone();
         unpaginated.limit = None;
         unpaginated.offset = None;
