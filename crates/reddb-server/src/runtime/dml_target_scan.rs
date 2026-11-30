@@ -200,15 +200,20 @@ impl<'a> DmlTargetScan<'a> {
                     self.table,
                     super::index_store::MutationTestPhase::DmlIndexLookupStarted,
                 );
+                // A table on disk keeps its BTREE indexes paged: a target by
+                // such a column is found there before the resident sorted index.
                 let candidates =
                     match query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
                         Some(ids) => Some(ids),
-                        None => query_exec::try_sorted_index_lookup(
-                            filter,
-                            self.table,
-                            index_store,
-                            None,
-                        )?,
+                        None => match index_store.paged_btree_lookup(self.table, filter)? {
+                            Some(ids) => Some(ids),
+                            None => query_exec::try_sorted_index_lookup(
+                                filter,
+                                self.table,
+                                index_store,
+                                None,
+                            )?,
+                        },
                     };
                 if let Some(ids) = candidates {
                     let result = self.recheck_index_candidates(&ids, compiled_filter.as_ref());
