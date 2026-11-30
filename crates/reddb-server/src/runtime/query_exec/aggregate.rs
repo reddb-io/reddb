@@ -26,17 +26,19 @@ pub(crate) use reddb_engine::query::runtime::aggregation::{
 use super::filter_compiled::{classify_field, EntityColumnResolver};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::join_filter::{
-    eval_projection_value_with_db, evaluate_runtime_filter_result_with_db,
-    evaluate_runtime_filter_with_db, field_ref_name, projection_name, resolve_runtime_field,
-    sort_records_by_order_by_with_db, try_eval_projection_value_with_db, try_secret_runtime_input,
+    eval_projection_value_with_db, evaluate_aggregate_filter_with_db,
+    evaluate_runtime_filter_result_with_db, evaluate_runtime_filter_with_db, field_ref_name,
+    projection_name, resolve_runtime_field, sort_records_by_order_by_with_db,
+    try_eval_projection_value_with_db, try_secret_runtime_input,
 };
 use crate::runtime::runtime_table_record_from_entity_ref;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::RedDB;
 use reddb_rql::ast::{Expr, FieldRef, Filter, OrderByClause, Projection};
 use reddb_rql::sql_lowering::{
-    effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
-    effective_table_projections, expr_to_projection as lower_expr_to_projection,
+    aggregate_filter_projection, effective_table_filter, effective_table_group_by_exprs,
+    effective_table_having_filter, effective_table_projections,
+    expr_to_projection as lower_expr_to_projection,
 };
 use reddb_types::Value;
 
@@ -616,6 +618,15 @@ fn aggregate_rows(
     // so the hot loop can use O(1) array writes instead of HashMap lookups.
     let agg_plan = CompiledAggPlan::compile(all_aggregate_projections)
         .ok_or_else(|| RedDBError::Query("aggregate projection exceeds nesting limit".into()))?;
+    let aggregate_filters: Vec<_> = all_aggregate_projections
+        .iter()
+        .map(|projection| match projection {
+            Projection::Function(_, args) => {
+                aggregate_filter_projection(args).map(|(_, predicate)| predicate)
+            }
+            _ => None,
+        })
+        .collect();
 
     // COUNT(*) needs visibility, not row payloads. Keep filters (including
     // injected tenant/RLS predicates), expressions, SSI and CALL work budgets
@@ -867,6 +878,24 @@ fn aggregate_rows(
             // COUNT(*) is already counted; shared slots are updated by their owner.
             if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
                 continue;
+            }
+            if let Some(predicate) = aggregate_filters[proj_idx] {
+                let Some(record) = get_or_make_record!() else {
+                    continue;
+                };
+                if !evaluate_aggregate_filter_with_db(
+                    db,
+                    record,
+                    predicate,
+                    table_name,
+                    table_alias,
+                )? {
+                    continue;
+                }
+                if matches!(args.first(), Some(Projection::All)) {
+                    state.accumulate(&NativeAggregateHost, slot, Value::Boolean(true));
+                    continue;
+                }
             }
 
             // Resolve argument value: entity fast path first, then record.

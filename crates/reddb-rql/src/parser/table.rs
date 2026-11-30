@@ -62,7 +62,7 @@ fn is_scalar_function(name: &str) -> bool {
     )
 }
 
-fn is_aggregate_function(name: &str) -> bool {
+pub(super) fn is_aggregate_function(name: &str) -> bool {
     matches!(
         name,
         "COUNT"
@@ -684,7 +684,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn contains_nested_aggregate(expr: &Expr) -> bool {
+pub(super) fn contains_nested_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::FunctionCall { name, args, .. } => {
             is_aggregate_function(&name.to_uppercase())

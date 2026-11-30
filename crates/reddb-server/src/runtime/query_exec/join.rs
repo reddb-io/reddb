@@ -22,8 +22,8 @@ use reddb_engine::query::runtime::aggregation::{
 };
 use reddb_rql::ast::{BinOp, UnaryOp};
 use reddb_rql::sql_lowering::{
-    case_condition_projection, effective_join_filter, effective_join_projections,
-    projection_to_expr, select_item_to_projection,
+    aggregate_filter_projection, case_condition_projection, effective_join_filter,
+    effective_join_projections, projection_to_expr, select_item_to_projection,
 };
 use std::cell::Cell;
 
@@ -157,10 +157,22 @@ pub(crate) fn execute_runtime_canonical_join_node(
     }
 }
 
+#[derive(Default)]
+struct JoinAggregateInput {
+    value: Option<Expr>,
+    filter: Option<Expr>,
+}
+
+impl JoinAggregateInput {
+    fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.value.iter().chain(&self.filter)
+    }
+}
+
 fn join_aggregate_arguments(
     query: &JoinQuery,
     projections: &[Projection],
-) -> RedDBResult<Vec<Option<Expr>>> {
+) -> RedDBResult<Vec<JoinAggregateInput>> {
     let mut items = query
         .return_items
         .iter()
@@ -175,7 +187,7 @@ fn join_aggregate_arguments(
                     Projection::Field(FieldRef::TableColumn { .. }, _)
                 )
             {
-                return Ok(None);
+                return Ok(JoinAggregateInput::default());
             }
             let expression = match item {
                 Some(SelectItem::Expr {
@@ -192,16 +204,31 @@ fn join_aggregate_arguments(
 fn join_aggregate_argument(
     projection: &Projection,
     expression: Option<&Expr>,
-) -> RedDBResult<Option<Expr>> {
+) -> RedDBResult<JoinAggregateInput> {
     if let Projection::Function(name, args) = projection {
-        match (base_function_name(name), args.as_slice()) {
-            ("COUNT", [Projection::All]) => return Ok(None),
-            ("SUM" | "AVG", [argument]) => {
+        let (inputs, filter) = aggregate_filter_projection(args)
+            .map_or((args.as_slice(), None), |(inputs, predicate)| {
+                (inputs, Some(predicate.clone()))
+            });
+        let name = base_function_name(name);
+        match (name, inputs) {
+            ("COUNT", [Projection::All]) => {
+                return Ok(JoinAggregateInput {
+                    value: None,
+                    filter,
+                })
+            }
+            (_, [argument])
+                if matches!(name, "SUM" | "AVG") || (name == "COUNT" && filter.is_some()) =>
+            {
                 let expression = expression
                     .cloned()
                     .or_else(|| projection_to_expr(argument).map(|(expr, _)| expr));
                 if let Some(expression) = expression.and_then(join_arithmetic_expression) {
-                    return Ok(Some(expression));
+                    return Ok(JoinAggregateInput {
+                        value: Some(expression),
+                        filter,
+                    });
                 }
             }
             _ => {}
@@ -245,7 +272,7 @@ fn join_arithmetic_expression(expression: Expr) -> Option<Expr> {
 }
 
 fn join_aggregate_fields(
-    arguments: &[Option<Expr>],
+    arguments: &[JoinAggregateInput],
     group_by: &[FieldRef],
     output: &JoinGroupOutput<'_>,
 ) -> HashMap<FieldRef, usize> {
@@ -257,7 +284,10 @@ fn join_aggregate_fields(
         let next = fields.len();
         fields.entry(field.clone()).or_insert(next);
     }
-    for argument in output.arguments(arguments).flatten() {
+    for argument in output
+        .arguments(arguments)
+        .flat_map(JoinAggregateInput::expressions)
+    {
         visit_expr(argument, &mut |expr| {
             if let Expr::Column { field, .. } = expr {
                 let next = fields.len();
@@ -422,8 +452,8 @@ impl<'a> JoinGroupOutput<'a> {
 
     fn arguments<'b>(
         &'b self,
-        visible: &'b [Option<Expr>],
-    ) -> impl Iterator<Item = &'b Option<Expr>> {
+        visible: &'b [JoinAggregateInput],
+    ) -> impl Iterator<Item = &'b JoinAggregateInput> {
         visible
             .iter()
             .chain(self.having.iter().flat_map(|having| &having.arguments))
@@ -474,12 +504,13 @@ struct JoinAggregateGroup {
 
 impl JoinAggregateGroup {
     fn new(plan: &CompiledAggPlan, values: Vec<Value>, sensitive: &[bool]) -> Self {
+        let state = SlottedAggState::new(plan);
         Self {
             sensitive_keys: vec![false; values.len()],
             values,
-            state: SlottedAggState::new(plan),
             sensitive: sensitive.to_vec(),
-            integer_sums: vec![Some(0); sensitive.len()],
+            integer_sums: vec![Some(0); state.sums.len()],
+            state,
         }
     }
 }
@@ -538,7 +569,7 @@ fn aggregate_join_records(
     db: &RedDB,
     query: &JoinQuery,
     projections: &[Projection],
-    arguments: &[Option<Expr>],
+    arguments: &[JoinAggregateInput],
     output: &JoinGroupOutput<'_>,
     records: &[UnifiedRecord],
 ) -> RedDBResult<Vec<UnifiedRecord>> {
@@ -547,11 +578,12 @@ fn aggregate_join_records(
         .iter()
         .chain(output.having.iter().flat_map(|having| &having.aggregates))
         .zip(output.arguments(arguments))
-        .map(|(projection, argument)| match (projection, argument) {
-            (Projection::Function(name, _), Some(argument)) => Projection::Function(
-                name.clone(),
-                vec![case_condition_projection(argument.clone())],
-            ),
+        .map(|(projection, input)| match (projection, &input.value) {
+            (Projection::Function(name, args), Some(value)) => {
+                let mut args = args.clone();
+                args[0] = case_condition_projection(value.clone());
+                Projection::Function(name.clone(), args)
+            }
             _ => projection.clone(),
         })
         .collect();
@@ -563,18 +595,30 @@ fn aggregate_join_records(
         .iter()
         .filter(|slot| matches!(slot, ProjSlot::SumCount(_)))
         .count();
-    let mut sensitive = vec![false; numeric_slots];
-    for (slot, argument) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
-        if let (ProjSlot::SumCount(index), Some(argument)) = (slot, argument) {
-            visit_expr(argument, &mut |expr| {
-                sensitive[*index] |= matches!(
-                    expr,
-                    Expr::Literal {
-                        value: Value::Secret(_),
-                        ..
-                    }
-                );
-            });
+    let count_slots = plan
+        .proj_slots
+        .iter()
+        .filter(|slot| matches!(slot, ProjSlot::CountOnly(_)))
+        .count();
+    let sensitivity_index = |slot: &ProjSlot| match *slot {
+        ProjSlot::SumCount(index) => Some(index),
+        ProjSlot::CountOnly(index) => Some(numeric_slots + index),
+        _ => None,
+    };
+    let mut sensitive = vec![false; numeric_slots + count_slots];
+    for (slot, input) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
+        if let Some(index) = sensitivity_index(slot) {
+            for argument in input.expressions() {
+                visit_expr(argument, &mut |expr| {
+                    sensitive[index] |= matches!(
+                        expr,
+                        Expr::Literal {
+                            value: Value::Secret(_),
+                            ..
+                        }
+                    );
+                });
+            }
         }
     }
     let fields = join_aggregate_fields(arguments, &query.group_by, output);
@@ -586,7 +630,7 @@ fn aggregate_join_records(
     } else {
         usize::MAX
     };
-    let inputs = if !grouped && numeric_slots == 0 {
+    let inputs = if !grouped && sensitive.is_empty() {
         scalar.state.count = records.len() as u64;
         &[]
     } else {
@@ -633,35 +677,52 @@ fn aggregate_join_records(
             &mut scalar
         };
         group.state.count += 1;
-        for (slot, argument) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
-            let (ProjSlot::SumCount(index), Some(argument)) = (slot, argument) else {
+        for (slot, input) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
+            let Some(index) = sensitivity_index(slot) else {
                 continue;
             };
             row.sensitive.set(false);
-            let value =
-                super::super::expr_eval::evaluate_typed_expr_with_secret_literals(argument, &row);
-            group.sensitive[*index] |= row.sensitive.get();
-            let value = value.map_err(|error| {
-                RedDBError::Query(
-                    if group.sensitive[*index]
-                        && !matches!(error, EvalError::ReadLimitExceeded { .. })
-                    {
-                        "secret expression evaluation failed".into()
-                    } else {
-                        error.to_string()
-                    },
-                )
-            })?;
-            if let Some(total) = &mut group.integer_sums[*index] {
-                // A materialized Vec has at most isize::MAX inputs. Even
-                // the largest u64 addends fit in an i128 at that bound.
-                match value {
-                    Value::Integer(value) | Value::BigInt(value) => *total += i128::from(value),
-                    Value::UnsignedInteger(value) => *total += i128::from(value),
-                    _ if aggregate_value_to_f64(&value).is_some() => {
-                        group.integer_sums[*index] = None
+            let mut evaluate = |expression: &Expr| {
+                let value = super::super::expr_eval::evaluate_typed_expr_with_secret_literals(
+                    expression, &row,
+                );
+                group.sensitive[index] |= row.sensitive.get();
+                value.map_err(|error| {
+                    RedDBError::Query(
+                        if group.sensitive[index]
+                            && !matches!(error, EvalError::ReadLimitExceeded { .. })
+                        {
+                            "secret expression evaluation failed".into()
+                        } else {
+                            error.to_string()
+                        },
+                    )
+                })
+            };
+            if let Some(predicate) = &input.filter {
+                if !super::super::join_filter::aggregate_filter_accepts(Some(evaluate(predicate)?))?
+                {
+                    continue;
+                }
+            }
+            let value = input
+                .value
+                .as_ref()
+                .map(evaluate)
+                .transpose()?
+                .unwrap_or(Value::Boolean(true));
+            if let ProjSlot::SumCount(index) = *slot {
+                if let Some(total) = &mut group.integer_sums[index] {
+                    // A materialized Vec has at most isize::MAX inputs. Even
+                    // the largest u64 addends fit in an i128 at that bound.
+                    match value {
+                        Value::Integer(value) | Value::BigInt(value) => *total += i128::from(value),
+                        Value::UnsignedInteger(value) => *total += i128::from(value),
+                        _ if aggregate_value_to_f64(&value).is_some() => {
+                            group.integer_sums[index] = None
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             group.state.accumulate(&NativeAggregateHost, slot, value);
@@ -687,9 +748,14 @@ fn aggregate_join_records(
                 .expect("validated join aggregate has a result slot");
                 let mut sensitive = false;
                 if let Projection::Function(name, args) = typed {
-                    if let Some(index) = plan.sum_count_slot(args) {
+                    let func = base_function_name(name);
+                    if func == "COUNT" {
+                        if let Some(index) = plan.count_slot(args) {
+                            sensitive = group.sensitive[numeric_slots + index];
+                        }
+                    } else if let Some(index) = plan.sum_count_slot(args) {
                         if let Some(total) = group.integer_sums[index] {
-                            match base_function_name(name) {
+                            match func {
                                 "SUM" if !value.is_null() => {
                                     value = i64::try_from(total)
                                         .map(Value::Integer)
@@ -905,7 +971,11 @@ pub(crate) fn execute_runtime_canonical_join_base(
     {
         let arguments = join_aggregate_arguments(query, &projections)?;
         let output = JoinGroupOutput::compile(query, &projections)?;
-        if !query.group_by.is_empty() || arguments.iter().any(Option::is_some) {
+        if !query.group_by.is_empty()
+            || arguments
+                .iter()
+                .any(|input| input.expressions().next().is_some())
+        {
             attach_join_aggregate_columns(
                 &join_aggregate_fields(&arguments, &query.group_by, &output),
                 &query.group_by,

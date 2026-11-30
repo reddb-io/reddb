@@ -15,6 +15,79 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn aggregate_filters_skip_rows_before_argument_evaluation() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE filtered_rows (bucket INT, divisor INT, keep BOOLEAN)",
+        "INSERT INTO filtered_rows (bucket, divisor, keep) VALUES (1,2,TRUE),(1,0,FALSE),(1,NULL,TRUE),(2,0,NULL)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT bucket, COUNT(*) AS total, COUNT(*) FILTER (WHERE keep) AS kept, COUNT(divisor) FILTER (WHERE keep) AS non_null, SUM(6 / divisor) FILTER (WHERE keep) AS quotient, SUM(divisor) FILTER (WHERE NOT keep) AS rejected_sum, ARRAY_AGG(divisor) FILTER (WHERE keep AND divisor IS NULL) AS null_items FROM filtered_rows GROUP BY bucket ORDER BY bucket")
+        .expect("apply independent aggregate filters");
+    let [first, second] = result.result.records.as_slice() else {
+        panic!("expected both groups");
+    };
+    assert_eq!(first.get("total"), Some(&Value::Integer(3)));
+    assert_eq!(first.get("kept"), Some(&Value::Integer(2)));
+    assert_eq!(first.get("non_null"), Some(&Value::Integer(1)));
+    assert_eq!(first.get("quotient"), Some(&Value::Integer(3)));
+    assert_eq!(first.get("rejected_sum"), Some(&Value::Integer(0)));
+    assert_eq!(
+        first.get("null_items"),
+        Some(&Value::Array(vec![Value::Null]))
+    );
+    assert_eq!(second.get("total"), Some(&Value::Integer(1)));
+    assert_eq!(second.get("kept"), Some(&Value::Integer(0)));
+    assert_eq!(second.get("quotient"), Some(&Value::Null));
+    assert_eq!(second.get("null_items"), Some(&Value::Null));
+
+    let result = runtime
+        .execute_query("SELECT bucket, COUNT(*) AS total FROM filtered_rows GROUP BY bucket HAVING COUNT(*) FILTER (WHERE keep) > 0 ORDER BY SUM(divisor) FILTER (WHERE keep)")
+        .expect("use filtered aggregates in HAVING and ORDER BY");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("bucket"),
+        Some(&Value::Integer(1))
+    );
+
+    let result = runtime
+        .execute_query("SELECT COUNT(DISTINCT divisor) FILTER (WHERE keep) AS total FROM filtered_rows WHERE FALSE")
+        .expect("return count zero for empty input");
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(0))
+    );
+}
+
+#[test]
+fn join_aggregate_filters_use_both_sides_and_preserve_null_extended_rows() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE r.r_no IS NULL) AS unmatched, COUNT(r.r_no) FILTER (WHERE l.row_no > 1) AS non_null, SUM(l.row_no + r.r_no) FILTER (WHERE r.r_no = 10) AS total_low, AVG(r.r_no) FILTER (WHERE l.row_no = 1) AS average FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code")
+        .expect("aggregate filtered outer join");
+    let record = &result.result.records[0];
+    assert_eq!(record.get("total"), Some(&Value::Integer(6)));
+    assert_eq!(record.get("unmatched"), Some(&Value::Integer(2)));
+    assert_eq!(record.get("non_null"), Some(&Value::Integer(2)));
+    assert_eq!(record.get("total_low"), Some(&Value::Integer(25)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("15.0000000000000000".into()))
+    );
+
+    let result = runtime
+        .execute_query("SELECT l.row_no AS id, COUNT(*) AS total FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no HAVING SUM(r.r_no) FILTER (WHERE r.r_no > 15) > 0 ORDER BY id")
+        .expect("use a hidden filtered aggregate on an outer join");
+    let [first, second] = result.result.records.as_slice() else {
+        panic!("expected two groups");
+    };
+    assert_eq!(first.get("id"), Some(&Value::Integer(1)));
+    assert_eq!(second.get("id"), Some(&Value::Integer(4)));
+}
+
+#[test]
 fn count_star_aggregates_filtered_join_rows_before_pagination() {
     let runtime = runtime_with_rows();
     for (suffix, expected) in [
@@ -373,6 +446,9 @@ fn group_by_join_authorizes_unprojected_group_columns() {
     let allowed = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no");
     let denied = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no");
     let denied_having = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no HAVING SUM(r.r_no) > 0");
+    let denied_filter = runtime.execute_query("SELECT SUM(l.row_no) FILTER (WHERE r.r_no > 0) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code");
+    let denied_table_filter =
+        runtime.execute_query("SELECT SUM(join_code) FILTER (WHERE r_no > 0) FROM compat_r");
     clear_current_auth_identity();
 
     assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
@@ -381,6 +457,15 @@ fn group_by_join_authorizes_unprojected_group_columns() {
         error.contains("cannot select column `compat_r.r_no`"),
         "{error}"
     );
+    for denied in [denied_filter, denied_table_filter] {
+        let error = denied
+            .expect_err("protected aggregate filter column")
+            .to_string();
+        assert!(
+            error.contains("cannot select column `compat_r.r_no`"),
+            "{error}"
+        );
+    }
     let error = denied_having
         .expect_err("protected aggregate argument in HAVING")
         .to_string();

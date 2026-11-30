@@ -1,6 +1,6 @@
 //! Bind HAVING to group keys and aggregate slots, then evaluate it before projection.
 
-use super::{join_aggregate_argument, JoinAggregateGroup, JoinGroupColumn};
+use super::{join_aggregate_argument, JoinAggregateGroup, JoinAggregateInput, JoinGroupColumn};
 use crate::storage::query::evaluator::EvalError;
 use crate::{RedDBError, RedDBResult};
 use reddb_engine::query::parameters::visit_expr;
@@ -19,7 +19,7 @@ pub(super) struct JoinHaving<'a> {
     references: Vec<HavingValue<'a>>,
     sensitive_literal: bool,
     pub(super) aggregates: Vec<Projection>,
-    pub(super) arguments: Vec<Option<Expr>>,
+    pub(super) arguments: Vec<JoinAggregateInput>,
 }
 
 impl<'a> JoinHaving<'a> {
