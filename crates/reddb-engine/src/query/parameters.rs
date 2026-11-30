@@ -239,13 +239,17 @@ pub type BindError = UserParamError;
 /// Walk `expr`, collecting parameter placeholders that carry source spans.
 pub fn scan_parameters(expr: &QueryExpr) -> Vec<ParameterRef> {
     let mut out = Vec::new();
-    visit_query_expr(expr, &mut |e| {
-        if let Expr::Parameter { index, span } = e {
-            out.push(ParameterRef {
-                index: *index,
-                span: *span,
-            });
+    visit_query_expr(expr, &mut |e| match e {
+        Expr::Parameter { index, span } => out.push(ParameterRef {
+            index: *index,
+            span: *span,
+        }),
+        Expr::FunctionCall { name, args, .. } if name == reddb_rql::ast::EXISTS_EXPR => {
+            if let Some(Expr::Subquery { query, .. }) = args.first() {
+                out.extend(scan_parameters(&query.query));
+            }
         }
+        _ => {}
     });
     out
 }

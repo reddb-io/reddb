@@ -977,10 +977,9 @@ impl RedDBRuntime {
                     // fresh per chunk. This is the table-query dispatch
                     // that receives a frame-owned arena; the prepared and
                     // subquery dispatch paths keep `None` for the arena.
-                    result: execute_runtime_table_query_in(
-                        &self.inner.db,
-                        &table_with_rls,
-                        Some(&self.inner.index_store),
+                    result: self.execute_table_with_having_exists(
+                        table_with_rls,
+                        &frame,
                         Some(frame.row_arena()),
                     )?,
                     affected_rows: 0,
@@ -2842,6 +2841,7 @@ impl RedDBRuntime {
                 target,
                 span,
             }),
+            Expr::FunctionCall { ref name, .. } if name == reddb_rql::ast::EXISTS_EXPR => Ok(expr),
             Expr::FunctionCall { name, args, span } => {
                 let args = args
                     .into_iter()
@@ -3170,11 +3170,7 @@ impl RedDBRuntime {
                     mode,
                     statement,
                     engine: "runtime-table",
-                    result: execute_runtime_table_query(
-                        &self.inner.db,
-                        &table_with_rls,
-                        Some(&self.inner.index_store),
-                    )?,
+                    result: self.execute_table_with_having_exists(table_with_rls, &scope, None)?,
                     affected_rows: 0,
                     statement_type: "select",
                     bookmark: None,

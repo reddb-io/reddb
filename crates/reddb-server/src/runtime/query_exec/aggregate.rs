@@ -28,9 +28,10 @@ use super::filter_compiled::{classify_field, EntityColumnResolver};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::join_filter::{
     eval_projection_value_with_db, evaluate_aggregate_filter_with_db,
-    evaluate_runtime_filter_result_with_db, evaluate_runtime_filter_with_db, field_ref_name,
-    projection_name, resolve_runtime_field, sort_records_by_order_by_with_db,
-    try_eval_projection_value_with_db, try_secret_runtime_input,
+    evaluate_runtime_filter_result_with_db, evaluate_runtime_filter_with_db,
+    evaluate_runtime_filter_with_exists, field_ref_name, projection_name, resolve_runtime_field,
+    sort_records_by_order_by_with_db, try_eval_projection_value_with_db, try_secret_runtime_input,
+    ExistsEvaluator,
 };
 use crate::runtime::runtime_table_record_from_entity_ref;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
@@ -71,6 +72,7 @@ impl AggregateHost for NativeAggregateHost {
 }
 struct NativeAggregateResultHost<'a> {
     db: &'a RedDB,
+    exists: Option<&'a ExistsEvaluator<'a>>,
 }
 impl AggregateHost for NativeAggregateResultHost<'_> {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
@@ -91,7 +93,7 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
         evaluate_runtime_filter_with_db(Some(self.db), record, filter, None, None)
     }
     fn try_having_matches(&self, filter: &Filter, record: &UnifiedRecord) -> RedDBResult<bool> {
-        evaluate_runtime_filter_result_with_db(Some(self.db), record, filter, None, None)
+        evaluate_runtime_filter_with_exists(Some(self.db), record, filter, None, None, self.exists)
     }
     fn sort_records(&self, records: &mut Vec<UnifiedRecord>, clauses: &[OrderByClause]) {
         sort_records_by_order_by_with_db(Some(self.db), records, clauses, None, None)
@@ -366,15 +368,16 @@ const INDEXED_AGGREGATE_ROWS_MIN: usize = 64;
 /// each one still checked against the complete filter. When a change of the
 /// table ran beside that read, what it gathered is dropped and the collection
 /// is walked instead.
-pub(crate) fn execute_aggregate_query(
+pub(super) fn execute_aggregate_query(
     db: &RedDB,
     query: &TableQuery,
     index_store: Option<&IndexStore>,
+    exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
     if let Some(index_store) = index_store {
         if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
             let groups_rows = indexed.groups_rows;
-            if let Some(result) = aggregate_rows(db, query, Some(indexed))?
+            if let Some(result) = aggregate_rows(db, query, Some(indexed), exists)?
                 .filter(|result| groups_rows.is_none_or(|rows| rows == result.records.len()))
             {
                 #[cfg(test)]
@@ -383,7 +386,7 @@ pub(crate) fn execute_aggregate_query(
             }
         }
     }
-    aggregate_rows(db, query, None)?.ok_or_else(|| {
+    aggregate_rows(db, query, None, exists)?.ok_or_else(|| {
         RedDBError::Internal("an aggregate over the collection has no result".to_string())
     })
 }
@@ -393,6 +396,7 @@ fn aggregate_rows(
     db: &RedDB,
     query: &TableQuery,
     indexed: Option<IndexedAggregateRows<'_>>,
+    exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<Option<UnifiedResult>> {
     validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
     let mut sensitivity_source = UnifiedRecord::new();
@@ -658,7 +662,7 @@ fn aggregate_rows(
             let mut state = SlottedAggState::new(&agg_plan);
             state.count = count;
             return reddb_engine::query::runtime::aggregate_results::finish_aggregate_results_with_host(
-                &NativeAggregateResultHost { db },
+                &NativeAggregateResultHost { db, exists },
                 reddb_engine::query::runtime::aggregate_results::AggregateResultContext {
                     query,
                     visible_projections: &effective_projections,
@@ -983,7 +987,7 @@ fn aggregate_rows(
     };
 
     reddb_engine::query::runtime::aggregate_results::finish_aggregate_results_with_host(
-        &NativeAggregateResultHost { db },
+        &NativeAggregateResultHost { db, exists },
         reddb_engine::query::runtime::aggregate_results::AggregateResultContext {
             query,
             visible_projections: &effective_projections,

@@ -643,6 +643,7 @@ fn expr_is_boolean_function_call(expr: &Expr) -> bool {
     matches!(expr, Expr::FunctionCall { name, .. }
         if name.eq_ignore_ascii_case("GEO_WITHIN")
             || name.eq_ignore_ascii_case("CRON_OVERLAPS")
+            || name == crate::ast::EXISTS_EXPR
             || name.eq_ignore_ascii_case("REGEXP_LIKE"))
 }
 

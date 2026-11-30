@@ -1836,7 +1836,10 @@ fn classify_sqlstate(msg: &str) -> &'static str {
         || lower.contains("filter requires a boolean expression")
     {
         "42804" // datatype_mismatch
-    } else if lower.contains("aggregate functions are not allowed in filter") {
+    } else if lower.contains("aggregate functions are not allowed in filter")
+        || detail == "aggregate functions are not allowed in where"
+        || detail.starts_with("subquery uses ungrouped column ")
+    {
         "42803" // grouping_error
     } else if lower.contains("filter requires an aggregate function") {
         "42809" // wrong_object_type

@@ -1642,6 +1642,7 @@ pub(crate) mod execution_watchdog;
 mod expr_eval;
 mod graph_dsl;
 mod graph_tvf;
+mod having_exists;
 mod health_connection;
 mod impl_audit_control;
 mod impl_backup;

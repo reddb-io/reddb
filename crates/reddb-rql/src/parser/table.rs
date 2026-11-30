@@ -616,19 +616,20 @@ impl<'a> Parser<'a> {
 impl<'a> Parser<'a> {
     /// Check if current identifier is a clause keyword
     pub fn is_clause_keyword(&self) -> bool {
-        matches!(
-            self.peek(),
-            Token::Where
-                | Token::Order
-                | Token::Limit
-                | Token::Offset
-                | Token::Join
-                | Token::Inner
-                | Token::Left
-                | Token::Right
-                | Token::As
-                | Token::Sessionize
-        )
+        matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("HAVING"))
+            || matches!(
+                self.peek(),
+                Token::Where
+                    | Token::Order
+                    | Token::Limit
+                    | Token::Offset
+                    | Token::Join
+                    | Token::Inner
+                    | Token::Left
+                    | Token::Right
+                    | Token::As
+                    | Token::Sessionize
+            )
     }
 
     /// Parse projection list (column selections)
@@ -823,9 +824,12 @@ impl<'a> Parser<'a> {
             query.group_by = group_by;
         }
 
-        // HAVING clause (only valid after GROUP BY)
-        if !query.group_by_exprs.is_empty() && self.consume_ident_ci("HAVING")? {
-            let having = self.parse_filter()?;
+        // Without GROUP BY, HAVING filters the single implicit group.
+        if self.consume_ident_ci("HAVING")? {
+            let previous = std::mem::replace(&mut self.allow_having_exists, true);
+            let having = self.parse_filter();
+            self.allow_having_exists = previous;
+            let having = having?;
             query.having_expr = Some(filter_to_expr(&having));
             query.having = Some(having);
         }

@@ -236,7 +236,19 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| parameterize_expr(arg, next_index))
+                .map(|arg| match arg {
+                    Expr::Subquery { query, span } if name == reddb_rql::ast::EXISTS_EXPR => {
+                        parameterize_query_expr_inner(&query.query, next_index)
+                            .map(|query| Expr::Subquery {
+                                query: reddb_rql::ast::ExprSubquery {
+                                    query: Box::new(query),
+                                },
+                                span: *span,
+                            })
+                            .unwrap_or_else(|| arg.clone())
+                    }
+                    _ => parameterize_expr(arg, next_index),
+                })
                 .collect(),
             span: *span,
         },
@@ -1344,7 +1356,17 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| bind_expr(arg, binds))
+                .map(|arg| match arg {
+                    Expr::Subquery { query, span } if name == reddb_rql::ast::EXISTS_EXPR => {
+                        Some(Expr::Subquery {
+                            query: reddb_rql::ast::ExprSubquery {
+                                query: Box::new(bind_query_expr_inner(&query.query, binds)?),
+                            },
+                            span: *span,
+                        })
+                    }
+                    _ => bind_expr(arg, binds),
+                })
                 .collect::<Option<Vec<_>>>()?,
             span: *span,
         }),

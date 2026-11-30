@@ -95,6 +95,8 @@ pub struct Parser<'a> {
     pub(crate) tokens_consumed: usize,
     /// Maximum token budget for this parse.
     pub(crate) max_tokens: usize,
+    /// EXISTS expressions are currently admitted in table HAVING predicates.
+    allow_having_exists: bool,
 }
 
 /// Placeholder style locked in by the first placeholder seen.
@@ -134,6 +136,7 @@ impl<'a> Parser<'a> {
             question_count: 0,
             tokens_consumed: 0,
             max_tokens: limits.max_tokens,
+            allow_having_exists: false,
         })
     }
 

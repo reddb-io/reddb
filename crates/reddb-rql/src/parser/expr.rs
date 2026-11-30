@@ -302,6 +302,26 @@ impl<'a> Parser<'a> {
     fn parse_expr_factor(&mut self) -> Result<Expr, ParseError> {
         let start = self.position();
 
+        if self.allow_having_exists && self.consume(&Token::Exists)? {
+            self.expect(Token::LParen)?;
+            self.allow_having_exists = false;
+            let query = self.parse_select_query();
+            self.allow_having_exists = true;
+            let query = query?;
+            self.expect(Token::RParen)?;
+            let span = Span::new(start, self.position());
+            return Ok(Expr::FunctionCall {
+                name: crate::ast::EXISTS_EXPR.into(),
+                args: vec![Expr::Subquery {
+                    query: ExprSubquery {
+                        query: Box::new(query),
+                    },
+                    span,
+                }],
+                span,
+            });
+        }
+
         // Parenthesised subexpression: `( expr )`
         if self.consume(&Token::LParen)? {
             if self.check(&Token::Select) {
