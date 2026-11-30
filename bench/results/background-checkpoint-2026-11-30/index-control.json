@@ -1,0 +1,52 @@
+{
+  "baseline": {
+    "SELECT id FROM update_bench WHERE k3 = 0": [
+      {
+        "id": 0
+      }
+    ],
+    "SELECT id FROM update_bench WHERE k3 = -1791": [
+      {
+        "id": 1791
+      }
+    ],
+    "SELECT id FROM update_bench WHERE k3 = -1792": [],
+    "SELECT id FROM update_bench WHERE k3 = -99999": [],
+    "SELECT id, k3 FROM update_bench WHERE id = 1792": [
+      {
+        "id": 1792,
+        "k3": -1792
+      }
+    ],
+    "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [
+      {
+        "id": 1792
+      }
+    ]
+  },
+  "candidate": {
+    "SELECT id FROM update_bench WHERE k3 = 0": [
+      {
+        "id": 0
+      }
+    ],
+    "SELECT id FROM update_bench WHERE k3 = -1791": [
+      {
+        "id": 1791
+      }
+    ],
+    "SELECT id FROM update_bench WHERE k3 = -1792": [],
+    "SELECT id FROM update_bench WHERE k3 = -99999": [],
+    "SELECT id, k3 FROM update_bench WHERE id = 1792": [
+      {
+        "id": 1792,
+        "k3": -1792
+      }
+    ],
+    "SELECT id FROM update_bench WHERE k3 + 0 = -1792": [
+      {
+        "id": 1792
+      }
+    ]
+  }
+}

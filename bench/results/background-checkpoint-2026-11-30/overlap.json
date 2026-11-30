@@ -1,0 +1,74 @@
+[
+  {
+    "case": "0-btree-batch-payload-r0",
+    "round": 1,
+    "section": "matrix",
+    "completed": 4,
+    "matched_audited_update": 4,
+    "overlaps_most_of_update": 4
+  },
+  {
+    "case": "1-btree-batch-payload-r0",
+    "round": 1,
+    "section": "matrix",
+    "completed": 4,
+    "matched_audited_update": 4,
+    "overlaps_most_of_update": 4
+  },
+  {
+    "case": "1-btree-batch-key-r0",
+    "round": 1,
+    "section": "matrix",
+    "completed": 4,
+    "matched_audited_update": 4,
+    "overlaps_most_of_update": 4
+  },
+  {
+    "case": "4-btree-batch-payload-r0",
+    "round": 1,
+    "section": "matrix",
+    "completed": 4,
+    "matched_audited_update": 4,
+    "overlaps_most_of_update": 4
+  },
+  {
+    "case": "4-btree-batch-key-r0",
+    "round": 1,
+    "section": "matrix",
+    "completed": 5,
+    "matched_audited_update": 4,
+    "overlaps_most_of_update": 4
+  },
+  {
+    "case": "4-btree-batch-payload-r1",
+    "round": 1,
+    "section": "matrix",
+    "completed": 4,
+    "matched_audited_update": 4,
+    "overlaps_most_of_update": 4
+  },
+  {
+    "case": "4-btree-batch-payload-r0",
+    "round": 1,
+    "section": "primary_repeats",
+    "completed": 5,
+    "matched_audited_update": 5,
+    "overlaps_most_of_update": 5
+  },
+  {
+    "case": "4-btree-batch-payload-r0",
+    "round": 2,
+    "section": "primary_repeats",
+    "completed": 5,
+    "matched_audited_update": 5,
+    "overlaps_most_of_update": 5
+  },
+  {
+    "case": "4-btree-batch-payload-r0",
+    "round": 3,
+    "section": "primary_repeats",
+    "completed": 5,
+    "matched_audited_update": 5,
+    "overlaps_most_of_update": 5
+  }
+]
