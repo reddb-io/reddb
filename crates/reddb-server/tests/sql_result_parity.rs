@@ -46,6 +46,14 @@ fn text_cast_regex_filters_distinct_aggregate_inputs() {
         Some(&Value::Integer(2))
     );
 
+    let result = runtime
+        .execute_query("SELECT 'Alpha' ~ '(?i)^a' AS matched")
+        .expect("quoted regex flags remain in SQL mode");
+    assert_eq!(
+        result.result.records[0].get("matched"),
+        Some(&Value::Boolean(true))
+    );
+
     let error = runtime
         .execute_query("SELECT COUNT(*) FILTER (WHERE n::text ~ '[') FROM regex_values")
         .expect_err("malformed regex must fail");

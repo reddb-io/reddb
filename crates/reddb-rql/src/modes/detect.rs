@@ -173,12 +173,6 @@ pub fn detect_mode(input: &str) -> QueryMode {
         || lower.starts_with("describe ")
         || lower.starts_with("desc ")
     {
-        // But check if it's SPARQL-style SELECT with ?variable.
-        // Bare SQL placeholders (`?`) and numbered placeholders (`?1`)
-        // must stay in SQL mode for parameter binding.
-        if lower.starts_with("select ") && has_sparql_variable(&lower) {
-            return QueryMode::Sparql;
-        }
         return QueryMode::Sql;
     }
 
@@ -192,23 +186,52 @@ pub fn detect_mode(input: &str) -> QueryMode {
 
 /// Check for SPARQL-specific patterns
 fn has_sparql_pattern(lower: &str) -> bool {
-    // SPARQL variables start with ? or $
-    // SPARQL has WHERE { } with triple patterns
+    let mut has_question_mark = false;
+    let mut has_prefixed_name = false;
+    for chunk in unquoted_chunks(lower) {
+        if has_sparql_variable(chunk)
+            || chunk.contains(" where {")
+            || chunk.contains(" where{")
+            || chunk.contains(":<")
+            || chunk.contains("> :")
+        {
+            return true;
+        }
+        has_question_mark |= chunk.contains('?');
+        has_prefixed_name |= chunk.as_bytes().windows(3).any(|bytes| {
+            bytes[0] == b' ' && bytes[1] == b':' && is_sparql_variable_start(bytes[2])
+        });
+    }
+    has_question_mark && has_prefixed_name
+}
 
-    // Check for ?variable pattern. Bare SQL placeholders (`?`) and
-    // numbered placeholders (`?1`) are not SPARQL variables.
-    let has_var = has_sparql_variable(lower);
-
-    // Check for typical SPARQL structure
-    let has_triple_pattern = lower.contains(" where {") || lower.contains(" where{");
-
-    // Check for RDF predicates (prefixed URIs like :predicate or prefix:pred)
-    let has_prefix_pattern = lower.contains(":")
-        && (lower.contains(":<")
-            || lower.contains("> :")
-            || lower.contains(" :") && lower.contains("?"));
-
-    has_var || has_triple_pattern || has_prefix_pattern
+fn unquoted_chunks(mut query: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if query.is_empty() {
+            return None;
+        }
+        let Some(open) = query.find(['\'', '"']) else {
+            return Some(std::mem::take(&mut query));
+        };
+        let plain = &query[..open];
+        let quote = char::from(query.as_bytes()[open]);
+        let quoted = &query[open + 1..];
+        let mut chars = quoted.char_indices().peekable();
+        query = "";
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\\' {
+                chars.next();
+            } else if ch == quote {
+                if chars.peek().is_some_and(|(_, next)| *next == quote) {
+                    chars.next();
+                } else {
+                    query = &quoted[index + 1..];
+                    break;
+                }
+            }
+        }
+        Some(plain)
+    })
 }
 
 fn has_sparql_variable(input: &str) -> bool {
@@ -326,6 +349,14 @@ mod tests {
         );
         assert_eq!(
             detect_mode("SELECT name FROM t WHERE id = ?1"),
+            QueryMode::Sql
+        );
+        assert_eq!(
+            detect_mode("SELECT 'O''Brien' ~ '(?i)where {' AS matched"),
+            QueryMode::Sql
+        );
+        assert_eq!(
+            detect_mode("SELECT COUNT(*) FILTER (WHERE n :: text ~ ?) FROM t"),
             QueryMode::Sql
         );
         assert_eq!(

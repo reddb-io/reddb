@@ -1822,7 +1822,9 @@ fn classify_sqlstate(msg: &str) -> &'static str {
         "22003" // numeric_value_out_of_range
     } else if detail == "invalid regular expression" {
         "2201B" // invalid_regular_expression
-    } else if detail == "operator ~ requires text operands" {
+    } else if detail == "operator ~ requires text operands"
+        || detail.starts_with("unary neg not defined for ")
+    {
         "42883" // undefined_function
     } else if detail.starts_with("join aggregate column ") && detail.ends_with(" is ambiguous") {
         "42702" // ambiguous_column
