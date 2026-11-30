@@ -1139,10 +1139,11 @@ fn resolve_group_by_value(
     }
 
     match group_expr {
-        Expr::Column { field, .. } => resolve_runtime_field(record, field, None, None)
-            .map(try_secret_runtime_input)
-            .transpose()
-            .map(Option::flatten),
+        // A row without the column holds NULL in it: it joins the NULL group.
+        Expr::Column { field, .. } => match resolve_runtime_field(record, field, None, None) {
+            Some(value) => try_secret_runtime_input(value),
+            None => Ok(Some(Value::Null)),
+        },
         _ => {
             let Some(projection) = projection_from_expr(group_expr) else {
                 return Ok(None);

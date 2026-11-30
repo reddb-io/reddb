@@ -3531,6 +3531,97 @@ mod tests {
         );
     }
 
+    /// Rows inserted together after ADD COLUMN keep the new column's values,
+    /// in memory and after a checkpoint and a reopen; a row inserted before
+    /// it reads NULL there and joins the NULL group of a GROUP BY.
+    #[test]
+    fn rows_inserted_together_after_add_column_keep_its_values() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("alter.rdb");
+        let values = |rt: &RedDBRuntime| {
+            let result = rt
+                .execute_query("SELECT id, e FROM t ORDER BY id")
+                .expect("select");
+            result
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    let text = |name: &str| match record.get(name) {
+                        Some(Value::Text(text)) => Some(text.to_string()),
+                        Some(Value::Null) | None => None,
+                        other => panic!("{name}: {other:?}"),
+                    };
+                    (text("id").expect("id"), text("e"))
+                })
+                .collect::<Vec<_>>()
+        };
+        let groups = |rt: &RedDBRuntime, sql: &str| {
+            let result = rt.execute_query(sql).expect(sql);
+            let mut groups = result
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    let e = match record.get("e") {
+                        Some(Value::Text(text)) => Some(text.to_string()),
+                        Some(Value::Null) | None => None,
+                        other => panic!("e: {other:?}"),
+                    };
+                    let n = match record.get("n").or_else(|| record.get("COUNT(*)")) {
+                        Some(Value::Integer(n)) => *n as u64,
+                        Some(Value::UnsignedInteger(n)) => *n,
+                        Some(Value::BigInt(n)) => *n as u64,
+                        other => panic!("n: {other:?}"),
+                    };
+                    (e, n)
+                })
+                .collect::<Vec<_>>();
+            groups.sort();
+            groups
+        };
+        let expected = vec![
+            ("1".to_string(), None),
+            ("2".to_string(), Some("v2".to_string())),
+            ("3".to_string(), None),
+            ("4".to_string(), Some("v4".to_string())),
+        ];
+        let expected_groups = vec![
+            (None, 2),
+            (Some("v2".to_string()), 1),
+            (Some("v4".to_string()), 1),
+        ];
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            for sql in [
+                "CREATE TABLE t (id TEXT PRIMARY KEY, g TEXT)",
+                "INSERT INTO t (id, g) VALUES ('0', 'x'), ('1', 'x')",
+                "DELETE FROM t WHERE id = '0'",
+                "ALTER TABLE t ADD COLUMN e TEXT",
+                "INSERT INTO t (id, g, e) VALUES ('2', 'x', 'v2'), ('3', 'x', NULL), \
+                 ('4', 'x', 'v4')",
+            ] {
+                rt.execute_query(sql).expect(sql);
+            }
+            assert_eq!(values(&rt), expected, "in memory");
+            assert_eq!(
+                groups(&rt, "SELECT e, COUNT(*) AS n FROM t GROUP BY e"),
+                expected_groups
+            );
+            assert_eq!(
+                groups(&rt, "SELECT g, e, COUNT(*) AS n FROM t GROUP BY g, e"),
+                expected_groups
+            );
+            rt.checkpoint().expect("checkpoint");
+        }
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        assert_eq!(values(&rt), expected, "after a reopen");
+        assert_eq!(
+            groups(&rt, "SELECT g, e, COUNT(*) AS n FROM t GROUP BY g, e"),
+            expected_groups
+        );
+    }
+
     /// DROP COLUMN on event-enabled table must succeed; non-column ALTERs
     /// (like ENABLE ROW LEVEL SECURITY) must also succeed without emitting.
     #[test]
