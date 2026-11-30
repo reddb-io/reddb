@@ -7,7 +7,7 @@ use super::super::*;
 use super::policy_columns::*;
 use crate::auth::column_policy_gate::ColumnAccessRequest;
 use crate::auth::UserId;
-use reddb_rql::ast::TableSource;
+use reddb_rql::ast::{Expr, TableSource};
 
 impl RedDBRuntime {
     /// Apply table-level read authorization and RLS rewriting for a
@@ -160,6 +160,16 @@ impl RedDBRuntime {
                 .cloned()
                 .map(|field| Projection::Field(field, None)),
         );
+        if let Some(having) = &join.having {
+            reddb_engine::query::parameters::visit_expr(having, &mut |expr| {
+                if let Expr::Column { field, .. } = expr {
+                    if !matches!(field, FieldRef::TableColumn { table, column } if table.is_empty() && column == "*")
+                    {
+                        projections.push(Projection::Field(field.clone(), None));
+                    }
+                }
+            });
+        }
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
         for (table, columns) in by_table {

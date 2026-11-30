@@ -160,6 +160,52 @@ fn group_by_join_aggregates_orders_and_paginates_groups() {
 }
 
 #[test]
+fn having_on_join_filters_with_hidden_aggregates_before_pagination() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(l.row_no + r.r_no) > 25 AND COUNT(*) = 2 ORDER BY bucket LIMIT 1")
+        .expect("HAVING uses aggregates outside SELECT");
+    assert_eq!(result.result.columns, vec!["bucket"]);
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("bucket"),
+        Some(&Value::Integer(20))
+    );
+    assert_eq!(result.result.records[0].column_names().len(), 1);
+
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(r.r_no) >= 20 ORDER BY bucket NULLS FIRST LIMIT 1 OFFSET 1")
+        .expect("exclude unknown HAVING before OFFSET");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("bucket"),
+        Some(&Value::Integer(20))
+    );
+}
+
+#[test]
+fn having_on_join_checks_group_columns_nulls_and_wide_integer_sums() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT COUNT(*) AS pairs FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING r_no IS NULL AND SUM(r.r_no) IS NULL")
+        .expect("HAVING can inspect a hidden group key and NULL aggregate");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("pairs"),
+        Some(&Value::Integer(2))
+    );
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(9223372036854775807) > 9223372036854775807")
+        .expect("HAVING preserves exact comparison of sums above i64");
+    assert_eq!(result.result.records.len(), 2);
+
+    let error = runtime
+        .execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING l.row_no > 1")
+        .expect_err("HAVING must reject ungrouped input columns");
+    assert!(error.to_string().contains("must appear in GROUP BY"));
+}
+
+#[test]
 fn group_by_outer_join_combines_null_keys_and_omits_empty_groups() {
     let runtime = runtime_with_rows();
     let result = runtime
@@ -240,10 +286,18 @@ fn group_by_join_authorizes_unprojected_group_columns() {
     set_current_auth_identity("reader".to_string(), Role::Write);
     let allowed = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no");
     let denied = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no");
+    let denied_having = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no HAVING SUM(r.r_no) > 0");
     clear_current_auth_identity();
 
     assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
     let error = denied.expect_err("protected grouping column").to_string();
+    assert!(
+        error.contains("cannot select column `compat_r.r_no`"),
+        "{error}"
+    );
+    let error = denied_having
+        .expect_err("protected aggregate argument in HAVING")
+        .to_string();
     assert!(
         error.contains("cannot select column `compat_r.r_no`"),
         "{error}"

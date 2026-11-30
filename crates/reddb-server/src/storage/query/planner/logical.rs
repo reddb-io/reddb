@@ -81,7 +81,9 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             let estimate = estimate_cardinality(expr);
             let effective_projections = effective_join_projections(query);
             let grouped = !query.group_by.is_empty();
-            let aggregate = grouped || has_aggregate_projections(&effective_projections);
+            let aggregate = grouped
+                || query.having.is_some()
+                || has_aggregate_projections(&effective_projections);
             let effective_filter = effective_join_filter(query);
             let join_strategy = join_strategy_hint(query);
             details.insert(
@@ -172,6 +174,7 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                                 .join(", "),
                         ),
                         ("order_by", order_by_summary(&query.order_by)),
+                        ("having", query.having.is_some().to_string()),
                     ]),
                     (!grouped).then(|| CardinalityEstimate::new(1.0, 1.0)),
                     node,

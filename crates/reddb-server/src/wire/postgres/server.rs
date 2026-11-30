@@ -1822,6 +1822,8 @@ fn classify_sqlstate(msg: &str) -> &'static str {
         && detail.contains(" must appear in group by")
     {
         "42803" // grouping_error
+    } else if detail == "having requires a boolean expression" {
+        "42804" // datatype_mismatch
     } else if detail.starts_with("join aggregate column ") && detail.ends_with(" does not exist") {
         "42703" // undefined_column
     } else if lower.contains("order by position ") && lower.contains(" is not in the select list") {

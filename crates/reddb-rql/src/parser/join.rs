@@ -174,7 +174,7 @@ impl<'a> Parser<'a> {
         // Parse ON condition
         self.expect(Token::On)?;
         let on = self.parse_graph_join_condition()?;
-        let (filter, group_by, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
             self.parse_join_post_clauses()?;
         let graph_query = GraphQuery {
             alias,
@@ -191,6 +191,7 @@ impl<'a> Parser<'a> {
             on,
             filter,
             group_by,
+            having,
             order_by,
             limit,
             offset,
@@ -251,6 +252,7 @@ impl<'a> Parser<'a> {
             on,
             filter: None,
             group_by: Vec::new(),
+            having: None,
             order_by: Vec::new(),
             limit: None,
             offset: None,
@@ -262,7 +264,7 @@ impl<'a> Parser<'a> {
             return self.parse_join_query(expr);
         }
 
-        let (filter, group_by, order_by, limit, offset, _, return_) =
+        let (filter, group_by, having, order_by, limit, offset, _, return_) =
             self.parse_join_post_clauses()?;
         let return_ = normalize_table_join_return_projections(return_);
         let return_items = return_
@@ -272,6 +274,7 @@ impl<'a> Parser<'a> {
         if let QueryExpr::Join(join) = &mut expr {
             join.filter = filter;
             join.group_by = group_by;
+            join.having = having;
             join.order_by = order_by;
             join.limit = limit;
             join.offset = offset;
@@ -293,7 +296,7 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, group_by, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
             self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
@@ -303,6 +306,7 @@ impl<'a> Parser<'a> {
             on,
             filter,
             group_by,
+            having,
             order_by,
             limit,
             offset,
@@ -323,7 +327,7 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, group_by, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
             self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
@@ -333,6 +337,7 @@ impl<'a> Parser<'a> {
             on,
             filter,
             group_by,
+            having,
             order_by,
             limit,
             offset,
@@ -353,7 +358,7 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, group_by, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
             self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
@@ -363,6 +368,7 @@ impl<'a> Parser<'a> {
             on,
             filter,
             group_by,
+            having,
             order_by,
             limit,
             offset,
@@ -377,6 +383,7 @@ impl<'a> Parser<'a> {
         (
             Option<crate::ast::Filter>,
             Vec<FieldRef>,
+            Option<Expr>,
             Vec<crate::ast::OrderByClause>,
             Option<u64>,
             Option<u64>,
@@ -387,6 +394,7 @@ impl<'a> Parser<'a> {
     > {
         let mut filter = None;
         let mut group_by = Vec::new();
+        let mut having = None;
         let mut order_by = Vec::new();
         let mut limit = None;
         let mut offset = None;
@@ -417,6 +425,8 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
+            } else if !group_by.is_empty() && self.consume_ident_ci("HAVING")? {
+                having = Some(self.parse_expr()?);
             } else if self.consume(&Token::Order)? {
                 self.expect(Token::By)?;
                 order_by = self.parse_order_by_list()?;
@@ -438,6 +448,7 @@ impl<'a> Parser<'a> {
         Ok((
             filter,
             group_by,
+            having,
             order_by,
             limit,
             offset,

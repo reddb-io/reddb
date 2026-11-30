@@ -680,6 +680,10 @@ fn parameterize_join_query(query: &JoinQuery, next_index: &mut usize) -> Option<
         join_type: query.join_type,
         on: query.on.clone(),
         group_by: query.group_by.clone(),
+        having: query
+            .having
+            .as_ref()
+            .map(|expr| parameterize_expr(expr, next_index)),
         filter: query
             .filter
             .as_ref()
@@ -711,6 +715,10 @@ fn bind_join_query(query: &JoinQuery, binds: &[Value]) -> Option<JoinQuery> {
         join_type: query.join_type,
         on: query.on.clone(),
         group_by: query.group_by.clone(),
+        having: match &query.having {
+            Some(expr) => Some(bind_expr(expr, binds)?),
+            None => None,
+        },
         filter: query
             .filter
             .as_ref()

@@ -1119,7 +1119,7 @@ impl UnifiedExecutor {
 
     /// Execute a join query
     fn exec_join(&self, query: &JoinQuery) -> Result<UnifiedResult, ExecutionError> {
-        if !query.group_by.is_empty() {
+        if !query.group_by.is_empty() || query.having.is_some() {
             return Err(ExecutionError::new(
                 "GROUP BY on joins requires the runtime executor",
             ));

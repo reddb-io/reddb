@@ -108,6 +108,16 @@ pub fn runtime_partial_cmp(
 }
 
 pub fn runtime_exact_integer_cmp(left: &Value, right: &Value) -> Option<Ordering> {
+    // A wide integer SUM uses DecimalText beyond the signed 64-bit range.
+    if matches!(left, Value::DecimalText(_)) || matches!(right, Value::DecimalText(_)) {
+        let integer = |value: &Value| match value {
+            Value::Integer(value) | Value::BigInt(value) => Some(i128::from(*value)),
+            Value::UnsignedInteger(value) => Some(i128::from(*value)),
+            Value::DecimalText(value) => value.parse::<i128>().ok(),
+            _ => None,
+        };
+        return Some(integer(left)?.cmp(&integer(right)?));
+    }
     match (left, right) {
         (
             Value::Integer(left) | Value::BigInt(left),
