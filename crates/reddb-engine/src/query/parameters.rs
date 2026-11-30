@@ -1277,7 +1277,8 @@ fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
     }
 }
 
-fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, visit: &mut F) {
+/// Visit an expression and its children in the current query scope.
+pub fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, visit: &mut F) {
     visit(expr);
     match expr {
         Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => {}
