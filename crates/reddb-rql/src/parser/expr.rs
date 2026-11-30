@@ -28,6 +28,7 @@
 //!  10   OR
 //!  20   AND
 //!  25   NOT                      (prefix)
+//!  28   IS NOT DISTINCT FROM
 //!  30   = <> < <= > >=           (comparison)
 //!  32   IS NULL / IS NOT NULL    (postfix)
 //!  33   BETWEEN … AND …          (postfix)
@@ -217,7 +218,13 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            let Some((op, prec)) = self.peek_binop() else {
+            let operator = if self.starts_is_not_distinct_from()? {
+                let op = BinOp::IsNotDistinctFrom;
+                Some((op, op.precedence()))
+            } else {
+                self.peek_binop()
+            };
+            let Some((op, prec)) = operator else {
                 // Not a standard infix op — check for postfix forms.
                 if min_prec <= 32 {
                     let (node, consumed_postfix) = self.try_parse_postfix(left)?;
@@ -247,6 +254,10 @@ impl<'a> Parser<'a> {
                     self.max_tokens,
                     self.position(),
                 ));
+            }
+            if op == BinOp::IsNotDistinctFrom {
+                left = self.parse_is_predicate(left)?;
+                continue;
             }
             self.advance()?; // consume the operator token
             let start_span = self.span_start_of(&left);
@@ -1317,19 +1328,8 @@ impl<'a> Parser<'a> {
     fn try_parse_postfix(&mut self, left: Expr) -> Result<(Expr, bool), ParseError> {
         let start = self.span_start_of(&left);
 
-        // IS [NOT] NULL
-        if self.consume(&Token::Is)? {
-            let negated = self.consume(&Token::Not)?;
-            self.expect(Token::Null)?;
-            let end = self.position();
-            return Ok((
-                Expr::IsNull {
-                    operand: Box::new(left),
-                    negated,
-                    span: Span::new(start, end),
-                },
-                true,
-            ));
+        if self.check(&Token::Is) {
+            return self.parse_is_predicate(left).map(|expr| (expr, true));
         }
 
         if matches!(self.peek(), Token::Not) {
@@ -1344,6 +1344,39 @@ impl<'a> Parser<'a> {
         }
 
         self.parse_between_or_in_postfix(left, start, false)
+    }
+
+    pub(super) fn starts_is_not_distinct_from(&mut self) -> Result<bool, ParseError> {
+        if !self.check(&Token::Is) || !matches!(self.peek_next()?, Token::Not) {
+            return Ok(false);
+        }
+        let mut lookahead = self.lexer.clone();
+        lookahead.next_token()?;
+        Ok(matches!(lookahead.next_token()?.token, Token::Distinct))
+    }
+
+    pub(super) fn parse_is_predicate(&mut self, left: Expr) -> Result<Expr, ParseError> {
+        let start = self.span_start_of(&left);
+        self.expect(Token::Is)?;
+        let negated = self.consume(&Token::Not)?;
+        if negated && self.consume(&Token::Distinct)? {
+            self.expect(Token::From)?;
+            let op = BinOp::IsNotDistinctFrom;
+            let right = self.parse_expr_prec(op.precedence() + 1)?;
+            let span = Span::new(start, self.span_end_of(&right));
+            return Ok(Expr::BinaryOp {
+                op,
+                lhs: Box::new(left),
+                rhs: Box::new(right),
+                span,
+            });
+        }
+        self.expect(Token::Null)?;
+        Ok(Expr::IsNull {
+            operand: Box::new(left),
+            negated,
+            span: Span::new(start, self.position()),
+        })
     }
 
     fn parse_between_or_in_postfix(

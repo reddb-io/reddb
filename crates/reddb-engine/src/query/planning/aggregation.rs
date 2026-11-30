@@ -484,7 +484,13 @@ fn render_expr_signature_unchecked(expr: &Expr) -> Option<String> {
                     render_expr_signature_unchecked(rhs)?
                 ))
             }
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some(format!(
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::IsNotDistinctFrom => Some(format!(
                 "({}{}{})",
                 render_expr_signature_unchecked(lhs)?,
                 render_binop_compare_symbol(*op),
@@ -584,7 +590,13 @@ fn render_binop_signature_name(op: BinOp) -> &'static str {
         BinOp::Div => "DIV",
         BinOp::Mod => "MOD",
         BinOp::Concat => "CONCAT",
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => "CMP",
+        BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge
+        | BinOp::IsNotDistinctFrom => "CMP",
         BinOp::And => "AND",
         BinOp::Or => "OR",
     }
@@ -598,6 +610,7 @@ fn render_binop_compare_symbol(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsNotDistinctFrom => " IS NOT DISTINCT FROM ",
         _ => "?",
     }
 }

@@ -629,6 +629,7 @@ impl std::error::Error for LexerError {}
 pub const JSON_LITERAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// RQL Lexer
+#[derive(Clone)]
 pub struct Lexer<'a> {
     /// Original input text — kept so the JSON sub-mode can slice raw
     /// bytes between `{` and the matching `}` without re-tokenising.
