@@ -1309,8 +1309,11 @@ mod tests {
     fn dirty_writeback_does_not_write_home_without_the_wal_barrier() {
         let path = temp_db_path();
         let pager = Pager::open(&path, PagerConfig::default()).expect("open pager");
-        let page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
         let id = page.page_id();
+        page.insert_cell(b"initial", b"durable")
+            .expect("original cell");
+        pager.write_page(id, page).expect("prepare original image");
         pager.sync().expect("persist the original image");
         let original = pager.read_page(id).expect("original image");
         let mut changed = original.clone();
