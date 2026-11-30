@@ -69,6 +69,7 @@ impl reddb_engine::query::runtime::projection::ProjectionHost for RuntimeProject
             record: source,
             table_name: self.table_name,
             table_alias: self.table_alias,
+            regex_cache: None,
         };
         crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(expression, &row)
     }

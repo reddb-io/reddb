@@ -20,6 +20,7 @@ use reddb_engine::query::runtime::aggregation::{
     aggregate_projection_result_with_host, aggregate_value_to_f64, base_function_name,
     build_aggregate_group_key, CompiledAggPlan, ProjSlot, SlottedAggState,
 };
+use reddb_engine::query::runtime::text::RegexCache;
 use reddb_rql::ast::{BinOp, UnaryOp};
 use reddb_rql::sql_lowering::{
     aggregate_filter_projection, case_condition_projection, effective_join_filter,
@@ -465,11 +466,16 @@ struct JoinAggregateRow<'a> {
     fields: &'a HashMap<FieldRef, usize>,
     inputs: [&'a [Value]; 2],
     sensitive: Cell<bool>,
+    regex_cache: &'a RegexCache,
 }
 
 impl Row for JoinAggregateRow<'_> {
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.try_get(field).ok().flatten()
+    }
+
+    fn regex_cache(&self) -> Option<&RegexCache> {
+        Some(self.regex_cache)
     }
 
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
@@ -644,6 +650,7 @@ fn aggregate_join_records(
     } else {
         records
     };
+    let regex_cache = RegexCache::default();
     for record in inputs {
         let inputs = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS].map(|key| {
             match record.get(key) {
@@ -655,6 +662,7 @@ fn aggregate_join_records(
             fields: &fields,
             inputs,
             sensitive: Cell::new(false),
+            regex_cache: &regex_cache,
         };
         let group = if grouped {
             let keys = query

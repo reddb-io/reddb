@@ -1820,6 +1820,10 @@ fn classify_sqlstate(msg: &str) -> &'static str {
         "22012" // division_by_zero
     } else if detail == "arithmetic overflow in div" {
         "22003" // numeric_value_out_of_range
+    } else if detail == "invalid regular expression" {
+        "2201B" // invalid_regular_expression
+    } else if detail == "operator ~ requires text operands" {
+        "42883" // undefined_function
     } else if detail.starts_with("join aggregate column ") && detail.ends_with(" is ambiguous") {
         "42702" // ambiguous_column
     } else if detail.starts_with("join aggregate column ")

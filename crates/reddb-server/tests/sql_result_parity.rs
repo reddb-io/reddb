@@ -15,6 +15,59 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn text_cast_regex_filters_distinct_aggregate_inputs() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE regex_values (bucket INT, n INT, pattern TEXT)",
+        "INSERT INTO regex_values (bucket, n, pattern) VALUES (1,123,'^123$'),(1,123,'never'),(1,9123,'123'),(1,8,'8'),(2,NULL,'.'),(2,42,'^9'),(3,-123,'^-')",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query("SELECT bucket, SUM(DISTINCT n) FILTER (WHERE n::text ~ '123') AS total, COUNT(*) FILTER (WHERE n::text ~ pattern) AS matched FROM regex_values GROUP BY bucket ORDER BY bucket")
+        .expect("regex in independent aggregate filters");
+    let [first, second, third] = result.result.records.as_slice() else {
+        panic!("expected three groups");
+    };
+    assert_eq!(first.get("total"), Some(&Value::Integer(9246)));
+    assert_eq!(first.get("matched"), Some(&Value::Integer(3)));
+    assert_eq!(second.get("total"), Some(&Value::Null));
+    assert_eq!(second.get("matched"), Some(&Value::Integer(0)));
+    assert_eq!(third.get("total"), Some(&Value::Integer(-123)));
+    assert_eq!(third.get("matched"), Some(&Value::Integer(1)));
+
+    let result = runtime
+        .execute_query(
+            "SELECT COUNT(*) AS matched FROM regex_values WHERE n::text ~ '^12' AND bucket = 1",
+        )
+        .expect("regex in a WHERE predicate");
+    assert_eq!(
+        result.result.records[0].get("matched"),
+        Some(&Value::Integer(2))
+    );
+
+    let error = runtime
+        .execute_query("SELECT COUNT(*) FILTER (WHERE n::text ~ '[') FROM regex_values")
+        .expect_err("malformed regex must fail");
+    assert!(
+        error.to_string().contains("invalid regular expression"),
+        "{error}"
+    );
+}
+
+#[test]
+fn text_cast_regex_in_a_join_filter_uses_qualified_columns() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT SUM(DISTINCT r.r_no) FILTER (WHERE r.r_no::text ~ '^1') AS total FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code")
+        .expect("regex filter on a joined aggregate");
+    assert_eq!(
+        result.result.records[0].get("total"),
+        Some(&Value::Integer(10))
+    );
+}
+
+#[test]
 fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
