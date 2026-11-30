@@ -524,7 +524,7 @@ where
             Err(PgWireError::Eof) => return Ok(()),
             Err(e) => return Err(e),
         };
-        // Keep the Parse error as the only response to this extended-query batch.
+        // A failed Parse or Bind ends this extended-query batch at Sync.
         if discard_until_sync
             && !matches!(&frame, FrontendMessage::Sync | FrontendMessage::Terminate)
         {
@@ -585,7 +585,7 @@ where
                 .await?;
             }
             FrontendMessage::Bind(msg) => {
-                handle_bind(
+                discard_until_sync = !handle_bind(
                     &mut stream,
                     &prepared_registry,
                     &prepared,
@@ -754,10 +754,20 @@ async fn handle_bind<S>(
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::BindMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
+    if msg.portal.is_empty() {
+        if let Some(replaced) = portals.remove("") {
+            release_prepared_if_unreferenced(
+                prepared_registry,
+                replaced.prepared_id,
+                prepared,
+                portals,
+            );
+        }
+    }
     let Some(stmt) = prepared.get(&msg.statement) else {
         send_error(
             stream,
@@ -765,13 +775,13 @@ where
             &format!("prepared statement {:?} does not exist", msg.statement),
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     };
     let params = match bind_pg_params(stmt, &msg) {
         Ok(params) => params,
         Err(err) => {
             send_error(stream, "22023", &err).await?;
-            return Ok(());
+            return Ok(false);
         }
     };
     let replaced = portals.insert(
@@ -794,7 +804,8 @@ where
             portals,
         );
     }
-    write_frame(stream, &BackendMessage::BindComplete).await
+    write_frame(stream, &BackendMessage::BindComplete).await?;
+    Ok(true)
 }
 
 async fn handle_describe<S>(
@@ -2309,6 +2320,85 @@ mod tests {
 
         write_frontend_frame(&mut client_io, b'X', Vec::new()).await;
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_bind_does_not_execute_the_previous_unnamed_portal() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        runtime
+            .execute_query("CREATE TABLE bind_rows (n INT)")
+            .expect("create test table");
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let server_runtime = Arc::clone(&runtime);
+        let server = tokio::spawn(async move {
+            handle_connection(
+                server_io,
+                server_runtime,
+                Arc::new(PgWireConfig::default()),
+                None,
+            )
+            .await
+            .expect("serve PostgreSQL session");
+        });
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+        write_frontend_frame(
+            &mut client,
+            b'P',
+            parse_body(
+                "",
+                "INSERT INTO bind_rows (n) VALUES ($1)",
+                &[PgOid::Int4.as_u32()],
+            ),
+        )
+        .await;
+        write_frontend_frame(
+            &mut client,
+            b'B',
+            bind_body("", "", &[0], &[Some(b" +17 ")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', Vec::new()).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"12CZ"
+        );
+
+        write_frontend_frame(
+            &mut client,
+            b'B',
+            bind_body("", "", &[0], &[Some(b"4 2")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', Vec::new()).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"EZ"
+        );
+        assert_eq!(error_response_field(&frames[0].1, b'C'), Some("22023"));
+
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', Vec::new()).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"EZ"
+        );
+        assert_eq!(error_response_field(&frames[0].1, b'C'), Some("34000"));
+
+        let result = runtime
+            .execute_query("SELECT n FROM bind_rows")
+            .expect("read committed rows");
+        let [row] = result.result.records.as_slice() else {
+            panic!("the valid bind must insert exactly one row");
+        };
+        assert_eq!(row.get("n"), Some(&Value::Integer(17)));
+        write_frontend_frame(&mut client, b'X', Vec::new()).await;
+        server.await.expect("join PostgreSQL session");
     }
 
     #[test]
