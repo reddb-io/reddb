@@ -83,10 +83,7 @@ pub fn coerce(
         DataType::Time => parse_time(input),
         DataType::Decimal => parse_decimal(input),
         DataType::Enum => parse_enum(input, enum_variants.unwrap_or(&[])),
-        DataType::Integer => input
-            .parse::<i64>()
-            .map(Value::Integer)
-            .map_err(|e| e.to_string()),
+        DataType::Integer => parse_signed_integer(input).map(Value::Integer),
         DataType::UnsignedInteger => input
             .parse::<u64>()
             .map(Value::UnsignedInteger)
@@ -127,10 +124,7 @@ pub fn coerce(
                 .map_err(String::from)
         }
         DataType::ColorAlpha => parse_color_alpha(input),
-        DataType::BigInt => input
-            .parse::<i64>()
-            .map(Value::BigInt)
-            .map_err(|e| e.to_string()),
+        DataType::BigInt => parse_signed_integer(input).map(Value::BigInt),
         DataType::KeyRef => parse_key_ref(input),
         DataType::DocRef => parse_doc_ref(input),
         DataType::TableRef => Ok(Value::TableRef(input.to_string())),
@@ -140,6 +134,15 @@ pub fn coerce(
             .map_err(|e| e.to_string()),
         _ => Ok(Value::text(input.to_string())), // fallback for unsupported coercions
     }
+}
+
+/// Parse a signed decimal integer with optional surrounding SQL whitespace.
+pub fn parse_signed_integer(input: &str) -> Result<i64, String> {
+    // PostgreSQL's integer input accepts the C-locale whitespace characters.
+    input
+        .trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+        .parse::<i64>()
+        .map_err(|err| err.to_string())
 }
 
 fn parse_color(input: &str) -> Result<Value, String> {
@@ -676,6 +679,23 @@ fn civil_days(year: i32, month: u32, day: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_integer_coercion_trims_only_surrounding_sql_whitespace() {
+        assert_eq!(
+            coerce(" \t\n\r\x0b\x0c-42 \r", DataType::Integer, None),
+            Ok(Value::Integer(-42))
+        );
+        assert_eq!(
+            coerce(" +9223372036854775807 ", DataType::BigInt, None),
+            Ok(Value::BigInt(i64::MAX))
+        );
+        for target in [DataType::Integer, DataType::BigInt] {
+            for input in ["\t ", " 4 2 ", "- 42", "\u{a0}42", " +9223372036854775808 "] {
+                assert!(coerce(input, target, None).is_err(), "{input:?}");
+            }
+        }
+    }
 
     // --- Color ---
 
