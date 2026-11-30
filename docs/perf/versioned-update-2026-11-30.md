@@ -4,8 +4,9 @@ The experiment tests whether RedDB should combine the ordered B-tree overlay
 operations for an UPDATE that leaves the indexed key intact. The old physical
 posting and new physical posting still both need maintenance. The candidate
 would reuse one projection and take one overlay write lock per eligible
-index. The equality sidecar and durable write path would keep their current
-operations.
+index. The measurement separates the ordered overlay from the equality
+sidecar and durable write path. The hypothesis comes from PostgreSQL heap-only
+updates, as implemented in [pgrust](https://github.com/malisper/pgrust/blob/df8a9bb44e98dc01f54e383affe3980aaaef0d49/crates/backend/access/heap/heapam/src/dml.rs#L3271).
 
 The agreed entry criterion is at least 15% of runtime UPDATE time in the
 ordered overlay in the primary case. The primary case updates an unindexed
@@ -19,8 +20,8 @@ most 5% regression on the p50, observed p95 and sampled RSS controls.
 
 The ordered overlay accounted for **0.12%** of internal UPDATE time in
 the primary case. The primary run spent 49 ms on ordered postings and
-72 ms on the equality sidecar across all 128 requests. The experiment
-stopped at the entry criterion and the engine code stays unchanged.
+72 ms on the equality sidecar across all 128 requests. The entry criterion
+limits this delivery to the benchmark and diagnostic evidence.
 
 An additional run selected the exact same rows by a range on the indexed
 `k2` column. The payload, number of requests and four secondary B-trees
@@ -95,7 +96,10 @@ before drawing conclusions about relative throughput.
   and native snapshot suites passed 19 of 21 tests. Two failures reproduced
   from the reference engine on Windows. The cold-catalog test could not
   reuse a page after a deliberately induced proof failure. The shrunk-tree
-  test exceeded the 30-second fixture preparation deadline.
+  test exceeded the 30-second fixture preparation deadline. A manual run
+  of the same release test child reached its marker in 87.5 seconds. After
+  forced process termination, reopening returned exactly the expected row
+  with RID 5000.
 
 ## Reproduce
 
@@ -127,6 +131,14 @@ as `$lab/red-v1.43.10.exe` and run the current binary on its output.
 
 ```powershell
 python bench/query/versioned_update.py --baseline "$lab/red-main.exe" --baseline-revision $base --rounds 1 --main-only --rows 256 --updated 64 --batch 8 --seed-with "$lab/red-v1.43.10.exe" --out "$lab/compat"
+```
+
+The release build and focused test commands were
+
+```powershell
+cargo check --release --locked --bin red
+cargo test --release --locked --no-fail-fast -p reddb-io-server --test cold_catalog --test index_mvcc_fault_recovery --test pager_allocation_recovery --test pager_flush_memory --test physical_delete_root_publication --test positional_row_update_reopen -- --test-threads=1
+cargo test --release --locked -p reddb-io-server --test vacuum_snapshot_horizon -- --test-threads=1
 ```
 
 The two binaries use the same storage code. The diagnostic build adds elapsed
