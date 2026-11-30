@@ -34,7 +34,7 @@ pub fn compare_runtime_values(
 }
 
 pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
-    if let Some(ordering) = runtime_exact_integer_cmp(left, right) {
+    if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return ordering == Ordering::Equal;
     }
 
@@ -67,7 +67,7 @@ pub fn runtime_partial_cmp(
         let right = secret_input(right.clone())?;
         return runtime_partial_cmp(&left, &right, secret_input);
     }
-    if let Some(ordering) = runtime_exact_integer_cmp(left, right) {
+    if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return Some(ordering);
     }
 
@@ -105,6 +105,16 @@ pub fn runtime_partial_cmp(
         (Value::Boolean(left), Value::Boolean(right)) => Some(left.cmp(right)),
         _ => None,
     }
+}
+
+pub fn runtime_exact_numeric_cmp(left: &Value, right: &Value) -> Option<Ordering> {
+    runtime_exact_integer_cmp(left, right).or_else(|| {
+        if matches!(left, Value::DecimalText(_)) || matches!(right, Value::DecimalText(_)) {
+            reddb_types::value_compare::partial_compare_values(left, right)
+        } else {
+            None
+        }
+    })
 }
 
 pub fn runtime_exact_integer_cmp(left: &Value, right: &Value) -> Option<Ordering> {

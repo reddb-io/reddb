@@ -4,14 +4,14 @@ use super::{join_aggregate_argument, JoinAggregateGroup, JoinGroupColumn};
 use crate::storage::query::evaluator::EvalError;
 use crate::{RedDBError, RedDBResult};
 use reddb_engine::query::parameters::visit_expr;
-use reddb_rql::ast::{Expr, FieldRef, Projection};
+use reddb_rql::ast::{BinOp, Expr, FieldRef, Projection, UnaryOp};
 use reddb_rql::sql_lowering::expr_to_projection;
 use reddb_types::Value;
 use std::cell::Cell;
 
 enum HavingValue<'a> {
     Group(JoinGroupColumn<'a>),
-    Aggregate(usize),
+    Aggregate { index: usize, as_float: bool },
 }
 
 pub(super) struct JoinHaving<'a> {
@@ -41,7 +41,7 @@ impl<'a> JoinHaving<'a> {
             aggregates: Vec::new(),
             arguments: Vec::new(),
         };
-        plan.predicate = plan.bind(predicate, group_column, visible_count)?;
+        plan.predicate = plan.bind(predicate, group_column, visible_count, false)?;
         visit_expr(&plan.predicate, &mut |expr| {
             plan.sensitive_literal |= matches!(
                 expr,
@@ -59,10 +59,11 @@ impl<'a> JoinHaving<'a> {
         expr: &'a Expr,
         group_column: &impl Fn(&'a FieldRef) -> RedDBResult<JoinGroupColumn<'a>>,
         visible_count: usize,
+        arithmetic: bool,
     ) -> RedDBResult<Expr> {
         let reference = match expr {
             Expr::Column { field, .. } => HavingValue::Group(group_column(field)?),
-            Expr::FunctionCall { args, .. } => {
+            Expr::FunctionCall { name, args, .. } => {
                 let projection = expr_to_projection(expr).ok_or_else(|| {
                     RedDBError::Query("unsupported HAVING aggregate on joins".into())
                 })?;
@@ -70,20 +71,34 @@ impl<'a> JoinHaving<'a> {
                 let position = visible_count + self.aggregates.len();
                 self.aggregates.push(projection);
                 self.arguments.push(argument);
-                HavingValue::Aggregate(position)
+                // Arithmetic on AVG retains its existing floating behavior.
+                // Comparisons consume the exact decimal result.
+                HavingValue::Aggregate {
+                    index: position,
+                    as_float: arithmetic && name.eq_ignore_ascii_case("AVG"),
+                }
             }
             Expr::Literal { .. } => return Ok(expr.clone()),
             Expr::BinaryOp { op, lhs, rhs, .. } => {
+                let arithmetic = matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                );
                 return Ok(Expr::binop(
                     *op,
-                    self.bind(lhs, group_column, visible_count)?,
-                    self.bind(rhs, group_column, visible_count)?,
+                    self.bind(lhs, group_column, visible_count, arithmetic)?,
+                    self.bind(rhs, group_column, visible_count, arithmetic)?,
                 ));
             }
             Expr::UnaryOp { op, operand, span } => {
                 return Ok(Expr::UnaryOp {
                     op: *op,
-                    operand: Box::new(self.bind(operand, group_column, visible_count)?),
+                    operand: Box::new(self.bind(
+                        operand,
+                        group_column,
+                        visible_count,
+                        *op == UnaryOp::Neg,
+                    )?),
                     span: *span,
                 });
             }
@@ -93,7 +108,7 @@ impl<'a> JoinHaving<'a> {
                 span,
             } => {
                 return Ok(Expr::IsNull {
-                    operand: Box::new(self.bind(operand, group_column, visible_count)?),
+                    operand: Box::new(self.bind(operand, group_column, visible_count, false)?),
                     negated: *negated,
                     span: *span,
                 });
@@ -106,9 +121,9 @@ impl<'a> JoinHaving<'a> {
                 span,
             } => {
                 return Ok(Expr::Between {
-                    target: Box::new(self.bind(target, group_column, visible_count)?),
-                    low: Box::new(self.bind(low, group_column, visible_count)?),
-                    high: Box::new(self.bind(high, group_column, visible_count)?),
+                    target: Box::new(self.bind(target, group_column, visible_count, false)?),
+                    low: Box::new(self.bind(low, group_column, visible_count, false)?),
+                    high: Box::new(self.bind(high, group_column, visible_count, false)?),
                     negated: *negated,
                     span: *span,
                 });
@@ -120,10 +135,10 @@ impl<'a> JoinHaving<'a> {
                 span,
             } => {
                 return Ok(Expr::InList {
-                    target: Box::new(self.bind(target, group_column, visible_count)?),
+                    target: Box::new(self.bind(target, group_column, visible_count, false)?),
                     values: values
                         .iter()
-                        .map(|value| self.bind(value, group_column, visible_count))
+                        .map(|value| self.bind(value, group_column, visible_count, false))
                         .collect::<RedDBResult<_>>()?,
                     negated: *negated,
                     span: *span,
@@ -148,7 +163,7 @@ impl<'a> JoinHaving<'a> {
             .iter()
             .filter_map(|reference| match reference {
                 HavingValue::Group(column) => Some(column),
-                HavingValue::Aggregate(_) => None,
+                HavingValue::Aggregate { .. } => None,
             })
     }
 
@@ -167,7 +182,16 @@ impl<'a> JoinHaving<'a> {
                 HavingValue::Group(key) => {
                     (&group.values[key.index], group.sensitive_keys[key.index])
                 }
-                HavingValue::Aggregate(index) => (&values[*index].0, values[*index].1),
+                HavingValue::Aggregate { index, as_float } => {
+                    let (value, is_sensitive) = &values[*index];
+                    if *as_float {
+                        if let Value::DecimalText(decimal) = value {
+                            sensitive.set(sensitive.get() || *is_sensitive);
+                            return decimal.parse::<f64>().ok().map(Value::Float);
+                        }
+                    }
+                    (value, *is_sensitive)
+                }
             };
             sensitive.set(sensitive.get() || is_sensitive);
             Some(value.clone())

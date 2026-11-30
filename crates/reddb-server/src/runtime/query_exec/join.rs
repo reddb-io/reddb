@@ -484,6 +484,56 @@ impl JoinAggregateGroup {
     }
 }
 
+fn join_integer_average(total: i128, count: u64) -> Value {
+    if count == 0 {
+        return Value::Null;
+    }
+    let leading_group = |mut number: u128| {
+        let mut weight = 0_i32;
+        while number >= 10_000 {
+            number /= 10_000;
+            weight += 1;
+        }
+        (weight, number)
+    };
+    let magnitude = total.unsigned_abs();
+    let count = u128::from(count);
+    let (sum_weight, sum_digit) = leading_group(magnitude);
+    let (count_weight, count_digit) = leading_group(count);
+    // PostgreSQL estimates the quotient's weight in groups of four digits
+    // and aims for at least 16 significant decimal digits.
+    let quotient_weight = sum_weight - count_weight - i32::from(sum_digit <= count_digit);
+    let scale = (16 - 4 * quotient_weight).max(0) as usize;
+
+    // Divide one decimal digit at a time so scaling the full i128 sum
+    // cannot overflow. The u64 divisor bounds the scale to 36 digits.
+    let mut whole = magnitude / count;
+    let mut remainder = magnitude % count;
+    let mut fraction = 0_u128;
+    for _ in 0..scale {
+        remainder *= 10;
+        fraction = fraction * 10 + remainder / count;
+        remainder %= count;
+    }
+    if remainder * 2 >= count {
+        fraction += 1;
+        if fraction == 10_u128.pow(scale as u32) {
+            whole += 1;
+            fraction = 0;
+        }
+    }
+    let sign = if total < 0 && (whole != 0 || fraction != 0) {
+        "-"
+    } else {
+        ""
+    };
+    if scale == 0 {
+        Value::DecimalText(format!("{sign}{whole}"))
+    } else {
+        Value::DecimalText(format!("{sign}{whole}.{fraction:0scale$}"))
+    }
+}
+
 fn aggregate_join_records(
     db: &RedDB,
     query: &JoinQuery,
@@ -638,11 +688,20 @@ fn aggregate_join_records(
                 let mut sensitive = false;
                 if let Projection::Function(name, args) = typed {
                     if let Some(index) = plan.sum_count_slot(args) {
-                        if base_function_name(name) == "SUM" && !value.is_null() {
-                            if let Some(total) = group.integer_sums[index] {
-                                value = i64::try_from(total)
-                                    .map(Value::Integer)
-                                    .unwrap_or_else(|_| Value::DecimalText(total.to_string()));
+                        if let Some(total) = group.integer_sums[index] {
+                            match base_function_name(name) {
+                                "SUM" if !value.is_null() => {
+                                    value = i64::try_from(total)
+                                        .map(Value::Integer)
+                                        .unwrap_or_else(|_| Value::DecimalText(total.to_string()))
+                                }
+                                "AVG" => {
+                                    value = join_integer_average(
+                                        total,
+                                        group.state.sum_agg_counts[index],
+                                    )
+                                }
+                                _ => {}
                             }
                         }
                         sensitive = group.sensitive[index];

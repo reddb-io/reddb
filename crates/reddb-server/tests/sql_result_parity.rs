@@ -52,7 +52,10 @@ fn sum_and_avg_aggregate_join_matches_before_pagination() {
     assert_eq!(result.result.records.len(), 1);
     let record = &result.result.records[0];
     assert_eq!(record.get("total"), Some(&Value::Integer(8)));
-    assert_eq!(record.get("average"), Some(&Value::Float(15.0)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("15.0000000000000000".into()))
+    );
     assert_eq!(record.get("pairs"), Some(&Value::Integer(2)));
     for predicate in ["l.row_no < 0", "l.row_no = 2"] {
         let result = runtime
@@ -84,7 +87,10 @@ fn outer_join_aggregates_keep_same_named_columns_on_their_own_side() {
     let record = &result.result.records[0];
     assert_eq!(record.get("lhs"), Some(&Value::Integer(37)));
     assert_eq!(record.get("rhs"), Some(&Value::Integer(40)));
-    assert_eq!(record.get("average"), Some(&Value::Float(40.0 / 3.0)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("13.3333333333333333".into()))
+    );
     let result = runtime
         .execute_query("SELECT SUM(l.amount) AS lhs FROM compat_amt_l l LEFT JOIN compat_amt_r r ON l.id = r.id WHERE r.amount IS NULL")
         .expect("filter null-extended and explicitly null inputs");
@@ -109,7 +115,10 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
         .expect("numeric expressions over both inputs");
     let record = &result.result.records[0];
     assert_eq!(record.get("total"), Some(&Value::Integer(70)));
-    assert_eq!(record.get("average"), Some(&Value::Float(12.5)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("12.5000000000000000".into()))
+    );
     // RedDB promotes integer division to Float, including inside aggregates.
     assert_eq!(record.get("integer_division"), Some(&Value::Integer(10)));
     assert_eq!(record.get("float_division"), Some(&Value::Integer(10)));
@@ -119,9 +128,13 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
 fn sum_join_integers_preserves_values_beyond_float_and_signed_integer_ranges() {
     let runtime = runtime_with_rows();
     let result = runtime
-        .execute_query("SELECT AVG(9007199254740993) AS approx_avg, SUM(9007199254740993) AS total, SUM(9223372036854775807) AS wide, SUM(9007199254740993 + 0) AS integer_total, SUM(9007199254740993 + 0.0) AS float_total FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code")
+        .execute_query("SELECT AVG(9007199254740993) AS large_avg, SUM(9007199254740993) AS total, SUM(9223372036854775807) AS wide, SUM(9007199254740993 + 0) AS integer_total, SUM(9007199254740993 + 0.0) AS float_total FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code")
         .expect("integer SUM remains exact even when sharing an AVG input");
     let record = &result.result.records[0];
+    assert_eq!(
+        record.get("large_avg"),
+        Some(&Value::DecimalText("9007199254740993.0000".into()))
+    );
     assert_eq!(
         record.get("total"),
         Some(&Value::Integer(36_028_797_018_963_972))
@@ -150,7 +163,10 @@ fn group_by_join_aggregates_orders_and_paginates_groups() {
     let record = &result.result.records[0];
     assert_eq!(record.get("bucket"), Some(&Value::Integer(10)));
     assert_eq!(record.get("total"), Some(&Value::Integer(25)));
-    assert_eq!(record.get("average"), Some(&Value::Float(2.5)));
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("2.5000000000000000".into()))
+    );
     assert_eq!(record.get("pairs"), Some(&Value::Integer(2)));
     assert!(runtime
         .execute_query("SELECT l.row_no, COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no")
@@ -176,6 +192,48 @@ fn having_on_join_filters_with_hidden_aggregates_before_pagination() {
     let result = runtime
         .execute_query("SELECT r.r_no AS bucket FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(r.r_no) >= 20 ORDER BY bucket NULLS FIRST LIMIT 1 OFFSET 1")
         .expect("exclude unknown HAVING before OFFSET");
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(
+        result.result.records[0].get("bucket"),
+        Some(&Value::Integer(20))
+    );
+}
+
+#[test]
+fn avg_join_integers_keeps_fractional_precision_after_cancellation() {
+    let runtime = runtime_with_rows();
+    runtime
+        .execute_query("CREATE TABLE compat_avg (row_no INT, amount BIGINT)")
+        .expect("table");
+    runtime.execute_query("INSERT INTO compat_avg (row_no, amount) VALUES (1,9007199254740993),(1,-9007199254740992),(1,0),(1,NULL)").expect("amounts");
+    let result = runtime
+        .execute_query("SELECT AVG(a.amount) AS average, AVG(-a.amount) AS negative, AVG(l.row_no + 0.5) AS float_avg FROM compat_avg a JOIN compat_l l ON l.row_no = a.row_no")
+        .expect("average exact inputs before rounding");
+    let record = &result.result.records[0];
+    assert_eq!(
+        record.get("average"),
+        Some(&Value::DecimalText("0.33333333333333333333".into()))
+    );
+    assert_eq!(
+        record.get("negative"),
+        Some(&Value::DecimalText("-0.33333333333333333333".into()))
+    );
+    assert_eq!(record.get("float_avg"), Some(&Value::Float(1.5)));
+}
+
+#[test]
+fn avg_join_integers_remains_numeric_in_having_and_order_by() {
+    let runtime = runtime_with_rows();
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket, AVG(l.row_no + r.r_no) AS average FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING AVG(l.row_no + r.r_no) BETWEEN 12.49 AND 22.51 AND AVG(9007199254740993) > 9007199254740992 ORDER BY average DESC")
+        .expect("decimal averages compare numerically");
+    let records = &result.result.records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].get("bucket"), Some(&Value::Integer(20)));
+    assert_eq!(records[1].get("bucket"), Some(&Value::Integer(10)));
+    let result = runtime
+        .execute_query("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING AVG(l.row_no + r.r_no) + 1 > 20")
+        .expect("AVG values still work with arithmetic in HAVING");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("bucket"),

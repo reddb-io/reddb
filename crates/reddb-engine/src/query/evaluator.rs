@@ -62,7 +62,7 @@
 
 use std::sync::Arc;
 
-use super::runtime::values::runtime_exact_integer_cmp;
+use super::runtime::values::runtime_exact_numeric_cmp;
 use reddb_rql::ast::{BinOp, Expr, FieldRef, UnaryOp};
 use reddb_types::coerce::coerce_via_catalog;
 use reddb_types::coercion_spine;
@@ -343,13 +343,13 @@ fn eval_binary(
         return Ok(Value::Null);
     }
 
-    // Compare integer representations before numeric promotion can round large
-    // values or reject a u64 that exceeds the signed range.
+    // Compare exact numerics before promotion can round large values or
+    // reject an unsigned integer outside the signed range.
     if matches!(
         op,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
     ) {
-        if let Some(order) = runtime_exact_integer_cmp(&l, &r) {
+        if let Some(order) = runtime_exact_numeric_cmp(&l, &r) {
             return Ok(Value::Boolean(match op {
                 BinOp::Eq => order.is_eq(),
                 BinOp::Ne => !order.is_eq(),
@@ -606,7 +606,7 @@ where
 /// the values aren't comparable — callers surface this as
 /// [`EvalError::OperatorMismatch`].
 fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    if let Some(order) = runtime_exact_integer_cmp(a, b) {
+    if let Some(order) = runtime_exact_numeric_cmp(a, b) {
         return Some(order);
     }
     match (a, b) {
@@ -635,7 +635,7 @@ fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 }
 
 fn values_equal(a: &Value, b: &Value) -> bool {
-    if let Some(order) = runtime_exact_integer_cmp(a, b) {
+    if let Some(order) = runtime_exact_numeric_cmp(a, b) {
         return order.is_eq();
     }
     match (a, b) {
