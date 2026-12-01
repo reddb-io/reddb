@@ -820,15 +820,23 @@ fn indexed_query_can_retry(query: &TableQuery, store: &super::index_store::Index
                 | Projection::Field(_, _)
         )
     });
-    let plain_filter = effective_table_filter(query).as_ref().is_none_or(|filter| {
+    let filter = effective_table_filter(query);
+    // Pure trailing expression conjuncts are applied to index candidates (#3074).
+    let expression_residual = filter.as_ref().is_some_and(|filter| {
+        runtime_filter_contains_compare_expr(filter)
+            && !is_universal_query_source(&query.table)
+            && super::expression_residual::lookup_filter(filter, &query.table, store).is_some()
+    });
+    let plain_filter = filter.as_ref().is_none_or(|filter| {
         !runtime_filter_contains_compare_expr(filter)
             || cron_filter_window(filter, query)
                 .is_some_and(|(column, _, _)| store.has_cron_index(&query.table, column))
+            || expression_residual
     });
-    let plain_where = query
-        .where_expr
-        .as_ref()
-        .is_none_or(indexed_where_can_retry);
+    let plain_where = query.where_expr.as_ref().is_none_or(|expr| {
+        indexed_where_can_retry(expr)
+            || (expression_residual && super::expression_residual::pure_scalar_expr(expr))
+    });
     plain_source
         && plain_select
         && plain_columns
@@ -1161,6 +1169,39 @@ fn execute_runtime_canonical_table_query_inner(
                     }
                 }
                 return execute_table_plan_with_candidates(db, query, ids.as_deref());
+            }
+        }
+    }
+
+    // ── EXPRESSION RESIDUAL PATH (#3074) ──
+    // The plain conjuncts name the candidates; the scan's plan operators
+    // apply the complete WHERE, trailing expressions included, with ORDER BY
+    // and the window, to them. Without candidates the plan reads the
+    // collection, as it did before.
+    if let (false, Some(store), Some(filter)) = (
+        requires_mvcc_index_fallback,
+        index_store,
+        effective_filter.as_ref(),
+    ) {
+        if !is_universal_query_source(&query.table) && indexed_query_can_retry(query, store) {
+            if let Some(lookup) =
+                super::expression_residual::lookup_filter(filter, &query.table, store)
+            {
+                let Some(ids) =
+                    super::expression_residual::candidates(&lookup, &query.table, store)?
+                else {
+                    return execute_table_plan_with_candidates(db, query, None);
+                };
+                // The scan's operators, without its catalog-wide statistics.
+                let plan = CanonicalPlanner::new(db).build_over_candidates(query, ids.len());
+                let table_name = query.table.as_str();
+                let context = RuntimeTableExecutionContext {
+                    query,
+                    table_name,
+                    table_alias: query.alias.as_deref().unwrap_or(table_name),
+                    candidate_ids: Some(&*ids),
+                };
+                return execute_runtime_canonical_table_node(db, &plan.root, &context);
             }
         }
     }
