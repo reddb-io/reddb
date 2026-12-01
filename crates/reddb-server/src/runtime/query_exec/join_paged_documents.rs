@@ -3,6 +3,7 @@ use super::*;
 use crate::catalog::CollectionModel;
 use crate::runtime::impl_core::capture_current_snapshot;
 use crate::runtime::index_store::IndexMethodKind;
+use crate::runtime::memory_admission::QueryBufferReservation;
 use crate::runtime::paged_hash_index::{join_hash_key, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
 use crate::runtime::record_search::{
     runtime_table_record_from_entity_ref_with_schema, set_source_collection,
@@ -14,6 +15,12 @@ use crate::storage::StoreError;
 use reddb_rql::ast::TableSource;
 
 type JoinInputs = (Vec<UnifiedRecord>, Vec<UnifiedRecord>);
+type PagedJoinInputs = (JoinInputs, Option<QueryBufferReservation>);
+
+// Preserve the previous outer workspace ceiling while charging small records
+// by their retained size. Reserve scratch for one decoded/projected row.
+const ROW_SCRATCH_BYTES: usize = PROBE_ROW_BYTES_MAX * 3;
+const DOCUMENT_WORKSPACE_MAX: usize = 48 * 1024 * 1024;
 
 pub(super) fn try_inputs(
     runtime: &RedDBRuntime,
@@ -21,7 +28,7 @@ pub(super) fn try_inputs(
     query: &JoinQuery,
     join_type: &JoinType,
     fields: [&FieldRef; 2],
-) -> RedDBResult<Option<JoinInputs>> {
+) -> RedDBResult<Option<PagedJoinInputs>> {
     let sources = [query.left.as_ref(), query.right.as_ref()];
     let [QueryExpr::Table(left), QueryExpr::Table(right)] = sources else {
         return Ok(None);
@@ -143,19 +150,24 @@ pub(super) fn try_inputs(
         candidates.postings.dedup();
         documents = load_documents(runtime, document, fields[document_side], &candidates)?;
     }
-    let documents = match documents {
-        Some(records) if current() => records,
-        _ => execute_runtime_canonical_expr_node(
-            runtime,
-            &node.children[document_side],
-            sources[document_side],
-        )?,
+    let (documents, memory) = match documents {
+        Some((records, memory)) if current() => (records, Some(memory)),
+        stale => {
+            drop(stale);
+            let documents = execute_runtime_canonical_expr_node(
+                runtime,
+                &node.children[document_side],
+                sources[document_side],
+            )?;
+            (documents, None)
+        }
     };
-    Ok(Some(if document_side == 0 {
+    let inputs = if document_side == 0 {
         (documents, probe)
     } else {
         (probe, documents)
-    }))
+    };
+    Ok(Some((inputs, memory)))
 }
 
 fn load_documents(
@@ -163,16 +175,17 @@ fn load_documents(
     document: &TableQuery,
     field: &FieldRef,
     candidates: &JoinHashCandidates,
-) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+) -> RedDBResult<Option<(Vec<UnifiedRecord>, QueryBufferReservation)>> {
     let postings = &candidates.postings;
     let db = runtime.db();
     let collection = document.table.as_str();
     let Some(manager) = db.store().get_collection(collection) else {
         return Ok(None);
     };
-    let Some(_memory) =
-        runtime.try_reserve_query_buffer(PROBE_ROW_BYTES_MAX * 3 * postings.len().max(1))
-    else {
+    let id_bytes = postings.len() * std::mem::size_of::<EntityId>();
+    let mut retained = postings.len() * std::mem::size_of::<UnifiedRecord>();
+    let scratch = id_bytes + ROW_SCRATCH_BYTES;
+    let Some(mut memory) = runtime.try_reserve_query_buffer(retained + scratch) else {
         return Ok(None);
     };
     let rids: Vec<_> = postings.iter().map(|(_, rid)| *rid).collect();
@@ -203,21 +216,30 @@ fn load_documents(
         if actual != Some(postings[position].0) {
             return false;
         }
+        let bytes = record.retained_heap_bytes();
+        let next = retained.saturating_add(bytes);
+        if next.saturating_add(scratch) > DOCUMENT_WORKSPACE_MAX || !memory.try_grow(bytes) {
+            return false;
+        }
+        retained = next;
         found += 1;
         records.push(record);
         true
     });
     match result {
         Ok(()) if found == postings.len() => {
+            drop(rids);
+            memory.shrink_to(retained);
             crate::runtime::function_budget::charge(found as u64)?;
             tracing::debug!(
                 collection,
                 candidates = found,
                 resident_postings = candidates.resident_postings,
                 resident_rows = candidates.resident_rows,
+                retained_bytes = retained,
                 "paged HASH document join"
             );
-            Ok(Some(records))
+            Ok(Some((records, memory)))
         }
         Ok(()) | Err(StoreError::ReadLimitExceeded { .. }) => Ok(None),
         Err(error) => Err(error.into()),

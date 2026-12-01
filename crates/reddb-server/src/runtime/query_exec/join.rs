@@ -992,13 +992,25 @@ pub(crate) fn execute_runtime_canonical_join_base(
         )?,
         _ => None,
     };
-    let (mut left_records, mut right_records) = match pruned_inputs {
+    let (inputs, _document_memory) = match pruned_inputs {
         Some(inputs) => inputs,
         None => (
-            execute_runtime_canonical_expr_node(runtime, &node.children[0], query.left.as_ref())?,
-            execute_runtime_canonical_expr_node(runtime, &node.children[1], query.right.as_ref())?,
+            (
+                execute_runtime_canonical_expr_node(
+                    runtime,
+                    &node.children[0],
+                    query.left.as_ref(),
+                )?,
+                execute_runtime_canonical_expr_node(
+                    runtime,
+                    &node.children[1],
+                    query.right.as_ref(),
+                )?,
+            ),
+            None,
         ),
     };
+    let (mut left_records, mut right_records) = inputs;
 
     let projections = effective_join_projections(query);
     if !query.group_by.is_empty()

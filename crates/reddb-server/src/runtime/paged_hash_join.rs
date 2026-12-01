@@ -4,10 +4,7 @@ use reddb_engine::query::runtime::values::{runtime_value_number, runtime_value_t
 use reddb_types::Value;
 
 const UNCOVERED: [u8; 1] = [0];
-const POSTINGS_MAX: usize = 256;
-// Allow for base postings shadowed by pending writes before enforcing the
-// smaller materialization limit.
-const BASE_POSTINGS_MAX: usize = 1024;
+const POSTINGS_MAX: usize = 1024;
 // Bound the resident projection work under the publication lock.
 const RESIDENT_ROWS_MAX: usize = 4096;
 const RESIDENT_BYTES_MAX: usize = 16 * 1024 * 1024;
@@ -159,7 +156,7 @@ impl RuntimeHashIndex {
             background_tasks: None,
         };
         let Some(reservation) = runtime.try_reserve_query_buffer(
-            BASE_POSTINGS_MAX * std::mem::size_of::<(JoinHashKey, EntityId)>(),
+            POSTINGS_MAX * std::mem::size_of::<(JoinHashKey, EntityId)>(),
         ) else {
             return Ok(None);
         };
@@ -200,7 +197,7 @@ impl RuntimeHashIndex {
                 .candidates(write_posting_key(key, &mut key_bytes))
                 .map_err(storage_error)?;
             while let Some(id) = cursor.next_id().map_err(storage_error)? {
-                if postings.len() == BASE_POSTINGS_MAX {
+                if postings.len() == POSTINGS_MAX {
                     return Ok(None);
                 }
                 postings.push((key, id));
@@ -222,9 +219,6 @@ impl RuntimeHashIndex {
         }
         postings.retain(|(_, id)| !manager.backing_row_is_shadowed(*id));
         let base_postings = postings.len();
-        if base_postings > POSTINGS_MAX {
-            return Ok(None);
-        }
 
         let projection = JoinProjection(Arc::clone(&self.projection));
         let mut resident_rows = 0;
