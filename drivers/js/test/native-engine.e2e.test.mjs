@@ -30,7 +30,7 @@ async function checkStorageLifecycle(options) {
           await db.query('BEGIN')
           await db.query('INSERT INTO items (id) VALUES (2)')
           await db.query('ROLLBACK')
-          assert.deepEqual(rows(await db.query('SELECT id FROM items')), [{ id: 1 }])
+          assert.deepEqual(rows(await db.query('SELECT id FROM items')).map(row => row.id), [1])
 
           const entries = await readdir(directory)
           if (uri === 'memory://') {
