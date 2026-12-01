@@ -171,6 +171,8 @@ def main():
                 trace = join_trace(work / "publication.log")
                 report["publication"][name]["live_resident_postings"] = trace.get("resident_postings", 0)
                 report["publication"][name]["live_resident_rows"] = trace.get("resident_rows")
+                if "projected_records" in trace:
+                    report["publication"][name]["live_projected_records"] = trace["projected_records"]
                 if pending_query:
                     report["publication"][name]["live_pending_updates"] = live_pending_updates
 
@@ -180,7 +182,7 @@ def main():
         if not trace:
             raise RuntimeError("candidate did not use the published document postings")
         report["candidate_postings"] = trace["candidates"]
-        for field in ("retained_bytes", "load_us", "materialization_us"):
+        for field in ("retained_bytes", "projected_records", "load_us", "materialization_us"):
             if field in trace:
                 report[f"candidate_{field}"] = trace[field]
         if writes:
@@ -216,10 +218,13 @@ def main():
         }
         old_reader = directory / "old-reader"
         copy_database(directory / "after", old_reader)
-        with server(cases["before"][0], old_reader, "verify") as (client, _):
+        with server(cases["before"][0], old_reader, "verify", TRACE_FILTER) as (client, _):
             check_rows(values(client, statement), expected, "old reader of new checkpoint")
             if pending_query:
                 verify_pending(client, pending_query, args.pending_updates)
+        old_trace = join_trace(old_reader / "verify.log")
+        if old_trace:
+            report["old_reader_trace"] = old_trace
         report["old_reader_verified"] = True
         report["complete"] = True
     finally:

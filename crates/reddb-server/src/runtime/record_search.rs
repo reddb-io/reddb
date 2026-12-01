@@ -828,14 +828,16 @@ pub(super) fn hybrid_candidate_keys(
     }
 }
 
+pub(super) const SOURCE_IDENTITY_FIELDS: [&str; 5] = [
+    "_source_row",
+    "_source_node",
+    "_source_edge",
+    "_source_entity",
+    "_linked_identity",
+];
+
 pub(super) fn runtime_record_identity_key(record: &UnifiedRecord) -> String {
-    for key in [
-        "_source_row",
-        "_source_node",
-        "_source_edge",
-        "_source_entity",
-        "_linked_identity",
-    ] {
+    for key in SOURCE_IDENTITY_FIELDS {
         if let Some(value) = record.get(key) {
             if let Some(fragment) = runtime_identity_fragment(value) {
                 return format!("link:{fragment}");
