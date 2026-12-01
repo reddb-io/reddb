@@ -1293,7 +1293,8 @@ fn archive_put_rate_is_zero_when_idle_and_windowed_under_writes() {
     let _ = writer.join();
     let busy = busy_start.elapsed();
     let busy_wal = cluster.s3.puts(wal).len() - wal_before;
-    let max_windows = (busy.as_secs_f64() / ARCHIVE_WINDOW.as_secs_f64()).ceil() as usize + 1;
+    let max_windows =
+        usize::try_from(busy.as_millis() / ARCHIVE_WINDOW.as_millis()).unwrap_or(usize::MAX) + 2;
     let per_hour = |count: usize, span: Duration| count as f64 * 3600.0 / span.as_secs_f64();
     eprintln!(
         "PUTs/hour idle: wal={:.0} all={:.0} (lease renewals {:.0}); steady writes: wal={:.0} ({} batches acked)",
