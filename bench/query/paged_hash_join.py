@@ -58,6 +58,7 @@ def main():
         "expected_rows": expected,
         "documents": fixture["documents"],
         "body_bytes_per_document": fixture["body_bytes_per_document"],
+        "key_type": fixture.get("key_type", "integer"),
         "engines": {name: binary_identity(*engine) for name, engine in cases.items()},
         "publication": {},
         "samples": [],

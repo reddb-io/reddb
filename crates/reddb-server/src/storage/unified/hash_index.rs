@@ -124,7 +124,7 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError>;
     fn lookup_join_batch(
         &self,
-        _keys: &[u64],
+        _keys: &[JoinHashKey],
     ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
         Ok(None)
     }
@@ -149,9 +149,16 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     }
 }
 
-/// Native numeric join keys paired with physical posting IDs.
+/// Numeric join keys and fixed-width digests of textual join keys.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum JoinHashKey {
+    Number(u64),
+    Text([u8; 32]),
+}
+
+/// Join keys paired with physical posting IDs.
 pub(crate) struct JoinHashCandidates {
-    pub(crate) postings: Vec<(u64, EntityId)>,
+    pub(crate) postings: Vec<(JoinHashKey, EntityId)>,
     pub(crate) _reservation: Box<dyn Send + Sync>,
 }
 
@@ -575,7 +582,7 @@ impl HashIndexManager {
         &self,
         collection: &str,
         index_name: &str,
-        keys: &[u64],
+        keys: &[JoinHashKey],
     ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
         let provider = self
             .indices

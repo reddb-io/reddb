@@ -3,14 +3,14 @@ use super::*;
 use crate::catalog::CollectionModel;
 use crate::runtime::impl_core::capture_current_snapshot;
 use crate::runtime::index_store::IndexMethodKind;
-use crate::runtime::paged_hash_index::PROBE_KEYS_MAX;
+use crate::runtime::paged_hash_index::{join_hash_key, PROBE_KEYS_MAX};
 use crate::runtime::record_search::{
     runtime_table_record_from_entity_ref_with_schema, set_source_collection,
 };
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::query::planner::CanonicalLogicalNode;
+use crate::storage::unified::hash_index::JoinHashKey;
 use crate::storage::StoreError;
-use reddb_engine::query::runtime::values::runtime_value_number;
 use reddb_rql::ast::TableSource;
 
 type JoinInputs = (Vec<UnifiedRecord>, Vec<UnifiedRecord>);
@@ -114,8 +114,8 @@ pub(super) fn try_inputs(
                 probe_table.alias.as_deref(),
             ) {
                 None | Some(Value::Null) => {}
-                Some(value) => match runtime_value_number(&value) {
-                    Some(number) => keys.push(number.to_bits()),
+                Some(value) => match join_hash_key(&value) {
+                    Some(key) => keys.push(key),
                     None => {
                         covered = false;
                         break;
@@ -164,7 +164,7 @@ fn load_documents(
     runtime: &RedDBRuntime,
     document: &TableQuery,
     field: &FieldRef,
-    postings: &[(u64, EntityId)],
+    postings: &[(JoinHashKey, EntityId)],
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     let db = runtime.db();
     let collection = document.table.as_str();
@@ -200,8 +200,7 @@ fn load_documents(
         let actual =
             resolve_runtime_field(&record, field, Some(collection), document.alias.as_deref())
                 .as_ref()
-                .and_then(runtime_value_number)
-                .map(f64::to_bits);
+                .and_then(join_hash_key);
         if actual != Some(postings[position].0) {
             return false;
         }

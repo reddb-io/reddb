@@ -210,6 +210,69 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
     assert_eq!(read(&open()), with_shadow);
 }
 
+#[test]
+fn paged_document_text_join_preserves_exact_keys_after_reopen() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let path = directory.path().join("join.rdb");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+        )
+        .expect("bounded runtime")
+    };
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE text_links (id TEXT, label TEXT)",
+        "INSERT INTO text_links (id,label) VALUES ('café','accent'),('café','duplicate'),('café','decomposed'),('Café','case'),('','empty'),('1','numeric-text'),('true','boolean-text'),('[]','json-text'),('missing','unmatched')",
+        "CREATE DOCUMENT text_docs",
+        r#"INSERT INTO text_docs DOCUMENT VALUES
+          ({"owner":"café","seq":1}),({"owner":"café","seq":2}),({"owner":"Café","seq":3}),
+          ({"owner":"","seq":4}),({"owner":"1","seq":5}),({"owner":"true","seq":6}),
+          ({"owner":[],"seq":7}),({"owner":"café","seq":8}),
+          ({"owner":1,"seq":80}),({"owner":true,"seq":81}),({"owner":null,"seq":82}),({"seq":83})"#,
+        "CREATE INDEX doc_text_owner ON text_docs (owner) USING HASH",
+    ] {
+        runtime.execute_query(sql).expect("fixture SQL");
+    }
+    let rows = |runtime: &RedDBRuntime| {
+        let sql = concat!(
+            "SELECT t.label AS label, d.seq AS seq FROM text_links t ",
+            "LEFT JOIN text_docs d ON t.id = d.owner ORDER BY label, seq",
+        );
+        runtime
+            .execute_query(sql)
+            .expect("text join")
+            .result
+            .records
+            .into_iter()
+            .map(|row| {
+                (
+                    text_field(&row, "label").to_owned(),
+                    row.get("seq").cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        ("accent", Some(1)),
+        ("accent", Some(8)),
+        ("boolean-text", Some(6)),
+        ("case", Some(3)),
+        ("decomposed", Some(2)),
+        ("duplicate", Some(1)),
+        ("duplicate", Some(8)),
+        ("empty", Some(4)),
+        ("json-text", Some(7)),
+        ("numeric-text", Some(5)),
+        ("unmatched", None),
+    ]
+    .map(|(label, seq)| (label.to_owned(), seq.map_or(Value::Null, Value::Integer)));
+    assert_eq!(rows(&runtime), expected);
+    runtime.db().store().persist().expect("publish index");
+    drop(runtime);
+    assert_eq!(rows(&open()), expected);
+}
+
 // Acceptance: HTTP POST stores a JSON document and HTTP GET by id returns it.
 #[test]
 fn http_post_stores_document_and_http_get_by_id_returns_it() {
