@@ -112,3 +112,7 @@ Generate the text variant of the same fixture with:
 python3 bench/query/multimodal_join.py --binary /path/to/red-before \
   --revision BEFORE --key-type text --fixture-only --out /path/to/fixture
 ```
+
+Add `--dirty` to the paired benchmark to commit an insert, two updates,
+and a delete after each preparation checkpoint. It checks the join with
+both live writes and WAL replay. Only the post-replay reads are timed.

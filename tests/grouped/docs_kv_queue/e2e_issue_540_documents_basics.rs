@@ -270,7 +270,34 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
     assert_eq!(rows(&runtime), expected);
     runtime.db().store().persist().expect("publish index");
     drop(runtime);
-    assert_eq!(rows(&open()), expected);
+    let runtime = open();
+    assert_eq!(rows(&runtime), expected);
+    for sql in [
+        "UPDATE text_docs SET owner = 'missing' WHERE seq = 1",
+        "DELETE FROM text_docs WHERE seq = 8",
+        r#"INSERT INTO text_docs DOCUMENT VALUES ({"owner":"café","seq":9})"#,
+    ] {
+        assert_eq!(
+            runtime
+                .execute_query(sql)
+                .expect("pending write")
+                .affected_rows,
+            1
+        );
+    }
+    let mut dirty = expected
+        .into_iter()
+        .filter(|(_, seq)| !matches!(seq, Value::Null | Value::Integer(1 | 8)))
+        .collect::<Vec<_>>();
+    dirty.extend([
+        ("unmatched".to_owned(), Value::Integer(1)),
+        ("accent".to_owned(), Value::Integer(9)),
+        ("duplicate".to_owned(), Value::Integer(9)),
+    ]);
+    dirty.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(rows(&runtime), dirty);
+    drop(runtime);
+    assert_eq!(rows(&open()), dirty);
 }
 
 // Acceptance: HTTP POST stores a JSON document and HTTP GET by id returns it.

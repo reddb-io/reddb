@@ -2,11 +2,12 @@
 use super::*;
 use reddb_engine::query::runtime::values::{runtime_value_number, runtime_value_text_cow};
 use reddb_types::Value;
-use std::sync::atomic::Ordering;
 
 const UNCOVERED: [u8; 1] = [0];
 const POSTINGS_MAX: usize = 256;
+const OVERLAY_ROWS_MAX: usize = 256;
 pub(in crate::runtime) const PROBE_KEYS_MAX: usize = 64;
+pub(in crate::runtime) const PROBE_ROW_BYTES_MAX: usize = 64 * 1024;
 
 pub(in crate::runtime) fn join_storage_name(index: &str) -> String {
     format!(
@@ -67,6 +68,38 @@ impl JoinProjection {
                     | "red_kind"
             )
     }
+    /// An error denotes a row whose fields cannot establish join coverage.
+    fn key(&self, entity: &UnifiedEntity) -> Result<Option<JoinHashKey>, ()> {
+        let EntityData::Row(row) = &entity.data else {
+            return Err(());
+        };
+        let schema = row.schema.as_ref().or(self.0.schema.as_ref());
+        let field = |name: &str| {
+            row.get_field(name).or_else(|| {
+                let position = schema?.iter().position(|column| column == name)?;
+                row.columns.get(position)
+            })
+        };
+        let Some(Value::Json(body)) = field("body") else {
+            return Err(());
+        };
+        let fields = crate::document_body::container_field_names(body).ok_or(())?;
+        // Literal dotted keys can shadow the alias-qualified field in the
+        // executor. Legacy JSON and ambiguous rows make the batch ineligible.
+        if fields.iter().any(|name| name.contains('.'))
+            || row.iter_fields().any(|(name, _)| name.contains('.'))
+            || schema.is_some_and(|names| names.iter().any(|name| name.contains('.')))
+        {
+            return Err(());
+        }
+        let column = &self.0.columns[0];
+        Ok(if fields.contains(column) {
+            let value = crate::document_body::read_body_field(body, column).ok_or(())?;
+            join_hash_key(&value)
+        } else {
+            field(column).and_then(join_hash_key)
+        })
+    }
 }
 
 impl SecondaryIndexProjector for JoinProjection {
@@ -77,44 +110,13 @@ impl SecondaryIndexProjector for JoinProjection {
     ) -> Result<Option<usize>, StoreError> {
         // Retained versions can still be visible (for example an aborted
         // delete). Leave visibility to the reader's snapshot.
-        let uncovered = |key: &mut [u8]| {
-            key[0] = UNCOVERED[0];
-            Ok(Some(UNCOVERED.len()))
-        };
-        let EntityData::Row(row) = &entity.data else {
-            return uncovered(key);
-        };
-        let schema = row.schema.as_ref().or(self.0.schema.as_ref());
-        let field = |name: &str| {
-            row.get_field(name).or_else(|| {
-                let position = schema?.iter().position(|column| column == name)?;
-                row.columns.get(position)
-            })
-        };
-        let Some(Value::Json(body)) = field("body") else {
-            return uncovered(key);
-        };
-        let Some(fields) = crate::document_body::container_field_names(body) else {
-            return uncovered(key);
-        };
-        // Literal dotted keys can shadow the alias-qualified field in the
-        // executor. Legacy JSON and ambiguous rows make the batch ineligible.
-        if fields.iter().any(|name| name.contains('.'))
-            || row.iter_fields().any(|(name, _)| name.contains('.'))
-            || schema.is_some_and(|names| names.iter().any(|name| name.contains('.')))
-        {
-            return uncovered(key);
-        }
-        let column = &self.0.columns[0];
-        let posting = if fields.contains(column) {
-            let Some(value) = crate::document_body::read_body_field(body, column) else {
-                return uncovered(key);
-            };
-            join_hash_key(&value)
-        } else {
-            field(column).and_then(join_hash_key)
-        };
-        Ok(posting.map(|value| write_posting_key(value, key).len()))
+        Ok(match self.key(entity) {
+            Ok(posting) => posting.map(|value| write_posting_key(value, key).len()),
+            Err(()) => {
+                key[0] = UNCOVERED[0];
+                Some(UNCOVERED.len())
+            }
+        })
     }
 }
 
@@ -152,38 +154,75 @@ impl RuntimeHashIndex {
             background_tasks: None,
         };
         let Some(reservation) = runtime.try_reserve_query_buffer(
-            POSTINGS_MAX * std::mem::size_of::<(JoinHashKey, EntityId)>(),
+            POSTINGS_MAX * std::mem::size_of::<(JoinHashKey, EntityId)>()
+                + OVERLAY_ROWS_MAX * std::mem::size_of::<EntityId>(),
         ) else {
             return Ok(None);
         };
-        let generation = self.generation.load(Ordering::Acquire);
         let store = runtime.db().store();
-        let index = store.secondary_index_unfenced(&self.collection, name, identity);
-        // V1 has the same numeric representation and coverage marker, but
-        // cannot establish absence of text. Never reuse it to publish V2.
-        let index = index.or_else(|| {
-            if keys.iter().all(|key| matches!(key, JoinHashKey::Number(_))) {
-                let numeric_identity =
-                    join_identity(&self.identity, 1, b"document-hash-join-numeric-v1");
-                store.secondary_index_unfenced(&self.collection, name, &numeric_identity)
-            } else {
-                None
-            }
-        });
-        let Some(index) = index else {
-            return Ok(None);
-        };
-        {
-            // This projection currently covers only a published base. The
-            // ordinary HASH overlay has different key semantics.
-            let overlay = self.overlay.read();
-            if !overlay.is_authoritative()
-                || !overlay.touched.is_empty()
-                || !self.retired.read().is_empty()
-            {
+        let mut postings = Vec::with_capacity(POSTINGS_MAX);
+        let (index, mut shadowed) = {
+            // The primary backing, resident rows and postings must describe
+            // one publication. Capture only keys and IDs under the fence.
+            let Some(_publication) = store.vault_publication_lock.try_lock() else {
+                return Ok(None);
+            };
+            let index = store.secondary_index_unfenced(&self.collection, name, identity);
+            // V1 covers numeric keys but cannot establish absence of text.
+            let index = index.or_else(|| {
+                if keys.iter().all(|key| matches!(key, JoinHashKey::Number(_))) {
+                    let numeric_identity =
+                        join_identity(&self.identity, 1, b"document-hash-join-numeric-v1");
+                    store.secondary_index_unfenced(&self.collection, name, &numeric_identity)
+                } else {
+                    None
+                }
+            });
+            let Some(index) = index else {
+                return Ok(None);
+            };
+            let Some(manager) = store.get_collection(&self.collection) else {
+                return Ok(None);
+            };
+            let Some((Some(base), mut shadowed)) =
+                manager.checkpoint_backing_view(OVERLAY_ROWS_MAX)
+            else {
+                return Ok(None);
+            };
+            if !index.covers_source(base.as_ref()) {
                 return Ok(None);
             }
-        }
+            shadowed.reserve_exact(OVERLAY_ROWS_MAX - shadowed.len());
+            let projection = JoinProjection(Arc::clone(&self.projection));
+            let mut covered = true;
+            manager.for_each_entity(|entity| {
+                if shadowed.len() == OVERLAY_ROWS_MAX
+                    || crate::storage::unified::memory_size::entity_bytes(entity)
+                        > PROBE_ROW_BYTES_MAX
+                {
+                    covered = false;
+                    return false;
+                }
+                shadowed.push(entity.id);
+                match projection.key(entity) {
+                    Ok(Some(key)) if keys.binary_search(&key).is_ok() => {
+                        postings.push((key, entity.id));
+                    }
+                    Ok(_) => {}
+                    Err(()) => {
+                        covered = false;
+                        return false;
+                    }
+                }
+                true
+            });
+            if !covered {
+                return Ok(None);
+            }
+            (index, shadowed)
+        };
+        let resident_postings = postings.len();
+        shadowed.sort_unstable();
         if index
             .candidates(&UNCOVERED)
             .map_err(storage_error)?
@@ -193,24 +232,24 @@ impl RuntimeHashIndex {
         {
             return Ok(None);
         }
-        let mut postings = Vec::with_capacity(POSTINGS_MAX);
         let mut key_bytes = [0; 33];
         for &key in keys {
             let mut cursor = index
                 .candidates(write_posting_key(key, &mut key_bytes))
                 .map_err(storage_error)?;
             while let Some(id) = cursor.next_id().map_err(storage_error)? {
+                if shadowed.binary_search(&id).is_ok() {
+                    continue;
+                }
                 if postings.len() == POSTINGS_MAX {
                     return Ok(None);
                 }
                 postings.push((key, id));
             }
         }
-        if self.generation.load(Ordering::Acquire) != generation {
-            return Ok(None);
-        }
         Ok(Some(JoinHashCandidates {
             postings,
+            resident_postings,
             _reservation: Box::new(reservation),
         }))
     }

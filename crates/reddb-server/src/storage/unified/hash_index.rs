@@ -122,6 +122,7 @@ pub(crate) fn deferred_rows_of<'a>(
 /// candidates; snapshot visibility and logical uniqueness remain runtime work.
 pub(crate) trait PagedHashIndex: Send + Sync {
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError>;
+    /// Probe sorted, distinct join keys.
     fn lookup_join_batch(
         &self,
         _keys: &[JoinHashKey],
@@ -159,6 +160,7 @@ pub(crate) enum JoinHashKey {
 /// Join keys paired with physical posting IDs.
 pub(crate) struct JoinHashCandidates {
     pub(crate) postings: Vec<(JoinHashKey, EntityId)>,
+    pub(crate) resident_postings: usize,
     pub(crate) _reservation: Box<dyn Send + Sync>,
 }
 

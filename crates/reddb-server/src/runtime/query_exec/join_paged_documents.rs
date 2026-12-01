@@ -3,18 +3,17 @@ use super::*;
 use crate::catalog::CollectionModel;
 use crate::runtime::impl_core::capture_current_snapshot;
 use crate::runtime::index_store::IndexMethodKind;
-use crate::runtime::paged_hash_index::{join_hash_key, PROBE_KEYS_MAX};
+use crate::runtime::paged_hash_index::{join_hash_key, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
 use crate::runtime::record_search::{
     runtime_table_record_from_entity_ref_with_schema, set_source_collection,
 };
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::query::planner::CanonicalLogicalNode;
-use crate::storage::unified::hash_index::JoinHashKey;
+use crate::storage::unified::hash_index::JoinHashCandidates;
 use crate::storage::StoreError;
 use reddb_rql::ast::TableSource;
 
 type JoinInputs = (Vec<UnifiedRecord>, Vec<UnifiedRecord>);
-const ROW_READ_BYTES_MAX: usize = 64 * 1024;
 
 pub(super) fn try_inputs(
     runtime: &RedDBRuntime,
@@ -137,13 +136,12 @@ pub(super) fn try_inputs(
     let mut documents = None;
     if let Some(mut candidates) = candidates {
         // Match the physical scan order before the existing join loop.
-        candidates.postings.sort_unstable_by_key(|(_, rid)| *rid);
-        documents = load_documents(
-            runtime,
-            document,
-            fields[document_side],
-            &candidates.postings,
-        )?;
+        // A seal can move a segment between the growing and sealed scans.
+        candidates
+            .postings
+            .sort_unstable_by_key(|(key, rid)| (*rid, *key));
+        candidates.postings.dedup();
+        documents = load_documents(runtime, document, fields[document_side], &candidates)?;
     }
     let documents = match documents {
         Some(records) if current() => records,
@@ -164,15 +162,16 @@ fn load_documents(
     runtime: &RedDBRuntime,
     document: &TableQuery,
     field: &FieldRef,
-    postings: &[(JoinHashKey, EntityId)],
+    candidates: &JoinHashCandidates,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    let postings = &candidates.postings;
     let db = runtime.db();
     let collection = document.table.as_str();
     let Some(manager) = db.store().get_collection(collection) else {
         return Ok(None);
     };
     let Some(_memory) =
-        runtime.try_reserve_query_buffer(ROW_READ_BYTES_MAX * 3 * postings.len().max(1))
+        runtime.try_reserve_query_buffer(PROBE_ROW_BYTES_MAX * 3 * postings.len().max(1))
     else {
         return Ok(None);
     };
@@ -181,7 +180,7 @@ fn load_documents(
     let resolver = TableRowMvccReadResolver::current_statement();
     let mut records = Vec::with_capacity(postings.len());
     let mut found = 0;
-    let result = manager.try_for_each_id(&rids, ROW_READ_BYTES_MAX, |position, entity| {
+    let result = manager.try_for_each_id(&rids, PROBE_ROW_BYTES_MAX, |position, entity| {
         if !matches!(entity.kind, EntityKind::TableRow { .. }) {
             return false;
         }
@@ -211,7 +210,12 @@ fn load_documents(
     match result {
         Ok(()) if found == postings.len() => {
             crate::runtime::function_budget::charge(found as u64)?;
-            tracing::debug!(collection, candidates = found, "paged HASH document join");
+            tracing::debug!(
+                collection,
+                candidates = found,
+                resident_postings = candidates.resident_postings,
+                "paged HASH document join"
+            );
             Ok(Some(records))
         }
         Ok(()) | Err(StoreError::ReadLimitExceeded { .. }) => Ok(None),
