@@ -122,6 +122,12 @@ pub(crate) fn deferred_rows_of<'a>(
 /// candidates; snapshot visibility and logical uniqueness remain runtime work.
 pub(crate) trait PagedHashIndex: Send + Sync {
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError>;
+    fn lookup_join_batch(
+        &self,
+        _keys: &[u64],
+    ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
+        Ok(None)
+    }
     fn memory_bytes(&self) -> usize;
     /// A row was removed after the last publication; its published posting
     /// is now expected to dangle until the next one.
@@ -141,6 +147,12 @@ pub(crate) trait PagedHashIndex: Send + Sync {
         _new_fields: &[(String, reddb_types::Value)],
     ) {
     }
+}
+
+/// Native numeric join keys paired with physical posting IDs.
+pub(crate) struct JoinHashCandidates {
+    pub(crate) postings: Vec<(u64, EntityId)>,
+    pub(crate) _reservation: Box<dyn Send + Sync>,
 }
 
 /// A single hash index on one or more columns
@@ -557,6 +569,24 @@ impl HashIndexManager {
     ) -> Result<HashCandidates, HashIndexError> {
         self.lookup_candidates(collection, index_name, std::iter::once(key), Some(key))
             .map(|result| result.expect("invariant: a point lookup admits every backing"))
+    }
+
+    pub(crate) fn lookup_join_batch(
+        &self,
+        collection: &str,
+        index_name: &str,
+        keys: &[u64],
+    ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
+        let provider = self
+            .indices
+            .read()
+            .get(collection)
+            .and_then(|indexes| indexes.get(index_name))
+            .and_then(|index| index.paged.clone());
+        match provider {
+            Some(provider) => provider.lookup_join_batch(keys),
+            None => Ok(None),
+        }
     }
 
     /// Admit the complete resident IN union before copying any posting list.

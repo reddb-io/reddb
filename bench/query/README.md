@@ -93,3 +93,15 @@ benchmark instance with no other clients.
 The separate known-RID diagnostic measures a batch of point reads once the
 benchmark has found the matching document RIDs. It excludes the work of
 discovering those RIDs. The join timings above include all statement work.
+
+`paged_hash_join.py` runs the same direct join on two binaries. Pass the
+completed `multimodal_join.py` output directory as the fixture. The driver
+checkpoints one copy per binary, checks that the candidate used the published
+postings in a separate process, then alternates the binaries for the timed
+restarts. It validates all rows in every response.
+
+```sh
+python3 bench/query/paged_hash_join.py --fixture /path/to/fixture \
+  --before /path/to/red-before --before-revision BEFORE \
+  --after /path/to/red-after --after-revision AFTER --out /path/to/new-output
+```

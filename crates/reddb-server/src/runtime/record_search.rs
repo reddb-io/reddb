@@ -13,7 +13,7 @@ pub(super) use reddb_engine::query::records::{
 };
 use reddb_rql::sql_lowering::effective_table_projections;
 
-fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
+pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
     record.set_arc(sys_key_collection(), Value::text(collection.to_string()));
 }
 
