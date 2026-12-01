@@ -924,7 +924,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/assets"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --dir "$RUNNER_TEMP/assets" --pattern 'red-*' --pattern SHA256SUMS
+            --dir "$RUNNER_TEMP/assets" --pattern 'red-*' --pattern 'reddb-node-*.node' --pattern SHA256SUMS
           node scripts/npm-platform-packages.mjs build \
             --version "$VERSION" --assets "$RUNNER_TEMP/assets" --out "$RUNNER_TEMP/platform-packages" \
             | tee "$RUNNER_TEMP/platform-dirs.txt"
