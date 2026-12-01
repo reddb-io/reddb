@@ -55,9 +55,8 @@ impl SecondaryIndexProjector for JoinProjection {
         entity: &UnifiedEntity,
         key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
     ) -> Result<Option<usize>, StoreError> {
-        if entity.xmax != 0 {
-            return Ok(None);
-        }
+        // Retained versions can still be visible (for example an aborted
+        // delete). Leave visibility to the reader's snapshot.
         let uncovered = |key: &mut [u8]| {
             key[0] = UNCOVERED[0];
             Ok(Some(UNCOVERED.len()))

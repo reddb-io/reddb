@@ -182,10 +182,12 @@ fn load_documents(
     let mut records = Vec::with_capacity(postings.len());
     let mut found = 0;
     let result = manager.try_for_each_id(&rids, ROW_READ_BYTES_MAX, |position, entity| {
-        if entity.xmax != 0 || resolver.resolve_candidate(entity).is_none() {
+        if !matches!(entity.kind, EntityKind::TableRow { .. }) {
             return false;
         }
-        if !db.entity_visible_at_read(collection, entity) {
+        if resolver.resolve_candidate(entity).is_none()
+            || !db.entity_visible_at_read(collection, entity)
+        {
             found += 1;
             return true;
         }
