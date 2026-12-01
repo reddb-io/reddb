@@ -451,6 +451,7 @@ fn independent_primary_key_updates_prepare_concurrently() {
         let writers = [1, 2].map(|id| {
             let runtime = &runtime;
             scope.spawn(move || {
+                crate::runtime::mvcc::set_current_connection_id(52_000 + id);
                 runtime.execute_query(&format!(
                     "UPDATE point_updates SET n = n + 1 WHERE id = {id}"
                 ))
@@ -460,6 +461,7 @@ fn independent_primary_key_updates_prepare_concurrently() {
         let (inserted_send, inserted) = mpsc::channel();
         let database = &runtime;
         let duplicate = scope.spawn(move || {
+            crate::runtime::mvcc::set_current_connection_id(52_003);
             let result = database.execute_query("INSERT INTO point_updates (id, n) VALUES (1, 9)");
             inserted_send.send(()).expect("insert finished");
             result

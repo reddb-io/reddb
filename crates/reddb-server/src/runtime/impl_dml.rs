@@ -2176,6 +2176,7 @@ impl RedDBRuntime {
         let Some(_point_guard) = constraint_lock.lock_for_point_update() else {
             return Ok(None);
         };
+        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
@@ -2242,7 +2243,6 @@ impl RedDBRuntime {
             return Ok(None);
         };
         let ids = self.filter_claim_locked_target_ids(&query.table, vec![id])?;
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
         let (result, _) = self.execute_update_inner_tracked_locked(
             raw_query,
             query,
@@ -3457,16 +3457,33 @@ mod tests {
         };
         // Candidate discovery has succeeded. Fail only the locked recheck,
         // after the first row's postimage can already have been prepared.
+        let topology = runtime
+            .index_store_ref()
+            .collection_topology_lock(&query.table);
         install(1);
         let error = runtime
-            .execute_update_inner_tracked_locked(sql, &query, &compiled, &ids, filter.as_ref())
+            .execute_update_inner_tracked_locked(
+                sql,
+                &query,
+                &compiled,
+                &ids,
+                filter.as_ref(),
+                topology.read(),
+            )
             .err()
             .expect("locked recheck must propagate its read failure");
         assert!(error.to_string().contains("read memory limit"), "{error}");
         install(4096);
         assert_ids([1, 2]);
         let retried = runtime
-            .execute_update_inner_tracked_locked(sql, &query, &compiled, &ids, filter.as_ref())
+            .execute_update_inner_tracked_locked(
+                sql,
+                &query,
+                &compiled,
+                &ids,
+                filter.as_ref(),
+                topology.read(),
+            )
             .expect("retry locked recheck");
         assert_eq!(retried.0.affected_rows, 2);
         assert_ids([11, 12]);
