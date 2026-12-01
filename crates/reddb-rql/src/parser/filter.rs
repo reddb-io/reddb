@@ -321,14 +321,17 @@ impl<'a> Parser<'a> {
         // a function that returns boolean — the latter is recognised
         // wherever it appears (before `ORDER BY`, `LIMIT`, …) as long as
         // the user did not go on to compare it, as in `... = TRUE`.
-        let at_clause_boundary = matches!(
-            self.peek(),
-            Token::And | Token::Or | Token::RParen | Token::Eof
-        );
         let compared = matches!(
             self.peek(),
             Token::Eq | Token::Ne | Token::Lt | Token::Le | Token::Gt | Token::Ge
         );
+        // Every predicate operator that can follow an operand (IS, BETWEEN,
+        // IN, LIKE, CONTAINS) was consumed above, so an uncompared operand ends
+        // the predicate here: before AND/OR/`)`/EOF and equally before
+        // ORDER BY, LIMIT, GROUP BY, RETURNING, `;` and the other clauses.
+        // `... AND (a IS NULL OR a <= $5) ORDER BY id` used to fail with
+        // "expected: =, <>, ...".
+        let at_clause_boundary = !compared;
         if (at_clause_boundary && expr_is_booleanish(&lhs))
             || (!compared
                 && matches!(
@@ -675,6 +678,51 @@ mod tests {
         assert_compare_integer(&second, "id", CompareOp::Eq, 2);
         assert_eq!(parse("(id = 1 OR id = 2)"), parse("id = 1 OR id = 2"));
         assert_eq!(parse("NOT (id = 3)"), parse("NOT id = 3"));
+    }
+
+    #[test]
+    fn a_parenthesised_predicate_ends_before_any_following_clause() {
+        for clause in [
+            "ORDER BY id",
+            "LIMIT 10",
+            "GROUP BY id",
+            "OFFSET 5",
+            "RETURNING id",
+        ] {
+            let input = format!("a = 1 AND (b IS NULL OR b <= 5) {clause}");
+            let mut parser = Parser::new(&input).unwrap();
+            let filter = parser
+                .parse_filter()
+                .unwrap_or_else(|err| panic!("failed to parse {input:?}: {err:?}"));
+            assert_eq!(filter, parse("a = 1 AND (b IS NULL OR b <= 5)"), "{input}");
+            assert!(
+                matches!(
+                    parser.peek(),
+                    Token::Order | Token::Limit | Token::Group | Token::Offset | Token::Returning
+                ),
+                "{input}: stopped at {:?}",
+                parser.peek()
+            );
+        }
+        // A comparison after the parentheses still compares the expression.
+        assert!(matches!(
+            parse("(a = 1) = TRUE"),
+            Filter::CompareExpr { .. }
+        ));
+        // A non-boolean operand before a clause is still an error.
+        let mut parser = Parser::new("a ORDER BY id").unwrap();
+        assert!(parser.parse_filter().is_err());
+    }
+
+    #[test]
+    fn a_select_with_a_parenthesised_or_and_placeholders_parses() {
+        for sql in [
+            "SELECT id FROM t WHERE env = $1 AND id > $4 AND (retry_after IS NULL OR retry_after <= $5) ORDER BY id LIMIT 10",
+            "SELECT id FROM t WHERE env = $1 AND (retry_after <= $2) ORDER BY id LIMIT 10",
+            "SELECT id FROM t WHERE (retry_after IS NULL OR retry_after <= 'z') LIMIT 10",
+        ] {
+            crate::parser::parse(sql).unwrap_or_else(|err| panic!("failed to parse {sql:?}: {err:?}"));
+        }
     }
 
     fn parse_err(input: &str) -> ParseError {
