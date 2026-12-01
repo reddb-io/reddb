@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Compare selective RQL table/document joins on a local persistent RedDB."""
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import platform
+import random
+import socket
+import statistics
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import psutil
+
+from read_paths import RedClient, query
+
+
+CASES = ("join", "projected", "indexed")
+
+
+def queries(keys):
+    select = "SELECT o.id AS owner, p.seq AS seq FROM "
+    join = " p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq"
+    projected = "SELECT owner, seq FROM join_documents"
+    key_list = ",".join(map(str, keys))
+    probe = f"{projected} WHERE owner IN ({key_list})"
+    return {
+        "join": select + "join_documents" + join,
+        "projected": select + f"({projected})" + join,
+        "indexed": select + f"({probe})" + join,
+    }, probe
+
+
+def values(client, sql):
+    return [row["values"] for row in query(client, sql)["result"]["records"]]
+
+
+@contextlib.contextmanager
+def server(binary, directory, name):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    env = {
+        **os.environ,
+        "REDDB_BGWRITER": "0",
+        "REDDB_DURABILITY": "sync",
+        "REDDB_DURABILITY_MODE": "sync",
+        "REDDB_MEMORY_BUDGET": "1GiB",
+        "REDDB_RUNTIME_RESULT_CACHE_ENABLED": "false",
+        "RUST_LOG": "warn",
+    }
+    with (directory / f"{name}.log").open("wb") as log:
+        process = subprocess.Popen(
+            [str(binary), "server", "--bind", f"127.0.0.1:{port}", "--path",
+             str(directory / "join.rdb"), "--storage-preset", "embedded",
+             "--bounded-disk-residency", "--http-handler-timeout-ms", "120000",
+             "--no-log-file"],
+            cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            deadline = time.monotonic() + 120
+            while process.poll() is None and time.monotonic() < deadline:
+                try:
+                    client = RedClient("127.0.0.1", port, "join_documents")
+                except OSError:
+                    time.sleep(0.05)
+                    continue
+                try:
+                    if client.request("GET", "/health/live").get("phase") == "ready":
+                        if client.request("GET", "/stats").get("paged_mode") is not True:
+                            raise RuntimeError("expected paged storage")
+                        yield client, psutil.Process(process.pid)
+                        return
+                finally:
+                    client.close()
+                time.sleep(0.05)
+            raise RuntimeError(f"server did not become ready, see {log.name}")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=30)
+
+
+def seed(client, documents, body_bytes, keys):
+    query(client, "CREATE TABLE join_owners (id INTEGER PRIMARY KEY)")
+    query(client, "INSERT INTO join_owners (id) VALUES " + ",".join(f"({k})" for k in keys))
+    query(client, "CREATE DOCUMENT join_documents")
+    rng = random.Random(3067)
+    expected = []
+    for start in range(0, documents, 64):
+        batch = []
+        for seq in range(start, min(start + 64, documents)):
+            owner = seq // 2
+            body = base64.b64encode(rng.randbytes((body_bytes * 3 + 3) // 4))
+            doc = {"seq": seq, "body": body[:body_bytes].decode("ascii")}
+            # Real join matches come in pairs. Include both NULL and missing keys.
+            if seq % 2 == 0 or owner in keys:
+                doc["owner"] = owner
+            elif seq % 4 == 1:
+                doc["owner"] = None
+            if owner in keys:
+                expected.append({"owner": owner, "seq": seq})
+            batch.append("(" + json.dumps(doc, separators=(",", ":")) + ")")
+        response = query(client, "INSERT INTO join_documents DOCUMENT VALUES " + ",".join(batch))
+        if response.get("affected_rows") != len(batch):
+            raise RuntimeError(f"incomplete fixture at sequence {start}")
+
+    query(client, "CREATE INDEX join_document_owner ON join_documents (owner) USING HASH")
+    client.request("POST", "/checkpoint")
+    return expected
+
+
+def measure(client, process, statement, expected):
+    start_rss = process.memory_info().rss
+    before_reads = process.io_counters().read_bytes
+    peak_rss = start_rss
+    stop = threading.Event()
+
+    def sample():
+        nonlocal peak_rss
+        while not stop.wait(0.002):
+            peak_rss = max(peak_rss, process.memory_info().rss)
+
+    sampler = threading.Thread(target=sample)
+    sampler.start()
+    try:
+        start = time.perf_counter_ns()
+        rows = values(client, statement)
+        elapsed = time.perf_counter_ns() - start
+        read_bytes = process.io_counters().read_bytes - before_reads
+        if rows != expected:
+            raise RuntimeError(f"incorrect join results for {statement}: {rows[:20]}")
+    finally:
+        stop.set()
+        sampler.join()
+    return {
+        "ms": elapsed / 1e6,
+        "process_read_bytes": read_bytes,
+        "rss_bytes_before": start_rss,
+        "rss_bytes_peak": max(peak_rss, process.memory_info().rss),
+        "verified_rows": len(rows),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--out", type=Path, required=True, help="New directory for the database and report")
+    parser.add_argument("--documents", type=int, default=16000)
+    parser.add_argument("--body-bytes", type=int, default=3072)
+    parser.add_argument("--rounds", type=int, default=6)
+    parser.add_argument("--warm-queries", type=int, default=8)
+    args = parser.parse_args()
+    if not (64 <= args.documents <= 100000 and 0 < args.body_bytes <= 4096
+            and 1 <= args.rounds <= 30 and 0 <= args.warm_queries <= 30):
+        parser.error("invalid bounded workload")
+
+    binary = args.binary.resolve(strict=True)
+    directory = args.out.resolve()
+    step = args.documents // 16
+    keys = [i * step for i in range(8)] + [args.documents]
+    statements, probe = queries(keys)
+    binary_hash = hashlib.sha256()
+    with binary.open("rb") as executable:
+        for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+            binary_hash.update(chunk)
+    directory.mkdir()
+    report = {
+        "revision": args.revision,
+        "binary_sha256": binary_hash.hexdigest(),
+        "platform": platform.platform(),
+        "documents": args.documents,
+        "body_bytes_per_document": args.body_bytes,
+        "owner_ids": keys,
+        "queries": statements,
+        "samples": [],
+        "complete": False,
+    }
+    try:
+        with server(binary, directory, "fixture") as (client, _):
+            expected = seed(client, args.documents, args.body_bytes, keys)
+        for round_index in range(args.rounds):
+            # Rotate the first case in each round. Each first request uses a
+            # fresh server process and the same checkpointed data file.
+            for position in range(len(CASES)):
+                case = CASES[(round_index + position) % len(CASES)]
+                with server(binary, directory, f"{round_index}-{case}") as (client, process):
+                    first = measure(client, process, statements[case], expected)
+                    warm = [measure(client, process, statements[case], expected)
+                            for _ in range(args.warm_queries)]
+                    report["samples"].append({"round": round_index, "case": case,
+                                              "first": first, "warm": warm})
+                    print(case, round_index, first, flush=True)
+        with server(binary, directory, "explain") as (client, _):
+            report["plans"] = {case: values(client, "EXPLAIN " + statement)
+                               for case, statement in statements.items()}
+            report["plans"]["indexed_document_probe"] = values(client, "EXPLAIN " + probe)
+            if values(client, probe + " ORDER BY owner, seq") != expected:
+                raise RuntimeError("indexed document probe returned the wrong candidate rows")
+        report["expected_rows"] = expected
+        report["median_first"] = {
+            case: {metric: statistics.median(sample["first"][metric] for sample in report["samples"]
+                                             if sample["case"] == case)
+                   for metric in ("ms", "process_read_bytes", "rss_bytes_before", "rss_bytes_peak")}
+            for case in CASES
+        }
+        report["complete"] = True
+    finally:
+        (directory / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

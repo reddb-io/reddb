@@ -67,3 +67,25 @@ for the exact binary being profiled; identity is never inferred from a prior run
 
 The dated report in `docs/perf/rql-sql-projection-2026-10-20.md` records the
 experiments, engine hashes, limits, negative results and remaining write work.
+
+## Table and document joins
+
+`multimodal_join.py` compares three RQL statements against one checkpointed
+fixture in bounded paged storage. The baseline joins whole documents. A
+subquery projects the two necessary fields, and a third case adds an indexed
+filter using the fixture's known table keys. Every response is checked against
+the expected ordered rows, including duplicate document keys. The benchmark
+restarts the server between cases and rotates their order. This gives a
+first-query measurement with a fresh RedDB cache and warm repeats within the
+same process. The OS file cache is shared.
+
+```sh
+python3 -m pip install psutil
+python3 bench/query/multimodal_join.py --binary /path/to/red \
+  --revision COMMIT --out /path/to/new-output-directory
+```
+
+The output contains the exact statements, plans, process read bytes, sampled
+RSS and individual observations. Process read bytes can include cached reads
+and non-database I/O. RSS includes the entire server process. Use a local
+benchmark instance with no other clients.
