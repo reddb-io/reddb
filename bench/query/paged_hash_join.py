@@ -180,8 +180,9 @@ def main():
         if not trace:
             raise RuntimeError("candidate did not use the published document postings")
         report["candidate_postings"] = trace["candidates"]
-        if "retained_bytes" in trace:
-            report["candidate_retained_bytes"] = trace["retained_bytes"]
+        for field in ("retained_bytes", "load_us", "materialization_us"):
+            if field in trace:
+                report[f"candidate_{field}"] = trace[field]
         if writes:
             report["replay_resident_postings"] = trace.get("resident_postings", 0)
             report["replay_resident_rows"] = trace.get("resident_rows")
