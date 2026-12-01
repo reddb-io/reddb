@@ -21,24 +21,37 @@ import psutil
 from read_paths import RedClient, query
 
 
-CASES = ("join", "projected", "indexed")
+CASES = ("join", "projected", "prefiltered")
+
+
+class ResultMismatch(RuntimeError):
+    pass
 
 
 def queries(keys):
     select = "SELECT o.id AS owner, p.seq AS seq FROM "
     join = " p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq"
-    projected = "SELECT owner, seq FROM join_documents"
+    source = "FROM join_documents"
+    projected = f"SELECT owner, seq {source}"
     key_list = ",".join(map(str, keys))
-    probe = f"{projected} WHERE owner IN ({key_list})"
+    selection = f"{source} WHERE owner IN ({key_list})"
+    probe = f"SELECT owner, seq {selection}"
+    rid_probe = f"SELECT owner, seq, rid {selection} ORDER BY owner, seq"
     return {
         "join": select + "join_documents" + join,
         "projected": select + f"({projected})" + join,
-        "indexed": select + f"({probe})" + join,
-    }, probe
+        "prefiltered": select + f"({probe})" + join,
+    }, probe, rid_probe
 
 
 def values(client, sql):
     return [row["values"] for row in query(client, sql)["result"]["records"]]
+
+
+def check_rows(rows, expected, case):
+    if rows != expected or any(type(row[field]) is not int
+                               for row in rows for field in ("owner", "seq")):
+        raise ResultMismatch(f"incorrect results for {case}: {rows[:20]}")
 
 
 @contextlib.contextmanager
@@ -117,7 +130,7 @@ def seed(client, documents, body_bytes, keys):
     return expected
 
 
-def measure(client, process, statement, expected):
+def measure(client, process, statements, expected, case):
     start_rss = process.memory_info().rss
     before_reads = process.io_counters().read_bytes
     peak_rss = start_rss
@@ -132,11 +145,10 @@ def measure(client, process, statement, expected):
     sampler.start()
     try:
         start = time.perf_counter_ns()
-        rows = values(client, statement)
+        rows = [row for statement in statements for row in values(client, statement)]
         elapsed = time.perf_counter_ns() - start
         read_bytes = process.io_counters().read_bytes - before_reads
-        if rows != expected:
-            raise RuntimeError(f"incorrect join results for {statement}: {rows[:20]}")
+        check_rows(rows, expected, case)
     finally:
         stop.set()
         sampler.join()
@@ -167,7 +179,7 @@ def main():
     directory = args.out.resolve()
     step = args.documents // 16
     keys = [i * step for i in range(8)] + [args.documents]
-    statements, probe = queries(keys)
+    statements, probe, rid_probe = queries(keys)
     binary_hash = hashlib.sha256()
     with binary.open("rb") as executable:
         for chunk in iter(lambda: executable.read(1024 * 1024), b""):
@@ -193,8 +205,9 @@ def main():
             for position in range(len(CASES)):
                 case = CASES[(round_index + position) % len(CASES)]
                 with server(binary, directory, f"{round_index}-{case}") as (client, process):
-                    first = measure(client, process, statements[case], expected)
-                    warm = [measure(client, process, statements[case], expected)
+                    sql = (statements[case],)
+                    first = measure(client, process, sql, expected, case)
+                    warm = [measure(client, process, sql, expected, case)
                             for _ in range(args.warm_queries)]
                     report["samples"].append({"round": round_index, "case": case,
                                               "first": first, "warm": warm})
@@ -202,9 +215,27 @@ def main():
         with server(binary, directory, "explain") as (client, _):
             report["plans"] = {case: values(client, "EXPLAIN " + statement)
                                for case, statement in statements.items()}
-            report["plans"]["indexed_document_probe"] = values(client, "EXPLAIN " + probe)
-            if values(client, probe + " ORDER BY owner, seq") != expected:
-                raise RuntimeError("indexed document probe returned the wrong candidate rows")
+            report["plans"]["document_probe"] = values(client, "EXPLAIN " + probe)
+            candidates = values(client, rid_probe)
+            check_rows([{"owner": row["owner"], "seq": row["seq"]} for row in candidates],
+                       expected, "known RID setup")
+            if any(type(row["rid"]) is not int for row in candidates):
+                raise RuntimeError("expected native document RIDs")
+        # Measure just document fetches after candidate selection. Keep this
+        # diagnostic separate from the three end-to-end joins.
+        rid_sql = [f"SELECT owner, seq FROM join_documents WHERE rid = {row['rid']}"
+                   for row in candidates]
+        report["known_rids"] = {"queries": rid_sql, "samples": []}
+        for round_index in range(args.rounds):
+            with server(binary, directory, f"{round_index}-known-rids") as (client, process):
+                try:
+                    result = measure(client, process, rid_sql, expected, "known RIDs")
+                except ResultMismatch as error:
+                    report["known_rids"]["mismatch"] = str(error)
+                    print(str(error), flush=True)
+                    break
+                report["known_rids"]["samples"].append(result)
+                print("known RIDs", round_index, result, flush=True)
         report["expected_rows"] = expected
         report["median_first"] = {
             case: {metric: statistics.median(sample["first"][metric] for sample in report["samples"]

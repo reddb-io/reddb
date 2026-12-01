@@ -72,10 +72,10 @@ experiments, engine hashes, limits, negative results and remaining write work.
 
 `multimodal_join.py` compares three RQL statements against one checkpointed
 fixture in bounded paged storage. The baseline joins whole documents. A
-subquery projects the two necessary fields, and a third case adds an indexed
-filter using the fixture's known table keys. Every response is checked against
-the expected ordered rows, including duplicate document keys. The benchmark
-restarts the server between cases and rotates their order. This gives a
+subquery projects the two necessary fields, and a third case adds a filter on
+the indexed field using the fixture's known table keys. Every response is
+checked against the expected ordered rows, including duplicate document keys.
+The benchmark restarts the server between cases and rotates their order. This gives a
 first-query measurement with a fresh RedDB cache and warm repeats within the
 same process. The OS file cache is shared.
 
@@ -89,3 +89,7 @@ The output contains the exact statements, plans, process read bytes, sampled
 RSS and individual observations. Process read bytes can include cached reads
 and non-database I/O. RSS includes the entire server process. Use a local
 benchmark instance with no other clients.
+
+The separate known-RID diagnostic measures a batch of point reads once the
+benchmark has found the matching document RIDs. It excludes the work of
+discovering those RIDs. The join timings above include all statement work.
