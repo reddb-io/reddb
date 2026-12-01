@@ -48,17 +48,36 @@ pub(super) fn add_elapsed(counter: &AtomicU64, start: Instant) {
 struct Case {
     writers: usize,
     shared_key: bool,
+    independent_tables: bool,
     operations: usize,
 }
 
 impl Case {
     fn label(self) -> String {
-        let keys = if self.shared_key {
+        let keys = if self.independent_tables {
+            "tables"
+        } else if self.shared_key {
             "shared"
         } else {
             "separate"
         };
         format!("{}-{keys}", self.writers)
+    }
+
+    fn table_count(self) -> usize {
+        if self.independent_tables {
+            self.writers
+        } else {
+            1
+        }
+    }
+
+    fn table_name(self, key: usize) -> String {
+        if self.independent_tables {
+            format!("counters_{}", key % self.writers)
+        } else {
+            "counters".to_string()
+        }
     }
 }
 
@@ -94,18 +113,24 @@ fn child(case_path: &Path) -> ! {
     .expect("parse case configuration");
     let path = case_path.join("data.rdb");
     let runtime = open(&path);
-    runtime
-        .execute_query("CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER)")
-        .expect("create counters");
-    let rows = (0..SEED_ROWS)
-        .map(|id| format!("({id}, 0)"))
-        .collect::<Vec<_>>();
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO counters (id, n) VALUES {}",
-            rows.join(",")
-        ))
-        .expect("seed counters");
+    for table in 0..case.table_count() {
+        let name = case.table_name(table);
+        runtime
+            .execute_query(&format!(
+                "CREATE TABLE {name} (id INTEGER PRIMARY KEY, n INTEGER)"
+            ))
+            .expect("create counters");
+        let rows = (table..SEED_ROWS)
+            .step_by(case.table_count())
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>();
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO {name} (id, n) VALUES {}",
+                rows.join(",")
+            ))
+            .expect("seed counters");
+    }
     runtime.checkpoint().expect("checkpoint fixture");
     let store = runtime.db().store();
     let coordinator = store.commit.as_ref().expect("active main WAL coordinator");
@@ -122,7 +147,8 @@ fn child(case_path: &Path) -> ! {
                 scope.spawn(move || {
                     set_current_connection_id(20_000 + writer as u64);
                     let id = if case.shared_key { 0 } else { writer };
-                    let sql = format!("UPDATE counters SET n = n + 1 WHERE id = {id}");
+                    let name = case.table_name(id);
+                    let sql = format!("UPDATE {name} SET n = n + 1 WHERE id = {id}");
                     let mut samples = Vec::with_capacity(case.operations.div_ceil(case.writers));
                     ready.wait();
                     for _ in (writer..case.operations).step_by(case.writers) {
@@ -173,18 +199,27 @@ fn child(case_path: &Path) -> ! {
     std::process::exit(CRASH_EXIT);
 }
 
-fn verify(runtime: &RedDBRuntime, expected: &[usize]) {
-    let result = runtime
-        .execute_query("SELECT id, n FROM counters ORDER BY id")
-        .expect("read recovered counters");
-    assert_eq!(result.result.records.len(), expected.len());
-    for (id, (record, n)) in result.result.records.iter().zip(expected).enumerate() {
-        let integer = |name| match record.get(name) {
-            Some(Value::UnsignedInteger(n)) => usize::try_from(*n).expect("counter fits usize"),
-            Some(Value::Integer(n)) => usize::try_from(*n).expect("counter is nonnegative"),
-            other => panic!("expected integer {name}, got {other:?}"),
-        };
-        assert_eq!((integer("id"), integer("n")), (id, *n));
+fn verify(runtime: &RedDBRuntime, case: Case, expected: &[usize]) {
+    for table in 0..case.table_count() {
+        let name = case.table_name(table);
+        let result = runtime
+            .execute_query(&format!("SELECT id, n FROM {name} ORDER BY id"))
+            .expect("read recovered counters");
+        let expected = expected
+            .iter()
+            .enumerate()
+            .skip(table)
+            .step_by(case.table_count());
+        let rows = &result.result.records;
+        assert_eq!(rows.len(), expected.len());
+        for (record, (id, n)) in rows.iter().zip(expected) {
+            let integer = |name| match record.get(name) {
+                Some(Value::UnsignedInteger(n)) => usize::try_from(*n).expect("counter fits usize"),
+                Some(Value::Integer(n)) => usize::try_from(*n).expect("counter is nonnegative"),
+                other => panic!("expected integer {name}, got {other:?}"),
+            };
+            assert_eq!((integer("id"), integer("n")), (id, *n));
+        }
     }
 }
 
@@ -203,14 +238,15 @@ fn persistent_commit_matrix() {
     let mut measurements = Vec::new();
     let directory = tempfile::tempdir().expect("commit benchmark workspace");
     for writers in [1, 8, 32, 64] {
-        for shared_key in [false, true] {
-            // With one writer, both modes address the same row.
-            if writers == 1 && shared_key {
+        for (shared_key, independent_tables) in [(false, false), (true, false), (false, true)] {
+            // With one writer, one key and one table are enough.
+            if writers == 1 && (shared_key || independent_tables) {
                 continue;
             }
             let case = Case {
                 writers,
                 shared_key,
+                independent_tables,
                 operations,
             };
             let label = case.label();
@@ -248,12 +284,12 @@ fn persistent_commit_matrix() {
             assert!(sample.wal_syncs_total > 0 && sample.wal_bytes_before_exit > 8);
             let path = folder.join("data.rdb");
             let recovered = open(&path);
-            verify(&recovered, &sample.acknowledged_per_key);
+            verify(&recovered, case, &sample.acknowledged_per_key);
             recovered
                 .checkpoint()
                 .expect("checkpoint restored counters");
             drop(recovered);
-            verify(&open(&path), &sample.acknowledged_per_key);
+            verify(&open(&path), case, &sample.acknowledged_per_key);
             println!("commit diagnostic verified {label} after exit and reopen");
             measurements.push(sample);
             if let Some(report) = &report {
