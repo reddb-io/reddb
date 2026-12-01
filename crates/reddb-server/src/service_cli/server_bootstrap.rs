@@ -916,22 +916,10 @@ fn log_listener_exit(kind: TransportKind, err: &str) {
 /// never configured a certificate has never been told that credentials
 /// and data cross the network in clear.
 fn warn_plaintext_listeners(config: &ServerCommandConfig, transports: &TransportSet) {
-    use crate::transport::{is_loopback_bind, TransportKind};
-    let http_tls = config.http_tls_bind_addr.is_some()
-        || (config.http_tls_cert.is_some() && config.http_tls_key.is_some());
-    let grpc_tls = config.grpc_tls_bind_addr.is_some()
-        || (config.grpc_tls_cert.is_some() && config.grpc_tls_key.is_some());
-    let wire_tls = config.wire_tls_bind_addr.is_some()
+    let postgres_tls_configured = config.wire_tls_bind_addr.is_some()
         || (config.wire_tls_cert.is_some() && config.wire_tls_key.is_some());
     for descriptor in transports.descriptors() {
-        let tls_configured = match descriptor.kind {
-            TransportKind::Http => http_tls,
-            TransportKind::Grpc => grpc_tls,
-            TransportKind::Wire | TransportKind::Postgres => wire_tls,
-            TransportKind::Router => http_tls || grpc_tls || wire_tls,
-            TransportKind::Https | TransportKind::GrpcTls | TransportKind::WireTls => true,
-        };
-        if tls_configured || is_loopback_bind(&descriptor.bind_addr) {
+        if !plaintext_listener_needs_warning(descriptor, postgres_tls_configured) {
             continue;
         }
         let message = format!(
@@ -948,5 +936,43 @@ fn warn_plaintext_listeners(config: &ServerCommandConfig, transports: &Transport
             bind = %descriptor.bind_addr,
             "{message}"
         );
+    }
+}
+
+fn plaintext_listener_needs_warning(
+    descriptor: &TransportDescriptor,
+    postgres_tls_configured: bool,
+) -> bool {
+    let plaintext = match descriptor.kind {
+        TransportKind::Router | TransportKind::Http | TransportKind::Grpc | TransportKind::Wire => {
+            true
+        }
+        // Postgres negotiates TLS on the same bind.
+        TransportKind::Postgres => !postgres_tls_configured,
+        TransportKind::Https | TransportKind::GrpcTls | TransportKind::WireTls => false,
+    };
+    plaintext && !crate::transport::is_loopback_bind(&descriptor.bind_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_listener_warnings_are_independent_of_parallel_tls() {
+        for (kind, bind, expected) in [
+            (TransportKind::Http, "0.0.0.0:5000", true),
+            (TransportKind::Https, "0.0.0.0:5443", false),
+            (TransportKind::Http, "127.0.0.1:5000", false),
+            (TransportKind::Router, "0.0.0.0:5050", true),
+            (TransportKind::Postgres, "0.0.0.0:5432", false),
+        ] {
+            let descriptor =
+                TransportDescriptor::new(kind, bind.to_string(), true, TransportRole::Secondary);
+            assert_eq!(
+                plaintext_listener_needs_warning(&descriptor, true),
+                expected
+            );
+        }
     }
 }

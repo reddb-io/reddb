@@ -130,47 +130,24 @@ pub fn auto_generate_dev_cert(dir: &Path) -> Result<HttpTlsConfig, Box<dyn std::
     let cert_path = dir.join("http-tls-cert.pem");
     let key_path = dir.join("http-tls-key.pem");
 
-    if cert_path.exists() && key_path.exists() {
+    if crate::wire::tls::ensure_dev_tls_cert_pair(&cert_path, &key_path, "RedDB HTTP", None)? {
+        tracing::warn!(
+            target: "reddb::http_tls",
+            cert = %cert_path.display(),
+            "HTTP TLS dev: generated SELF-SIGNED cert (NOT FOR PRODUCTION)"
+        );
+    } else {
         tracing::info!(
             target: "reddb::http_tls",
             cert = %cert_path.display(),
             "HTTP TLS dev: reusing existing self-signed cert"
         );
-        return Ok(HttpTlsConfig {
-            cert_path,
-            key_path,
-            client_ca_path: None,
-        });
     }
-
-    let (cert_pem, key_pem) = generate_self_signed("localhost")?;
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(&cert_path, &cert_pem)?;
-    std::fs::write(&key_path, &key_pem)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    tracing::warn!(
-        target: "reddb::http_tls",
-        cert = %cert_path.display(),
-        "HTTP TLS dev: generated SELF-SIGNED cert (NOT FOR PRODUCTION)"
-    );
     Ok(HttpTlsConfig {
         cert_path,
         key_path,
         client_ca_path: None,
     })
-}
-
-/// HTTP dev cert: CN `"RedDB HTTP {hostname}"` with **no** organization.
-/// Shares the rcgen block with the wire edge via the parameterized
-/// [`crate::wire::tls::generate_self_signed_dev_cert`] (issue #1055) — the
-/// HTTP cert deliberately passes `org = None` so it does not carry
-/// `O=RedDB`.
-fn generate_self_signed(hostname: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
-    crate::wire::tls::generate_self_signed_dev_cert(hostname, "RedDB HTTP", None)
 }
 
 fn sha256_fingerprint_hex(cert: &CertificateDer<'_>) -> String {
