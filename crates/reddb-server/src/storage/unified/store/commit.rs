@@ -11,34 +11,6 @@ use std::sync::{Arc, Condvar, Mutex};
 #[path = "checkpoint_undo.rs"]
 mod checkpoint_undo;
 
-/// References to the rows of the commit frame at `span` in the WAL, read
-/// back from `file` and compared with the actions decoded from it.
-fn replayed_row_references(
-    file: &mut std::fs::File,
-    frame: &mut Vec<u8>,
-    span: std::ops::Range<u64>,
-    actions: &[Vec<u8>],
-    generation: u64,
-) -> super::checkpoint_wal::CheckpointWalBatch {
-    use super::checkpoint_wal::CheckpointWalBatch;
-    use std::io::{Read, Seek, SeekFrom};
-    // A frame larger than this carries more rows than a delta takes.
-    const FRAME_BYTES_MAX: u64 = 64 * 1024 * 1024;
-    let length = span.end.saturating_sub(span.start);
-    if length == 0 || length > FRAME_BYTES_MAX {
-        return CheckpointWalBatch::unknown();
-    }
-    frame.clear();
-    frame.resize(length as usize, 0);
-    let read = file
-        .seek(SeekFrom::Start(span.start))
-        .and_then(|_| file.read_exact(frame));
-    match read {
-        Ok(()) => CheckpointWalBatch::replayed(frame, span.start, actions, generation),
-        Err(_) => CheckpointWalBatch::unknown(),
-    }
-}
-
 fn validate_incomplete_wal_tail(
     records: &mut crate::storage::wal::reader::WalIterator,
     ownership_journal: &[u8],
@@ -1599,14 +1571,8 @@ impl StoreCommitCoordinator {
         let mut latest_ownership_epoch = 0;
         let mut incomplete_wal_tail = None;
         let mut applied = false;
-        // A store that keeps its WAL until the next checkpoint proves the
-        // replayed rows to that checkpoint from the frames they were read
-        // from, read a second time as the file holds them.
-        let mut replayed_frames = coordinator
-            .filter(|_| store.config.resident_memory_bytes_max.is_some())
-            .and_then(|coordinator| {
-                Some((coordinator, std::fs::File::open(wal_path).ok()?, Vec::new()))
-            });
+        let replay_coordinator =
+            coordinator.filter(|_| store.config.resident_memory_bytes_max.is_some());
 
         let mut records = reader.iter();
         while let Some(record) = records.next() {
@@ -1631,14 +1597,14 @@ impl StoreCommitCoordinator {
                         .extend_from_slice(&reddb_file::page_ownership_journal::encode(record)?);
                 }
                 WalRecord::TxCommitBatch { actions, .. } => {
-                    if let Some((coordinator, file, frame)) = &mut replayed_frames {
-                        store.remember_replayed_rows(replayed_row_references(
-                            file,
-                            frame,
+                    if let Some(coordinator) = replay_coordinator {
+                        // The iterator advances only after a complete frame passes its CRC.
+                        let references = super::checkpoint_wal::CheckpointWalBatch::replayed(
                             lsn..records.next_record_lsn(),
                             &actions,
                             coordinator.wal_generation.load(Ordering::Acquire),
-                        ));
+                        );
+                        store.remember_replayed_rows(references);
                     }
                     for (index, payload) in actions.into_iter().enumerate() {
                         if boot_wal.is_some_and(|proof| proof.skips_action(lsn, index)) {
