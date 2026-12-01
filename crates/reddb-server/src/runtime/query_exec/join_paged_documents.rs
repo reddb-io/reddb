@@ -239,7 +239,7 @@ fn required_document_fields(
 
 fn has_numeric_identity(record: &UnifiedRecord) -> bool {
     // ORDER BY ties may fingerprint every field when no identity is available.
-    let numeric = |value| matches!(value, Value::Integer(_) | Value::UnsignedInteger(_));
+    let numeric = |value: &Value| matches!(value, Value::Integer(_) | Value::UnsignedInteger(_));
     record.get("rid").is_some_and(numeric) && record.get("entity_id").is_none_or(numeric)
 }
 

@@ -619,6 +619,33 @@ mod tests {
     }
 
     #[test]
+    fn selected_fields_preserve_types_and_duplicate_order() {
+        let fields = [
+            ("owner", Value::text("São Paulo")),
+            ("payload", Value::text("skip")),
+            ("owner", Value::text("Recife")),
+            ("seq", Value::UnsignedInteger(u64::MAX)),
+        ];
+        let refs: Vec<_> = fields.iter().map(|(name, value)| (*name, value)).collect();
+        let mut bytes = Vec::new();
+        encode(&refs, &mut bytes).expect("encode fixture");
+
+        let mut selected = Vec::new();
+        visit_selected_fields(
+            &bytes,
+            |name| matches!(name, "owner" | "seq"),
+            |name, value| selected.push((name.to_owned(), value)),
+        )
+        .expect("project fields");
+        let expected: Vec<_> = decode(&bytes)
+            .expect("full decode")
+            .into_iter()
+            .filter(|(name, _)| name != "payload")
+            .collect();
+        assert_eq!(selected, expected);
+    }
+
+    #[test]
     fn borrowed_field_reads_match_owned_offsets_and_preserve_first_duplicate() {
         let fields = [
             ("", Value::Null),
