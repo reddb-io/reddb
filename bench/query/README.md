@@ -115,4 +115,10 @@ python3 bench/query/multimodal_join.py --binary /path/to/red-before \
 
 Add `--dirty` to the paired benchmark to commit an insert, two updates,
 and a delete after each preparation checkpoint. It checks the join with
-both live writes and WAL replay. Only the post-replay reads are timed.
+both live writes and WAL replay. It records one live join and times six
+pairs after replay by default.
+
+With the default 16,000-document fixture, add `--dirty --pending-updates 1024`
+to also update 1,024 nonmatching documents in the WAL. The driver checks
+the additional updates before and after replay and verifies that the paged
+join examined the resident rows.

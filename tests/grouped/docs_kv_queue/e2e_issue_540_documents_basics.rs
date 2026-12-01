@@ -285,6 +285,17 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
             1
         );
     }
+    let extra = (10..310)
+        .map(|seq| format!(r#"({{"owner":"pending-only","seq":{seq}}})"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        runtime
+            .execute_query(&format!("INSERT INTO text_docs DOCUMENT VALUES {extra}"))
+            .expect("extra pending inserts")
+            .affected_rows,
+        300
+    );
     let mut dirty = expected
         .into_iter()
         .filter(|(_, seq)| !matches!(seq, Value::Null | Value::Integer(1 | 8)))

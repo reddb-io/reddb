@@ -164,17 +164,23 @@ impl RuntimeHashIndex {
             return Ok(None);
         };
         let store = runtime.db().store();
-        let index = store.secondary_index_unfenced(&self.collection, name, identity);
-        // V1 covers numeric keys but cannot establish absence of text.
-        let index = index.or_else(|| {
-            if keys.iter().all(|key| matches!(key, JoinHashKey::Number(_))) {
-                let numeric_identity =
-                    join_identity(&self.identity, 1, b"document-hash-join-numeric-v1");
-                store.secondary_index_unfenced(&self.collection, name, &numeric_identity)
-            } else {
-                None
-            }
-        });
+        let index = {
+            // Pin the trees without waiting for a checkpoint to publish.
+            let Some(_publication) = store.vault_publication_lock.try_lock() else {
+                return Ok(None);
+            };
+            let index = store.secondary_index_unfenced(&self.collection, name, identity);
+            // V1 covers numeric keys but cannot establish absence of text.
+            index.or_else(|| {
+                if keys.iter().all(|key| matches!(key, JoinHashKey::Number(_))) {
+                    let numeric_identity =
+                        join_identity(&self.identity, 1, b"document-hash-join-numeric-v1");
+                    store.secondary_index_unfenced(&self.collection, name, &numeric_identity)
+                } else {
+                    None
+                }
+            })
+        };
         let Some(index) = index else {
             return Ok(None);
         };

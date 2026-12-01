@@ -36,10 +36,35 @@ def dirty_workload(fixture):
     return statements, sorted(expected, key=lambda row: (row["owner"], row["seq"]))
 
 
-def resident_postings(log):
+def join_trace(log):
     trace = log.read_text(encoding="utf-8")
-    matches = re.findall(r"paged HASH document join.*resident_postings=(\d+)", trace)
-    return int(matches[-1]) if matches else 0
+    matches = re.findall(r"paged HASH document join.*?(candidates=\d+[^\r\n]*)", trace)
+    if not matches:
+        return {}
+    return {name: int(value) for name, value in re.findall(r"(\w+)=(\d+)", matches[-1])}
+
+
+def pending_updates(fixture, count):
+    start = 3
+    end = start + count
+    if end > fixture["documents"] or any(
+        start <= row["seq"] < end for row in fixture["expected_rows"]
+    ):
+        raise ValueError("the pending batch must fit between seq=2 and the next join match")
+    scope = f"seq >= {start} AND seq < {end}"
+    owner = literal("__pending_only__")
+    return (
+        f"UPDATE join_documents SET owner = {owner} WHERE {scope}",
+        f"SELECT COUNT(*) AS pending_count FROM join_documents WHERE {scope} AND owner = {owner}",
+    )
+
+
+def verify_pending(client, sql, expected):
+    rows = values(client, sql)
+    count = rows[0].get("pending_count") if len(rows) == 1 else None
+    if type(count) is not int or count != expected:
+        raise RuntimeError(f"expected {expected} pending updates: {rows}")
+    return count
 
 
 def binary_identity(binary, revision):
@@ -70,6 +95,8 @@ def main():
     parser.add_argument("--warm-queries", type=int, default=8)
     parser.add_argument("--dirty", action="store_true",
                         help="Commit inserts, updates and a delete after the checkpoint")
+    parser.add_argument("--pending-updates", type=int, default=0,
+                        help="Additional nonmatching document updates with --dirty")
     args = parser.parse_args()
     if not (1 <= args.rounds <= 30 and 0 <= args.warm_queries <= 30):
         parser.error("invalid repetition count")
@@ -79,6 +106,17 @@ def main():
     statement = fixture["queries"]["join"]
     clean = fixture["expected_rows"]
     writes, expected = dirty_workload(fixture) if args.dirty else ([], clean)
+    write_counts = [1] * len(writes)
+    pending_query = None
+    if args.pending_updates:
+        if not args.dirty or args.pending_updates < 0:
+            parser.error("--pending-updates requires --dirty and a positive count")
+        try:
+            extra_write, pending_query = pending_updates(fixture, args.pending_updates)
+        except ValueError as error:
+            parser.error(str(error))
+        writes.append(extra_write)
+        write_counts.append(args.pending_updates)
     cases = {
         "before": (args.before.resolve(strict=True), args.before_revision),
         "after": (args.after.resolve(strict=True), args.after_revision),
@@ -92,6 +130,8 @@ def main():
         "body_bytes_per_document": fixture["body_bytes_per_document"],
         "key_type": fixture.get("key_type", "integer"),
         "uncheckpointed_writes": writes,
+        "acknowledged_document_mutations": sum(write_counts),
+        "pending_updates": args.pending_updates,
         "engines": {name: binary_identity(*engine) for name, engine in cases.items()},
         "publication": {},
         "samples": [],
@@ -111,10 +151,12 @@ def main():
                 if writes:
                     wal = work / "join.rdb-uwal"
                     checkpoint_wal_bytes = wal.stat().st_size
-                    for sql in writes:
-                        if query(client, sql).get("affected_rows") != 1:
-                            raise RuntimeError(f"expected one changed document: {sql[:120]}")
+                    for sql, affected in zip(writes, write_counts):
+                        if query(client, sql).get("affected_rows") != affected:
+                            raise RuntimeError(f"expected {affected} changed documents: {sql[:120]}")
                     live = measure(client, process, (statement,), expected, f"{name} live writes")
+                    if pending_query:
+                        live_pending_updates = verify_pending(client, pending_query, args.pending_updates)
             report["publication"][name] = {
                 "ms": elapsed / 1e6, "file_bytes_before": original_size,
                 "file_bytes_after": checkpoint_size,
@@ -125,21 +167,28 @@ def main():
                     raise RuntimeError("the writes were not left in the WAL")
                 report["publication"][name]["pending_wal_bytes"] = wal_bytes
                 report["publication"][name]["live_query"] = live
-                report["publication"][name]["live_resident_postings"] = resident_postings(
-                    work / "publication.log")
+                trace = join_trace(work / "publication.log")
+                report["publication"][name]["live_resident_postings"] = trace.get("resident_postings", 0)
+                report["publication"][name]["live_resident_rows"] = trace.get("resident_rows")
+                if pending_query:
+                    report["publication"][name]["live_pending_updates"] = live_pending_updates
 
         with server(cases["after"][0], directory / "after", "verify", TRACE_FILTER) as (client, _):
             check_rows(values(client, statement), expected, "published candidate")
-        trace = (directory / "after" / "verify.log").read_text(encoding="utf-8")
-        match = re.search(r"paged HASH document join.*candidates=(\d+)", trace)
-        if match is None:
+        trace = join_trace(directory / "after" / "verify.log")
+        if not trace:
             raise RuntimeError("candidate did not use the published document postings")
-        report["candidate_postings"] = int(match.group(1))
+        report["candidate_postings"] = trace["candidates"]
         if writes:
-            report["replay_resident_postings"] = resident_postings(directory / "after" / "verify.log")
+            report["replay_resident_postings"] = trace.get("resident_postings", 0)
+            report["replay_resident_rows"] = trace.get("resident_rows")
             if not (report["publication"]["after"]["live_resident_postings"]
                     and report["replay_resident_postings"]):
                 raise RuntimeError("candidate did not batch the resident writes and WAL replay")
+        if pending_query:
+            live_rows = report["publication"]["after"]["live_resident_rows"] or 0
+            if min(live_rows, trace.get("resident_rows", 0)) < args.pending_updates:
+                raise RuntimeError("candidate did not examine the whole pending batch")
 
         for round_index in range(args.rounds):
             order = tuple(cases) if round_index % 2 == 0 else tuple(reversed(cases))
@@ -149,6 +198,9 @@ def main():
                     first = measure(client, process, (statement,), expected, name)
                     warm = [measure(client, process, (statement,), expected, name)
                             for _ in range(args.warm_queries)]
+                    if pending_query and round_index == 0:
+                        report["publication"][name]["replayed_pending_updates"] = verify_pending(
+                            client, pending_query, args.pending_updates)
                 report["samples"].append({"round": round_index, "case": name,
                                           "first": first, "warm": warm})
                 print(name, round_index, first, flush=True)
@@ -162,6 +214,8 @@ def main():
         copy_database(directory / "after", old_reader)
         with server(cases["before"][0], old_reader, "verify") as (client, _):
             check_rows(values(client, statement), expected, "old reader of new checkpoint")
+            if pending_query:
+                verify_pending(client, pending_query, args.pending_updates)
         report["old_reader_verified"] = True
         report["complete"] = True
     finally:
