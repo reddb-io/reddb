@@ -28,14 +28,22 @@ use std::time::Instant;
 
 use crate::api::{RedDBError, RedDBResult};
 use crate::replication::lease::LeaseStore;
-use crate::runtime::lease_lifecycle::{LeaseLifecycle, MarkDraining};
+use crate::runtime::lease_lifecycle::{ClaimHook, LeaseLifecycle, MarkDraining};
 use crate::runtime::lease_timer_wheel::LeaseTimerWheel;
 use crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore;
+use crate::runtime::serverless_wal_archive::{
+    archive_enabled, restore_generation, RestoredStream, ServerlessArchiveConfig,
+    ServerlessWalArchive,
+};
 use crate::runtime::RedDBRuntime;
+use crate::storage::unified::store::WalArchiveTap;
 
 pub struct LeaseBootPlan {
     store: Arc<LeaseStore>,
+    backend: Arc<dyn crate::storage::backend::AtomicRemoteBackend>,
     snapshot_publication: Option<Arc<SnapshotPublicationStore>>,
+    /// Generation restored before the runtime opened (generation heads).
+    restored: Option<RestoredStream>,
     holder_id: String,
     database_key: String,
     ttl_ms: u64,
@@ -96,7 +104,49 @@ pub fn prepare_lease_loop_if_required(
         .transpose()
         .map_err(|err| RedDBError::Internal(err.to_string()))?
         .flatten();
-    if options.remote_bootstrap_key.is_some()
+    let generation_head = snapshot_publication
+        .as_ref()
+        .and_then(|publication| publication.observed_head())
+        .filter(|head| head.generation.is_some());
+    let mut restored = None;
+    if let Some(head) = generation_head {
+        if !archive_enabled() {
+            return Err(RedDBError::InvalidOperation(
+                "the serverless head points at a physical generation; \
+                 RED_SERVERLESS_WAL_ARCHIVE=false cannot hydrate it"
+                    .into(),
+            ));
+        }
+        // Rebuild the generation and its archived WAL in an isolated cache;
+        // normal crash recovery replays the WAL when the runtime opens it.
+        let cache = crate::api::RedDBOptions::temporary();
+        let dir = cache
+            .data_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| RedDBError::Internal("temporary cache has no directory".into()))?
+            .to_path_buf();
+        let stream = restore_generation(backend.as_ref(), &head, &dir).map_err(|err| {
+            RedDBError::Internal(format!("serverless generation restore failed: {err}"))
+        })?;
+        tracing::info!(
+            target: "reddb::serverless::archive",
+            generation_wal_lsn = stream.generation_wal_lsn,
+            restored_lsn = stream.last_lsn,
+            segments = stream.segments_replayed,
+            frames = stream.frames_replayed,
+            bytes = stream.bytes_downloaded,
+            duration_ms = stream.duration.as_millis() as u64,
+            "serverless generation restored"
+        );
+        options.data_path = Some(stream.data_path.clone());
+        options.metadata.insert(
+            crate::api::EPHEMERAL_RUNTIME_METADATA_KEY.into(),
+            "true".into(),
+        );
+        options.remote_bootstrap_key = None;
+        restored = Some(stream);
+    } else if options.remote_bootstrap_key.is_some()
         && options.storage_profile.deploy_profile != crate::storage::DeployProfile::Embedded
     {
         // Operational caches have WAL and metadata siblings. Hydrate into an
@@ -109,11 +159,14 @@ pub fn prepare_lease_loop_if_required(
             "true".into(),
         );
     }
-    let initial_snapshot_required =
-        snapshot_publication.is_some() && options.remote_bootstrap_key.is_none();
+    let initial_snapshot_required = snapshot_publication.is_some()
+        && options.remote_bootstrap_key.is_none()
+        && restored.is_none();
     Ok(Some(LeaseBootPlan {
-        store: Arc::new(LeaseStore::new(backend).with_prefix(prefix)),
+        store: Arc::new(LeaseStore::new(backend.clone()).with_prefix(prefix)),
+        backend,
         snapshot_publication,
+        restored,
         holder_id: lease_holder_id(),
         database_key,
         ttl_ms: lease_ttl_secs() * 1000,
@@ -131,7 +184,9 @@ pub fn prepare_lease_loop_if_required(
 pub fn start_lease_loop_if_required(runtime: &RedDBRuntime) -> RedDBResult<()> {
     let mut options = runtime.db().options().clone();
     let plan = prepare_lease_loop_if_required(&mut options)?;
-    if options.remote_bootstrap_key.is_some() {
+    if options.remote_bootstrap_key.is_some()
+        || plan.as_ref().is_some_and(|plan| plan.restored.is_some())
+    {
         return Err(RedDBError::InvalidOperation(
             "serverless snapshot head must be observed before runtime hydration; use the prepared lease boot path"
                 .to_string(),
@@ -147,6 +202,13 @@ pub fn start_prepared_lease_loop(
     let Some(plan) = plan else {
         return Ok(());
     };
+    // Paged stores publish physical generations plus the archived WAL. A
+    // restored generation head always continues in that mode.
+    if plan.snapshot_publication.is_some()
+        && (plan.restored.is_some() || (archive_enabled() && runtime.db().is_paged()))
+    {
+        return start_generation_lease_loop(runtime, plan);
+    }
     // Existing heads are claimed without re-uploading or re-checkpointing the
     // hydrated database. Only migration to the first head needs a payload.
     let local_snapshot = if plan.initial_snapshot_required {
@@ -195,6 +257,80 @@ pub fn start_prepared_lease_loop(
     let lifecycle_for_runtime = Arc::clone(&lifecycle);
     let _ = runtime.set_lease_lifecycle(lifecycle_for_runtime);
 
+    spawn_refresh_thread(runtime.clone(), lifecycle);
+    Ok(())
+}
+
+/// Generation mode: attach the WAL archive tap before any write is admitted,
+/// publish the first generation when the head has none, claim the head with
+/// this boot's stream epoch, then start the archive and refresh loops.
+fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> RedDBResult<()> {
+    let publication = plan
+        .snapshot_publication
+        .clone()
+        .ok_or_else(|| RedDBError::Internal("generation mode needs a publication store".into()))?;
+    let epoch = publication
+        .next_claim_epoch()
+        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    let (start_lsn, prev_sha) = plan
+        .restored
+        .as_ref()
+        .map(|restored| (restored.last_lsn + 1, restored.last_sha256))
+        .unwrap_or((1, None));
+    let tap = Arc::new(WalArchiveTap::new(epoch, start_lsn, prev_sha));
+    runtime
+        .db()
+        .store()
+        .attach_wal_archive_tap(Arc::clone(&tap))
+        .map_err(|err| RedDBError::Internal(format!("attach WAL archive: {err}")))?;
+    let archive = Arc::new(ServerlessWalArchive::new(
+        Arc::clone(&plan.backend),
+        Arc::clone(&publication),
+        tap,
+        epoch,
+        ServerlessArchiveConfig::from_env(),
+        plan.restored.as_ref(),
+    ));
+    // A head without a generation (first boot, or a single-file head being
+    // migrated) gets one before the claim. It is uploaded before the lease
+    // is taken so no object-store transfer runs under the lease lock.
+    let initial = if plan.restored.is_none() {
+        Some(archive.stage_and_upload_generation(runtime, epoch)?.0)
+    } else {
+        None
+    };
+    let claim_publication = Arc::clone(&publication);
+    let claim: ClaimHook = Arc::new(move |lease| {
+        claim_publication
+            .claim_generation_stream(lease, start_lsn, initial.as_ref())
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    });
+    let runtime_for_drain = Arc::downgrade(&runtime.inner);
+    let mark_draining: MarkDraining = Arc::new(move || {
+        if let Some(inner) = runtime_for_drain.upgrade() {
+            inner.lifecycle.mark_draining();
+        }
+    });
+    let term = runtime.current_replication_term();
+    let lifecycle = Arc::new(
+        LeaseLifecycle::new(
+            plan.store,
+            runtime.write_gate_arc(),
+            runtime.audit_log_arc(),
+            mark_draining,
+            Arc::new(move || term),
+            plan.holder_id,
+            plan.database_key,
+            plan.ttl_ms,
+        )
+        .with_claim_hook(claim),
+    );
+    lifecycle.try_acquire()?;
+    archive.attach_lease(Arc::clone(&lifecycle));
+    let _ = runtime.set_lease_lifecycle(Arc::clone(&lifecycle));
+    runtime.set_serverless_wal_archive(Arc::clone(&archive));
+    archive.spawn(runtime.clone());
     spawn_refresh_thread(runtime.clone(), lifecycle);
     Ok(())
 }

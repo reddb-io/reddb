@@ -1861,6 +1861,10 @@ fn build_runtime_with_bootstrap(
         runtime.control_event_ledger(),
         runtime.control_event_config(),
     );
+    if let Some(archive) = runtime.serverless_wal_archive() {
+        let archive = Arc::clone(archive);
+        auth_store.set_vault_persist_hook(Arc::new(move || archive.note_out_of_wal_write()));
+    }
     // ADR 0058 — cluster bootstrap authority fail-closed seam. A
     // cluster-shaped boot may only run auth bootstrap when a concrete
     // reserved-range owner can be proven; none is implemented yet, so the
@@ -1949,6 +1953,18 @@ fn build_runtime_with_bootstrap(
                 store.purge_expired_sessions();
             })
             .ok();
+    }
+
+    // Bootstrap writes the auth vault outside the WAL. Capture it in a
+    // generation before serving so the archive can resume immediately.
+    if let Some(archive) = runtime.serverless_wal_archive() {
+        if let Err(err) = archive.publish_if_out_of_wal_pending(&runtime) {
+            tracing::warn!(
+                target: "reddb::serverless::archive",
+                error = %err,
+                "boot-time generation for auth vault changes failed; the archive retries it"
+            );
+        }
     }
 
     // Native wire listeners obtain their authentication authority from the

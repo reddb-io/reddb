@@ -214,6 +214,9 @@ impl RedDBRuntime {
 
     pub(super) fn publish_remote_snapshot(&self) -> RedDBResult<()> {
         self.assert_remote_write_allowed("snapshot publication")?;
+        if let Some(archive) = self.serverless_wal_archive() {
+            return archive.publish_generation(self);
+        }
         if let Some(lifecycle) = self.lease_lifecycle() {
             let store = self.inner.db.store();
             // Other snapshot entrypoints already hold this reentrant lock.

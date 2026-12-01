@@ -154,9 +154,17 @@ in the gRPC bulk RPCs). Default is `local`.
 | Policy | Acks the client when… | Use it for |
 |--------|----------------------|------------|
 | `local` | the WAL fsync on the primary returns | latency-sensitive, replicas catch up async |
-| `remote_wal` | the WAL segment has been uploaded to the configured remote backend | DR posture without paying for replica fan-out |
 | `ack_n` | at least N replicas have acked the LSN durable | synchronous group commit |
 | `quorum` | a majority of registered replicas have acked the LSN durable | the safe synchronous default |
+
+`remote_wal` (acknowledge only after the WAL reached object storage) is
+**not available**: the policy name parses, but the engine rejects it with
+`remote_wal commit acknowledgement is not implemented`. For an
+object-storage recovery point without replicas, run a lease-fenced
+serverless writer instead. It acknowledges on the local WAL fsync and
+archives the WAL to the bucket in batches at most every 5 seconds, so the
+recovery point is bounded (RPO ≤ 5 s plus one upload) rather than zero.
+See [Serverless Mode → WAL archive and RPO](serverless.md#wal-archive-and-rpo).
 
 `ack_n` and `quorum` go through the `CommitWaiter` primitive
 (`src/replication/commit_waiter.rs`). Replicas durably-ack via the

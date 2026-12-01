@@ -361,12 +361,31 @@ impl RedDBRuntime {
                 error = %lease_err,
                 "graceful_shutdown: remote upload skipped — lease not held"
             );
-        } else if let Err(err) = self.publish_remote_snapshot() {
-            tracing::error!(
-                target: "reddb::lifecycle",
-                error = %err,
-                "graceful_shutdown: remote upload failed"
-            );
+        } else {
+            // Generation mode: archive every committed frame and verify it
+            // landed before anything else, so sleep/move loses nothing even
+            // if the final generation upload below fails.
+            if let Some(archive) = self.serverless_wal_archive() {
+                match archive.flush_for_shutdown(self) {
+                    Ok(archived_lsn) => tracing::info!(
+                        target: "reddb::serverless::archive",
+                        archived_lsn,
+                        "graceful_shutdown: WAL archive flushed and verified"
+                    ),
+                    Err(err) => tracing::error!(
+                        target: "reddb::serverless::archive",
+                        error = %err,
+                        "graceful_shutdown: WAL archive flush failed"
+                    ),
+                }
+            }
+            if let Err(err) = self.publish_remote_snapshot() {
+                tracing::error!(
+                    target: "reddb::lifecycle",
+                    error = %err,
+                    "graceful_shutdown: remote upload failed"
+                );
+            }
         }
 
         // Optional final backup. Skipped silently when no remote

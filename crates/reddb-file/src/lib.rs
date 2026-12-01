@@ -412,6 +412,19 @@ pub use scrub::{
 };
 #[cfg(feature = "full")]
 pub use serverless::{
+    decode_serverless_generation_manifest_json, decode_serverless_wal_segment,
+    encode_serverless_generation_manifest_json, encode_serverless_wal_segment,
+    parse_serverless_sha256_hex, parse_serverless_wal_segment_key,
+    push_serverless_wal_segment_frame, serverless_generation_manifest_key,
+    serverless_generation_prefix, serverless_generations_root, serverless_root_key,
+    serverless_sha256_hex, serverless_wal_epoch_prefix, serverless_wal_prefix,
+    serverless_wal_segment_key, validate_serverless_generation_relative_path,
+    ServerlessGenerationFile, ServerlessGenerationFileRole, ServerlessGenerationManifest,
+    ServerlessGenerationRef, ServerlessWalEpoch, ServerlessWalSegment, ServerlessWalSegmentHeader,
+    SERVERLESS_GENERATION_HEAD_FORMAT_VERSION,
+};
+#[cfg(feature = "full")]
+pub use serverless::{
     decode_serverless_snapshot_head_json, decode_serverless_writer_lease_json,
     encode_serverless_snapshot_head_json, encode_serverless_writer_lease_json,
     serverless_snapshot_head_key, serverless_snapshot_key, serverless_writer_lease_key,

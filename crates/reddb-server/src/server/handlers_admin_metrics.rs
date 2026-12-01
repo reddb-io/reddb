@@ -185,6 +185,9 @@ impl RedDBServer {
         );
         let _ = writeln!(body, "# TYPE reddb_wal_archive_lag_records gauge");
         let _ = writeln!(body, "reddb_wal_archive_lag_records {}", lag);
+        if let Some(archive) = self.runtime.serverless_wal_archive() {
+            write_serverless_archive_metrics(&mut body, archive);
+        }
         let primary_replica_retention_result = self.runtime.primary_replica_wal_retention_plan();
         let primary_replica_retention_error = u8::from(primary_replica_retention_result.is_err());
         let primary_replica_retention = primary_replica_retention_result.ok().flatten();
@@ -1446,5 +1449,116 @@ impl RedDBServer {
             body: body.into_bytes().into(),
             extra_headers: Vec::new(),
         }
+    }
+}
+
+/// Serverless generation + WAL archive metrics (RPO ≤ archive window).
+fn write_serverless_archive_metrics(
+    body: &mut String,
+    archive: &crate::runtime::serverless_wal_archive::ServerlessWalArchive,
+) {
+    use std::fmt::Write as _;
+    use std::sync::atomic::Ordering;
+    let status = archive.status();
+    let metrics = &archive.metrics;
+    let gauges: [(&str, &str, String); 9] = [
+        (
+            "reddb_serverless_wal_archive_lag_seconds",
+            "Age of the oldest committed WAL frame not yet in object storage.",
+            format!("{:.3}", status.lag.as_secs_f64()),
+        ),
+        (
+            "reddb_serverless_wal_archive_lag_bytes",
+            "Captured WAL bytes not yet in object storage.",
+            status.lag_bytes.to_string(),
+        ),
+        (
+            "reddb_serverless_wal_archive_lag_bound_seconds",
+            "Documented RPO bound: one archive window plus one upload.",
+            format!("{:.3}", status.lag_bound.as_secs_f64()),
+        ),
+        (
+            "reddb_serverless_wal_archive_over_bound",
+            "1 while the archive lag exceeds the RPO bound.",
+            u8::from(status.over_bound).to_string(),
+        ),
+        (
+            "reddb_serverless_wal_archive_last_lsn",
+            "Last archive-stream LSN durable in object storage.",
+            status.last_archived_lsn.to_string(),
+        ),
+        (
+            "reddb_serverless_wal_archive_captured_lsn",
+            "Last archive-stream LSN captured from the local WAL.",
+            status.captured_lsn.to_string(),
+        ),
+        (
+            "reddb_serverless_wal_archive_epoch",
+            "Writer claim epoch that owns new archive-stream LSNs.",
+            status.epoch.to_string(),
+        ),
+        (
+            "reddb_serverless_generation_wal_lsn",
+            "Archive-stream LSN included in the current generation.",
+            metrics
+                .generation_wal_lsn
+                .load(Ordering::Acquire)
+                .to_string(),
+        ),
+        (
+            "reddb_serverless_restore_duration_seconds",
+            "Duration of the generation restore at boot.",
+            format!(
+                "{:.3}",
+                metrics.restore_duration_ms.load(Ordering::Acquire) as f64 / 1000.0
+            ),
+        ),
+    ];
+    for (name, help, value) in gauges {
+        let _ = writeln!(body, "# HELP {name} {help}");
+        let _ = writeln!(body, "# TYPE {name} gauge");
+        let _ = writeln!(body, "{name} {value}");
+    }
+    let counters: [(&str, &str, &std::sync::atomic::AtomicU64); 7] = [
+        (
+            "reddb_serverless_wal_archive_segments_total",
+            "WAL segments uploaded.",
+            &metrics.segments_uploaded_total,
+        ),
+        (
+            "reddb_serverless_wal_archive_bytes_total",
+            "WAL segment bytes uploaded.",
+            &metrics.bytes_uploaded_total,
+        ),
+        (
+            "reddb_serverless_object_put_requests_total",
+            "Object-store PUT requests (R2 Class A) issued by archive and generations.",
+            &metrics.put_requests_total,
+        ),
+        (
+            "reddb_serverless_wal_archive_upload_errors_total",
+            "Failed WAL segment uploads (retried).",
+            &metrics.upload_errors_total,
+        ),
+        (
+            "reddb_serverless_wal_archive_lag_over_bound_total",
+            "Times the archive lag crossed the RPO bound.",
+            &metrics.lag_over_bound_total,
+        ),
+        (
+            "reddb_serverless_generations_published_total",
+            "Physical generations made current.",
+            &metrics.generations_published_total,
+        ),
+        (
+            "reddb_serverless_generation_errors_total",
+            "Failed generation publications.",
+            &metrics.generation_errors_total,
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(body, "# HELP {name} {help}");
+        let _ = writeln!(body, "# TYPE {name} counter");
+        let _ = writeln!(body, "{name} {}", value.load(Ordering::Acquire));
     }
 }

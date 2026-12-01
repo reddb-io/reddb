@@ -1,0 +1,5 @@
+---
+"@reddb-io/cli": minor
+---
+
+Lease-fenced serverless writers with a paged store, including the vault store `red server --vault true` creates, now keep recovery copies in object storage with a recovery point of at most 5 seconds. Commits are still acknowledged on the local WAL fsync. The WAL is uploaded to the bucket in immutable, checksummed segments, at most once per 5-second window and only when there is new WAL. Physical generations copy every file needed to reopen the store, and `HEAD.json` records which writer epoch owns each WAL range. A new node restores the latest generation and replays the archived WAL after it. Restore fails closed on a missing, corrupted or foreign segment. A graceful shutdown uploads and verifies the whole WAL before it releases the lease. Uploads no longer block lease renewal. New `reddb_serverless_*` metrics report archive lag, archived LSN, upload errors and object PUTs. The S3 backend now reads every page of a bucket listing. The docs now say that the `remote_wal` commit policy is not available.

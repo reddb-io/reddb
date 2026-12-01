@@ -39,6 +39,37 @@ impl From<BackendError> for SnapshotPublicationError {
     }
 }
 
+/// An uploaded generation a writer is about to make current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationPointer {
+    pub manifest_key: String,
+    /// Object key of the generation's main data file (`snapshot_key`).
+    pub data_key: String,
+    pub wal_lsn: u64,
+}
+
+impl GenerationPointer {
+    fn as_ref_for_new_stream(&self, epoch: u64) -> reddb_file::ServerlessGenerationRef {
+        reddb_file::ServerlessGenerationRef {
+            manifest_key: self.manifest_key.clone(),
+            wal_lsn: self.wal_lsn,
+            wal_epochs: vec![reddb_file::ServerlessWalEpoch {
+                epoch,
+                start_lsn: 1,
+            }],
+        }
+    }
+}
+
+/// Drop claims whose whole range is already inside the generation; the claim
+/// that owns `wal_lsn + 1` and every later claim stay.
+fn prune_wal_epochs(generation: &mut reddb_file::ServerlessGenerationRef) {
+    let first_needed = generation.wal_lsn.saturating_add(1);
+    while generation.wal_epochs.len() > 1 && generation.wal_epochs[1].start_lsn <= first_needed {
+        generation.wal_epochs.remove(0);
+    }
+}
+
 #[derive(Clone)]
 struct VersionedHead {
     head: reddb_file::ServerlessSnapshotHead,
@@ -172,6 +203,7 @@ impl SnapshotPublicationStore {
                         lease_generation: lease.generation,
                         publication_sequence,
                         snapshot_key,
+                        generation: None,
                     },
                     ConditionalPut::IfAbsent,
                 )
@@ -258,6 +290,238 @@ impl SnapshotPublicationStore {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Head observed at boot (or claimed since). Generation restore reads the
+    /// generation pointer and stream ownership from it.
+    pub fn observed_head(&self) -> Option<reddb_file::ServerlessSnapshotHead> {
+        let state = self
+            .state
+            .lock()
+            .expect("poisoned snapshot publication state");
+        match &*state {
+            PublicationState::Observed(Some(head)) | PublicationState::Claimed(head) => {
+                Some(head.head.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The publication sequence the boot claim will install. Generation mode
+    /// uses it as the writer's WAL stream epoch: it is unique per claim and
+    /// strictly greater than every earlier claim and publication on this head.
+    pub fn next_claim_epoch(&self) -> Result<u64, SnapshotPublicationError> {
+        let state = self
+            .state
+            .lock()
+            .expect("poisoned snapshot publication state");
+        match &*state {
+            PublicationState::Observed(Some(head)) => head
+                .head
+                .publication_sequence
+                .checked_add(1)
+                .ok_or_else(|| SnapshotPublicationError::InvalidState("sequence exhausted".into())),
+            PublicationState::Observed(None) => Ok(1),
+            PublicationState::Fenced => Err(SnapshotPublicationError::Fenced(
+                "publication head was already superseded".to_string(),
+            )),
+            _ => Err(SnapshotPublicationError::InvalidState(
+                "head must be observed and unclaimed".to_string(),
+            )),
+        }
+    }
+
+    /// The publication sequence the next `publish_generation` will install.
+    pub fn next_publication_sequence(&self) -> Result<u64, SnapshotPublicationError> {
+        let state = self
+            .state
+            .lock()
+            .expect("poisoned snapshot publication state");
+        match &*state {
+            PublicationState::Claimed(head) => head
+                .head
+                .publication_sequence
+                .checked_add(1)
+                .ok_or_else(|| SnapshotPublicationError::InvalidState("sequence exhausted".into())),
+            PublicationState::Fenced => Err(SnapshotPublicationError::Fenced(
+                "publication head was superseded".to_string(),
+            )),
+            _ => Err(SnapshotPublicationError::InvalidState(
+                "publication requires a claimed head".to_string(),
+            )),
+        }
+    }
+
+    /// Claim the observed head for a generation-mode writer. The claim bumps
+    /// the publication sequence (the writer's stream epoch) and records that
+    /// this epoch owns the archive stream from `stream_start_lsn` on. A first
+    /// boot, or a migration from a single-file head, installs `initial`.
+    pub fn claim_generation_stream(
+        &self,
+        lease: &WriterLease,
+        stream_start_lsn: u64,
+        initial: Option<&GenerationPointer>,
+    ) -> Result<u64, SnapshotPublicationError> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("poisoned snapshot publication state");
+        let observed = match &*state {
+            PublicationState::Observed(observed) => observed.clone(),
+            PublicationState::Fenced => {
+                return Err(SnapshotPublicationError::Fenced(
+                    "publication head was already superseded".to_string(),
+                ));
+            }
+            _ => {
+                return Err(SnapshotPublicationError::InvalidState(
+                    "head must be observed and unclaimed".to_string(),
+                ));
+            }
+        };
+        let (next, condition) = match observed {
+            Some(current) => {
+                if current.head.database_key != self.database_key {
+                    return Err(SnapshotPublicationError::InvalidState(format!(
+                        "head database '{}' does not match '{}'",
+                        current.head.database_key, self.database_key
+                    )));
+                }
+                let mut next = current.head;
+                next.publication_sequence =
+                    next.publication_sequence.checked_add(1).ok_or_else(|| {
+                        SnapshotPublicationError::InvalidState("snapshot sequence exhausted".into())
+                    })?;
+                next.holder_id = lease.holder_id.clone();
+                next.term = lease.term;
+                next.lease_generation = lease.generation;
+                let epoch = next.publication_sequence;
+                match (initial, next.generation.take()) {
+                    (Some(pointer), _) => {
+                        next.snapshot_key = pointer.data_key.clone();
+                        next.generation = Some(pointer.as_ref_for_new_stream(epoch));
+                    }
+                    (None, Some(mut generation)) => {
+                        generation.wal_epochs.push(reddb_file::ServerlessWalEpoch {
+                            epoch,
+                            start_lsn: stream_start_lsn,
+                        });
+                        next.generation = Some(generation);
+                    }
+                    (None, None) => {
+                        return Err(SnapshotPublicationError::InvalidState(
+                            "a single-file snapshot head needs an initial generation".into(),
+                        ));
+                    }
+                }
+                (next, ConditionalPut::IfVersion(current.version))
+            }
+            None => {
+                let pointer = initial.ok_or_else(|| {
+                    SnapshotPublicationError::InvalidState(
+                        "first generation-mode boot needs an initial generation".into(),
+                    )
+                })?;
+                (
+                    reddb_file::ServerlessSnapshotHead {
+                        database_key: self.database_key.clone(),
+                        holder_id: lease.holder_id.clone(),
+                        term: lease.term,
+                        lease_generation: lease.generation,
+                        publication_sequence: 1,
+                        snapshot_key: pointer.data_key.clone(),
+                        generation: Some(pointer.as_ref_for_new_stream(1)),
+                    },
+                    ConditionalPut::IfAbsent,
+                )
+            }
+        };
+        let epoch = next.publication_sequence;
+        match self.publish_head(&next, condition) {
+            Ok(version) => {
+                *state = PublicationState::Claimed(VersionedHead {
+                    head: next,
+                    version,
+                });
+                Ok(epoch)
+            }
+            Err(SnapshotPublicationError::Backend(BackendError::PreconditionFailed(message))) => {
+                *state = PublicationState::Fenced;
+                Err(SnapshotPublicationError::Fenced(message))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Make an uploaded generation current. Returns the head it replaced so
+    /// the caller can garbage-collect objects older than the previous
+    /// generation. Fails with `Fenced` once a successor claimed the head.
+    pub fn publish_generation(
+        &self,
+        lease: &WriterLease,
+        pointer: &GenerationPointer,
+    ) -> Result<reddb_file::ServerlessSnapshotHead, SnapshotPublicationError> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("poisoned snapshot publication state");
+        let current = match &*state {
+            PublicationState::Claimed(current) => current.clone(),
+            PublicationState::Fenced => {
+                return Err(SnapshotPublicationError::Fenced(
+                    "publication head was superseded".to_string(),
+                ));
+            }
+            _ => {
+                return Err(SnapshotPublicationError::InvalidState(
+                    "publication requires a claimed head".to_string(),
+                ));
+            }
+        };
+        if current.head.fencing_token() != lease.fencing_token()
+            || current.head.holder_id != lease.holder_id
+        {
+            *state = PublicationState::Fenced;
+            return Err(SnapshotPublicationError::Fenced(format!(
+                "lease {} generation {} does not own head generation {}",
+                lease.holder_id, lease.generation, current.head.lease_generation
+            )));
+        }
+        let mut next = current.head.clone();
+        next.publication_sequence = next.publication_sequence.checked_add(1).ok_or_else(|| {
+            SnapshotPublicationError::InvalidState("snapshot sequence exhausted".into())
+        })?;
+        next.snapshot_key = pointer.data_key.clone();
+        let generation = next.generation.as_mut().ok_or_else(|| {
+            SnapshotPublicationError::InvalidState("claimed head has no generation".into())
+        })?;
+        if pointer.wal_lsn < generation.wal_lsn {
+            return Err(SnapshotPublicationError::InvalidState(format!(
+                "generation at stream LSN {} would move the head back from {}",
+                pointer.wal_lsn, generation.wal_lsn
+            )));
+        }
+        generation.manifest_key = pointer.manifest_key.clone();
+        generation.wal_lsn = pointer.wal_lsn;
+        prune_wal_epochs(generation);
+        match self.publish_head(&next, ConditionalPut::IfVersion(current.version)) {
+            Ok(version) => {
+                *state = PublicationState::Claimed(VersionedHead {
+                    head: next,
+                    version,
+                });
+                Ok(current.head)
+            }
+            Err(SnapshotPublicationError::Backend(BackendError::PreconditionFailed(message))) => {
+                *state = PublicationState::Fenced;
+                Err(SnapshotPublicationError::Fenced(message))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn database_key(&self) -> &str {
+        &self.database_key
     }
 
     fn read_versioned_head(&self) -> Result<Option<VersionedHead>, SnapshotPublicationError> {
@@ -384,6 +648,59 @@ mod tests {
             Err(SnapshotPublicationError::Fenced(_))
         ));
         assert_eq!(read_current_snapshot(&database_key), b"committed");
+    }
+
+    fn pointer(tag: &str, wal_lsn: u64) -> GenerationPointer {
+        GenerationPointer {
+            manifest_key: format!("gen/{tag}/MANIFEST.json"),
+            data_key: format!("gen/{tag}/files/data.rdb"),
+            wal_lsn,
+        }
+    }
+
+    #[test]
+    fn generation_claims_record_stream_ownership_and_fence_stale_writers() {
+        let root = tempfile::tempdir().expect("publication directory");
+        let database_key = root.path().join("main.rdb").to_string_lossy().to_string();
+        let first = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
+        first.observe_for_boot().expect("observe empty head");
+        assert_eq!(first.next_claim_epoch().unwrap(), 1);
+        let epoch_a = first
+            .claim_generation_stream(&lease("a", 1), 1, Some(&pointer("a1", 0)))
+            .expect("first boot claims with its initial generation");
+        assert_eq!(epoch_a, 1);
+        first
+            .publish_generation(&lease("a", 1), &pointer("a2", 40))
+            .expect("writer publishes a later generation");
+
+        let successor = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
+        successor.observe_for_boot().expect("observe a's head");
+        let epoch_b = successor
+            .claim_generation_stream(&lease("b", 2), 58, None)
+            .expect("successor claims the stream after restoring through 57");
+        assert!(epoch_b > epoch_a);
+        let head = successor.observed_head().expect("claimed head");
+        let generation = head.generation.expect("generation head");
+        assert_eq!(generation.wal_lsn, 40);
+        assert_eq!(generation.owner_of(57), Some(epoch_a));
+        assert_eq!(generation.owner_of(58), Some(epoch_b));
+
+        // The stale writer can no longer move the head.
+        assert!(matches!(
+            first.publish_generation(&lease("a", 1), &pointer("a3", 60)),
+            Err(SnapshotPublicationError::Fenced(_))
+        ));
+        // Once a generation covers the old epoch's range, it is pruned.
+        successor
+            .publish_generation(&lease("b", 2), &pointer("b1", 70))
+            .expect("successor publishes");
+        let generation = successor.observed_head().unwrap().generation.unwrap();
+        assert_eq!(generation.wal_epochs.len(), 1);
+        assert_eq!(generation.wal_epochs[0].epoch, epoch_b);
+        assert!(matches!(
+            successor.publish_generation(&lease("b", 2), &pointer("b0", 69)),
+            Err(SnapshotPublicationError::InvalidState(_))
+        ));
     }
 
     #[test]

@@ -601,102 +601,72 @@ impl RemoteBackend for S3Backend {
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         let object_prefix = self.full_key(prefix);
-        let canonical_querystring =
-            format!("list-type=2&prefix={}", uri_encode(&object_prefix, true));
-        let url = format!(
-            "{}/{}?{}",
-            self.config.endpoint, self.config.bucket, canonical_querystring
-        );
-        let headers =
-            self.build_signed_request_with_query("GET", "", &canonical_querystring, &[])?;
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        // ListObjectsV2 returns at most 1000 keys per page. Restore treats a
+        // missing archived WAL segment as data loss, so every page is read.
+        loop {
+            // SigV4 canonical query parameters are sorted by name.
+            let canonical_querystring = match &continuation {
+                Some(token) => format!(
+                    "continuation-token={}&list-type=2&prefix={}",
+                    uri_encode(token, true),
+                    uri_encode(&object_prefix, true)
+                ),
+                None => format!("list-type=2&prefix={}", uri_encode(&object_prefix, true)),
+            };
+            let url = format!(
+                "{}/{}?{}",
+                self.config.endpoint, self.config.bucket, canonical_querystring
+            );
+            let headers =
+                self.build_signed_request_with_query("GET", "", &canonical_querystring, &[])?;
 
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
+            let mut cmd = std::process::Command::new("curl");
+            cmd.arg("-sf");
+            for (k, v) in &headers {
+                cmd.arg("-H").arg(format!("{k}: {v}"));
+            }
+            cmd.arg(&url);
 
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "list failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
+            let output = Self::exec_curl(&mut cmd)?;
+            if !output.status.success() {
+                return Err(BackendError::Transport(format!(
+                    "list failed (exit {}): {}",
+                    output.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
 
-        let xml = String::from_utf8(output.stdout).map_err(|err| {
-            BackendError::Transport(format!("list response was not utf-8: {err}"))
-        })?;
-        Ok(parse_list_objects_keys(&xml)
-            .into_iter()
-            .filter_map(|key| {
+            let xml = String::from_utf8(output.stdout).map_err(|err| {
+                BackendError::Transport(format!("list response was not utf-8: {err}"))
+            })?;
+            keys.extend(parse_list_objects_keys(&xml).into_iter().filter_map(|key| {
                 key.strip_prefix(&self.config.key_prefix)
                     .map(|k| k.to_string())
-            })
-            .collect())
+            }));
+            match parse_list_continuation(&xml)? {
+                Some(token) => continuation = Some(token),
+                None => break,
+            }
+        }
+        Ok(keys)
     }
 }
 
-impl AtomicRemoteBackend for S3Backend {
-    fn object_version(
-        &self,
-        remote_key: &str,
-    ) -> Result<Option<BackendObjectVersion>, BackendError> {
-        let object_key = self.full_key(remote_key);
-        let url = self.object_url(&object_key);
-        let headers = self.build_signed_request("HEAD", &object_key, &[])?;
-
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-D")
-            .arg("-")
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}")
-            .arg("-X")
-            .arg("HEAD");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "s3 HEAD {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, body) = Self::split_status(&output.stdout);
-        match code {
-            200..=299 => Self::header_value(&body, "etag")
-                .map(BackendObjectVersion::new)
-                .map(Some)
-                .ok_or_else(|| BackendError::Internal(format!("s3 HEAD {url} missing ETag"))),
-            404 => Ok(None),
-            401 | 403 => Err(BackendError::Auth(format!(
-                "s3 HEAD {url} returned status {code}"
-            ))),
-            other => Err(BackendError::Transport(format!(
-                "s3 HEAD {url} returned status {other}"
-            ))),
-        }
-    }
-
-    fn upload_conditional(
+impl S3Backend {
+    /// Conditional PUT shared by the CAS and immutable-upload paths.
+    fn put_conditional(
         &self,
         local_path: &Path,
         remote_key: &str,
-        condition: ConditionalPut,
-    ) -> Result<BackendObjectVersion, BackendError> {
+        condition: &ConditionalPut,
+    ) -> Result<(), BackendError> {
         let data = fs::read(local_path)
             .map_err(|e| BackendError::Transport(format!("read local file: {e}")))?;
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
-        let condition_header = match &condition {
+        let condition_header = match condition {
             ConditionalPut::IfAbsent => ("if-none-match", "*"),
             ConditionalPut::IfVersion(version) => ("if-match", version.token.as_str()),
         };
@@ -732,9 +702,7 @@ impl AtomicRemoteBackend for S3Backend {
         }
         let (code, _) = Self::split_status(&output.stdout);
         match code {
-            200..=299 => self.object_version(remote_key)?.ok_or_else(|| {
-                BackendError::Internal(format!("s3 object '{}' missing after upload", remote_key))
-            }),
+            200..=299 => Ok(()),
             404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
                 "s3 conditional PUT {url} returned status {code}"
             ))),
@@ -745,6 +713,74 @@ impl AtomicRemoteBackend for S3Backend {
                 "s3 conditional PUT {url} returned status {other}"
             ))),
         }
+    }
+}
+
+impl AtomicRemoteBackend for S3Backend {
+    fn object_version(
+        &self,
+        remote_key: &str,
+    ) -> Result<Option<BackendObjectVersion>, BackendError> {
+        let object_key = self.full_key(remote_key);
+        let url = self.object_url(&object_key);
+        let headers = self.build_signed_request("HEAD", &object_key, &[])?;
+
+        let mut cmd = std::process::Command::new("curl");
+        cmd.arg("-sS")
+            .arg("-D")
+            .arg("-")
+            .arg("-o")
+            .arg(Self::null_device())
+            .arg("-w")
+            .arg("HTTPSTATUS:%{http_code}")
+            // `--head`, not `-X HEAD`: with a custom method curl waits for the
+            // `Content-Length` body a HEAD response never sends, which hangs
+            // on keep-alive servers such as S3 and R2.
+            .arg("--head");
+        for (k, v) in &headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        cmd.arg(&url);
+
+        let output = Self::exec_curl(&mut cmd)?;
+        if !output.status.success() {
+            return Err(BackendError::Transport(format!(
+                "s3 HEAD {url}: curl failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let (code, body) = Self::split_status(&output.stdout);
+        match code {
+            200..=299 => Self::header_value(&body, "etag")
+                .map(BackendObjectVersion::new)
+                .map(Some)
+                .ok_or_else(|| BackendError::Internal(format!("s3 HEAD {url} missing ETag"))),
+            404 => Ok(None),
+            401 | 403 => Err(BackendError::Auth(format!(
+                "s3 HEAD {url} returned status {code}"
+            ))),
+            other => Err(BackendError::Transport(format!(
+                "s3 HEAD {url} returned status {other}"
+            ))),
+        }
+    }
+
+    fn upload_conditional(
+        &self,
+        local_path: &Path,
+        remote_key: &str,
+        condition: ConditionalPut,
+    ) -> Result<BackendObjectVersion, BackendError> {
+        self.put_conditional(local_path, remote_key, &condition)?;
+        self.object_version(remote_key)?.ok_or_else(|| {
+            BackendError::Internal(format!("s3 object '{}' missing after upload", remote_key))
+        })
+    }
+
+    fn upload_if_absent(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
+        // Immutable archive objects never need their version token; skip the
+        // follow-up HEAD the CAS path uses.
+        self.put_conditional(local_path, remote_key, &ConditionalPut::IfAbsent)
     }
 
     fn delete_conditional(
@@ -882,6 +918,37 @@ fn sign_s3v4(
         "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
         config.access_key, credential_scope, signed_headers, signature
     )
+}
+
+/// `Some(token)` when a ListObjectsV2 page is truncated. A truncated page
+/// without a token is an error rather than a silently short listing.
+fn parse_list_continuation(xml: &str) -> Result<Option<String>, BackendError> {
+    let truncated = xml_element(xml, "IsTruncated").is_some_and(|value| value.trim() == "true");
+    if !truncated {
+        return Ok(None);
+    }
+    xml_element(xml, "NextContinuationToken")
+        .map(|token| Some(xml_unescape(token.trim())))
+        .ok_or_else(|| {
+            BackendError::Transport("truncated list response has no continuation token".into())
+        })
+}
+
+fn xml_element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(&xml[start..end])
+}
+
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn parse_list_objects_keys(xml: &str) -> Vec<String> {

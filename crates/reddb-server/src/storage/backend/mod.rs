@@ -160,6 +160,14 @@ pub trait AtomicRemoteBackend: RemoteBackend {
         condition: ConditionalPut,
     ) -> Result<BackendObjectVersion, BackendError>;
 
+    /// Upload an immutable object that must not already exist. Backends
+    /// may skip fetching the new version token. `PreconditionFailed` when
+    /// the key is taken.
+    fn upload_if_absent(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
+        self.upload_conditional(local_path, remote_key, ConditionalPut::IfAbsent)
+            .map(|_| ())
+    }
+
     /// Delete a remote object only if the backend-side condition
     /// still holds. `BackendError::PreconditionFailed` on contention.
     fn delete_conditional(
