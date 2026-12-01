@@ -570,7 +570,8 @@ export class RedDB {
  * Connect to a RedDB instance.
  *
  * Accepted URI schemes:
- *   - `memory://`              — ephemeral in-memory database
+ *   - `memory://`              — ephemeral RAM-backed database
+ *   - `tmp://`                 — ephemeral file-backed database
  *   - `file:///absolute/path`  — embedded, persisted to disk
  *
  * Remote URI schemes throw `EMBEDDED_ONLY`; use @reddb-io/client.
@@ -608,7 +609,7 @@ export interface ParsedUri {
   originalUri: string
 }
 
-/** Parse any URI (red://, memory://, file://, grpc://, http(s)://) into a normalised shape. */
+/** Parse any URI (red://, memory://, tmp://, file://, grpc://, http(s)://) into a normalised shape. */
 export function parseUri(uri: string): ParsedUri
 
 /** Derive the HTTP `/auth/login` URL from a parsed URI. */
