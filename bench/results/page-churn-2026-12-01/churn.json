@@ -1,0 +1,279 @@
+{
+  "rows": 100000,
+  "churn_rows": 8192,
+  "batch_rows": 64,
+  "cycles": 3,
+  "cases": {
+    "0": [
+      {
+        "generation": 1,
+        "delete": {
+          "elapsed_ms": 34455.6476,
+          "rows_per_second": 237.75492758406318,
+          "process_read_bytes": 70267089,
+          "process_write_bytes": 35980461,
+          "database_bytes": 46809088,
+          "wal_bytes": 102860
+        },
+        "checkpoint_delete": {
+          "elapsed_ms": 433.974,
+          "rows_per_second": 18876.706899491674,
+          "process_read_bytes": 6177280,
+          "process_write_bytes": 12870205,
+          "database_bytes": 46809088,
+          "wal_bytes": 8
+        },
+        "insert": {
+          "elapsed_ms": 3446.8336,
+          "rows_per_second": 2376.6740581848803,
+          "process_read_bytes": 16177824,
+          "process_write_bytes": 33030040,
+          "database_bytes": 48332800,
+          "wal_bytes": 282472
+        },
+        "checkpoint_insert": {
+          "elapsed_ms": 732.4966,
+          "rows_per_second": 11183.669657988858,
+          "process_read_bytes": 8132680,
+          "process_write_bytes": 16483122,
+          "database_bytes": 48349184,
+          "wal_bytes": 8
+        }
+      },
+      {
+        "generation": 2,
+        "delete": {
+          "elapsed_ms": 33290.395,
+          "rows_per_second": 246.07698406702596,
+          "process_read_bytes": 19181350,
+          "process_write_bytes": 36037913,
+          "database_bytes": 48611328,
+          "wal_bytes": 142264
+        },
+        "checkpoint_delete": {
+          "elapsed_ms": 407.2421,
+          "rows_per_second": 20115.79844028896,
+          "process_read_bytes": 6543831,
+          "process_write_bytes": 13541226,
+          "database_bytes": 48611328,
+          "wal_bytes": 8
+        },
+        "insert": {
+          "elapsed_ms": 4399.347,
+          "rows_per_second": 1862.0945335750966,
+          "process_read_bytes": 16655426,
+          "process_write_bytes": 33330046,
+          "database_bytes": 50577408,
+          "wal_bytes": 122472
+        },
+        "checkpoint_insert": {
+          "elapsed_ms": 967.0456,
+          "rows_per_second": 8471.162063091957,
+          "process_read_bytes": 7125012,
+          "process_write_bytes": 15006239,
+          "database_bytes": 50823168,
+          "wal_bytes": 8
+        }
+      },
+      {
+        "generation": 3,
+        "delete": {
+          "elapsed_ms": 41537.597,
+          "rows_per_second": 197.21891952488247,
+          "process_read_bytes": 19637378,
+          "process_write_bytes": 37902019,
+          "database_bytes": 50855936,
+          "wal_bytes": 273273
+        },
+        "checkpoint_delete": {
+          "elapsed_ms": 1500.7689,
+          "rows_per_second": 5458.535288144631,
+          "process_read_bytes": 8035209,
+          "process_write_bytes": 15974254,
+          "database_bytes": 50855936,
+          "wal_bytes": 8
+        },
+        "insert": {
+          "elapsed_ms": 4799.2732,
+          "rows_per_second": 1706.9251235791287,
+          "process_read_bytes": 17126920,
+          "process_write_bytes": 34779842,
+          "database_bytes": 52641792,
+          "wal_bytes": 132413
+        },
+        "database_bytes_after_reopen_and_scrub_checkpoint": 52920320,
+        "offline_scrub": {
+          "scrub-paged": {
+            "ok": true,
+            "command": "scrub-paged",
+            "data": {
+              "assets_verified": true,
+              "findings": [],
+              "page_generation_freshness_verified": false,
+              "records_verified": 319275,
+              "scope": "supported_offline_paged_layout",
+              "trees_verified": 62,
+              "unclassified_pages": 0
+            }
+          },
+          "scrub-paged-trees": {
+            "ok": true,
+            "command": "scrub-paged-trees",
+            "data": {
+              "findings": [],
+              "records_verified": 319275,
+              "scope": "paged_trees_only",
+              "trees_verified": 62
+            }
+          }
+        },
+        "verified": "all rows and index probes after process exit, checkpoint and reopen"
+      }
+    ],
+    "4": [
+      {
+        "generation": 1,
+        "delete": {
+          "elapsed_ms": 42403.1632,
+          "rows_per_second": 193.19313423296683,
+          "process_read_bytes": 227185908,
+          "process_write_bytes": 192224507,
+          "database_bytes": 106201088,
+          "wal_bytes": 42863
+        },
+        "checkpoint_delete": {
+          "elapsed_ms": 612.6675,
+          "rows_per_second": 13371.037308164705,
+          "process_read_bytes": 20477763,
+          "process_write_bytes": 42074738,
+          "database_bytes": 106201088,
+          "wal_bytes": 8
+        },
+        "insert": {
+          "elapsed_ms": 3012.1784,
+          "rows_per_second": 2719.626433812818,
+          "process_read_bytes": 45972846,
+          "process_write_bytes": 93847697,
+          "database_bytes": 106512384,
+          "wal_bytes": 564936
+        },
+        "checkpoint_insert": {
+          "elapsed_ms": 1140.5882,
+          "rows_per_second": 7182.259118584605,
+          "process_read_bytes": 46508169,
+          "process_write_bytes": 93818010,
+          "database_bytes": 109002752,
+          "wal_bytes": 8
+        }
+      },
+      {
+        "generation": 2,
+        "delete": {
+          "elapsed_ms": 37114.7841,
+          "rows_per_second": 220.72066963741278,
+          "process_read_bytes": 96359107,
+          "process_write_bytes": 191847761,
+          "database_bytes": 109445120,
+          "wal_bytes": 228818
+        },
+        "checkpoint_delete": {
+          "elapsed_ms": 1358.8653,
+          "rows_per_second": 6028.559269266792,
+          "process_read_bytes": 43375596,
+          "process_write_bytes": 87114108,
+          "database_bytes": 109445120,
+          "wal_bytes": 8
+        },
+        "insert": {
+          "elapsed_ms": 4219.592,
+          "rows_per_second": 1941.4199287514055,
+          "process_read_bytes": 91122216,
+          "process_write_bytes": 185529470,
+          "database_bytes": 110608384,
+          "wal_bytes": 282472
+        },
+        "checkpoint_insert": {
+          "elapsed_ms": 873.7277,
+          "rows_per_second": 9375.918836040108,
+          "process_read_bytes": 44770980,
+          "process_write_bytes": 91080756,
+          "database_bytes": 111263744,
+          "wal_bytes": 8
+        }
+      },
+      {
+        "generation": 3,
+        "delete": {
+          "elapsed_ms": 42527.7944,
+          "rows_per_second": 192.6269658602375,
+          "process_read_bytes": 96235810,
+          "process_write_bytes": 193046899,
+          "database_bytes": 111673344,
+          "wal_bytes": 315372
+        },
+        "checkpoint_delete": {
+          "elapsed_ms": 3562.9623,
+          "rows_per_second": 2299.210407025637,
+          "process_read_bytes": 46218472,
+          "process_write_bytes": 92844130,
+          "database_bytes": 111673344,
+          "wal_bytes": 8
+        },
+        "insert": {
+          "elapsed_ms": 8734.1418,
+          "rows_per_second": 937.9284407770893,
+          "process_read_bytes": 92744100,
+          "process_write_bytes": 189060881,
+          "database_bytes": 113229824,
+          "wal_bytes": 203029
+        },
+        "checkpoint_insert_replayed": {
+          "elapsed_ms": 1126.1173,
+          "rows_per_second": 7274.553015036711,
+          "process_read_bytes": 130833370,
+          "process_write_bytes": 87110299,
+          "database_bytes": 113967104,
+          "wal_bytes": 8
+        },
+        "offline_scrub": {
+          "scrub-paged": {
+            "ok": true,
+            "command": "scrub-paged",
+            "data": {
+              "assets_verified": true,
+              "findings": [],
+              "page_generation_freshness_verified": false,
+              "records_verified": 1126465,
+              "scope": "supported_offline_paged_layout",
+              "trees_verified": 70,
+              "unclassified_pages": 0
+            }
+          },
+          "scrub-paged-trees": {
+            "ok": true,
+            "command": "scrub-paged-trees",
+            "data": {
+              "findings": [],
+              "records_verified": 1126465,
+              "scope": "paged_trees_only",
+              "trees_verified": 70
+            }
+          }
+        },
+        "verified": "all rows and index probes after process exit, checkpoint and reopen"
+      }
+    ]
+  },
+  "binary_revision": "945935bfa8d4d36e0a9469933642ad4e5e342ac8",
+  "batch_posting_deletes": false,
+  "sizes": {
+    "0": {
+      "initial_database_bytes": 46170112,
+      "final_database_bytes_after_offline_check": 52920320
+    },
+    "4": {
+      "initial_database_bytes": 104464384,
+      "final_database_bytes_after_offline_check": 113967104
+    }
+  }
+}

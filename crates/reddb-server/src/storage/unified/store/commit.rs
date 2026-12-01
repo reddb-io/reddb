@@ -11,34 +11,6 @@ use std::sync::{Arc, Condvar, Mutex};
 #[path = "checkpoint_undo.rs"]
 mod checkpoint_undo;
 
-/// References to the rows of the commit frame at `span` in the WAL, read
-/// back from `file` and compared with the actions decoded from it.
-fn replayed_row_references(
-    file: &mut std::fs::File,
-    frame: &mut Vec<u8>,
-    span: std::ops::Range<u64>,
-    actions: &[Vec<u8>],
-    generation: u64,
-) -> super::checkpoint_wal::CheckpointWalBatch {
-    use super::checkpoint_wal::CheckpointWalBatch;
-    use std::io::{Read, Seek, SeekFrom};
-    // A frame larger than this carries more rows than a delta takes.
-    const FRAME_BYTES_MAX: u64 = 64 * 1024 * 1024;
-    let length = span.end.saturating_sub(span.start);
-    if length == 0 || length > FRAME_BYTES_MAX {
-        return CheckpointWalBatch::unknown();
-    }
-    frame.clear();
-    frame.resize(length as usize, 0);
-    let read = file
-        .seek(SeekFrom::Start(span.start))
-        .and_then(|_| file.read_exact(frame));
-    match read {
-        Ok(()) => CheckpointWalBatch::replayed(frame, span.start, actions, generation),
-        Err(_) => CheckpointWalBatch::unknown(),
-    }
-}
-
 /// Write the WAL header and every archived (logical) frame in
 /// `[header, end)` of `source` to `destination`. Refuses a WAL that still
 /// holds page ownership records: those belong to an in-flight epoch whose
@@ -1749,14 +1721,8 @@ impl StoreCommitCoordinator {
         let mut latest_ownership_epoch = 0;
         let mut incomplete_wal_tail = None;
         let mut applied = false;
-        // A store that keeps its WAL until the next checkpoint proves the
-        // replayed rows to that checkpoint from the frames they were read
-        // from, read a second time as the file holds them.
-        let mut replayed_frames = coordinator
-            .filter(|_| store.config.resident_memory_bytes_max.is_some())
-            .and_then(|coordinator| {
-                Some((coordinator, std::fs::File::open(wal_path).ok()?, Vec::new()))
-            });
+        let replay_coordinator =
+            coordinator.filter(|_| store.config.resident_memory_bytes_max.is_some());
 
         let mut records = reader.iter();
         while let Some(record) = records.next() {
@@ -1781,14 +1747,14 @@ impl StoreCommitCoordinator {
                         .extend_from_slice(&reddb_file::page_ownership_journal::encode(record)?);
                 }
                 WalRecord::TxCommitBatch { actions, .. } => {
-                    if let Some((coordinator, file, frame)) = &mut replayed_frames {
-                        store.remember_replayed_rows(replayed_row_references(
-                            file,
-                            frame,
+                    if let Some(coordinator) = replay_coordinator {
+                        // The iterator advances only after a complete frame passes its CRC.
+                        let references = super::checkpoint_wal::CheckpointWalBatch::replayed(
                             lsn..records.next_record_lsn(),
                             &actions,
                             coordinator.wal_generation.load(Ordering::Acquire),
-                        ));
+                        );
+                        store.remember_replayed_rows(references);
                     }
                     for (index, payload) in actions.into_iter().enumerate() {
                         if boot_wal.is_some_and(|proof| proof.skips_action(lsn, index)) {
@@ -1962,6 +1928,10 @@ impl StoreCommitCoordinator {
                 Ok(())
             }
             DurabilityMode::WalDurableGrouped => {
+                #[cfg(test)]
+                let probe = super::commit_bench::probe();
+                #[cfg(test)]
+                let wait_started = probe.map(|_| Instant::now());
                 let (state_lock, cond) = &*self.state;
                 let mut state = state_lock.lock();
                 state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
@@ -1980,11 +1950,23 @@ impl StoreCommitCoordinator {
                         return Err(io::Error::other(err));
                     }
                     if state.durable_lsn >= target_lsn {
+                        #[cfg(test)]
+                        if let (Some(probe), Some(started)) = (probe, wait_started) {
+                            probe.wal_waiters.fetch_add(1, Ordering::Relaxed);
+                            super::commit_bench::add_elapsed(&probe.wal_wait_ns, started);
+                        }
                         return Ok(());
                     }
                     // parking_lot::Condvar mutates the guard in place —
                     // no LockResult to unwrap, no poisoning to fold.
                     cond.wait(&mut state);
+                    #[cfg(test)]
+                    if let Some(probe) = probe {
+                        probe.wal_wakes.fetch_add(1, Ordering::Relaxed);
+                        if state.durable_lsn < target_lsn && state.last_error.is_none() {
+                            probe.wal_empty_wakes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -2067,14 +2049,25 @@ impl StoreCommitCoordinator {
                 }
                 match write_err {
                     Some(e) => Err(e),
-                    None => wal.sync().map(|_| {
-                        // Count the fsync exactly once per drain
-                        // cycle so tests can compare it against the
-                        // number of `append_actions` callers that
-                        // entered the queue.
-                        fsync_count.fetch_add(1, Ordering::Relaxed);
-                        wal.durable_lsn()
-                    }),
+                    None => {
+                        #[cfg(test)]
+                        let probe = super::commit_bench::probe();
+                        #[cfg(test)]
+                        let started = probe.map(|_| Instant::now());
+                        wal.sync().map(|_| {
+                            #[cfg(test)]
+                            if let (Some(probe), Some(started)) = (probe, started) {
+                                probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
+                                super::commit_bench::add_elapsed(&probe.wal_sync_ns, started);
+                            }
+                            // Count the fsync exactly once per drain
+                            // cycle so tests can compare it against the
+                            // number of `append_actions` callers that
+                            // entered the queue.
+                            fsync_count.fetch_add(1, Ordering::Relaxed);
+                            wal.durable_lsn()
+                        })
+                    }
                 }
             };
 

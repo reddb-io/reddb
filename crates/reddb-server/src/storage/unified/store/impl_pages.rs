@@ -6,7 +6,7 @@ pub(super) const CHECKPOINT_BATCH_ROWS: usize = 512;
 
 /// A checkpoint that held writers for at least this long logs where the time
 /// went. Shorter ones, such as the second pass of a flush, are not worth a line.
-const CHECKPOINT_PHASES_REPORTED_FROM_MS: u64 = 200;
+pub(super) const CHECKPOINT_PHASES_REPORTED_FROM_MS: u64 = 200;
 
 #[path = "paced_primary.rs"]
 pub(super) mod paced_primary;

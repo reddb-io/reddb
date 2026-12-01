@@ -137,6 +137,43 @@ fn ordered_keys(tree: &BTree<PublishingPages>) -> Vec<u64> {
 }
 
 #[test]
+fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let entries: Vec<_> = (0..8000_u64)
+        .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
+        .collect();
+    tree.bulk_insert_sorted(&entries).expect("seed postings");
+    let doomed: Vec<&[u8]> = entries[..4000]
+        .iter()
+        .map(|entry| entry.0.as_slice())
+        .collect();
+    let before = pages.writes.load(AtomicOrdering::Relaxed);
+    assert!(tree
+        .delete_sorted_postings(&doomed)
+        .expect("remove postings"));
+    let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
+    assert!(writes < 1000, "{writes} page writes for 4000 postings");
+    assert_eq!(ordered_keys(&tree), (4000..8000).collect::<Vec<_>>());
+    assert_eq!(
+        tree.get(&4000_u64.to_be_bytes()).expect("point lookup"),
+        Some(Vec::new())
+    );
+
+    let repeated = entries[4000].0.as_slice();
+    let next = entries[4001].0.as_slice();
+    assert!(!tree
+        .delete_sorted_postings(&[repeated, repeated, next])
+        .expect("missing posting"));
+    let rest: Vec<&[u8]> = entries[4001..]
+        .iter()
+        .map(|entry| entry.0.as_slice())
+        .collect();
+    assert!(tree.delete_sorted_postings(&rest).expect("drain tree"));
+    assert!(tree.is_empty());
+}
+
+#[test]
 fn deleting_rows_in_key_order_does_not_rewrite_a_neighbour_for_each_row() {
     for descending in [false, true] {
         let pages = Arc::new(PublishingPages::default());
