@@ -10,7 +10,7 @@ const remote = /^https?:\/\//.test(uri)
 const db = remote
   ? await connectRemote(uri)
   : await connectEmbedded(uri, { binary: process.env.REDDB_BIN })
-const ops = Number(process.env.KV_BENCH_OPS ?? 2300)
+const ops = Number(process.env.KV_BENCH_OPS ?? 1150)
 const rounds = Number(process.env.KV_BENCH_ROUNDS ?? 2)
 const lanes = (process.env.KV_BENCH_CLIENTS ?? '1,8,32').split(',').map(Number)
 const prefix = randomUUID()
@@ -71,6 +71,7 @@ try {
   assert.ok(Number.isSafeInteger(ops) && ops > 0 && ops <= 0xffffffff)
   assert.ok(Number.isSafeInteger(rounds) && rounds > 0)
   assert.ok(lanes.every(n => Number.isSafeInteger(n) && n >= 1 && n <= ops))
+  await db.query(`CREATE KV IF NOT EXISTS ${collection}`)
   for (const concurrency of lanes) {
     for (const pattern of concurrency === 1 ? ['hot'] : ['hot', 'per-user']) {
       for (let round = 1; round <= rounds; round++) {

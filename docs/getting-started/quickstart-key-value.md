@@ -46,6 +46,11 @@ SELECT key, value FROM settings ORDER BY key ASC;
 Use one counter per authenticated user and UTC minute. Each request makes one
 atomic increment and receives the new count. All application instances should
 use the same RedDB writer and compute the minute from their server clock.
+Create the KV collection in a migration before serving concurrent requests.
+
+```sql
+CREATE KV IF NOT EXISTS rate_limits
+```
 
 ```js
 import { connect } from '@reddb-io/client'

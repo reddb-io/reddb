@@ -26,9 +26,9 @@ test('kv.incr uses one query and returns the post-increment count', async () => 
   assert.equal(await db.kv('limits').incr("o'brien:3", { expireMs: 120_000 }), 2)
   assert.equal(await db.kv.incr('hits', { collection: 'custom', by: 5, expireMs: 0 }), 3)
   assert.deepEqual(calls, [
-    ['query', "KV INCR kv_default.'hits' BY 1"],
+    ['query', 'KV INCR kv_default.hits BY 1'],
     ['query', "KV INCR limits.'o''brien:3' BY 1 EXPIRE 120000 ms"],
-    ['query', "KV INCR custom.'hits' BY 5 EXPIRE 0 ms"],
+    ['query', 'KV INCR custom.hits BY 5 EXPIRE 0 ms'],
   ])
 })
 

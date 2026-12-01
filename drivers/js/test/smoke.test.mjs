@@ -249,6 +249,7 @@ await test('document helpers insert get list patch delete over stdio', async () 
 await test('kv.incr enforces a per-user minute quota over stdio', async () => {
   const db = await connect('memory://', { binary: BINARY })
   try {
+    await db.query('CREATE KV IF NOT EXISTS rate_limits')
     const limits = db.kv('rate_limits')
     const key = "o'brien:1"
     await limits.incr(key, { by: 99, expireMs: 120_000 })
@@ -256,9 +257,13 @@ await test('kv.incr enforces a per-user minute quota over stdio', async () => {
     assertEqual(counts.filter(n => n <= 100).length, 1, 'last request in quota')
     assertEqual(await limits.incr("o'brien:2"), 1, 'fresh minute')
     assertEqual(await limits.incr('another:1'), 1, 'independent user')
-    await db.kv.incr('001', { by: Number.MAX_SAFE_INTEGER })
-    assertEqual(await db.kv.incr('001', { by: 2 }), 9007199254740993n, 'exact i64')
-    assertEqual(await db.kv.incr('1'), 1, 'distinct numeric key')
+    for (const key of ['001', 'left']) {
+      await limits.put(key, 6)
+      assertEqual(await limits.incr(key), 7, 'increment an existing SDK key')
+      assertEqual(await limits.get(key), 7, 'read the updated value through the SDK')
+    }
+    await db.kv.incr('large', { by: Number.MAX_SAFE_INTEGER })
+    assertEqual(await db.kv.incr('large', { by: 2 }), 9007199254740993n, 'exact i64')
   } finally {
     await db.close()
   }

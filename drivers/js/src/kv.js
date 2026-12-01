@@ -9,7 +9,7 @@ export class KvClient {
   put(key, value, options = {}) {
     const collection = options.collection ?? this.collection
     const tags = Array.isArray(options.tags) && options.tags.length > 0
-      ? ` TAGS [${options.tags.map(kvStringLiteral).join(', ')}]`
+      ? ` TAGS [${options.tags.map(kvTagLiteral).join(', ')}]`
       : ''
     const expire = options.expireMs != null ? ` EXPIRE ${Number(options.expireMs)} ms` : ''
     return this.client.call('query', {
@@ -31,7 +31,7 @@ export class KvClient {
     }
     const expire = expireMs === undefined ? '' : ` EXPIRE ${expireMs} ms`
     const result = await this.client.call('query', {
-      sql: `KV INCR ${kvIdentifier(collection)}.${kvStringLiteral(key)} BY ${by}${expire}`,
+      sql: `KV INCR ${kvPath(collection, key)} BY ${by}${expire}`,
     })
     const value = result?.rows?.[0]?.value
     // Embedded JSON-RPC can return the exact i64 envelope. Other transports
@@ -89,7 +89,7 @@ export class KvClient {
   async invalidateTags(tags, options = {}) {
     const collection = options.collection ?? this.collection
     const result = await this.client.call('query', {
-      sql: `INVALIDATE TAGS [${tags.map(kvStringLiteral).join(', ')}] FROM ${kvIdentifier(collection)}`,
+      sql: `INVALIDATE TAGS [${tags.map(kvTagLiteral).join(', ')}] FROM ${kvIdentifier(collection)}`,
     })
     return result.affected ?? result.affected_rows ?? result.rows?.[0]?.invalidated ?? 0
   }
@@ -149,6 +149,6 @@ function kvValueLiteral(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }
 
-function kvStringLiteral(value) {
+function kvTagLiteral(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }
