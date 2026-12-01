@@ -105,3 +105,10 @@ python3 bench/query/paged_hash_join.py --fixture /path/to/fixture \
   --before /path/to/red-before --before-revision BEFORE \
   --after /path/to/red-after --after-revision AFTER --out /path/to/new-output
 ```
+
+Generate the text variant of the same fixture with:
+
+```sh
+python3 bench/query/multimodal_join.py --binary /path/to/red-before \
+  --revision BEFORE --key-type text --fixture-only --out /path/to/fixture
+```

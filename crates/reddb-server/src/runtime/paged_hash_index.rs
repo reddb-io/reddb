@@ -9,7 +9,7 @@ use super::index_store::{
 };
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::{
-    HashCandidates, HashIndexError, JoinHashCandidates, PagedHashIndex,
+    HashCandidates, HashIndexError, JoinHashCandidates, JoinHashKey, PagedHashIndex,
 };
 use crate::storage::unified::store::secondary_index::{
     SecondaryIndexIdentity, SecondaryIndexProjector, SECONDARY_KEY_BYTES_MAX,
@@ -20,7 +20,7 @@ use std::sync::{Arc, Weak};
 
 #[path = "paged_hash_join.rs"]
 mod join;
-pub(super) use join::{join_storage_name, PROBE_KEYS_MAX};
+pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX};
 
 /// Resident changes since the published index was built, keyed like the
 /// lookup: the full raw key, not its digest. Mirrors the paged BTREE overlay
@@ -489,7 +489,7 @@ impl PagedHashIndex for RuntimeHashIndex {
 
     fn lookup_join_batch(
         &self,
-        keys: &[u64],
+        keys: &[JoinHashKey],
     ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
         self.join_postings(keys)
     }

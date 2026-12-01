@@ -28,12 +28,22 @@ class ResultMismatch(RuntimeError):
     pass
 
 
+def literal(value):
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return str(value)
+
+
+def owner_key(index, key_type):
+    return f"chave-{index:05d}-café" if key_type == "text" else index
+
+
 def queries(keys):
     select = "SELECT o.id AS owner, p.seq AS seq FROM "
     join = " p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq"
     source = "FROM join_documents"
     projected = f"SELECT owner, seq {source}"
-    key_list = ",".join(map(str, keys))
+    key_list = ",".join(map(literal, keys))
     selection = f"{source} WHERE owner IN ({key_list})"
     probe = f"SELECT owner, seq {selection}"
     rid_probe = f"SELECT owner, seq, rid {selection} ORDER BY owner, seq"
@@ -49,8 +59,9 @@ def values(client, sql):
 
 
 def check_rows(rows, expected, case):
-    if rows != expected or any(type(row[field]) is not int
-                               for row in rows for field in ("owner", "seq")):
+    if rows != expected or any(type(row[field]) is not type(want[field])
+                               for row, want in zip(rows, expected)
+                               for field in ("owner", "seq")):
         raise ResultMismatch(f"incorrect results for {case}: {rows[:20]}")
 
 
@@ -101,16 +112,17 @@ def server(binary, directory, name, log_filter="warn"):
             process.wait(timeout=30)
 
 
-def seed(client, documents, body_bytes, keys):
-    query(client, "CREATE TABLE join_owners (id INTEGER PRIMARY KEY)")
-    query(client, "INSERT INTO join_owners (id) VALUES " + ",".join(f"({k})" for k in keys))
+def seed(client, documents, body_bytes, keys, key_type):
+    sql_type = "TEXT" if key_type == "text" else "INTEGER"
+    query(client, f"CREATE TABLE join_owners (id {sql_type} PRIMARY KEY)")
+    query(client, "INSERT INTO join_owners (id) VALUES " + ",".join(f"({literal(k)})" for k in keys))
     query(client, "CREATE DOCUMENT join_documents")
     rng = random.Random(3067)
     expected = []
     for start in range(0, documents, 64):
         batch = []
         for seq in range(start, min(start + 64, documents)):
-            owner = seq // 2
+            owner = owner_key(seq // 2, key_type)
             body = base64.b64encode(rng.randbytes((body_bytes * 3 + 3) // 4))
             doc = {"seq": seq, "body": body[:body_bytes].decode("ascii")}
             # Real join matches come in pairs. Include both NULL and missing keys.
@@ -168,6 +180,9 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="New directory for the database and report")
     parser.add_argument("--documents", type=int, default=16000)
     parser.add_argument("--body-bytes", type=int, default=3072)
+    parser.add_argument("--key-type", choices=("integer", "text"), default="integer")
+    parser.add_argument("--fixture-only", action="store_true",
+                        help="Create a checkpointed fixture for the paired benchmark")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--warm-queries", type=int, default=8)
     args = parser.parse_args()
@@ -178,7 +193,8 @@ def main():
     binary = args.binary.resolve(strict=True)
     directory = args.out.resolve()
     step = args.documents // 16
-    keys = [i * step for i in range(8)] + [args.documents]
+    keys = [owner_key(index, args.key_type)
+            for index in [i * step for i in range(8)] + [args.documents]]
     statements, probe, rid_probe = queries(keys)
     binary_hash = hashlib.sha256()
     with binary.open("rb") as executable:
@@ -191,6 +207,7 @@ def main():
         "platform": platform.platform(),
         "documents": args.documents,
         "body_bytes_per_document": args.body_bytes,
+        "key_type": args.key_type,
         "owner_ids": keys,
         "queries": statements,
         "samples": [],
@@ -198,7 +215,11 @@ def main():
     }
     try:
         with server(binary, directory, "fixture") as (client, _):
-            expected = seed(client, args.documents, args.body_bytes, keys)
+            expected = seed(client, args.documents, args.body_bytes, keys, args.key_type)
+        report["expected_rows"] = expected
+        if args.fixture_only:
+            report["complete"] = True
+            return
         for round_index in range(args.rounds):
             # Rotate the first case in each round. Each first request uses a
             # fresh server process and the same checkpointed data file.
@@ -236,7 +257,6 @@ def main():
                     break
                 report["known_rids"]["samples"].append(result)
                 print("known RIDs", round_index, result, flush=True)
-        report["expected_rows"] = expected
         report["median_first"] = {
             case: {metric: statistics.median(sample["first"][metric] for sample in report["samples"]
                                              if sample["case"] == case)
