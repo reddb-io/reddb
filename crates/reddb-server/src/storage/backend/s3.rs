@@ -482,26 +482,32 @@ impl RemoteBackend for S3Backend {
         let headers = self.build_signed_request("GET", &object_key, &[])?;
 
         let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf").arg("-o").arg(local_path.as_os_str());
+        cmd.arg("-sS")
+            .arg("-o")
+            .arg(local_path.as_os_str())
+            .arg("-w")
+            .arg("HTTPSTATUS:%{http_code}");
         for (k, v) in &headers {
             cmd.arg("-H").arg(format!("{k}: {v}"));
         }
         cmd.arg(&url);
 
         let output = Self::exec_curl(&mut cmd)?;
-
-        if output.status.success() {
-            Ok(true)
-        } else if output.status.code() == Some(22) {
-            // curl exit code 22 = HTTP 4xx error (typically 404 Not Found)
-            Ok(false)
-        } else {
-            Err(BackendError::Transport(format!(
+        if !output.status.success() {
+            let _ = fs::remove_file(local_path);
+            return Err(BackendError::Transport(format!(
                 "download failed (exit {}): {}",
                 output.status.code().unwrap_or(-1),
                 String::from_utf8_lossy(&output.stderr)
-            )))
+            )));
         }
+        let (code, _) = Self::split_status(&output.stdout);
+        let found = Self::read_status("GET", &url, code);
+        if !matches!(found, Ok(true)) {
+            // Without `-f` curl wrote the error document to the target.
+            let _ = fs::remove_file(local_path);
+        }
+        found
     }
 
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
@@ -544,28 +550,27 @@ impl RemoteBackend for S3Backend {
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
 
         let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf")
+        cmd.arg("-sS")
             .arg("-I") // HEAD request
             .arg("-o")
-            .arg(Self::null_device());
+            .arg(Self::null_device())
+            .arg("-w")
+            .arg("HTTPSTATUS:%{http_code}");
         for (k, v) in &headers {
             cmd.arg("-H").arg(format!("{k}: {v}"));
         }
         cmd.arg(&url);
 
         let output = Self::exec_curl(&mut cmd)?;
-
-        if output.status.success() {
-            Ok(true)
-        } else if output.status.code() == Some(22) {
-            Ok(false)
-        } else {
-            Err(BackendError::Transport(format!(
+        if !output.status.success() {
+            return Err(BackendError::Transport(format!(
                 "exists check failed (exit {}): {}",
                 output.status.code().unwrap_or(-1),
                 String::from_utf8_lossy(&output.stderr)
-            )))
+            )));
         }
+        let (code, _) = Self::split_status(&output.stdout);
+        Self::read_status("HEAD", &url, code)
     }
 
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
@@ -806,6 +811,23 @@ impl AtomicRemoteBackend for S3Backend {
 }
 
 impl S3Backend {
+    /// Map a GET/HEAD status to "present", "absent", or an error. Only 404
+    /// means absent: a 401/403 is an authorization failure, and reporting it
+    /// as a missing object would let a misconfigured boot start from empty
+    /// state or a restore skip data.
+    fn read_status(method: &str, url: &str, code: u16) -> Result<bool, BackendError> {
+        match code {
+            200..=299 => Ok(true),
+            404 => Ok(false),
+            401 | 403 => Err(BackendError::Auth(format!(
+                "s3 {method} {url} returned status {code}"
+            ))),
+            other => Err(BackendError::Transport(format!(
+                "s3 {method} {url} returned status {other}"
+            ))),
+        }
+    }
+
     /// Map a conditional PUT response to the version it installed.
     ///
     /// The version must come from this PUT's own response. A follow-up HEAD
@@ -1391,6 +1413,22 @@ mod tests {
             backend.object_url("snapshots/1.snap"),
             "http://minio:9000/bench/snapshots/1.snap"
         );
+    }
+
+    #[test]
+    fn read_status_reports_denied_access_instead_of_absence() {
+        assert!(matches!(S3Backend::read_status("GET", "u", 200), Ok(true)));
+        assert!(matches!(S3Backend::read_status("GET", "u", 404), Ok(false)));
+        for code in [401, 403] {
+            assert!(matches!(
+                S3Backend::read_status("HEAD", "u", code),
+                Err(BackendError::Auth(_))
+            ));
+        }
+        assert!(matches!(
+            S3Backend::read_status("GET", "u", 500),
+            Err(BackendError::Transport(_))
+        ));
     }
 
     #[test]

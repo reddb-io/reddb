@@ -85,6 +85,10 @@ pub fn prepare_lease_loop_if_required(
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "leases/".to_string());
+    verify_conditional_writes(
+        backend.as_ref(),
+        &format!("{prefix}{database_key}.cas-probe"),
+    )?;
     // A primary/replica or cluster lease fences ownership of its local store.
     // Only snapshot-backed profiles may replace that store from a remote head.
     let snapshot_publication = match options.storage_profile.deploy_profile {
@@ -372,6 +376,86 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
         });
 }
 
+/// Boot self-test for lease mode: the backend must refuse a PUT whose
+/// `If-Match` names a superseded version, and a create-only PUT on an
+/// existing key. A backend that silently ignores the precondition (OCI's
+/// S3-compatible API does) lets every writer win and cannot fence a lease,
+/// so startup fails instead of running unfenced.
+pub fn verify_conditional_writes(
+    backend: &dyn crate::storage::backend::AtomicRemoteBackend,
+    probe_key: &str,
+) -> RedDBResult<()> {
+    use crate::storage::backend::{BackendError, ConditionalPut};
+    let internal = |err: BackendError| {
+        RedDBError::Internal(format!("conditional-write self-test on {probe_key}: {err}"))
+    };
+    let probe = reddb_file::ServerlessWriterLeaseTempFile::new("cas-probe");
+    let write = |tag: &str| {
+        probe
+            .write_bytes(format!("{tag}-{}", crate::utils::now_unix_nanos()).as_bytes())
+            .map_err(|err| RedDBError::Internal(err.to_string()))
+    };
+    // A concurrent boot may advance the sentinel between our reads; retry.
+    for _ in 0..3 {
+        write("base")?;
+        let base =
+            match backend.upload_conditional(probe.path(), probe_key, ConditionalPut::IfAbsent) {
+                Ok(version) => version,
+                Err(BackendError::PreconditionFailed(_)) => {
+                    match backend.object_version(probe_key).map_err(internal)? {
+                        Some(version) => version,
+                        None => continue,
+                    }
+                }
+                Err(err) => return Err(internal(err)),
+            };
+        write("next")?;
+        match backend.upload_conditional(
+            probe.path(),
+            probe_key,
+            ConditionalPut::IfVersion(base.clone()),
+        ) {
+            Ok(_) => {}
+            Err(BackendError::PreconditionFailed(_)) => continue,
+            Err(err) => return Err(internal(err)),
+        }
+        write("stale")?;
+        let stale =
+            backend.upload_conditional(probe.path(), probe_key, ConditionalPut::IfVersion(base));
+        let duplicate =
+            backend.upload_conditional(probe.path(), probe_key, ConditionalPut::IfAbsent);
+        let refused = |result: &Result<_, BackendError>| {
+            matches!(result, Err(BackendError::PreconditionFailed(_)))
+        };
+        if refused(&stale) && refused(&duplicate) {
+            return Ok(());
+        }
+        if stale.is_ok() || duplicate.is_ok() {
+            return Err(RedDBError::InvalidOperation(format!(
+                "RED_LEASE_REQUIRED=true but the remote backend accepted a write whose \
+                 precondition no longer held ({probe_key}); it does not enforce If-Match / \
+                 If-None-Match and cannot fence a writer lease"
+            )));
+        }
+        // Both failed and at least one failure was not a 412.
+        return Err([stale.err(), duplicate.err()]
+            .into_iter()
+            .flatten()
+            .find(|err| !matches!(err, BackendError::PreconditionFailed(_)))
+            .map_or_else(
+                || {
+                    RedDBError::Internal(format!(
+                        "conditional-write self-test on {probe_key} failed"
+                    ))
+                },
+                internal,
+            ));
+    }
+    Err(RedDBError::Internal(format!(
+        "conditional-write self-test on {probe_key} kept racing another boot"
+    )))
+}
+
 fn lease_required() -> bool {
     std::env::var("RED_LEASE_REQUIRED")
         .ok()
@@ -403,6 +487,84 @@ fn lease_holder_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An S3-compatible API that accepts every conditional write (as OCI's
+    /// does) must fail the boot self-test.
+    struct IgnoresPreconditions(crate::storage::backend::LocalBackend);
+
+    impl crate::storage::backend::RemoteBackend for IgnoresPreconditions {
+        fn name(&self) -> &str {
+            "ignores-preconditions"
+        }
+        fn download(
+            &self,
+            key: &str,
+            path: &std::path::Path,
+        ) -> Result<bool, crate::storage::backend::BackendError> {
+            self.0.download(key, path)
+        }
+        fn upload(
+            &self,
+            path: &std::path::Path,
+            key: &str,
+        ) -> Result<(), crate::storage::backend::BackendError> {
+            self.0.upload(path, key)
+        }
+        fn exists(&self, key: &str) -> Result<bool, crate::storage::backend::BackendError> {
+            self.0.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<(), crate::storage::backend::BackendError> {
+            self.0.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, crate::storage::backend::BackendError> {
+            self.0.list(prefix)
+        }
+    }
+
+    impl crate::storage::backend::AtomicRemoteBackend for IgnoresPreconditions {
+        fn object_version(
+            &self,
+            key: &str,
+        ) -> Result<
+            Option<crate::storage::backend::BackendObjectVersion>,
+            crate::storage::backend::BackendError,
+        > {
+            self.0.object_version(key)
+        }
+        fn upload_conditional(
+            &self,
+            path: &std::path::Path,
+            key: &str,
+            _condition: crate::storage::backend::ConditionalPut,
+        ) -> Result<
+            crate::storage::backend::BackendObjectVersion,
+            crate::storage::backend::BackendError,
+        > {
+            self.0.upload(path, key)?;
+            Ok(self.0.object_version(key)?.expect("object just written"))
+        }
+        fn delete_conditional(
+            &self,
+            key: &str,
+            _condition: crate::storage::backend::ConditionalDelete,
+        ) -> Result<(), crate::storage::backend::BackendError> {
+            self.0.delete(key)
+        }
+    }
+
+    #[test]
+    fn conditional_write_self_test_accepts_cas_and_rejects_ignored_preconditions() {
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("leases/db.cas-probe");
+        let key = key.to_string_lossy();
+        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key)
+            .expect("a CAS backend passes, on first boot and again later");
+        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key)
+            .expect("an existing sentinel is reused");
+        let ignoring = IgnoresPreconditions(crate::storage::backend::LocalBackend);
+        let err = verify_conditional_writes(&ignoring, &key).expect_err("must refuse");
+        assert!(err.to_string().contains("cannot fence"), "{err}");
+    }
 
     #[test]
     fn lease_required_parses_truthy_values() {

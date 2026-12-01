@@ -246,15 +246,16 @@ bucket holds recovery copies only:
 
 | Object | Written | Purpose |
 |--------|---------|---------|
-| `wal/<epoch>/<first>-<last>.seg` | at most once per archive window, only when new WAL exists | immutable batch of logical WAL frames, numbered by a monotonic stream LSN, SHA-256 trailer, linked to the previous segment's digest |
+| `wal/<epoch>/<first>-<last>.seg` | at most once per archive window (4 s), only when new WAL exists | immutable batch of logical WAL frames, numbered by a monotonic stream LSN, SHA-256 trailer, linked to the previous segment's digest |
 | `generations/<epoch>/<seq>/files/…` + `MANIFEST.json` | periodically, on checkpoint/flush, and on graceful shutdown | checkpoint-consistent copy of every file needed to reopen the store (data file, support directory, operational directory, WAL tail) with sizes and SHA-256 digests |
 | `HEAD.json` | on claim and on each generation (CAS) | current generation, the stream LSN it includes, and which writer epoch owns each later stream range |
 
-**Recovery point.** WAL captured from the local disk is uploaded no later than
-one archive window (`RED_WAL_ARCHIVE_INTERVAL_MS`, default 5 s) after the oldest
-frame in the batch was captured. Losing a node without a graceful shutdown loses
-at most the writes acknowledged in the last window plus the upload in flight:
-**RPO ≤ 5 s + one upload**. There is no per-commit remote acknowledgement
+**Recovery point.** WAL captured from the local disk is sealed and uploaded no
+later than one archive window (`RED_WAL_ARCHIVE_INTERVAL_MS`, default 4 s) after
+the oldest frame in the batch was captured. A conditional PUT from São Paulo to
+R2 takes about 0.6 s (p50) to 0.8 s (p90), so losing a node without a graceful
+shutdown loses at most the writes acknowledged in the last ~5 s: **RPO ≤ 5 s**
+(the window plus the upload in flight). There is no per-commit remote acknowledgement
 (`remote_wal` is not available; see [Replication](replication.md#commit-policy)).
 A graceful sleep or move (SIGTERM) loses nothing: after draining in-flight
 requests the writer flushes, uploads every captured frame, verifies the archive
@@ -262,10 +263,14 @@ reached the captured stream LSN, publishes a final generation, and only then
 releases the lease.
 
 **Cost.** An idle database issues no WAL or generation PUTs. Under steady writes
-the archive issues at most one segment PUT per window (720 per hour at the 5 s
+the archive issues at most one segment PUT per window (900 per hour at the 4 s
 default), plus one more whenever a batch reaches
 `RED_WAL_ARCHIVE_MAX_SEGMENT_BYTES`. Lease renewal is separate: one conditional
-PUT every `RED_LEASE_TTL_SECS / 3`.
+PUT every `RED_LEASE_TTL_SECS / 3` — 180 per hour at the 60 s default, 36 per
+hour at 300 s. Renewal is often half of a database's Class A requests, so Free
+databases should run with `RED_LEASE_TTL_SECS=300`. The trade-off: after a
+crash (not a graceful sleep), a successor waits up to the TTL before it can take
+over.
 
 **Restore and wake.** A booting node reads `HEAD.json`, downloads the generation
 into an isolated cache, verifies every file's size and digest, lists the WAL
@@ -293,7 +298,7 @@ cannot delay lease renewal or cost the writer its lease.
 **Backpressure and alerts.** When the archive falls behind — for example the
 bucket is unreachable — captured WAL stays queued locally and is retried. The
 `reddb_serverless_wal_archive_over_bound` gauge turns `1` (and a warning is
-logged) when the lag exceeds two windows. When the lag exceeds
+logged) when the lag exceeds the RPO bound (window + 1 s = 5 s by default). When the lag exceeds
 `RED_WAL_ARCHIVE_PAUSE_ON_LAG_SECS` (default 30 s), the writer refuses writes
 with a read-only error until the archive catches up, which caps the worst-case
 loss during an object-store outage. Set it to `0` to keep accepting writes with
@@ -301,12 +306,13 @@ an unbounded RPO during outages.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `RED_WAL_ARCHIVE_INTERVAL_MS` | `5000` | archive window (the RPO bound) |
+| `RED_WAL_ARCHIVE_INTERVAL_MS` | `4000` | archive window; the RPO bound is this plus 1 s |
 | `RED_WAL_ARCHIVE_MAX_SEGMENT_BYTES` | `16777216` | seal a batch early at this size |
 | `RED_WAL_ARCHIVE_PAUSE_ON_LAG_SECS` | `30` | refuse writes past this lag; `0` disables |
 | `RED_SERVERLESS_GENERATION_WAL_BYTES` | `268435456` | publish a generation after this much archived WAL; `0` disables |
 | `RED_SERVERLESS_GENERATION_INTERVAL_SECS` | `21600` | publish a generation after this long if WAL was archived; `0` disables |
 | `RED_SERVERLESS_WAL_ARCHIVE` | `true` | `false` keeps paged stores on the single-file snapshot protocol (refused once a format-2 head exists) |
+| `RED_LEASE_TTL_SECS` | `60` | writer lease TTL; `300` recommended for Free databases |
 
 | Metric | Type | Meaning |
 |--------|------|---------|
@@ -323,8 +329,15 @@ an unbounded RPO during outages.
 
 The protocol uses only S3 API calls — `PUT` with `If-None-Match: *` or
 `If-Match`, `GET`, `HEAD`, `DELETE`, and paginated `ListObjectsV2` — and no
-provider-specific API. Any S3-compatible store that honors those conditional
-headers works (Cloudflare R2, AWS S3, MinIO).
+provider-specific API. It needs a store that enforces those conditional
+headers: Cloudflare R2, AWS S3, and MinIO do. OCI Object Storage's S3
+Compatibility API ignores `If-Match` (every writer wins), so it must not back
+`RED_LEASE_REQUIRED=true`. Boot enforces this: with the lease required, the
+writer first runs a self-test on `<lease-prefix><database-key>.cas-probe`. It
+advances the sentinel, then retries the write with the superseded `If-Match` and
+with `If-None-Match: *`. If either write is accepted instead of refused with
+412, startup fails. A `401`/`403` on any read is an authorization error, never
+"object absent".
 
 Current limits: a generation is a full copy of the store (no incremental
 generations yet), each object is a single PUT (no multipart), boot always

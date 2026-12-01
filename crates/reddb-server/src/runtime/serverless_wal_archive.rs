@@ -5,8 +5,9 @@
 //! commit is acknowledged once the local WAL is durable. The bucket only holds
 //! recovery copies:
 //!
-//! * immutable WAL segments, uploaded at most once per archive window (5 s by
-//!   default) and only when new WAL exists, so an idle database issues no
+//! * immutable WAL segments, uploaded at most once per archive window (4 s by
+//!   default, so the recovery point stays within 5 s including the upload)
+//!   and only when new WAL exists, so an idle database issues no
 //!   object-store writes;
 //! * immutable physical generations — a checkpoint-consistent copy of every
 //!   file needed to reopen the store — published through `HEAD.json` CAS;
@@ -33,7 +34,11 @@ use crate::runtime::serverless_snapshot_publication::{
 use crate::storage::backend::{AtomicRemoteBackend, BackendError};
 use crate::storage::unified::store::WalArchiveTap;
 
-const DEFAULT_ARCHIVE_INTERVAL_MS: u64 = 5_000;
+/// 4 s window + an upload (p90 ≈ 0.8 s measured São Paulo → R2) keeps the
+/// recovery point within 5 s.
+const DEFAULT_ARCHIVE_INTERVAL_MS: u64 = 4_000;
+/// Slack on top of the window for the in-flight upload.
+const UPLOAD_ALLOWANCE: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_PAUSE_ON_LAG_SECS: u64 = 30;
 const DEFAULT_GENERATION_WAL_BYTES: u64 = 256 * 1024 * 1024;
@@ -106,9 +111,10 @@ impl ServerlessArchiveConfig {
         }
     }
 
-    /// Documented recovery-point bound: one batch window plus one upload.
+    /// Documented recovery-point bound: one batch window plus one upload
+    /// (5 s at the default window).
     pub fn lag_bound(&self) -> Duration {
-        self.interval * 2
+        self.interval + UPLOAD_ALLOWANCE
     }
 }
 

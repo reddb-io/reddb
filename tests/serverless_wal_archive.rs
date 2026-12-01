@@ -24,10 +24,13 @@ const DATABASE_KEY: &str = "tenants/t-archive/data.rdb";
 const HEAD_PASSWORD: &str = "HeadPassw0rd!archive-1";
 const CUSTOMER_PASSWORD: &str = "CustPassw0rd!archive-1";
 const ROWS_PER_BATCH: u64 = 5;
-/// Default archive window; the documented RPO bound is this plus one upload.
-const ARCHIVE_WINDOW: Duration = Duration::from_secs(5);
-/// Upload + scheduling allowance for "plus one batch" on a loaded CI host.
-const ONE_BATCH_ALLOWANCE: Duration = Duration::from_millis(2_000);
+/// Default archive window: batches are sealed and uploaded at least this
+/// often so the recovery point, upload included, stays within 5 s.
+const ARCHIVE_WINDOW: Duration = Duration::from_secs(4);
+/// Documented recovery point.
+const RPO: Duration = Duration::from_secs(5);
+/// "Plus one batch": one more upload/scheduling slot on a loaded CI host.
+const ONE_BATCH_ALLOWANCE: Duration = Duration::from_millis(1_500);
 
 // ---------------------------------------------------------------------------
 // In-process S3-compatible object store with R2 conditional-write semantics.
@@ -48,6 +51,8 @@ mod fake_s3 {
         max_keys: usize,
         hold_prefix: Option<String>,
         held: u64,
+        /// Behave like an S3-compatible API that ignores preconditions.
+        ignore_conditions: bool,
     }
 
     pub struct FakeS3 {
@@ -143,6 +148,10 @@ mod fake_s3 {
         /// Accept but do not apply PUTs under `prefix` until released.
         pub fn hold_puts(&self, prefix: &str) {
             self.state.0.lock().unwrap().hold_prefix = Some(prefix.to_string());
+        }
+
+        pub fn ignore_conditions(&self) {
+            self.state.0.lock().unwrap().ignore_conditions = true;
         }
 
         pub fn held_puts(&self) -> u64 {
@@ -321,6 +330,10 @@ mod fake_s3 {
                 }
                 state.puts.push((Instant::now(), key.clone()));
                 let existing = state.objects.get(&key).map(|obj| obj.etag.clone());
+                if state.ignore_conditions {
+                    headers.remove("if-none-match");
+                    headers.remove("if-match");
+                }
                 if headers.get("if-none-match").is_some_and(|v| v == "*") && existing.is_some() {
                     return respond(&mut stream, "412 Precondition Failed", &[], b"", false);
                 }
@@ -863,9 +876,9 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
         lost_window
     );
     assert!(
-        lost_window <= ARCHIVE_WINDOW + ONE_BATCH_ALLOWANCE,
+        lost_window <= RPO + ONE_BATCH_ALLOWANCE,
         "lost {lost_window:?} of acknowledged writes; bound is {:?}",
-        ARCHIVE_WINDOW + ONE_BATCH_ALLOWANCE
+        RPO + ONE_BATCH_ALLOWANCE
     );
     // The restored node keeps writing and archiving under its own epoch.
     b.insert_batch(restored, "after-restore")
@@ -941,9 +954,34 @@ fn node_loss_is_bounded_by_the_archive_window() {
     );
     assert!(restored > 0, "archived writes survived node loss");
     assert!(
-        lost_window <= ARCHIVE_WINDOW + ONE_BATCH_ALLOWANCE,
+        lost_window <= RPO + ONE_BATCH_ALLOWANCE,
         "lost {lost_window:?} of acknowledged writes; bound is {:?}",
-        ARCHIVE_WINDOW + ONE_BATCH_ALLOWANCE
+        RPO + ONE_BATCH_ALLOWANCE
+    );
+}
+
+/// A bucket that accepts writes whose If-Match / If-None-Match no longer
+/// hold (as OCI's S3-compatible API does) cannot fence a lease: boot fails.
+#[test]
+fn boot_refuses_a_bucket_that_ignores_conditional_writes() {
+    let cluster = Cluster::new(30);
+    cluster.s3.ignore_conditions();
+    let mut a = cluster.spawn("a", None);
+    let status = a
+        .wait_exit(Duration::from_secs(60))
+        .expect("boot fails instead of running unfenced");
+    assert!(!status.success());
+    assert!(
+        a.stderr().contains("cannot fence a writer lease"),
+        "{}",
+        a.stderr()
+    );
+    assert!(
+        cluster
+            .s3
+            .keys(&format!("{DATABASE_KEY}.serverless/"))
+            .is_empty(),
+        "nothing was published"
     );
 }
 
