@@ -1,5 +1,11 @@
 # @reddb-io/sdk
 
+## 1.44.0
+
+### Minor Changes
+
+- [#3085](https://github.com/reddb-io/reddb/pull/3085) [`7fd10b7`](https://github.com/reddb-io/reddb/commit/7fd10b77b40d52364f2134407a076bae137bad8b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Run `memory://` databases entirely in RAM and use `tmp://` for the previous temporary-file behavior. Temporary databases are removed when their runtime closes. The `file://` scheme continues to provide durable storage.
+
 ## 1.43.21
 
 ## 1.43.20
