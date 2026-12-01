@@ -183,6 +183,13 @@ ParsedUri parse_uri(const std::string& uri) {
         out.original_uri = uri;
         return out;
     }
+    if (uri == "tmp:" || uri == "tmp://") {
+        ParsedUri out;
+        out.kind = UrlKind::Embedded;
+        out.path = "tmp://";
+        out.original_uri = uri;
+        return out;
+    }
     if (starts_with(uri, "red:///")) {
         ParsedUri out;
         out.kind = UrlKind::Embedded;

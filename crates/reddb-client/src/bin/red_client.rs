@@ -57,7 +57,7 @@ async fn main() -> ExitCode {
         Ok(t) => t,
         Err(EndpointError::Embedded) => {
             eprintln!(
-                "red_client: embedded schemes (memory:// / file://) are not supported.\n\
+                "red_client: embedded schemes (memory:// / tmp:// / file://) are not supported.\n\
                  Use the full `red` binary for in-memory or file-backed engines.",
             );
             return ExitCode::from(EXIT_EMBEDDED_REJECTED);
@@ -320,7 +320,9 @@ fn resolve_target(uri: &str) -> Result<ResolvedTarget, EndpointError> {
         | ParseErrorKind::LimitExceeded => EndpointError::ParseFailed(format!("{e}")),
     })?;
     match target {
-        ConnectionTarget::Memory | ConnectionTarget::File { .. } => Err(EndpointError::Embedded),
+        ConnectionTarget::Memory | ConnectionTarget::Temporary | ConnectionTarget::File { .. } => {
+            Err(EndpointError::Embedded)
+        }
         ConnectionTarget::Http { base_url } => Ok(ResolvedTarget::Http(base_url)),
         ConnectionTarget::GrpcCluster { .. } => Err(EndpointError::ClusterUnsupported),
         ConnectionTarget::Grpc { endpoint } => Ok(ResolvedTarget::Grpc(endpoint)),

@@ -82,10 +82,15 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
 
 pub(crate) async fn connect(target: ConnectionTarget) -> Result<DynTransport> {
     match target {
-        ConnectionTarget::Memory => {
+        ConnectionTarget::Memory | ConnectionTarget::Temporary => {
             #[cfg(feature = "embedded")]
             {
-                Ok(embedded(crate::embedded::EmbeddedClient::in_memory()?))
+                let client = if target == ConnectionTarget::Memory {
+                    crate::embedded::EmbeddedClient::in_memory()
+                } else {
+                    crate::embedded::EmbeddedClient::temporary()
+                }?;
+                Ok(embedded(client))
             }
             #[cfg(not(feature = "embedded"))]
             {

@@ -1454,20 +1454,24 @@ fn connection_explanation_json(uri: &str, target: &reddb_wire::ConnectionTarget)
 
     let mut target_obj = Map::new();
     match target {
-        reddb_wire::ConnectionTarget::Memory => {
+        reddb_wire::ConnectionTarget::Memory | reddb_wire::ConnectionTarget::Temporary => {
+            let temporary = matches!(target, reddb_wire::ConnectionTarget::Temporary);
             obj.insert(
                 "mode".to_string(),
                 JsonValue::String("embedded".to_string()),
             );
             obj.insert(
                 "transport".to_string(),
-                JsonValue::String("memory".to_string()),
+                JsonValue::String(if temporary { "filesystem" } else { "memory" }.to_string()),
             );
             obj.insert(
                 "topology".to_string(),
                 JsonValue::String("ephemeral".to_string()),
             );
-            target_obj.insert("kind".to_string(), JsonValue::String("memory".to_string()));
+            target_obj.insert(
+                "kind".to_string(),
+                JsonValue::String(if temporary { "temporary" } else { "memory" }.to_string()),
+            );
         }
         reddb_wire::ConnectionTarget::File { path } => {
             obj.insert(

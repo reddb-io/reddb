@@ -295,7 +295,9 @@ fn resolve_mcp_client_options(
     }
     if !matches!(
         spec.target,
-        reddb_wire::ConnectionTarget::Memory | reddb_wire::ConnectionTarget::File { .. }
+        reddb_wire::ConnectionTarget::Memory
+            | reddb_wire::ConnectionTarget::Temporary
+            | reddb_wire::ConnectionTarget::File { .. }
     ) && matches!(spec.auth, reddb_wire::ConnectionAuth::Anonymous)
     {
         return Err(format!(
@@ -440,7 +442,9 @@ fn validate_mcp_remote_connect(options: &mut McpClientOptions) -> Result<(), Str
         reddb_wire::ConnectionTarget::GrpcCluster { .. } => {
             Err("red mcp: clustered MCP client URLs are not supported yet".to_string())
         }
-        reddb_wire::ConnectionTarget::Memory | reddb_wire::ConnectionTarget::File { .. } => Ok(()),
+        reddb_wire::ConnectionTarget::Memory
+        | reddb_wire::ConnectionTarget::Temporary
+        | reddb_wire::ConnectionTarget::File { .. } => Ok(()),
     }
 }
 
@@ -1996,13 +2000,28 @@ fn run_cli() {
         "rpc" => {
             let stdio = result.flags.get("stdio").is_some_and(|v| v.is_truthy());
             if !stdio {
-                eprintln!("Usage: red rpc --stdio [--path file | --connect grpc://host:port]");
+                eprintln!("Usage: red rpc --stdio [--memory | --temporary | --path file | --connect grpc://host:port]");
                 eprintln!("Only --stdio mode is currently implemented.");
+                std::process::exit(1);
+            }
+            let memory = flag_bool(&result.flags, "memory");
+            let temporary = flag_bool(&result.flags, "temporary");
+            let connect = flag_string(&result.flags, "connect").filter(|arg| !arg.is_empty());
+            let path = flag_string(&result.flags, "path").filter(|arg| !arg.is_empty());
+            if [memory, temporary, connect.is_some(), path.is_some()]
+                .into_iter()
+                .filter(|enabled| *enabled)
+                .count()
+                > 1
+            {
+                eprintln!(
+                    "rpc: --memory, --temporary, --path and --connect are mutually exclusive"
+                );
                 std::process::exit(1);
             }
             // Remote mode: --connect grpc://host:port forwards every
             // JSON-RPC call via tonic. No local engine is opened.
-            if let Some(connect) = flag_string(&result.flags, "connect") {
+            if let Some(connect) = connect {
                 if !connect.is_empty() {
                     let token = flag_string(&result.flags, "token").filter(|s| !s.is_empty());
                     let endpoint = match reddb_wire::parse(&connect) {
@@ -2021,7 +2040,13 @@ fn run_cli() {
                 }
             }
             // Local mode: open the engine in-process (path or memory).
-            let rt = open_local_runtime(&result.flags).unwrap_or_else(|err| {
+            // The legacy implicit local mode and --temporary both use a temporary file.
+            let rt = if memory {
+                reddb::RedDBRuntime::memory_only().map_err(|err| err.to_string())
+            } else {
+                open_local_runtime(&result.flags)
+            }
+            .unwrap_or_else(|err| {
                 eprintln!("rpc: {err}");
                 std::process::exit(1);
             });
@@ -2231,6 +2256,9 @@ fn run_cli() {
                     reddb_wire::ConnectionTarget::Memory => {
                         Some(reddb_wire::ConnectionTarget::Memory)
                     }
+                    reddb_wire::ConnectionTarget::Temporary => {
+                        Some(reddb_wire::ConnectionTarget::Temporary)
+                    }
                     reddb_wire::ConnectionTarget::File { path } => {
                         Some(reddb_wire::ConnectionTarget::File { path: path.clone() })
                     }
@@ -2249,6 +2277,9 @@ fn run_cli() {
                 .unwrap_or_default();
             let runtime = match url_embedded_target {
                 Some(reddb_wire::ConnectionTarget::Memory) => {
+                    reddb::runtime::RedDBRuntime::memory_only().unwrap()
+                }
+                Some(reddb_wire::ConnectionTarget::Temporary) => {
                     reddb::runtime::RedDBRuntime::in_memory().unwrap()
                 }
                 Some(reddb_wire::ConnectionTarget::File { path }) => {

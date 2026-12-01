@@ -26,7 +26,7 @@ import { RedDBError } from './errors.js'
 
 /** Wording is intentionally identical to the Rust binary stderr message. */
 export const EMBEDDED_REJECTION_MESSAGE =
-  'embedded schemes (memory:// / file://) are not supported.\n'
+  'embedded schemes (memory:// / tmp:// / file://) are not supported.\n'
   + 'Use the full `red` binary for in-memory or file-backed engines.'
 
 /**
@@ -65,7 +65,7 @@ export function isEmbeddedUri(uri) {
   // Any `red:///<path>` form is the embedded persistent engine.
   if (trimmed.startsWith('red:///')) return true
   // Legacy shorthands that always meant embedded.
-  if (trimmed === 'memory://' || trimmed === 'memory:') return true
+  if (['memory://', 'memory:', 'tmp://', 'tmp:'].includes(trimmed)) return true
   if (trimmed.startsWith('file://')) return true
   return false
 }

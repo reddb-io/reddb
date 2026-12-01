@@ -45,6 +45,8 @@ pub enum StorageMode {
     /// Durable, file-backed database with WAL + checkpointing.
     #[default]
     Persistent,
+    /// Process-local database backed by the engine's resident store.
+    InMemory,
 }
 
 impl StorageMode {
@@ -405,13 +407,26 @@ impl RedDBOptions {
         }
     }
 
+    /// Open options for a database whose contents only live in process memory.
+    pub fn memory_only() -> Self {
+        Self {
+            mode: StorageMode::InMemory,
+            auto_checkpoint_pages: 0,
+            ..Default::default()
+        }
+    }
+
+    /// Legacy constructor for an ephemeral, tempfile-backed database.
+    pub fn in_memory() -> Self {
+        Self::temporary()
+    }
+
     /// Ephemeral, tempfile-backed database.
     ///
     /// The underlying storage is a real persistent file placed under the system
-    /// temp directory with a unique name — there is no longer a true in-memory
-    /// execution mode. Prefer [`RedDBOptions::persistent`] when the data should
+    /// temp directory with a unique name. Prefer [`RedDBOptions::persistent`] when the data should
     /// outlive the process.
-    pub fn in_memory() -> Self {
+    pub fn temporary() -> Self {
         static NEXT_EPHEMERAL_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
 

@@ -95,9 +95,11 @@ impl Drop for ReddbHandle {
 
 fn open_session(path: Option<&str>) -> Result<SessionState, String> {
     let runtime = match path {
+        Some("tmp://") => RedDBRuntime::with_options(RedDBOptions::temporary())
+            .map_err(|error| error.to_string())?,
         Some(path) => RedDBRuntime::with_options(RedDBOptions::persistent(path))
             .map_err(|error| format!("open {path}: {error}"))?,
-        None => RedDBRuntime::in_memory().map_err(|error| error.to_string())?,
+        None => RedDBRuntime::memory_only().map_err(|error| error.to_string())?,
     };
     let runtime = Arc::new(runtime);
     Ok(SessionState {
@@ -293,7 +295,8 @@ pub extern "C" fn reddb_abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// Open an in-memory engine (`path == NULL` or empty) or one `.rdb` file.
+/// Open a RAM-backed engine (`path == NULL` or empty), a temporary engine
+/// (`path == "tmp://"`), or one persistent `.rdb` file.
 ///
 /// # Safety
 ///

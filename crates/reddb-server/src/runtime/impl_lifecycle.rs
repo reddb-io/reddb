@@ -129,8 +129,14 @@ pub(crate) fn table_row_index_fields(
 }
 
 impl RedDBRuntime {
+    /// Open a process-local database without a data or WAL file.
+    pub fn memory_only() -> RedDBResult<Self> {
+        Self::with_options(RedDBOptions::memory_only())
+    }
+
+    /// Legacy constructor for a database backed by a temporary file.
     pub fn in_memory() -> RedDBResult<Self> {
-        Self::with_options(RedDBOptions::in_memory())
+        Self::with_options(RedDBOptions::temporary())
     }
 
     pub fn flush(&self) -> RedDBResult<()> {
@@ -477,7 +483,9 @@ impl RedDBRuntime {
                 lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
-                audit_log: {
+                audit_log: if !options.mode.is_persistent() {
+                    Arc::new(crate::runtime::audit_log::AuditLogger::stderr())
+                } else {
                     // Default audit-log path for the in-memory case
                     // sits in the system temp dir; persistent runs
                     // place it next to the resolved data file.
@@ -597,7 +605,7 @@ impl RedDBRuntime {
                         .and_then(|s| s.parse::<u8>().ok())
                         .unwrap_or(100);
                     let (_, slow_dest) = crate::api::tier_wiring::current_log_destinations();
-                    let slow_dest = if options.read_only {
+                    let slow_dest = if options.read_only || !options.mode.is_persistent() {
                         crate::storage::layout::LogDestination::Stderr
                     } else {
                         slow_dest

@@ -59,7 +59,7 @@ console.log(`runtime: ${detectRuntime()}`)
 
 await test('uriToArgs memory://', async () => {
   const args = uriToArgs('memory://')
-  assert(JSON.stringify(args) === JSON.stringify(['rpc', '--stdio']), `got ${args}`)
+  assert(JSON.stringify(args) === JSON.stringify(['rpc', '--stdio', '--memory']), `got ${args}`)
 })
 
 await test('uriToArgs file:///abs', async () => {

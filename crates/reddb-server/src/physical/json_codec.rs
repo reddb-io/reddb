@@ -22,6 +22,7 @@ fn schema_manifest_to_persisted(manifest: &SchemaManifest) -> reddb_file::Physic
         options: reddb_file::PhysicalSchemaOptions {
             mode: match manifest.options.mode {
                 StorageMode::Persistent => "persistent".to_string(),
+                StorageMode::InMemory => "memory".to_string(),
             },
             data_path: manifest
                 .options
@@ -59,6 +60,7 @@ fn schema_manifest_from_persisted(
     let mut runtime_options = RedDBOptions {
         mode: match options.mode.as_str() {
             "persistent" | "in_memory" => StorageMode::Persistent,
+            "memory" => StorageMode::InMemory,
             other => {
                 return Err(invalid_data(format!(
                     "unsupported storage mode in manifest: {other}"
