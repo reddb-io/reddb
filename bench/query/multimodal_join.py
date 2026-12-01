@@ -55,7 +55,7 @@ def check_rows(rows, expected, case):
 
 
 @contextlib.contextmanager
-def server(binary, directory, name):
+def server(binary, directory, name, log_filter="warn"):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -66,7 +66,7 @@ def server(binary, directory, name):
         "REDDB_DURABILITY_MODE": "sync",
         "REDDB_MEMORY_BUDGET": "1GiB",
         "REDDB_RUNTIME_RESULT_CACHE_ENABLED": "false",
-        "RUST_LOG": "warn",
+        "RUST_LOG": log_filter,
     }
     with (directory / f"{name}.log").open("wb") as log:
         process = subprocess.Popen(
