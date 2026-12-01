@@ -61,6 +61,29 @@ representations, snapshots, tenant visibility and outer joins all need
 explicit checks.
 [PGRust batch executor](https://github.com/malisper/pgrust/blob/df8a9bb44e98dc01f54e383affe3980aaaef0d49/crates/backend/executor/exectuples/src/batch.rs)
 
+## Point reads by RID
+
+The baseline returned a document for `WHERE rid = <rid>` before checkpoint
+and returned an empty result after checkpoint and reopen. Both an integer and
+a quoted RID reproduced the problem. `WHERE rid IN (<rid>)` still found the
+document after reopen. The statement snapshot sent the point lookup through
+the resident version map, which had lost the row to paged storage.
+
+The patch uses the existing fallible version resolver for point reads. It
+can read a checkpointed row and select its visible version. Compound
+predicates go through the usual filter evaluation. The regression test checks
+both RID spellings, a rejecting residual predicate, checkpoint eviction and
+reopen.
+[Regression test](../../crates/reddb-server/src/runtime/query_exec/table.rs)
+
+With the matching RIDs supplied in advance, six fresh runs on the large
+fixture each returned all 16 rows through 16 individual RQL point reads.
+The medians for the complete batch were 11.89 ms, 496 KiB of process reads,
+and 51.44 MiB peak RSS. Candidate discovery is outside this measurement.
+These samples isolate document fetches in a shared-host diagnostic, with a
+local release test build running at the same time.
+[Point-read measurements](../../bench/results/multimodal-join-2026-11-30/rid.json)
+
 ## Other multimodal sources
 
 Smoke tests on the release build from `3ba44e0b392067a658405bfecdb0b481347c9b43`
