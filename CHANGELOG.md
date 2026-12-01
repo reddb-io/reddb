@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.44.0
+
+### Patch Changes
+
+- [#3095](https://github.com/reddb-io/reddb/pull/3095) [`43b2d7e`](https://github.com/reddb-io/reddb/commit/43b2d7e31191b086f1578916cffdb4ea9ce8a68d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Group durable single-row autocommit updates across tables and across distinct indexed integer primary keys in the same table. Share a WAL sync across compatible updates and confirm each commit after the batch is durable.
+
 ## 1.43.21
 
 ### Patch Changes
