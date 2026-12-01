@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import statistics
 import time
@@ -81,9 +82,10 @@ def main():
                     "warn,reddb_server::runtime::query_exec::join::paged_documents=debug") as (client, _):
             check_rows(values(client, statement), expected, "published candidate")
         trace = (directory / "after" / "verify.log").read_text(encoding="utf-8")
-        if "paged HASH document join" not in trace:
+        match = re.search(r"paged HASH document join.*candidates=(\d+)", trace)
+        if match is None:
             raise RuntimeError("candidate did not use the published document postings")
-        report["candidate_path_verified"] = True
+        report["candidate_postings"] = int(match.group(1))
 
         for round_index in range(args.rounds):
             order = tuple(cases) if round_index % 2 == 0 else tuple(reversed(cases))
@@ -102,6 +104,11 @@ def main():
                    for metric in ("ms", "process_read_bytes", "rss_bytes_peak")}
             for name in cases
         }
+        old_reader = directory / "old-reader"
+        copy_database(directory / "after", old_reader)
+        with server(cases["before"][0], old_reader, "verify") as (client, _):
+            check_rows(values(client, statement), expected, "old reader of new checkpoint")
+        report["old_reader_verified"] = True
         report["complete"] = True
     finally:
         (directory / "comparison.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

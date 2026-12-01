@@ -16,6 +16,18 @@ pub(in crate::runtime) fn join_storage_name(index: &str) -> String {
     )
 }
 
+pub(super) fn projection_identity(
+    hash_identity: &SecondaryIndexIdentity,
+) -> SecondaryIndexIdentity {
+    let mut definition = Sha256::new();
+    definition.update(b"document-hash-join-numeric-v1");
+    definition.update(hash_identity.definition);
+    SecondaryIndexIdentity {
+        codec_version: 1,
+        definition: definition.finalize().into(),
+    }
+}
+
 pub(super) struct JoinProjection(pub(super) Arc<HashProjection>);
 
 impl JoinProjection {

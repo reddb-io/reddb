@@ -855,19 +855,20 @@ impl RedDBRuntime {
                 })
         {
             let name = join_storage_name(storage_name);
+            let join_identity = join::projection_identity(&identity);
             // The ordinary HASH is already registered. A full secondary
             // registry can decline the optional join projection.
             if store
                 .register_optional_secondary_index_after(
                     &index.collection,
                     &name,
-                    identity.clone(),
+                    join_identity.clone(),
                     Vec::new(),
                     Arc::new(join::JoinProjection(Arc::clone(&projection))),
                 )
                 .is_ok()
             {
-                join_index = Some((name, identity.clone()));
+                join_index = Some((name, join_identity));
             }
         }
         // The overlay speaks for every row that is not in the published
