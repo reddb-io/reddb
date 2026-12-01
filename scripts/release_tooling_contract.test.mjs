@@ -276,6 +276,8 @@ test("the Node addon is only shipped after it loaded on its own runner, and neve
   assert.match(buildJob, /reddb-node-\$\{\{ matrix\.asset_name \}\}\*/, "addon is uploaded with the leg's assets");
   assert.match(buildJob, /timeout-minutes: 60/, "the second engine compile needs the longer timeout");
   assert.match(workflow, /-name 'reddb-node-\*'/, "the addon must be in SHA256SUMS so the platform package can verify it");
+  const npmJob = workflow.slice(workflow.indexOf("\n  publish-npm-platforms:\n"), workflow.indexOf("\n  publish-npm:\n"));
+  assert.match(npmJob, /gh release download[^\n]*\n[^\n]*--pattern 'reddb-node-\*\.node'/, "the npm builder must receive the released addon");
 });
 
 test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
