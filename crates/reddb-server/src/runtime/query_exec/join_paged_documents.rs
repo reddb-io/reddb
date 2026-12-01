@@ -7,12 +7,15 @@ use crate::runtime::memory_admission::QueryBufferReservation;
 use crate::runtime::paged_hash_index::{join_hash_key, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
 use crate::runtime::record_search::{
     runtime_table_record_from_entity_ref_with_schema, set_source_collection,
+    JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS, SOURCE_IDENTITY_FIELDS,
 };
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::query::planner::CanonicalLogicalNode;
 use crate::storage::unified::hash_index::JoinHashCandidates;
 use crate::storage::StoreError;
+use reddb_engine::query::records::runtime_document_record_from_entity_ref_projected;
 use reddb_rql::ast::TableSource;
+use reddb_rql::sql_lowering::effective_table_projections;
 use std::time::{Duration, Instant};
 
 type JoinInputs = (Vec<UnifiedRecord>, Vec<UnifiedRecord>);
@@ -149,7 +152,15 @@ pub(super) fn try_inputs(
             .postings
             .sort_unstable_by_key(|(key, rid)| (*rid, *key));
         candidates.postings.dedup();
-        documents = load_documents(runtime, document, fields[document_side], &candidates)?;
+        let projected = required_document_fields(query, left, column)
+            .filter(|_| probe.iter().all(has_numeric_identity));
+        documents = load_documents(
+            runtime,
+            document,
+            fields[document_side],
+            &candidates,
+            projected.as_deref(),
+        )?;
     }
     let (documents, memory) = match documents {
         Some((records, memory)) if current() => (records, Some(memory)),
@@ -171,11 +182,73 @@ pub(super) fn try_inputs(
     Ok(Some((inputs, memory)))
 }
 
+fn required_document_fields(
+    query: &JoinQuery,
+    left: &TableQuery,
+    key: &str,
+) -> Option<Vec<String>> {
+    if query.filter.is_some()
+        || !query.group_by.is_empty()
+        || query.having.is_some()
+        || effective_table_projections(left).as_slice() != [Projection::All]
+    {
+        return None;
+    }
+    let projections = effective_join_projections(query);
+    if projections.is_empty() {
+        return None;
+    }
+    // Both sides share the joined namespace. Keep requested names even when
+    // they are qualified to the table, so collisions still resolve as before.
+    let mut names = vec![key.to_owned()];
+    for projection in &projections {
+        let column = match projection {
+            Projection::Column(column)
+            | Projection::Alias(column, _)
+            | Projection::Field(FieldRef::TableColumn { column, .. }, _) => column,
+            _ => return None,
+        };
+        names.push(column.clone());
+    }
+    for order in &query.order_by {
+        let (None, FieldRef::TableColumn { column, .. }) = (&order.expr, &order.field) else {
+            return None;
+        };
+        names.push(column.clone());
+    }
+    if names.iter().any(|name| {
+        name.is_empty() || name.contains(['.', '[', ']']) || name.eq_ignore_ascii_case("body")
+    }) {
+        return None;
+    }
+    names.extend(
+        SOURCE_IDENTITY_FIELDS
+            .into_iter()
+            .chain([
+                "rid",
+                "entity_id",
+                JOIN_LEFT_AGGREGATE_INPUTS,
+                JOIN_RIGHT_AGGREGATE_INPUTS,
+            ])
+            .map(str::to_owned),
+    );
+    names.sort_unstable();
+    names.dedup();
+    Some(names)
+}
+
+fn has_numeric_identity(record: &UnifiedRecord) -> bool {
+    // ORDER BY ties may fingerprint every field when no identity is available.
+    let numeric = |value| matches!(value, Value::Integer(_) | Value::UnsignedInteger(_));
+    record.get("rid").is_some_and(numeric) && record.get("entity_id").is_none_or(numeric)
+}
+
 fn load_documents(
     runtime: &RedDBRuntime,
     document: &TableQuery,
     field: &FieldRef,
     candidates: &JoinHashCandidates,
+    projected: Option<&[String]>,
 ) -> RedDBResult<Option<(Vec<UnifiedRecord>, QueryBufferReservation)>> {
     let postings = &candidates.postings;
     let db = runtime.db();
@@ -194,6 +267,7 @@ fn load_documents(
     let resolver = TableRowMvccReadResolver::current_statement();
     let mut records = Vec::with_capacity(postings.len());
     let mut found = 0;
+    let mut projected_records = 0;
     let measure = tracing::enabled!(tracing::Level::DEBUG);
     let load_started = measure.then(Instant::now);
     let mut materialization = Duration::ZERO;
@@ -208,8 +282,12 @@ fn load_documents(
             return true;
         }
         let record_started = measure.then(Instant::now);
-        let Some(mut record) =
-            runtime_table_record_from_entity_ref_with_schema(entity, schema.as_ref())
+        let record = projected
+            .and_then(|columns| runtime_document_record_from_entity_ref_projected(entity, columns))
+            .filter(has_numeric_identity);
+        projected_records += usize::from(record.is_some());
+        let Some(mut record) = record
+            .or_else(|| runtime_table_record_from_entity_ref_with_schema(entity, schema.as_ref()))
         else {
             return false;
         };
@@ -246,6 +324,7 @@ fn load_documents(
                 resident_postings = candidates.resident_postings,
                 resident_rows = candidates.resident_rows,
                 retained_bytes = retained,
+                projected_records,
                 load_us = load.as_micros() as u64,
                 materialization_us = materialization.as_micros() as u64,
                 "paged HASH document join"

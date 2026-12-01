@@ -204,28 +204,44 @@ pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBod
 ///
 /// Fields are returned in the same order they were encoded.
 pub fn decode(data: &[u8]) -> Result<Vec<(String, Value)>, DocBodyError> {
-    let (n, table) = parse_header_entries(data)?;
-    let header_end = 7 + n * ENTRY_SIZE; // where the keys section begins
-    let mut key_cursor = header_end;
-    let mut result = Vec::with_capacity(n);
-
-    for (key_len, val_offset) in table {
-        // Read field name
-        let key_end = key_cursor + key_len as usize;
-        if key_end > data.len() {
-            return Err(DocBodyError::OffsetOutOfBounds);
-        }
-        let key = std::str::from_utf8(&data[key_cursor..key_end])
-            .map_err(|_| DocBodyError::InvalidFieldName)?
-            .to_string();
-        key_cursor = key_end;
-
-        // Decode value by absolute offset
-        let value = decode_value_at_offset(data, val_offset)?;
-        result.push((key, value));
+    let fields = named_offsets(data)?;
+    let mut result = Vec::with_capacity(fields.len());
+    for field in fields {
+        let (name, offset) = field?;
+        result.push((name.to_owned(), decode_value_at_offset(data, offset)?));
     }
-
     Ok(result)
+}
+
+/// Visit selected top-level values in encode order, retaining duplicate names.
+pub fn visit_selected_fields(
+    data: &[u8],
+    includes: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(&str, Value),
+) -> Result<(), DocBodyError> {
+    for field in named_offsets(data)? {
+        let (name, offset) = field?;
+        if includes(name) {
+            visit(name, decode_value_at_offset(data, offset)?);
+        }
+    }
+    Ok(())
+}
+
+fn named_offsets(
+    data: &[u8],
+) -> Result<impl ExactSizeIterator<Item = Result<(&str, u32), DocBodyError>> + '_, DocBodyError> {
+    let (count, entries) = parse_header_entries(data)?;
+    let mut key_start = 7 + count * ENTRY_SIZE;
+    Ok(entries.map(move |(key_len, offset)| {
+        let end = key_start + usize::from(key_len);
+        let name = data
+            .get(key_start..end)
+            .ok_or(DocBodyError::OffsetOutOfBounds)?;
+        key_start = end;
+        let name = std::str::from_utf8(name).map_err(|_| DocBodyError::InvalidFieldName)?;
+        Ok((name, offset))
+    }))
 }
 
 /// Return the top-level field names in encode order without decoding any value.
