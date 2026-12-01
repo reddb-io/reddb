@@ -1325,11 +1325,24 @@ fn measure_500mb_archive_lag_and_restore() {
     let target_bytes: u64 = std::env::var("REDDB_ARCHIVE_MEASURE_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(500 * 1024 * 1024);
+        .unwrap_or(600 * 1024 * 1024);
     let cluster = Cluster::new(30).with_env("RED_SERVERLESS_GENERATION_WAL_BYTES", "0");
     let mut a = cluster.boot("a", None);
     a.query("CREATE TABLE bulk (id INT, payload TEXT)").unwrap();
-    let payload = "x".repeat(1000);
+    // Pseudo-random payloads so page compression cannot shrink the store
+    // far below the logical size.
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-*/=<>()[]{}!?#$%&@^_~:;,.";
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut payload = || {
+        (0..1000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ALPHABET[(seed % ALPHABET.len() as u64) as usize] as char
+            })
+            .collect::<String>()
+    };
     let rows_per_statement = 500u64;
     let statements = target_bytes / (rows_per_statement * 1000);
     let started = Instant::now();
@@ -1338,7 +1351,13 @@ fn measure_500mb_archive_lag_and_restore() {
     let mut lag_samples = Vec::new();
     for statement in 0..statements {
         let values: Vec<String> = (0..rows_per_statement)
-            .map(|row| format!("({}, '{payload}')", statement * rows_per_statement + row))
+            .map(|row| {
+                format!(
+                    "({}, '{}')",
+                    statement * rows_per_statement + row,
+                    payload()
+                )
+            })
             .collect();
         a.query(&format!(
             "INSERT INTO bulk (id, payload) VALUES {}",
@@ -1381,20 +1400,31 @@ fn measure_500mb_archive_lag_and_restore() {
         "graceful sleep with ~{target_bytes} B generation: {:?}",
         sleep_started.elapsed()
     );
-    let generation_bytes: usize = cluster
-        .s3
-        .keys(&format!("{DATABASE_KEY}.serverless/generations/"))
-        .iter()
-        .map(|key| cluster.s3.read(key).map(|b| b.len()).unwrap_or(0))
-        .max()
-        .unwrap_or(0);
+    let head = reddb_file::decode_serverless_snapshot_head_json(
+        &cluster
+            .s3
+            .read(&format!("{DATABASE_KEY}.serverless/HEAD.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let manifest = reddb_file::decode_serverless_generation_manifest_json(
+        &cluster
+            .s3
+            .read(&head.generation.unwrap().manifest_key)
+            .unwrap(),
+    )
+    .unwrap();
+    let generation_bytes = manifest.total_bytes();
     let boot = Instant::now();
     let c = cluster.boot("c", Some("a"));
     let restore_generation = boot.elapsed();
     let c_metrics = c.metrics();
-    let count = c.query("SELECT COUNT(*) AS n FROM bulk").unwrap();
+    let count = c.query("SELECT COUNT(*) AS n FROM bulk").unwrap()["result"]["records"][0]
+        ["values"]["n"]
+        .clone();
     eprintln!(
-        "restore from generation (largest object {generation_bytes} B): ready in {restore_generation:?} (download {:.2}s); count={count}",
+        "restore from generation ({generation_bytes} B in {} files): ready in {restore_generation:?} (download {:.2}s); rows={count}",
+        manifest.files.len(),
         c_metrics["reddb_serverless_restore_duration_seconds"]
     );
 }
