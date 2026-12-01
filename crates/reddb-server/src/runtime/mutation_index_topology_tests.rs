@@ -416,11 +416,17 @@ fn incomplete_autocommit_update_restores_indexed_preimage() {
 
 #[test]
 fn failed_autocommit_update_preserves_preimage_after_restart() {
-    for phase in [1, 2, 3] {
+    for phase in [1, 2, 3, 4] {
         let directory = tempfile::tempdir().expect("temp directory");
         let path = directory.path().join("update-recovery.rdb");
-        let runtime =
-            RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("runtime");
+        let mut options = crate::RedDBOptions::persistent(&path);
+        if phase == 4 {
+            options = options
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(1 << 30);
+        }
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable cache");
@@ -442,15 +448,44 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
                 .store()
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::SeqCst);
-            runtime.with_deferred_store_wal_for_dml(true, || {
+            let update = || {
                 runtime
                     .execute_query(
                         "UPDATE mutation_records SET record_key = 2 WHERE record_key = 1",
                     )
                     .map(|_| ())
-            })
+            };
+            if phase == 3 {
+                runtime.with_deferred_store_wal_for_dml(true, update)
+            } else {
+                update()
+            }
         };
         assert!(result.is_err(), "failure injection {phase}");
+        if phase == 4 {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("injected row publication failure"));
+            assert_eq!(
+                runtime
+                    .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
+                    .expect("old row after grouped WAL failure")
+                    .result
+                    .records
+                    .len(),
+                1
+            );
+            assert_eq!(
+                runtime
+                    .execute_query("SELECT * FROM mutation_records WHERE record_key = 2")
+                    .expect("new row after grouped WAL failure")
+                    .result
+                    .records
+                    .len(),
+                0
+            );
+        }
         drop(runtime);
         let reopened =
             RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("reopen");

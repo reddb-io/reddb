@@ -1340,6 +1340,7 @@ impl RedDBRuntime {
                     let id = entity.id;
                     store
                         .publish_rows(crate::storage::unified::store::RowPublication {
+                            versioned_update: None,
                             replacements: Vec::new(),
                             inserts: vec![(queue.clone(), entity, None)],
                             deletes: Vec::new(),
