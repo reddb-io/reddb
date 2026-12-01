@@ -189,6 +189,8 @@ export class KvClient {
     value: unknown,
     options?: { collection?: string; expireMs?: number; tags?: string[] },
   ): Promise<QueryResult>
+  /** Atomically add a positive integer and return the updated counter. TTL is in milliseconds. */
+  incr(key: string, options?: { collection?: string; by?: number; expireMs?: number }): Promise<number | bigint>
   get(key: string, options?: { collection?: string }): Promise<unknown | null>
   getMany(keys: string[], options?: { collection?: string }): Promise<Array<unknown | null>>
   exists(key: string, options?: { collection?: string }): Promise<{ exists: boolean }>

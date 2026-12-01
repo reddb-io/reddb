@@ -9,7 +9,7 @@ export class KvClient {
   put(key, value, options = {}) {
     const collection = options.collection ?? this.collection
     const tags = Array.isArray(options.tags) && options.tags.length > 0
-      ? ` TAGS [${options.tags.map(kvTagLiteral).join(', ')}]`
+      ? ` TAGS [${options.tags.map(kvStringLiteral).join(', ')}]`
       : ''
     const expire = options.expireMs != null ? ` EXPIRE ${Number(options.expireMs)} ms` : ''
     return this.client.call('query', {
@@ -20,6 +20,25 @@ export class KvClient {
   // Spec-canonical alias for `put` (SDK Helper Spec §5.1 `kv.set`).
   set(key, value, options = {}) {
     return this.put(key, value, options)
+  }
+
+  async incr(key, { collection = this.collection, by = 1, expireMs } = {}) {
+    if (!Number.isSafeInteger(by) || by < 1) {
+      throw new RedDBError('INVALID_ARGUMENT', 'kv.incr by must be a positive safe integer')
+    }
+    if (expireMs !== undefined && (!Number.isSafeInteger(expireMs) || expireMs < 0)) {
+      throw new RedDBError('INVALID_ARGUMENT', 'kv.incr expireMs must be a non-negative safe integer')
+    }
+    const expire = expireMs === undefined ? '' : ` EXPIRE ${expireMs} ms`
+    const result = await this.client.call('query', {
+      sql: `KV INCR ${kvIdentifier(collection)}.${kvStringLiteral(key)} BY ${by}${expire}`,
+    })
+    const value = result?.rows?.[0]?.value
+    // Embedded JSON-RPC can return the exact i64 envelope. Other transports
+    // may already have decoded it to bigint.
+    if (typeof value?.$int === 'string') return BigInt(value.$int)
+    if (typeof value === 'bigint' || Number.isSafeInteger(value)) return value
+    throw new RedDBError('INVALID_RESPONSE', 'kv.incr expected an integer counter')
   }
 
   async get(key, options = {}) {
@@ -70,7 +89,7 @@ export class KvClient {
   async invalidateTags(tags, options = {}) {
     const collection = options.collection ?? this.collection
     const result = await this.client.call('query', {
-      sql: `INVALIDATE TAGS [${tags.map(kvTagLiteral).join(', ')}] FROM ${kvIdentifier(collection)}`,
+      sql: `INVALIDATE TAGS [${tags.map(kvStringLiteral).join(', ')}] FROM ${kvIdentifier(collection)}`,
     })
     return result.affected ?? result.affected_rows ?? result.rows?.[0]?.invalidated ?? 0
   }
@@ -130,6 +149,6 @@ function kvValueLiteral(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }
 
-function kvTagLiteral(value) {
+function kvStringLiteral(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }

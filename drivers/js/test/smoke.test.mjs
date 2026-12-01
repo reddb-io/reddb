@@ -246,6 +246,24 @@ await test('document helpers insert get list patch delete over stdio', async () 
   await db.close()
 })
 
+await test('kv.incr enforces a per-user minute quota over stdio', async () => {
+  const db = await connect('memory://', { binary: BINARY })
+  try {
+    const limits = db.kv('rate_limits')
+    const key = "o'brien:1"
+    await limits.incr(key, { by: 99, expireMs: 120_000 })
+    const counts = await Promise.all(Array.from({ length: 8 }, () => limits.incr(key, { expireMs: 120_000 })))
+    assertEqual(counts.filter(n => n <= 100).length, 1, 'last request in quota')
+    assertEqual(await limits.incr("o'brien:2"), 1, 'fresh minute')
+    assertEqual(await limits.incr('another:1'), 1, 'independent user')
+    await db.kv.incr('001', { by: Number.MAX_SAFE_INTEGER })
+    assertEqual(await db.kv.incr('001', { by: 2 }), 9007199254740993n, 'exact i64')
+    assertEqual(await db.kv.incr('1'), 1, 'distinct numeric key')
+  } finally {
+    await db.close()
+  }
+})
+
 await test('kv helpers preserve namespaced keys exactly over stdio', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.query('CREATE KV settings')
