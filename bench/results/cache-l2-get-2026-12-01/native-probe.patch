@@ -1,0 +1,312 @@
+diff --git a/crates/reddb-server/src/storage/cache/blob/l2_store.rs b/crates/reddb-server/src/storage/cache/blob/l2_store.rs
+index 7e299c9..ec9856b 100644
+--- a/crates/reddb-server/src/storage/cache/blob/l2_store.rs
++++ b/crates/reddb-server/src/storage/cache/blob/l2_store.rs
+@@ -436,0 +437,2 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
++        #[cfg(test)]
++        let start = Instant::now();
+@@ -437,0 +440,2 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
++        #[cfg(test)]
++        diagnostic::wait(start);
+@@ -472,0 +477,2 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
++        #[cfg(test)]
++        diagnostic::copied(stored.framed.len() + payload.len());
+@@ -1124,0 +1131,298 @@ mod tests {
++
++#[cfg(test)]
++impl StoreBlobCacheL2 {
++    fn control_find(&self, key: &BlobCacheKey) -> Option<StoredRecord> {
++        let storage_key = storage_key(key);
++        let (id, value) = find_value(&self.store, &storage_key)?;
++        let Value::Blob(encoded) = value else {
++            return None;
++        };
++        let (record, framed) = decode_store_record(&encoded).ok()?;
++        diagnostic::copied(encoded.len() + framed.len());
++        Some(StoredRecord {
++            id,
++            record,
++            framed: framed.to_vec(),
++        })
++    }
++
++    fn control_get(
++        &self,
++        key: &BlobCacheKey,
++        now_ms: u64,
++        generation: u64,
++        exclusive: &Mutex<()>,
++    ) -> Option<Entry> {
++        if !self.synopsis_may_contain(&key.namespace, &key.key) {
++            self.negative_skips.fetch_add(1, Ordering::Relaxed);
++            return None;
++        }
++        let start = Instant::now();
++        let operation = exclusive.lock();
++        diagnostic::wait(start);
++        self.metadata_reads.fetch_add(1, Ordering::Relaxed);
++        let Some(stored) = self.control_find(key) else {
++            self.synopsis_metadata_reads.fetch_add(1, Ordering::Relaxed);
++            return None;
++        };
++        if stored.record.namespace_generation != generation || stored.record.is_expired_at(now_ms) {
++            let stale_id = stored.id;
++            drop(operation);
++            let _publication = self.store.vault_publication_lock.lock();
++            let _operation = exclusive.lock();
++            if self.control_find(key).is_some_and(|current| {
++                current.id == stale_id
++                    && (current.record.namespace_generation != generation
++                        || current.record.is_expired_at(now_ms))
++            }) {
++                let _ = self.delete_key_locked(key);
++            }
++            return None;
++        }
++        if crate::storage::engine::crc32(&stored.framed) != stored.record.checksum {
++            return None;
++        }
++        let compressed = control_decode_frame(&stored.framed).ok()?;
++        let payload = L2BlobCompressor::decompress(&compressed).ok()?;
++        diagnostic::copied(
++            compressed.stored_len()
++                + payload.len()
++                + if compressed.is_compressed() {
++                    0
++                } else {
++                    payload.len()
++                },
++        );
++        let size = payload.len();
++        Some(Entry {
++            l1_charge_bytes: Entry::estimate_l1_charge_bytes(
++                size,
++                &key.namespace,
++                &key.key,
++                &BTreeMap::new(),
++                &BTreeSet::new(),
++                &BTreeSet::new(),
++            ),
++            size,
++            bytes: Arc::<[u8]>::from(payload),
++            content_metadata: None,
++            tags: BTreeSet::new(),
++            dependencies: BTreeSet::new(),
++            visited: AtomicBool::new(true),
++            expires_at_unix_ms: stored.record.expires_at_unix_ms,
++            priority: stored.record.priority,
++            version: stored.record.version,
++            namespace_generation: stored.record.namespace_generation,
++            slot_index: 0,
++            last_access_unix_ms: now_ms,
++            extended: ExtendedTtlPolicy::off(),
++        })
++    }
++
++    fn lock_only_get(&self, key: &BlobCacheKey, now_ms: u64, generation: u64) -> Option<Entry> {
++        if !self.synopsis_may_contain(&key.namespace, &key.key) {
++            self.negative_skips.fetch_add(1, Ordering::Relaxed);
++            return None;
++        }
++        let start = Instant::now();
++        let operation = self.operation.read();
++        diagnostic::wait(start);
++        self.metadata_reads.fetch_add(1, Ordering::Relaxed);
++        let Some(stored) = self.control_find(key) else {
++            self.synopsis_metadata_reads.fetch_add(1, Ordering::Relaxed);
++            return None;
++        };
++        drop(operation);
++        if stored.record.namespace_generation != generation || stored.record.is_expired_at(now_ms) {
++            let stale_id = stored.id;
++
++            let _publication = self.store.vault_publication_lock.lock();
++            let _operation = self.operation.write();
++            if self.control_find(key).is_some_and(|current| {
++                current.id == stale_id
++                    && (current.record.namespace_generation != generation
++                        || current.record.is_expired_at(now_ms))
++            }) {
++                let _ = self.delete_key_locked(key);
++            }
++            return None;
++        }
++        if crate::storage::engine::crc32(&stored.framed) != stored.record.checksum {
++            return None;
++        }
++        let compressed = control_decode_frame(&stored.framed).ok()?;
++        let payload = L2BlobCompressor::decompress(&compressed).ok()?;
++        diagnostic::copied(
++            compressed.stored_len()
++                + payload.len()
++                + if compressed.is_compressed() {
++                    0
++                } else {
++                    payload.len()
++                },
++        );
++        let size = payload.len();
++        Some(Entry {
++            l1_charge_bytes: Entry::estimate_l1_charge_bytes(
++                size,
++                &key.namespace,
++                &key.key,
++                &BTreeMap::new(),
++                &BTreeSet::new(),
++                &BTreeSet::new(),
++            ),
++            size,
++            bytes: Arc::<[u8]>::from(payload),
++            content_metadata: None,
++            tags: BTreeSet::new(),
++            dependencies: BTreeSet::new(),
++            visited: AtomicBool::new(true),
++            expires_at_unix_ms: stored.record.expires_at_unix_ms,
++            priority: stored.record.priority,
++            version: stored.record.version,
++            namespace_generation: stored.record.namespace_generation,
++            slot_index: 0,
++            last_access_unix_ms: now_ms,
++            extended: ExtendedTtlPolicy::off(),
++        })
++    }
++}
++#[cfg(test)]
++fn control_decode_frame(bytes: &[u8]) -> Result<Compressed, CacheError> {
++    match reddb_file::decode_l2_v2_frame(bytes)
++        .map_err(|error| CacheError::L2Io(error.to_string()))?
++    {
++        L2BlobFrame::Raw(bytes) => Ok(Compressed::Raw(bytes)),
++        L2BlobFrame::Zstd {
++            bytes,
++            original_len,
++        } => Ok(Compressed::Zstd {
++            bytes,
++            original_len,
++        }),
++    }
++}
++
++#[cfg(test)]
++mod diagnostic {
++    use super::*;
++    use crate::storage::cache::{
++        BlobCache, BlobCacheConfig, BlobCachePolicy, BlobCachePut, L1Admission,
++    };
++    use std::cell::Cell;
++    use std::sync::Barrier;
++    thread_local! {
++        static WAIT: Cell<u64> = const { Cell::new(0) };
++        static COPY: Cell<u64> = const { Cell::new(0) };
++    }
++    pub(super) fn wait(t: Instant) {
++        WAIT.with(|v| v.set(t.elapsed().as_nanos() as u64));
++    }
++    pub(super) fn copied(n: usize) {
++        COPY.with(|v| v.set(v.get() + n as u64));
++    }
++
++    #[test]
++    #[ignore]
++    fn concurrent_get_breakdown() {
++        let keys: Vec<_> = (0..64)
++            .map(|i| BlobCacheKey::new("bench", format!("key{i:02}")))
++            .collect();
++        let mut csv=String::from("arm,shape,clients,pattern,verified,ops_s,p99_us,lock_mean_us,lock_p99_us,copy_bytes_per_get\n");
++        let n: usize = 46_000;
++        for raw in [false, true] {
++            let store = Arc::new(UnifiedStore::new());
++            let cache =
++                BlobCache::open_with_internal_l2(BlobCacheConfig::default(), Arc::clone(&store))
++                    .unwrap();
++            let values: Vec<Vec<u8>> = (0..keys.len())
++                .map(|i| {
++                    let mut x = 2_654_435_761u32.wrapping_mul(i as u32 + 1);
++                    (0..4096)
++                        .map(|j| {
++                            x ^= x << 13;
++                            x ^= x >> 17;
++                            x ^= x << 5;
++                            if raw {
++                                x as u8
++                            } else {
++                                (i + j % 3) as u8
++                            }
++                        })
++                        .collect()
++                })
++                .collect();
++            for (k, v) in keys.iter().zip(&values) {
++                cache
++                    .put(
++                        "bench",
++                        k.key.clone(),
++                        BlobCachePut::new(v.clone()).with_policy(
++                            BlobCachePolicy::default().l1_admission(L1Admission::Never),
++                        ),
++                    )
++                    .unwrap();
++            }
++            let l2 = StoreBlobCacheL2::open(store, 32 << 20).unwrap();
++            let exclusive = Mutex::new(());
++            for clients in [1, 8, 32] {
++                for hot in [false, true] {
++                    for mode in [0, 1, 2] {
++                        let barrier = Barrier::new(clients + 1);
++                        let (mut samples, elapsed) = std::thread::scope(|scope| {
++                            let mut threads = Vec::new();
++                            for c in 0..clients {
++                                let (barrier, l2, keys, values, exclusive) =
++                                    (&barrier, &l2, &keys, &values, &exclusive);
++                                threads.push(scope.spawn(move || {
++                                    let mut local = Vec::with_capacity(n.div_ceil(clients));
++                                    barrier.wait();
++                                    for j in (c..n).step_by(clients) {
++                                        let k = if hot { 0 } else { j % 64 };
++                                        COPY.with(|v| v.set(0));
++                                        let t = Instant::now();
++                                        let hit = match mode {
++                                            0 => l2.control_get(&keys[k], 1, 0, exclusive),
++                                            1 => l2.lock_only_get(&keys[k], 1, 0),
++                                            _ => l2.get(&keys[k], 1, 0),
++                                        }
++                                        .unwrap();
++                                        assert_eq!(hit.bytes.as_ref(), values[k].as_slice());
++                                        local.push((
++                                            t.elapsed().as_nanos() as u64,
++                                            WAIT.with(Cell::get),
++                                            COPY.with(Cell::get),
++                                        ));
++                                    }
++                                    local
++                                }));
++                            }
++                            let t = Instant::now();
++                            barrier.wait();
++                            let data: Vec<_> = threads
++                                .into_iter()
++                                .flat_map(|h| h.join().unwrap())
++                                .collect();
++                            (data, t.elapsed().as_secs_f64())
++                        });
++                        assert_eq!(samples.len(), n);
++                        let nth = n * 99 / 100 - 1;
++                        let copies = samples.iter().map(|s| s.2).sum::<u64>() as f64 / n as f64;
++                        let delay =
++                            samples.iter().map(|s| s.1).sum::<u64>() as f64 / n as f64 / 1000.;
++                        samples.sort_unstable_by_key(|s| s.0);
++                        let p99 = samples[nth].0 as f64 / 1000.;
++                        samples.sort_unstable_by_key(|s| s.1);
++                        let wait_p99 = samples[nth].1 as f64 / 1000.;
++                        use std::fmt::Write;
++                        let arm = ["before", "lock_only", "after"][mode];
++                        let shape = if raw { "raw" } else { "compressible" };
++                        let pattern = if hot { "hot" } else { "distinct" };
++                        writeln!(&mut csv,"{arm},{shape},{clients},{pattern},{n},{:.1},{p99:.3},{delay:.3},{wait_p99:.3},{copies:.1}",n as f64/elapsed).unwrap();
++                    }
++                }
++            }
++        }
++        std::fs::write(std::env::var_os("REDDB_L2_PROBE_CSV").unwrap(), csv).unwrap();
++    }
++}

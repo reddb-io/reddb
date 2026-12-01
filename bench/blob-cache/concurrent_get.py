@@ -70,7 +70,7 @@ async def run(args):
 
     setup = await connect()
     try:
-        for shape in ("compressible", "raw"):
+        for shape in args.shapes:
             fixture = payloads(shape, args.bytes)
             prefix = f"/cache/ns/bench-{shape}/"
             for key, value in fixture.items():
@@ -82,7 +82,7 @@ async def run(args):
                         body["policy"] = {"l1_admission": "never"}
                     await setup.http("PUT", prefix + key, json.dumps(body).encode())
             for clients in args.clients:
-                for pattern in ("distinct", "hot"):
+                for pattern in args.patterns:
                     connections = await asyncio.gather(*(connect() for _ in range(clients)))
                     keys = list(fixture)
 
@@ -148,6 +148,8 @@ if __name__ == "__main__":
     p.add_argument("--ops", type=int, default=46000)
     p.add_argument("--bytes", type=int, default=4096)
     p.add_argument("--clients", type=int, nargs="+", default=[1, 8, 32])
+    p.add_argument("--shapes", nargs="+", choices=["compressible", "raw"], default=["compressible", "raw"])
+    p.add_argument("--patterns", nargs="+", choices=["distinct", "hot"], default=["distinct", "hot"])
     args = p.parse_args()
     if not all(1 <= clients <= 64 for clients in args.clients) or args.ops < max(args.clients):
         p.error("use 1 to 64 clients and at least one operation per client")
