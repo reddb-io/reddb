@@ -13,6 +13,7 @@ use crate::storage::query::planner::CanonicalLogicalNode;
 use crate::storage::unified::hash_index::JoinHashCandidates;
 use crate::storage::StoreError;
 use reddb_rql::ast::TableSource;
+use std::time::{Duration, Instant};
 
 type JoinInputs = (Vec<UnifiedRecord>, Vec<UnifiedRecord>);
 type PagedJoinInputs = (JoinInputs, Option<QueryBufferReservation>);
@@ -193,7 +194,10 @@ fn load_documents(
     let resolver = TableRowMvccReadResolver::current_statement();
     let mut records = Vec::with_capacity(postings.len());
     let mut found = 0;
-    let result = manager.try_for_each_id(&rids, PROBE_ROW_BYTES_MAX, |position, entity| {
+    let measure = tracing::enabled!(tracing::Level::DEBUG);
+    let load_started = measure.then(Instant::now);
+    let mut materialization = Duration::ZERO;
+    let result = manager.try_for_each_sorted_id(&rids, PROBE_ROW_BYTES_MAX, |position, entity| {
         if !matches!(entity.kind, EntityKind::TableRow { .. }) {
             return false;
         }
@@ -203,12 +207,16 @@ fn load_documents(
             found += 1;
             return true;
         }
+        let record_started = measure.then(Instant::now);
         let Some(mut record) =
             runtime_table_record_from_entity_ref_with_schema(entity, schema.as_ref())
         else {
             return false;
         };
         set_source_collection(&mut record, collection);
+        if let Some(started) = record_started {
+            materialization += started.elapsed();
+        }
         let actual =
             resolve_runtime_field(&record, field, Some(collection), document.alias.as_deref())
                 .as_ref()
@@ -226,6 +234,7 @@ fn load_documents(
         records.push(record);
         true
     });
+    let load = load_started.map_or(Duration::ZERO, |started| started.elapsed());
     match result {
         Ok(()) if found == postings.len() => {
             drop(rids);
@@ -237,6 +246,8 @@ fn load_documents(
                 resident_postings = candidates.resident_postings,
                 resident_rows = candidates.resident_rows,
                 retained_bytes = retained,
+                load_us = load.as_micros() as u64,
+                materialization_us = materialization.as_micros() as u64,
                 "paged HASH document join"
             );
             Ok(Some((records, memory)))
