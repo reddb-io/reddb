@@ -154,4 +154,3 @@ if __name__ == "__main__":
     if not 1 <= args.bytes <= 1024 * 1024:
         p.error("the HTTP cache supports values of 1 to 1048576 bytes in this benchmark")
     asyncio.run(run(args))
-
