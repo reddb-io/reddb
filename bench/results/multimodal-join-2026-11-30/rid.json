@@ -1,0 +1,81 @@
+{
+  "fixture": "join.json#main",
+  "scope": "16 loopback RQL point reads; known matching RIDs; candidate discovery excluded",
+  "baseline": {
+    "revision": "3ba44e0b392067a658405bfecdb0b481347c9b43",
+    "binary_sha256": "829ae4e2358e7496ec6368c0d9264a2c218ca21bd493c0bbc21be8c6d606e6f9",
+    "verified_rows": 0,
+    "expected_rows": 16
+  },
+  "candidate": {
+    "revision": "1a0058f27c080920bda336fcafb8d3feb3cdf0f7",
+    "binary_sha256": "73b5fe9c8e4ae76ac1975e4641291e45ab7a0c575d2c133bcad4efef946c43d5",
+    "queries": [
+      "SELECT owner, seq FROM join_documents WHERE rid = 1043",
+      "SELECT owner, seq FROM join_documents WHERE rid = 1044",
+      "SELECT owner, seq FROM join_documents WHERE rid = 3043",
+      "SELECT owner, seq FROM join_documents WHERE rid = 3044",
+      "SELECT owner, seq FROM join_documents WHERE rid = 5043",
+      "SELECT owner, seq FROM join_documents WHERE rid = 5044",
+      "SELECT owner, seq FROM join_documents WHERE rid = 7043",
+      "SELECT owner, seq FROM join_documents WHERE rid = 7044",
+      "SELECT owner, seq FROM join_documents WHERE rid = 9043",
+      "SELECT owner, seq FROM join_documents WHERE rid = 9044",
+      "SELECT owner, seq FROM join_documents WHERE rid = 11043",
+      "SELECT owner, seq FROM join_documents WHERE rid = 11044",
+      "SELECT owner, seq FROM join_documents WHERE rid = 13043",
+      "SELECT owner, seq FROM join_documents WHERE rid = 13044",
+      "SELECT owner, seq FROM join_documents WHERE rid = 15043",
+      "SELECT owner, seq FROM join_documents WHERE rid = 15044"
+    ],
+    "samples": [
+      {
+        "ms": 12.3425,
+        "process_read_bytes": 507904,
+        "rss_bytes_before": 51212288,
+        "rss_bytes_peak": 53817344,
+        "verified_rows": 16
+      },
+      {
+        "ms": 11.4303,
+        "process_read_bytes": 507904,
+        "rss_bytes_before": 51376128,
+        "rss_bytes_peak": 53977088,
+        "verified_rows": 16
+      },
+      {
+        "ms": 13.0433,
+        "process_read_bytes": 507904,
+        "rss_bytes_before": 51212288,
+        "rss_bytes_peak": 53784576,
+        "verified_rows": 16
+      },
+      {
+        "ms": 13.8284,
+        "process_read_bytes": 720896,
+        "rss_bytes_before": 51372032,
+        "rss_bytes_peak": 54149120,
+        "verified_rows": 16
+      },
+      {
+        "ms": 11.1494,
+        "process_read_bytes": 507904,
+        "rss_bytes_before": 51359744,
+        "rss_bytes_peak": 53932032,
+        "verified_rows": 16
+      },
+      {
+        "ms": 9.5772,
+        "process_read_bytes": 507904,
+        "rss_bytes_before": 51380224,
+        "rss_bytes_peak": 53940224,
+        "verified_rows": 16
+      }
+    ],
+    "median": {
+      "ms": 11.8864,
+      "process_read_bytes": 507904.0,
+      "rss_bytes_peak": 53936128.0
+    }
+  }
+}
