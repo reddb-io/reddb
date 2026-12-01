@@ -102,7 +102,7 @@ def main():
             work = directory / name
             copy_database(args.fixture, work)
             original_size = (work / "join.rdb").stat().st_size
-            with server(binary, work, "publication", TRACE_FILTER if writes else "warn") as (client, _):
+            with server(binary, work, "publication", TRACE_FILTER if writes else "warn") as (client, process):
                 check_rows(values(client, statement), clean, f"{name} before checkpoint")
                 start = time.perf_counter_ns()
                 client.request("POST", "/checkpoint")
@@ -114,7 +114,7 @@ def main():
                     for sql in writes:
                         if query(client, sql).get("affected_rows") != 1:
                             raise RuntimeError(f"expected one changed document: {sql[:120]}")
-                    check_rows(values(client, statement), expected, f"{name} live writes")
+                    live = measure(client, process, (statement,), expected, f"{name} live writes")
             report["publication"][name] = {
                 "ms": elapsed / 1e6, "file_bytes_before": original_size,
                 "file_bytes_after": checkpoint_size,
@@ -124,6 +124,7 @@ def main():
                 if wal_bytes <= checkpoint_wal_bytes:
                     raise RuntimeError("the writes were not left in the WAL")
                 report["publication"][name]["pending_wal_bytes"] = wal_bytes
+                report["publication"][name]["live_query"] = live
                 report["publication"][name]["live_resident_postings"] = resident_postings(
                     work / "publication.log")
 
