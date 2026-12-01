@@ -101,6 +101,9 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
         wal
     };
     let prefix = reddb_file::serverless_generation_prefix(&database_key, 1, 1, "live");
+    let wal_name = reddb_file::unified_wal_path(std::path::Path::new("data.rdb"))
+        .to_string_lossy()
+        .to_string();
     let mut files = Vec::new();
     for (role, relative, bytes) in [
         (
@@ -110,7 +113,7 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
         ),
         (
             reddb_file::ServerlessGenerationFileRole::Wal,
-            "data.rdb-uwal",
+            wal_name.as_str(),
             wal,
         ),
     ] {
@@ -195,7 +198,7 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
     let restored = restore_generation(backend.as_ref(), &head, &dir.path().join("restore"))
         .expect("restore from live storage");
     assert_eq!(restored.last_lsn, 1);
-    let bytes = fs::read(dir.path().join("restore/data.rdb-uwal")).unwrap();
+    let bytes = fs::read(dir.path().join("restore").join(&wal_name)).unwrap();
     assert!(bytes.ends_with(b"genf1"));
 
     for key in backend.list("").unwrap() {

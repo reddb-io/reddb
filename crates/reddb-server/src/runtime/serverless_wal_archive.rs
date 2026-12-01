@@ -1482,6 +1482,9 @@ mod tests {
             .to_string();
         let prefix = reddb_file::serverless_generation_prefix(&database_key, 1, 1, "t");
         let wal_header = reddb_file::encode_wal_file_header().to_vec();
+        let wal_name = reddb_file::unified_wal_path(Path::new("data.rdb"))
+            .to_string_lossy()
+            .to_string();
         let mut wal = wal_header.clone();
         wal.extend_from_slice(b"gen");
         let files = [
@@ -1492,7 +1495,7 @@ mod tests {
             ),
             (
                 reddb_file::ServerlessGenerationFileRole::Wal,
-                "data.rdb-uwal",
+                wal_name.as_str(),
                 wal,
             ),
             (
@@ -1590,7 +1593,7 @@ mod tests {
     }
 
     fn restored_wal(fixture: &Fixture, stream: &RestoredStream) -> String {
-        let bytes = std::fs::read(stream.data_path.with_file_name("data.rdb-uwal")).unwrap();
+        let bytes = std::fs::read(reddb_file::unified_wal_path(&stream.data_path)).unwrap();
         assert!(bytes.starts_with(&fixture.wal_header));
         String::from_utf8(bytes[fixture.wal_header.len()..].to_vec()).unwrap()
     }
