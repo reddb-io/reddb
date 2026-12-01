@@ -166,7 +166,10 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
         runtime.execute_query(sql).expect("fixture SQL");
     }
     let read = |runtime: &RedDBRuntime| {
-        let sql = "SELECT t.label AS label, d.seq AS seq FROM links t +                   LEFT JOIN join_docs d ON t.id = d.owner ORDER BY label, seq";
+        let sql = concat!(
+            "SELECT t.label AS label, d.seq AS seq FROM links t ",
+            "LEFT JOIN join_docs d ON t.id = d.owner ORDER BY label, seq",
+        );
         runtime
             .execute_query(sql)
             .expect("join")
