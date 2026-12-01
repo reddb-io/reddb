@@ -20,7 +20,7 @@ use std::sync::{Arc, Weak};
 
 #[path = "paged_hash_join.rs"]
 mod join;
-pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX};
+pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
 
 /// Resident changes since the published index was built, keyed like the
 /// lookup: the full raw key, not its digest. Mirrors the paged BTREE overlay
