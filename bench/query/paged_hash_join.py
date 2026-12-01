@@ -129,6 +129,7 @@ def main():
         "documents": fixture["documents"],
         "body_bytes_per_document": fixture["body_bytes_per_document"],
         "key_type": fixture.get("key_type", "integer"),
+        "matches_per_key": fixture.get("matches_per_key", 2),
         "uncheckpointed_writes": writes,
         "acknowledged_document_mutations": sum(write_counts),
         "pending_updates": args.pending_updates,
@@ -179,6 +180,8 @@ def main():
         if not trace:
             raise RuntimeError("candidate did not use the published document postings")
         report["candidate_postings"] = trace["candidates"]
+        if "retained_bytes" in trace:
+            report["candidate_retained_bytes"] = trace["retained_bytes"]
         if writes:
             report["replay_resident_postings"] = trace.get("resident_postings", 0)
             report["replay_resident_rows"] = trace.get("resident_rows")

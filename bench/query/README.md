@@ -122,3 +122,7 @@ With the default 16,000-document fixture, add `--dirty --pending-updates 1024`
 to also update 1,024 nonmatching documents in the WAL. The driver checks
 the additional updates before and after replay and verifies that the paged
 join examined the resident rows.
+
+Use `--matches-per-key 64` when generating a fixture to get 512 matching
+documents across the eight populated keys. Run the paired benchmark with
+`--dirty` to exercise dense postings and WAL replay on the same fixture.
