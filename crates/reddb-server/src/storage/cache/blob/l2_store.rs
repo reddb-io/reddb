@@ -4,10 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use reddb_file::{
-    decode_l2_v2_frame, encode_l2_key, encode_l2_v2_frame, L2BlobFrame, L2Record,
-    L2_FORMAT_V2_FRAMED,
-};
+use reddb_file::blob_cache::{decode_l2_v2_frame_ref, L2BlobFrameRef};
+use reddb_file::{encode_l2_key, encode_l2_v2_frame, L2BlobFrame, L2Record, L2_FORMAT_V2_FRAMED};
 use reddb_types::Value;
 
 use super::cache::{BlobCacheKey, BlobCacheNamespaceSweep, BlobCacheSweepOutcome, CacheError};
@@ -42,7 +40,8 @@ struct StoredRecord {
 /// WAL batch, so restart never trusts a counter older than the cache rows.
 pub(super) struct StoreBlobCacheL2 {
     store: Arc<UnifiedStore>,
-    operation: Mutex<()>,
+    operation: RwLock<()>,
+    publication_epoch: AtomicU64,
     expiry_rebuild_cursor: Mutex<Option<MvccReclaimCursor>>,
     synopsis: RwLock<HashMap<String, L2Synopsis>>,
     synopsis_complete: AtomicBool,
@@ -83,7 +82,8 @@ impl StoreBlobCacheL2 {
         let data_rows = row_count.saturating_sub(usize::from(control.is_some()));
         Ok(Self {
             store,
-            operation: Mutex::new(()),
+            operation: RwLock::new(()),
+            publication_epoch: AtomicU64::new(0),
             expiry_rebuild_cursor: Mutex::new(None),
             synopsis: RwLock::new(HashMap::new()),
             // A non-empty reopened cache skips an O(N) cold-start rebuild.
@@ -103,17 +103,26 @@ impl StoreBlobCacheL2 {
     }
 
     fn find_record(&self, key: &BlobCacheKey) -> Option<StoredRecord> {
-        let storage_key = storage_key(key);
-        let (id, value) = find_value(&self.store, &storage_key)?;
-        let Value::Blob(encoded) = value else {
-            return None;
-        };
-        let (record, framed) = decode_store_record(&encoded).ok()?;
-        Some(StoredRecord {
-            id,
-            record,
-            framed: framed.to_vec(),
-        })
+        self.store
+            .get_collection(COLLECTION)?
+            .try_project_key_entity(&storage_key(key), None, true, usize::MAX, |entity| {
+                let (record, framed) = decode_entity_record(entity)?;
+                Some(StoredRecord {
+                    id: entity.id,
+                    record,
+                    framed: framed.to_vec(),
+                })
+            })
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    fn publish_rows(&self, rows: RowPublication) -> Result<(), crate::storage::StoreError> {
+        self.store.publish_rows(rows)?;
+        // Readers may finish decoding a snapshot after this publication.
+        self.publication_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     fn publish_record(
@@ -132,25 +141,24 @@ impl StoreBlobCacheL2 {
         let mut deletes = Vec::with_capacity(2);
         deletes.extend(previous.map(|id| (COLLECTION.to_string(), id)));
         deletes.extend(control.map(|id| (COLLECTION.to_string(), id)));
-        self.store
-            .publish_rows(RowPublication {
-                versioned_update: None,
-                replacements: Vec::new(),
-                inserts: vec![
-                    (
-                        COLLECTION.to_string(),
-                        cache_row(&storage_key(key), Value::Blob(encoded)),
-                        expiry_metadata(expires_at_unix_ms),
-                    ),
-                    (
-                        COLLECTION.to_string(),
-                        cache_row(CONTROL_KEY, Value::UnsignedInteger(bytes_in_use)),
-                        None,
-                    ),
-                ],
-                deletes,
-            })
-            .map_err(store_error)
+        self.publish_rows(RowPublication {
+            versioned_update: None,
+            replacements: Vec::new(),
+            inserts: vec![
+                (
+                    COLLECTION.to_string(),
+                    cache_row(&storage_key(key), Value::Blob(encoded)),
+                    expiry_metadata(expires_at_unix_ms),
+                ),
+                (
+                    COLLECTION.to_string(),
+                    cache_row(CONTROL_KEY, Value::UnsignedInteger(bytes_in_use)),
+                    None,
+                ),
+            ],
+            deletes,
+        })
+        .map_err(store_error)
     }
 
     fn publish_record_without_counter(
@@ -164,18 +172,17 @@ impl StoreBlobCacheL2 {
             .store
             .vault_publication_lock
             .is_owned_by_current_thread());
-        self.store
-            .publish_rows(RowPublication {
-                versioned_update: None,
-                replacements: Vec::new(),
-                inserts: vec![(
-                    COLLECTION.to_string(),
-                    cache_row(&storage_key(key), Value::Blob(encoded)),
-                    expiry_metadata(expires_at_unix_ms),
-                )],
-                deletes: vec![(COLLECTION.to_string(), previous)],
-            })
-            .map_err(store_error)
+        self.publish_rows(RowPublication {
+            versioned_update: None,
+            replacements: Vec::new(),
+            inserts: vec![(
+                COLLECTION.to_string(),
+                cache_row(&storage_key(key), Value::Blob(encoded)),
+                expiry_metadata(expires_at_unix_ms),
+            )],
+            deletes: vec![(COLLECTION.to_string(), previous)],
+        })
+        .map_err(store_error)
     }
 
     fn publish_deletions(&self, ids: Vec<EntityId>, bytes_in_use: u64) -> Result<(), CacheError> {
@@ -189,18 +196,17 @@ impl StoreBlobCacheL2 {
             .map(|id| (COLLECTION.to_string(), id))
             .collect();
         deletes.extend(control.map(|id| (COLLECTION.to_string(), id)));
-        self.store
-            .publish_rows(RowPublication {
-                versioned_update: None,
-                replacements: Vec::new(),
-                inserts: vec![(
-                    COLLECTION.to_string(),
-                    cache_row(CONTROL_KEY, Value::UnsignedInteger(bytes_in_use)),
-                    None,
-                )],
-                deletes,
-            })
-            .map_err(store_error)
+        self.publish_rows(RowPublication {
+            versioned_update: None,
+            replacements: Vec::new(),
+            inserts: vec![(
+                COLLECTION.to_string(),
+                cache_row(CONTROL_KEY, Value::UnsignedInteger(bytes_in_use)),
+                None,
+            )],
+            deletes,
+        })
+        .map_err(store_error)
     }
 
     fn delete_key_locked(&self, key: &BlobCacheKey) -> Result<Option<u64>, CacheError> {
@@ -253,7 +259,7 @@ impl StoreBlobCacheL2 {
 
     fn delete_where(&self, predicate: impl Fn(&L2Record) -> bool) -> usize {
         let _publication = self.store.vault_publication_lock.lock();
-        let _operation = self.operation.lock();
+        let _operation = self.operation.write();
         let mut removed = 0usize;
         loop {
             let mut ids = Vec::new();
@@ -335,8 +341,12 @@ impl StoreBlobCacheL2 {
 }
 
 impl BlobCacheL2Backend for StoreBlobCacheL2 {
+    fn publication_epoch(&self) -> u64 {
+        self.publication_epoch.load(Ordering::Acquire)
+    }
+
     fn namespace_generation(&self, namespace: &str) -> Option<u64> {
-        let _operation = self.operation.lock();
+        let _operation = self.operation.read();
         match find_value(&self.store, &generation_key(namespace)) {
             Some((_, Value::UnsignedInteger(generation))) => Some(generation),
             _ => None,
@@ -345,26 +355,25 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
 
     fn set_namespace_generation(&self, namespace: &str, generation: u64) -> Result<(), CacheError> {
         let _publication = self.store.vault_publication_lock.lock();
-        let _operation = self.operation.lock();
+        let _operation = self.operation.write();
         let key = generation_key(namespace);
         let previous = find_value(&self.store, &key).map(|(id, _)| (COLLECTION.to_string(), id));
-        self.store
-            .publish_rows(RowPublication {
-                versioned_update: None,
-                replacements: Vec::new(),
-                inserts: vec![(
-                    COLLECTION.to_string(),
-                    cache_row(&key, Value::UnsignedInteger(generation)),
-                    None,
-                )],
-                deletes: previous.into_iter().collect(),
-            })
-            .map_err(store_error)
+        self.publish_rows(RowPublication {
+            versioned_update: None,
+            replacements: Vec::new(),
+            inserts: vec![(
+                COLLECTION.to_string(),
+                cache_row(&key, Value::UnsignedInteger(generation)),
+                None,
+            )],
+            deletes: previous.into_iter().collect(),
+        })
+        .map_err(store_error)
     }
 
     fn invalidate_namespace(&self, namespace: &str, generation: u64) -> Result<(), CacheError> {
         let _publication = self.store.vault_publication_lock.lock();
-        let operation = self.operation.lock();
+        let operation = self.operation.write();
         let mut ids = Vec::new();
         let mut reclaimed = 0u64;
         self.visit_records(|id, record| {
@@ -401,14 +410,13 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
                 None,
             ));
         }
-        self.store
-            .publish_rows(RowPublication {
-                versioned_update: None,
-                replacements: Vec::new(),
-                inserts,
-                deletes,
-            })
-            .map_err(store_error)?;
+        self.publish_rows(RowPublication {
+            versioned_update: None,
+            replacements: Vec::new(),
+            inserts,
+            deletes,
+        })
+        .map_err(store_error)?;
         if reclaimed > 0 {
             self.bytes_in_use.store(new_bytes, Ordering::Relaxed);
         }
@@ -426,22 +434,26 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             self.negative_skips.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let operation = self.operation.lock();
+        let operation = self.operation.read();
         self.metadata_reads.fetch_add(1, Ordering::Relaxed);
         let Some(stored) = self.find_record(key) else {
             self.synopsis_metadata_reads.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        if stored.record.namespace_generation != generation || stored.record.is_expired_at(now_ms) {
+        // The metadata and frame now belong to this read. Writers and other
+        // readers can proceed while we verify the CRC and decode the payload.
+        drop(operation);
+        if stored.record.namespace_generation > generation {
+            return None;
+        }
+        if stored.record.namespace_generation < generation || stored.record.is_expired_at(now_ms) {
             let stale_id = stored.id;
-            drop(operation);
             let _publication = self.store.vault_publication_lock.lock();
-            let _operation = self.operation.lock();
-            if self.find_record(key).is_some_and(|current| {
-                current.id == stale_id
-                    && (current.record.namespace_generation != generation
-                        || current.record.is_expired_at(now_ms))
-            }) {
+            let _operation = self.operation.write();
+            if self
+                .find_record(key)
+                .is_some_and(|current| current.id == stale_id)
+            {
                 let _ = self.delete_key_locked(key);
             }
             return None;
@@ -449,8 +461,15 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         if crate::storage::engine::crc32(&stored.framed) != stored.record.checksum {
             return None;
         }
-        let compressed = decode_compressed_frame(&stored.framed).ok()?;
-        let payload = L2BlobCompressor::decompress(&compressed).ok()?;
+        let payload: Arc<[u8]> = match decode_l2_v2_frame_ref(&stored.framed).ok()? {
+            L2BlobFrameRef::Raw(bytes) => Arc::from(bytes),
+            L2BlobFrameRef::Zstd {
+                bytes,
+                original_len,
+            } => L2BlobCompressor::decompress_zstd(bytes, original_len)
+                .ok()?
+                .into(),
+        };
         let size = payload.len();
         Some(Entry {
             l1_charge_bytes: Entry::estimate_l1_charge_bytes(
@@ -462,7 +481,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
                 &BTreeSet::new(),
             ),
             size,
-            bytes: Arc::<[u8]>::from(payload),
+            bytes: payload,
             content_metadata: None,
             tags: BTreeSet::new(),
             dependencies: BTreeSet::new(),
@@ -485,7 +504,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         compressed: Compressed,
     ) -> Result<(), CacheError> {
         let _publication = self.store.vault_publication_lock.lock();
-        let _operation = self.operation.lock();
+        let _operation = self.operation.write();
         let old = self.find_record(key);
         let old_size = old.as_ref().map_or(0, |stored| stored.record.byte_len);
         let stored_len = compressed.stored_len() as u64;
@@ -545,7 +564,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
     }
 
     fn record_size(&self, key: &BlobCacheKey) -> u64 {
-        let _operation = self.operation.lock();
+        let _operation = self.operation.read();
         self.find_record(key)
             .map_or(0, |stored| stored.record.byte_len)
     }
@@ -558,7 +577,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         expires_at_unix_ms: Option<u64>,
     ) -> Result<bool, CacheError> {
         let _publication = self.store.vault_publication_lock.lock();
-        let _operation = self.operation.lock();
+        let _operation = self.operation.write();
         let Some(mut stored) = self.find_record(key) else {
             return Ok(false);
         };
@@ -579,7 +598,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
 
     fn delete_key(&self, key: &BlobCacheKey) -> Option<u64> {
         let _publication = self.store.vault_publication_lock.lock();
-        let _operation = self.operation.lock();
+        let _operation = self.operation.write();
         self.delete_key_locked(key).ok().flatten()
     }
 
@@ -588,7 +607,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
     }
 
     fn has_namespace(&self, namespace: &str) -> bool {
-        let _operation = self.operation.lock();
+        let _operation = self.operation.read();
         let mut found = false;
         self.visit_records(|_, record| {
             found = record.namespace == namespace;
@@ -614,7 +633,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             return BlobCacheSweepOutcome::default();
         }
         let _publication = self.store.vault_publication_lock.lock();
-        let _operation = self.operation.lock();
+        let _operation = self.operation.write();
         let Some(manager) = self.store.get_collection(COLLECTION) else {
             return BlobCacheSweepOutcome {
                 completed: true,
@@ -882,19 +901,6 @@ fn encode_compressed_frame(compressed: &Compressed) -> Vec<u8> {
         },
     };
     encode_l2_v2_frame(&frame)
-}
-
-fn decode_compressed_frame(bytes: &[u8]) -> Result<Compressed, CacheError> {
-    match decode_l2_v2_frame(bytes).map_err(|error| CacheError::L2Io(error.to_string()))? {
-        L2BlobFrame::Raw(bytes) => Ok(Compressed::Raw(bytes)),
-        L2BlobFrame::Zstd {
-            bytes,
-            original_len,
-        } => Ok(Compressed::Zstd {
-            bytes,
-            original_len,
-        }),
-    }
 }
 
 fn store_error(error: crate::storage::StoreError) -> CacheError {
