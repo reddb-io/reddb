@@ -33,8 +33,9 @@ typedef enum reddb_status {
 REDDB_API uint32_t reddb_abi_version(void);
 
 /*
- * Open an in-process engine. A NULL or empty UTF-8 path creates an in-memory
- * database; every other path names the one durable .rdb file.
+ * Open an in-process engine. A NULL or empty UTF-8 path creates a RAM-backed
+ * database. The exact string "tmp://" creates a temporary .rdb file.
+ * Every other path names the durable .rdb file.
  *
  * On success, *out_handle is owned by the caller and must be passed exactly
  * once to reddb_close. On failure, *out_error is either NULL or an allocated

@@ -177,11 +177,11 @@ JavaScript.
 
 ## Rejected URI schemes
 
-`memory://`, `memory:`, `file:///abs/path`, `red://`, `red:///path`,
+`memory://`, `memory:`, `tmp://`, `tmp:`, `file:///abs/path`, `red://`, `red:///path`,
 `red://:memory`, `red://:memory:` — all throw `EmbeddedNotSupported`
 with the same wording as the underlying `red_client` binary:
 
-> embedded schemes (memory:// / file://) are not supported. Use the
+> embedded schemes (memory:// / tmp:// / file://) are not supported. Use the
 > full `red` binary for in-memory or file-backed engines.
 
 ## Authentication

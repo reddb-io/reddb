@@ -31,6 +31,8 @@ use std::cell::Cell;
 #[path = "join_having.rs"]
 mod having;
 use having::JoinHaving;
+#[path = "join_paged_documents.rs"]
+mod paged_documents;
 
 pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
@@ -980,11 +982,35 @@ pub(crate) fn execute_runtime_canonical_join_base(
         }
     };
 
-    let mut left_records =
-        execute_runtime_canonical_expr_node(runtime, &node.children[0], query.left.as_ref())?;
-
-    let mut right_records =
-        execute_runtime_canonical_expr_node(runtime, &node.children[1], query.right.as_ref())?;
+    let pruned_inputs = match join_strategy {
+        CanonicalJoinStrategy::IndexedNestedLoop => paged_documents::try_inputs(
+            runtime,
+            node,
+            query,
+            &join_type,
+            [&left_join_field, &right_join_field],
+        )?,
+        _ => None,
+    };
+    let (inputs, _document_memory) = match pruned_inputs {
+        Some(inputs) => inputs,
+        None => (
+            (
+                execute_runtime_canonical_expr_node(
+                    runtime,
+                    &node.children[0],
+                    query.left.as_ref(),
+                )?,
+                execute_runtime_canonical_expr_node(
+                    runtime,
+                    &node.children[1],
+                    query.right.as_ref(),
+                )?,
+            ),
+            None,
+        ),
+    };
+    let (mut left_records, mut right_records) = inputs;
 
     let projections = effective_join_projections(query);
     if !query.group_by.is_empty()

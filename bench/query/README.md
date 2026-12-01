@@ -67,3 +67,62 @@ for the exact binary being profiled; identity is never inferred from a prior run
 
 The dated report in `docs/perf/rql-sql-projection-2026-10-20.md` records the
 experiments, engine hashes, limits, negative results and remaining write work.
+
+## Table and document joins
+
+`multimodal_join.py` compares three RQL statements against one checkpointed
+fixture in bounded paged storage. The baseline joins whole documents. A
+subquery projects the two necessary fields, and a third case adds a filter on
+the indexed field using the fixture's known table keys. Every response is
+checked against the expected ordered rows, including duplicate document keys.
+The benchmark restarts the server between cases and rotates their order. This gives a
+first-query measurement with a fresh RedDB cache and warm repeats within the
+same process. The OS file cache is shared.
+
+```sh
+python3 -m pip install psutil
+python3 bench/query/multimodal_join.py --binary /path/to/red \
+  --revision COMMIT --out /path/to/new-output-directory
+```
+
+The output contains the exact statements, plans, process read bytes, sampled
+RSS and individual observations. Process read bytes can include cached reads
+and non-database I/O. RSS includes the entire server process. Use a local
+benchmark instance with no other clients.
+
+The separate known-RID diagnostic measures a batch of point reads once the
+benchmark has found the matching document RIDs. It excludes the work of
+discovering those RIDs. The join timings above include all statement work.
+
+`paged_hash_join.py` runs the same direct join on two binaries. Pass the
+completed `multimodal_join.py` output directory as the fixture. The driver
+checkpoints one copy per binary, checks that the candidate used the published
+postings in a separate process, then alternates the binaries for the timed
+restarts. It validates all rows in every response.
+
+```sh
+python3 bench/query/paged_hash_join.py --fixture /path/to/fixture \
+  --before /path/to/red-before --before-revision BEFORE \
+  --after /path/to/red-after --after-revision AFTER --out /path/to/new-output
+```
+
+Generate the text variant of the same fixture with:
+
+```sh
+python3 bench/query/multimodal_join.py --binary /path/to/red-before \
+  --revision BEFORE --key-type text --fixture-only --out /path/to/fixture
+```
+
+Add `--dirty` to the paired benchmark to commit an insert, two updates,
+and a delete after each preparation checkpoint. It checks the join with
+both live writes and WAL replay. It records one live join and times six
+pairs after replay by default.
+
+With the default 16,000-document fixture, add `--dirty --pending-updates 1024`
+to also update 1,024 nonmatching documents in the WAL. The driver checks
+the additional updates before and after replay and verifies that the paged
+join examined the resident rows.
+
+Use `--matches-per-key 64` when generating a fixture to get 512 matching
+documents across the eight populated keys. Run the paired benchmark with
+`--dirty` to exercise dense postings and WAL replay on the same fixture.

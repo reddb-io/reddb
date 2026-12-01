@@ -51,6 +51,48 @@ async fn embedded_rejects_external_causal_bookmark() {
 }
 
 #[tokio::test]
+async fn ram_and_temporary_uris_are_isolated_and_support_transactions() {
+    for uri in ["memory://", "tmp://"] {
+        let first = Reddb::connect(uri).await.expect("open first database");
+        let second = Reddb::connect(uri)
+            .await
+            .expect("open independent database");
+        for database in [&first, &second] {
+            database
+                .query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+                .await
+                .expect("create table");
+        }
+        for sql in [
+            "BEGIN",
+            "INSERT INTO items (id, name) VALUES (1, 'committed')",
+            "COMMIT",
+            "BEGIN",
+            "INSERT INTO items (id, name) VALUES (2, 'discarded')",
+            "ROLLBACK",
+        ] {
+            first.query(sql).await.expect(sql);
+        }
+        let rows = first
+            .query("SELECT name FROM items")
+            .await
+            .expect("read rows")
+            .rows;
+        assert_eq!(rows.len(), 1, "{uri}");
+        assert!(rows[0].iter().any(|(column, value)| column == "name"
+            && matches!(value, ValueOut::String(name) if name == "committed")));
+        assert!(second
+            .query("SELECT id FROM items")
+            .await
+            .expect("read independent rows")
+            .rows
+            .is_empty());
+        first.close().await.expect("close first database");
+        second.close().await.expect("close independent database");
+    }
+}
+
+#[tokio::test]
 async fn embedded_single_file_reopens_with_committed_data() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("driver-contract.rdb");

@@ -8,13 +8,19 @@ use super::index_store::{
     bounded_hash_index_key, bounded_hash_index_key_from, index_field_value_from, RegisteredIndex,
 };
 use super::{RedDBRuntime, RuntimeInner};
-use crate::storage::unified::hash_index::{HashCandidates, HashIndexError, PagedHashIndex};
+use crate::storage::unified::hash_index::{
+    HashCandidates, HashIndexError, JoinHashCandidates, JoinHashKey, PagedHashIndex,
+};
 use crate::storage::unified::store::secondary_index::{
     SecondaryIndexIdentity, SecondaryIndexProjector, SECONDARY_KEY_BYTES_MAX,
 };
 use crate::storage::{EntityData, EntityId, EntityKind, StoreError, UnifiedEntity};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Weak};
+
+#[path = "paged_hash_join.rs"]
+mod join;
+pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
 
 /// Resident changes since the published index was built, keyed like the
 /// lookup: the full raw key, not its digest. Mirrors the paged BTREE overlay
@@ -308,6 +314,7 @@ struct RuntimeHashIndex {
     name: String,
     identity: SecondaryIndexIdentity,
     projection: Arc<HashProjection>,
+    join_index: Option<(String, SecondaryIndexIdentity)>,
     /// Rows removed since the published index was built. Their postings
     /// dangle by construction and say nothing about the rest of the index.
     retired: parking_lot::RwLock<std::collections::HashSet<EntityId>>,
@@ -439,6 +446,7 @@ impl PagedHashIndex for RuntimeHashIndex {
             + 32 // Arc control blocks for the provider and projection.
             + self.collection.len()
             + self.name.len()
+            + self.join_index.as_ref().map_or(0, |(name, _)| name.len())
             + self
                 .projection
                 .columns
@@ -477,6 +485,13 @@ impl PagedHashIndex for RuntimeHashIndex {
                 result => return result,
             }
         }
+    }
+
+    fn lookup_join_batch(
+        &self,
+        keys: &[JoinHashKey],
+    ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
+        self.join_postings(keys)
     }
 }
 
@@ -828,6 +843,34 @@ impl RedDBRuntime {
             predecessors,
             projection.clone(),
         )?;
+        let mut join_index = None;
+        if matches!(index.method, super::index_store::IndexMethodKind::Hash)
+            && index.columns.len() == 1
+            && join::JoinProjection::supports(&index.columns[0])
+            && self
+                .db()
+                .collection_contract_arc(&index.collection)
+                .is_some_and(|contract| {
+                    contract.declared_model == crate::catalog::CollectionModel::Document
+                })
+        {
+            let name = join_storage_name(storage_name);
+            let join_identity = join::projection_identity(&identity);
+            // The ordinary HASH is already registered. A full secondary
+            // registry can decline the optional join projection.
+            if store
+                .register_optional_secondary_index_after(
+                    &index.collection,
+                    &name,
+                    join_identity.clone(),
+                    Vec::new(),
+                    Arc::new(join::JoinProjection(Arc::clone(&projection))),
+                )
+                .is_ok()
+            {
+                join_index = Some((name, join_identity));
+            }
+        }
         // The overlay speaks for every row that is not in the published
         // postings, so it starts from the rows resident now: the ones recovery
         // replayed from the WAL, and, for a collection without a disk base,
@@ -859,6 +902,7 @@ impl RedDBRuntime {
                 name: storage_name.to_string(),
                 identity,
                 projection,
+                join_index,
                 retired: parking_lot::RwLock::new(retired),
                 overlay: parking_lot::RwLock::new(overlay),
                 generation: std::sync::atomic::AtomicU64::new(0),
@@ -2139,6 +2183,7 @@ mod tests {
                 name: "by_email".into(),
                 identity,
                 projection,
+                join_index: None,
                 retired: parking_lot::RwLock::new(std::collections::HashSet::new()),
                 overlay: parking_lot::RwLock::new(OverlayHash::default()),
                 generation: std::sync::atomic::AtomicU64::new(0),

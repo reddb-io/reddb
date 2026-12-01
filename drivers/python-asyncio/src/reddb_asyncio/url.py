@@ -110,7 +110,10 @@ def parse_uri(uri: str) -> ParsedUri:
         raise InvalidUri("connection URI must be a non-empty string")
 
     # Embedded shortcuts that ``urllib`` cannot represent cleanly.
-    if uri in ("red:", "red:/", "red://", "red://memory", "red://memory/", "red://:memory", "red://:memory:"):
+    if uri in (
+        "memory:", "memory://", "tmp:", "tmp://", "red:", "red:/", "red://",
+        "red://memory", "red://memory/", "red://:memory", "red://:memory:",
+    ):
         return ParsedUri(kind="embedded", original_uri=uri)
     if uri.startswith("red:///"):
         return ParsedUri(kind="embedded", path=uri[len("red://") :], original_uri=uri)

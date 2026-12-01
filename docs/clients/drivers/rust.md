@@ -109,6 +109,7 @@ let rows = client
 | `http://`    | HTTP REST                  | 5000         | `http`             |
 | `https://`   | HTTPS REST                 | 55555         | `http`             |
 | `memory://`  | Embedded in-memory engine  | —            | `embedded`         |
+| `tmp://`     | Embedded temporary file    | —            | `embedded`         |
 | `file:///…`  | Embedded on-disk engine    | —            | `embedded`         |
 
 Topology / multi-host (primary + read replicas):

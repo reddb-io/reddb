@@ -663,6 +663,11 @@ pub struct AuditLogger {
 }
 
 impl AuditLogger {
+    /// Write audit events to stderr without creating a file or writer thread.
+    pub(crate) fn stderr() -> Self {
+        Self::with_settings(PathBuf::new(), 0, FsyncMode::Periodic, None)
+    }
+
     /// Place the audit log next to the primary `.rdb` file so backup
     /// + restore flows can ship it together.
     pub fn for_data_path(data_path: &Path) -> Self {
@@ -723,9 +728,11 @@ impl AuditLogger {
         // Seed the chain from the existing tail so a restart doesn't
         // break tamper evidence.
         let mut seed: Option<String> = None;
-        if let Ok(body) = std::fs::read_to_string(&path) {
-            if let Some(line) = body.lines().last() {
-                seed = Some(crate::utils::to_hex(&sha256::sha256(line.as_bytes())));
+        if !path.as_os_str().is_empty() {
+            if let Ok(body) = std::fs::read_to_string(&path) {
+                if let Some(line) = body.lines().last() {
+                    seed = Some(crate::utils::to_hex(&sha256::sha256(line.as_bytes())));
+                }
             }
         }
         let last_hash = Arc::new(Mutex::new(seed));
@@ -741,7 +748,9 @@ impl AuditLogger {
             pending: Arc::clone(&pending),
             handle: Mutex::new(None),
         };
-        logger.start_writer_thread();
+        if !logger.path.as_os_str().is_empty() {
+            logger.start_writer_thread();
+        }
         logger
     }
 
@@ -868,7 +877,12 @@ impl AuditLogger {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let line = event.to_json_line(prev.as_deref());
-        if let Err(err) = append_line_with_rotation(&self.path, &line, self.max_bytes) {
+        let written = if self.path.as_os_str().is_empty() {
+            writeln!(std::io::stderr().lock(), "{line}")
+        } else {
+            append_line_with_rotation(&self.path, &line, self.max_bytes)
+        };
+        if let Err(err) = written {
             tracing::warn!(
                 target: "reddb::audit",
                 error = %err,

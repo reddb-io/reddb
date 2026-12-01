@@ -134,6 +134,30 @@ Flags and env companions:
 | `--http-tls-client-ca` / `REDDB_HTTP_TLS_CLIENT_CA` / `REDDB_HTTP_TLS_CLIENT_CA_FILE` | Trusted client-CA bundle — enables mTLS |
 | `RED_HTTP_TLS_DEV` | `1` to allow an auto-generated self-signed cert when cert/key are omitted |
 
+#### Optional post-quantum key exchange
+
+Build the pilot binary with `cargo build --locked --release --features
+http-tls-pq --bin red`. Set `REDDB_HTTP_TLS_PROFILE` on a node with a native
+HTTPS listener (`--http-tls-bind`).
+
+| Profile | Versions and key exchange |
+|---|---|
+| Unset or `default` | Existing TLS 1.2 and 1.3 configuration and classical key exchange |
+| `hybrid` | TLS 1.3 with standard `X25519MLKEM768` and classical TLS 1.3 groups for compatibility. Use a client that prefers the hybrid group to negotiate it. |
+| `hybrid-required` | TLS 1.3 with `X25519MLKEM768` as the only permitted group |
+
+Both hybrid profiles retain the configured certificate chain, client CA
+requirements, and HTTP/2 and HTTP/1.1 support. The hybrid group from
+[RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) protects key exchange. Certificate authentication still uses the algorithms in the
+configured chain. An unknown profile, a binary built without support, or
+an HTTPS listener that cannot bind prevents startup for the hybrid
+profiles. Roll back by removing the setting and restarting.
+
+This setting applies to native HTTPS. Configure TLS separately on any
+proxy that terminates the client connection. Plain HTTP binds are
+independent, so keep any plaintext listener confined to the intended
+trusted network.
+
 ### gRPC
 
 ```bash
@@ -229,6 +253,13 @@ sibling files under `/run/secrets/<name>/` or `/etc/reddb/<name>/`:
 | `*.crt`       | 0444  | reddb:reddb    | Public — readable by anyone in the pod    |
 | `*.key`       | 0400  | reddb:reddb    | Private — engine UID only, never world-readable |
 | `*.ca`        | 0444  | reddb:reddb    | Public — pinned issuer for client certs   |
+
+For auto-generated development certificates, keep the data directory
+private. On Unix, RedDB creates the TLS key with mode `0600` and refuses to
+reuse a key accessible to group or other users. If an existing key was
+exposed, replace the development certificate and key and update any client
+pins. On Windows, restrict the directory ACL to the service account and
+administrators before generating keys, since the files inherit that ACL.
 
 ### Rotation
 

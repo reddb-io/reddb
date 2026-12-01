@@ -90,6 +90,9 @@ final class Url
         if (in_array($uri, $memoryAliases, true)) {
             return new self(original: $uri, kind: self::KIND_EMBEDDED_MEMORY);
         }
+        if ($uri === 'tmp:' || $uri === 'tmp://') {
+            return new self(original: $uri, kind: self::KIND_EMBEDDED_FILE, path: 'tmp://');
+        }
         if (str_starts_with($uri, 'red:///')) {
             $path = substr($uri, strlen('red://')); // keeps leading '/'
             return new self(

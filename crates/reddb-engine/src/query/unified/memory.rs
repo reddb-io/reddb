@@ -4,6 +4,13 @@ use super::*;
 use std::alloc::Layout;
 use std::mem::size_of;
 
+impl UnifiedRecord {
+    /// Conservative retained heap estimate, charging the schema to this owner.
+    pub fn retained_heap_bytes(&self) -> usize {
+        record_heap_bytes(self).saturating_add(schema_bytes(&self.schema))
+    }
+}
+
 impl UnifiedResult {
     /// Conservative retained heap estimate without allocating scratch. This is
     /// admission for a completed result, not accounting for executor workspaces.

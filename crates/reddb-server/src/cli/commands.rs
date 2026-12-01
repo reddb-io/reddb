@@ -989,9 +989,11 @@ fn rpc_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::boolean("stdio")
             .with_description("Speak JSON-RPC 2.0 line-delimited over stdin/stdout"),
+        FlagSchema::boolean("memory").with_description("Open a database in RAM"),
+        FlagSchema::boolean("temporary").with_description("Open a temporary database file"),
         FlagSchema::new("path")
             .with_short('d')
-            .with_description("Persistent database file path (omit for in-memory)"),
+            .with_description("Persistent database file path"),
         FlagSchema::new("connect")
             .with_short('c')
             .with_description("Proxy to a remote gRPC server"),

@@ -45,6 +45,8 @@ pub enum StorageMode {
     /// Durable, file-backed database with WAL + checkpointing.
     #[default]
     Persistent,
+    /// Process-local database backed by the engine's resident store.
+    InMemory,
 }
 
 impl StorageMode {
@@ -405,13 +407,26 @@ impl RedDBOptions {
         }
     }
 
+    /// Open options for a database whose contents only live in process memory.
+    pub fn memory_only() -> Self {
+        Self {
+            mode: StorageMode::InMemory,
+            auto_checkpoint_pages: 0,
+            ..Default::default()
+        }
+    }
+
+    /// Legacy constructor for an ephemeral, tempfile-backed database.
+    pub fn in_memory() -> Self {
+        Self::temporary()
+    }
+
     /// Ephemeral, tempfile-backed database.
     ///
     /// The underlying storage is a real persistent file placed under the system
-    /// temp directory with a unique name — there is no longer a true in-memory
-    /// execution mode. Prefer [`RedDBOptions::persistent`] when the data should
+    /// temp directory with a unique name. Prefer [`RedDBOptions::persistent`] when the data should
     /// outlive the process.
-    pub fn in_memory() -> Self {
+    pub fn temporary() -> Self {
         static NEXT_EPHEMERAL_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
 
@@ -464,7 +479,7 @@ impl RedDBOptions {
     }
 
     pub fn with_data_path<P: Into<PathBuf>>(mut self, path: P) -> Self {
-        // `in_memory()` eagerly creates a `reddb-ephemeral-*` dir and points
+        // `temporary()` eagerly creates a `reddb-ephemeral-*` dir and points
         // `data_path` at it. Overriding the path abandons that dir — and the
         // per-runtime cleanup keys off the FINAL `data_path`, so the orphan
         // would leak in TMPDIR (caught by scripts/check-temp-residue.sh). Remove

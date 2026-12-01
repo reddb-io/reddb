@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::storage::collection_read::{
-    CollectionCursor, CollectionRead, FrozenOverlay, MergedCollection,
+    CollectionCursor, CollectionRead, EncodedRecord, FrozenOverlay, MergedCollection,
 };
 use crate::storage::error::StoreError;
 use crate::storage::metadata_codec::serialize_entity_record;
@@ -231,6 +231,14 @@ impl SegmentManager {
     /// Identity of the immutable base currently installed by the host.
     pub fn backing_root_page(&self) -> Option<u32> {
         self.backing.read().as_ref().map(|base| base.root_page)
+    }
+
+    /// Pin the installed base without copying its set of physical removals.
+    pub fn backing_source(&self) -> Option<Arc<dyn CollectionRead + Send + Sync>> {
+        self.backing
+            .read()
+            .as_ref()
+            .map(|base| Arc::clone(&base.source))
     }
 
     /// The host applies the same row allowance to model-specific expansion
@@ -557,6 +565,17 @@ impl SegmentManager {
         id: EntityId,
         limit_bytes: usize,
     ) -> Result<Option<UnifiedEntity>, StoreError> {
+        self.try_get_with_base(id, limit_bytes, |base, limit| {
+            base.source.get_record(id, limit)
+        })
+    }
+
+    fn try_get_with_base(
+        &self,
+        id: EntityId,
+        limit_bytes: usize,
+        read_base: impl FnOnce(&BackingRead, usize) -> Result<Option<EncodedRecord>, StoreError>,
+    ) -> Result<Option<UnifiedEntity>, StoreError> {
         let backing = self.backing.read();
         let limit_bytes = backing
             .as_ref()
@@ -586,10 +605,7 @@ impl SegmentManager {
         if backing.removed.contains(&id) {
             return Ok(None);
         }
-        let Some(record) = backing
-            .source
-            .get_record(id, limit_bytes.min(backing.read_bytes_max))?
-        else {
+        let Some(record) = read_base(backing, limit_bytes)? else {
             return Ok(None);
         };
         let (mut entity, _) = record.decode_with_budget(
@@ -1006,6 +1022,41 @@ impl SegmentManager {
             }
         });
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Visit ascending physical IDs while sharing the current leaf. A pinned
+    /// backing cannot change in place. If publication replaces it, each later
+    /// read uses the current source, just as in `try_for_each_id`.
+    pub fn try_for_each_sorted_id(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        if ids.len() < 2 {
+            return self.try_for_each_id(ids, read_bytes_max, visit);
+        }
+        let Some(source) = self.backing_source() else {
+            return self.try_for_each_id(ids, read_bytes_max, visit);
+        };
+        let Some(mut probe) = source.sorted_record_probe() else {
+            return self.try_for_each_id(ids, read_bytes_max, visit);
+        };
+        for (position, &id) in ids.iter().enumerate() {
+            let entity = self.try_get_with_base(id, read_bytes_max, |base, limit| {
+                if Arc::ptr_eq(&source, &base.source) {
+                    probe(id, limit)
+                } else {
+                    base.source.get_record(id, limit)
+                }
+            })?;
+            if let Some(entity) = entity {
+                if !visit(position, &entity) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Inserts must not overwrite a physical identity in the published base.

@@ -2,8 +2,8 @@ use super::{query_error, Result};
 use crate::{
     catalog::{
         enforcement::{
-            resolved_uniqueness_rules, CollectionContractEnforcer, ContractError, ContractRow,
-            INTERNAL_TTL_METADATA_KEYS,
+            resolved_uniqueness_rules, row_uniqueness_error, value_signature,
+            CollectionContractEnforcer, ContractError, INTERNAL_TTL_METADATA_KEYS,
         },
         schema::resolved_contract_columns,
         CollectionContract, CollectionModel,
@@ -337,41 +337,7 @@ fn plan_insert(
         .enforce_batch_uniqueness(&inserted_fields)
         .map_err(contract_error)?;
 
-    if !resolved_uniqueness_rules(contract).is_empty() {
-        let schema = columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect::<Vec<_>>();
-        let mut conflict = None;
-        resident.scan_collection(table, &mut |entity, metadata| {
-            if !matches!(entity.data, EntityData::Row(_))
-                || metadata.is_some_and(|metadata| {
-                    INTERNAL_TTL_METADATA_KEYS
-                        .iter()
-                        .any(|key| metadata.has(key))
-                })
-            {
-                conflict = Some(unsupported());
-                return false;
-            }
-            let existing = ContractRow {
-                id: entity.id,
-                fields: fields(entity, &schema).into_iter().collect(),
-            };
-            for fields in &inserted_fields {
-                if let Err(error) =
-                    enforcer.enforce_uniqueness(fields, std::slice::from_ref(&existing), None)
-                {
-                    conflict = Some(contract_error(error));
-                    return false;
-                }
-            }
-            true
-        })?;
-        if let Some(error) = conflict {
-            return Err(error);
-        }
-    }
+    check_insert_uniqueness(resident, contract, columns, table, &inserted_fields)?;
 
     let first_id = resident.next_entity_id()?.max(FIRST_USER_ENTITY_ID);
     inserted_fields
@@ -394,6 +360,94 @@ fn plan_insert(
                 None,
                 reddb_file::STORE_VERSION_CURRENT,
             ))
+        })
+        .collect()
+}
+
+fn check_insert_uniqueness(
+    resident: &dyn StoreView,
+    contract: &CollectionContract,
+    columns: &[crate::catalog::schema::ResolvedColumnRule],
+    table: &str,
+    inserted_fields: &[Vec<(String, Value)>],
+) -> Result<()> {
+    let rules = resolved_uniqueness_rules(contract);
+    if rules.is_empty() {
+        return Ok(());
+    }
+
+    // Keep only incoming keys in memory. Each existing row is visited once.
+    let incoming_keys: Vec<HashMap<Vec<String>, usize>> = rules
+        .iter()
+        .map(|rule| {
+            inserted_fields
+                .iter()
+                .enumerate()
+                .filter_map(|(index, fields)| {
+                    let key = uniqueness_key(&rule.columns, |column| {
+                        fields
+                            .iter()
+                            .rfind(|(name, _)| name == column)
+                            .map(|(_, value)| value)
+                    })?;
+                    Some((key, index))
+                })
+                .collect()
+        })
+        .collect();
+    let schema: Vec<_> = columns.iter().map(|column| column.name.clone()).collect();
+    let mut conflict = None;
+    resident.scan_collection(table, &mut |entity, metadata| {
+        let EntityData::Row(row) = &entity.data else {
+            conflict = Some(unsupported());
+            return false;
+        };
+        if metadata.is_some_and(|metadata| {
+            INTERNAL_TTL_METADATA_KEYS
+                .iter()
+                .any(|key| metadata.has(key))
+        }) {
+            conflict = Some(unsupported());
+            return false;
+        }
+
+        let row_schema = row.schema.as_deref().unwrap_or(&schema);
+        let matching_rule = rules
+            .iter()
+            .zip(&incoming_keys)
+            .filter_map(|(rule, keys)| {
+                let key = uniqueness_key(&rule.columns, |column| {
+                    if let Some(named) = &row.named {
+                        return named.get(column);
+                    }
+                    row_schema
+                        .iter()
+                        .zip(&row.columns)
+                        .rfind(|(name, _)| name.as_str() == column)
+                        .map(|(_, value)| value)
+                })?;
+                Some((*keys.get(&key)?, rule))
+            })
+            // Preserve the original input-row order when more than one rule conflicts.
+            .min_by_key(|(index, _)| *index);
+        if let Some((_, rule)) = matching_rule {
+            conflict = Some(contract_error(row_uniqueness_error(rule, table)));
+            return false;
+        }
+        true
+    })?;
+    conflict.map_or(Ok(()), Err)
+}
+
+fn uniqueness_key<'a>(
+    columns: &[String],
+    mut field: impl FnMut(&str) -> Option<&'a Value>,
+) -> Option<Vec<String>> {
+    columns
+        .iter()
+        .map(|column| match field(column)? {
+            Value::Null => None,
+            value => Some(value_signature(value)),
         })
         .collect()
 }

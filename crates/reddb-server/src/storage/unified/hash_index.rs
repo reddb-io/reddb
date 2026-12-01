@@ -122,6 +122,13 @@ pub(crate) fn deferred_rows_of<'a>(
 /// candidates; snapshot visibility and logical uniqueness remain runtime work.
 pub(crate) trait PagedHashIndex: Send + Sync {
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError>;
+    /// Probe sorted, distinct join keys.
+    fn lookup_join_batch(
+        &self,
+        _keys: &[JoinHashKey],
+    ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
+        Ok(None)
+    }
     fn memory_bytes(&self) -> usize;
     /// A row was removed after the last publication; its published posting
     /// is now expected to dangle until the next one.
@@ -141,6 +148,21 @@ pub(crate) trait PagedHashIndex: Send + Sync {
         _new_fields: &[(String, reddb_types::Value)],
     ) {
     }
+}
+
+/// Numeric join keys and fixed-width digests of textual join keys.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum JoinHashKey {
+    Number(u64),
+    Text([u8; 32]),
+}
+
+/// Join keys paired with physical posting IDs.
+pub(crate) struct JoinHashCandidates {
+    pub(crate) postings: Vec<(JoinHashKey, EntityId)>,
+    pub(crate) resident_postings: usize,
+    pub(crate) resident_rows: usize,
+    pub(crate) _reservation: Box<dyn Send + Sync>,
 }
 
 /// A single hash index on one or more columns
@@ -557,6 +579,24 @@ impl HashIndexManager {
     ) -> Result<HashCandidates, HashIndexError> {
         self.lookup_candidates(collection, index_name, std::iter::once(key), Some(key))
             .map(|result| result.expect("invariant: a point lookup admits every backing"))
+    }
+
+    pub(crate) fn lookup_join_batch(
+        &self,
+        collection: &str,
+        index_name: &str,
+        keys: &[JoinHashKey],
+    ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
+        let provider = self
+            .indices
+            .read()
+            .get(collection)
+            .and_then(|indexes| indexes.get(index_name))
+            .and_then(|index| index.paged.clone());
+        match provider {
+            Some(provider) => provider.lookup_join_batch(keys),
+            None => Ok(None),
+        }
     }
 
     /// Admit the complete resident IN union before copying any posting list.

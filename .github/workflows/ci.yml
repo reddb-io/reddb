@@ -254,6 +254,11 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
+      - name: Verify embedded SDK storage modes over stdio
+        working-directory: drivers/js
+        env:
+          REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+        run: node --test --test-name-pattern='^stdio RAM' test/native-engine.e2e.test.mjs
       - name: Install Bun workspace dependencies
         run: |
           corepack enable
