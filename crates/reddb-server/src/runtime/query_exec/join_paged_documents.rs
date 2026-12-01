@@ -136,7 +136,11 @@ pub(super) fn try_inputs(
     let mut documents = None;
     if let Some(mut candidates) = candidates {
         // Match the physical scan order before the existing join loop.
-        candidates.postings.sort_unstable_by_key(|(_, rid)| *rid);
+        // A seal can move a segment between the growing and sealed scans.
+        candidates
+            .postings
+            .sort_unstable_by_key(|(key, rid)| (*rid, *key));
+        candidates.postings.dedup();
         documents = load_documents(runtime, document, fields[document_side], &candidates)?;
     }
     let documents = match documents {
