@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.45.0
+
+### Minor Changes
+
+- [#3093](https://github.com/reddb-io/reddb/pull/3093) [`eee0b27`](https://github.com/reddb-io/reddb/commit/eee0b2741b07dc3a1aa9240cdcca516660cc7ef1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Lease-fenced serverless writers with a paged store, including the vault store `red server --vault true` creates, can now keep recovery copies in object storage with a recovery point of at most 5 seconds. The mode is opt-in with `RED_SERVERLESS_WAL_ARCHIVE=true` and one-way: the first boot with it publishes a full generation and rewrites `HEAD.json` to format 2. Older binaries and boots without the variable then refuse to start from that head. Commits are still acknowledged on the local WAL fsync. The WAL is uploaded to the bucket in immutable, checksummed segments, at most once per 4-second window and only when there is new WAL. Physical generations copy every file needed to reopen the store, and `HEAD.json` records which writer epoch owns each WAL range. A new node restores the latest generation and replays the archived WAL after it. Restore fails closed on a missing, corrupted or foreign segment. A graceful shutdown uploads and verifies the whole WAL before it releases the lease. A successor that restored before taking the lease refuses to claim when the previous writer archived more WAL in the meantime. Uploads no longer block lease renewal. New `reddb_serverless_*` metrics report archive lag, archived LSN, upload errors and object PUTs. The S3 backend now reads every page of a bucket listing, so the first WAL retention pass may delete an older backlog beyond the first 1000 keys that listings used to hide. A 401 or 403 on a read is now an authorization error instead of a missing object. A failed or partial download no longer touches the existing file, because downloads land in a temporary file that is renamed into place only after a complete response. Uploads stream from disk instead of buffering the whole file, and every request now has a connect timeout and a stall timeout. With `RED_LEASE_REQUIRED=true`, boot now fails when the bucket accepts a write whose `If-Match` or `If-None-Match` no longer holds, as OCI's S3-compatible API does. The docs now say that the `remote_wal` commit policy is not available.
+
+### Patch Changes
+
+- [#3093](https://github.com/reddb-io/reddb/pull/3093) [`8cf1ec5`](https://github.com/reddb-io/reddb/commit/8cf1ec50138fc2c0c776b573ad66eb2a6f5aed13) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix two S3 backend defects that break the writer lease and serverless snapshot head on real object stores:
+
+  - Read object versions with `curl -I` instead of `-X HEAD`. With `-X HEAD`, curl waits for the `Content-Length` body that a HEAD response never sends. Every version read of a non-empty object then blocked until the server dropped the connection, which takes minutes on Cloudflare R2.
+  - Take the version installed by a conditional PUT from that PUT's own `ETag` response header instead of a follow-up HEAD. A writer that stalled between its PUT and the HEAD could adopt a successor's ETag and then overwrite the successor's lease or snapshot head with its next `If-Match`. A 2xx response without an `ETag` now fails closed.
+
+  Add the opt-in `s3_conditional_writes_live` provider qualification test (`REDDB_S3_CAS_FIXTURE`). It checks create-only and versioned PUTs, conditional DELETE, concurrent compare-and-swap races and lease fencing against a real staging bucket. Cloudflare R2 passes it. The OCI Object Storage S3 Compatibility API ignores `If-Match` on PUT and DELETE, so it must not back `RED_LEASE_REQUIRED=true`.
+
 ## 1.44.0
 
 ### Patch Changes
