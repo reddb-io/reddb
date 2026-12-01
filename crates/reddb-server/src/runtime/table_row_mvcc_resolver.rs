@@ -57,21 +57,6 @@ impl TableRowMvccReadResolver {
         }
     }
 
-    pub(crate) fn resolve_logical_id(
-        &self,
-        store: &UnifiedStore,
-        collection: &str,
-        logical_id: EntityId,
-    ) -> Option<UnifiedEntity> {
-        reddb_engine::transaction::read::resolve_logical_id(
-            store,
-            collection,
-            logical_id,
-            self.needs_version_selection(),
-            |entity| self.resolve_candidate(entity).is_some(),
-        )
-    }
-
     pub(crate) fn try_resolve_logical_id(
         &self,
         store: &UnifiedStore,

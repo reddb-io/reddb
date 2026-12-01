@@ -12,8 +12,8 @@
 //! explicit imports from sibling helpers/indexed_scan submodules.
 
 use super::helpers::{
-    extract_all_eq_candidates, extract_bloom_key_for_pk, extract_entity_id_from_filter,
-    extract_index_candidate, extract_select_column_names, extract_zone_predicates,
+    extract_all_eq_candidates, extract_bloom_key_for_pk, extract_index_candidate,
+    extract_select_column_names, extract_zone_predicates,
 };
 use super::indexed_scan::{
     extract_cross_index_predicates, find_range_predicate_with_sorted_index,
@@ -371,15 +371,6 @@ fn finish_ordered_index_records(
         table_alias,
         has_added_order_by_columns,
     )
-}
-
-fn resolve_table_row_by_logical_id(
-    db: &RedDB,
-    table: &str,
-    logical_id: EntityId,
-) -> Option<UnifiedEntity> {
-    let store = db.store();
-    TableRowMvccReadResolver::current_statement().resolve_logical_id(&store, table, logical_id)
 }
 
 fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
@@ -1130,9 +1121,9 @@ fn execute_runtime_canonical_table_query_inner(
 
     // ── ULTRA-FAST PATH: entity_id lookup bypasses planner entirely ──
     if !requires_runtime_projection {
-        if let Some(entity_id) = extract_entity_id_from_filter(&effective_filter) {
+        if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
             let entity =
-                resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id));
+                resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?;
             if let Some(entity) = entity {
                 return Ok(
                     super::super::record_search::runtime_table_record_lean_in_collection(
@@ -2506,20 +2497,17 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
             // A dangling posting cannot prove coverage. Use the authoritative snapshot.
             return scan_runtime_table_source_records_limited(db, context.table_name, None);
         }
-        // ── FAST PATH 1: Direct entity_id lookup (O(1) instead of full scan) ──
+        // ── FAST PATH 1: Direct entity_id lookup ──
         if !projections_require_runtime_projection(&effective_projections)
             && !uses_document_projection
         {
-            if let Some(entity_id) = extract_entity_id_from_filter(&effective_filter) {
+            if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
                 let entity = resolve_table_row_by_logical_id(
                     db,
                     &context.query.table,
                     EntityId::new(entity_id),
-                );
+                )?;
                 if let Some(entity) = entity {
-                    if !db.entity_visible_at_read(&context.query.table, &entity) {
-                        return Ok(Vec::new());
-                    }
                     return Ok(
                         super::super::record_search::runtime_table_record_lean_in_collection(
                             entity,
@@ -2685,16 +2673,16 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         let effective_projections = effective_table_projections(context.query);
         let uses_document_projection =
             runtime_projections_use_document_path(&effective_projections, context.query);
-        // ── FAST PATH: Direct entity_id lookup (O(1)) ──
+        // ── FAST PATH: Direct entity_id lookup ──
         if !projections_require_runtime_projection(&effective_projections)
             && !uses_document_projection
         {
-            if let Some(entity_id) = extract_entity_id_from_filter(&effective_filter) {
+            if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
                 let entity = resolve_table_row_by_logical_id(
                     db,
                     &context.query.table,
                     EntityId::new(entity_id),
-                );
+                )?;
                 if let Some(entity) = entity {
                     return Ok(Some(
                         super::super::record_search::runtime_table_record_lean_in_collection(
@@ -4152,6 +4140,61 @@ mod tests {
             "SELECT id * 2 AS doubled FROM plan_values LIMIT 9223372036854775807 OFFSET 9223372036854775807",
         ).expect("wide SQL scan bounds must not wrap or panic");
         assert!(result.result.records.is_empty());
+    }
+
+    #[test]
+    fn document_rid_lookup_survives_paged_checkpoint_and_reopen() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("documents.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .expect("runtime")
+        };
+        let runtime = open();
+        exec(&runtime, "CREATE DOCUMENT point_docs");
+        exec(
+            &runtime,
+            r#"INSERT INTO point_docs DOCUMENT VALUES ({"seq":1})"#,
+        );
+        let rows = runtime
+            .execute_query("SELECT rid FROM point_docs")
+            .expect("document scan");
+        let rid = match rows.result.records[0].get("rid") {
+            Some(Value::UnsignedInteger(rid)) => *rid,
+            Some(Value::Integer(rid)) => u64::try_from(*rid).expect("non-negative RID"),
+            other => panic!("expected a native RID, got {other:?}"),
+        };
+        let assert_point_reads = |runtime: &RedDBRuntime| {
+            for key in [rid.to_string(), format!("'{rid}'")] {
+                let result = runtime
+                    .execute_query(&format!("SELECT seq FROM point_docs WHERE rid = {key}"))
+                    .expect("point lookup");
+                assert_eq!(result.result.records.len(), 1, "RID {key}");
+                assert_eq!(
+                    result.result.records[0].get("seq"),
+                    Some(&Value::Integer(1))
+                );
+            }
+            let result = runtime
+                .execute_query(&format!(
+                    "SELECT seq FROM point_docs WHERE rid = {rid} AND seq = 2"
+                ))
+                .expect("point predicate with residual");
+            assert!(result.result.records.is_empty());
+        };
+        assert_point_reads(&runtime);
+        let store = runtime.db().store();
+        store.persist().expect("checkpoint");
+        let manager = store.get_collection("point_docs").expect("documents");
+        assert!(manager.has_backing());
+        assert!(manager.query_all(|_| true).is_empty());
+        assert_point_reads(&runtime);
+        drop(manager);
+        drop(store);
+        drop(runtime);
+        assert_point_reads(&open());
     }
 
     #[test]

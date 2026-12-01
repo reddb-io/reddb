@@ -190,7 +190,7 @@ fn execute_runtime_table_query_materialized_with_exists(
         return aggregate::execute_aggregate_query(db, query, index_store, exists);
     }
 
-    // ── FAST ENTITY-ID PATH: O(1) lookup for WHERE _entity_id = N ──
+    // ── FAST ENTITY-ID PATH: point lookup for WHERE rid = N ──
     //
     // Previously this path emitted only `pre_serialized_json` and
     // left `records` empty, which broke every consumer that walks
@@ -213,9 +213,9 @@ fn execute_runtime_table_query_materialized_with_exists(
         })
         && !is_universal_query_source(&query.table)
     {
-        if let Some(entity_id) = extract_entity_id_from_filter(&effective_filter) {
+        if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
             if let Some(entity) =
-                resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))
+                resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?
             {
                 let json = execute_runtime_serialize_single_entity(&entity);
                 // Honor explicit column projections on the fast
@@ -394,15 +394,26 @@ fn dedup_distinct_records(records: &mut Vec<UnifiedRecord>, columns: &[String]) 
     });
 }
 
+fn extract_point_entity_id(filter: &Option<Filter>) -> Option<u64> {
+    // A point shortcut returns the record without evaluating residual predicates.
+    if matches!(filter, Some(Filter::Compare { .. })) {
+        extract_entity_id_from_filter(filter)
+    } else {
+        None
+    }
+}
+
 fn resolve_table_row_by_logical_id(
     db: &RedDB,
     table: &str,
     logical_id: EntityId,
-) -> Option<UnifiedEntity> {
+) -> RedDBResult<Option<UnifiedEntity>> {
     let store = db.store();
-    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot)
-        .resolve_logical_id(&store, table, logical_id)
+    // The resident version map does not cover rows evicted by a checkpoint.
+    let entity =
+        crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::current_statement()
+            .try_resolve_logical_id(&store, table, logical_id)?;
+    Ok(entity.filter(|entity| db.entity_visible_at_read(table, entity)))
 }
 
 pub(super) use reddb_engine::query::runtime::field_resolution::runtime_record_has_document_capability;
