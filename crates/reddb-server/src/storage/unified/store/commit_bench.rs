@@ -16,6 +16,7 @@ const OPERATIONS: &str = "REDDB_COMMIT_BENCH_OPERATIONS";
 const CASE_FILTER: &str = "REDDB_COMMIT_BENCH_CASE";
 const REPORT: &str = "REDDB_COMMIT_BENCH_REPORT";
 const LEGACY_UPDATES_ENV: &str = "REDDB_COMMIT_BENCH_LEGACY_UPDATES";
+const SERIAL_POINT_UPDATES_ENV: &str = "REDDB_COMMIT_BENCH_SERIAL_POINT_UPDATES";
 const SEED_ROWS: usize = 64;
 const TEST_NAME: &str = "storage::unified::store::commit_bench::persistent_commit_matrix";
 
@@ -36,6 +37,7 @@ pub(super) struct Probe {
 
 static PROBE: OnceLock<Probe> = OnceLock::new();
 static LEGACY_UPDATES: AtomicBool = AtomicBool::new(false);
+pub(super) static SERIAL_POINT_UPDATES: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn legacy_updates() -> bool {
     LEGACY_UPDATES.load(Ordering::Relaxed)
@@ -91,6 +93,7 @@ impl Case {
 struct Measurement {
     case: Case,
     legacy_updates: bool,
+    serial_point_updates: bool,
     window_us: u64,
     acknowledged_per_key: Vec<usize>,
     elapsed_ns: u64,
@@ -116,6 +119,10 @@ fn open(path: &Path) -> RedDBRuntime {
 fn child(case_path: &Path) -> ! {
     LEGACY_UPDATES.store(
         std::env::var(LEGACY_UPDATES_ENV).is_ok_and(|value| value == "1"),
+        Ordering::Relaxed,
+    );
+    SERIAL_POINT_UPDATES.store(
+        std::env::var(SERIAL_POINT_UPDATES_ENV).is_ok_and(|value| value == "1"),
         Ordering::Relaxed,
     );
     let case: Case = serde_json::from_slice(
@@ -188,6 +195,7 @@ fn child(case_path: &Path) -> ! {
     let measurement = Measurement {
         case,
         legacy_updates: legacy_updates(),
+        serial_point_updates: SERIAL_POINT_UPDATES.load(Ordering::Relaxed),
         window_us: u64::try_from(
             super::commit::StoreCommitCoordinator::resolve_window(&store.config.group_commit)
                 .as_micros(),

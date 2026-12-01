@@ -415,6 +415,80 @@ fn incomplete_autocommit_update_restores_indexed_preimage() {
 }
 
 #[test]
+fn independent_primary_key_updates_prepare_concurrently() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let runtime = RedDBRuntime::with_options(
+        crate::RedDBOptions::persistent(directory.path().join("point-updates.rdb"))
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0)
+            .with_bounded_disk_residency(true)
+            .with_memory_budget(1 << 30),
+    )
+    .expect("file-backed runtime");
+    runtime
+        .execute_query("CREATE TABLE point_updates (id INTEGER PRIMARY KEY, n INTEGER)")
+        .expect("table");
+    runtime
+        .execute_query("INSERT INTO point_updates (id, n) VALUES (1, 0), (2, 0)")
+        .expect("seed");
+    runtime.checkpoint().expect("checkpoint fixture");
+
+    let (ready_send, ready) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let hook_release = Arc::clone(&release);
+    runtime
+        .index_store_ref()
+        .set_mutation_test_hook(Some(Arc::new(move |collection, phase| {
+            if collection == "point_updates" && phase == MutationTestPhase::DmlPostImageCandidate {
+                ready_send.send(()).expect("arrived at post-image");
+                let (lock, changed) = &*hook_release;
+                let _guard = changed
+                    .wait_while(lock.lock().unwrap(), |released| !*released)
+                    .unwrap();
+            }
+        })));
+    std::thread::scope(|scope| {
+        let writers = [1, 2].map(|id| {
+            let runtime = &runtime;
+            scope.spawn(move || {
+                runtime.execute_query(&format!(
+                    "UPDATE point_updates SET n = n + 1 WHERE id = {id}"
+                ))
+            })
+        });
+        let overlapped = ready.recv_timeout(TIMEOUT).is_ok() && ready.recv_timeout(TIMEOUT).is_ok();
+        let (inserted_send, inserted) = mpsc::channel();
+        let database = &runtime;
+        let duplicate = scope.spawn(move || {
+            let result = database.execute_query("INSERT INTO point_updates (id, n) VALUES (1, 9)");
+            inserted_send.send(()).expect("insert finished");
+            result
+        });
+        let insert_finished_early = inserted.recv_timeout(BLOCKING_PROBE).is_ok();
+        let (lock, changed) = &*release;
+        *lock.lock().unwrap() = true;
+        changed.notify_all();
+        for writer in writers {
+            assert_eq!(writer.join().unwrap().expect("update").affected_rows, 1);
+        }
+        assert!(
+            overlapped,
+            "independent rows must reach preparation together"
+        );
+        assert!(
+            !insert_finished_early,
+            "constraint writer must wait for both point updates"
+        );
+        assert!(duplicate.join().expect("insert thread").is_err());
+    });
+    runtime.index_store_ref().set_mutation_test_hook(None);
+    let result = runtime
+        .execute_query("SELECT id FROM point_updates WHERE n = 1")
+        .expect("read both counters");
+    assert_eq!(result.result.records.len(), 2);
+}
+
+#[test]
 fn failed_autocommit_update_preserves_preimage_after_restart() {
     for phase in [1, 2, 3, 4] {
         let directory = tempfile::tempdir().expect("temp directory");

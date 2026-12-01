@@ -55,6 +55,14 @@ pub(super) struct RowPublicationQueue {
 }
 
 impl UnifiedStore {
+    pub(crate) fn can_group_same_table_updates(&self) -> bool {
+        #[cfg(test)]
+        if super::commit_bench::SERIAL_POINT_UPDATES.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.can_group_row_updates()
+    }
+
     pub(crate) fn can_group_row_updates(&self) -> bool {
         #[cfg(test)]
         if super::commit_bench::legacy_updates() {

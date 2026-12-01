@@ -202,19 +202,7 @@ impl<'a> DmlTargetScan<'a> {
                 );
                 // A table on disk keeps its BTREE indexes paged: a target by
                 // such a column is found there before the resident sorted index.
-                let candidates =
-                    match query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
-                        Some(ids) => Some(ids),
-                        None => match index_store.paged_btree_lookup(self.table, filter)? {
-                            Some(ids) => Some(ids),
-                            None => query_exec::try_sorted_index_lookup(
-                                filter,
-                                self.table,
-                                index_store,
-                                None,
-                            )?,
-                        },
-                    };
+                let candidates = self.lookup_index(filter)?;
                 if let Some(ids) = candidates {
                     let result = self.recheck_index_candidates(&ids, compiled_filter.as_ref());
                     if !index_store.indexed_mutation_active_for(self.table)
@@ -326,6 +314,39 @@ impl<'a> DmlTargetScan<'a> {
             Some(error) => Err(error),
             None => Ok(ids),
         }
+    }
+
+    /// Accept positive evidence for one row of a primary-key equality. A peer
+    /// can be replacing index entries, so a miss is never an answer here.
+    pub(super) fn indexed_point_update_target(&self) -> RedDBResult<Option<EntityId>> {
+        let Some(filter) = self.filter else {
+            return Ok(None);
+        };
+        if !query_exec::runtime_indexes_queryable(self.table, self.runtime.index_store_ref()) {
+            return Ok(None);
+        }
+        let Some(candidates) = self.lookup_index(filter)? else {
+            return Ok(None);
+        };
+        let ids = self.recheck_index_candidates(&candidates, self.compiled_filter().as_ref())?;
+        Ok(match ids.as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn lookup_index(
+        &self,
+        filter: &Filter,
+    ) -> RedDBResult<Option<crate::storage::unified::hash_index::HashCandidates>> {
+        let index_store = self.runtime.index_store_ref();
+        if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
+            return Ok(Some(ids));
+        }
+        if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+            return Ok(Some(ids));
+        }
+        query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
     }
 
     pub(super) fn row_snapshots(
