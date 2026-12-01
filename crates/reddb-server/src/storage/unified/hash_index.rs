@@ -161,6 +161,7 @@ pub(crate) enum JoinHashKey {
 pub(crate) struct JoinHashCandidates {
     pub(crate) postings: Vec<(JoinHashKey, EntityId)>,
     pub(crate) resident_postings: usize,
+    pub(crate) resident_rows: usize,
     pub(crate) _reservation: Box<dyn Send + Sync>,
 }
 

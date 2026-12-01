@@ -5,7 +5,12 @@ use reddb_types::Value;
 
 const UNCOVERED: [u8; 1] = [0];
 const POSTINGS_MAX: usize = 256;
-const OVERLAY_ROWS_MAX: usize = 256;
+// Allow for base postings shadowed by pending writes before enforcing the
+// smaller materialization limit.
+const BASE_POSTINGS_MAX: usize = 1024;
+// Bound the resident projection work under the publication lock.
+const RESIDENT_ROWS_MAX: usize = 4096;
+const RESIDENT_BYTES_MAX: usize = 16 * 1024 * 1024;
 pub(in crate::runtime) const PROBE_KEYS_MAX: usize = 64;
 pub(in crate::runtime) const PROBE_ROW_BYTES_MAX: usize = 64 * 1024;
 
@@ -154,75 +159,25 @@ impl RuntimeHashIndex {
             background_tasks: None,
         };
         let Some(reservation) = runtime.try_reserve_query_buffer(
-            POSTINGS_MAX * std::mem::size_of::<(JoinHashKey, EntityId)>()
-                + OVERLAY_ROWS_MAX * std::mem::size_of::<EntityId>(),
+            BASE_POSTINGS_MAX * std::mem::size_of::<(JoinHashKey, EntityId)>(),
         ) else {
             return Ok(None);
         };
         let store = runtime.db().store();
-        let mut postings = Vec::with_capacity(POSTINGS_MAX);
-        let (index, mut shadowed) = {
-            // The primary backing, resident rows and postings must describe
-            // one publication. Capture only keys and IDs under the fence.
-            let Some(_publication) = store.vault_publication_lock.try_lock() else {
-                return Ok(None);
-            };
-            let index = store.secondary_index_unfenced(&self.collection, name, identity);
-            // V1 covers numeric keys but cannot establish absence of text.
-            let index = index.or_else(|| {
-                if keys.iter().all(|key| matches!(key, JoinHashKey::Number(_))) {
-                    let numeric_identity =
-                        join_identity(&self.identity, 1, b"document-hash-join-numeric-v1");
-                    store.secondary_index_unfenced(&self.collection, name, &numeric_identity)
-                } else {
-                    None
-                }
-            });
-            let Some(index) = index else {
-                return Ok(None);
-            };
-            let Some(manager) = store.get_collection(&self.collection) else {
-                return Ok(None);
-            };
-            let Some((Some(base), mut shadowed)) =
-                manager.checkpoint_backing_view(OVERLAY_ROWS_MAX)
-            else {
-                return Ok(None);
-            };
-            if !index.covers_source(base.as_ref()) {
-                return Ok(None);
+        let index = store.secondary_index_unfenced(&self.collection, name, identity);
+        // V1 covers numeric keys but cannot establish absence of text.
+        let index = index.or_else(|| {
+            if keys.iter().all(|key| matches!(key, JoinHashKey::Number(_))) {
+                let numeric_identity =
+                    join_identity(&self.identity, 1, b"document-hash-join-numeric-v1");
+                store.secondary_index_unfenced(&self.collection, name, &numeric_identity)
+            } else {
+                None
             }
-            shadowed.reserve_exact(OVERLAY_ROWS_MAX - shadowed.len());
-            let projection = JoinProjection(Arc::clone(&self.projection));
-            let mut covered = true;
-            manager.for_each_entity(|entity| {
-                if shadowed.len() == OVERLAY_ROWS_MAX
-                    || crate::storage::unified::memory_size::entity_bytes(entity)
-                        > PROBE_ROW_BYTES_MAX
-                {
-                    covered = false;
-                    return false;
-                }
-                shadowed.push(entity.id);
-                match projection.key(entity) {
-                    Ok(Some(key)) if keys.binary_search(&key).is_ok() => {
-                        postings.push((key, entity.id));
-                    }
-                    Ok(_) => {}
-                    Err(()) => {
-                        covered = false;
-                        return false;
-                    }
-                }
-                true
-            });
-            if !covered {
-                return Ok(None);
-            }
-            (index, shadowed)
+        });
+        let Some(index) = index else {
+            return Ok(None);
         };
-        let resident_postings = postings.len();
-        shadowed.sort_unstable();
         if index
             .candidates(&UNCOVERED)
             .map_err(storage_error)?
@@ -232,24 +187,77 @@ impl RuntimeHashIndex {
         {
             return Ok(None);
         }
+        let mut postings = Vec::with_capacity(POSTINGS_MAX);
         let mut key_bytes = [0; 33];
         for &key in keys {
             let mut cursor = index
                 .candidates(write_posting_key(key, &mut key_bytes))
                 .map_err(storage_error)?;
             while let Some(id) = cursor.next_id().map_err(storage_error)? {
-                if shadowed.binary_search(&id).is_ok() {
-                    continue;
-                }
-                if postings.len() == POSTINGS_MAX {
+                if postings.len() == BASE_POSTINGS_MAX {
                     return Ok(None);
                 }
                 postings.push((key, id));
             }
         }
+        // Disk reads are complete. Verify that the pinned postings still cover
+        // the installed base, then merge the resident rows under the fence.
+        let Some(_publication) = store.vault_publication_lock.try_lock() else {
+            return Ok(None);
+        };
+        let Some(manager) = store.get_collection(&self.collection) else {
+            return Ok(None);
+        };
+        let Some(base) = manager.backing_source() else {
+            return Ok(None);
+        };
+        if !index.covers_source(base.as_ref()) {
+            return Ok(None);
+        }
+        postings.retain(|(_, id)| !manager.backing_row_is_shadowed(*id));
+        let base_postings = postings.len();
+        if base_postings > POSTINGS_MAX {
+            return Ok(None);
+        }
+
+        let projection = JoinProjection(Arc::clone(&self.projection));
+        let mut resident_rows = 0;
+        let mut remaining_bytes = RESIDENT_BYTES_MAX;
+        let mut covered = true;
+        manager.for_each_entity(|entity| {
+            let bytes = crate::storage::unified::memory_size::entity_bytes(entity);
+            if resident_rows == RESIDENT_ROWS_MAX
+                || bytes > PROBE_ROW_BYTES_MAX
+                || bytes > remaining_bytes
+            {
+                covered = false;
+                return false;
+            }
+            resident_rows += 1;
+            remaining_bytes -= bytes;
+            match projection.key(entity) {
+                Ok(Some(key)) if keys.binary_search(&key).is_ok() => {
+                    if postings.len() == POSTINGS_MAX {
+                        covered = false;
+                        return false;
+                    }
+                    postings.push((key, entity.id));
+                }
+                Ok(_) => {}
+                Err(()) => {
+                    covered = false;
+                    return false;
+                }
+            }
+            true
+        });
+        if !covered {
+            return Ok(None);
+        }
         Ok(Some(JoinHashCandidates {
+            resident_postings: postings.len() - base_postings,
             postings,
-            resident_postings,
+            resident_rows,
             _reservation: Box::new(reservation),
         }))
     }

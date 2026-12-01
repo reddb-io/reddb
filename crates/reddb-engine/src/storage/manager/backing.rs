@@ -233,6 +233,14 @@ impl SegmentManager {
         self.backing.read().as_ref().map(|base| base.root_page)
     }
 
+    /// Pin the installed base without copying its set of physical removals.
+    pub fn backing_source(&self) -> Option<Arc<dyn CollectionRead + Send + Sync>> {
+        self.backing
+            .read()
+            .as_ref()
+            .map(|base| Arc::clone(&base.source))
+    }
+
     /// The host applies the same row allowance to model-specific expansion
     /// such as decrypting a compressed Vault value after native record decode.
     pub fn backing_read_bytes_max(&self) -> Option<usize> {

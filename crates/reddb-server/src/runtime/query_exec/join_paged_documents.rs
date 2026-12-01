@@ -214,6 +214,7 @@ fn load_documents(
                 collection,
                 candidates = found,
                 resident_postings = candidates.resident_postings,
+                resident_rows = candidates.resident_rows,
                 "paged HASH document join"
             );
             Ok(Some(records))
