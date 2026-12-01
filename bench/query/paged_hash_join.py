@@ -171,6 +171,8 @@ def main():
                 trace = join_trace(work / "publication.log")
                 report["publication"][name]["live_resident_postings"] = trace.get("resident_postings", 0)
                 report["publication"][name]["live_resident_rows"] = trace.get("resident_rows")
+                if "projected_records" in trace:
+                    report["publication"][name]["live_projected_records"] = trace["projected_records"]
                 if pending_query:
                     report["publication"][name]["live_pending_updates"] = live_pending_updates
 
@@ -180,7 +182,7 @@ def main():
         if not trace:
             raise RuntimeError("candidate did not use the published document postings")
         report["candidate_postings"] = trace["candidates"]
-        for field in ("retained_bytes", "load_us", "materialization_us"):
+        for field in ("retained_bytes", "projected_records", "load_us", "materialization_us"):
             if field in trace:
                 report[f"candidate_{field}"] = trace[field]
         if writes:
