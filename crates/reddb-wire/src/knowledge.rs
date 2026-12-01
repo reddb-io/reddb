@@ -29,8 +29,9 @@ struct Topology {
 const TOPOLOGIES: &[Topology] = &[
     Topology {
         name: "Embedded / standalone",
-        summary: "`memory://` and `file://` run the engine in the caller's process; \
-a standalone server exposes the same engine over RedWire, gRPC, and HTTP.",
+        summary: "Embedded connections use RAM (`memory://`), a temporary database file \
+(`tmp://`), or a durable file (`file://`). A standalone server exposes the engine over \
+RedWire, gRPC, and HTTP.",
     },
     Topology {
         name: "Serverless",
@@ -73,7 +74,7 @@ fn push_intro(out: &mut String) {
     out.push_str("# RedDB Connection Model\n\n");
     out.push_str(
         "RedWire (`red://` / `reds://`) is RedDB's principal transport. \
-gRPC, HTTP(S), browser WebSocket variants, `memory://`, and `file://` are supported connection \
+gRPC, HTTP(S), browser WebSocket variants, `memory://`, `tmp://`, and `file://` are supported connection \
 surfaces, but agents should not collapse the model to \"only gRPC\" or \"only WebSocket\".\n\n",
     );
 }

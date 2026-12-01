@@ -16,12 +16,12 @@ const opts = { skip: addon ? false : 'no reddb.node (set REDDB_NATIVE_ADDON)' }
 
 const rows = (r) => (r.rows ?? r).map((x) => ({ ...x }))
 
-test('public RAM and temporary connections have distinct file lifecycles', opts, async () => {
+async function checkStorageLifecycle(options) {
   const directory = await mkdtemp(path.join(tmpdir(), 'reddb-uri-lifecycle-'))
   try {
     await withEnv({ TEMP: directory, TMP: directory, TMPDIR: directory }, async () => {
       for (const uri of ['memory://', 'tmp://']) {
-        const db = await connect(uri)
+        const db = await connect(uri, options)
         try {
           await db.query('CREATE TABLE items (id INTEGER PRIMARY KEY)')
           await db.query('BEGIN')
@@ -41,10 +41,34 @@ test('public RAM and temporary connections have distinct file lifecycles', opts,
             assert.ok((await readdir(path.join(directory, databases[0]))).includes('db.rdb'))
           }
         } finally { await db.close() }
-        assert.ok(!(await readdir(directory)).some(name => name.startsWith('reddb-ephemeral-')))
+        const entriesAfterClose = await readdir(directory)
+        if (uri === 'memory://') assert.deepEqual(entriesAfterClose, [])
+        else assert.ok(!entriesAfterClose.some(name => name.startsWith('reddb-ephemeral-')))
       }
     })
   } finally { await rm(directory, { recursive: true, force: true }) }
+}
+
+test('native RAM and temporary connections have distinct file lifecycles', opts, () =>
+  checkStorageLifecycle())
+
+const binary = process.env.REDDB_BINARY_PATH
+test('stdio RAM and temporary connections have distinct file lifecycles',
+  { skip: binary ? false : 'no red binary (set REDDB_BINARY_PATH)' }, () =>
+    checkStorageLifecycle({ binary }))
+
+test('memory:// rejects writes over its configured memory budget', opts, async () => {
+  await withEnv({ REDDB_MEMORY_BUDGET: '2MiB' }, async () => {
+    const db = await connect('memory://')
+    try {
+      await db.query('CREATE TABLE budgeted (id INTEGER PRIMARY KEY, payload TEXT)')
+      await assert.rejects(
+        db.query('INSERT INTO budgeted (id, payload) VALUES ($1, $2)', 1, 'x'.repeat(3 * 1024 * 1024)),
+        /over budget/,
+      )
+      assert.deepEqual(rows(await db.query('SELECT id FROM budgeted')), [])
+    } finally { await db.close() }
+  })
 })
 
 test('memory:// round-trips through the addon, no subprocess', opts, async () => {

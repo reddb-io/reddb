@@ -486,7 +486,7 @@ impl RedDBRuntime {
                 audit_log: if !options.mode.is_persistent() {
                     Arc::new(crate::runtime::audit_log::AuditLogger::stderr())
                 } else {
-                    // Default audit-log path for the in-memory case
+                    // Default audit-log path for the temporary case
                     // sits in the system temp dir; persistent runs
                     // place it next to the resolved data file.
                     //

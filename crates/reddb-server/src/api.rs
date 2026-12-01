@@ -479,7 +479,7 @@ impl RedDBOptions {
     }
 
     pub fn with_data_path<P: Into<PathBuf>>(mut self, path: P) -> Self {
-        // `in_memory()` eagerly creates a `reddb-ephemeral-*` dir and points
+        // `temporary()` eagerly creates a `reddb-ephemeral-*` dir and points
         // `data_path` at it. Overriding the path abandons that dir — and the
         // per-runtime cleanup keys off the FINAL `data_path`, so the orphan
         // would leak in TMPDIR (caught by scripts/check-temp-residue.sh). Remove
