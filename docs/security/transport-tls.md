@@ -230,6 +230,13 @@ sibling files under `/run/secrets/<name>/` or `/etc/reddb/<name>/`:
 | `*.key`       | 0400  | reddb:reddb    | Private — engine UID only, never world-readable |
 | `*.ca`        | 0444  | reddb:reddb    | Public — pinned issuer for client certs   |
 
+For auto-generated development certificates, keep the data directory
+private. On Unix, RedDB creates the TLS key with mode `0600` and refuses to
+reuse a key accessible to group or other users. If an existing key was
+exposed, replace the development certificate and key and update any client
+pins. On Windows, restrict the directory ACL to the service account and
+administrators before generating keys, since the files inherit that ACL.
+
 ### Rotation
 
 The recommended pattern uses an external secret manager that renews the cert

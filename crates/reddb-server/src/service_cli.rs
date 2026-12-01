@@ -1636,15 +1636,22 @@ fn resolve_grpc_tls_options(config: &ServerCommandConfig) -> Result<crate::GrpcT
                 .and_then(|p| p.parent())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let (cert_pem_str, key_pem_str) =
-                crate::wire::tls::generate_self_signed_cert("localhost")
-                    .map_err(|e| format!("auto-generate dev grpc cert: {e}"))?;
+            let cert_path = dir.join("grpc-tls-cert.pem");
+            let key_path = dir.join("grpc-tls-key.pem");
+            crate::wire::tls::ensure_dev_tls_cert_pair(
+                &cert_path,
+                &key_path,
+                "RedDB Wire",
+                Some("RedDB"),
+            )
+            .map_err(|e| format!("load or generate dev grpc cert: {e}"))?;
+            let cert_pem = std::fs::read(&cert_path)
+                .map_err(|e| format!("read grpc dev cert {}: {e}", cert_path.display()))?;
+            let key_pem = std::fs::read(&key_path)
+                .map_err(|e| format!("read grpc dev key {}: {e}", key_path.display()))?;
 
-            // Constant-time-friendly fingerprint to stderr so the
-            // operator can pin a client trust store. We log via
-            // `tracing::warn!` so it stands out next to ordinary
-            // listener-online events.
-            let fp = sha256_pem_fingerprint(cert_pem_str.as_bytes());
+            // Log the fingerprint of the certificate that the listener will serve.
+            let fp = sha256_pem_fingerprint(&cert_pem);
             tracing::warn!(
                 target: "reddb::security",
                 transport = "grpc",
@@ -1652,23 +1659,7 @@ fn resolve_grpc_tls_options(config: &ServerCommandConfig) -> Result<crate::GrpcT
                 "RED_GRPC_TLS_DEV=1: using auto-generated self-signed cert; \
                  DO NOT use in production"
             );
-            // Persist so that restarts reuse the same identity.
-            let cert_path = dir.join("grpc-tls-cert.pem");
-            let key_path = dir.join("grpc-tls-key.pem");
-            if !cert_path.exists() || !key_path.exists() {
-                let _ = std::fs::create_dir_all(&dir);
-                std::fs::write(&cert_path, cert_pem_str.as_bytes())
-                    .map_err(|e| format!("write grpc dev cert: {e}"))?;
-                std::fs::write(&key_path, key_pem_str.as_bytes())
-                    .map_err(|e| format!("write grpc dev key: {e}"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-                }
-            }
-            (cert_pem_str.into_bytes(), key_pem_str.into_bytes())
+            (cert_pem, key_pem)
         }
     };
 
