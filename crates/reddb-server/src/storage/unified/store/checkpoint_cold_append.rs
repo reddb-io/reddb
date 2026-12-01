@@ -56,6 +56,14 @@ struct PostingPlan<'a> {
     payload_bytes: usize,
 }
 
+#[derive(Default)]
+struct PostingApplyTiming {
+    inserted: usize,
+    removed: usize,
+    insert: std::time::Duration,
+    remove: std::time::Duration,
+}
+
 impl<'a> PostingPlan<'a> {
     fn add(
         &mut self,
@@ -131,8 +139,10 @@ impl<'a> PostingPlan<'a> {
 
     /// Add and remove the planned entries, each tree's additions in one
     /// sorted pass instead of a descent and a leaf write for every entry.
-    fn apply(self) -> Result<(), StoreError> {
+    fn apply(self, batch_removals: bool) -> Result<PostingApplyTiming, StoreError> {
         let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
+        let missing = || StoreError::Serialization("validated index posting disappeared".into());
+        let mut timing = PostingApplyTiming::default();
         for tree in self.trees() {
             let mut added: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             let mut removed: Vec<&[u8]> = Vec::new();
@@ -143,17 +153,27 @@ impl<'a> PostingPlan<'a> {
                 }
             }
             added.sort_unstable();
+            let started = std::time::Instant::now();
             tree.insert_sorted(&added).map_err(failed)?;
+            timing.insert += started.elapsed();
+            timing.inserted += added.len();
             removed.sort_unstable();
-            for key in removed {
-                if !tree.delete(key).map_err(failed)? {
-                    return Err(StoreError::Serialization(
-                        "validated index posting disappeared".into(),
-                    ));
+            let started = std::time::Instant::now();
+            if batch_removals {
+                if !tree.delete_sorted_postings(&removed).map_err(failed)? {
+                    return Err(missing());
+                }
+            } else {
+                for key in &removed {
+                    if !tree.delete(key).map_err(failed)? {
+                        return Err(missing());
+                    }
                 }
             }
+            timing.remove += started.elapsed();
+            timing.removed += removed.len();
         }
-        Ok(())
+        Ok(timing)
     }
 }
 
@@ -416,7 +436,11 @@ impl UnifiedStore {
                             }
                             let updating_indexes = std::time::Instant::now();
                             let posting_changes = postings.changes.len();
-                            postings.apply()?;
+                            let batch_removals = std::env::var_os(
+                                "REDDB_EXPERIMENTAL_CHECKPOINT_BATCH_POSTING_DELETES",
+                            )
+                            .is_some_and(|value| value == "1");
+                            let posting_timing = postings.apply(batch_removals)?;
                             let finished = std::time::Instant::now();
                             let held_ms = finished.duration_since(started).as_millis() as u64;
                             if held_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
@@ -432,6 +456,11 @@ impl UnifiedStore {
                                         finished.duration_since(updating_indexes).as_millis()
                                             as u64,
                                     posting_changes,
+                                    posting_inserts = posting_timing.inserted,
+                                    posting_removes = posting_timing.removed,
+                                    posting_insert_us = posting_timing.insert.as_micros() as u64,
+                                    posting_remove_us = posting_timing.remove.as_micros() as u64,
+                                    batch_removals,
                                     "checkpoint applied cold delta"
                                 );
                             }

@@ -897,26 +897,7 @@ impl<P: PageStore> BTree<P> {
                     let (_, stored) = read_leaf_cell(&page, pos)?;
                     self.free_chain_if_pointer(&stored)?;
                     delete_from_leaf(&mut page, pos)?;
-                    page.update_checksum();
-                    let page_id = page.page_id();
-                    self.pager.write_page(page_id, page.clone())?;
-
-                    *self
-                        .rightmost_leaf
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-
-                    if page.cell_count() == 0 && page_id == root_id {
-                        self.pager.free_page(root_id)?;
-                        self.pager.reset_empty()?;
-                        *self.root_page_id.write().map_err(|e| {
-                            BTreeError::LockPoisoned(format!(
-                                "delete: root_page_id write lock: {e}"
-                            ))
-                        })? = 0;
-                    } else {
-                        self.rebalance_leaf(current_id, path)?;
-                    }
+                    self.finish_leaf_delete(page, root_id, path)?;
                     return Ok(true);
                 }
                 SearchResult::NotFound(_) => {
@@ -934,6 +915,78 @@ impl<P: PageStore> BTree<P> {
             }
         }
         Ok(false)
+    }
+
+    /// Remove sorted posting keys, writing each modified leaf once until it
+    /// needs rebalancing. Returns false at the first missing key, after having
+    /// removed its predecessors. Nonempty values use ordinary deletion.
+    pub fn delete_sorted_postings(&self, keys: &[&[u8]]) -> BTreeResult<bool> {
+        let _writer = self.writer.lock();
+        let inline_empty = reddb_file::encode_btree_inline_raw(&[]);
+        let mut next = 0;
+        while let Some(key) = keys.get(next) {
+            let root_id = self.root_page_id();
+            if root_id == 0 {
+                return Ok(false);
+            }
+            let (leaf_id, path) = self.find_leaf(root_id, key)?;
+            let mut leaf = self.pager.read_page(leaf_id)?;
+            let minimum = if leaf_id == root_id {
+                0
+            } else {
+                leaf_min_bytes()
+            };
+            let mut used = leaf_used_bytes(&leaf)?;
+            let start = next;
+            for key in &keys[start..] {
+                let SearchResult::Found(index) = search_leaf(&leaf, key)? else {
+                    break;
+                };
+                let (key_bytes, stored) = read_leaf_cell_borrowed(&leaf, index)?;
+                if stored != inline_empty.as_slice() {
+                    break;
+                }
+                // When this delete needs a borrow or merge, revisit the tree
+                // before acting on any subsequent key.
+                used -= 2 + 4 + key_bytes.len() + stored.len();
+                delete_from_leaf(&mut leaf, index)?;
+                next += 1;
+                if used < minimum {
+                    break;
+                }
+            }
+            if next != start {
+                self.finish_leaf_delete(leaf, root_id, path)?;
+            } else {
+                if !self.delete(key)? {
+                    return Ok(false);
+                }
+                next += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    fn finish_leaf_delete(&self, mut page: Page, root_id: u32, path: Vec<u32>) -> BTreeResult<()> {
+        page.update_checksum();
+        let page_id = page.page_id();
+        self.pager.write_page(page_id, page.clone())?;
+
+        *self
+            .rightmost_leaf
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        if page.cell_count() == 0 && page_id == root_id {
+            self.pager.free_page(root_id)?;
+            self.pager.reset_empty()?;
+            *self.root_page_id.write().map_err(|e| {
+                BTreeError::LockPoisoned(format!("delete: root_page_id write lock: {e}"))
+            })? = 0;
+        } else {
+            self.rebalance_leaf(page_id, path)?;
+        }
+        Ok(())
     }
 
     /// Create a cursor at the first entry of a tree that nothing writes while
