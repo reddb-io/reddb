@@ -218,10 +218,13 @@ def main():
         }
         old_reader = directory / "old-reader"
         copy_database(directory / "after", old_reader)
-        with server(cases["before"][0], old_reader, "verify") as (client, _):
+        with server(cases["before"][0], old_reader, "verify", TRACE_FILTER) as (client, _):
             check_rows(values(client, statement), expected, "old reader of new checkpoint")
             if pending_query:
                 verify_pending(client, pending_query, args.pending_updates)
+        old_trace = join_trace(old_reader / "verify.log")
+        if old_trace:
+            report["old_reader_trace"] = old_trace
         report["old_reader_verified"] = True
         report["complete"] = True
     finally:
