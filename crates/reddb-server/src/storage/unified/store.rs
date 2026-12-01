@@ -489,7 +489,11 @@ mod key_index;
 mod keyed_write;
 mod result_cache_epoch;
 mod row_publication;
+mod wal_archive_tap;
 pub(crate) use row_publication::{RowPublication, VersionedRowPublication};
+pub(crate) use wal_archive_tap::{
+    SealedWalSegment, WalArchiveCut, WalArchiveTap, WalArchiveTapStatus,
+};
 mod mvcc_reclaim;
 pub(crate) use mvcc_reclaim::MvccReclaimCursor;
 pub(crate) mod count_index;

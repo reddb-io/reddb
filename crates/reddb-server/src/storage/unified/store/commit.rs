@@ -11,6 +11,49 @@ use std::sync::{Arc, Condvar, Mutex};
 #[path = "checkpoint_undo.rs"]
 mod checkpoint_undo;
 
+/// Write the WAL header and every archived (logical) frame in
+/// `[header, end)` of `source` to `destination`. Refuses a WAL that still
+/// holds page ownership records: those belong to an in-flight epoch whose
+/// pages a generation must not capture half-published.
+fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let mut file = std::fs::File::open(source)?;
+    let length = usize::try_from(end)
+        .map_err(|_| io::Error::other("WAL prefix exceeds addressable memory"))?;
+    let mut bytes = vec![0u8; length];
+    file.read_exact(&mut bytes)?;
+    let header_len = reddb_file::WAL_FILE_HEADER_BYTES;
+    if bytes.len() < header_len {
+        return Err(io::Error::other("WAL prefix is shorter than its header"));
+    }
+    let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+    header.copy_from_slice(&bytes[..header_len]);
+    let version = reddb_file::decode_wal_file_header(&header)?.version;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    output.write_all(&header)?;
+    let mut position = header_len;
+    while position < bytes.len() {
+        let mut cursor = io::Cursor::new(&bytes[position..]);
+        let Some((_, record)) = WalRecord::read_with_format_version(&mut cursor, version)? else {
+            break;
+        };
+        let frame_end = position + cursor.position() as usize;
+        if matches!(record, WalRecord::PageOwnership { .. }) {
+            return Err(io::Error::other(
+                "WAL holds an in-flight page ownership epoch; retry the generation after the next checkpoint",
+            ));
+        }
+        if super::wal_archive_tap::archived_record(&record) {
+            output.write_all(&bytes[position..frame_end])?;
+        }
+        position = frame_end;
+    }
+    output.sync_all()
+}
+
 fn validate_incomplete_wal_tail(
     records: &mut crate::storage::wal::reader::WalIterator,
     ownership_journal: &[u8],
@@ -380,6 +423,9 @@ pub(crate) struct StoreCommitCoordinator {
     ownership_wal_state: AtomicU8,
     // 0: existing WAL not scanned; 1: no runtime records; 2: retained.
     runtime_wal_state: AtomicU8,
+    /// Serverless remote WAL archive. Captures frames before a checkpoint
+    /// discards them; commits never touch it.
+    archive_tap: parking_lot::Mutex<Option<Arc<super::wal_archive_tap::WalArchiveTap>>>,
 }
 
 /// Connects a fenced pager ownership epoch to the store's durable WAL.
@@ -608,7 +654,92 @@ impl StoreCommitCoordinator {
             ownership_last_epoch: AtomicU64::new(0),
             ownership_wal_state: AtomicU8::new(0),
             runtime_wal_state: AtomicU8::new(0),
+            archive_tap: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Start archiving frames written after the current durable end. Frames
+    /// already in the local WAL belong to the restored or published state.
+    pub(crate) fn attach_archive_tap(
+        &self,
+        tap: Arc<super::wal_archive_tap::WalArchiveTap>,
+    ) -> io::Result<()> {
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.reset_cursor(
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            self.wal_format_version()?,
+        );
+        *self.archive_tap.lock() = Some(tap);
+        Ok(())
+    }
+
+    pub(crate) fn archive_tap(&self) -> Option<Arc<super::wal_archive_tap::WalArchiveTap>> {
+        self.archive_tap.lock().clone()
+    }
+
+    /// Copy durable logical frames into the archive tap. Runs off the commit
+    /// path; the shared epoch lease only excludes a concurrent WAL rewrite.
+    pub(crate) fn capture_archive_frames(&self) -> io::Result<()> {
+        let Some(tap) = self.archive_tap() else {
+            return Ok(());
+        };
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.capture(
+            &self.wal_path,
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+        )
+    }
+
+    /// Cut a physical generation: make queued frames durable, capture them,
+    /// seal the archive batch, and copy the logical frames of the local WAL up
+    /// to the same boundary into `destination`. The generation's files then
+    /// contain exactly the stream through the returned LSN.
+    pub(crate) fn cut_archive_generation(
+        &self,
+        destination: &Path,
+    ) -> io::Result<super::wal_archive_tap::WalArchiveCut> {
+        let tap = self
+            .archive_tap()
+            .ok_or_else(|| io::Error::other("WAL archive tap is not attached"))?;
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.cut(
+            &self.wal_path,
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            |end| copy_logical_wal_prefix(&self.wal_path, end, destination),
+        )
+    }
+
+    pub(crate) fn wal_path(&self) -> &Path {
+        &self.wal_path
+    }
+
+    pub(crate) fn restart_archive_after_discontinuity(&self) -> io::Result<()> {
+        let Some(tap) = self.archive_tap() else {
+            return Ok(());
+        };
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.restart_after_discontinuity(
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            self.wal_format_version()?,
+        )
+    }
+
+    fn wal_format_version(&self) -> io::Result<u8> {
+        use std::io::Read;
+        let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+        std::fs::File::open(&self.wal_path)?.read_exact(&mut header)?;
+        Ok(reddb_file::decode_wal_file_header(&header)?.version)
     }
 
     /// Resolve the effective group-commit window from the configured
@@ -1105,7 +1236,7 @@ impl StoreCommitCoordinator {
         }
         // Async appenders may have returned while their entries remain queued.
         // Drain them before deciding what the checkpoint may discard.
-        {
+        let synced_end = {
             let mut wal = self.wal.lock();
             for (offset, bytes) in self.queue.drain_sorted() {
                 if offset != wal.current_lsn() {
@@ -1114,6 +1245,17 @@ impl StoreCommitCoordinator {
                 wal.append_bytes(&bytes)?;
             }
             wal.sync()?;
+            wal.current_lsn()
+        };
+        // The remote archive must see every frame before the checkpoint can
+        // discard it; otherwise the archived stream would have a hole.
+        let archive_tap = self.archive_tap();
+        if let Some(tap) = &archive_tap {
+            tap.capture(
+                &self.wal_path,
+                self.wal_generation.load(Ordering::Acquire),
+                synced_end,
+            )?;
         }
         if self.ownership_wal_state.load(Ordering::Acquire) == 0 {
             let reader = WalReader::open(&self.wal_path)?;
@@ -1175,6 +1317,14 @@ impl StoreCommitCoordinator {
         let durable = wal.durable_lsn();
         let current = wal.current_lsn();
         drop(wal);
+        if let Some(tap) = &archive_tap {
+            // Retained frames were captured above; continue after them.
+            tap.reset_cursor(
+                self.wal_generation.load(Ordering::Acquire),
+                current,
+                self.wal_format_version()?,
+            );
+        }
 
         // Queue's next_lsn tracks byte offsets in the same space as
         // wal.current_lsn. After truncate both must be reset together

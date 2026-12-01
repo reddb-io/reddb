@@ -98,6 +98,11 @@ workspace = true
 name = "llms_txt_generated"
 path = "tests/llms_txt_generated.rs"
 
+[[test]]
+name = "serverless_wal_archive"
+path = "tests/serverless_wal_archive.rs"
+required-features = ["backend-s3"]
+
 
 [[test]]
 name = "docs_getting_started_quickstarts"

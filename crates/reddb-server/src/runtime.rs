@@ -1394,6 +1394,10 @@ struct RuntimeInner {
     /// records lease/* audit entries — keeping those two side-effects
     /// from drifting.
     lease_lifecycle: std::sync::OnceLock<Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>>,
+    /// Serverless generation + WAL archive. Set only for lease-fenced paged
+    /// stores that publish physical generations.
+    serverless_wal_archive:
+        std::sync::OnceLock<Arc<crate::runtime::serverless_wal_archive::ServerlessWalArchive>>,
     /// PLAN.md Phase 11.5 — counters bumped by the replica apply
     /// loop on `Gap` / `Divergence` / `Apply` errors so /metrics
     /// surfaces them as `reddb_replica_apply_errors_total{kind}`.
@@ -1754,6 +1758,7 @@ mod page_integrity_faults;
 #[cfg(test)]
 mod recovery_io_faults;
 pub mod serverless_snapshot_publication;
+pub mod serverless_wal_archive;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;

@@ -134,6 +134,10 @@ pub struct AuthStore {
     vault: RwLock<Option<Vault>>,
     /// Reference to the pager for vault page I/O.
     pager: Option<Arc<Pager>>,
+    /// Called after each successful vault save. Vault pages are written to
+    /// the data file directly, outside the commit WAL, so a serverless WAL
+    /// archive must publish a generation to capture them.
+    vault_persist_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Existing operator credential; bootstrap must preserve this seal.
     provided_certificate: Option<String>,
     /// Certificate-based keypair for token signing and vault seal.
@@ -433,6 +437,7 @@ impl AuthStore {
             config,
             vault: RwLock::new(None),
             pager: None,
+            vault_persist_hook: RwLock::new(None),
             provided_certificate: None,
             keypair: RwLock::new(None),
             vault_kv: RwLock::new(HashMap::new()),
@@ -932,8 +937,24 @@ impl AuthStore {
         if let (Some(ref vault), Some(ref pager)) = (&*vault_guard, &self.pager) {
             let state = self.snapshot();
             vault.save(pager, &state)?;
+            let hook = self
+                .vault_persist_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         Ok(())
+    }
+
+    /// Install the callback run after every successful vault save.
+    pub fn set_vault_persist_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .vault_persist_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     /// Persist the current auth state to the vault pages (if configured).

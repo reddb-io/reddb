@@ -21,6 +21,7 @@ mod plan;
 mod pointer;
 mod secondary;
 mod snapshot_head;
+mod wal_archive;
 
 pub use boot::*;
 pub use cache::*;
@@ -32,6 +33,7 @@ pub use plan::*;
 pub use pointer::*;
 pub use secondary::*;
 pub use snapshot_head::*;
+pub use wal_archive::*;
 
 const SERVERLESS_MANIFEST_MAGIC: &[u8; 8] = b"RDPKMNF1";
 const SERVERLESS_BOOT_INDEX_MAGIC: &[u8; 8] = b"RDPKBIX1";

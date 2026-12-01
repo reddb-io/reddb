@@ -59,6 +59,28 @@ testing, DigitalOcean Spaces, Backblaze B2 (with `path_style=true`),
 Wasabi, and any service that honours the standard S3 ETag + `If-Match`
 semantics.
 
+A service can accept `If-Match` and still ignore it. Qualify a provider
+before you set `RED_LEASE_REQUIRED=true`: run the opt-in live test
+against a staging bucket.
+
+```bash
+REDDB_S3_CAS_FIXTURE=/path/to/fixture.json cargo test -p reddb-io-server \
+  --features backend-s3 --test s3_conditional_writes_live -- --ignored
+```
+
+Observed in December 2026:
+
+- Cloudflare R2 honours `If-None-Match: *` and `If-Match` on PUT, DELETE
+  and `CompleteMultipartUpload`. It passes the test. Its ETag is the content
+  MD5, so writing identical bytes produces the same version. Every object
+  updated by CAS must therefore change on each write; the lease and snapshot
+  head already carry a generation or sequence.
+- The OCI Object Storage **S3 Compatibility API** honours only
+  `If-None-Match: *`. A stale `If-Match` on PUT or DELETE succeeds and
+  overwrites or deletes the object, so it cannot back the writer lease. OCI's
+  native Object Storage API honours both headers, but RedDB has no
+  native-API backend.
+
 ## Local filesystem
 
 Use a host volume or PVC. The backend keeps a content-hash CAS file
