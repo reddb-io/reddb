@@ -686,6 +686,44 @@ pub fn runtime_table_record_from_entity_ref_projected(
     }
     let row = entity.data.as_row()?;
 
+    let mut record = projected_row_fields(entity, row, columns);
+    fill_document_body_fields(
+        &mut record,
+        Some(columns),
+        document_row_body_bytes(row).as_deref(),
+    );
+    Some(record)
+}
+
+/// Materialize requested top-level fields and the regular row envelope from
+/// a native document. The column list is sorted and excludes the whole body.
+pub fn runtime_document_record_from_entity_ref_projected(
+    entity: &UnifiedEntity,
+    columns: &[String],
+) -> Option<UnifiedRecord> {
+    let row = entity.data.as_row()?;
+    let Some(Value::Json(body)) = row.get_field("body") else {
+        return None;
+    };
+    let mut record = projected_row_fields(entity, row, columns);
+    reddb_types::document_body_codec::visit_selected_fields(
+        body,
+        |name| {
+            columns
+                .binary_search_by(|column| column.as_str().cmp(name))
+                .is_ok()
+        },
+        |name, value| record.set(name, value),
+    )
+    .ok()?;
+    Some(record)
+}
+
+fn projected_row_fields(
+    entity: &UnifiedEntity,
+    row: &crate::storage::entity::RowData,
+    columns: &[String],
+) -> UnifiedRecord {
     let mut record = UnifiedRecord::with_capacity(6 + columns.len());
 
     if let Some(ref named) = row.named {
@@ -712,13 +750,7 @@ pub fn runtime_table_record_from_entity_ref_projected(
         }
     }
     set_public_row_envelope(&mut record, entity, row);
-    // Single-source document: offset-read the projected body fields.
-    fill_document_body_fields(
-        &mut record,
-        Some(columns),
-        document_row_body_bytes(row).as_deref(),
-    );
-    Some(record)
+    record
 }
 
 #[inline(never)]
