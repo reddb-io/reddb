@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
-use reddb::RedDBRuntime;
+use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
 use support::{checkpoint_and_reopen, PersistentDbPath};
@@ -143,6 +143,68 @@ fn sql_insert_stores_json_document_and_get_by_id_returns_it() {
     assert_eq!(by_id.result.records.len(), 1);
     assert_eq!(text_field(&by_id.result.records[0], "event_type"), "login");
     assert_eq!(number_field(&by_id.result.records[0], "attempts"), 2.0);
+}
+
+#[test]
+fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let path = directory.path().join("join.rdb");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+        )
+        .expect("bounded runtime")
+    };
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE links (id INTEGER, label TEXT)",
+        "INSERT INTO links (id,label) VALUES (1,'a'),(1,'b'),(2,'c')",
+        "CREATE DOCUMENT join_docs",
+        r#"INSERT INTO join_docs DOCUMENT VALUES ({"owner":1,"seq":10}),({"owner":1.0,"seq":11}),({"seq":12})"#,
+        "CREATE INDEX doc_owner ON join_docs (owner) USING HASH",
+    ] {
+        runtime.execute_query(sql).expect("fixture SQL");
+    }
+    let read = |runtime: &RedDBRuntime| {
+        let sql = "SELECT t.label AS label, d.seq AS seq FROM links t +                   LEFT JOIN join_docs d ON t.id = d.owner ORDER BY label, seq";
+        runtime
+            .execute_query(sql)
+            .expect("join")
+            .result
+            .records
+            .into_iter()
+            .map(|row| {
+                (
+                    text_field(&row, "label").to_owned(),
+                    row.get("seq").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = read(&runtime);
+    assert_eq!(expected.len(), 5);
+    assert_eq!(expected[4].0, "c");
+    assert!(matches!(expected[4].1, None | Some(Value::Null)));
+    runtime.db().store().persist().expect("publish index");
+    drop(runtime);
+    let runtime = open();
+    assert_eq!(read(&runtime), expected);
+
+    runtime
+        .execute_query(
+            r#"INSERT INTO join_docs DOCUMENT VALUES ({"d.owner":2,"owner":99,"seq":13})"#,
+        )
+        .expect("alias-shadowing document");
+    let with_shadow = read(&runtime);
+    assert_eq!(with_shadow.len(), 5);
+    assert_eq!(with_shadow[4], ("c".to_string(), Some(Value::Integer(13))));
+    runtime
+        .db()
+        .store()
+        .persist()
+        .expect("publish uncovered generation");
+    drop(runtime);
+    assert_eq!(read(&open()), with_shadow);
 }
 
 // Acceptance: HTTP POST stores a JSON document and HTTP GET by id returns it.
