@@ -426,7 +426,7 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
                 .with_bounded_disk_residency(true)
                 .with_memory_budget(1 << 30);
         }
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable cache");
@@ -487,8 +487,7 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
             );
         }
         drop(runtime);
-        let reopened =
-            RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(
             reopened
                 .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
