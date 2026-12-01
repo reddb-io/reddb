@@ -67,6 +67,9 @@ pub trait CollectionCursor {
     fn skip_record(&mut self) -> Result<bool, StoreError>;
 }
 
+pub type SortedRecordProbe<'a> =
+    Box<dyn FnMut(EntityId, usize) -> Result<Option<EncodedRecord>, StoreError> + 'a>;
+
 pub trait CollectionRead {
     /// Native page-backed sources can be compared by their actual tree handles.
     /// Borrowed overlays and other read implementations have no such identity.
@@ -78,6 +81,10 @@ pub trait CollectionRead {
         id: EntityId,
         limit_bytes: usize,
     ) -> Result<Option<EncodedRecord>, StoreError>;
+    /// Optional point probe for ascending physical IDs on an immutable source.
+    fn sorted_record_probe(&self) -> Option<SortedRecordProbe<'_>> {
+        None
+    }
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError>;
     /// The cursor retains its page-retirement fence independently of this handle.
     fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError>;
@@ -165,6 +172,16 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
             .get_with_budget(&id.raw().to_be_bytes(), limit_bytes)
             .map(|record| record.map(|bytes| EncodedRecord { id, bytes }))
             .map_err(read_error)
+    }
+
+    fn sorted_record_probe(&self) -> Option<SortedRecordProbe<'_>> {
+        let mut probe = self.tree.sorted_probe();
+        Some(Box::new(move |id, limit_bytes| {
+            probe
+                .get(&id.raw().to_be_bytes(), limit_bytes)
+                .map(|record| record.map(|bytes| EncodedRecord { id, bytes }))
+                .map_err(read_error)
+        }))
     }
 
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
