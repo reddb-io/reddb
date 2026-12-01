@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::storage::collection_read::{
-    CollectionCursor, CollectionRead, FrozenOverlay, MergedCollection,
+    CollectionCursor, CollectionRead, EncodedRecord, FrozenOverlay, MergedCollection,
 };
 use crate::storage::error::StoreError;
 use crate::storage::metadata_codec::serialize_entity_record;
