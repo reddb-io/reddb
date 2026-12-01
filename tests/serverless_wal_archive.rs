@@ -499,7 +499,7 @@ impl Cluster {
             .env_remove("REDDB_BOOTSTRAP_PRESET")
             .env_remove("REDDB_VAULT")
             .env_remove("REDDB_BACKUP_S3_ENDPOINT")
-            .env_remove("RED_SERVERLESS_WAL_ARCHIVE")
+            .env("RED_SERVERLESS_WAL_ARCHIVE", "true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr));
@@ -640,6 +640,16 @@ impl Node {
             return Err(format!("query {status}: {text}"));
         }
         serde_json::from_str(&text).map_err(|e| format!("{e}: {text}"))
+    }
+
+    /// Publish a generation now (`/tick` checkpoint).
+    fn checkpoint(&self) {
+        let token = self.token.lock().unwrap().clone();
+        let body = r#"{"operations":["checkpoint"],"dry_run":false}"#;
+        let (status, text) =
+            http(&self.http, "POST", "/tick", token.as_deref(), Some(body)).expect("tick");
+        assert_eq!(status, 200, "{text}");
+        assert!(!text.contains("\"ok\":false"), "{text}");
     }
 
     fn metrics(&self) -> BTreeMap<String, f64> {
@@ -1392,12 +1402,15 @@ fn measure_500mb_archive_lag_and_restore() {
         "restore from WAL stream: ready in {restore_wal:?} (download+replay {:.2}s)",
         b_metrics["reddb_serverless_restore_duration_seconds"]
     );
-    // Graceful sleep publishes a full generation.
+    // Publish a full generation, then sleep (WAL flush only).
+    let generation_started = Instant::now();
+    b.checkpoint();
+    let generation_time = generation_started.elapsed();
     let sleep_started = Instant::now();
     b.signal("TERM");
     assert!(b.wait_exit(Duration::from_secs(600)).unwrap().success());
     eprintln!(
-        "graceful sleep with ~{target_bytes} B generation: {:?}",
+        "generation publish (checkpoint + upload): {generation_time:?}; graceful sleep afterwards: {:?}",
         sleep_started.elapsed()
     );
     let head = reddb_file::decode_serverless_snapshot_head_json(

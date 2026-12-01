@@ -232,11 +232,14 @@ hydration, boot fails and must restart from the newer head. An old writer can
 finish uploading a payload after takeover, but cannot replace a head claimed by
 its successor.
 
-Single-file embedded stores publish one immutable `.rdb` snapshot per flush,
-checkpoint, and graceful shutdown (head format 1). Paged stores — including the
-vault store `red server --vault true` creates — use the generation + WAL archive
-protocol below (head format 2). Binaries that only understand format 1 refuse a
-format-2 head instead of hydrating the data file without its WAL.
+By default every store publishes one immutable `.rdb` snapshot per flush,
+checkpoint, and graceful shutdown (head format 1). With
+`RED_SERVERLESS_WAL_ARCHIVE=true`, paged stores — including the vault store
+`red server --vault true` creates — use the generation + WAL archive protocol
+below (head format 2). The switch is opt-in and **one-way**: the first boot
+with it publishes a full generation and rewrites `HEAD.json` to format 2.
+Binaries that only understand format 1, and boots without the variable, refuse
+a format-2 head instead of hydrating the data file without its WAL.
 
 ### WAL archive and RPO
 
@@ -247,7 +250,7 @@ bucket holds recovery copies only:
 | Object | Written | Purpose |
 |--------|---------|---------|
 | `wal/<epoch>/<first>-<last>.seg` | at most once per archive window (4 s), only when new WAL exists | immutable batch of logical WAL frames, numbered by a monotonic stream LSN, SHA-256 trailer, linked to the previous segment's digest |
-| `generations/<epoch>/<seq>/files/…` + `MANIFEST.json` | periodically, on checkpoint/flush, and on graceful shutdown | checkpoint-consistent copy of every file needed to reopen the store (data file, support directory, operational directory, WAL tail) with sizes and SHA-256 digests |
+| `generations/<epoch>/<seq>-<nonce>/files/…` + `MANIFEST.json` | on first boot, periodically, on checkpoint/flush, after auth vault changes | checkpoint-consistent copy of every file needed to reopen the store (data file, support directory, operational directory, WAL tail) with sizes and SHA-256 digests |
 | `HEAD.json` | on claim and on each generation (CAS) | current generation, the stream LSN it includes, and which writer epoch owns each later stream range |
 
 **Recovery point.** WAL captured from the local disk is sealed and uploaded no
@@ -259,8 +262,16 @@ shutdown loses at most the writes acknowledged in the last ~5 s: **RPO ≤ 5 s**
 (`remote_wal` is not available; see [Replication](replication.md#commit-policy)).
 A graceful sleep or move (SIGTERM) loses nothing: after draining in-flight
 requests the writer flushes, uploads every captured frame, verifies the archive
-reached the captured stream LSN, publishes a final generation, and only then
-releases the lease.
+reached the captured stream LSN, and only then releases the lease. The verified
+WAL makes the sleep lossless, so the full-store generation upload is skipped
+unless the flush failed, an auth vault change is not yet in a generation, or
+more than 8 writer claims accumulated in `HEAD.json`. A background generation
+that is still uploading yields between files instead of delaying the sleep.
+
+A successor restores before it holds the lease. Once it holds the lease, it
+lists the previous writer's segments again. If that writer archived more WAL
+after the restore (for example, it slept in between), the successor refuses
+the claim and the boot restarts from the bucket.
 
 **Cost.** An idle database issues no WAL or generation PUTs. Under steady writes
 the archive issues at most one segment PUT per window (900 per hour at the 4 s
@@ -311,7 +322,7 @@ an unbounded RPO during outages.
 | `RED_WAL_ARCHIVE_PAUSE_ON_LAG_SECS` | `30` | refuse writes past this lag; `0` disables |
 | `RED_SERVERLESS_GENERATION_WAL_BYTES` | `268435456` | publish a generation after this much archived WAL; `0` disables |
 | `RED_SERVERLESS_GENERATION_INTERVAL_SECS` | `21600` | publish a generation after this long if WAL was archived; `0` disables |
-| `RED_SERVERLESS_WAL_ARCHIVE` | `true` | `false` keeps paged stores on the single-file snapshot protocol (refused once a format-2 head exists) |
+| `RED_SERVERLESS_WAL_ARCHIVE` | `false` | `true` opts paged stores into the generation + WAL archive protocol (one-way: a format-2 head needs it on every later boot) |
 | `RED_LEASE_TTL_SECS` | `60` | writer lease TTL; `300` recommended for Free databases |
 
 | Metric | Type | Meaning |
@@ -339,12 +350,20 @@ with `If-None-Match: *`. If either write is accepted instead of refused with
 412, startup fails. A `401`/`403` on any read is an authorization error, never
 "object absent".
 
+Auth vault pages are written to the data file outside the WAL. A vault change
+therefore requests a generation. Segments that may depend on the change wait
+for that generation, while segments that end before it keep uploading.
+
+Uploads stream the file from disk and hash it as a stream. Every request has a
+connect timeout and aborts when the transfer stalls below 1 KiB/s for a minute.
+
 Current limits: a generation is a full copy of the store (no incremental
-generations yet), each object is a single PUT (no multipart), boot always
-restores into a fresh cache instead of reusing a local copy, and
-`TMPDIR` must hold the database plus a staged generation. After a new generation
-is published, generations older than the one it replaced and the WAL segments
-only they needed are deleted.
+generations yet), each object is a single PUT with a 5 GiB limit (no multipart
+yet, so do not enable the archive for stores near that size), boot always
+restores into a fresh cache instead of reusing a local copy, and `TMPDIR` must
+hold the database plus a staged generation. After a new generation is
+published, a writer that still holds the lease deletes generations strictly
+older than the one it replaced and the WAL segments only they needed.
 
 ### Segment packaging
 

@@ -41,6 +41,7 @@ struct PendingBatch {
 }
 
 struct TapState {
+    max_segment_bytes: u64,
     wal_generation: u64,
     wal_offset: u64,
     wal_format_version: u8,
@@ -89,9 +90,15 @@ impl WalArchiveTap {
     /// `next_lsn` is the first stream LSN this writer will assign; `prev_sha`
     /// links the first segment it seals to the last segment of the stream it
     /// continues (the restored tail, or `None` for a new stream).
-    pub(crate) fn new(epoch: u64, next_lsn: u64, prev_sha: Option<[u8; 32]>) -> Self {
+    pub(crate) fn new(
+        epoch: u64,
+        next_lsn: u64,
+        prev_sha: Option<[u8; 32]>,
+        max_segment_bytes: u64,
+    ) -> Self {
         Self {
             state: parking_lot::Mutex::new(TapState {
+                max_segment_bytes: max_segment_bytes.max(1),
                 wal_generation: 0,
                 wal_offset: 0,
                 wal_format_version: 0,
@@ -191,6 +198,11 @@ impl WalArchiveTap {
             pending.frames += 1;
             state.captured_frames_total += 1;
             state.captured_bytes_total += frame.len() as u64;
+            // Bound segment size (and memory) even when one capture spans a
+            // large WAL range, such as a checkpoint after a bulk load.
+            if state.pending.payload.len() as u64 >= state.max_segment_bytes {
+                Self::seal_locked(state)?;
+            }
         }
         state.wal_offset = start + complete as u64;
         Ok(())
@@ -275,10 +287,12 @@ impl WalArchiveTap {
         })
     }
 
-    /// Run `upload` on the oldest sealed segment; drop it on success.
-    /// Returns `Ok(None)` when nothing is sealed.
-    pub(crate) fn upload_front<E>(
+    /// Run `upload` on the oldest sealed segment if it ends below
+    /// `limit_lsn`; drop it on success. Returns `Ok(None)` when nothing is
+    /// sealed or the oldest segment must wait.
+    pub(crate) fn upload_front_below<E>(
         &self,
+        limit_lsn: u64,
         upload: impl FnOnce(&SealedWalSegment) -> Result<(), E>,
     ) -> Result<Option<(u64, u64, u64)>, E> {
         // Uploads run without the state lock so capture (and therefore the
@@ -286,6 +300,13 @@ impl WalArchiveTap {
         // object storage. Only the archiver pops, so the front is stable.
         let front = {
             let mut state = self.state.lock();
+            if state
+                .sealed
+                .front()
+                .is_some_and(|segment| segment.last_lsn >= limit_lsn)
+            {
+                return Ok(None);
+            }
             match state.sealed.pop_front() {
                 Some(segment) => {
                     state.in_flight = Some((segment.oldest_captured_at, segment.bytes));

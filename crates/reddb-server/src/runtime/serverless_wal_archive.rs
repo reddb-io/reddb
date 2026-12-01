@@ -44,17 +44,21 @@ const DEFAULT_PAUSE_ON_LAG_SECS: u64 = 30;
 const DEFAULT_GENERATION_WAL_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_GENERATION_INTERVAL_SECS: u64 = 6 * 60 * 60;
 const SHUTDOWN_FLUSH_ATTEMPTS: u32 = 20;
+/// Each boot adds a claim to `HEAD.json`; sleep publishes a generation once
+/// this many accumulate so the head stays small.
+const MAX_CLAIMS_WITHOUT_GENERATION: usize = 8;
 
 /// Whether lease-fenced paged stores use the generation + WAL archive
-/// protocol. `RED_SERVERLESS_WAL_ARCHIVE=false` keeps the single-file
-/// snapshot protocol.
+/// protocol. Opt-in (`RED_SERVERLESS_WAL_ARCHIVE=true`): the first boot
+/// rewrites `HEAD.json` to format 2, which older binaries refuse, so the
+/// switch is one-way and must be chosen explicitly.
 pub fn archive_enabled() -> bool {
-    !std::env::var("RED_SERVERLESS_WAL_ARCHIVE")
+    std::env::var("RED_SERVERLESS_WAL_ARCHIVE")
         .ok()
         .map(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
+                "1" | "true" | "yes" | "on"
             )
         })
         .unwrap_or(false)
@@ -229,7 +233,10 @@ pub fn restore_generation(
         .append(true)
         .open(&wal_path)
         .map_err(|err| err.to_string())?;
-    let mut expected = generation.wal_lsn + 1;
+    let mut expected = generation
+        .wal_lsn
+        .checked_add(1)
+        .ok_or("generation stream LSN overflows")?;
     let mut prev = manifest.wal_prev_sha256;
     let mut segments_replayed = 0u64;
     let mut frames_replayed = 0u64;
@@ -403,8 +410,13 @@ pub struct ServerlessWalArchive {
     /// without that write would mix states the writer never had.
     out_of_wal_writes: AtomicU64,
     out_of_wal_covered: AtomicU64,
+    /// `(write number, first stream LSN that may depend on it)` for every
+    /// out-of-WAL write not yet covered by a generation. Segments that end
+    /// below the oldest entry's LSN keep uploading.
+    out_of_wal_holds: Mutex<std::collections::VecDeque<(u64, u64)>>,
     over_bound: AtomicBool,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    generation_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl ServerlessWalArchive {
@@ -451,8 +463,10 @@ impl ServerlessWalArchive {
             last_generation_at: Mutex::new(Instant::now()),
             out_of_wal_writes: AtomicU64::new(0),
             out_of_wal_covered: AtomicU64::new(0),
+            out_of_wal_holds: Mutex::new(std::collections::VecDeque::new()),
             over_bound: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
+            generation_thread: Mutex::new(None),
         }
     }
 
@@ -471,8 +485,37 @@ impl ServerlessWalArchive {
     /// Record a durable write that bypassed the commit WAL and ask for a
     /// generation that captures it.
     pub fn note_out_of_wal_write(&self) {
-        self.out_of_wal_writes.fetch_add(1, Ordering::AcqRel);
+        // Every frame captured before this point committed before the write;
+        // frames numbered from here on may depend on it.
+        self.hold_from(self.tap.status().next_lsn);
         self.request_generation();
+    }
+
+    fn hold_from(&self, first_dependent_lsn: u64) {
+        let mut holds = self.out_of_wal_holds.lock().expect("poisoned holds");
+        let write = self.out_of_wal_writes.fetch_add(1, Ordering::AcqRel) + 1;
+        holds.push_back((write, first_dependent_lsn));
+    }
+
+    /// Segments must end below this stream LSN to upload now.
+    fn upload_floor(&self) -> u64 {
+        self.out_of_wal_holds
+            .lock()
+            .expect("poisoned holds")
+            .front()
+            .map_or(u64::MAX, |(_, lsn)| *lsn)
+    }
+
+    fn release_holds_through(&self, covered_write: u64) {
+        self.out_of_wal_covered
+            .fetch_max(covered_write, Ordering::AcqRel);
+        let mut holds = self.out_of_wal_holds.lock().expect("poisoned holds");
+        while holds
+            .front()
+            .is_some_and(|(write, _)| *write <= covered_write)
+        {
+            holds.pop_front();
+        }
     }
 
     fn out_of_wal_pending(&self) -> bool {
@@ -512,6 +555,7 @@ impl ServerlessWalArchive {
         &self,
         runtime: &RedDBRuntime,
         sequence: u64,
+        cancellable: bool,
     ) -> RedDBResult<(GenerationPointer, u64)> {
         let staged = runtime.stage_serverless_generation()?;
         let nonce = format!(
@@ -532,6 +576,13 @@ impl ServerlessWalArchive {
         let mut data_key = None;
         let mut total = 0u64;
         for file in &staged.files {
+            // A background generation yields to shutdown between files so
+            // the final WAL flush never waits for a whole store upload.
+            if cancellable && self.stop.load(Ordering::Acquire) {
+                return Err(RedDBError::Internal(
+                    "generation upload cancelled by shutdown".into(),
+                ));
+            }
             let key = format!("{prefix}files/{}", file.relative_path);
             let size = std::fs::metadata(&file.path)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?
@@ -590,6 +641,14 @@ impl ServerlessWalArchive {
     /// Capture, upload, and make a generation current. Writers keep
     /// committing while the files upload; the head CAS fences a successor.
     pub(crate) fn publish_generation(&self, runtime: &RedDBRuntime) -> RedDBResult<()> {
+        self.publish_generation_inner(runtime, false)
+    }
+
+    fn publish_generation_inner(
+        &self,
+        runtime: &RedDBRuntime,
+        cancellable: bool,
+    ) -> RedDBResult<()> {
         let _serial = self
             .generation_lock
             .lock()
@@ -613,11 +672,12 @@ impl ServerlessWalArchive {
                 .store()
                 .restart_wal_archive_after_discontinuity()
                 .map_err(|err| RedDBError::Internal(format!("restart WAL archive: {err}")))?;
-            self.out_of_wal_writes.fetch_add(1, Ordering::AcqRel);
+            // Segments sealed before the restart end below the skipped LSN.
+            self.hold_from(self.tap.status().next_lsn.saturating_sub(1));
         }
         // Out-of-WAL writes that completed before staging are in its copy.
         let out_of_wal_at_stage = self.out_of_wal_writes.load(Ordering::Acquire);
-        let result = self.stage_and_upload_generation(runtime, sequence);
+        let result = self.stage_and_upload_generation(runtime, sequence, cancellable);
         let (pointer, bytes) = match result {
             Ok(value) => value,
             Err(err) => {
@@ -640,8 +700,7 @@ impl ServerlessWalArchive {
             .fetch_add(1, Ordering::Relaxed);
         match self.publication.publish_generation(&lease, &pointer) {
             Ok(previous) => {
-                self.out_of_wal_covered
-                    .fetch_max(out_of_wal_at_stage, Ordering::AcqRel);
+                self.release_holds_through(out_of_wal_at_stage);
                 self.metrics
                     .generations_published_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -675,7 +734,7 @@ impl ServerlessWalArchive {
                     manifest = %pointer.manifest_key,
                     "serverless generation published"
                 );
-                self.collect_garbage(&previous, &pointer);
+                self.collect_garbage(&previous, lifecycle);
                 Ok(())
             }
             Err(SnapshotPublicationError::Fenced(message)) => {
@@ -698,54 +757,45 @@ impl ServerlessWalArchive {
 
     /// Delete generations older than the one just superseded and the WAL
     /// segments that only those older generations needed. The superseded
-    /// generation stays as a fallback. Best effort.
+    /// generation stays as a fallback. Only strictly older objects are ever
+    /// deleted, and only while this writer still holds the lease: a writer
+    /// that stalled past its TTL must not delete a successor's generation.
+    /// Best effort.
     fn collect_garbage(
         &self,
         previous: &reddb_file::ServerlessSnapshotHead,
-        current: &GenerationPointer,
+        lease: &LeaseLifecycle,
     ) {
         let Some(previous_generation) = &previous.generation else {
             return;
         };
-        // Compare generation ids, not raw keys: a backend may list keys in a
-        // different form than it accepts them (the filesystem backend lists
-        // absolute paths below its root).
-        let keep = [
-            generation_id_of(&current.manifest_key),
-            generation_id_of(&previous_generation.manifest_key),
-        ];
-        if keep.iter().any(Option::is_none) {
+        let Some(previous_id) = generation_id_of(&previous_generation.manifest_key)
+            .as_deref()
+            .and_then(parse_generation_id)
+        else {
             return;
-        }
+        };
         let root = reddb_file::serverless_generations_root(&self.database_key);
-        match self.backend.list(&root) {
-            Ok(keys) => {
-                for key in keys {
-                    let Some(id) = generation_id_of(&key) else {
-                        continue;
-                    };
-                    if keep.iter().any(|kept| kept.as_deref() == Some(id.as_str())) {
-                        continue;
-                    }
-                    let _ = self.backend.delete(&key);
-                }
+        let generations = match self.backend.list(&root) {
+            Ok(keys) => generation_gc_victims(keys, previous_id),
+            Err(err) => {
+                tracing::debug!(error = %err, "generation GC listing failed");
+                Vec::new()
             }
-            Err(err) => tracing::debug!(error = %err, "generation GC listing failed"),
-        }
+        };
         let wal_root = reddb_file::serverless_wal_prefix(&self.database_key);
-        match self.backend.list(&wal_root) {
-            Ok(keys) => {
-                for key in keys {
-                    let Some((_, _, last)) = reddb_file::parse_serverless_wal_segment_key(&key)
-                    else {
-                        continue;
-                    };
-                    if last <= previous_generation.wal_lsn {
-                        let _ = self.backend.delete(&key);
-                    }
-                }
+        let segments = match self.backend.list(&wal_root) {
+            Ok(keys) => segment_gc_victims(keys, previous_generation.wal_lsn),
+            Err(err) => {
+                tracing::debug!(error = %err, "WAL segment GC listing failed");
+                Vec::new()
             }
-            Err(err) => tracing::debug!(error = %err, "WAL segment GC listing failed"),
+        };
+        for key in generations.into_iter().chain(segments) {
+            if !lease.is_held() {
+                return;
+            }
+            let _ = self.backend.delete(&key);
         }
     }
 
@@ -814,11 +864,11 @@ impl ServerlessWalArchive {
             result = Err(format!("seal: {err}"));
         }
         let lease_held = self.lease.get().is_some_and(|lease| lease.is_held());
-        if lease_held && !self.out_of_wal_pending() {
+        if lease_held {
             loop {
                 match self
                     .tap
-                    .upload_front(|segment| self.upload_segment(segment))
+                    .upload_front_below(self.upload_floor(), |segment| self.upload_segment(segment))
                 {
                     Ok(Some((_, last, bytes))) => {
                         self.metrics
@@ -845,7 +895,6 @@ impl ServerlessWalArchive {
                 }
             }
         }
-        self.account_lag(runtime);
         result
     }
 
@@ -919,12 +968,34 @@ impl ServerlessWalArchive {
         {
             threads.push(handle);
         }
+        // Lag is evaluated on its own ticker so the pause engages even
+        // while an upload hangs inside the archiver thread.
         let archive = Arc::clone(self);
+        let lag_runtime = runtime.clone();
         if let Ok(handle) = std::thread::Builder::new()
-            .name("red-generation".into())
-            .spawn(move || archive.run_generations(runtime))
+            .name("red-wal-archive-lag".into())
+            .spawn(move || archive.run_lag_monitor(lag_runtime))
         {
             threads.push(handle);
+        }
+        let archive = Arc::clone(self);
+        let handle = std::thread::Builder::new()
+            .name("red-generation".into())
+            .spawn(move || archive.run_generations(runtime))
+            .ok();
+        *self
+            .generation_thread
+            .lock()
+            .expect("poisoned generation thread") = handle;
+    }
+
+    fn run_lag_monitor(&self, runtime: RedDBRuntime) {
+        let tick = self.tick();
+        while !self.stop.load(Ordering::Acquire)
+            && runtime.lifecycle().phase() != crate::runtime::lifecycle::Phase::Stopped
+        {
+            self.account_lag(&runtime);
+            std::thread::sleep(tick);
         }
     }
 
@@ -974,7 +1045,10 @@ impl ServerlessWalArchive {
             {
                 continue;
             }
-            if let Err(err) = self.publish_generation(&runtime) {
+            if let Err(err) = self.publish_generation_inner(&runtime, true) {
+                if self.stop.load(Ordering::Acquire) {
+                    return;
+                }
                 tracing::warn!(
                     target: "reddb::serverless::archive",
                     error = %err,
@@ -990,7 +1064,9 @@ impl ServerlessWalArchive {
         }
     }
 
-    fn stop_threads(&self) {
+    /// Stop the archiver and lag threads. The generation thread is only
+    /// signalled; it cancels between files and is joined after the flush.
+    fn stop_archiver_threads(&self) {
         self.stop.store(true, Ordering::Release);
         self.generation_request.1.notify_all();
         let threads = std::mem::take(&mut *self.threads.lock().expect("poisoned archive threads"));
@@ -999,35 +1075,98 @@ impl ServerlessWalArchive {
         }
     }
 
+    fn join_generation_thread(&self) {
+        let handle = self
+            .generation_thread
+            .lock()
+            .expect("poisoned generation thread")
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
     /// Graceful sleep/move: stop the background loops, seal and upload every
     /// captured frame, and verify the archive reached the captured end. Only
-    /// then may the caller release the lease.
-    pub(crate) fn flush_for_shutdown(&self, runtime: &RedDBRuntime) -> RedDBResult<u64> {
-        self.stop_threads();
+    /// then may the caller release the lease. A final generation is needed
+    /// only when the flush failed, an out-of-WAL write is still uncovered, or
+    /// the head has accumulated many writer claims since the last generation.
+    pub(crate) fn flush_for_shutdown(&self, runtime: &RedDBRuntime) -> ShutdownFlush {
+        self.stop_archiver_threads();
         let mut last_error = None;
         if let Err(err) = self.publish_if_out_of_wal_pending(runtime) {
             last_error = Some(err.to_string());
         }
+        let mut archived = None;
         for attempt in 0..SHUTDOWN_FLUSH_ATTEMPTS {
-            match self.archive_tick(runtime, true) {
-                Ok(()) => {}
-                Err(err) => last_error = Some(err),
+            if let Err(err) = self.archive_tick(runtime, true) {
+                last_error = Some(err);
             }
             let tap = self.tap.status();
-            let archived = self.metrics.last_archived_lsn.load(Ordering::Acquire);
+            let last = self.metrics.last_archived_lsn.load(Ordering::Acquire);
             if tap.pending_frames == 0
                 && tap.sealed_segments == 0
-                && archived >= tap.next_lsn.saturating_sub(1)
+                && last >= tap.next_lsn.saturating_sub(1)
             {
-                return Ok(archived);
+                archived = Some(last);
+                break;
             }
             std::thread::sleep(Duration::from_millis(100 * u64::from(attempt.min(10) + 1)));
         }
-        Err(RedDBError::Internal(format!(
-            "WAL archive could not be flushed before shutdown: {}",
-            last_error.unwrap_or_else(|| "unarchived frames remain".into())
-        )))
+        self.join_generation_thread();
+        let claims = self
+            .publication
+            .observed_head()
+            .and_then(|head| head.generation)
+            .map_or(0, |generation| generation.wal_epochs.len());
+        ShutdownFlush {
+            archived_lsn: archived,
+            error: archived
+                .is_none()
+                .then(|| last_error.unwrap_or_else(|| "unarchived frames remain".into())),
+            generation_needed: archived.is_none()
+                || self.out_of_wal_pending()
+                || claims > MAX_CLAIMS_WITHOUT_GENERATION,
+        }
     }
+}
+
+/// Outcome of the shutdown flush.
+#[derive(Debug)]
+pub(crate) struct ShutdownFlush {
+    pub archived_lsn: Option<u64>,
+    pub error: Option<String>,
+    pub generation_needed: bool,
+}
+
+/// Generation ids `<epoch>/<sequence>-<nonce>` strictly older than
+/// `previous`. Newer ids (a successor's) and the previous one are kept.
+fn generation_gc_victims(keys: Vec<String>, previous: (u64, u64)) -> Vec<String> {
+    keys.into_iter()
+        .filter(|key| {
+            generation_id_of(key)
+                .as_deref()
+                .and_then(parse_generation_id)
+                .is_some_and(|id| id < previous)
+        })
+        .collect()
+}
+
+/// Segments that end at or below the superseded generation's stream LSN.
+fn segment_gc_victims(keys: Vec<String>, previous_wal_lsn: u64) -> Vec<String> {
+    keys.into_iter()
+        .filter(|key| {
+            reddb_file::parse_serverless_wal_segment_key(key)
+                .is_some_and(|(_, _, last)| last <= previous_wal_lsn)
+        })
+        .collect()
+}
+
+/// `(epoch, sequence)` of a generation id.
+fn parse_generation_id(id: &str) -> Option<(u64, u64)> {
+    let (epoch, rest) = id.split_once('/')?;
+    let (sequence, _nonce) = rest.split_once('-')?;
+    Some((epoch.parse().ok()?, sequence.parse().ok()?))
 }
 
 /// `<epoch>/<sequence>-<nonce>` of a generation object key.
@@ -1454,6 +1593,39 @@ mod tests {
         let bytes = std::fs::read(stream.data_path.with_file_name("data.rdb-uwal")).unwrap();
         assert!(bytes.starts_with(&fixture.wal_header));
         String::from_utf8(bytes[fixture.wal_header.len()..].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn garbage_collection_never_deletes_newer_generations() {
+        let key = |epoch: u64, sequence: u64, file: &str| {
+            format!(
+                "db/main.rdb.serverless/generations/{epoch:020}/{sequence:020}-n{sequence}/{file}"
+            )
+        };
+        let keys = vec![
+            key(1, 2, "MANIFEST.json"),
+            key(1, 2, "files/data.rdb"),
+            key(1, 5, "MANIFEST.json"),  // previous: kept
+            key(1, 7, "MANIFEST.json"),  // this writer's current: kept
+            key(9, 10, "MANIFEST.json"), // a successor's current: kept
+            key(9, 10, "files/data.rdb"),
+            "db/main.rdb.serverless/generations/garbage".to_string(),
+        ];
+        let victims = generation_gc_victims(keys, (1, 5));
+        assert_eq!(
+            victims,
+            vec![key(1, 2, "MANIFEST.json"), key(1, 2, "files/data.rdb")]
+        );
+
+        let segment = |first: u64, last: u64| {
+            reddb_file::serverless_wal_segment_key("db/main.rdb", 1, first, last)
+        };
+        let victims = segment_gc_victims(vec![segment(1, 4), segment(5, 9), segment(10, 12)], 9);
+        assert_eq!(victims, vec![segment(1, 4), segment(5, 9)]);
+        assert_eq!(
+            parse_generation_id("00000000000000000003/00000000000000000011-ab"),
+            Some((3, 11))
+        );
     }
 
     #[test]

@@ -85,10 +85,6 @@ pub fn prepare_lease_loop_if_required(
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "leases/".to_string());
-    verify_conditional_writes(
-        backend.as_ref(),
-        &format!("{prefix}{database_key}.cas-probe"),
-    )?;
     // A primary/replica or cluster lease fences ownership of its local store.
     // Only snapshot-backed profiles may replace that store from a remote head.
     let snapshot_publication = match options.storage_profile.deploy_profile {
@@ -102,6 +98,12 @@ pub fn prepare_lease_loop_if_required(
             None
         }
     };
+    if snapshot_publication.is_some() {
+        verify_conditional_writes(
+            backend.as_ref(),
+            &format!("{prefix}{database_key}.cas-probe"),
+        )?;
+    }
     options.remote_bootstrap_key = snapshot_publication
         .as_ref()
         .map(|publication| publication.observe_for_boot())
@@ -281,7 +283,13 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
         .as_ref()
         .map(|restored| (restored.last_lsn + 1, restored.last_sha256))
         .unwrap_or((1, None));
-    let tap = Arc::new(WalArchiveTap::new(epoch, start_lsn, prev_sha));
+    let config = ServerlessArchiveConfig::from_env();
+    let tap = Arc::new(WalArchiveTap::new(
+        epoch,
+        start_lsn,
+        prev_sha,
+        config.max_segment_bytes,
+    ));
     runtime
         .db()
         .store()
@@ -292,19 +300,55 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
         Arc::clone(&publication),
         tap,
         epoch,
-        ServerlessArchiveConfig::from_env(),
+        config,
         plan.restored.as_ref(),
     ));
     // A head without a generation (first boot, or a single-file head being
     // migrated) gets one before the claim. It is uploaded before the lease
     // is taken so no object-store transfer runs under the lease lock.
     let initial = if plan.restored.is_none() {
-        Some(archive.stage_and_upload_generation(runtime, epoch)?.0)
+        Some(
+            archive
+                .stage_and_upload_generation(runtime, epoch, false)?
+                .0,
+        )
     } else {
         None
     };
+    // The restore listed the previous writer's segments before this node
+    // held the lease. A writer that flushed more WAL and then released the
+    // lease (graceful sleep whose final generation failed) would have those
+    // segments ignored forever once this claim starts the stream at
+    // `start_lsn`. Re-list under the lease and refuse to claim over them;
+    // the next boot restores them.
+    let previous_epoch = plan
+        .restored
+        .as_ref()
+        .and_then(|_| publication.observed_head())
+        .and_then(|head| head.generation)
+        .and_then(|generation| generation.wal_epochs.last().map(|claim| claim.epoch));
+    let claim_backend = Arc::clone(&plan.backend);
+    let claim_database = plan.database_key.clone();
     let claim_publication = Arc::clone(&publication);
     let claim: ClaimHook = Arc::new(move |lease| {
+        if let Some(epoch) = previous_epoch {
+            let prefix = reddb_file::serverless_wal_epoch_prefix(&claim_database, epoch);
+            let late = claim_backend
+                .list(&prefix)
+                .map_err(|err| format!("re-list {prefix} before claiming: {err}"))?
+                .into_iter()
+                .filter_map(|key| reddb_file::parse_serverless_wal_segment_key(&key))
+                .filter(|(segment_epoch, _, last)| *segment_epoch == epoch && *last >= start_lsn)
+                .map(|(_, _, last)| last)
+                .max();
+            if let Some(last) = late {
+                return Err(format!(
+                    "the previous writer archived WAL through stream LSN {last} after this boot \
+                     restored through {}; restart to restore it",
+                    start_lsn.saturating_sub(1)
+                ));
+            }
+        }
         claim_publication
             .claim_generation_stream(lease, start_lsn, initial.as_ref())
             .map(|_| ())
@@ -382,6 +426,26 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
 /// S3-compatible API does) lets every writer win and cannot fence a lease,
 /// so startup fails instead of running unfenced.
 pub fn verify_conditional_writes(
+    backend: &dyn crate::storage::backend::AtomicRemoteBackend,
+    probe_key: &str,
+) -> RedDBResult<()> {
+    // Transport hiccups are retried; a backend that accepts a stale
+    // precondition fails at once. The sentinel is removed either way.
+    let mut result = probe_conditional_writes(backend, probe_key);
+    for attempt in 1..=2u64 {
+        match &result {
+            Err(RedDBError::Internal(_)) => {
+                std::thread::sleep(std::time::Duration::from_millis(250 * attempt));
+                result = probe_conditional_writes(backend, probe_key);
+            }
+            _ => break,
+        }
+    }
+    let _ = backend.delete(probe_key);
+    result
+}
+
+fn probe_conditional_writes(
     backend: &dyn crate::storage::backend::AtomicRemoteBackend,
     probe_key: &str,
 ) -> RedDBResult<()> {
