@@ -22,9 +22,15 @@ impl<'a> Parser<'a> {
         // `__subq_<alias>` so code that still reads `table.as_str()`
         // errors loudly instead of silently mis-resolving.
         let mut table_query = if self.check(&Token::LParen) {
-            self.advance()?; // consume `(`
-                             // Only SELECT is allowed in a FROM subquery — reject
-                             // `FROM (MATCH … RETURN)` and other non-SELECT shapes.
+            self.advance()?;
+            if self.check(&Token::Vector) {
+                let QueryExpr::Vector(mut vector) = self.parse_vector_query()? else {
+                    unreachable!("VECTOR SEARCH parser returns a vector query");
+                };
+                self.expect(Token::RParen)?;
+                vector.alias = self.parse_join_rhs_alias()?;
+                return self.parse_join_query(QueryExpr::Vector(vector));
+            }
             if !self.check(&Token::Select) {
                 return Err(ParseError::new(
                     "subquery in FROM must start with SELECT".to_string(),

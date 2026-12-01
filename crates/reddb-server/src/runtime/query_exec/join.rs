@@ -971,6 +971,13 @@ pub(crate) fn execute_runtime_canonical_join_base(
     let synthetic_left_query;
     let left_query = match query.left.as_ref() {
         QueryExpr::Table(table) => table,
+        QueryExpr::Vector(vector) => {
+            synthetic_left_query = TableQuery {
+                alias: vector.alias.clone(),
+                ..TableQuery::new("vector")
+            };
+            &synthetic_left_query
+        }
         QueryExpr::Join(_) => {
             synthetic_left_query = TableQuery::new("");
             &synthetic_left_query
@@ -1119,6 +1126,7 @@ pub(crate) fn runtime_join_table_context(
             Some(table.table.as_str()),
             Some(table.alias.as_deref().unwrap_or(table.table.as_str())),
         ),
+        QueryExpr::Vector(vector) => (Some("vector"), vector.alias.as_deref().or(Some("vector"))),
         _ => (None, None),
     };
     let (right_table_name, right_table_alias) = match query.right.as_ref() {
