@@ -11,6 +11,7 @@ use super::impl_dml_update_analysis::*;
 use super::*;
 use crate::application::entity::AppliedEntityMutation;
 use crate::application::ports::entity_row_fields_snapshot;
+use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
 
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
@@ -304,12 +305,14 @@ impl RedDBRuntime {
         &self,
         applied: &[AppliedEntityMutation],
     ) -> RedDBResult<()> {
-        // One item cannot amortize a WAL append. Transactions and event-enabled
-        // statements already own their capture. Otherwise publish this bounded
-        // chunk with one durable WAL append,
-        // instead of synchronizing each old/new row-version pair separately.
-        // The wrapper also appends completed writes if a later item fails.
-        if applied.len() <= 1 || UnifiedStore::deferred_store_wal_capture_active() {
+        // A single update can share a WAL append with other callers. A
+        // multi-row chunk uses the statement's own capture, preserving writes
+        // completed before a later item fails.
+        if let [item] = applied {
+            if !self.try_publish_grouped_update(item)? {
+                self.persist_applied_entity_mutations(applied)?;
+            }
+        } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
             self.persist_applied_entity_mutations(applied)?;
         } else {
             self.with_deferred_store_wal_for_dml_chunk(|| {
@@ -324,6 +327,66 @@ impl RedDBRuntime {
             );
         }
         Ok(())
+    }
+
+    fn try_publish_grouped_update(&self, item: &AppliedEntityMutation) -> RedDBResult<bool> {
+        let (Some(previous), Some(update)) = (&item.replaced_entity, &item.autocommit_update)
+        else {
+            return Ok(false);
+        };
+        let store = self.db().store();
+        if !store.can_group_row_updates()
+            || previous.branch_version().is_some()
+            || item.entity.branch_version().is_some()
+            || !self
+                .db()
+                .collection_contract_arc(&item.collection)
+                .is_some_and(|contract| {
+                    contract.declared_model == crate::catalog::CollectionModel::Table
+                })
+        {
+            return Ok(false);
+        }
+        let runtime = self.clone();
+        let commit = Arc::clone(update);
+        let publication = VersionedRowPublication {
+            collection: item.collection.clone(),
+            previous: previous.clone(),
+            replacement: item.entity.clone(),
+            previous_xmax: item.replaced_entity_previous_xmax,
+            metadata: if item.persist_metadata {
+                item.metadata.clone()
+            } else {
+                None
+            },
+            on_durable: Box::new(move || commit.commit()),
+        };
+        store
+            .prepare_and_publish_rows(move |_, _| {
+                // Changing the collection's VCS mode while it was queued must
+                // not publish an unstamped version under the checkpoint fence.
+                if runtime
+                    .vcs_is_versioned(&publication.collection)
+                    .map_err(|error| {
+                        crate::storage::unified::StoreError::Io(std::io::Error::other(
+                            error.to_string(),
+                        ))
+                    })?
+                {
+                    return Err(crate::storage::unified::StoreError::Io(
+                        std::io::Error::other("branch changed during update; retry the statement"),
+                    ));
+                }
+                Ok((
+                    RowPublication {
+                        versioned_update: Some(publication),
+                        ..RowPublication::default()
+                    },
+                    (),
+                ))
+            })
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        Ok(true)
     }
 
     fn refresh_update_secondary_indexes(&self, applied: &AppliedEntityMutation) -> RedDBResult<()> {
