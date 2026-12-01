@@ -112,20 +112,25 @@ def server(binary, directory, name, log_filter="warn"):
             process.wait(timeout=30)
 
 
-def seed(client, documents, body_bytes, keys, key_type):
+def seed(client, documents, body_bytes, keys, key_type, matches_per_key=2):
     sql_type = "TEXT" if key_type == "text" else "INTEGER"
     query(client, f"CREATE TABLE join_owners (id {sql_type} PRIMARY KEY)")
     query(client, "INSERT INTO join_owners (id) VALUES " + ",".join(f"({literal(k)})" for k in keys))
     query(client, "CREATE DOCUMENT join_documents")
     rng = random.Random(3067)
     expected = []
+    match_stride = 2 * (documents // 16)
     for start in range(0, documents, 64):
         batch = []
         for seq in range(start, min(start + 64, documents)):
             owner = owner_key(seq // 2, key_type)
+            # Keep seq=2 unmatched for the post-checkpoint update scenario.
+            key_index, offset = divmod(seq, match_stride)
+            if key_index < len(keys) - 1 and 3 <= offset <= matches_per_key:
+                owner = keys[key_index]
             body = base64.b64encode(rng.randbytes((body_bytes * 3 + 3) // 4))
             doc = {"seq": seq, "body": body[:body_bytes].decode("ascii")}
-            # Real join matches come in pairs. Include both NULL and missing keys.
+            # Nonmatches include both NULL and missing keys.
             if seq % 2 == 0 or owner in keys:
                 doc["owner"] = owner
             elif seq % 4 == 1:
@@ -181,12 +186,15 @@ def main():
     parser.add_argument("--documents", type=int, default=16000)
     parser.add_argument("--body-bytes", type=int, default=3072)
     parser.add_argument("--key-type", choices=("integer", "text"), default="integer")
+    parser.add_argument("--matches-per-key", type=int, default=2,
+                        help="Documents matching each of the eight populated probe keys")
     parser.add_argument("--fixture-only", action="store_true",
                         help="Create a checkpointed fixture for the paired benchmark")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--warm-queries", type=int, default=8)
     args = parser.parse_args()
     if not (64 <= args.documents <= 100000 and 0 < args.body_bytes <= 4096
+            and 2 <= args.matches_per_key < 2 * (args.documents // 16)
             and 1 <= args.rounds <= 30 and 0 <= args.warm_queries <= 30):
         parser.error("invalid bounded workload")
 
@@ -208,6 +216,7 @@ def main():
         "documents": args.documents,
         "body_bytes_per_document": args.body_bytes,
         "key_type": args.key_type,
+        "matches_per_key": args.matches_per_key,
         "owner_ids": keys,
         "queries": statements,
         "samples": [],
@@ -215,7 +224,8 @@ def main():
     }
     try:
         with server(binary, directory, "fixture") as (client, _):
-            expected = seed(client, args.documents, args.body_bytes, keys, args.key_type)
+            expected = seed(client, args.documents, args.body_bytes, keys, args.key_type,
+                            args.matches_per_key)
         report["expected_rows"] = expected
         if args.fixture_only:
             report["complete"] = True
