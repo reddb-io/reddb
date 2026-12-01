@@ -656,8 +656,10 @@ impl AtomicRemoteBackend for S3Backend {
             .arg(Self::null_device())
             .arg("-w")
             .arg("HTTPSTATUS:%{http_code}")
-            .arg("-X")
-            .arg("HEAD");
+            // `-I`, not `-X HEAD`: with `-X HEAD` curl still waits for the
+            // `Content-Length` body a HEAD response never sends, and blocks
+            // until the server drops the connection (minutes on R2).
+            .arg("-I");
         for (k, v) in &headers {
             cmd.arg("-H").arg(format!("{k}: {v}"));
         }
@@ -710,6 +712,8 @@ impl AtomicRemoteBackend for S3Backend {
 
         let mut cmd = std::process::Command::new("curl");
         cmd.arg("-sS")
+            .arg("-D")
+            .arg("-")
             .arg("-o")
             .arg(Self::null_device())
             .arg("-w")
@@ -730,21 +734,8 @@ impl AtomicRemoteBackend for S3Backend {
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
-        let (code, _) = Self::split_status(&output.stdout);
-        match code {
-            200..=299 => self.object_version(remote_key)?.ok_or_else(|| {
-                BackendError::Internal(format!("s3 object '{}' missing after upload", remote_key))
-            }),
-            404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
-                "s3 conditional PUT {url} returned status {code}"
-            ))),
-            401 | 403 => Err(BackendError::Auth(format!(
-                "s3 conditional PUT {url} returned status {code}"
-            ))),
-            other => Err(BackendError::Transport(format!(
-                "s3 conditional PUT {url} returned status {other}"
-            ))),
-        }
+        let (code, response_headers) = Self::split_status(&output.stdout);
+        Self::conditional_put_version(&url, code, &response_headers)
     }
 
     fn delete_conditional(
@@ -794,6 +785,40 @@ impl AtomicRemoteBackend for S3Backend {
             ))),
             other => Err(BackendError::Transport(format!(
                 "s3 conditional DELETE {url} returned status {other}"
+            ))),
+        }
+    }
+}
+
+impl S3Backend {
+    /// Map a conditional PUT response to the version it installed.
+    ///
+    /// The version must come from this PUT's own response. A follow-up HEAD
+    /// races a successor: if this writer stalls after its PUT commits and a
+    /// successor CASes the object, the HEAD returns the successor's ETag, and
+    /// this writer's next `If-Match` would overwrite the successor. A 2xx
+    /// without an ETag therefore fails closed instead of falling back to HEAD.
+    fn conditional_put_version(
+        url: &str,
+        code: u16,
+        response_headers: &[u8],
+    ) -> Result<BackendObjectVersion, BackendError> {
+        match code {
+            200..=299 => Self::header_value(response_headers, "etag")
+                .map(BackendObjectVersion::new)
+                .ok_or_else(|| {
+                    BackendError::Internal(format!(
+                        "s3 conditional PUT {url} response missing ETag"
+                    ))
+                }),
+            404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
+                "s3 conditional PUT {url} returned status {code}"
+            ))),
+            401 | 403 => Err(BackendError::Auth(format!(
+                "s3 conditional PUT {url} returned status {code}"
+            ))),
+            other => Err(BackendError::Transport(format!(
+                "s3 conditional PUT {url} returned status {other}"
             ))),
         }
     }
@@ -1320,5 +1345,27 @@ mod tests {
             backend.object_url("snapshots/1.snap"),
             "http://minio:9000/bench/snapshots/1.snap"
         );
+    }
+
+    #[test]
+    fn conditional_put_version_comes_from_the_put_response() {
+        let headers = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\
+            ETag: \"put-etag\"\r\nContent-Length: 0\r\n\r\n";
+        let version = S3Backend::conditional_put_version("https://s3/b/k", 200, headers)
+            .expect("2xx with ETag");
+        assert_eq!(version.token, "\"put-etag\"");
+    }
+
+    #[test]
+    fn conditional_put_without_response_etag_fails_closed() {
+        let missing =
+            S3Backend::conditional_put_version("https://s3/b/k", 200, b"HTTP/1.1 200 OK\r\n");
+        assert!(matches!(missing, Err(BackendError::Internal(_))));
+        for code in [404, 409, 412] {
+            let result = S3Backend::conditional_put_version("https://s3/b/k", code, b"");
+            assert!(matches!(result, Err(BackendError::PreconditionFailed(_))));
+        }
+        let denied = S3Backend::conditional_put_version("https://s3/b/k", 403, b"");
+        assert!(matches!(denied, Err(BackendError::Auth(_))));
     }
 }
