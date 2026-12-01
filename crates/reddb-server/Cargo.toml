@@ -145,6 +145,7 @@ zeroize = "1"
 
 [features]
 default = []
+http-tls-pq = ["rustls/aws_lc_rs"]
 backend-s3 = []
 backend-turso = []
 backend-d1 = []

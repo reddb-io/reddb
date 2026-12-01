@@ -187,6 +187,7 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "time"] }
 
 [features]
 default = []
+http-tls-pq = ["reddb-server/http-tls-pq"]
 backend-s3 = ["reddb-server/backend-s3"]
 backend-turso = ["reddb-server/backend-turso"]
 backend-d1 = ["reddb-server/backend-d1"]
