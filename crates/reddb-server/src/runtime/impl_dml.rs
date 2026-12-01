@@ -1985,7 +1985,6 @@ impl RedDBRuntime {
             self,
             &query.table,
         );
-        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
         // Issue #523 — blockchain collections are immutable. Reject before
         // RLS / RETURNING work so the operator sees a clean 409-mapped
         // error instead of a partially-applied mutation surface.
@@ -2094,6 +2093,17 @@ impl RedDBRuntime {
             query
         };
 
+        if !rls_gated && _branch_publication.is_none() {
+            if let Some(lock) = &constraint_lock {
+                if let Some(result) =
+                    self.try_execute_point_update(raw_query, effective_query, lock)?
+                {
+                    return Ok(result);
+                }
+            }
+        }
+        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+
         // RETURNING wraps the inner executor and uses the touched-id
         // list the inner reports so the post-image reflects exactly
         // the rows the UPDATE actually mutated (not whatever a
@@ -2128,6 +2138,120 @@ impl RedDBRuntime {
         }
 
         self.execute_update_inner(raw_query, effective_query)
+    }
+
+    fn try_execute_point_update(
+        &self,
+        raw_query: &str,
+        query: &UpdateQuery,
+        constraint_lock: &crate::application::collection_contract_enforcer::RowConstraintLock,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        if query.target != UpdateTarget::Rows
+            || query.returning.is_some()
+            || query.claim_limit.is_some()
+            || query.limit.is_some()
+            || !query.order_by.is_empty()
+            || self.current_xid().is_some()
+            || self.update_may_emit_events(query)
+            || super::function_budget::stored_function_active()
+            || !self.db().store().can_group_same_table_updates()
+            || !query
+                .assignment_exprs
+                .iter()
+                .all(|(_, expr)| point_update_expr(expr))
+        {
+            return Ok(None);
+        }
+        let Some(filter) = effective_update_filter(query) else {
+            return Ok(None);
+        };
+        let Filter::Compare {
+            field,
+            op: CompareOp::Eq,
+            value: Value::Integer(_) | Value::UnsignedInteger(_),
+        } = &filter
+        else {
+            return Ok(None);
+        };
+        let Some(_point_guard) = constraint_lock.lock_for_point_update() else {
+            return Ok(None);
+        };
+        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
+        let topology_lock = self
+            .index_store_ref()
+            .collection_topology_lock(&query.table);
+        let topology_guard = topology_lock.read();
+        if !self
+            .db()
+            .store()
+            .get_collection(&query.table)
+            .is_some_and(|manager| constraint_lock.protects(&manager.row_update_gate()))
+        {
+            return Ok(None);
+        }
+        let Some(contract) = self.db().collection_contract_arc(&query.table) else {
+            return Ok(None);
+        };
+        if contract.declared_model != crate::catalog::CollectionModel::Table
+            || !contract.table_def.as_ref().is_some_and(|table| {
+                let [key] = table.primary_key.as_slice() else {
+                    return false;
+                };
+                field_ref_matches_update_column(field, &query.table, key)
+                    && table.columns.iter().any(|column| {
+                        column.name == *key
+                            && matches!(
+                                column.data_type,
+                                reddb_types::DataType::Integer
+                                    | reddb_types::DataType::UnsignedInteger
+                            )
+                    })
+            })
+            || self.vcs_is_versioned(&query.table)?
+        {
+            return Ok(None);
+        }
+        let plan = self.compile_update_plan(query)?;
+        if plan.row_touches_unique_columns
+            || plan.touches_unique_index
+            || plan
+                .row_contract_plan
+                .as_ref()
+                .is_some_and(|plan| plan.has_expressions || plan.timestamps_enabled)
+        {
+            return Ok(None);
+        }
+        let manager = self.snapshot_manager();
+        let _snapshot =
+            super::impl_core::CurrentSnapshotGuard::install(super::impl_core::SnapshotContext {
+                snapshot: manager.fresh_read_snapshot(),
+                manager,
+                branch: None,
+                own_xids: Default::default(),
+                requires_index_fallback: false,
+                hidden_writers_only: false,
+                serializable_reader: None,
+            });
+        let target = super::dml_target_scan::DmlTargetScan::with_update_target(
+            self,
+            &query.table,
+            Some(&filter),
+            None,
+            UpdateTarget::Rows,
+        );
+        let Some(id) = target.indexed_point_update_target()? else {
+            return Ok(None);
+        };
+        let ids = self.filter_claim_locked_target_ids(&query.table, vec![id])?;
+        let (result, _) = self.execute_update_inner_tracked_locked(
+            raw_query,
+            query,
+            &plan,
+            &ids,
+            Some(&filter),
+            topology_guard,
+        )?;
+        Ok(Some(result))
     }
 
     /// Back-compat shim: the older entry point ignored touched ids.
@@ -2336,6 +2460,7 @@ impl RedDBRuntime {
                 &compiled_plan,
                 &ids_to_update,
                 effective_filter.as_ref(),
+                topology_lock.read(),
             )?;
             if query.claim_limit.is_some() {
                 self.record_pending_claim_locks_for_touched_ids(&query.table, &result.1);
@@ -2514,13 +2639,10 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         ids_to_update: &[EntityId],
         effective_filter: Option<&Filter>,
+        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
-        let topology_lock = self
-            .index_store_ref()
-            .collection_topology_lock(&query.table);
-        let topology_guard = topology_lock.read();
         let store = self.inner.db.store();
         let mut touched_ids = Vec::new();
         let mut lock_entries = Vec::new();
@@ -3150,6 +3272,16 @@ impl RedDBRuntime {
     }
 }
 
+// Shared admission cannot run expressions that enter another DML statement.
+fn point_update_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal { .. } | Expr::Column { .. } => true,
+        Expr::BinaryOp { lhs, rhs, .. } => point_update_expr(lhs) && point_update_expr(rhs),
+        Expr::UnaryOp { operand, .. } => point_update_expr(operand),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::storage::wal::{WalReader, WalRecord};
@@ -3325,16 +3457,33 @@ mod tests {
         };
         // Candidate discovery has succeeded. Fail only the locked recheck,
         // after the first row's postimage can already have been prepared.
+        let topology = runtime
+            .index_store_ref()
+            .collection_topology_lock(&query.table);
         install(1);
         let error = runtime
-            .execute_update_inner_tracked_locked(sql, &query, &compiled, &ids, filter.as_ref())
+            .execute_update_inner_tracked_locked(
+                sql,
+                &query,
+                &compiled,
+                &ids,
+                filter.as_ref(),
+                topology.read(),
+            )
             .err()
             .expect("locked recheck must propagate its read failure");
         assert!(error.to_string().contains("read memory limit"), "{error}");
         install(4096);
         assert_ids([1, 2]);
         let retried = runtime
-            .execute_update_inner_tracked_locked(sql, &query, &compiled, &ids, filter.as_ref())
+            .execute_update_inner_tracked_locked(
+                sql,
+                &query,
+                &compiled,
+                &ids,
+                filter.as_ref(),
+                topology.read(),
+            )
             .expect("retry locked recheck");
         assert_eq!(retried.0.affected_rows, 2);
         assert_ids([11, 12]);
