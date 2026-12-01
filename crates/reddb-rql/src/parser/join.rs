@@ -180,8 +180,28 @@ impl<'a> Parser<'a> {
         // Parse ON condition
         self.expect(Token::On)?;
         let on = self.parse_graph_join_condition()?;
-        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
+        let (filter, group_by, having, order_by, limit, offset, mut return_items, mut return_) =
             self.parse_join_post_clauses()?;
+        if let QueryExpr::Vector(vector) = &left {
+            let source_alias = vector.alias.as_deref().unwrap_or("vector");
+            for projection in &mut return_ {
+                let Projection::Field(field, _) = projection else {
+                    continue;
+                };
+                if let FieldRef::NodeProperty { alias, property } = field {
+                    if alias == source_alias {
+                        *field = FieldRef::TableColumn {
+                            table: std::mem::take(alias),
+                            column: std::mem::take(property),
+                        };
+                    }
+                }
+            }
+            return_items = return_
+                .iter()
+                .filter_map(projection_to_select_item)
+                .collect();
+        }
         let graph_query = GraphQuery {
             alias,
             pattern,

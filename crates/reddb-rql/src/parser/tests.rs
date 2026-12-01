@@ -1447,6 +1447,16 @@ fn test_parse_vector_search_join_graph() {
     assert_eq!(vector.k, 5);
     assert!(matches!(join.right.as_ref(), QueryExpr::Graph(_)));
     assert_eq!(join.return_items.len(), 2);
+    assert!(matches!(
+        &join.return_[0],
+        Projection::Field(FieldRef::TableColumn { table, column }, _)
+            if table == "sim" && column == "score"
+    ));
+    assert!(matches!(
+        &join.return_[1],
+        Projection::Field(FieldRef::NodeProperty { alias, property }, _)
+            if alias == "n" && property == "name"
+    ));
 }
 
 #[test]
