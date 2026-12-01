@@ -92,6 +92,7 @@ pub const DEFAULT_PORT_WSS: u16 = 443;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionScheme {
     Memory,
+    Temporary,
     File,
     Red,
     Reds,
@@ -114,6 +115,7 @@ pub const SUPPORTED_SCHEMES: &[ConnectionScheme] = &[
     ConnectionScheme::Http,
     ConnectionScheme::Https,
     ConnectionScheme::Memory,
+    ConnectionScheme::Temporary,
     ConnectionScheme::File,
     ConnectionScheme::RedWs,
     ConnectionScheme::RedWss,
@@ -125,6 +127,7 @@ impl ConnectionScheme {
     pub fn from_uri_scheme(scheme: &str) -> Option<Self> {
         match scheme {
             "memory" => Some(Self::Memory),
+            "tmp" => Some(Self::Temporary),
             "file" => Some(Self::File),
             "red" => Some(Self::Red),
             "reds" => Some(Self::Reds),
@@ -143,6 +146,7 @@ impl ConnectionScheme {
     pub fn uri_prefix(self) -> &'static str {
         match self {
             Self::Memory => "memory://",
+            Self::Temporary => "tmp://",
             Self::File => "file://",
             Self::Red => "red://",
             Self::Reds => "reds://",
@@ -160,6 +164,7 @@ impl ConnectionScheme {
     pub fn transport(self) -> &'static str {
         match self {
             Self::Memory => "embedded in-memory engine",
+            Self::Temporary => "embedded temporary file-backed engine",
             Self::File => "embedded file-backed engine",
             Self::Red | Self::Reds => "RedWire TCP",
             Self::RedWs | Self::RedWss | Self::Ws | Self::Wss => "RedWire WebSocket",
@@ -170,7 +175,7 @@ impl ConnectionScheme {
 
     pub fn mode(self) -> &'static str {
         match self {
-            Self::Memory | Self::File => "embedded",
+            Self::Memory | Self::Temporary | Self::File => "embedded",
             Self::Red
             | Self::Reds
             | Self::RedWs
@@ -187,6 +192,7 @@ impl ConnectionScheme {
     pub fn example(self) -> &'static str {
         match self {
             Self::Memory => "memory://",
+            Self::Temporary => "tmp://",
             Self::File => "file:///var/lib/reddb/app.db",
             Self::Red => "red://db.example.com:5050",
             Self::Reds => "reds://db.example.com:5050",
@@ -203,7 +209,8 @@ impl ConnectionScheme {
 
     pub fn notes(self) -> &'static str {
         match self {
-            Self::Memory => "Zero-config ephemeral engine, commonly used by local MCP hosts.",
+            Self::Memory => "Process-local database backed by RAM.",
+            Self::Temporary => "Temporary database file removed on normal close.",
             Self::File => "Embedded durable engine rooted at the URI path.",
             Self::Red => "Principal RedWire transport without TLS.",
             Self::Reds => "Principal RedWire transport with TLS.",
@@ -255,6 +262,8 @@ impl Default for ConnStringLimits {
 pub enum ConnectionTarget {
     /// `memory://` — ephemeral, in-memory backend.
     Memory,
+    /// `tmp://` — ephemeral, file-backed database.
+    Temporary,
     /// `file:///abs/path` — embedded engine on disk.
     File { path: PathBuf },
     /// Single remote endpoint over `grpc://` or `grpcs://`. Stored as a
@@ -421,6 +430,9 @@ pub fn parse_with_limits(
     if uri == "memory://" || uri == "memory:" {
         return Ok(ConnectionTarget::Memory);
     }
+    if uri == "tmp://" || uri == "tmp:" {
+        return Ok(ConnectionTarget::Temporary);
+    }
 
     if let Some(rest) = uri.strip_prefix("file://") {
         if rest.is_empty() {
@@ -539,7 +551,8 @@ pub fn parse_with_limits(
                 base_url: format!("{scheme}://{host}:{port}"),
             })
         }
-        Some(ConnectionScheme::Memory | ConnectionScheme::File) | None => Err(ParseError::new(
+        Some(ConnectionScheme::Memory | ConnectionScheme::Temporary | ConnectionScheme::File)
+        | None => Err(ParseError::new(
             ParseErrorKind::UnsupportedScheme,
             format!("unsupported scheme: {}", parsed.scheme()),
         )),
@@ -595,7 +608,7 @@ fn normalise_scheme(uri: &str) -> String {
 }
 
 fn auth_from_uri_userinfo(uri: &str) -> Result<ConnectionAuth, ParseError> {
-    if uri == "memory://" || uri == "memory:" || uri.starts_with("file://") {
+    if matches!(uri, "memory://" | "memory:" | "tmp://" | "tmp:") || uri.starts_with("file://") {
         return Ok(ConnectionAuth::Anonymous);
     }
     // URL parsers cannot parse multiple independently ported authorities.

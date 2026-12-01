@@ -72,6 +72,9 @@ public class Url private constructor(
             if (uri in EMBEDDED_MEMORY_ALIASES) {
                 return Url(uri, Kind.EMBEDDED_MEMORY)
             }
+            if (uri == "tmp:" || uri == "tmp://") {
+                return Url(uri, Kind.EMBEDDED_FILE, path = "tmp://")
+            }
             if (uri.startsWith("red:///")) {
                 val path = uri.substring("red://".length) // keeps leading '/'
                 return Url(uri, Kind.EMBEDDED_FILE, path = path)

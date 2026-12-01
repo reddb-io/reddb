@@ -334,11 +334,8 @@ impl RedDB {
 
     /// Construct an ephemeral RedDB instance backed by a unique tempfile.
     ///
-    /// There is no longer a true in-memory execution mode — this simply opens
-    /// a persistent database at a temp path so all code paths run through the
-    /// same storage pipeline.
     pub fn new() -> Self {
-        Self::open_with_options(&RedDBOptions::in_memory()).expect("failed to open ephemeral RedDB")
+        Self::open_with_options(&RedDBOptions::temporary()).expect("failed to open ephemeral RedDB")
     }
 
     /// Open or create a RedDB instance with persistence
@@ -348,6 +345,21 @@ impl RedDB {
 
     /// Open using the crate-level runtime options.
     pub fn open_with_options(options: &RedDBOptions) -> Result<Self, Box<dyn std::error::Error>> {
+        if options.mode == StorageMode::InMemory {
+            if options.data_path.is_some()
+                || options.read_only
+                || options.bounded_disk_residency
+                || options.replication.role != ReplicationRole::Standalone
+                || options.remote_backend.is_some()
+                || options.remote_backend_atomic.is_some()
+            {
+                return Err(
+                    "memory-only databases require writable, standalone, pathless options".into(),
+                );
+            }
+            let store = UnifiedStore::with_config(store_config_from_options(options)?);
+            return Self::finish_open(options, store, None, false, None, None);
+        }
         if options.read_only
             && !options
                 .resolved_path(reddb_file::default_database_path())
@@ -738,6 +750,24 @@ impl RedDB {
             )
         };
 
+        Self::finish_open(
+            options,
+            store,
+            path,
+            paged_mode,
+            embedded_writer_lock,
+            replica_bootstrap,
+        )
+    }
+
+    fn finish_open(
+        options: &RedDBOptions,
+        store: UnifiedStore,
+        path: Option<PathBuf>,
+        paged_mode: bool,
+        embedded_writer_lock: Option<reddb_file::EmbeddedRdbWriterLock>,
+        replica_bootstrap: Option<(u64, String)>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.read_only {
             store.require_normalized_red_config_keys()?;
         } else {

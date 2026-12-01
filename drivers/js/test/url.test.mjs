@@ -9,6 +9,15 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { parseUri } from '../src/url.js'
+import { uriToArgs } from '../src/index.js'
+
+test('memory and temporary URIs select distinct embedded modes', () => {
+  assert.deepEqual(uriToArgs('memory://'), ['rpc', '--stdio', '--memory'])
+  for (const uri of ['tmp://', 'tmp:']) {
+    assert.deepEqual(uriToArgs(uri), ['rpc', '--stdio', '--temporary'])
+  }
+  assert.throws(() => uriToArgs('tmp://name'))
+})
 
 test('reds:// with userinfo parses host, port and credentials', () => {
   const p = parseUri('reds://admin:s3cr%40t@db1.org1.db.reddb.io:5050')

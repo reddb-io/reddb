@@ -240,8 +240,13 @@ other `QUERY_ERROR` propagates on the first attempt.
 
 | URI                        | Mode                                 |
 |----------------------------|--------------------------------------|
-| `memory://`                | Ephemeral, in-memory database        |
+| `memory://`                | Private RAM-backed database           |
+| `tmp://`                   | Private temporary `.rdb` removed on normal close |
 | `file:///absolute/path`    | Embedded engine, persisted to disk   |
+
+Use `tmp://` for the temporary-file behavior previously used by `memory://`.
+Set `REDDB_MEMORY_BUDGET` to configure the engine's memory budget, for example `256MiB`.
+The SDK and the native addon or `red` executable must come from the same release.
 
 Remote URIs such as `http://...`, `red://...`, and `grpc://...` are rejected
 with `EMBEDDED_ONLY`. Use `@reddb-io/client` for those transports.

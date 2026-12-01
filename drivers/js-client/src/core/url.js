@@ -193,6 +193,9 @@ export function parseLegacyUrl(uri) {
   if (uri === 'memory://' || uri === 'memory:') {
     return { kind: 'embedded', originalUri: uri }
   }
+  if (uri === 'tmp://' || uri === 'tmp:') {
+    return { kind: 'embedded', path: 'tmp://', originalUri: uri }
+  }
   if (uri.startsWith('file://')) {
     const path = uri.slice('file://'.length)
     if (!path) {

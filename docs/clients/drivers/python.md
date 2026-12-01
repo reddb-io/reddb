@@ -46,7 +46,8 @@ with reddb.connect("memory://") as db:
 
 | URI                     | Backend                    |
 |-------------------------|----------------------------|
-| `memory://`             | Ephemeral in-memory engine |
+| `memory://`             | Ephemeral RAM-backed engine |
+| `tmp://`                | Ephemeral file-backed engine |
 | `file:///absolute/path` | Embedded engine on disk    |
 | `grpc://host:port`      | Remote gRPC server         |
 

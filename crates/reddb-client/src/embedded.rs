@@ -45,14 +45,14 @@ impl EmbeddedClient {
         })
     }
 
-    /// Open an ephemeral, tempfile-backed database. Equivalent to
-    /// `connect("memory://")`.
+    /// Open a RAM-backed database. Equivalent to `connect("memory://")`.
     pub fn in_memory() -> Result<Self> {
-        let runtime = RedDBRuntime::in_memory()
-            .map_err(|e| ClientError::new(ErrorCode::IoError, e.to_string()))?;
-        Ok(Self {
-            runtime: Arc::new(runtime),
-        })
+        Self::open_with_options(RedDBOptions::memory_only())
+    }
+
+    /// Open an ephemeral file-backed database. Equivalent to `connect("tmp://")`.
+    pub fn temporary() -> Result<Self> {
+        Self::open_with_options(RedDBOptions::temporary())
     }
 
     pub fn query(&self, sql: &str) -> Result<QueryResult> {

@@ -277,8 +277,9 @@ function normalizeResult(value) {
 }
 
 function embeddedArgs(parsed) {
+  if (parsed.path === 'tmp://') return ['rpc', '--stdio', '--temporary']
   if (parsed.path) return ['rpc', '--stdio', '--path', parsed.path]
-  return ['rpc', '--stdio']
+  return ['rpc', '--stdio', '--memory']
 }
 
 /**
