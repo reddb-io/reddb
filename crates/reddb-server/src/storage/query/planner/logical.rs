@@ -622,3 +622,62 @@ impl reddb_engine::query::planning::TablePlanningHost for NativeTablePlanningHos
         is_document_projection(self.0, query)
     }
 }
+
+/// The canonical table operators for a read whose rows are a known set of
+/// index candidates (#3074). Execution follows only the operators, which are
+/// the ones [`NativeTablePlanningHost`] yields for the same query; the
+/// catalog-wide access path and statistics, which walk every resident entity,
+/// are not consulted.
+pub(super) fn table_plan_node_over_candidates(
+    db: &RedDB,
+    query: &TableQuery,
+    candidates: usize,
+) -> CanonicalLogicalNode {
+    reddb_engine::query::planning::build_table_plan_with_host(
+        &CandidateTablePlanningHost {
+            db,
+            rows: candidates as f64,
+        },
+        query,
+    )
+}
+
+struct CandidateTablePlanningHost<'a> {
+    db: &'a RedDB,
+    rows: f64,
+}
+impl CandidateTablePlanningHost<'_> {
+    fn estimate(&self) -> CardinalityEstimate {
+        CardinalityEstimate {
+            rows: self.rows,
+            selectivity: 1.0,
+            confidence: 1.0,
+        }
+    }
+}
+impl reddb_engine::query::planning::TablePlanningHost for CandidateTablePlanningHost<'_> {
+    fn access_path(&self, _query: &TableQuery) -> AccessPathDecision {
+        AccessPathDecision {
+            path: "index_seek",
+            index_hint: None,
+            reason: "index candidates name the rows".to_string(),
+            warning: None,
+        }
+    }
+    fn scan_cardinality(
+        &self,
+        _query: &TableQuery,
+        _access: &AccessPathDecision,
+    ) -> CardinalityEstimate {
+        self.estimate()
+    }
+    fn uses_document_path_filter(&self, query: &TableQuery) -> bool {
+        uses_document_path_filter(self.db, query)
+    }
+    fn filter_cardinality(&self, _query: &TableQuery, _document_path: bool) -> CardinalityEstimate {
+        self.estimate()
+    }
+    fn is_document_projection(&self, query: &TableQuery) -> bool {
+        is_document_projection(self.db, query)
+    }
+}

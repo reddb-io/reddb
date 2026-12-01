@@ -10,6 +10,7 @@ mod aggregate;
 mod aggregate_planner;
 mod aggregate_pushdown_dispatch;
 mod cron_occurrences;
+mod expression_residual;
 mod filter_compiled;
 mod helpers;
 mod hybrid;
