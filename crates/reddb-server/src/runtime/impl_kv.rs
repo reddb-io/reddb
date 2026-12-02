@@ -675,54 +675,32 @@ impl<'a> KvAtomicOps<'a> {
         Ok(kv_stored_ttl_ms(&metadata))
     }
 
-    // Reuse the identity selected for the arithmetic while the key lock is held.
-    // Resident tags come from the tag index. Cold or versioned tags and the TTL
-    // live together in the metadata associated with that physical identity.
-    fn counter_metadata(
+    // The resident tag index is authoritative for ordinary in-memory KV. Under
+    // the key lock its selected RID also identifies the TTL for this mutation.
+    fn resident_counter_metadata(
         &self,
         collection: &str,
         key: &str,
-        previous_id: Option<crate::storage::EntityId>,
+        id: crate::storage::EntityId,
         requested_ttl_ms: Option<u64>,
-        versioned: bool,
     ) -> RedDBResult<(Vec<String>, Option<u64>)> {
-        let store = self.runtime.inner.db.store();
-        let stored_tags = versioned
-            || store
-                .get_collection(collection)
-                .is_some_and(|manager| manager.has_backing());
-        let metadata = if stored_tags || requested_ttl_ms.is_none() {
-            let _publication = stored_tags.then(|| store.vault_publication_lock.lock());
-            let id = match previous_id {
-                Some(id) => Some(id),
-                // A missing SELECT-visible row does not establish physical absence.
-                // Preserve the keyed metadata lookup and its storage error semantics.
-                None => super::kv_read::KvReadResolver::for_keyed_model(
-                    self.runtime,
-                    CollectionModel::Kv,
-                    collection,
-                )?
-                .identity(key)?,
-            };
-            match id {
-                Some(id) => store.try_get_metadata(collection, id, usize::MAX)?,
-                None => None,
-            }
-        } else {
-            None
-        };
-        let tags = if stored_tags {
-            kv_stored_tags(metadata.as_ref())
-        } else {
-            self.runtime
+        let tags = self
+            .runtime
+            .inner
+            .kv_tag_index
+            .tags_for_key(collection, key);
+        let ttl_ms = match requested_ttl_ms {
+            Some(ttl_ms) => Some(ttl_ms),
+            None => self
+                .runtime
                 .inner
-                .kv_tag_index
-                .tags_for_key(collection, key)
+                .db
+                .store()
+                .try_get_metadata(collection, id, usize::MAX)?
+                .as_ref()
+                .and_then(kv_stored_ttl_ms),
         };
-        Ok((
-            tags,
-            requested_ttl_ms.or_else(|| metadata.as_ref().and_then(kv_stored_ttl_ms)),
-        ))
+        Ok((tags, ttl_ms))
     }
 
     /// Atomically increment (or decrement) a counter key. Returns the new value.
@@ -771,13 +749,24 @@ impl<'a> KvAtomicOps<'a> {
         // which drops whatever the previous version carried — so a plain
         // INCR silently made an expiring key permanent and cleared its tags.
         // Carry both forward unless the caller asked to change them.
-        let (carried_tags, ttl_ms) = self.counter_metadata(
-            collection,
-            key,
-            existing.as_ref().map(|(_, id)| *id),
-            ttl_ms,
-            versioned,
-        )?;
+        let resident_id = existing.as_ref().map(|(_, id)| *id).filter(|_| {
+            !self.runtime.inner.db.options().mode.is_persistent()
+                && !versioned
+                && !history_store
+                    .get_collection(collection)
+                    .is_some_and(|manager| manager.has_backing())
+        });
+        let (carried_tags, ttl_ms) = match resident_id {
+            Some(id) => self.resident_counter_metadata(collection, key, id, ttl_ms)?,
+            None => {
+                let tags = self.try_tags_for_key(collection, key)?;
+                let ttl = match ttl_ms {
+                    Some(ms) => Some(ms),
+                    None => self.existing_ttl_ms(collection, key)?,
+                };
+                (tags, ttl)
+            }
+        };
 
         if versioned {
             self.set_with_tags_and_metadata_unlocked(
@@ -812,16 +801,17 @@ impl<'a> KvAtomicOps<'a> {
             meta_vec.push(tags_metadata);
         }
 
-        let id = super::kv_write::create_returning_id(
-            self.runtime,
-            crate::application::entity::CreateKvInput {
-                collection: collection.to_string(),
-                key: key.to_string(),
-                value: reddb_types::Value::Integer(next),
-                metadata: meta_vec,
-            },
-            previous,
-        )?;
+        let input = crate::application::entity::CreateKvInput {
+            collection: collection.to_string(),
+            key: key.to_string(),
+            value: reddb_types::Value::Integer(next),
+            metadata: meta_vec,
+        };
+        let id = if resident_id.is_some() {
+            super::kv_write::create_returning_id(self.runtime, input, previous)?
+        } else {
+            super::kv_write::create(self.runtime, input, previous)?.id
+        };
         self.runtime
             .inner
             .kv_tag_index
@@ -1093,7 +1083,21 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(Vec::new());
         };
         let metadata = store.try_get_metadata(collection, id, usize::MAX)?;
-        Ok(kv_stored_tags(metadata.as_ref()))
+        Ok(
+            match metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("_kv_tags"))
+            {
+                Some(MetadataValue::Array(tags)) => tags
+                    .iter()
+                    .filter_map(|tag| match tag {
+                        MetadataValue::String(tag) => Some(tag.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+        )
     }
 
     /// Auto-create a KV collection if it does not exist yet.
@@ -3851,19 +3855,6 @@ fn kv_stored_ttl_ms(metadata: &Metadata) -> Option<u64> {
     }
 }
 
-fn kv_stored_tags(metadata: Option<&Metadata>) -> Vec<String> {
-    match metadata.and_then(|metadata| metadata.get("_kv_tags")) {
-        Some(MetadataValue::Array(tags)) => tags
-            .iter()
-            .filter_map(|tag| match tag {
-                MetadataValue::String(tag) => Some(tag.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn kv_tags_metadata(tags: &[String]) -> Option<(String, MetadataValue)> {
     if tags.is_empty() {
         return None;
@@ -4667,7 +4658,7 @@ mod tests {
     #[test]
     fn counter_carries_metadata_without_resolving_the_key_again() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
-        let runtime = rt();
+        let runtime = RedDBRuntime::memory_only().expect("resident counters");
         let ops = super::KvAtomicOps::new(&runtime);
         let (_, id) = ops
             .set_with_tags(
@@ -4686,7 +4677,7 @@ mod tests {
             )
         });
         let (actual, reused) = measure_allocations(|| {
-            ops.counter_metadata("rate", "user:minute", Some(id), None, false)
+            ops.resident_counter_metadata("rate", "user:minute", id, None)
                 .expect("counter metadata")
         });
         assert_eq!(expected, actual);
