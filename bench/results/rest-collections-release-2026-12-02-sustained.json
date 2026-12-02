@@ -1,0 +1,122 @@
+{
+  "binary_sha256": "d2bf83dcf404545ae1656fd5eefc7ec956353a29450525ac109e5523d1fe19db",
+  "platform": "Windows-10-10.0.22621-SP0",
+  "python": "3.10.9",
+  "path": "/rest/v1/leads/L42?include=form,tags",
+  "tenants": 8,
+  "leads_per_tenant": 64,
+  "seconds_per_run": 60,
+  "rounds": 1,
+  "concurrency": [
+    16
+  ],
+  "runs": [
+    {
+      "round": 1,
+      "clients": 16,
+      "enabled": false,
+      "started_unix_s": 1796213330.039,
+      "ok": 5594,
+      "elapsed_s": 60.15,
+      "ok_rps": 93.0,
+      "p95_ms": 212.94,
+      "client_cpu_cores": 0.004,
+      "errors": {},
+      "cache": {
+        "bypass": 5594
+      },
+      "per_tenant": {
+        "0": 698,
+        "4": 700,
+        "1": 696,
+        "5": 702,
+        "2": 701,
+        "6": 696,
+        "3": 702,
+        "7": 699
+      }
+    },
+    {
+      "round": 1,
+      "clients": 16,
+      "enabled": true,
+      "started_unix_s": 1796213391.137,
+      "ok": 173721,
+      "elapsed_s": 60.153,
+      "ok_rps": 2887.98,
+      "p95_ms": 5.849,
+      "client_cpu_cores": 0.765,
+      "errors": {},
+      "cache": {
+        "hit": 171321,
+        "miss": 1996,
+        "partial": 404
+      },
+      "per_tenant": {
+        "0": 21774,
+        "4": 21744,
+        "1": 21549,
+        "5": 21793,
+        "2": 21742,
+        "6": 21744,
+        "3": 21657,
+        "7": 21718
+      }
+    }
+  ],
+  "aggregate": [
+    {
+      "clients": 16,
+      "enabled": false,
+      "ok": 5594,
+      "elapsed_s": 60.15,
+      "ok_rps": 93.0,
+      "p95_ms": 212.94,
+      "client_cpu_cores": 0.004,
+      "errors": {},
+      "cache": {
+        "bypass": 5594
+      },
+      "per_tenant": {
+        "0": 698,
+        "4": 700,
+        "1": 696,
+        "5": 702,
+        "2": 701,
+        "6": 696,
+        "3": 702,
+        "7": 699
+      }
+    },
+    {
+      "clients": 16,
+      "enabled": true,
+      "ok": 173721,
+      "elapsed_s": 60.153,
+      "ok_rps": 2887.98,
+      "p95_ms": 5.849,
+      "client_cpu_cores": 0.765,
+      "errors": {},
+      "cache": {
+        "hit": 171321,
+        "miss": 1996,
+        "partial": 404
+      },
+      "per_tenant": {
+        "0": 21774,
+        "4": 21744,
+        "1": 21549,
+        "5": 21793,
+        "2": 21742,
+        "6": 21744,
+        "3": 21657,
+        "7": 21718
+      }
+    }
+  ],
+  "admission_limits": {
+    "http_handler_cap{transport=\"http\"}": 24,
+    "reddb_execution_active_limit": 12,
+    "reddb_execution_queue_limit": 12
+  }
+}

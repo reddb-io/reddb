@@ -85,7 +85,22 @@ python examples/rest-collections/benchmark.py --red target/release/red --output 
 
 On Windows, pass `target/release/red.exe`. The benchmark provisions eight tenants with 64 leads each and reads `/rest/v1/leads/L42?include=form,tags` under eight separate reader sessions. Each tenant uses the same lead and form IDs. Its email, form name and tag labels identify the expected response. Each timed response is compared with the bytes of its independently verified tenant payload.
 
-Each client keeps an HTTP/1.1 connection and sends the next request after the previous one completes. The default sweep uses 1, 4, 8, 16, 24 and 32 clients, with three ten-second runs for each cache mode and concurrency. Warm-up runs outside the timer. The order alternates across rounds. The report pools latencies for successful requests to compute p95 and divides successful requests by measured wall time, including the final in-flight requests. Each run also records refusal counts and cache headers.
+Each client keeps an HTTP/1.1 connection and sends the next request after the previous one completes, including after a refusal. The default sweep uses 1, 4, 8, 16, 24 and 32 clients, with three ten-second runs for each cache mode and concurrency. Warm-up runs outside the timer. The order alternates across rounds. The report pools latencies for successful requests to compute p95 and divides successful requests by measured wall time, including the final in-flight requests. Each run also records refusal counts and cache headers.
+
+On December 2, 2026, the RedDB 1.46.0 release binary ran on a shared Windows 11 workstation with a Ryzen 5 3600 (6 cores / 12 threads). The load generators ran on the same host. The two modes used identical sessions, indexes and data, with the REST rate limit disabled and the native admission limits intact.
+
+| Concurrent clients | Successful req/s, off | p95 ms, off | Successful req/s, on | p95 ms, on | HTTP 503 %, off / on |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 50 | 26.9 | 1,024 | 1.4 | 0 / 0 |
+| 4 | 86 | 64.0 | 3,163 | 1.7 | 0 / 0 |
+| 8 | 88 | 120.5 | 5,209 | 2.1 | 0 / 0 |
+| 16 | 89 | 247.4 | 6,049 | 4.9 | 0 / 0 |
+| 24 | 82 | 345.4 | 5,341 | 8.1 | 97.93 / 9.91 |
+| 32 | 60 | 474.0 | 3,556 | 13.7 | 99.53 / 72.98 |
+
+The highest measured throughput without refusals occurred at 16 clients in both modes. At 24 clients the execution queue filled. At 32 clients the global HTTP admission limit also refused work. The server reported 12 active execution slots, 12 queue slots and 24 HTTP handlers. [All 36 measured runs](../../bench/results/rest-collections-release-2026-12-02.json)
+
+A fresh instance at 16 clients ran for 60 seconds per mode with zero refusals. It served **93 successful req/s at 212.94 ms p95** with the cache off and **2,888 successful req/s at 5.85 ms p95** with the cache on. Of the 173,721 successful cache-enabled reads, 171,321 were full hits, 404 partial hits and 1,996 misses. To repeat this measurement, add `--clients 16 --seconds 60 --rounds 1` to the benchmark command. [Sustained results](../../bench/results/rest-collections-release-2026-12-02-sustained.json)
 
 ## Validation and deletion
 

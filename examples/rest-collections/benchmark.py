@@ -168,11 +168,13 @@ def measure(host, sessions, clients, seconds):
         workers = [pool.submit(load_group, host, sessions, range(i, clients, groups), clients, seconds)
                    for i in range(groups)]
         gate.wait()  # all connections established, generators ready
+        started_unix_s = time.time()
         clock.value = time.perf_counter_ns()
         gate.wait()
         results = [w.result() for w in workers]
     outcomes = [row for group, _ in results for row in group]
     return {
+        "started_unix_s": started_unix_s,
         "elapsed_s": (max(row[4] for row in outcomes) - clock.value) / 1e9,
         "client_cpu_s": sum(cpu for _, cpu in results),
         "latencies": [ns for row in outcomes for ns in row[0]],
@@ -229,7 +231,8 @@ def main():
                     if not enabled and set(run["cache"]) - {"bypass"}:
                         raise RuntimeError("Result reuse was active in the disabled-cache run")
                     groups[clients, enabled].append(run)
-                    row = {"round": repeat + 1, "clients": clients, "enabled": enabled, **summarize([run])}
+                    row = {"round": repeat + 1, "clients": clients, "enabled": enabled,
+                           "started_unix_s": round(run["started_unix_s"], 3), **summarize([run])}
                     report["runs"].append(row)
                     print(json.dumps(row), flush=True)
         report["aggregate"] = [
