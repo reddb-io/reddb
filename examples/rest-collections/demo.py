@@ -71,7 +71,7 @@ def database(executable, port=0, meter=None):
                     proc.wait()
 
 
-def publish(sql):
+def publish(sql, check=False):
     # The public key and fields are application-owned. The bridge itself has no REST route.
     resources = {
         "forms": {"fields": ["id", "name"], "key": "id", "relations": {
@@ -94,6 +94,8 @@ def publish(sql):
         "crm": {"queue_group": "workers"},
         "reports": {"cache_namespace": "daily_reports"},
     }
+    if check:
+        resources["policy_probe"] = {"fields": ["id"], "key": "id"}
     payload = json.dumps(resources, separators=(",", ":")).replace("'", "''")
     sql(f"SET CONFIG rest.resources = '{payload}'")
 
@@ -103,7 +105,7 @@ def seed(db, admin, check=False):
     def sql(statement, *params):
         return query(db, admin, statement, *params)
 
-    publish(sql)
+    publish(sql, check)
     for key, value in REST_PAGE_DEFAULTS.items():
         sql(f"SET CONFIG rest.pagination.{key} = {value}")
     sql("SET CONFIG rest.rate_limit.max_requests = 0")
@@ -187,6 +189,11 @@ def seed(db, admin, check=False):
     policies["sales"].append(allow(["cache:read", "cache:write", "cache:invalidate"], ["cache:daily_reports"]))
     users = [("acme", "reader"), ("acme", "capture"), ("acme", "sales"), ("orbit", "sales"), ("acme", "worker")]
     if check:
+        sql("CREATE TABLE policy_probe (id TEXT PRIMARY KEY)")
+        sql("INSERT INTO policy_probe (id) VALUES ('reader'),('sales')")
+        sql("ALTER TABLE policy_probe ENABLE ROW LEVEL SECURITY")
+        sql("CREATE POLICY visible ON policy_probe FOR SELECT USING (id='sales')")
+        policies["reader"].append(allow(["select"], ["table:policy_probe"]))
         policies["limited"] = [allow(["select"], ["table:leads", "table:tags"])]
         policies["maintainer"] = [allow(["select", "insert", "update", "delete"],
                                         ["table:tags", "table:forms", "table:lead_tags"])]

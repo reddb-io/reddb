@@ -175,6 +175,12 @@ def check(origin, sessions, db, admin):
     request(db, "DELETE", attachment, token=admin)
     call("acme.limited", "GET", tags, 403)
     assert call("acme.limited", "GET", "leads/L42")["id"] == "L42"
+    cached_get(reader, "policy_probe")
+    assert cached_get(reader, "policy_probe") == ("hit", [{"id": "sales"}], None)
+    query(db, admin, "DROP POLICY visible ON policy_probe")
+    assert cached_get(reader, "policy_probe")[1] == []
+    query(db, admin, "CREATE POLICY visible ON policy_probe FOR SELECT USING (id=CURRENT_USER())")
+    assert cached_get(reader, "policy_probe") == ("bypass", [{"id": "reader"}], None)
     assert cached_get(reader, "settings/language")[0] == "bypass"
 
     key_path = "reports/daily"
