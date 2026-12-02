@@ -9,6 +9,9 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+mod reference_frame;
+pub use reference_frame::encode_native_record_with_names;
+
 use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::physical_metadata::{ManifestEvent, ManifestEventKind};
 
@@ -62,18 +65,6 @@ pub struct NativeEntityRecordFrame<'a> {
     pub reference_names: &'a [u8],
     pub entity: &'a [u8],
     pub metadata: &'a [u8],
-}
-
-impl NativeEntityRecordFrame<'_> {
-    /// Framing bytes including any portable reference vocabulary.
-    pub fn header_bytes(&self) -> usize {
-        let n = self.reference_names.len();
-        if n == 0 {
-            12
-        } else {
-            12 + n + ((usize::BITS - n.leading_zeros()) as usize).div_ceil(7)
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,30 +323,6 @@ pub fn write_native_store_bytes_atomically(path: &Path, bytes: &[u8]) -> RdbFile
 
 pub fn encode_native_entity_record_frame(entity: &[u8], metadata: Option<&[u8]>) -> Vec<u8> {
     encode_native_record_with_names(entity, metadata, &[])
-}
-
-pub fn encode_native_record_with_names(
-    entity: &[u8],
-    metadata: Option<&[u8]>,
-    names: &[u8],
-) -> Vec<u8> {
-    let metadata = metadata.unwrap_or(&[]);
-    let mut out = Vec::with_capacity(17 + names.len() + entity.len() + metadata.len());
-    if names.is_empty() {
-        out.extend_from_slice(ENTITY_RECORD_MAGIC);
-    } else {
-        out.extend_from_slice(b"RER2");
-        write_native_varu32(
-            &mut out,
-            names.len().try_into().expect("bounded record vocabulary"),
-        );
-        out.extend_from_slice(names);
-    }
-    out.extend_from_slice(&(entity.len() as u32).to_le_bytes());
-    out.extend_from_slice(entity);
-    out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-    out.extend_from_slice(metadata);
-    out
 }
 
 pub fn decode_native_entity_record_frame(

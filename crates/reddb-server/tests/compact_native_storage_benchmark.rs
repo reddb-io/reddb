@@ -72,7 +72,7 @@ fn compact_native_storage_benchmark() {
     let rows = query(&db, "SELECT v FROM items").result.records;
     assert_eq!(rows.len(), n);
     let cold_scan = start.elapsed().as_micros();
-    let wal_bytes = fs::metadata(dir.path().join("data.rdb-uwal")).map_or(0, |m| m.len());
+    let wal_bytes = fs::metadata(reddb_file::unified_wal_path(&p)).map_or(0, |m| m.len());
     let image = fs::read(&p).expect("page image");
     use reddb_file::file_format::{paged_page_right_child, paged_page_type, PAGED_PAGE_SIZE};
     let dictionary_pages = image
