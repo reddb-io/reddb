@@ -422,6 +422,21 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
         let leaf = tree.get(&records[0].0).expect("first key").expect("value");
         assert_eq!(leaf, records[0].1);
         assert!(tree.get_with_budget(&records[0].0, leaf.len() - 1).is_err());
+        let mut lookups = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            for i in 0..records.len() {
+                // An odd stride visits each of the 4096 keys exactly once.
+                let (key, value) = &records[(i * 4051) % records.len()];
+                assert_eq!(
+                    tree.get(key).expect("lookup").as_deref(),
+                    Some(value.as_slice())
+                );
+            }
+            lookups.push(start.elapsed().as_micros());
+        }
+        lookups.sort_unstable();
+        println!("physical_lookup compact={compact} batch_us={}", lookups[2]);
         let free_before = pager.free_page_count().expect("free count");
         let start = Instant::now();
         for (i, (key, _)) in records.iter().enumerate() {

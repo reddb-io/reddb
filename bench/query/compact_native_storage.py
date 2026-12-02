@@ -66,6 +66,10 @@ def main():
             physical = {k: {"delete_us": int(t), "pages_freed": int(n)}
                         for k, t, n in re.findall(pattern, stdout)}
             assert len(physical) == 2
+            lookups = re.findall(r"physical_lookup compact=(false|true) batch_us=(\d+)", stdout)
+            assert len(lookups) == 2
+            for label, elapsed in lookups:
+                physical[label]["lookup_4096_us"] = int(elapsed)
             dest.write_text(json.dumps(physical), encoding="utf-8")
 
 

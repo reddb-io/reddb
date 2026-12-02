@@ -63,3 +63,33 @@ impl<'a> SnapshotNamesReader<'a> {
         Ok(frame)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_slots_stay_local_and_full_dictionaries_inline_new_names() {
+        let mut writer = SnapshotNamesWriter::default();
+        let mut bytes = Vec::new();
+        let mut expected = Vec::new();
+        for n in (0..=256u16).chain([0, 255, 256]) {
+            let names = [2, (n >> 8) as u8, n as u8];
+            let frame = encode_native_record_with_names(b"row", None, &names);
+            writer.write_record(&mut bytes, &frame);
+            expected.push(names);
+        }
+        let mut reader = SnapshotNamesReader::default();
+        let mut pos = 0;
+        for (i, names) in expected.iter().enumerate() {
+            let record = decode_native_dump_entity_record(&bytes, &mut pos).unwrap();
+            assert_eq!(record.starts_with(b"RER3"), i == 257 || i == 258);
+            if i == 257 {
+                assert!(SnapshotNamesReader::default().frame(record).is_err());
+            }
+            let frame = reader.frame(record).unwrap();
+            assert_eq!(frame.reference_names, names);
+            assert_eq!(frame.entity, b"row");
+        }
+    }
+}
