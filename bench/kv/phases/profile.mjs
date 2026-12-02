@@ -19,7 +19,10 @@ export function profile(engine, output) {
     globalThis.fetch = async (...args) => {
       const index = scope.getStore()
       const response = await fetch(...args)
-      if (index !== undefined && response.ok) {
+      // The SDK can also refresh its topology during this call. Its latency
+      // stays in client_ms, but only the counter response supplies KV spans.
+      if (index !== undefined && response.ok && args[1]?.method === 'POST'
+          && new URL(args[0]).pathname === '/query') {
         const header = response.headers.get('x-reddb-kv-phases')
         assert.ok(header, 'run the benchmark-only instrumented v1.46.0 binary')
         assert.equal(samples[index], undefined)
