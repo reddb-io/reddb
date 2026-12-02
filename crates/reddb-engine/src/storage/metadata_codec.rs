@@ -66,6 +66,13 @@ pub fn deserialize_entity_record(
     let Some(frame) = reddb_file::decode_native_entity_record_frame(data).map_err(invalid)? else {
         return read_entity(data, version).map(|entity| (entity, None));
     };
+    deserialize_entity_frame(frame, version)
+}
+
+pub(super) fn deserialize_entity_frame(
+    frame: reddb_file::NativeEntityRecordFrame<'_>,
+    version: u32,
+) -> Result<(UnifiedEntity, Option<Metadata>), String> {
     let entity = super::entity_codec::read_entity_from_reader(
         &mut reddb_file::native_value::NativeReader::new(frame.entity, &mut 0)
             .with_reference_names(frame.reference_names),

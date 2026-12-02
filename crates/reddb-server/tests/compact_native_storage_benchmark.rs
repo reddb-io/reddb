@@ -2,6 +2,9 @@ use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::{env, fs, path::Path, time::Instant};
 fn open(p: &Path) -> RedDBRuntime {
+    if env::var_os("BENCH_EMBEDDED").is_some() {
+        return RedDBRuntime::with_options(RedDBOptions::persistent(p)).expect("embedded open");
+    }
     RedDBRuntime::with_options(
         RedDBOptions::persistent(p)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
@@ -74,6 +77,16 @@ fn compact_native_storage_benchmark() {
     let cold_scan = start.elapsed().as_micros();
     let wal_bytes = fs::metadata(reddb_file::unified_wal_path(&p)).map_or(0, |m| m.len());
     let image = fs::read(&p).expect("page image");
+    let snapshot = if env::var_os("BENCH_EMBEDDED").is_some() {
+        let artifact = reddb_file::EmbeddedRdbArtifact::open(&p).expect("embedded artifact");
+        reddb_file::EmbeddedRdbArtifact::read_snapshot(&artifact).expect("read checkpoint")
+    } else {
+        None
+    };
+    let snapshot_bytes = snapshot.as_deref().map_or(0, <[u8]>::len);
+    let snapshot_version = snapshot
+        .as_deref()
+        .map(|s| reddb_file::decode_native_store_header(s).unwrap());
     use reddb_file::file_format::{paged_page_right_child, paged_page_type, PAGED_PAGE_SIZE};
     let dictionary_pages = image
         .chunks_exact(PAGED_PAGE_SIZE)
@@ -142,12 +155,54 @@ fn compact_native_storage_benchmark() {
     drop(db);
     let db = open(&p);
     assert!(query(&db, "SELECT v FROM items").result.records.is_empty());
-    let output = serde_json::json!({"rows":n,"collections":collections,"type":ty,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"joins_us":joins,"delete_checkpoint_us":delete_checkpoint});
+    let output = serde_json::json!({"rows":n,"collections":collections,"type":ty,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"snapshot_bytes":snapshot_bytes,"snapshot_version":snapshot_version,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"joins_us":joins,"delete_checkpoint_us":delete_checkpoint});
     fs::write(
         env::var("BENCH_OUT").expect("BENCH_OUT"),
         output.to_string(),
     )
     .expect("benchmark output");
+}
+
+#[test]
+fn embedded_checkpoint_restores_shared_names_and_large_integers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("embedded.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let db = open();
+    db.execute_query("CREATE TABLE links (r ROWREF,v VECTORREF,d DOCREF,a ARRAY)")
+        .unwrap();
+    let refs = [
+        Value::RowRef("users".into(), 1),
+        Value::VectorRef("vectors".into(), u64::MAX),
+        Value::DocRef("docs".into(), 127),
+        Value::Array(vec![Value::Integer(i64::MIN), Value::Integer(1)]),
+    ];
+    for _ in 0..8 {
+        db.execute_query_with_params("INSERT INTO links (r,v,d,a) VALUES ($1,$2,$3,$4)", &refs)
+            .unwrap();
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+    let artifact = reddb_file::EmbeddedRdbArtifact::open(&path).unwrap();
+    let bytes = reddb_file::EmbeddedRdbArtifact::read_snapshot(&artifact)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reddb_file::decode_native_store_header(&bytes).unwrap(),
+        reddb_file::native_store::COMPACT_SNAPSHOT_VERSION
+    );
+    assert!(bytes.windows(4).filter(|w| *w == b"RER3").count() >= 7);
+    let rows = open()
+        .execute_query("SELECT * FROM links")
+        .unwrap()
+        .result
+        .records;
+    assert_eq!(rows.len(), 8);
+    for row in rows {
+        for (col, value) in ["r", "v", "d", "a"].iter().zip(&refs) {
+            assert_eq!(row.get(*col), Some(value));
+        }
+    }
 }
 
 #[test]

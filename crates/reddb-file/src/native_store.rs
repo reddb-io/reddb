@@ -11,6 +11,8 @@ use std::path::Path;
 
 mod reference_frame;
 pub use reference_frame::encode_native_record_with_names;
+mod snapshot_names;
+pub use snapshot_names::{SnapshotNamesReader, SnapshotNamesWriter};
 
 use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::physical_metadata::{ManifestEvent, ManifestEventKind};
@@ -43,6 +45,8 @@ pub const STORE_VERSION_V13: u32 = 13;
 /// Optional entity branch provenance and independent branch deletion stamps.
 pub const STORE_VERSION_V14: u32 = 14;
 pub const STORE_VERSION_CURRENT: u32 = STORE_VERSION_V14;
+/// A resident checkpoint with compact values. Its logical entity schema is V14.
+pub const COMPACT_SNAPSHOT_VERSION: u32 = 15;
 
 pub const METADATA_MAGIC: &[u8; 4] = b"RDM2";
 pub const METADATA_HEADER_BYTES: usize = 12;
@@ -343,6 +347,14 @@ pub fn decode_native_entity_record_frame(
         Some(b"RER1") if data.len() >= 8 => &[][..],
         _ => return Ok(None),
     };
+    decode_record_body(data, pos, reference_names).map(Some)
+}
+
+fn decode_record_body<'a>(
+    data: &'a [u8],
+    mut pos: usize,
+    reference_names: &'a [u8],
+) -> RdbFileResult<NativeEntityRecordFrame<'a>> {
     let entity_len =
         read_native_u32(data, &mut pos, "truncated entity record entity length")? as usize;
     let entity = read_native_bytes(
@@ -360,11 +372,11 @@ pub fn decode_native_entity_record_frame(
         "truncated entity record metadata",
     )?;
 
-    Ok(Some(NativeEntityRecordFrame {
+    Ok(NativeEntityRecordFrame {
         reference_names,
         entity,
         metadata,
-    }))
+    })
 }
 
 pub fn encode_native_metadata_overflow_header(
@@ -688,7 +700,7 @@ pub fn decode_native_store_header(bytes: &[u8]) -> RdbFileResult<u32> {
         ));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if !is_supported_store_version(version) {
+    if !is_supported_store_version(version) && version != COMPACT_SNAPSHOT_VERSION {
         return Err(RdbFileError::InvalidOperation(format!(
             "Unsupported version: {version}"
         )));
