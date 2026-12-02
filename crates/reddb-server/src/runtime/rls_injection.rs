@@ -56,7 +56,11 @@ pub(crate) fn rls_policy_filter_for_kind(
         return None;
     }
     let role = current_auth_identity().map(|(_, role)| role);
-    let role_str = role.map(|r| r.as_str().to_string());
+    let role_str = if super::execution_context::VisitorInsert::active() {
+        Some("visitor".to_string())
+    } else {
+        role.map(|r| r.as_str().to_string())
+    };
     let policies = runtime.matching_rls_policies_for_kind(table, role_str.as_deref(), action, kind);
     if policies.is_empty() {
         return None;

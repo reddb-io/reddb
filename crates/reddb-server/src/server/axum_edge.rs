@@ -195,7 +195,7 @@ impl RedDBServer {
     ) -> io::Result<()> {
         let router = self.build_edge_router(transport);
         loop {
-            let (stream, _peer) = match listener.accept().await {
+            let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(err) => {
                     // Transient per-accept errors (e.g. EMFILE) should not
@@ -204,7 +204,8 @@ impl RedDBServer {
                     continue;
                 }
             };
-            let service = TowerToHyperService::new(router.clone());
+            let service =
+                TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
                 if let Err(err) = connection_builder().serve_connection(io, service).await {
@@ -224,7 +225,7 @@ impl RedDBServer {
     ) -> io::Result<()> {
         let router = self.build_edge_router(transport);
         loop {
-            let (stream, _peer) = match listener.accept().await {
+            let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(err) => {
                     tracing::warn!(target: "reddb::http_tls", error = %err, "accept failed");
@@ -232,7 +233,8 @@ impl RedDBServer {
                 }
             };
             let acceptor = acceptor.clone();
-            let service = TowerToHyperService::new(router.clone());
+            let service =
+                TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
             tokio::spawn(async move {
                 // A peer that opens a socket and then stalls mid-handshake
                 // used to pin this task forever: `accept` has no deadline of
@@ -290,7 +292,12 @@ impl RedDBServer {
     /// `serve_one_on`). The connection may carry multiple keep-alive
     /// requests; it returns when the peer closes.
     pub(crate) async fn serve_edge_one(self, stream: tokio::net::TcpStream) {
-        let service = TowerToHyperService::new(self.build_edge_router(HttpTransport::Http));
+        let router = self.build_edge_router(HttpTransport::Http);
+        let router = match stream.peer_addr() {
+            Ok(peer) => router.layer(axum::Extension(peer.ip())),
+            Err(_) => router,
+        };
+        let service = TowerToHyperService::new(router);
         let io = TokioIo::new(stream);
         if let Err(err) = connection_builder().serve_connection(io, service).await {
             tracing::debug!(target: "reddb::http", error = %err, "connection closed with error");
@@ -696,6 +703,11 @@ async fn read_edge_request(
             }
         }
         headers.insert(name.as_str().to_ascii_lowercase(), value.to_string());
+    }
+    if super::rest::is_collection_path(&path) && method == "POST" {
+        if let Some(peer) = parts.extensions.get::<std::net::IpAddr>() {
+            headers.insert(":rest-peer".into(), peer.to_string());
+        }
     }
 
     let max_body_bytes = if super::rest::is_collection_path(&path) {

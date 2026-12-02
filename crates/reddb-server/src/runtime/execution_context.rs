@@ -11,6 +11,8 @@ use crate::storage::RedDB;
 use reddb_types::Value;
 
 thread_local! {
+    // Installed only while executing the parameterized INSERT built by the REST edge.
+    static VISITOR_INSERT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static BYPASS_RESULT_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     /// Current connection id for the executing statement. Set by the
@@ -81,6 +83,37 @@ thread_local! {
     /// `kv:read`. Materialized lazily on the first `$kv.*` access.
     static CURRENT_KV_RESOLVER: std::cell::RefCell<Option<KvResolver>> =
         const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) const VISITOR_GROUP: &str = "__rest_visitor__";
+
+pub(crate) struct VisitorInsert {
+    previous_target: Option<String>,
+    previous_connection: u64,
+}
+
+impl VisitorInsert {
+    pub(crate) fn enter(collection: &str, connection: u64) -> Self {
+        Self {
+            previous_target: VISITOR_INSERT.replace(Some(collection.to_owned())),
+            previous_connection: CURRENT_CONN_ID.replace(connection),
+        }
+    }
+
+    pub(crate) fn active() -> bool {
+        VISITOR_INSERT.with_borrow(Option::is_some)
+    }
+
+    pub(crate) fn permits(collection: &str) -> bool {
+        VISITOR_INSERT.with_borrow(|target| target.as_deref() == Some(collection))
+    }
+}
+
+impl Drop for VisitorInsert {
+    fn drop(&mut self) {
+        CURRENT_CONN_ID.set(self.previous_connection);
+        VISITOR_INSERT.set(self.previous_target.take());
+    }
 }
 
 pub use reddb_engine::transaction::read::SnapshotContext;
@@ -346,6 +379,9 @@ impl Drop for ScopeOverrideGuard {
 /// so callers that need to make authorisation decisions must read from
 /// the underlying `current_auth_identity()` directly.
 pub(crate) fn current_user_projected() -> Option<String> {
+    if VisitorInsert::active() {
+        return None;
+    }
     let inherited = current_auth_identity().map(|(u, _)| u);
     if let Some(over) = current_scope_override() {
         if over.user.is_active() {
@@ -356,6 +392,9 @@ pub(crate) fn current_user_projected() -> Option<String> {
 }
 
 pub(crate) fn current_role_projected() -> Option<String> {
+    if VisitorInsert::active() {
+        return Some("visitor".into());
+    }
     let inherited = current_auth_identity().map(|(_, r)| format!("{r:?}").to_lowercase());
     if let Some(over) = current_scope_override() {
         if over.role.is_active() {

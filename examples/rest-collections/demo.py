@@ -79,6 +79,7 @@ def publish(sql, check=False):
             "visits": {"target": "visits", "local": "id", "foreign": "metric"}}},
         "leads": {"fields": ["id", "form_id", "email", "status"], "key": "id",
                   "insert": ["form_id", "email"], "generate_key": True,
+                  "visitor_insert": {"relation": "form", "open_field": "accepting", "deduplicate_by": "email"},
                   "update": ["status"], "delete": True, "relations": {
             "form": {"target": "forms", "local": "form_id", "foreign": "id", "one": True},
             "notes": {"target": "notes", "local": "id", "foreign": "lead_id"},
@@ -114,7 +115,7 @@ def seed(db, admin, check=False):
     sql("SET CONFIG rest.rate_limit.max_requests = 0")
     sql("SET CONFIG rest.rate_limit.window_seconds = 60")
     definitions = {
-        "forms": "id TEXT PRIMARY KEY, name TEXT, org TEXT",
+        "forms": "id TEXT PRIMARY KEY, name TEXT, org TEXT, accepting BOOLEAN DEFAULT=false",
         "leads": "id TEXT PRIMARY KEY, form_id TEXT NOT NULL, email EMAIL NOT NULL, status TEXT DEFAULT='new' CHECK (status IN ('new','contacted')), org TEXT",
         "tags": "id TEXT PRIMARY KEY, label TEXT, org TEXT",
         "lead_tags": "lead_id TEXT NOT NULL, tag_id TEXT NOT NULL, org TEXT, UNIQUE (org, lead_id, tag_id)",
@@ -126,13 +127,11 @@ def seed(db, admin, check=False):
         allowed_forms.append(("retired", "orbit"))
     owners = " OR ".join(f"(form_id='{key}' AND org='{org}')" for key, org in allowed_forms)
     definitions["leads"] += f" NOT NULL CHECK ({owners})"
-    if check:
-        # A schema-specific conflict for the HTTP test, independent of the REST contract.
-        definitions["leads"] += ", UNIQUE (org, form_id, email)"
+    definitions["leads"] += ", UNIQUE (org, form_id, email)"
     for name, columns in definitions.items():
         sql(f"CREATE TABLE {name} ({columns})")
     for row in forms:
-        sql("INSERT INTO forms (id,name,org) VALUES ($1,$2,$3)", *row)
+        sql("INSERT INTO forms (id,name,org,accepting) VALUES ($1,$2,$3,true)", *row)
     for key, form, status, org in [("L42", "site", "new", "acme"),
                                   ("L43", "site", "contacted", "acme"),
                                   ("L99", "expo", "new", "orbit")]:
@@ -209,6 +208,10 @@ def seed(db, admin, check=False):
     for name, rules in policies.items():
         request(db, "PUT", "/admin/policies/" + name,
                 {"id": name, "version": 1, "statements": rules}, admin)
+    request(db, "PUT", "/admin/policies/public_capture",
+            {"id": "public_capture", "version": 1,
+             "statements": [allow(["insert"], ["table:leads"])]}, admin)
+    request(db, "PUT", "/admin/groups/__rest_visitor__/policies/public_capture", {}, admin)
     sessions = {}
     for tenant, name in users:
         password = secrets.token_urlsafe(32)
@@ -244,8 +247,9 @@ def main():
     with database(exe, args.port, meter=meter) as (db, admin, root):
         sessions = seed(db, admin, check=args.check)
         if args.check:
-            from checks import check, check_shared_meter
+            from checks import check, check_shared_meter, check_visitor
             check(db, sessions, db, admin)
+            check_visitor(db, sessions, admin)
             check_shared_meter(database, exe, db, admin)
             return
         if args.enable_rest:

@@ -703,10 +703,12 @@ impl RedDBRuntime {
                 }
                 let (mut fields, mut metadata) =
                     split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
-                if query
-                    .on_conflict
-                    .as_ref()
-                    .is_some_and(|clause| clause.target.is_none())
+                let visitor = super::execution_context::VisitorInsert::active();
+                if visitor
+                    || query
+                        .on_conflict
+                        .as_ref()
+                        .is_some_and(|clause| clause.target.is_none())
                 {
                     fields = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                         self,
@@ -714,6 +716,16 @@ impl RedDBRuntime {
                         &query.table,
                     )
                     .normalize_insert_fields(fields)?;
+                }
+                // A duplicate also needs to pass the policy. DO NOTHING skips
+                // the mutation kernel entirely when it finds an existing key.
+                if visitor {
+                    self.check_collection_privilege(
+                        reddb_rql::ast::PolicyAction::Insert,
+                        &query.table,
+                    )?;
+                    self.mutation_engine()
+                        .check_insert_row_policy(&query.table, &fields)?;
                 }
                 if let Some(clause) = &query.on_conflict {
                     let conflict_id = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(

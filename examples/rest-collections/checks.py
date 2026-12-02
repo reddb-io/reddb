@@ -367,6 +367,86 @@ def check(origin, sessions, db, admin):
     print(f"Passed {checks} HTTP checks.")
 
 
+def check_visitor(db, sessions, admin):
+    def send(method, path, status, body=None, headers=None):
+        req = Request(db + path, method=method,
+                      data=json.dumps(body).encode() if body is not None else None,
+                      headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            response = LOCAL_HTTP.open(req, timeout=20)
+        except HTTPError as err:
+            response = err
+        with response:
+            payload = response.read()
+            assert response.status == status, (method, path, status, response.status, payload)
+            return payload, response.headers
+
+    leads = "/rest/v1/leads"
+    link = "/admin/groups/__rest_visitor__/policies/public_capture"
+    submission = {"form_id": "site", "email": "visitor@example.test"}
+    scoped = lambda user: {"Authorization": "Bearer " + sessions[user]}
+    def rows(user):
+        return request(db, "GET", leads + "?email=eq.visitor%40example.test",
+                       token=sessions[user])[1]
+
+    # All workers target a previously unseen key. Compare their receipts to a known repeat.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        receipts = list(pool.map(lambda _: send("POST", leads, 201, submission,
+                                                {"X-RedDB-Tenant": "orbit"}), range(4)))
+    repeat, repeat_headers = send("POST", leads, 201, submission, {"Prefer": "return=representation"})
+    for body, headers in receipts:
+        assert body == repeat == b""
+        assert all(headers.get(h) == repeat_headers.get(h) for h in
+                   ("Content-Type", "Cache-Control", "Location", "Content-Length", "Preference-Applied"))
+    assert len(rows("acme.sales")) == 1 and rows("orbit.sales") == []
+    query(db, admin, "CREATE UNIQUE INDEX global_lead_email ON leads (email) USING HASH")
+    for email in (submission["email"], "unseen@example.test"):
+        send("POST", leads, 503, {"form_id": "expo", "email": email})
+    query(db, admin, "DROP INDEX global_lead_email ON leads")
+    send("POST", leads, 201, {**submission, "form_id": "expo"})
+    assert len(rows("orbit.sales")) == 1
+    assert rows("orbit.sales")[0]["form_id"] == "expo"
+    send("POST", leads, 422, {**submission, "org": "orbit"})
+    send("POST", leads, 404, {**submission, "form_id": "unpublished"})
+    query(db, sessions["acme.maintainer"], "UPDATE forms SET accepting=false WHERE id='site'")
+    send("POST", leads, 404, submission)
+    query(db, sessions["acme.maintainer"], "UPDATE forms SET accepting=true WHERE id='site'")
+    send("POST", leads + "?include=form", 400, submission)
+    send("POST", leads, 401, submission, {"Authorization": "Bearer expired-test-token"})
+    send("POST", "/rest/v1/forms", 401, submission)
+    lead = leads + "/" + rows("acme.sales")[0]["id"]
+    send("PATCH", lead, 401, {"status": "contacted"})
+    query(db, admin, "SET CONFIG rest.cache.enabled = true")
+    for route in ("/rest/v1/forms/site?include=leads", lead + "?include=form,tags"):
+        send("GET", route, 200, headers=scoped("acme.reader"))
+        payload, warm = send("GET", route, 200, headers=scoped("acme.reader"))
+        assert warm["X-RedDB-Cache"] == "hit" and submission["email"].encode() in payload
+        send("GET", route, 401)
+        send("GET", route, 404, headers=scoped("orbit.sales"))
+    for path in (leads, "/rest/v1/forms/site/leads", "/v1/rest/leads"):
+        send("GET", path, 401)
+    for path in ("/query", "/v1/query"):
+        send("POST", path, 401, {"query": "SELECT 1"})
+    request(db, "DELETE", link, token=admin)
+    send("POST", leads, 403, submission)
+    send("POST", leads, 403, {**submission, "email": "revoked@example.test"})
+    assert request(db, "GET", leads + "?email=eq.revoked%40example.test",
+                   token=sessions["acme.sales"])[1] == []
+    request(db, "PUT", link, {}, admin)
+    send("POST", "/v1/rest/leads", 201, submission)
+    query(db, admin, "CREATE POLICY staff_insert ON leads FOR INSERT TO write USING (org=CURRENT_TENANT())")
+    send("POST", leads, 403, submission)
+    query(db, admin, "CREATE POLICY visitor_site ON leads FOR INSERT TO visitor USING (form_id='site')")
+    send("POST", leads, 201, submission)
+    send("POST", leads, 403, {**submission, "form_id": "expo"})
+    send("POST", leads, 403, {"form_id": "expo", "email": "another@example.test"})
+    query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 86400")
+    query(db, admin, "SET CONFIG rest.rate_limit.visitor_per_ip = 1")
+    send("POST", leads, 201, submission, {"X-Forwarded-For": "192.0.2.1"})
+    send("POST", leads, 429, submission, {"X-Forwarded-For": "192.0.2.2"})
+    print("Visitor INSERT passed for duplicate receipts, form tenancy, revocation, warm includes and SQL.", flush=True)
+
+
 def check_shared_meter(database, exe, writer, admin):
     # Two independent native listeners represent one logical quota domain.
     query(writer, admin, "CREATE KV rest_counters")

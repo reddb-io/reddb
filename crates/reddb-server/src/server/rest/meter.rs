@@ -5,6 +5,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 impl RedDBServer {
     pub(super) fn charge_rest_request(&self, user: &crate::auth::UserId) -> Result<()> {
         let quota = integer(&self.runtime, "rest.rate_limit.max_requests", 0)?;
+        self.charge_rest_scope((&user.tenant, &user.username), quota)
+    }
+
+    pub(super) fn charge_visitor_request(&self, publication: &str, headers: &Args) -> Result<()> {
+        // Only the transport can supply this pseudo-header from the socket.
+        let peer = headers
+            .get(":rest-peer")
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        let per_ip = integer(&self.runtime, "rest.rate_limit.visitor_per_ip", 60)?;
+        let total = integer(
+            &self.runtime,
+            "rest.rate_limit.visitor_per_publication",
+            1000,
+        )?;
+        self.charge_rest_scope(("visitor-ip", (publication, peer)), per_ip)?;
+        self.charge_rest_scope((("visitor", "publication"), publication), total)
+    }
+
+    fn charge_rest_scope<A: serde::Serialize, B: serde::Serialize>(
+        &self,
+        scope: (A, B),
+        quota: i64,
+    ) -> Result<()> {
         if quota == 0 {
             return Ok(());
         }
@@ -17,7 +41,7 @@ impl RedDBServer {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| config_error())?
             .as_secs();
-        let scope = serde_json::to_vec(&(&user.tenant, &user.username, seconds, now / seconds))
+        let scope = serde_json::to_vec(&(scope.0, scope.1, seconds, now / seconds))
             .map_err(|_| config_error())?;
         let key = hex::encode(Sha256::digest(scope));
         let unavailable = || json_error(503, "REST rate limit store unavailable");

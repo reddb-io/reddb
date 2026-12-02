@@ -45,7 +45,7 @@ pub(super) fn mutate(
     body: &[u8],
     headers: &Args,
 ) -> Result<HttpResponse> {
-    let mut input = if body.is_empty() {
+    let input = if body.is_empty() {
         Row::new()
     } else {
         match crate::json::from_slice(body).map_err(|_| bad())? {
@@ -60,26 +60,7 @@ pub(super) fn mutate(
             {
                 return Err(invalid());
             }
-            if spec.generate_key {
-                input.insert(
-                    spec.key.clone().ok_or_else(config_error)?,
-                    JsonValue::String(crate::crypto::uuid::Uuid::new_v4().to_string()),
-                );
-            }
-            let (cols, values): (Vec<_>, Vec<_>) = input.into_iter().unzip();
-            let binds = (1..=cols.len())
-                .map(|i| format!("${i}"))
-                .collect::<Vec<_>>();
-            execute(
-                rt,
-                format!(
-                    "INSERT INTO {name} ({}) VALUES ({})",
-                    cols.join(","),
-                    binds.join(",")
-                ),
-                &values,
-            )?;
-            Ok(empty(201))
+            insert_row(rt, name, spec, input, None)
         }
         ("PATCH", [id]) if !spec.update.is_empty() => {
             let key = mutation_key(rt, name, spec)?;
@@ -135,6 +116,33 @@ pub(super) fn mutate(
         }
         _ => Err(json_error(405, "Unsupported operation")),
     }
+}
+
+pub(super) fn insert_row(
+    rt: &RedDBRuntime,
+    name: &str,
+    spec: &Resource,
+    mut input: Row,
+    deduplicate: Option<&[String]>,
+) -> Result<HttpResponse> {
+    if spec.generate_key {
+        input.insert(
+            spec.key.clone().ok_or_else(config_error)?,
+            JsonValue::String(crate::crypto::uuid::Uuid::new_v4().to_string()),
+        );
+    }
+    let (cols, values): (Vec<_>, Vec<_>) = input.into_iter().unzip();
+    let binds: Vec<_> = (1..=cols.len()).map(|i| format!("${i}")).collect();
+    let mut sql = format!(
+        "INSERT INTO {name} ({}) VALUES ({})",
+        cols.join(","),
+        binds.join(",")
+    );
+    if let Some(columns) = deduplicate {
+        sql.push_str(&format!(" ON CONFLICT ({}) DO NOTHING", columns.join(",")));
+    }
+    execute(rt, sql, &values)?;
+    Ok(empty(201))
 }
 
 pub(super) fn queue(

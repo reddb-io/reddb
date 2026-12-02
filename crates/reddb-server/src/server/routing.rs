@@ -879,6 +879,11 @@ impl RedDBServer {
 
         let auth_store = self.auth_store.as_deref();
         let oauth_enabled = self.runtime.oauth_validator().is_some();
+        // Only the collection POST handler may resolve an unauthenticated
+        // publication. A supplied credential always takes the normal auth path.
+        if super::rest::visitor_insert_candidate(method, path, headers) {
+            return true;
+        }
         let local_auth_enabled = auth_store.is_some_and(|store| store.is_enabled());
         if !local_auth_enabled && !oauth_enabled {
             return true;

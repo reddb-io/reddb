@@ -4654,6 +4654,14 @@ impl AuthStore {
     /// group attachments first (least specific), then user
     /// attachments (most specific). Cached per user.
     pub fn effective_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
+        use crate::runtime::execution_context::{VisitorInsert, VISITOR_GROUP};
+        if VisitorInsert::active() {
+            return if user.username == VISITOR_GROUP && user.tenant.is_some() {
+                self.group_policies(VISITOR_GROUP)
+            } else {
+                Vec::new()
+            };
+        }
         if let Ok(cache) = self.iam_effective_cache.read() {
             if let Some(hit) = cache.get(user) {
                 return hit.clone();
@@ -4774,6 +4782,13 @@ impl AuthStore {
         ctx: &EvalContext,
         role: Role,
     ) -> bool {
+        use crate::runtime::execution_context::VisitorInsert;
+        if VisitorInsert::active() {
+            return action == "insert"
+                && matches!(resource.kind.as_str(), "collection" | "table")
+                && VisitorInsert::permits(&resource.name)
+                && self.check_policy_authz(principal, action, resource, ctx);
+        }
         let pols = self.effective_policies(principal);
         let refs: Vec<&Policy> = pols.iter().map(|p| p.as_ref()).collect();
         let decision = iam_policies::evaluate(&refs, action, resource, ctx);

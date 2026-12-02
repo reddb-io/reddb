@@ -25,7 +25,7 @@ Each resource can declare a list of required `insert` fields, optional UUID gene
 
 ## Authentication and rate limits
 
-RedDB resolves the bearer on the HTTP request and installs its principal, role and tenant before calling the query executor. Use a native session from `POST /auth/login` or a native API key in `Authorization: Bearer <token>`. A `read` session with a select policy can GET its authorized rows, filters and relations. Mutations and queue reservations require `write` or `admin` plus the corresponding native policy. A missing or invalid session receives 401. A denied operation receives 403. A tenant-invisible item receives 404. REST uses the server's policy store and requires no configuration-read permissions for application identities.
+RedDB resolves the bearer on the HTTP request and installs its principal, role and tenant before calling the query executor. Use a native session from `POST /auth/login` or a native API key in `Authorization: Bearer <token>`. A `read` session with a select policy can GET its authorized rows, filters and relations. Authenticated mutations and queue reservations require `write` or `admin` plus the corresponding native policy. Invalid credentials receive 401. A denied operation receives 403. A tenant-invisible item receives 404. REST uses the server's policy store and requires no configuration-read permissions for application identities.
 
 ```sql
 SET CONFIG rest.rate_limit.window_seconds = 60;
@@ -35,6 +35,17 @@ SET CONFIG rest.rate_limit.max_requests = 100;
 The defaults are 60 seconds and zero requests (meter disabled). A positive quota spans all routes, sessions and API keys for the same tenant and username. A request is counted before checking the collection policy or validating its inputs. Excess requests receive 429 and a `Retry-After` header in seconds. Invalid quota configuration and counter failures return 503 before the data operation.
 
 The meter uses an atomic KV increment with a TTL of twice the UTC window. A persistent database lazily opens a private sibling directory ending in `.rest-quota` with a separate database and WAL. A memory-only database keeps a private memory-only counter store. For multiple serving nodes, configure the same dedicated KV writer using `REDDB_REST_COUNTER_ORIGIN` and `REDDB_REST_COUNTER_TOKEN` on every node and synchronize their clocks. The writer needs a `rest_counters` KV collection and a dedicated credential with select and insert access to that collection. Use HTTPS for remote origins. Only loopback origins support HTTP. The native meter uses the writer's `/v1/kv/.../incr` verb.
+
+## Public lead capture
+
+With required authentication and REST enabled, the demo accepts a credential-free `POST /rest/v1/leads` with `{"form_id":"site","email":"person@example.test"}`. Two explicit settings grant this access:
+
+1. The `leads` entry in `rest.resources` sets `visitor_insert` to `{"relation":"form","open_field":"accepting","deduplicate_by":"email"}`. The to-one relation resolves the published unique key of an ordinary forms table. The server reads its boolean `accepting` field and its tenant column. A missing or closed form returns 404. Only the configured insert fields may be supplied.
+2. An administrator attaches a native IAM policy allowing `insert` on `table:leads` to the reserved visitor group through `PUT /admin/groups/__rest_visitor__/policies/public_capture`. Use `DELETE` on the same URL to revoke it. Decisions use the currently attached policies on every request, including in legacy RBAC mode. Row policies can use `FOR INSERT TO visitor`. The visitor has no individual `CURRENT_USER()`.
+
+Declare a generated public key and a unique constraint on the destination tenant, form reference and email. The demo uses `UNIQUE (org, form_id, email)`. Additional unique keys must contain the generated ID or the entire deduplication key. For example, a global unique email index disables visitor intake with 503 because a conflict could disclose activity on another form. Both accepted first submissions and repeats receive an empty 201. Repeats leave the existing row intact. GETs, includes and SQL execution require their ordinary credentials.
+
+Public requests use the same rate-limit window and KV backend, with separate `rest.rate_limit.visitor_per_ip` and `rest.rate_limit.visitor_per_publication` limits (60 and 1,000 requests per window by default). Zero disables the respective limit. The IP is the TCP peer seen by RedDB; browsers behind one reverse proxy share that peer budget.
 
 ## Try the workflow
 

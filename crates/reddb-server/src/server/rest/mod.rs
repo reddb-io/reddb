@@ -11,6 +11,7 @@ mod meter;
 mod read;
 #[cfg(test)]
 mod tests;
+mod visitor;
 mod write;
 
 type Result<T> = std::result::Result<T, HttpResponse>;
@@ -21,6 +22,12 @@ pub(super) const MAX_BODY_BYTES: usize = 8192;
 // Used before the route catalog normalizes aliases at dispatch.
 pub(super) fn is_collection_path(path: &str) -> bool {
     path.starts_with("/rest/v1/") || path.starts_with("/v1/rest/")
+}
+
+pub(super) fn visitor_insert_candidate(method: &str, path: &str, headers: &Args) -> bool {
+    method == "POST"
+        && !headers.contains_key("authorization")
+        && path.strip_prefix("/rest/v1/").is_some_and(ident)
 }
 
 fn bad() -> HttpResponse {
@@ -60,6 +67,7 @@ struct Resource {
     nested_only: bool,
     relations: BTreeMap<String, Relation>,
     insert: Vec<String>,
+    visitor_insert: Option<visitor::Publication>,
     generate_key: bool,
     update: Vec<String>,
     delete: bool,
@@ -112,6 +120,9 @@ impl Resource {
     fn validate(&self, name: &str) -> Result<()> {
         if !ident(name) || name.starts_with('_') || name.eq_ignore_ascii_case("red") {
             return Err(config_error());
+        }
+        if let Some(visitor) = &self.visitor_insert {
+            visitor.validate(name, self)?;
         }
         if let Some(namespace) = &self.cache_namespace {
             if !valid_segment(namespace)
@@ -228,6 +239,16 @@ fn execute(
                 crate::api::RedDBError::Query(s) => s.as_str(),
                 _ => "",
             };
+            if crate::runtime::execution_context::VisitorInsert::active() {
+                if detail.ends_with("denied by row-level security")
+                    || detail.ends_with("denied by IAM policy")
+                {
+                    return json_error(403, "forbidden");
+                }
+                if detail.starts_with("serialization conflict:") {
+                    return json_error(503, "REST operation unavailable");
+                }
+            }
             if [
                 "primary key '",
                 "unique constraint '",
@@ -311,6 +332,10 @@ impl RedDBServer {
             request.body,
         );
         let result = (|| {
+            if current_auth_principal().is_none() && visitor_insert_candidate(method, path, headers)
+            {
+                return self.visitor_insert(request);
+            }
             let principal =
                 current_auth_principal().ok_or_else(|| json_error(401, "Session required"))?;
             let (_, role) =
