@@ -119,6 +119,21 @@ let row = vec![
 
 RedDB can coerce safe inputs (for example string to `Ipv4` or `Email`) and rejects invalid values early.
 
+### Upgrading tables written by 1.46.0 and earlier
+
+Earlier writers could store text in columns declared as `UUID`, `MACADDR`,
+`IPADDR` (including `IP` and `INET`), `NODEREF`, `EDGEREF`, `ROWREF`,
+`VECTORREF`, or `DECIMAL_TEXT`. If your tables received string literals for
+these types, recreate their schema and indexes in a fresh database and reload
+through the new writer before serving traffic. Resolve invalid literals and
+values that become duplicates after normalization during the reload.
+Opening an old file does not convert its existing rows or index keys.
+
+For example, a UUID field occupies 17 bytes in a native row (a one-byte tag
+and 16 bytes of data). A short `TEXT` field holding the same 36-character UUID
+uses 38 bytes. These are field sizes. File size also includes rows, indexes,
+catalogs and page allocation.
+
 See:
 
 - [Primitive Types](/types/primitives.md)

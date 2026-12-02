@@ -46,6 +46,21 @@ pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
     if let (Some(ls), Some(rs)) = (runtime_value_text_str(left), runtime_value_text_str(right)) {
         return ls == rs;
     }
+    // A text predicate accepts the same spellings as a column assignment,
+    // including hyphenated UUIDs and compressed IPv6 addresses.
+    if let (Value::Text(literal), native) | (native, Value::Text(literal)) = (left, right) {
+        if matches!(
+            native,
+            Value::Uuid(_)
+                | Value::MacAddr(_)
+                | Value::IpAddr(_)
+                | Value::RowRef(_, _)
+                | Value::VectorRef(_, _)
+        ) {
+            return reddb_types::coerce::coerce(literal, native.data_type(), None)
+                .is_ok_and(|parsed| parsed == *native);
+        }
+    }
     if let (Some(left), Some(right)) = (runtime_value_text(left), runtime_value_text(right)) {
         return left == right;
     }
