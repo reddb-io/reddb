@@ -1,5 +1,8 @@
 # KV benchmark suite
 
+For signed counters, see the [INCR and DECR comparison](../../docs/perf/kv-counter-rmw-2026-12-01.md)
+and its [native Rust benchmark](../../examples/kv_counter_bench.rs).
+
 The [SDK counter benchmark](../../docs/perf/sdk-kv-incr-2026-12-01.md) compares
 `kv.incr` with direct `KV INCR` over stdio and HTTP, including per-user and
 shared counters with TTL.
