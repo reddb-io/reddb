@@ -18,7 +18,7 @@ def docker(*args):
     return subprocess.run(["docker", *args], text=True, check=True, stdout=subprocess.PIPE).stdout.strip()
 
 
-def run_matrix(baseline, candidate, output, ops, resume=False):
+def run_matrix(baseline, candidate, output, ops, resume=False, repeat_contended=False):
     output.mkdir(parents=True, exist_ok=resume)
     prefix = "kv-incr-" + uuid.uuid4().hex[:12]
     net, probe, client = (prefix + suffix for suffix in ("-net", "-probe", "-client"))
@@ -30,6 +30,8 @@ def run_matrix(baseline, candidate, output, ops, resume=False):
                     clientCpuSet=client_set, durability="wal_durable_grouped", redisFsync="always",
                     baselineSha256=hashlib.sha256(baseline.read_bytes()).hexdigest(),
                     candidateSha256=hashlib.sha256(candidate.read_bytes()).hexdigest())
+    if repeat_contended:
+        manifest["repeat"] = "RedDB, 32 clients, reverse engine order"
     manifest_file = output / "manifest.json"
     results = output / "results.jsonl"
     completed = set()
@@ -126,7 +128,7 @@ def run_matrix(baseline, candidate, output, ops, resume=False):
                     dest = "/bench/" + label
                     client_env = ["-e", f"KV_BENCH_WORKERS={workers}", "-e", "KV_BENCH_RECOVERY_LEDGER=" + dest + ".ledger"]
                     driver = [client, "node", "rate-limit.mjs", "redis" if redis else "reddb", url]
-                    counts = [str(tokens), str(ops), "1"]
+                    counts = [str(tokens), str(ops), "2" if repeat_contended else "1"]
                     row = json.loads(docker("exec", *client_env, "-e", "KV_BENCH_PROFILE=" + dest + ".sync",
                             "-e", "KV_BENCH_SYNC_ONLY=1", "-e", "KV_BENCH_SYNC_COUNTER=/probe/count",
                             "-e", "KV_BENCH_OBSERVE_503=1", *driver, "replay", *counts))
@@ -155,6 +157,11 @@ def run_matrix(baseline, candidate, output, ops, resume=False):
                     subprocess.run(["docker", "logs", "--tail", "100", server_id], stdout=f, stderr=subprocess.STDOUT)
                 docker("rm", "-fv", server_id)
 
+        if repeat_contended:
+            for tokens, order in ((1, ("candidate", "baseline")), (256, ("baseline", "candidate"))):
+                for variant in order:
+                    cell(variant, 32, tokens)
+            return
         for workers in (32, 1):
             for tokens in (1, 256):
                 order = ("baseline", "redis", "candidate") if tokens == 1 else ("candidate", "redis", "baseline")
@@ -170,5 +177,6 @@ if __name__ == "__main__":
         parser.add_argument(argument, type=Path)
     parser.add_argument("--ops", type=int, default=46000)
     parser.add_argument("--resume", action="store_true", help="skip completed cells with matching binaries and parameters")
+    parser.add_argument("--repeat-contended", action="store_true", help="repeat the four concurrent RedDB cells in reverse engine order")
     args = parser.parse_args()
-    run_matrix(args.baseline, args.candidate, args.output, args.ops, args.resume)
+    run_matrix(args.baseline, args.candidate, args.output, args.ops, args.resume, args.repeat_contended)
