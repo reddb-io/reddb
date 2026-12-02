@@ -14,7 +14,8 @@ assert.ok(['load', 'replay', 'clock', 'recover'].includes(mode))
 const tokens = Number(tokenArg)
 const ops = Number(opsArg)
 const round = Number(roundArg)
-const workers = 32
+const workers = Number(process.env.KV_BENCH_WORKERS ?? 32)
+assert.ok(Number.isSafeInteger(workers) && workers >= 1 && workers <= 64)
 const limit = 100
 const ttl = 120_000
 const prefix = randomUUID()

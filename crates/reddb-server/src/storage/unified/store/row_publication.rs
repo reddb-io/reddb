@@ -314,6 +314,48 @@ impl UnifiedStore {
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
+        self.publish_row_group_with_transients(rows, &[])
+    }
+
+    /// The caller holds the RMW lock and allocated every RID in this chain.
+    /// Each increment has its own row and WAL transition. Intermediate deletes
+    /// remove rows inserted by this group, so rollback needs no disk preimage
+    /// for those IDs. Ordinary row publications still require every preimage.
+    pub(crate) fn publish_keyed_chain(
+        &self,
+        collection: &str,
+        entities: Vec<UnifiedEntity>,
+        metadata: &Metadata,
+        mut previous: Option<EntityId>,
+    ) -> Result<bool, StoreError> {
+        let ids: Vec<_> = entities.iter().map(|entity| entity.id).collect();
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut bytes = 0u64;
+        for entity in entities {
+            let old = previous.replace(entity.id);
+            let publication = RowPublication {
+                inserts: vec![(collection.to_owned(), entity, Some(metadata.clone()))],
+                deletes: old
+                    .into_iter()
+                    .map(|id| (collection.to_owned(), id))
+                    .collect(),
+                ..Default::default()
+            };
+            bytes = bytes.saturating_add(self.row_publication_bytes(&publication)?);
+            if bytes > self.config.group_commit.max_wal_bytes {
+                return Ok(false);
+            }
+            rows.push(publication);
+        }
+        self.publish_row_group_with_transients(rows, &ids)?;
+        Ok(true)
+    }
+
+    fn publish_row_group_with_transients(
+        &self,
+        rows: Vec<RowPublication>,
+        transients: &[EntityId],
+    ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
             Self::validate_row_publication(request)?;
@@ -367,6 +409,9 @@ impl UnifiedStore {
                     return Err(StoreError::Io(std::io::Error::other(
                         "overlapping row publications",
                     )));
+                }
+                if transients.contains(&id) {
+                    continue;
                 }
                 let entity = self
                     .try_get(collection, id, usize::MAX)?
