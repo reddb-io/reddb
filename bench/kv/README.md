@@ -2,6 +2,8 @@
 
 The [fixed-window rate limiter comparison](../../docs/perf/kv-rate-limit-46k-2026-12-02.md)
 measures RedDB and Redis with 46,000 requests across 256 tokens and one shared token.
+The [latency profile](../../docs/perf/kv-rate-limit-phases-2026-12-02.md) matches each
+increment to HTTP admission, key-lock and WAL timings and counts Redis AOF syncs.
 
 For signed counters, see the [INCR and DECR comparison](../../docs/perf/kv-counter-rmw-2026-12-01.md)
 and its [native Rust benchmark](../../examples/kv_counter_bench.rs).

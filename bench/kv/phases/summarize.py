@@ -12,7 +12,7 @@ PHASES = (
 )
 
 
-def summarize(path):
+def summarize(path, unavailable=()):
     samples = []
     frame_calls = superblock_calls = 0
     with gzip.open(path, "rt", newline="") as stream:
@@ -36,13 +36,23 @@ def summarize(path):
     def average(rows):
         return dict(zip(PHASES, map(statistics.fmean, zip(*rows))))
     count = len(samples)
+    attempts = [(row[0], row) for row in samples]
+    attempts.extend((error["clientMs"], None) for error in unavailable)
+    attempts.sort(key=lambda pair: pair[0])
+    latency, matched = attempts[math.ceil(len(attempts) * .99) - 1]
     return {
         "requests": count, "frame_sync_calls": frame_calls,
         "superblock_sync_calls": superblock_calls, "mean_ms": average(samples),
+        "all_attempts_p99_ms": latency,
+        "all_attempts_p99_phases_ms": dict(zip(PHASES, matched)) if matched else None,
         "p99_request_ms": dict(zip(PHASES, samples[math.ceil(count * .99) - 1])),
         "slowest_one_percent_mean_ms": average(samples[-math.ceil(count / 100):]),
     }
 
 
 if __name__ == "__main__":
-    print(json.dumps(summarize(sys.argv[1]), indent=2))
+    unavailable = []
+    if len(sys.argv) > 2:
+        with open(sys.argv[2], encoding="utf-8") as stream:
+            unavailable = json.load(stream)
+    print(json.dumps(summarize(sys.argv[1], unavailable), indent=2))
