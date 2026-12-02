@@ -35,7 +35,7 @@ Twelve paired rounds used 2,300 updates per case and 276,000 per revision. Each 
 | INCR | 32 | 32 | refresh | 22,832.6 | 23,356.5 | +2.3% | 3,976.2 | 3,882.7 |
 | DECR | 32 | 32 | refresh | 22,901.2 | 23,539.3 | +2.8% | 3,859.4 | 3,920.5 |
 
-With eight workers on a shared key, throughput improved in 10 of 12 pairs for INCR and 8 of 12 for DECR. Across all ten native scenarios, median throughput increased by 1.6% to 17.9%. Some p99 values still rose, including DECR with 32 workers refreshing a single TTL.
+With eight workers on a shared key, throughput improved in 10 of 12 pairs for INCR and 8 of 12 for DECR. Across all ten native scenarios, median throughput increased by 1.6% to 17.9%. Some p99 values still rose, including DECR with 32 workers refreshing a single TTL. The resident metadata probe went from 14 allocations (791 bytes) to 11 allocations (475 bytes), a 39.9% reduction in bytes allocated in this step. Peak live bytes in the probe went from 761 to 445.
 
 ### HTTP and synchronous WAL
 
