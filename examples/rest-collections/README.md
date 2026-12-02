@@ -113,6 +113,27 @@ The highest measured throughput without refusals occurred at 16 clients in both 
 
 A fresh instance at 16 clients ran for 60 seconds per mode with zero refusals. It served **93 successful req/s at 212.94 ms p95** with the cache off and **2,888 successful req/s at 5.85 ms p95** with the cache on. Of the 173,721 successful cache-enabled reads, 171,321 were full hits, 404 partial hits and 1,996 misses. To repeat this measurement, add `--clients 16 --seconds 60 --rounds 1` to the benchmark command. [Sustained results](../../bench/results/rest-collections-release-2026-12-02-sustained.json)
 
+### Public POST benchmark
+
+```sh
+cargo build --locked --release --bin red
+python examples/rest-collections/benchmark_visitor.py --red target/release/red --output visitor-results.json
+```
+
+Use `target/release/red.exe` on Windows. The benchmark posts to `/rest/v1/leads` without credentials. Eight tenants each have one open form. Every round starts each workload on a fresh file-backed database with the same seeded addresses per tenant. The new workload sends a different address for every request to a form. The duplicate workload replays each seeded address once. Different tenants receive the same address sequence.
+
+The benchmark enables the visitor IAM and row policies, tenant-scoped INSERT events, and both native KV rate counters. Each counter allows one million submissions per minute on this disposable instance. Clients use persistent HTTP/1.1 connections with one request outstanding each. Setup, warm-up and authenticated inspection take place outside the timer. The report pools successful latencies for p95 and divides the number of empty HTTP 201 receipts by elapsed wall time for throughput. It records refusals separately and verifies the resulting leads and original IDs through each tenant's own read session.
+
+RedDB 1.46.0 at commit `4e412b37f` ran on a shared Windows 11 workstation with a Ryzen 5 3600. The server and client shared the host. Each cell combines three runs of 1,024 POSTs, evenly distributed across the eight tenants.
+
+| Concurrent clients | New email req/s | New email p95 (ms) | Duplicate req/s | Duplicate p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 18.28 | 84.5 | 24.40 | 76.2 |
+| 8 | 46.34 | 311.8 | 41.09 | 393.7 |
+| 16 | 40.25 | 638.5 | 51.38 | 478.8 |
+
+All 18,432 measured submissions received an empty 201. The new workload added 9,216 leads, and the duplicate workload preserved every seeded row and ID. A preliminary series stopped on a warm-up timeout before its second round. The table uses the complete subsequent series. [All 18 measured runs](../../bench/results/rest-visitor-release-2026-12-02.json)
+
 ## Validation and deletion
 
 Errors have a JSON body with an `error` string. Malformed JSON, a non-object body, invalid native email values and invalid query parameters return 400. A well-formed JSON object with missing, extra or unsupported mutation fields returns 422. A rejected uniqueness constraint on INSERT returns 409. The HTTP checks exercise a real composite unique constraint on tenant, form and email in their disposable fixture. Applications choose their own uniqueness rules.
