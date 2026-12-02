@@ -489,6 +489,7 @@ export class RedDB {
       return new KvClient(client, collection)
     }, {
       put: defaultKv.put.bind(defaultKv),
+      incr: defaultKv.incr.bind(defaultKv),
       invalidateTags: defaultKv.invalidateTags.bind(defaultKv),
       watch: defaultKv.watch.bind(defaultKv),
       watchPrefix: defaultKv.watchPrefix.bind(defaultKv),

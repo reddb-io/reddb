@@ -672,11 +672,35 @@ impl<'a> KvAtomicOps<'a> {
         else {
             return Ok(None);
         };
-        Ok(match metadata.get("_ttl_ms") {
-            Some(MetadataValue::Int(ms)) if *ms >= 0 => Some(*ms as u64),
-            Some(MetadataValue::Timestamp(ms)) => Some(*ms),
-            _ => None,
-        })
+        Ok(kv_stored_ttl_ms(&metadata))
+    }
+
+    // The resident tag index is authoritative for ordinary in-memory KV. Under
+    // the key lock its selected RID also identifies the TTL for this mutation.
+    fn resident_counter_metadata(
+        &self,
+        collection: &str,
+        key: &str,
+        id: crate::storage::EntityId,
+        requested_ttl_ms: Option<u64>,
+    ) -> RedDBResult<(Vec<String>, Option<u64>)> {
+        let tags = self
+            .runtime
+            .inner
+            .kv_tag_index
+            .tags_for_key(collection, key);
+        let ttl_ms = match requested_ttl_ms {
+            Some(ttl_ms) => Some(ttl_ms),
+            None => self
+                .runtime
+                .inner
+                .db
+                .store()
+                .try_get_metadata(collection, id, usize::MAX)?
+                .as_ref()
+                .and_then(kv_stored_ttl_ms),
+        };
+        Ok((tags, ttl_ms))
     }
 
     /// Atomically increment (or decrement) a counter key. Returns the new value.
@@ -725,11 +749,23 @@ impl<'a> KvAtomicOps<'a> {
         // which drops whatever the previous version carried — so a plain
         // INCR silently made an expiring key permanent and cleared its tags.
         // Carry both forward unless the caller asked to change them.
-        let carried_tags = self.try_tags_for_key(collection, key)?;
-        let carried_ttl_ms = if ttl_ms.is_none() {
-            self.existing_ttl_ms(collection, key)?
-        } else {
-            None
+        let resident_id = existing.as_ref().map(|(_, id)| *id).filter(|_| {
+            !self.runtime.inner.db.options().mode.is_persistent()
+                && !versioned
+                && !history_store
+                    .get_collection(collection)
+                    .is_some_and(|manager| manager.has_backing())
+        });
+        let (carried_tags, ttl_ms) = match resident_id {
+            Some(id) => self.resident_counter_metadata(collection, key, id, ttl_ms)?,
+            None => {
+                let tags = self.try_tags_for_key(collection, key)?;
+                let ttl = match ttl_ms {
+                    Some(ms) => Some(ms),
+                    None => self.existing_ttl_ms(collection, key)?,
+                };
+                (tags, ttl)
+            }
         };
 
         if versioned {
@@ -738,7 +774,7 @@ impl<'a> KvAtomicOps<'a> {
                 collection,
                 key,
                 Value::Integer(next),
-                ttl_ms.or(carried_ttl_ms),
+                ttl_ms,
                 &carried_tags,
                 false,
                 Vec::new(),
@@ -758,27 +794,28 @@ impl<'a> KvAtomicOps<'a> {
         }
 
         let mut meta_vec: Vec<(String, crate::storage::unified::MetadataValue)> =
-            ttl_metadata(ttl_ms.or(carried_ttl_ms))
+            ttl_metadata(ttl_ms)
                 .map(|m| m.fields.into_iter().collect())
                 .unwrap_or_default();
         if let Some(tags_metadata) = kv_tags_metadata(&carried_tags) {
             meta_vec.push(tags_metadata);
         }
 
-        let output = super::kv_write::create(
-            self.runtime,
-            crate::application::entity::CreateKvInput {
-                collection: collection.to_string(),
-                key: key.to_string(),
-                value: reddb_types::Value::Integer(next),
-                metadata: meta_vec,
-            },
-            previous,
-        )?;
+        let input = crate::application::entity::CreateKvInput {
+            collection: collection.to_string(),
+            key: key.to_string(),
+            value: reddb_types::Value::Integer(next),
+            metadata: meta_vec,
+        };
+        let id = if resident_id.is_some() {
+            super::kv_write::create_returning_id(self.runtime, input, previous)?
+        } else {
+            super::kv_write::create(self.runtime, input, previous)?.id
+        };
         self.runtime
             .inner
             .kv_tag_index
-            .replace(collection, key, output.id, &carried_tags);
+            .replace(collection, key, id, &carried_tags);
 
         self.runtime.record_kv_watch_event(
             if existing.is_some() {
@@ -788,7 +825,7 @@ impl<'a> KvAtomicOps<'a> {
             },
             collection,
             key,
-            output.id.raw(),
+            id.raw(),
             existing
                 .as_ref()
                 .map(|(value, _)| reddb_types::Value::to_json(value)),
@@ -3810,6 +3847,14 @@ fn decode_vault_key(hex_key: &str) -> RedDBResult<[u8; 32]> {
     Ok(key)
 }
 
+fn kv_stored_ttl_ms(metadata: &Metadata) -> Option<u64> {
+    match metadata.get("_ttl_ms") {
+        Some(MetadataValue::Int(ms)) if *ms >= 0 => Some(*ms as u64),
+        Some(MetadataValue::Timestamp(ms)) => Some(*ms),
+        _ => None,
+    }
+}
+
 fn kv_tags_metadata(tags: &[String]) -> Option<(String, MetadataValue)> {
     if tags.is_empty() {
         return None;
@@ -4608,6 +4653,89 @@ mod tests {
         }
 
         assert_eq!(r.stats().kv.watch_streams_active, 0);
+    }
+
+    #[test]
+    fn counter_carries_metadata_without_resolving_the_key_again() {
+        use crate::storage::no_malloc_hot_paths::measure_allocations;
+        let runtime = RedDBRuntime::memory_only().expect("resident counters");
+        let ops = super::KvAtomicOps::new(&runtime);
+        let (_, id) = ops
+            .set_with_tags(
+                "rate",
+                "user:minute",
+                Value::Integer(1),
+                Some(60_000),
+                &["daily".into()],
+                false,
+            )
+            .expect("seed counter");
+        let (expected, repeated) = measure_allocations(|| {
+            (
+                ops.try_tags_for_key("rate", "user:minute").expect("tags"),
+                ops.existing_ttl_ms("rate", "user:minute").expect("TTL"),
+            )
+        });
+        let (actual, reused) = measure_allocations(|| {
+            ops.resident_counter_metadata("rate", "user:minute", id, None)
+                .expect("counter metadata")
+        });
+        assert_eq!(expected, actual);
+        assert!(
+            reused.allocs < repeated.allocs,
+            "{reused:?} vs {repeated:?}"
+        );
+        eprintln!("counter metadata, repeated key lookup {repeated:?}, selected RID {reused:?}");
+    }
+
+    #[test]
+    fn counter_reads_tags_and_expiry_from_the_selected_version() {
+        let runtime = rt();
+        let ops = super::KvAtomicOps::new(&runtime);
+        runtime
+            .execute_query("CREATE KV inventory")
+            .expect("collection");
+        runtime
+            .vcs_set_versioned("inventory", true)
+            .expect("version history");
+        for (value, tag) in [(12, "old"), (7, "current")] {
+            ops.set_with_tags(
+                "inventory",
+                "stock",
+                Value::Integer(value),
+                Some(60_000),
+                &[tag.into()],
+                false,
+            )
+            .expect("seed version");
+        }
+        runtime.inner.kv_tag_index.remove("inventory", "stock");
+        assert_eq!(
+            ops.incr(CollectionModel::Kv, "inventory", "stock", -2, None)
+                .expect("decrement"),
+            5
+        );
+        assert_eq!(
+            ops.existing_ttl_ms("inventory", "stock").expect("TTL"),
+            Some(60_000)
+        );
+        assert_eq!(
+            ops.try_tags_for_key("inventory", "stock").expect("tags"),
+            ["current"]
+        );
+        assert_eq!(
+            ops.incr(CollectionModel::Kv, "inventory", "stock", 3, Some(120_000))
+                .expect("increment"),
+            8
+        );
+        assert_eq!(
+            ops.existing_ttl_ms("inventory", "stock").expect("new TTL"),
+            Some(120_000)
+        );
+        assert_eq!(
+            ops.try_tags_for_key("inventory", "stock").expect("tags"),
+            ["current"]
+        );
     }
 
     #[test]

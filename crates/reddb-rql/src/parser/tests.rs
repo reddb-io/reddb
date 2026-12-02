@@ -7525,6 +7525,24 @@ fn test_parse_kv_incr_dotted_key_with_by() {
 }
 
 #[test]
+fn test_kv_counter_step_preserves_integer_precision() {
+    for (verb, sign) in [("INCR", 1), ("DECR", -1)] {
+        for (literal, magnitude) in [
+            ("9007199254740993", 9_007_199_254_740_993_i64),
+            ("9223372036854775806", i64::MAX - 1),
+            ("2.5", 3),
+            ("0", 1),
+            ("-2", 1),
+        ] {
+            let query = parse(&format!("KV {verb} hits BY {literal}")).expect("valid step");
+            assert!(
+                matches!(query, QueryExpr::KvCommand(KvCommand::Incr { by, .. }) if by == sign * magnitude)
+            );
+        }
+    }
+}
+
+#[test]
 fn test_parse_kv_incr_with_expire() {
     let q = parse("KV INCR counters.rate BY 1 EXPIRE 60 s").unwrap();
     assert!(matches!(

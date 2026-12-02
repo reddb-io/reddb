@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.46.0
+
+### Patch Changes
+
+- [#3100](https://github.com/reddb-io/reddb/pull/3100) [`04b89ec`](https://github.com/reddb-io/reddb/commit/04b89ecab4aa9969f5728bd6f209ea336cb4d4e5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep integer steps exact in `KV INCR` and `KV DECR`, including values above
+  2^53. Both commands reuse the selected row when updating an existing
+  counter in ordinary in-memory KV collections.
+
 ## 1.45.0
 
 ### Minor Changes
