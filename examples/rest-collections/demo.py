@@ -96,6 +96,9 @@ def publish(sql, check=False):
     }
     if check:
         resources["policy_probe"] = {"fields": ["id"], "key": "id"}
+        resources["owned_notes"] = {"fields": ["id", "owner", "title", "org"], "key": "id",
+                                   "insert": ["id", "owner", "title"], "update": ["owner", "title"],
+                                   "delete": True}
     payload = json.dumps(resources, separators=(",", ":")).replace("'", "''")
     sql(f"SET CONFIG rest.resources = '{payload}'")
 
@@ -199,6 +202,10 @@ def seed(db, admin, check=False):
                                         ["table:tags", "table:forms", "table:lead_tags"])]
         policies["remove"] = [allow(["delete"], ["table:leads"])]
         users.extend([("acme", "limited"), ("acme", "remove"), ("acme", "maintainer")])
+        sql("CREATE TABLE owned_notes (id TEXT PRIMARY KEY, owner TEXT, title TEXT, org TEXT) TENANT BY (org)")
+        sql("CREATE POLICY own ON owned_notes USING (owner=CURRENT_USER())")
+        for name in ("sales", "maintainer"):
+            policies[name].append(allow(["select", "insert", "update", "delete"], ["table:owned_notes"]))
     for name, rules in policies.items():
         request(db, "PUT", "/admin/policies/" + name,
                 {"id": name, "version": 1, "statements": rules}, admin)

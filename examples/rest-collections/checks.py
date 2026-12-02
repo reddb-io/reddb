@@ -339,6 +339,31 @@ def check(origin, sessions, db, admin):
     raw(sales, "DELETE", "leads/L43", 204, prefer="return=minimal")
     raw("acme.remove", "DELETE", "leads/L42", 204)
     assert call(sales, "GET", "leads") == []
+    mine = {"id": "n1", "owner": "sales", "title": "original"}
+    call(sales, "POST", "owned_notes", 201, mine)
+    for cache in ("false", "true"):
+        query(db, admin, f"SET CONFIG rest.cache.enabled = {cache}")
+        assert call(sales, "GET", "owned_notes") == [{**mine, "org": "acme"}]
+        for outsider in (other, "acme.maintainer"):
+            assert call(outsider, "GET", "owned_notes") == []
+            call(outsider, "GET", "owned_notes/n1", 404)
+            call(outsider, "PATCH", "owned_notes/n1", 404, {"title": "changed"})
+            call(outsider, "DELETE", "owned_notes/n1", 404)
+    call(sales, "POST", "owned_notes", 400, {**mine, "id": "n2", "owner": "maintainer"})
+    call(sales, "PATCH", "owned_notes/n1", 403, {"owner": "maintainer"})
+    try:
+        query(db, sessions[sales], "UPDATE owned_notes SET owner=$1 WHERE id=$2", "maintainer", "n1")
+    except Problem as err:
+        assert "row-level security" in str(err) or err.status == 403, (err.status, str(err))
+    else:
+        raise AssertionError("SQL changed the owner")
+    call(sales, "PATCH", "owned_notes/n1", 204, {"title": "edited"})
+    assert call(sales, "GET", "owned_notes/n1") == {**mine, "org": "acme", "title": "edited"}
+    query(db, admin, "DROP POLICY own ON owned_notes")
+    assert call(sales, "GET", "owned_notes") == []
+    query(db, admin, "CREATE POLICY read_own ON owned_notes FOR SELECT USING (owner=CURRENT_USER())")
+    call(sales, "DELETE", "owned_notes/n1", 404)
+    assert call(sales, "GET", "owned_notes/n1")["owner"] == "sales"
     print(f"Passed {checks} HTTP checks.")
 
 

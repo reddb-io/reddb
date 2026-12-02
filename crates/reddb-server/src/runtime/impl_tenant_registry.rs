@@ -9,67 +9,95 @@
 use super::*;
 
 impl RedDBRuntime {
-    /// Replay `tenant_tables.*.column` keys from red.config at boot so
-    /// `CREATE TABLE ... TENANT BY (col)` declarations persist across
-    /// restarts (Phase 2.5.4). Reads every row of the `red.config`
-    /// collection, picks the keys matching the tenant-marker shape,
-    /// and calls `register_tenant_table` for each.
-    ///
-    /// Safe no-op when `red.config` doesn't exist (first boot on a
-    /// fresh datadir).
-    pub(crate) fn rehydrate_tenant_tables(&self) {
+    pub(super) fn forget_dropped_table_rls(&self, table: &str) -> RedDBResult<()> {
+        let store = self.inner.db.store();
+        if self.tenant_column(table).is_some() {
+            store.try_set_config_tree(
+                &format!("tenant_tables.{table}.column"),
+                &crate::json!(null),
+            )?;
+        }
+        if self.inner.rls_requires_policy.read().contains(table) {
+            store.try_set_config_tree(&format!("rls.enabled.{table}"), &crate::json!(null))?;
+            store.try_set_config_tree(&format!("rls.required.{table}"), &crate::json!(null))?;
+        }
+        self.inner.tenant_tables.write().remove(table);
+        self.inner
+            .rls_policies
+            .write()
+            .retain(|(name, _), _| name != table);
+        self.inner.rls_requires_policy.write().remove(table);
+        self.inner.rls_enabled_tables.write().remove(table);
+        Ok(())
+    }
+
+    // Policy definitions are volatile. Remember that this table requires one even
+    // after DROP POLICY or a restart, when there may be no definitions to match.
+    pub(super) fn require_application_rls_policy(&self, table: &str) -> RedDBResult<()> {
+        self.db().store().try_set_config_tree(
+            &format!("rls.required.{table}"),
+            &crate::serde_json::Value::Bool(true),
+        )?;
+        self.inner.rls_requires_policy.write().insert(table.into());
+        Ok(())
+    }
+
+    /// Restore access boundaries before serving requests, including cold config rows.
+    pub(crate) fn rehydrate_tenant_tables(&self) -> RedDBResult<()> {
+        use reddb_types::Value;
+
         let store = self.inner.db.store();
         let Some(manager) = store.get_collection("red.config") else {
-            return;
+            return Ok(());
         };
-        // Replay in insertion order (SegmentManager iteration). Multiple
-        // toggles on the same table leave several rows behind — the
-        // last one processed wins because each register/unregister
-        // call overwrites the in-memory state.
-        for entity in manager.query_all(|_| true) {
-            let crate::storage::unified::entity::EntityData::Row(row) = &entity.data else {
-                continue;
+        let mut markers = std::collections::BTreeMap::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let Some(row) = entity.data.as_row() else {
+                return true;
             };
-            let Some(named) = &row.named else { continue };
-            let Some(reddb_types::Value::Text(key)) = named.get("key") else {
-                continue;
+            let Some(Value::Text(key)) = row.get_field("key") else {
+                return true;
             };
-            // Shape: tenant_tables.{table}.column
-            let Some(rest) = key.strip_prefix("tenant_tables.") else {
-                continue;
-            };
-            let Some((table, suffix)) = rest.rsplit_once('.') else {
-                // Issue #205 — a `tenant_tables.*` row that doesn't
-                // split cleanly is a schema-shape regression: the
-                // metadata writer must always emit the `.column`
-                // suffix, so reaching this branch means an upgrade
-                // with incompatible state or external tampering.
-                crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
-                    collection: "red.config".to_string(),
-                    detail: format!("malformed tenant_tables key: {key}"),
+            if key.starts_with("tenant_tables.")
+                || key.starts_with("rls.enabled.")
+                || key.starts_with("rls.required.")
+            {
+                let marker = markers.entry(key.clone()).or_insert((0, None));
+                if entity.id.raw() >= marker.0 {
+                    *marker = (entity.id.raw(), row.get_field("value").cloned());
                 }
-                .emit_global();
-                continue;
-            };
-            if suffix != "column" {
-                crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
-                    collection: "red.config".to_string(),
-                    detail: format!("unexpected tenant_tables suffix: {key}"),
-                }
-                .emit_global();
+            }
+            true
+        })?;
+        for (key, (_, value)) in markers {
+            if matches!(value, Some(Value::Null)) {
                 continue;
             }
-            match named.get("value") {
-                Some(reddb_types::Value::Text(column)) => {
-                    self.register_tenant_table(table, column);
+            if let Some(table) = key
+                .strip_prefix("tenant_tables.")
+                .and_then(|s| s.strip_suffix(".column"))
+            {
+                if let Some(Value::Text(column)) = value {
+                    self.register_tenant_table(table, &column);
+                    continue;
                 }
-                // Null / missing value = DISABLE TENANCY marker.
-                Some(reddb_types::Value::Null) | None => {
-                    self.unregister_tenant_table(table);
+            } else if let Some(table) = key.strip_prefix("rls.enabled.") {
+                if matches!(value, Some(Value::Boolean(true))) {
+                    self.inner.rls_enabled_tables.write().insert(table.into());
+                    self.inner.rls_requires_policy.write().insert(table.into());
+                    continue;
                 }
-                _ => {}
+            } else if let Some(table) = key.strip_prefix("rls.required.") {
+                if matches!(value, Some(Value::Boolean(true))) {
+                    self.inner.rls_requires_policy.write().insert(table.into());
+                    continue;
+                }
             }
+            return Err(RedDBError::Internal(format!(
+                "invalid row security marker: {key}"
+            )));
         }
+        Ok(())
     }
 
     /// Replay every persisted `MaterializedViewDescriptor` from the
@@ -173,6 +201,11 @@ impl RedDBRuntime {
     /// row-level security on the table. Idempotent — re-registering
     /// the same `(table, column)` replaces the prior auto-policy.
     pub fn register_tenant_table(&self, table: &str, column: &str) {
+        self.install_tenant_policy(table, column);
+        self.ensure_tenant_index(table, column);
+    }
+
+    pub(super) fn install_tenant_policy(&self, table: &str, column: &str) {
         use reddb_rql::ast::{CompareOp, CreatePolicyQuery, Expr, FieldRef, Filter, Span};
         self.inner
             .tenant_tables
@@ -226,13 +259,6 @@ impl RedDBRuntime {
             .rls_enabled_tables
             .write()
             .insert(table.to_string());
-
-        // Auto-build a hash index on the tenant column. Every read/write
-        // against a tenant-scoped table carries an implicit
-        // `col = CURRENT_TENANT()` predicate from the auto-policy, so an
-        // index on that column is on the hot path of every query. Without
-        // it, every SELECT/UPDATE/DELETE degrades to a full scan.
-        self.ensure_tenant_index(table, column);
     }
 
     /// Auto-create the hash index that backs the tenant-iso RLS predicate.
@@ -242,7 +268,7 @@ impl RedDBRuntime {
     ///   * `__tenant_idx_{table}` already exists (idempotent on rehydrate)
     ///   * the user already registered an index whose first column matches
     ///     (avoids redundant duplicates of a user-defined composite)
-    fn ensure_tenant_index(&self, table: &str, column: &str) {
+    pub(super) fn ensure_tenant_index(&self, table: &str, column: &str) {
         if column.contains('.') {
             return;
         }
@@ -357,7 +383,7 @@ impl RedDBRuntime {
             .read()
             .keys()
             .any(|(t, _)| t == table);
-        if !has_other_policies {
+        if !has_other_policies && !self.inner.rls_requires_policy.read().contains(table) {
             self.inner.rls_enabled_tables.write().remove(table);
         }
     }

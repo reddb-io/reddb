@@ -459,6 +459,7 @@ impl RedDBRuntime {
                 }),
                 rls_policies: parking_lot::RwLock::new(HashMap::new()),
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
+                rls_requires_policy: parking_lot::RwLock::new(HashSet::new()),
                 foreign_tables: Arc::new(crate::storage::fdw::ForeignTableRegistry::with_builtins()),
                 pending_tombstones: parking_lot::RwLock::new(HashMap::new()),
                 pending_versioned_updates: parking_lot::RwLock::new(HashMap::new()),
@@ -773,7 +774,7 @@ impl RedDBRuntime {
         // Phase 2.5.4: replay `tenant_tables.{table}.column` markers so
         // tables declared via `TENANT BY (col)` survive restart. Each
         // entry re-registers the auto-policy and flips RLS on again.
-        runtime.rehydrate_tenant_tables();
+        runtime.rehydrate_tenant_tables()?;
         // Issue #593 slice 9a — replay persisted materialized-view
         // descriptors so `CREATE MATERIALIZED VIEW v AS …` survives a
         // restart. Runs after the system-keyed collections bootstrap

@@ -61,6 +61,7 @@ impl RedDBRuntime {
             &format!("table '{}'", query.name),
         )?;
         // Check if the collection already exists.
+        let publication = store.vault_publication_lock.lock();
         let exists = store.get_collection(&query.name).is_some();
         if exists {
             if query.if_not_exists {
@@ -81,6 +82,14 @@ impl RedDBRuntime {
         let contract = collection_contract_from_create_table(query)?;
         crate::application::collection_contract_enforcer::validate_contract_expressions(&contract)?;
         validate_event_subscriptions(self, &query.name, &contract.subscriptions)?;
+        // Make tenancy durable and visible before publishing the collection.
+        if let Some(column) = &query.tenant_by {
+            store.try_set_config_tree(
+                &format!("tenant_tables.{}.column", query.name),
+                &crate::serde_json::Value::String(column.clone()),
+            )?;
+            self.install_tenant_policy(&query.name, column);
+        }
         // Create the collection.
         store
             .create_collection(&query.name)
@@ -107,6 +116,7 @@ impl RedDBRuntime {
             .db
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        drop(publication);
         self.refresh_table_planner_stats(&query.name);
         self.invalidate_result_cache();
         // Issue #120 — feed the create into the schema-vocabulary
@@ -143,22 +153,8 @@ impl RedDBRuntime {
             );
         }
 
-        // Table-scoped multi-tenancy (Phase 2.5.4).
-        //
-        // `CREATE TABLE t (...) TENANT BY (col)` declaration:
-        //   1. Persists the `tenant_tables.{table}.column` marker so
-        //      INSERTs can auto-fill and future opens re-hydrate.
-        //   2. Registers the table in the in-memory `tenant_tables`
-        //      HashMap used by the DML auto-fill path.
-        //   3. Installs an implicit RLS policy equivalent to
-        //      `USING (col = CURRENT_TENANT())` across all actions.
-        //   4. Flips `rls_enabled_tables` on so the policy applies.
-        if let Some(col) = &query.tenant_by {
-            store.set_config_tree(
-                &format!("tenant_tables.{}.column", query.name),
-                &crate::serde_json::Value::String(col.clone()),
-            );
-            self.register_tenant_table(&query.name, col);
+        if let Some(column) = &query.tenant_by {
+            self.ensure_tenant_index(&query.name, column);
         }
 
         let ttl_suffix = query
@@ -692,6 +688,7 @@ impl RedDBRuntime {
         store
             .drop_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        self.forget_dropped_table_rls(&query.name)?;
         self.inner.db.invalidate_vector_index(&query.name);
         self.inner.db.clear_collection_default_ttl_ms(&query.name);
         self.inner
@@ -1069,49 +1066,66 @@ impl RedDBRuntime {
                     ));
                 }
                 AlterOperation::EnableRowLevelSecurity => {
+                    self.require_application_rls_policy(&query.name)?;
+                    store.try_set_config_tree(
+                        &format!("rls.enabled.{}", query.name),
+                        &crate::serde_json::Value::Bool(true),
+                    )?;
                     self.inner
                         .rls_enabled_tables
                         .write()
                         .insert(query.name.clone());
-                    // Persist flag so RLS survives restart via red.config.
-                    store.set_config_tree(
-                        &format!("rls.enabled.{}", query.name),
-                        &crate::serde_json::Value::Bool(true),
-                    );
                     self.invalidate_plan_cache();
                     messages.push(format!("row level security enabled on '{}'", query.name));
                     self.invalidate_result_cache();
                 }
                 AlterOperation::DisableRowLevelSecurity => {
-                    self.inner.rls_enabled_tables.write().remove(&query.name);
-                    store.set_config_tree(
+                    if self.tenant_column(&query.name).is_some() {
+                        return Err(RedDBError::Query(
+                            "disable tenancy before disabling row level security".into(),
+                        ));
+                    }
+                    store.try_set_config_tree(
                         &format!("rls.enabled.{}", query.name),
                         &crate::serde_json::Value::Null,
-                    );
+                    )?;
+                    self.inner.rls_enabled_tables.write().remove(&query.name);
                     self.invalidate_plan_cache();
                     messages.push(format!("row level security disabled on '{}'", query.name));
                     self.invalidate_result_cache();
                 }
                 // Phase 2.5.4: retrofit tenancy onto an existing table.
                 AlterOperation::EnableTenancy { column } => {
-                    store.set_config_tree(
+                    store.try_set_config_tree(
                         &format!("tenant_tables.{}.column", query.name),
                         &crate::serde_json::Value::String(column.clone()),
-                    );
+                    )?;
                     self.register_tenant_table(&query.name, column);
                     self.invalidate_plan_cache();
+                    self.invalidate_result_cache();
                     messages.push(format!(
                         "tenancy enabled on '{}' by column '{column}'",
                         query.name
                     ));
                 }
                 AlterOperation::DisableTenancy => {
-                    store.set_config_tree(
+                    if self.is_rls_enabled(&query.name)
+                        && self.inner.rls_requires_policy.read().contains(&query.name)
+                    {
+                        // Removing the tenant marker must not remove the application's
+                        // independent RLS gate on the next open.
+                        store.try_set_config_tree(
+                            &format!("rls.enabled.{}", query.name),
+                            &crate::serde_json::Value::Bool(true),
+                        )?;
+                    }
+                    store.try_set_config_tree(
                         &format!("tenant_tables.{}.column", query.name),
                         &crate::serde_json::Value::Null,
-                    );
+                    )?;
                     self.unregister_tenant_table(&query.name);
                     self.invalidate_plan_cache();
+                    self.invalidate_result_cache();
                     messages.push(format!("tenancy disabled on '{}'", query.name));
                 }
                 AlterOperation::SetAppendOnly(on) => {
@@ -2099,6 +2113,7 @@ impl RedDBRuntime {
         store
             .drop_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        self.forget_dropped_table_rls(name)?;
         self.inner.db.invalidate_vector_index(name);
         self.inner.db.clear_collection_default_ttl_ms(name);
         self.inner

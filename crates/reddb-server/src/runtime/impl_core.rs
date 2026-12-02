@@ -2090,6 +2090,10 @@ impl RedDBRuntime {
             // query's WHERE for the table) arrives in Phase 2.5.2 via the
             // filter compiler; this dispatch only manages the catalog.
             QueryExpr::CreatePolicy(ref q) => {
+                if q.name.eq_ignore_ascii_case("__tenant_iso") {
+                    return Err(RedDBError::Query("reserved tenant policy name".into()));
+                }
+                self.require_application_rls_policy(&q.table)?;
                 let key = (q.table.clone(), q.name.clone());
                 self.inner
                     .rls_policies
@@ -2113,6 +2117,9 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropPolicy(ref q) => {
+                if q.name.eq_ignore_ascii_case("__tenant_iso") {
+                    return Err(RedDBError::Query("reserved tenant policy name".into()));
+                }
                 let removed = self
                     .inner
                     .rls_policies

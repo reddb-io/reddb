@@ -5,6 +5,64 @@ use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identit
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
+#[test]
+fn restart_requires_owner_policy_before_tenant_rows_are_visible(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("owned.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(path.clone()));
+    let own = "CREATE POLICY own ON notes USING (owner=CURRENT_USER())";
+    {
+        let rt = open()?;
+        rt.execute_query("CREATE TABLE notes (id INT, org TEXT, owner TEXT) TENANT BY (org)")?;
+        rt.execute_query("INSERT INTO notes (id,org,owner) VALUES (1,'a','writer'),(2,'a','peer'),(3,'b','writer')")?;
+        rt.execute_query(own)?;
+        rt.checkpoint()?;
+    }
+    let rt = open()?;
+    set_current_auth_identity("writer".into(), Role::Write);
+    set_current_tenant("a".into());
+    let visible = || rt.execute_query("SELECT id FROM notes ORDER BY id");
+    assert!(visible()?.result.records.is_empty());
+    clear_current_auth_identity();
+    clear_current_tenant();
+    rt.execute_query(own)?;
+    set_current_auth_identity("writer".into(), Role::Write);
+    set_current_tenant("a".into());
+    let rows = visible()?.result.records;
+    clear_current_auth_identity();
+    clear_current_tenant();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
+    Ok(())
+}
+
+#[test]
+fn recreated_tenant_table_starts_with_its_own_policies() -> Result<(), Box<dyn std::error::Error>> {
+    use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("recreated.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(path.clone()));
+    let create = "CREATE TABLE notes (id INT, org TEXT) TENANT BY (org)";
+    {
+        let rt = open()?;
+        rt.execute_query(create)?;
+        rt.execute_query("CREATE POLICY first_table ON notes USING (id=7)")?;
+        rt.execute_query("DROP TABLE notes")?;
+        rt.execute_query(create)?;
+        rt.execute_query("INSERT INTO notes (id,org) VALUES (1,'a'),(2,'b')")?;
+        rt.checkpoint()?;
+    }
+    let rt = open()?;
+    set_current_tenant("a".into());
+    let rows = rt.execute_query("SELECT id FROM notes")?.result.records;
+    clear_current_tenant();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
+    Ok(())
+}
+
 fn capture(rt: &RedDBRuntime, name: &str, sql: &str, field: &str, expected: &[&str]) -> Json {
     let mut row = Map::new();
     row.insert("name".into(), Json::String(name.into()));

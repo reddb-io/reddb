@@ -369,7 +369,9 @@ fn is_iam_policy_denial(message: &str) -> bool {
 /// - `:payload:*` → 413
 pub(crate) fn map_runtime_error(err: &crate::api::RedDBError) -> (u16, String) {
     use crate::api::RedDBError::*;
-    if matches!(err, Query(message) if is_iam_policy_denial(message)) {
+    if matches!(err, Query(message) if is_iam_policy_denial(message)
+        || message == "permission denied: updated row violates row-level security")
+    {
         return (403, "forbidden".to_string());
     }
     let msg = err.to_string();

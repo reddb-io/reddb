@@ -542,40 +542,34 @@ impl RedDBRuntime {
         if !self.is_rls_enabled(table) {
             return Vec::new();
         }
+        use reddb_rql::ast::Filter;
         let policies = self.inner.rls_policies.read();
-        policies
-            .iter()
-            .filter_map(|((t, _), p)| {
-                if t != table {
-                    return None;
-                }
-                // Kind gate — Table policies also apply to every
-                // other kind *iff* the policy predicate evaluates
-                // against entity fields that exist uniformly; the
-                // caller's kind filter is the stricter check, so
-                // match literally. Auto-tenancy policies stamp
-                // Table and the caller passes the concrete kind —
-                // we allow Table policies to apply cross-kind for
-                // backwards compat.
-                if p.target_kind != kind && p.target_kind != reddb_rql::ast::PolicyTargetKind::Table
-                {
-                    return None;
-                }
-                // Action gate — `None` means "ALL" actions.
-                if let Some(a) = p.action {
-                    if a != action {
-                        return None;
-                    }
-                }
-                // Role gate — `None` means "any role".
-                if let Some(p_role) = p.role.as_deref() {
-                    match role {
-                        Some(r) if r == p_role => {}
-                        _ => return None,
-                    }
-                }
-                Some((*p.using).clone())
-            })
-            .collect()
+        let mut tenant = None;
+        let mut allowed = Vec::new();
+        for ((collection, name), policy) in policies.iter() {
+            if collection != table {
+                continue;
+            }
+            if name == "__tenant_iso" {
+                tenant = Some((*policy.using).clone());
+                continue;
+            }
+            if (policy.target_kind == kind
+                || policy.target_kind == reddb_rql::ast::PolicyTargetKind::Table)
+                && policy.action.is_none_or(|a| a == action)
+                && policy.role.as_deref().is_none_or(|r| Some(r) == role)
+            {
+                allowed.push((*policy.using).clone());
+            }
+        }
+        let Some(tenant) = tenant else { return allowed };
+        match allowed
+            .into_iter()
+            .reduce(|a, b| Filter::Or(Box::new(a), Box::new(b)))
+        {
+            Some(user) => vec![Filter::And(Box::new(tenant), Box::new(user))],
+            None if !self.inner.rls_requires_policy.read().contains(table) => vec![tenant],
+            None => Vec::new(),
+        }
     }
 }
