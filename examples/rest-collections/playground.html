@@ -100,7 +100,8 @@ el("console").onsubmit=async event=>{
   const more=/^<(\/rest\/v1\/[^>]+)>; rel="next"$/.exec(res.headers.get("Link") || "");
   if(res.ok && more){nextPath=more[1];el("next").hidden=false}
   if(Array.isArray(json) && json[0]?.message_id)lastMessage=json[0].message_id;
-  el("status").value=method+" · HTTP "+res.status;
+  const retry=res.status===429 && res.headers.get("Retry-After");
+  el("status").value=method+" · HTTP "+res.status+(retry?" · tente novamente em "+retry+" s":"");
   el("result").textContent=text?JSON.stringify(json,null,2):"Sem corpo de resposta";
  } catch(error){if(current===revision){el("status").value="Requisição indisponível";el("result").textContent=error.message}}
 };

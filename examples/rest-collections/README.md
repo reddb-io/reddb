@@ -1,13 +1,13 @@
 # REST collections playground
 
-Run a disposable RedDB 1.45 instance and a loopback HTTP adapter with Python 3.10 or later. The adapter forwards each request using the caller's RedDB session. The temporary database contains synthetic records for Acme and Orbit.
+Run the collections adapter with Python 3.10+ and RedDB 1.46.0. The demo starts a disposable application database for Acme and Orbit and a private RedDB instance for rate-limit counters.
 
 ```sh
 python examples/rest-collections/demo.py --enable-rest --open
 python examples/rest-collections/demo.py --check
 ```
 
-Use `--red /path/to/red` to select a binary. The launcher prints the path to a private local HTML file that opens the playground with its disposable sessions. Ctrl+C stops both servers and removes the file and temporary database.
+Use `--red /path/to/red` to select a binary. The launcher prints the path to a private local HTML file that opens the playground with its disposable sessions. Ctrl+C stops the local servers and removes the temporary files.
 
 ## Enable REST per database
 
@@ -18,6 +18,25 @@ SET CONFIG rest.enabled = true;
 ```
 
 `rest.enabled` is a boolean key in `red.config`. Set it to `false` to disable the API. The adapter checks it for each authenticated request to `/rest/v1/`, including relationship reads, writes and queue operations. A missing key or any value other than boolean `true` yields 404 before the operation runs. Changes apply to new requests. Collection and tenant policies still govern each operation when enabled.
+
+## Authentication and rate limits
+
+The playground logs in to the application database with `POST /auth/login` using `tenant_id`, `username` and `password`. RedDB issues an expiring session token. Clients send `Authorization: Bearer <token>` to the collections adapter, which forwards the credential to RedDB. Service clients can present a native API key in the same header. RedDB authenticates the principal and applies its policies and row-level access on every data operation.
+
+RedDB 1.46 checks the credential's role on HTTP `POST /query`, which the adapter uses even for a REST GET. Provision these credentials with the native `write` role and use an explicit policy to restrict their collection actions (for example, `select` only). The demo uses this arrangement for its application sessions.
+
+Set the quota and fixed UTC window in the application database. For example:
+
+```sql
+SET CONFIG rest.rate_limit.window_seconds = 60;
+SET CONFIG rest.rate_limit.max_requests = 100;
+```
+
+The demo seeds a 60-second window and a quota of zero (off). When upgrading an existing demo database, initialize both integer keys and allow its REST principals to read them. A positive quota admits that many requests per authenticated tenant and username across all routes, sessions and API keys. Requests admitted to a route count even if its policy or input validation later rejects them. An excess request receives 429 and a `Retry-After` header in seconds before the operation runs. Invalid or unreadable quota configuration and counter-store failures return 503 when they prevent an admission decision.
+
+Each metered request performs one atomic `KV INCR` on the counter writer. The key includes the window duration and UTC window number. RedDB refreshes the counter TTL to twice the window on increment. All replicas serving one application database must use the same private counter writer and synchronized clocks.
+
+To use an existing writer, create the `rest_counters` KV collection and set `REDDB_REST_COUNTER_ORIGIN` and `REDDB_REST_COUNTER_TOKEN` on the adapter. On that separate database, provision a dedicated credential with role `write` and a policy allowing `select` and `insert` on `collection:rest_counters`. Use HTTPS for a remote origin. The browser receives only application credentials. The default demo and `--check` provision a local meter for you.
 
 ## Try the workflow
 

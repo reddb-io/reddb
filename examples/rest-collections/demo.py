@@ -1,4 +1,4 @@
-"""Run with Python 3.10+ and a RedDB 1.45 red executable."""
+"""Run with Python 3.10+ and a RedDB 1.46 red executable."""
 import argparse
 import contextlib
 from html import escape
@@ -67,6 +67,30 @@ def database(executable):
                     proc.wait()
 
 
+@contextlib.contextmanager
+def counter_store(executable, *, disposable=False):
+    origin = os.environ.get("REDDB_REST_COUNTER_ORIGIN")
+    token = os.environ.get("REDDB_REST_COUNTER_TOKEN")
+    if not disposable and (origin or token):
+        if not (origin and token):
+            raise ValueError("Set both REDDB_REST_COUNTER_ORIGIN and REDDB_REST_COUNTER_TOKEN")
+        yield origin.rstrip("/"), token
+        return
+    # Application credentials have no identity in this private database.
+    with database(executable) as (db, admin, _):
+        query(db, admin, "CREATE KV rest_counters")
+        name = "rest_meter"
+        request(db, "POST", "/auth/users", {"username": name, "password": secrets.token_urlsafe(32),
+                                            "role": "write"}, admin)
+        rule = {"effect": "allow", "actions": ["select", "insert"], "resources": ["collection:rest_counters"]}
+        request(db, "PUT", "/admin/policies/" + name,
+                {"id": name, "version": 1, "statements": [rule]}, admin)
+        request(db, "PUT", f"/admin/users/{name}/policies/{name}", {}, admin)
+        _, key = request(db, "POST", "/auth/api-keys",
+                         {"username": name, "role": "write", "name": "rest-counter"}, admin)
+        yield db, key["key"]
+
+
 def seed(db, admin, check=False):
     forms = [("site", "Site", "acme"), ("expo", "Expo", "orbit")]
     def sql(statement, *params):
@@ -74,6 +98,8 @@ def seed(db, admin, check=False):
 
     for key, value in REST_PAGE_DEFAULTS.items():
         sql(f"SET CONFIG rest.pagination.{key} = {value}")
+    sql("SET CONFIG rest.rate_limit.max_requests = 0")
+    sql("SET CONFIG rest.rate_limit.window_seconds = 60")
     definitions = {
         "forms": "id TEXT PRIMARY KEY, name TEXT, org TEXT",
         "leads": "id TEXT PRIMARY KEY, form_id TEXT, email EMAIL, status TEXT, org TEXT",
@@ -146,7 +172,8 @@ def seed(db, admin, check=False):
         policies["limited"] = [allow(["select"], ["table:leads", "table:tags"])]
         policies["remove"] = [allow(["delete"], ["table:leads"])]
         users.extend([("acme", "limited"), ("acme", "remove")])
-    config_keys = ["config:red.config/rest.enabled"]
+    config_keys = ["config:red.config/rest.enabled", "config:red.config/rest.rate_limit.max_requests",
+                   "config:red.config/rest.rate_limit.window_seconds"]
     config_keys.extend("config:red.config/rest.pagination." + key for key in REST_PAGE_DEFAULTS)
     for name, rules in policies.items():
         rules.append(allow(["config:read"], config_keys, scoped=False))
@@ -173,12 +200,14 @@ def main():
     args = parser.parse_args()
     exe = shutil.which(args.red)
     if not exe:
-        parser.error("Provide a RedDB 1.45 executable with --red")
+        parser.error("Provide a RedDB 1.46 executable with --red")
     print("Starting a disposable RedDB instance...", flush=True)
-    with database(os.path.abspath(exe)) as (db, admin, root):
+    exe = os.path.abspath(exe)
+    with database(exe) as (db, admin, root), counter_store(exe, disposable=args.check) as meter:
         sessions, owners = seed(db, admin, check=args.check)
         with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
             server.db = db
+            server.meter = meter
             server.form_owners = owners
             server.page = Path(__file__).with_name("playground.html").read_bytes()
             origin = f"http://127.0.0.1:{server.server_port}"
@@ -187,7 +216,7 @@ def main():
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    check(origin, sessions, db, admin)
+                    check(origin, sessions, db, admin, meter)
                 finally:
                     server.shutdown()
                     thread.join()

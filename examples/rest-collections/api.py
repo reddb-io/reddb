@@ -1,5 +1,6 @@
 """Loopback REST prototype. All data operations use the caller's RedDB session."""
 import base64
+import hashlib
 import hmac
 import json
 import re
@@ -8,6 +9,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
+from time import time_ns
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -39,9 +41,10 @@ LOCAL_HTTP = build_opener(ProxyHandler({}))
 
 
 class Problem(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, *, retry_after=None):
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
 
 def request(origin, method, path, body=None, token=None):
@@ -119,12 +122,46 @@ def related_rows(db, token, table, columns, field, keys, order, limit):
 
 
 def rest_config(db, token):
-    config, = query(db, token, "SELECT $config.rest.enabled AS enabled, "
+    config, = query(db, token, "SELECT CURRENT_TENANT() AS tenant, CURRENT_USER() AS principal, "
+                               "$config.rest.enabled AS enabled, "
+                               "$config.rest.rate_limit.max_requests AS quota, "
+                               "$config.rest.rate_limit.window_seconds AS window_seconds, "
                                "$config.rest.pagination.default_size AS size, "
                                "$config.rest.pagination.max_size AS cap")
     if config.get("enabled") is not True:
         raise Problem(404, "Unknown route")
     return config
+
+
+def charge_request(config, meter):
+    quota, seconds = config["quota"], config["window_seconds"]
+    if type(quota) is not int or not 0 <= quota < 2**63:
+        raise Problem(503, "Invalid or unavailable REST rate limit configuration")
+    if quota == 0:
+        return
+    if type(seconds) is not int or not 1 <= seconds <= (2**63 - 1) // 2000:
+        raise Problem(503, "Invalid or unavailable REST rate limit window")
+    if not isinstance(config["principal"], str) or not config["principal"]:
+        raise Problem(503, "Authenticated principal unavailable")
+    now = time_ns() // 1_000_000_000
+    window = now // seconds
+    identity = [config["tenant"], config["principal"], seconds, window]
+    key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    try:
+        origin, credential = meter
+        _, reply = request(origin, "POST", f"/v1/kv/rest_counters/w_{key}/incr",
+                           {"by": 1, "expire_ms": seconds * 2000}, credential)
+        counter, = reply["result"]["records"]
+        count = counter["values"]["value"]
+        if isinstance(count, dict):
+            count = int(count["$int"])
+        if type(count) is not int or count < 1:
+            raise ValueError("Invalid increment result")
+    except (Problem, URLError, TimeoutError, KeyError, TypeError, ValueError) as err:
+        raise Problem(503, "REST rate limit store unavailable") from err
+    if count > quota:
+        remaining = max(1, (window + 1) * seconds - time_ns() // 1_000_000_000)
+        raise Problem(429, "REST rate limit exceeded", retry_after=remaining)
 
 
 def page_size(config, raw_limit):
@@ -247,7 +284,7 @@ def dispatch(db, token, method, parts, filters, body, form_owners, config, delet
     if resource == "crm":
         if method != "POST" or filters:
             raise Problem(405, "Use POST for a queue operation")
-        org = one(run("SELECT CURRENT_TENANT() AS org"))["org"]
+        org = config["tenant"]
         if org not in ("acme", "orbit"):
             raise Problem(403, "Tenant queue unavailable")
         queue = org + "__crm"
@@ -267,7 +304,7 @@ def dispatch(db, token, method, parts, filters, body, form_owners, config, delet
             raise Problem(422, "Expected form_id and email")
         # The parent fixtures are immutable during this process. The tenant is
         # resolved by RedDB from the same authenticated token used for the insert.
-        tenant = one(run("SELECT CURRENT_TENANT() AS org"))["org"]
+        tenant = config["tenant"]
         if form_owners.get(body["form_id"]) != tenant or tenant is None:
             raise Problem(403, "forbidden")
         try:
@@ -356,7 +393,7 @@ def dispatch(db, token, method, parts, filters, body, form_owners, config, delet
 
 class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
-        next_url = delete_return = None
+        next_url = delete_return = retry_after = None
         try:
             address = urlsplit(self.path)
             if address.path == "/" and self.command == "GET":
@@ -372,6 +409,7 @@ class Handler(BaseHTTPRequestHandler):
             if not auth.startswith("Bearer ") or not auth[7:]:
                 raise Problem(401, "Session required")
             config = rest_config(self.server.db, auth[7:])
+            charge_request(config, self.server.meter)
             parts = address.path[len("/rest/v1/"):].split("/")
             if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,100}", part) for part in parts):
                 raise Problem(400, "Invalid path segment")
@@ -400,6 +438,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = result.items
         except Problem as err:
             status, result = err.status, {"error": str(err)}
+            retry_after = err.retry_after
         except ValueError:
             status, result = 400, {"error": "Invalid request"}
         except (URLError, TimeoutError):
@@ -410,6 +449,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
         if next_url:
             self.send_header("Link", f'<{next_url}>; rel="next"')
         if delete_return and status in (200, 204):

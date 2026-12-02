@@ -1,12 +1,84 @@
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from api import LOCAL_HTTP, Problem, query, request
+from api import Handler, LOCAL_HTTP, Problem, query, request
 
 
-def check(origin, sessions, db, admin):
+def check_rate_limit(origin, sessions, db, admin, meter, owners):
+    # Both adapters share the native counter writer. Pin the application clock
+    # to test a UTC window boundary without sleeping through a real minute.
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as replica:
+        replica.db, replica.meter, replica.form_owners = db, meter, owners
+        second = f"http://127.0.0.1:{replica.server_port}"
+        thread = threading.Thread(target=replica.serve_forever, daemon=True)
+        thread.start()
+        responses = []
+
+        def send(target, token, method="GET", path="leads", body=None):
+            req = Request(target + "/rest/v1/" + path, method=method,
+                          headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                          data=None if body is None else json.dumps(body).encode())
+            try:
+                result = LOCAL_HTTP.open(req, timeout=20)
+            except HTTPError as err:
+                result = err
+            with result:
+                return result.status, result.headers.get("Retry-After")
+
+        _, key = request(db, "POST", "/auth/api-keys", {"username": "sales", "tenant_id": "acme",
+                         "role": "write", "name": "rest-check", "expires_in_secs": 600}, admin)
+        sales, writer, worker = (sessions["acme." + name] for name in ("sales", "capture", "worker"))
+        tokens = [sales, key["key"]]
+        def race(i):
+            return send((origin, second)[(i // 2) % 2], tokens[i % 2])
+
+        def verify(actual, expected):
+            assert actual == expected, (actual, expected)
+            responses.append(actual)
+
+        try:
+            query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 2")
+            with patch("api.time_ns", return_value=6005 * 10**9) as clock:
+                verify(send(origin, "invalid-test-token"), (401, None))
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    results = list(pool.map(race, range(12)))
+                assert results.count((200, None)) == 2 and results.count((429, "55")) == 10, results
+                responses.extend(results)
+                verify(send(second, sales, "DELETE", "leads/L42"), (429, "55"))
+                verify(send(second, sessions["orbit.sales"], path="leads/L99"), (200, None))
+                verify(send(origin, writer), (403, None))
+                verify(send(second, writer), (403, None))
+                verify(send(origin, writer, "POST", body={"form_id":"site", "email":"blocked@example.test"}), (429, "55"))
+                for _ in range(2):
+                    verify(send(origin, worker), (403, None))
+                verify(send(second, worker, "POST", "crm/deliveries"), (429, "55"))
+                clock.return_value = 6060 * 10**9
+                verify(send(origin, key["key"], path="leads/L42"), (200, None))
+                verify(send(second, sales, path="leads/L99"), (404, None))
+                query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 3")
+                verify(send(second, sales), (200, None))
+                verify(send(origin, sales), (429, "60"))
+                replica.meter = (meter[0], "invalid-meter-credential")
+                verify(send(second, writer, "POST", body={"form_id":"site", "email":"blocked@example.test"}), (503, None))
+            query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 0")
+            verify(send(origin, sales), (503, None))
+            query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 60")
+            query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 0")
+            verify(send(second, sales), (200, None))  # disabled even with an unavailable counter
+            assert request(origin, "GET", "/rest/v1/leads?email=eq.blocked%40example.test", token=sales)[1] == []
+            return len(responses) + 1
+        finally:
+            replica.shutdown()
+            thread.join()
+
+
+def check(origin, sessions, db, admin, meter):
     checks = 0
     def call(actor, method, path, status=200, body=None):
         nonlocal checks
@@ -164,6 +236,7 @@ def check(origin, sessions, db, admin):
     call(worker, "POST", "crm/deliveries", 404)
     query(db, admin, "SET CONFIG rest.enabled = true")
     assert call(sales, "GET", "leads?email=eq.disabled%40example.test") == []
+    checks += check_rate_limit(origin, sessions, db, admin, meter, {"site":"acme", "expo":"orbit"})
     delivery, = call(worker, "POST", "crm/deliveries")
     assert delivery["payload"]["after"]["id"] == key
     assert delivery["payload"]["tenant"] == "acme"
