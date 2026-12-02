@@ -15,6 +15,9 @@ fn compact_native_storage_benchmark() {
     let ty = env::var("BENCH_TYPE").expect("BENCH_TYPE");
     let high = env::var("BENCH_HIGH").expect("BENCH_HIGH") == "1";
     let n = 4096usize;
+    let collections =
+        env::var("BENCH_COLLECTIONS").map_or(32, |s| s.parse::<usize>().expect("collection count"));
+    assert!(collections > 0 && collections <= n);
     let dir = tempfile::tempdir().expect("temporary database");
     let p = dir.path().join("data.rdb");
     let db = open(&p);
@@ -27,7 +30,7 @@ fn compact_native_storage_benchmark() {
         } else {
             j as u64 + 1
         };
-        let name = format!("collection_{:016x}", j % 32);
+        let name = format!("collection_{:016x}", j % collections);
         match ty.as_str() {
             "ROWREF" => Value::RowRef(name, id),
             "VECTORREF" => Value::VectorRef(name, id),
@@ -139,7 +142,7 @@ fn compact_native_storage_benchmark() {
     drop(db);
     let db = open(&p);
     assert!(query(&db, "SELECT v FROM items").result.records.is_empty());
-    let output = serde_json::json!({"rows":n,"type":ty,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"joins_us":joins,"delete_checkpoint_us":delete_checkpoint});
+    let output = serde_json::json!({"rows":n,"collections":collections,"type":ty,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"joins_us":joins,"delete_checkpoint_us":delete_checkpoint});
     fs::write(
         env::var("BENCH_OUT").expect("BENCH_OUT"),
         output.to_string(),

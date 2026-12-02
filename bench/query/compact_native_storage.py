@@ -34,19 +34,21 @@ def main():
         versions = [("before", args.before), ("after", args.after)]
         if run % 2:
             versions.reverse()
-        for kind in ["ROWREF", "VECTORREF", "DOCREF", "ARRAY"]:
+        workloads = [(kind,32) for kind in ("ROWREF","VECTORREF","DOCREF","ARRAY")]
+        workloads.extend([("DOCREF",1),("DOCREF",4096)])
+        for kind, collections in workloads:
             for high in [0, 1]:
                 for label, binary in versions:
-                    dest = args.output / f"{run}-{kind}-{high}-{label}.json"
+                    dest = args.output / f"{run}-{kind}-{collections}-{high}-{label}.json"
                     if dest.exists():
                         continue
                     with tempfile.TemporaryDirectory() as scratch:
                         result = Path(scratch) / "measurement.json"
                         measure(binary.resolve(), "compact_native_storage_benchmark", ["--ignored"], {
-                            "BENCH_TYPE": kind, "BENCH_HIGH": str(high), "BENCH_OUT": str(result),
+                            "BENCH_TYPE": kind, "BENCH_COLLECTIONS": str(collections), "BENCH_HIGH": str(high), "BENCH_OUT": str(result),
                         })
                         sample = json.loads(result.read_text())
-                        assert sample["rows"] == 4096 and sample["type"] == kind
+                        assert sample["rows"] == 4096 and sample["type"] == kind and sample["collections"] == collections
                         if label == "after" and kind != "ARRAY":
                             assert sample["dictionary_pages"] > 0, "no dictionary pages in SQL file"
                         dest.write_text(json.dumps(sample), encoding="utf-8")
