@@ -112,6 +112,26 @@ fn compact_native_storage_benchmark() {
         assert_eq!(hits.len(), if ty == "ARRAY" && !high { 64 } else { 1 });
         assert!(hits.iter().all(|r| r.get("v") == Some(&needle)));
     }
+    let mut joins = vec![];
+    if ty != "ARRAY" {
+        query(&db, &format!("CREATE TABLE probes (p {ty})"));
+        let params = (1..=16)
+            .map(|j| format!("(${j})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let needles = (0..16).map(&value).collect::<Vec<_>>();
+        db.execute_query_with_params(&format!("INSERT INTO probes (p) VALUES {params}"), &needles)
+            .expect("probe rows");
+        for _ in 0..5 {
+            let start = Instant::now();
+            let joined = query(
+                &db,
+                "SELECT items.v FROM items INNER JOIN probes ON items.v = probes.p",
+            );
+            joins.push(start.elapsed().as_micros());
+            assert_eq!(joined.result.records.len(), needles.len());
+        }
+    }
     let start = Instant::now();
     query(&db, "DELETE FROM items");
     db.checkpoint().expect("checkpoint deletes");
@@ -119,7 +139,7 @@ fn compact_native_storage_benchmark() {
     drop(db);
     let db = open(&p);
     assert!(query(&db, "SELECT v FROM items").result.records.is_empty());
-    let output = serde_json::json!({"rows":n,"type":ty,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"delete_checkpoint_us":delete_checkpoint});
+    let output = serde_json::json!({"rows":n,"type":ty,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"joins_us":joins,"delete_checkpoint_us":delete_checkpoint});
     fs::write(
         env::var("BENCH_OUT").expect("BENCH_OUT"),
         output.to_string(),
