@@ -97,6 +97,44 @@ pub fn coerce(
             .map_err(|e| e.to_string()),
         DataType::Boolean => parse_boolean(input),
         DataType::Text => Ok(Value::text(input.to_string())),
+        DataType::Blob => Ok(Value::Blob(input.as_bytes().to_vec())),
+        DataType::Timestamp => input
+            .parse::<i64>()
+            .map(Value::Timestamp)
+            .map_err(|e| e.to_string()),
+        DataType::Duration => input
+            .parse::<i64>()
+            .map(Value::Duration)
+            .map_err(|e| e.to_string()),
+        DataType::IpAddr => input
+            .trim()
+            .parse()
+            .map(Value::IpAddr)
+            .map_err(|_| "invalid IP address".into()),
+        DataType::MacAddr => parse_mac_addr(input).map(Value::MacAddr),
+        DataType::Uuid => parse_uuid(input).map(Value::Uuid),
+        DataType::NodeRef => Ok(Value::NodeRef(input.to_owned())),
+        DataType::EdgeRef => Ok(Value::EdgeRef(input.to_owned())),
+        DataType::VectorRef => {
+            parse_scoped_ref(input, "vector:").map(|(name, id)| Value::VectorRef(name, id))
+        }
+        DataType::RowRef => {
+            parse_scoped_ref(input, "row:").map(|(name, id)| Value::RowRef(name, id))
+        }
+        DataType::DecimalText => {
+            use crate::utils::json::{parse_json, JsonValue};
+            let token = input.trim();
+            if matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9'))
+                && matches!(
+                    parse_json(token),
+                    Ok(JsonValue::Integer(_) | JsonValue::Number(_) | JsonValue::Decimal(_))
+                )
+            {
+                Ok(Value::DecimalText(token.to_owned()))
+            } else {
+                Err("expected a JSON numeric literal".into())
+            }
+        }
         DataType::TimestampMs => parse_timestamp_ms(input),
         DataType::Ipv4 => parse_ipv4(input),
         DataType::Ipv6 => parse_ipv6(input),
@@ -138,8 +176,65 @@ pub fn coerce(
             .parse::<u32>()
             .map(Value::PageRef)
             .map_err(|e| e.to_string()),
-        _ => Ok(Value::text(input.to_string())), // fallback for unsupported coercions
+        DataType::Unknown
+        | DataType::Nullable
+        | DataType::TextZstd
+        | DataType::BlobZstd
+        | DataType::Json
+        | DataType::Array
+        | DataType::Vector
+        | DataType::Secret
+        | DataType::Password => Err(format!("{target} requires a typed value")),
     }
+}
+
+fn parse_uuid(input: &str) -> Result<[u8; 16], String> {
+    let text = input.trim();
+    let compact;
+    let hex = match text.len() {
+        32 => text,
+        36 if text.split('-').map(str::len).eq([8, 4, 4, 4, 12]) => {
+            compact = text.replace('-', "");
+            &compact
+        }
+        _ => return Err("invalid UUID".into()),
+    };
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid UUID".into());
+    }
+    u128::from_str_radix(hex, 16)
+        .map(u128::to_be_bytes)
+        .map_err(|_| "invalid UUID".into())
+}
+
+fn parse_mac_addr(input: &str) -> Result<[u8; 6], String> {
+    let mut bytes = [0; 6];
+    let mut parts = input.trim().split(':');
+    for byte in &mut bytes {
+        let part = parts.next().ok_or("invalid MAC address")?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid MAC address".into());
+        }
+        *byte = u8::from_str_radix(part, 16).map_err(|_| "invalid MAC address")?;
+    }
+    if parts.next().is_some() {
+        return Err("invalid MAC address".into());
+    }
+    Ok(bytes)
+}
+
+fn parse_scoped_ref(input: &str, prefix: &str) -> Result<(String, u64), String> {
+    let (name, id) = if let Some(scoped) = input.strip_prefix(prefix) {
+        scoped.rsplit_once(':')
+    } else {
+        input.rsplit_once('#')
+    }
+    .filter(|(name, _)| !name.is_empty())
+    .ok_or("expected a collection and numeric reference id")?;
+    Ok((
+        name.to_owned(),
+        id.parse().map_err(|_| "invalid reference id")?,
+    ))
 }
 
 fn parse_color(input: &str) -> Result<Value, String> {
@@ -676,6 +771,61 @@ fn civil_days(year: i32, month: u32, day: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_literals_keep_their_native_type() {
+        for (target, input, expected) in [
+            (
+                DataType::Uuid,
+                "00112233-4455-6677-8899-aabbccddeeff",
+                Value::Uuid(0x00112233445566778899aabbccddeeff_u128.to_be_bytes()),
+            ),
+            (
+                DataType::MacAddr,
+                "01:23:45:67:89:ab",
+                Value::MacAddr([1, 35, 69, 103, 137, 171]),
+            ),
+            (
+                DataType::IpAddr,
+                "::1",
+                Value::IpAddr(std::net::Ipv6Addr::LOCALHOST.into()),
+            ),
+            (DataType::NodeRef, "user-7", Value::NodeRef("user-7".into())),
+            (DataType::EdgeRef, "edge-7", Value::EdgeRef("edge-7".into())),
+            (
+                DataType::RowRef,
+                "row:users:42",
+                Value::RowRef("users".into(), 42),
+            ),
+            (
+                DataType::VectorRef,
+                "vector:embeddings:7",
+                Value::VectorRef("embeddings".into(), 7),
+            ),
+            (
+                DataType::DecimalText,
+                "9007199254740993.0100",
+                Value::DecimalText("9007199254740993.0100".into()),
+            ),
+        ] {
+            assert_eq!(coerce(input, target, None), Ok(expected), "{target}");
+        }
+    }
+
+    #[test]
+    fn malformed_declared_literals_are_rejected() {
+        for (target, input) in [
+            (DataType::Uuid, "invalid"),
+            (DataType::MacAddr, "aa:bb:cc:dd:ee"),
+            (DataType::IpAddr, "300.1.2.3"),
+            (DataType::RowRef, "row:users:unknown"),
+            (DataType::VectorRef, "vector::7"),
+            (DataType::DecimalText, "01"),
+            (DataType::DecimalText, "1.23x"),
+        ] {
+            assert!(coerce(input, target, None).is_err(), "{target}");
+        }
+    }
 
     // --- Color ---
 
