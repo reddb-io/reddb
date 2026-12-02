@@ -18,8 +18,8 @@ def docker(*args):
     return subprocess.run(["docker", *args], text=True, check=True, stdout=subprocess.PIPE).stdout.strip()
 
 
-def run_matrix(baseline, candidate, output, ops):
-    output.mkdir(parents=True, exist_ok=False)
+def run_matrix(baseline, candidate, output, ops, resume=False):
+    output.mkdir(parents=True, exist_ok=resume)
     prefix = "kv-incr-" + uuid.uuid4().hex[:12]
     net, probe, client = (prefix + suffix for suffix in ("-net", "-probe", "-client"))
     cores = int(docker("info", "--format", "{{.NCPU}}"))
@@ -30,7 +30,18 @@ def run_matrix(baseline, candidate, output, ops):
                     clientCpuSet=client_set, durability="wal_durable_grouped", redisFsync="always",
                     baselineSha256=hashlib.sha256(baseline.read_bytes()).hexdigest(),
                     candidateSha256=hashlib.sha256(candidate.read_bytes()).hexdigest())
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    manifest_file = output / "manifest.json"
+    results = output / "results.jsonl"
+    completed = set()
+    if resume:
+        if json.loads(manifest_file.read_text()) != manifest:
+            raise ValueError("recorded binaries or test parameters differ")
+        if results.exists():
+            for line in results.read_text().splitlines():
+                row = json.loads(line)
+                completed.add((row["variant"], row["workers"], row["tokens"], "inFlight" in row))
+    else:
+        manifest_file.write_text(json.dumps(manifest, indent=2))
     with ExitStack() as cleanup:
         docker("network", "create", "--internal", net)
         cleanup.callback(docker, "network", "rm", net)
@@ -52,6 +63,8 @@ def run_matrix(baseline, candidate, output, ops):
         docker("exec", client, "sh", "-ec", "truncate -s 24 /probe/count && chmod 666 /probe/count")
 
         def cell(variant, workers, tokens, crash=False):
+            if (variant, workers, tokens, crash) in completed:
+                return
             redis = variant == "redis"
             label = f"{variant}-{workers}-{tokens}" + ("-inflight" if crash else "")
             print("Starting", label, flush=True)
@@ -68,7 +81,7 @@ def run_matrix(baseline, candidate, output, ops):
                 for setting in ("REDDB_AUTH=false", "REDDB_REQUIRE_AUTH=false", "REDDB_VAULT=false",
                                 "REDDB_WIRE_BIND_ADDR=", "REDDB_GRPC_BIND_ADDR=", "REDDB_BOOTSTRAP_PRESET=",
                                 "REDDB_MEMORY_BUDGET=1073741824", "REDDB_RUNTIME_RESULT_CACHE_ENABLED=false",
-                                "REDDB_DURABILITY=sync", "REDDB_DURABILITY_MODE=sync"):
+                                "REDDB_DURABILITY=wal_durable_grouped", "REDDB_DURABILITY_MODE=wal_durable_grouped"):
                     args += ["-e", setting]
                 args += ["-v", "/data/red", "--entrypoint", "/probe/" + variant, REDDB,
                          "server", "--http", "--http-bind", "0.0.0.0:5000", "--path", "/data/red/bench.rdb",
@@ -81,7 +94,11 @@ def run_matrix(baseline, candidate, output, ops):
                             raise RuntimeError(label + ": server exited before readiness")
                         check = (["exec", server_id, "redis-cli", "ping"] if redis else
                                  ["exec", client, "node", "-e", "fetch('http://db:5000/health').then(r=>console.log(r.status)).catch(()=>{})"])
-                        if docker(*check) == ("PONG" if redis else "200"):
+                        try:
+                            response = docker(*check)
+                        except subprocess.CalledProcessError:
+                            response = ""
+                        if response == ("PONG" if redis else "200"):
                             return
                         time.sleep(.25)
                     raise RuntimeError(label + ": startup timeout")
@@ -126,8 +143,11 @@ def run_matrix(baseline, candidate, output, ops):
                         docker("cp", client + ":" + dest + ".sync.unavailable.json", str(output / (label + "-errors.json")))
                     else:
                         assert row["allowed"] == min(ops, 100 * tokens)
-                row.update(variant=variant)
-                with (output / "results.jsonl").open("a") as f:
+                    if ops == 46000 and workers == tokens == 1:
+                        row["clock"] = json.loads(docker("exec", "-e", "KV_BENCH_WORKERS=1",
+                            *driver, "clock", *counts))
+                row.update(variant=variant, workers=workers, tokens=tokens)
+                with results.open("a") as f:
                     print(json.dumps(row, separators=(",", ":")), file=f)
                 print("Completed", label, json.dumps(row), flush=True)
             finally:
@@ -135,7 +155,7 @@ def run_matrix(baseline, candidate, output, ops):
                     subprocess.run(["docker", "logs", "--tail", "100", server_id], stdout=f, stderr=subprocess.STDOUT)
                 docker("rm", "-fv", server_id)
 
-        for workers in (1, 32):
+        for workers in (32, 1):
             for tokens in (1, 256):
                 order = ("baseline", "redis", "candidate") if tokens == 1 else ("candidate", "redis", "baseline")
                 for variant in order:
@@ -149,5 +169,6 @@ if __name__ == "__main__":
     for argument in ("baseline", "candidate", "output"):
         parser.add_argument(argument, type=Path)
     parser.add_argument("--ops", type=int, default=46000)
+    parser.add_argument("--resume", action="store_true", help="skip completed cells with matching binaries and parameters")
     args = parser.parse_args()
-    run_matrix(args.baseline, args.candidate, args.output, args.ops)
+    run_matrix(args.baseline, args.candidate, args.output, args.ops, args.resume)
