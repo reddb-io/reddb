@@ -1,6 +1,7 @@
 // Run inside a dedicated client against a fresh RedDB or Redis instance.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { connect } from '@reddb-io/client'
@@ -9,7 +10,7 @@ import { Agent, setGlobalDispatcher } from 'undici'
 
 const [engine, url, mode, tokenArg, opsArg, roundArg] = process.argv.slice(2)
 assert.ok(['reddb', 'redis'].includes(engine))
-assert.ok(['load', 'replay', 'clock'].includes(mode))
+assert.ok(['load', 'replay', 'clock', 'recover'].includes(mode))
 const tokens = Number(tokenArg)
 const ops = Number(opsArg)
 const round = Number(roundArg)
@@ -23,8 +24,19 @@ async function open() {
   if (engine === 'reddb') {
     const agent = new Agent({ connections: workers, pipelining: 1 })
     setGlobalDispatcher(agent)
+    const frontend = process.env.KV_BENCH_COUNTER_URL
+    if (frontend && mode !== 'recover') {
+      const call = async command => {
+        const response = await fetch(frontend, { method: 'POST', body: JSON.stringify([command]) })
+        const result = await response.json()
+        if (!response.ok) throw Object.assign(new Error(result.message), result)
+        return result[0]
+      }
+      return { incr: (_lane, key, ttl) => call({ op: 'incr', key, ttl }),
+        get: key => call({ op: 'get', key }), close: () => agent.close() }
+    }
     const db = await connect(url)
-    await db.query('CREATE KV IF NOT EXISTS rate_limits')
+    if (mode !== 'recover') await db.query('CREATE KV IF NOT EXISTS rate_limits')
     const kv = db.kv('rate_limits')
     return {
       incr: (_lane, key, expires) => kv.incr(key, { expireMs: expires }),
@@ -110,6 +122,9 @@ async function load(store) {
     group.lastStart = Math.max(group.lastStart, requestTimes[i])
   }
   const perMinute = []
+  const ledger = process.env.KV_BENCH_RECOVERY_LEDGER
+  if (ledger) assert.equal(mode, 'replay', 'recovery checks use one fixed minute')
+  const expected = []
   let verifiedStored = 0
   for (const [minute, groups] of windows) {
     let attempts = 0, admissions = 0, maxAdmitted = 0, errors = 0
@@ -132,6 +147,8 @@ async function load(store) {
         const stored = await store.get(windowKey(token, minute * 60_000))
         if (!group.errors) assert.equal(stored, total)
         else assert.ok((stored ?? 0) >= (group.values.at(-1) ?? 0) && (stored ?? 0) <= total)
+        if (ledger) expected.push({ key: windowKey(token, minute * 60_000), stored,
+          acknowledged: group.values.length, unconfirmed: group.errors })
         verifiedStored++
       }
       attempts += total
@@ -143,6 +160,7 @@ async function load(store) {
       ...(errors ? { errors } : {}) })
   }
   latencyMs.sort()
+  if (ledger) writeFileSync(ledger, JSON.stringify(expected))
   const admissions = perMinute.reduce((sum, row) => sum + row.allowed, 0)
   const errors = perMinute.reduce((sum, row) => sum + (row.errors ?? 0), 0)
   return { engine, mode, round, tokens, workers, ops, elapsedMs, opsPerSec: ops * 1000 / elapsedMs,
@@ -178,7 +196,15 @@ async function checkClock(store) {
 
 const store = await open()
 try {
-  console.log(JSON.stringify(mode === 'clock' ? await checkClock(store) : await load(store)))
+  if (mode === 'recover') {
+    const entries = JSON.parse(readFileSync(process.env.KV_BENCH_RECOVERY_LEDGER, 'utf8'))
+    assert.equal(entries.length, tokens)
+    for (const entry of entries) assert.equal(await store.get(entry.key), entry.stored)
+    console.log(JSON.stringify({ keys: entries.length,
+      acknowledged: entries.reduce((sum, entry) => sum + entry.acknowledged, 0) }))
+  } else {
+    console.log(JSON.stringify(mode === 'clock' ? await checkClock(store) : await load(store)))
+  }
 } finally {
   await store.close()
 }

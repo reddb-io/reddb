@@ -6,6 +6,7 @@ import { gzipSync } from 'node:zlib'
 // Only the private, patched binary emits this header. Match it to the exact
 // client's latency sample even when concurrently completed responses reorder.
 export function profile(engine, output) {
+  const syncOnly = engine === 'redis' || process.env.KV_BENCH_SYNC_ONLY === '1'
   const scope = new AsyncLocalStorage()
   const fetch = globalThis.fetch
   const samples = []
@@ -18,7 +19,7 @@ export function profile(engine, output) {
     return [0, 8, 16].map(offset => Number(buffer.readBigUInt64LE(offset)))
   }
 
-  if (engine === 'reddb') {
+  if (!syncOnly) {
     globalThis.fetch = async (...args) => {
       const index = scope.getStore()
       const response = await fetch(...args)
@@ -52,17 +53,18 @@ export function profile(engine, output) {
   return {
     start(latencyMs) {
       clientLatencies = latencyMs
-      if (engine === 'redis') initialSyncs = snapshot()
+      if (syncOnly) initialSyncs = snapshot()
     },
     measure(index, increment) {
       if (engine === 'redis') return increment()
-      return scope.run(index, increment).catch(error => {
+      const pending = syncOnly ? increment() : scope.run(index, increment)
+      return pending.catch(error => {
         if (process.env.KV_BENCH_OBSERVE_503 === '1' && error.data?.status === 503) {
           unavailable.set(index, { index, code: error.code, stage: error.data.stage,
             execution: error.data.execution, deadlineMs: error.data.limit })
           return null
         }
-        if (!failed) {
+        if (!failed && !syncOnly) {
           failed = true
           writeTrace(output + '.partial.gz', clientLatencies, false)
           writeFileSync(output + '.error.json', JSON.stringify({
@@ -74,14 +76,14 @@ export function profile(engine, output) {
       })
     },
     finish(latencyMs) {
-      if (engine === 'redis') {
+      if (syncOnly) {
         const [calls, ns, failed] = snapshot().map((v, i) => v - initialSyncs[i])
         assert.ok(calls > 0 && ns > 0)
         assert.equal(failed, 0)
         writeFileSync(output, JSON.stringify({ ops: latencyMs.length, calls, ns, failed }))
-        return
+      } else {
+        writeTrace(output, latencyMs, true)
       }
-      writeTrace(output, latencyMs, true)
       if (unavailable.size > 0) {
         const errors = Array.from(unavailable.values(), row => ({
           ...row, clientMs: latencyMs[row.index],
