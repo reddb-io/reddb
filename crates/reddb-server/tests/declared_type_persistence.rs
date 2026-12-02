@@ -28,6 +28,19 @@ fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
         db.checkpoint().expect("persist the row and indexes");
     }
     let db = open();
+    for predicate in [
+        "token = '00112233-4455-6677-8899-aabbccddeeff'",
+        "mac = 'DE:AD:BE:EF:00:42'",
+        "link = 'row:other:42'",
+    ] {
+        let sql = format!("SELECT id FROM assets WHERE {predicate}");
+        let found = db
+            .execute_query(&sql)
+            .expect("text literal lookup")
+            .result
+            .records;
+        assert_eq!(found.len(), 1, "{predicate}");
+    }
     let rows = db
         .execute_query("SELECT token, mac, amount, link FROM assets WHERE id = 1")
         .expect("read after reopen")

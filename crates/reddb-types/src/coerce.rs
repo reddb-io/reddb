@@ -227,7 +227,7 @@ fn parse_scoped_ref(input: &str, prefix: &str) -> Result<(String, u64), String> 
     let (name, id) = if let Some(scoped) = input.strip_prefix(prefix) {
         scoped.rsplit_once(':')
     } else {
-        input.rsplit_once('#')
+        input.rsplit_once('#').or_else(|| input.rsplit_once(':'))
     }
     .filter(|(name, _)| !name.is_empty())
     .ok_or("expected a collection and numeric reference id")?;
