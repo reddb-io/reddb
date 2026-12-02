@@ -62,7 +62,8 @@ def main():
                         print(dest.name, sample["bytes"], flush=True)
         dest = args.output / f"{run}-merge.json"
         if not args.embedded and not dest.exists():
-            stdout = measure(args.tree.resolve(), "reference_dictionary_survives_page_moves_and_reopen", [], {})
+            order = {"REDDB_BENCH_COMPACT_FIRST": "1"} if run % 2 else {}
+            stdout = measure(args.tree.resolve(), "reference_dictionary_survives_page_moves_and_reopen", [], order)
             pattern = r"physical_merge compact=(false|true) delete_us=(\d+) pages_freed=(\d+)"
             physical = {k: {"delete_us": int(t), "pages_freed": int(n)}
                         for k, t, n in re.findall(pattern, stdout)}

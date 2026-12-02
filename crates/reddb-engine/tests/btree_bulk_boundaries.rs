@@ -343,7 +343,8 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
     };
     use reddb_types::Value;
     use std::time::Instant;
-    for compact in [false, true] {
+    let first = std::env::var_os("REDDB_BENCH_COMPACT_FIRST").is_some();
+    for compact in [first, !first] {
         let fixture = Fixture::new();
         let path = fixture.0.join("references.rdb");
         let file = StdVfs.open(&path, OpenMode::create_keep()).expect("open");
