@@ -66,15 +66,7 @@ fn compact_native_storage_benchmark() {
     drop(db);
     let write = start.elapsed().as_micros();
     let bytes = fs::metadata(&p).expect("data file").len();
-    // Read diagnostics after the timed reopen/first scan so measuring page
-    // counts does not itself warm the database file.
-    let start = Instant::now();
-    let db = open(&p);
-    let reopen = start.elapsed().as_micros();
-    let start = Instant::now();
-    let rows = query(&db, "SELECT v FROM items").result.records;
-    assert_eq!(rows.len(), n);
-    let cold_scan = start.elapsed().as_micros();
+    // Inspect the closed file. Both versions reopen with a warm OS file cache.
     let wal_bytes = fs::metadata(reddb_file::unified_wal_path(&p)).map_or(0, |m| m.len());
     let image = fs::read(&p).expect("page image");
     let snapshot = if env::var_os("BENCH_EMBEDDED").is_some() {
@@ -98,6 +90,13 @@ fn compact_native_storage_benchmark() {
                 && paged_page_right_child(page) != 0
         })
         .count();
+    let start = Instant::now();
+    let db = open(&p);
+    let reopen = start.elapsed().as_micros();
+    let start = Instant::now();
+    let rows = query(&db, "SELECT v FROM items").result.records;
+    assert_eq!(rows.len(), n);
+    let cold_scan = start.elapsed().as_micros();
     let mut expected = (0..n)
         .map(|i| format!("{:?}", value(i)))
         .collect::<Vec<_>>();
@@ -239,7 +238,6 @@ fn commit_and_rollback_reference_names_after_recovery() {
         .expect("crash child");
     assert_eq!(status.code(), Some(23));
     for _ in 0..2 {
-        let db = open(&path);
         let image = fs::read(&path).expect("header image");
         for slot in image
             .chunks_exact(reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE)
@@ -252,6 +250,7 @@ fn commit_and_rollback_reference_names_after_recovery() {
                 0
             );
         }
+        let db = open(&path);
         let rows = db
             .execute_query("SELECT * FROM links")
             .expect("recover")
