@@ -334,3 +334,131 @@ fn duplicate_at_next_leaf_boundary_is_rejected_without_corrupting_existing_rows(
         previous = Some(key);
     }
 }
+
+#[test]
+fn reference_dictionary_survives_page_moves_and_reopen() {
+    use reddb_engine::storage::{
+        entity::{EntityId, UnifiedEntity},
+        metadata_codec::{serialize_entity_record, serialize_paged_entity_record},
+    };
+    use reddb_types::Value;
+    use std::time::Instant;
+    for compact in [false, true] {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("references.rdb");
+        let file = StdVfs.open(&path, OpenMode::create_keep()).expect("open");
+        let pager = Arc::new(
+            Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true)
+                .expect("pager"),
+        );
+        let tree = BTree::new(pager.clone());
+        let encode = if compact {
+            serialize_paged_entity_record
+        } else {
+            serialize_entity_record
+        };
+        let mut records = Vec::new();
+        for i in 0..4096u64 {
+            let name = format!("collection_{:016x}", i % 32);
+            let row = UnifiedEntity::table_row(
+                EntityId::new(i + 1024),
+                "items",
+                i,
+                vec![
+                    Value::RowRef(name.clone(), i),
+                    Value::DocRef(name.clone(), u64::MAX - i),
+                    Value::Array(vec![Value::VectorRef(name, i), Value::Integer(-7)]),
+                ],
+            );
+            records.push((
+                i.to_be_bytes().to_vec(),
+                encode(&row, None, reddb_file::STORE_VERSION_CURRENT),
+            ));
+        }
+        tree.bulk_insert_sorted(&records)
+            .expect("bulk insert and split");
+        if compact {
+            let mut stored = vec![0];
+            stored.extend_from_slice(&records[0].1);
+            assert!(
+                reddb_file::btree_value_layout::btree_reference_parts(&stored).is_some(),
+                "fixture needs a shareable vocabulary (record bytes {}, prefix {:?})",
+                stored.len(),
+                &stored[..8]
+            );
+        }
+        let root = tree.root_page_id();
+        let mut page = pager.read_page(root).expect("root");
+        while page.page_type().expect("page type") == PageType::BTreeInterior {
+            page = pager
+                .read_page(interior_key_child(&page, 0).1)
+                .expect("child");
+        }
+        assert_eq!(
+            page.right_child() != 0,
+            compact,
+            "packed leaves must own their vocabulary"
+        );
+        if compact {
+            let mut pointers = std::collections::HashSet::new();
+            let mut reused = 0;
+            for index in 0..usize::from(page.cell_count()) {
+                let bytes = page.as_bytes();
+                let s = HEADER_SIZE + 8 + index * 2;
+                let pos = usize::from(u16::from_le_bytes([bytes[s], bytes[s + 1]]));
+                let k = usize::from(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+                let v = pos + 4 + k;
+                if bytes[v] == reddb_file::btree_value_layout::BTREE_REFERENCE_VOCABULARY
+                    && !pointers.insert([bytes[v + 1], bytes[v + 2]])
+                {
+                    reused += 1;
+                }
+            }
+            assert!(
+                reused > 0,
+                "multiple rows must reference the same dictionary entry"
+            );
+        }
+        let leaf = tree.get(&records[0].0).expect("first key").expect("value");
+        assert_eq!(leaf, records[0].1);
+        assert!(tree.get_with_budget(&records[0].0, leaf.len() - 1).is_err());
+        let free_before = pager.free_page_count().expect("free count");
+        let start = Instant::now();
+        for (i, (key, _)) in records.iter().enumerate() {
+            if i % 5 != 0 {
+                assert!(tree.delete(key).expect("delete and rebalance"));
+            }
+        }
+        let elapsed = start.elapsed().as_micros();
+        let freed = pager.free_page_count().expect("free count") - free_before;
+        assert!(freed > 1, "fixture must reclaim merged tree pages");
+        // Move a surviving record to a different vocabulary and back through
+        // both upsert paths before verifying every persisted survivor.
+        tree.upsert(&records[0].0, &records[1].1)
+            .expect("new vocabulary");
+        assert_eq!(
+            tree.get(&records[0].0).expect("fetch").as_ref(),
+            Some(&records[1].1)
+        );
+        tree.upsert(&records[0].0, &records[0].1)
+            .expect("restore vocabulary");
+        let root_after = tree.root_page_id();
+        assert!(root > 0 && root_after > 0);
+        pager.sync().expect("publish");
+        drop(tree);
+        drop(pager);
+        let file = StdVfs.open(&path, OpenMode::create_keep()).expect("reopen");
+        let pager = Arc::new(
+            Pager::open_owned(file, path, PagerConfig::default(), NoWal, false)
+                .expect("cold pager"),
+        );
+        let tree = BTree::with_root(pager, root_after);
+        for (i, (key, value)) in records.iter().enumerate() {
+            assert_eq!(
+                tree.get(key).expect("lookup").as_ref(),
+                (i % 5 == 0).then_some(value)
+            );
+        }
+        println!("physical_merge compact={compact} delete_us={elapsed} pages_freed={freed}");
+    }
+}

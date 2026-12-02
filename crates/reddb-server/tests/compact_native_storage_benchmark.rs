@@ -1,0 +1,199 @@
+use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use reddb_types::Value;
+use std::{env, fs, path::Path, time::Instant};
+fn open(p: &Path) -> RedDBRuntime {
+    RedDBRuntime::with_options(
+        RedDBOptions::persistent(p)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile"),
+    )
+    .expect("open")
+}
+#[test]
+#[ignore = "explicit disk and latency comparison with the same machine and build profile"]
+fn compact_native_storage_benchmark() {
+    let ty = env::var("BENCH_TYPE").expect("BENCH_TYPE");
+    let high = env::var("BENCH_HIGH").expect("BENCH_HIGH") == "1";
+    let n = 4096usize;
+    let dir = tempfile::tempdir().expect("temporary database");
+    let p = dir.path().join("data.rdb");
+    let db = open(&p);
+    let query =
+        |db: &RedDBRuntime, s: &str| db.execute_query(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+    query(&db, &format!("CREATE TABLE items (v {ty})"));
+    let value = |j: usize| {
+        let id = if high {
+            u64::MAX - j as u64
+        } else {
+            j as u64 + 1
+        };
+        let name = format!("collection_{:016x}", j % 32);
+        match ty.as_str() {
+            "ROWREF" => Value::RowRef(name, id),
+            "VECTORREF" => Value::VectorRef(name, id),
+            "DOCREF" => Value::DocRef(name, id),
+            "ARRAY" => Value::Array(
+                (0..3)
+                    .map(|offset| {
+                        Value::Integer(if high {
+                            i64::MAX - (j + offset) as i64
+                        } else {
+                            ((j + offset) % 64) as i64
+                        })
+                    })
+                    .collect(),
+            ),
+            _ => panic!("unknown type"),
+        }
+    };
+    let start = Instant::now();
+    for i in (0..n).step_by(256) {
+        let vals = (i..i + 256).map(&value).collect::<Vec<_>>();
+        let args = (1..=256)
+            .map(|x| format!("(${x})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        db.execute_query_with_params(&format!("INSERT INTO items (v) VALUES {args}"), &vals)
+            .expect("insert batch");
+    }
+    db.checkpoint().expect("flush");
+    drop(db);
+    let write = start.elapsed().as_micros();
+    let bytes = fs::metadata(&p).expect("data file").len();
+    // Read diagnostics after the timed reopen/first scan so measuring page
+    // counts does not itself warm the database file.
+    let start = Instant::now();
+    let db = open(&p);
+    let reopen = start.elapsed().as_micros();
+    let start = Instant::now();
+    let rows = query(&db, "SELECT v FROM items").result.records;
+    assert_eq!(rows.len(), n);
+    let cold_scan = start.elapsed().as_micros();
+    let wal_bytes = fs::metadata(dir.path().join("data.rdb-uwal")).map_or(0, |m| m.len());
+    let image = fs::read(&p).expect("page image");
+    use reddb_file::file_format::{paged_page_right_child, paged_page_type, PAGED_PAGE_SIZE};
+    let dictionary_pages = image
+        .chunks_exact(PAGED_PAGE_SIZE)
+        .enumerate()
+        .filter(|(id, bytes)| {
+            let page: &[u8; PAGED_PAGE_SIZE] = (*bytes).try_into().expect("one page");
+            reddb_file::file_format::paged_page_id(page) as usize == *id
+                && paged_page_type(page) == reddb_engine::storage::page::PageType::BTreeLeaf as u8
+                && paged_page_right_child(page) != 0
+        })
+        .count();
+    let mut expected = (0..n)
+        .map(|i| format!("{:?}", value(i)))
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    let mut read = rows
+        .iter()
+        .map(|r| format!("{:?}", r.get("v").expect("v")))
+        .collect::<Vec<_>>();
+    read.sort_unstable();
+    assert_eq!(expected, read);
+    let mut scans = vec![];
+    let mut filters = vec![];
+    for j in 0..9 {
+        let start = Instant::now();
+        assert_eq!(query(&db, "SELECT v FROM items").result.records.len(), n);
+        scans.push(start.elapsed().as_micros());
+        let needle = value(j);
+        let start = Instant::now();
+        let hits = db
+            .execute_query_with_params(
+                "SELECT v FROM items WHERE v = $1",
+                std::slice::from_ref(&needle),
+            )
+            .expect("filter")
+            .result
+            .records;
+        filters.push(start.elapsed().as_micros());
+        assert_eq!(hits.len(), if ty == "ARRAY" && !high { 64 } else { 1 });
+        assert!(hits.iter().all(|r| r.get("v") == Some(&needle)));
+    }
+    let start = Instant::now();
+    query(&db, "DELETE FROM items");
+    db.checkpoint().expect("checkpoint deletes");
+    let delete_checkpoint = start.elapsed().as_micros();
+    drop(db);
+    let db = open(&p);
+    assert!(query(&db, "SELECT v FROM items").result.records.is_empty());
+    let output = serde_json::json!({"rows":n,"type":ty,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"delete_checkpoint_us":delete_checkpoint});
+    fs::write(
+        env::var("BENCH_OUT").expect("BENCH_OUT"),
+        output.to_string(),
+    )
+    .expect("benchmark output");
+}
+
+#[test]
+fn commit_and_rollback_reference_names_after_recovery() {
+    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    const CHILD: &str = "REDDB_COMPACT_REF_CRASH_CHILD";
+    if let Some(path) = env::var_os(CHILD) {
+        let db = open(Path::new(&path));
+        let sql = |s: &str| db.execute_query(s).expect("transaction statement");
+        sql("CREATE TABLE links (r ROWREF,v VECTORREF,d DOCREF,a ARRAY)");
+        db.checkpoint().expect("base schema");
+        set_current_connection_id(7301);
+        sql("BEGIN");
+        sql("INSERT INTO links (r,v,d,a) VALUES ('kept#1','kept#18446744073709551615','other#3',[1,2,3])");
+        sql("COMMIT");
+        sql("BEGIN");
+        sql("INSERT INTO links (r,v,d,a) VALUES ('undone#1','undone#2','undone#3',[3,2,1])");
+        sql("ROLLBACK");
+        sql("BEGIN");
+        sql("INSERT INTO links (r,v,d,a) VALUES ('pending#1','pending#2','pending#3',[4,5,6])");
+        clear_current_connection_id();
+        std::process::exit(23); // Skip destructors: recover the committed logical WAL.
+    }
+    let dir = tempfile::tempdir().expect("isolated crash fixture");
+    let path = dir.path().join("crash.rdb");
+    let status = std::process::Command::new(env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "commit_and_rollback_reference_names_after_recovery",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .status()
+        .expect("crash child");
+    assert_eq!(status.code(), Some(23));
+    for _ in 0..2 {
+        let db = open(&path);
+        let image = fs::read(&path).expect("header image");
+        for slot in image
+            .chunks_exact(reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE)
+            .take(2)
+        {
+            let header =
+                reddb_file::decode_published_database_header(slot).expect("published header");
+            assert_ne!(
+                header.required_capabilities & reddb_file::FILE_CAPABILITY_COMPACT_VALUES,
+                0
+            );
+        }
+        let rows = db
+            .execute_query("SELECT * FROM links")
+            .expect("recover")
+            .result
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("r"), Some(&Value::RowRef("kept".into(), 1)));
+        assert_eq!(
+            rows[0].get("v"),
+            Some(&Value::VectorRef("kept".into(), u64::MAX))
+        );
+        assert_eq!(rows[0].get("d"), Some(&Value::DocRef("other".into(), 3)));
+        assert_eq!(
+            rows[0].get("a"),
+            Some(&Value::Array(vec![
+                Value::Integer(1),
+                Value::Integer(2),
+                Value::Integer(3)
+            ]))
+        );
+        db.checkpoint().expect("checkpoint recovered pages");
+    }
+}

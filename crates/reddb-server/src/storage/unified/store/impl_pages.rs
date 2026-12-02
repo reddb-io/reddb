@@ -2777,7 +2777,7 @@ impl UnifiedStore {
         metadata: Option<&Metadata>,
         format_version: u32,
     ) -> Vec<u8> {
-        reddb_engine::storage::metadata_codec::serialize_entity_record(
+        reddb_engine::storage::metadata_codec::serialize_paged_entity_record(
             entity,
             metadata,
             format_version,

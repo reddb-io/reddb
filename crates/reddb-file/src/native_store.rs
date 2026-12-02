@@ -59,8 +59,21 @@ pub const METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeEntityRecordFrame<'a> {
+    pub reference_names: &'a [u8],
     pub entity: &'a [u8],
     pub metadata: &'a [u8],
+}
+
+impl NativeEntityRecordFrame<'_> {
+    /// Framing bytes including any portable reference vocabulary.
+    pub fn header_bytes(&self) -> usize {
+        let n = self.reference_names.len();
+        if n == 0 {
+            12
+        } else {
+            12 + n + ((usize::BITS - n.leading_zeros()) as usize).div_ceil(7)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,9 +331,26 @@ pub fn write_native_store_bytes_atomically(path: &Path, bytes: &[u8]) -> RdbFile
 }
 
 pub fn encode_native_entity_record_frame(entity: &[u8], metadata: Option<&[u8]>) -> Vec<u8> {
+    encode_native_record_with_names(entity, metadata, &[])
+}
+
+pub fn encode_native_record_with_names(
+    entity: &[u8],
+    metadata: Option<&[u8]>,
+    names: &[u8],
+) -> Vec<u8> {
     let metadata = metadata.unwrap_or(&[]);
-    let mut out = Vec::with_capacity(12 + entity.len() + metadata.len());
-    out.extend_from_slice(ENTITY_RECORD_MAGIC);
+    let mut out = Vec::with_capacity(17 + names.len() + entity.len() + metadata.len());
+    if names.is_empty() {
+        out.extend_from_slice(ENTITY_RECORD_MAGIC);
+    } else {
+        out.extend_from_slice(b"RER2");
+        write_native_varu32(
+            &mut out,
+            names.len().try_into().expect("bounded record vocabulary"),
+        );
+        out.extend_from_slice(names);
+    }
     out.extend_from_slice(&(entity.len() as u32).to_le_bytes());
     out.extend_from_slice(entity);
     out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
@@ -331,11 +361,21 @@ pub fn encode_native_entity_record_frame(entity: &[u8], metadata: Option<&[u8]>)
 pub fn decode_native_entity_record_frame(
     data: &[u8],
 ) -> RdbFileResult<Option<NativeEntityRecordFrame<'_>>> {
-    if data.len() < 8 || &data[..4] != ENTITY_RECORD_MAGIC {
-        return Ok(None);
-    }
-
     let mut pos = 4usize;
+    let reference_names = match data.get(..4) {
+        Some(b"RER2") => {
+            let len =
+                read_native_varu32(data, &mut pos, "truncated reference vocabulary")? as usize;
+            if len == 0 || len > u16::MAX as usize {
+                return Err(RdbFileError::InvalidOperation(
+                    "invalid reference vocabulary size".into(),
+                ));
+            }
+            read_native_bytes(data, &mut pos, len, "truncated reference vocabulary")?
+        }
+        Some(b"RER1") if data.len() >= 8 => &[][..],
+        _ => return Ok(None),
+    };
     let entity_len =
         read_native_u32(data, &mut pos, "truncated entity record entity length")? as usize;
     let entity = read_native_bytes(
@@ -353,7 +393,11 @@ pub fn decode_native_entity_record_frame(
         "truncated entity record metadata",
     )?;
 
-    Ok(Some(NativeEntityRecordFrame { entity, metadata }))
+    Ok(Some(NativeEntityRecordFrame {
+        reference_names,
+        entity,
+        metadata,
+    }))
 }
 
 pub fn encode_native_metadata_overflow_header(
@@ -789,6 +833,11 @@ pub(crate) fn read_native_varu32(
     let mut shift = 0u32;
     for _ in 0..5 {
         let byte = read_native_u8(data, pos, err)?;
+        if shift == 28 && byte > 15 {
+            return Err(RdbFileError::InvalidOperation(
+                "native varu32 overflow".into(),
+            ));
+        }
         result |= ((byte & 0x7f) as u32) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
@@ -809,6 +858,11 @@ pub(crate) fn read_native_varu64(
     let mut shift = 0u32;
     for _ in 0..10 {
         let byte = read_native_u8(data, pos, err)?;
+        if shift == 63 && byte > 1 {
+            return Err(RdbFileError::InvalidOperation(
+                "native varu64 overflow".into(),
+            ));
+        }
         result |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);

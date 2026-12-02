@@ -4,7 +4,10 @@ use super::{
     btree::BTree,
     collection_read::{CollectionCursor, PagedCollection},
     entity::{EntityData, EntityId, UnifiedEntity, FIRST_USER_ENTITY_ID},
-    metadata_codec::{deserialize_entity_record_with_budget, serialize_entity_record},
+    metadata_codec::{
+        deserialize_entity_record_with_budget,
+        serialize_paged_entity_record as serialize_entity_record,
+    },
     page::{Page, PageType, HEADER_SIZE, PAGE_SIZE},
     pager::{NoWal, Pager, PagerConfig},
 };
