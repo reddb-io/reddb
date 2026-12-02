@@ -5,7 +5,7 @@ use crate::storage::collection_read::{
     CollectionCursor, CollectionRead, EncodedRecord, FrozenOverlay, MergedCollection,
 };
 use crate::storage::error::StoreError;
-use crate::storage::metadata_codec::serialize_entity_record;
+use crate::storage::metadata_codec::serialize_paged_entity_record;
 use std::collections::HashSet;
 
 /// How long an in-place append waits for base readers that are merely busy.
@@ -1237,7 +1237,11 @@ impl SegmentManager {
     ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
         let version = self.backing.read().as_ref()?.format_version;
         self.backing_overlay(|entity, metadata| {
-            Some(serialize_entity_record(entity, metadata.as_ref(), version))
+            Some(serialize_paged_entity_record(
+                entity,
+                metadata.as_ref(),
+                version,
+            ))
         })
     }
 
@@ -1273,7 +1277,7 @@ impl SegmentManager {
                     return false;
                 }
                 let metadata = segment.get_metadata(entity.id);
-                Some(Arc::from(serialize_entity_record(entity, metadata.as_ref(), backing.format_version)))
+                Some(Arc::from(serialize_paged_entity_record(entity, metadata.as_ref(), backing.format_version)))
             } else {
                 // A row renamed away from the requested key must still hide
                 // the old base candidate. No unrelated payload/metadata copy.

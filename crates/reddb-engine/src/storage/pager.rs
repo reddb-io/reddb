@@ -1085,6 +1085,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         pager_io::check_page_identity(&page, page_id)?;
+        // Raw B-tree clients can also store RER2 envelopes. Fence before a
+        // dictionary-bearing leaf is admitted to the cache or ownership WAL.
+        let compact = reddb_file::file_format::FILE_CAPABILITY_COMPACT_VALUES;
+        if page.right_child() != 0
+            && page.page_type()? == PageType::BTreeLeaf
+            && self.header_read()?.required_capabilities & compact == 0
+        {
+            self.fence_required_capabilities(compact)?;
+        }
         self.capture_page_before_write(page_id)?;
 
         // Update checksum

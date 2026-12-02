@@ -699,7 +699,7 @@ fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
     assert_eq!(
         reddb_engine::storage::snapshot::visit_snapshot(&dump, &mut restored)
             .expect("shared snapshot reader"),
-        reddb_file::STORE_VERSION_CURRENT,
+        reddb_file::decode_native_store_header(&dump).expect("stored snapshot version"),
     );
     assert!(restored.collections["empty"].is_empty());
     assert_eq!(restored.auxiliary, b"opaque catalog");

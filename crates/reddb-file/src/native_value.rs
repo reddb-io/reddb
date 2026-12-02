@@ -4,6 +4,10 @@ use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::native_store::write_native_varu32 as write_varu32;
 use reddb_types::Value;
 
+#[path = "native_value/compact.rs"]
+mod compact;
+pub use compact::StorageValueWriter;
+
 fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
 }
@@ -73,6 +77,7 @@ impl DecodeBudget {
 /// Checked cursor shared by value decoding and the logical entity adapter.
 pub struct NativeReader<'a, 'p> {
     data: &'a [u8],
+    reference_names: &'a [u8],
     position: &'p mut usize,
     budget: Option<&'p mut DecodeBudget>,
 }
@@ -81,6 +86,7 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn new(data: &'a [u8], position: &'p mut usize) -> Self {
         Self {
             data,
+            reference_names: &[],
             position,
             budget: None,
         }
@@ -92,10 +98,16 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     ) -> Self {
         Self {
             data,
+            reference_names: &[],
             position,
             budget: Some(budget),
         }
     }
+    pub fn with_reference_names(mut self, names: &'a [u8]) -> Self {
+        self.reference_names = names;
+        self
+    }
+
     pub fn reserve_bytes(&mut self, bytes: usize) -> RdbFileResult<()> {
         match self.budget.as_mut() {
             Some(budget) => budget.charge(bytes),
@@ -217,7 +229,9 @@ fn read_native_value_from_reader(reader: &mut NativeReader<'_, '_>) -> RdbFileRe
     let mut arrays: Vec<(usize, Vec<Value>)> = Vec::new();
     loop {
         let tag = reader.byte()?;
-        if tag == 28 && arrays.len() >= reddb_types::utils::json::JSON_MAX_NESTING_DEPTH as usize {
+        if (tag == 28 || (0xdc..=0xdf).contains(&tag))
+            && arrays.len() >= reddb_types::utils::json::JSON_MAX_NESTING_DEPTH as usize
+        {
             return Err(invalid("native value array nesting limit exceeded"));
         }
         let mut value = if tag == 28 {
@@ -253,6 +267,9 @@ fn read_native_value_from_reader(reader: &mut NativeReader<'_, '_>) -> RdbFileRe
 fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     Ok(match tag {
+        0xd0..=0xd8 => compact::read_reference(reader, tag)?,
+        0xda | 0xdb => compact::read_integer(reader, tag == 0xda)?,
+        0xdc..=0xdf => compact::read_array(reader, tag)?,
         0 => Value::Null,
         1 => Value::Boolean(reader.byte()? != 0),
         2 => Value::Integer(i64::from_le_bytes(reader.fixed()?)),
@@ -663,6 +680,10 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
 pub fn required_file_capabilities_for_data_type(data_type: reddb_types::DataType) -> u64 {
     match data_type {
         reddb_types::DataType::Temperature => crate::FILE_CAPABILITY_TEMPERATURE,
+        reddb_types::DataType::Array
+        | reddb_types::DataType::RowRef
+        | reddb_types::DataType::VectorRef
+        | reddb_types::DataType::DocRef => crate::file_format::FILE_CAPABILITY_COMPACT_VALUES,
         reddb_types::DataType::Cron => crate::file_format::FILE_CAPABILITY_CRON,
         _ => 0,
     }
@@ -675,9 +696,13 @@ pub fn required_file_capabilities(value: &Value) -> u64 {
         Value::Temperature(_) => {
             required_file_capabilities_for_data_type(reddb_types::DataType::Temperature)
         }
-        Value::Array(values) => values.iter().fold(0, |required, value| {
-            required | required_file_capabilities(value)
-        }),
+        Value::RowRef(..) | Value::DocRef(..) | Value::VectorRef(..) => {
+            crate::file_format::FILE_CAPABILITY_COMPACT_VALUES
+        }
+        Value::Array(values) => values.iter().fold(
+            crate::file_format::FILE_CAPABILITY_COMPACT_VALUES,
+            |required, value| required | required_file_capabilities(value),
+        ),
         _ => 0,
     }
 }

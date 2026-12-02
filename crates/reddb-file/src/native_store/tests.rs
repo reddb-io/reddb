@@ -336,7 +336,7 @@ fn native_store_header_and_crc_reject_bad_inputs() {
     bad_magic[0] = b'X';
     assert!(decode_native_store_header(&bad_magic).is_err());
 
-    let unsupported = encode_native_store_header(STORE_VERSION_CURRENT + 1);
+    let unsupported = encode_native_store_header(COMPACT_SNAPSHOT_VERSION + 1);
     assert!(decode_native_store_header(&unsupported).is_err());
     assert!(is_supported_store_version(STORE_VERSION_V1));
     assert!(is_supported_store_version(STORE_VERSION_V9));

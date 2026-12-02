@@ -24,11 +24,12 @@ impl UnifiedStore {
             .entity
             .len()
             .checked_add(frame.metadata.len())
-            .and_then(|size| size.checked_add(12));
+            .and_then(|size| size.checked_add(frame.header_bytes()));
         if frame_size != Some(data.len()) {
             return Err(vault_import_error("trailing native vault record bytes"));
         }
         let mut entity = VaultImportReader::new(frame.entity);
+        entity.reference_names = frame.reference_names;
         entity.validate_entity(format_version)?;
         if !frame.metadata.is_empty() {
             let mut metadata = VaultImportReader::new(frame.metadata);
@@ -46,6 +47,7 @@ impl UnifiedStore {
 struct VaultImportReader<'a> {
     remaining: &'a [u8],
     expansion_bytes: usize,
+    reference_names: &'a [u8],
 }
 
 impl<'a> VaultImportReader<'a> {
@@ -53,6 +55,7 @@ impl<'a> VaultImportReader<'a> {
         Self {
             remaining: data,
             expansion_bytes: 0,
+            reference_names: &[],
         }
     }
 
@@ -185,6 +188,15 @@ impl<'a> VaultImportReader<'a> {
         self.finish()
     }
 
+    fn charge_expansion(&mut self, bytes: usize) -> Result<(), StoreError> {
+        self.expansion_bytes = self
+            .expansion_bytes
+            .checked_add(bytes)
+            .filter(|size| *size <= VAULT_IMPORT_EXPANSION_BYTES_MAX)
+            .ok_or_else(|| vault_import_error("native vault value expansion exceeds limit"))?;
+        Ok(())
+    }
+
     fn validate_value(&mut self, depth: u32) -> Result<(), StoreError> {
         vault_import_depth(depth)?;
         match self.byte()? {
@@ -245,15 +257,40 @@ impl<'a> VaultImportReader<'a> {
                 self.bytes_variable()?;
                 self.take(9)?;
             }
+            tag @ 0xd0..=0xd5 => {
+                let mut offset = self.size_variable()?;
+                let name =
+                    reddb_file::native_value::NativeReader::new(self.reference_names, &mut offset)
+                        .bytes()
+                        .map_err(|_| vault_import_error("invalid reference name offset"))?;
+                self.charge_expansion(name.len())?;
+                if tag & 1 == 0 {
+                    self.take(8)?;
+                } else {
+                    self.variable(64)?;
+                }
+            }
+            0xd6..=0xd8 => {
+                self.bytes_variable()?;
+                self.variable(64)?;
+            }
+            0xda | 0xdb => {
+                self.variable(64)?;
+            }
+            tag @ 0xdc..=0xdf => {
+                let count = self.count_variable()?;
+                self.charge_expansion(count.saturating_mul(std::mem::size_of::<Value>()))?;
+                if tag >= 0xde {
+                    self.take(count.saturating_mul(8))?;
+                } else {
+                    for _ in 0..count {
+                        self.variable(64)?;
+                    }
+                }
+            }
             0x85 | 0x86 => {
                 let original_size = self.size_variable()?;
-                self.expansion_bytes = self
-                    .expansion_bytes
-                    .checked_add(original_size)
-                    .filter(|size| *size <= VAULT_IMPORT_EXPANSION_BYTES_MAX)
-                    .ok_or_else(|| {
-                        vault_import_error("native vault text expansion exceeds limit")
-                    })?;
+                self.charge_expansion(original_size)?;
                 self.bytes_variable()?;
             }
             _ => return Err(vault_import_error("unknown native vault value tag")),

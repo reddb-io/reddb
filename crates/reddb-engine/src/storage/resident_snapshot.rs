@@ -224,6 +224,7 @@ impl ResidentStore {
         reddb_file::encode_native_dump_count(&mut buf, collections.len() as u32);
 
         let fv = reddb_file::STORE_VERSION_CURRENT;
+        let mut compact = false;
         for (name, manager) in collections.iter() {
             let name = super::system_collection_names::canonical_or_self(name);
             // Get all entities from this collection
@@ -237,6 +238,7 @@ impl ResidentStore {
 
             // V7+: serialize entity+metadata as a length-prefixed record.
             // Each record: [u32 len][serialize_entity_record bytes]
+            let mut names = reddb_file::native_store::SnapshotNamesWriter::default();
             for mut entity in entities {
                 entity.retain_branch_deletions(|xid| !excluded_xids.contains(&xid));
                 // Unfinished and rolled-back deletions cannot become committed
@@ -254,9 +256,16 @@ impl ResidentStore {
                     });
                 }
                 let metadata = manager.get_metadata(entity.id);
-                let record =
-                    super::metadata_codec::serialize_entity_record(&entity, metadata.as_ref(), fv);
-                reddb_file::encode_native_dump_entity_record(&mut buf, &record);
+                compact = compact
+                    || super::entity_codec::required_file_capabilities(&entity)
+                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
+                        != 0;
+                let record = super::metadata_codec::serialize_paged_entity_record(
+                    &entity,
+                    metadata.as_ref(),
+                    fv,
+                );
+                names.write_record(&mut buf, &record);
             }
         }
 
@@ -304,6 +313,11 @@ impl ResidentStore {
 
         before_footer();
 
+        if compact {
+            buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(
+                reddb_file::native_store::COMPACT_SNAPSHOT_VERSION,
+            ));
+        }
         reddb_file::append_native_store_crc32_footer(&mut buf);
         buf
     }

@@ -54,6 +54,15 @@ pub fn required_file_capabilities(entity: &UnifiedEntity) -> u64 {
 
 /// Write entity to binary buffer
 pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_version: u32) {
+    write_entity_values(buf, entity, format_version, write_native_value)
+}
+
+pub(super) fn write_entity_values(
+    buf: &mut Vec<u8>,
+    entity: &UnifiedEntity,
+    format_version: u32,
+    mut write_value: impl FnMut(&mut Vec<u8>, &reddb_types::Value),
+) {
     // Entity ID
     write_varu64(buf, entity.id.raw());
 
@@ -137,13 +146,13 @@ pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_ver
                 for (key, value) in entries {
                     write_varu32(buf, key.len() as u32);
                     buf.extend_from_slice(key.as_bytes());
-                    write_native_value(buf, value);
+                    write_value(buf, value);
                 }
             } else {
                 buf.push(0);
                 write_varu32(buf, row.columns.len() as u32);
                 for col in &row.columns {
-                    write_native_value(buf, col);
+                    write_value(buf, col);
                 }
             }
         }
@@ -155,7 +164,7 @@ pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_ver
             for (key, value) in entries {
                 write_varu32(buf, key.len() as u32);
                 buf.extend_from_slice(key.as_bytes());
-                write_native_value(buf, value);
+                write_value(buf, value);
             }
         }
         EntityData::Edge(edge) => {
@@ -167,7 +176,7 @@ pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_ver
             for (key, value) in entries {
                 write_varu32(buf, key.len() as u32);
                 buf.extend_from_slice(key.as_bytes());
-                write_native_value(buf, value);
+                write_value(buf, value);
             }
         }
         EntityData::Vector(vec) => {
@@ -232,13 +241,13 @@ pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_ver
                 for (key, value) in field_entries {
                     write_varu32(buf, key.len() as u32);
                     buf.extend_from_slice(key.as_bytes());
-                    write_native_value(buf, value);
+                    write_value(buf, value);
                 }
             }
         }
         EntityData::QueueMessage(msg) => {
             buf.push(5);
-            write_native_value(buf, &msg.payload);
+            write_value(buf, &msg.payload);
             write_varu64(buf, msg.enqueued_at_ns);
             write_varu32(buf, msg.attempts);
         }
@@ -336,7 +345,7 @@ pub fn read_entity_binary_with_budget(
     )
 }
 
-fn read_entity_from_reader(
+pub(super) fn read_entity_from_reader(
     reader: &mut NativeReader<'_, '_>,
     format_version: u32,
 ) -> RdbFileResult<UnifiedEntity> {
