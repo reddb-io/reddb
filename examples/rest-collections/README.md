@@ -76,6 +76,17 @@ The engine tracks each read of a parent, target or association table independent
 
 The `reports` resource publishes the native `daily_reports` namespace. Choose the sales session and put `{"value":"UmVkREI=","ttl_ms":30000}` at `/rest/v1/reports/hoje`. GET returns the base64 value and remaining lifetime. Switching tenants, deleting the key or waiting for expiry lets you observe a miss with `"value":null`. These operations share the namespace and data with `/v1/cache/ns/daily_reports/hoje`. The collection route accepts URL-safe key segments up to 100 bytes and JSON write bodies up to 8 KiB.
 
+### Multi-tenant release benchmark
+
+```sh
+cargo build --locked --release --bin red
+python examples/rest-collections/benchmark.py --red target/release/red --output results.json
+```
+
+On Windows, pass `target/release/red.exe`. The benchmark provisions eight tenants with 64 leads each and reads `/rest/v1/leads/L42?include=form,tags` under eight separate reader sessions. Each tenant uses the same lead and form IDs. Its email, form name and tag labels identify the expected response. Each timed response is compared with the bytes of its independently verified tenant payload.
+
+Each client keeps an HTTP/1.1 connection and sends the next request after the previous one completes. The default sweep uses 1, 4, 8, 16, 24 and 32 clients, with three ten-second runs for each cache mode and concurrency. Warm-up runs outside the timer. The order alternates across rounds. The report pools latencies for successful requests to compute p95 and divides successful requests by measured wall time, including the final in-flight requests. Each run also records refusal counts and cache headers.
+
 ## Validation and deletion
 
 Errors have a JSON body with an `error` string. Malformed JSON, a non-object body, invalid native email values and invalid query parameters return 400. A well-formed JSON object with missing, extra or unsupported mutation fields returns 422. A rejected uniqueness constraint on INSERT returns 409. The HTTP checks exercise a real composite unique constraint on tenant, form and email in their disposable fixture. Applications choose their own uniqueness rules.
