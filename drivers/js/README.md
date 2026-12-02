@@ -358,6 +358,10 @@ await kv.list({ prefix: 'characters:' }) // { items: [{ key, value }] }
 await kv.delete('characters:hansel')     // { affected, deleted }
 ```
 
+`await kv.incr('page:views', { by: 1, expireMs: 120_000 })` atomically
+increments the counter, refreshes its TTL and returns the new value.
+[Rate limiter example](https://github.com/reddb-io/reddb/blob/main/docs/getting-started/quickstart-key-value.md#limit-each-user-to-100-requests-per-minute)
+
 A `kv.get` of a missing key returns `null` (never `NOT_FOUND`). `kv.delete`
 returns the `{ affected, deleted }` envelope; deleting a missing key is not an
 error and returns `{ affected: 0, deleted: false }`.

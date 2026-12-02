@@ -41,6 +41,44 @@ SELECT key, value FROM settings ORDER BY key ASC;
  max_retries  | 3
 ```
 
+## Limit each user to 100 requests per minute
+
+Use one counter per authenticated user and UTC minute. Each request makes one
+atomic increment and receives the new count. All application instances should
+use the same RedDB writer and compute the minute from their server clock.
+Create the KV collection in a migration before serving concurrent requests.
+
+```sql
+CREATE KV IF NOT EXISTS rate_limits
+```
+
+```js
+import { connect } from '@reddb-io/client'
+
+const db = await connect(process.env.REDDB_URL, {
+  auth: { token: process.env.REDDB_TOKEN },
+})
+const limits = db.kv('rate_limits')
+
+async function allowRequest(userId) {
+  const minute = Math.floor(Date.now() / 60_000)
+  const count = await limits.incr(`${userId}:${minute}`, { expireMs: 120_000 })
+  return count <= 100
+}
+```
+
+Pass the user ID from the authenticated session. Allow counts 1 through 100
+and return HTTP 429 for subsequent requests. At the minute boundary each user
+gets a new key. The two-minute TTL lets RedDB reclaim old counters in the
+background. This is a fixed window, so a user can spend two minutes' quotas
+on opposite sides of a boundary.
+
+The embedded `@reddb-io/sdk` exposes the same `db.kv.incr(key, options)` and
+`db.kv(collection).incr(key, options)` methods. A missing key starts at zero.
+`by` defaults to one and accepts a positive safe integer. Supplying `expireMs`
+refreshes the TTL in milliseconds. The result is the updated integer, returned
+as a `bigint` when it exceeds JavaScript's safe integer range.
+
 ## Where to go next
 
 - [Key-Value](/data-models/key-value.md) — the full KV model
