@@ -1,5 +1,7 @@
 # @reddb-io/internal-asset-fetcher
 
+## 1.46.0
+
 ## 1.45.0
 
 ## 1.44.0
