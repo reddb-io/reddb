@@ -118,9 +118,16 @@ def related_rows(db, token, table, columns, field, keys, order, limit):
     return select(db, token, table, columns, [matches(field, values)], values, order, limit)
 
 
-def page_size(db, token, raw_limit):
-    config, = query(db, token, "SELECT $config.rest.pagination.default_size AS size, "
+def rest_config(db, token):
+    config, = query(db, token, "SELECT $config.rest.enabled AS enabled, "
+                               "$config.rest.pagination.default_size AS size, "
                                "$config.rest.pagination.max_size AS cap")
+    if config.get("enabled") is not True:
+        raise Problem(404, "Unknown route")
+    return config
+
+
+def page_size(config, raw_limit):
     size, cap = config["size"], config["cap"]
     if (type(size) is not int or type(cap) is not int or not 1 <= size <= cap < 2**63 - 1):
         raise Problem(503, "Invalid or unavailable REST pagination configuration")
@@ -192,7 +199,7 @@ def bridge_page(db, token, target, bridge, conditions, values, after, count):
     raise Problem(422, "Relationship scan budget exceeded")
 
 
-def read_page(db, token, parts, filters, resource, conditions, values, single, options, bridge):
+def read_page(db, token, parts, filters, resource, conditions, values, single, options, bridge, config):
     includes = options["include"].split(",") if "include" in options else []
     if len(includes) != len(set(includes)) or any(
         (resource, name) not in RELATIONS and (resource, name) not in BRIDGES for name in includes
@@ -200,7 +207,7 @@ def read_page(db, token, parts, filters, resource, conditions, values, single, o
         raise Problem(400, "Expected distinct, published, one-hop relations in include")
     if single and ("limit" in options or "cursor" in options):
         raise Problem(400, "Pagination requires a collection")
-    limit = 1 if single else page_size(db, token, options.get("limit"))
+    limit = 1 if single else page_size(config, options.get("limit"))
     order = ("timestamp_ns", "rid") if resource == "visits" else (KEYS.get(resource, "rid"),)
     fields = FIELDS[resource]
     columns = list(dict.fromkeys((*fields, *order)))
@@ -231,7 +238,7 @@ def read_page(db, token, parts, filters, resource, conditions, values, single, o
     return items[0] if single else Page(items, cursor)
 
 
-def dispatch(db, token, method, parts, filters, body, form_owners, delete_return=None):
+def dispatch(db, token, method, parts, filters, body, form_owners, config, delete_return=None):
     resource = parts[0]
     def run(sql, *params):
         return query(db, token, sql, *params)
@@ -344,7 +351,7 @@ def dispatch(db, token, method, parts, filters, body, form_owners, delete_return
         values.append(value[3:])
         conditions.append(f"{key}=${len(values)}")
     return 200, read_page(db, token, parts, filters, resource, conditions, values, single,
-                          options, bridge)
+                          options, bridge, config)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -361,12 +368,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if len(self.path) > 2048 or not address.path.startswith("/rest/v1/"):
                 raise Problem(404, "Unknown route")
-            parts = address.path[len("/rest/v1/"):].split("/")
-            if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,100}", part) for part in parts):
-                raise Problem(400, "Invalid path segment")
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer ") or not auth[7:]:
                 raise Problem(401, "Session required")
+            config = rest_config(self.server.db, auth[7:])
+            parts = address.path[len("/rest/v1/"):].split("/")
+            if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,100}", part) for part in parts):
+                raise Problem(400, "Invalid path segment")
             size = int(self.headers.get("Content-Length", "0"))
             if size < 0 or size > 8192:
                 raise Problem(413, "Body too large")
@@ -383,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
                             raise Problem(400, "Expected one return preference: minimal or representation")
                         delete_return = mode
             status, result = dispatch(self.server.db, auth[7:], self.command, parts,
-                                      filters, body, self.server.form_owners, delete_return)
+                                      filters, body, self.server.form_owners, config, delete_return)
             if isinstance(result, Page):
                 if result.next_cursor:
                     args = [(k, v) for k, v in filters if k != "cursor"]

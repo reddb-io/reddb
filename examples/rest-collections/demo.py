@@ -146,9 +146,10 @@ def seed(db, admin, check=False):
         policies["limited"] = [allow(["select"], ["table:leads", "table:tags"])]
         policies["remove"] = [allow(["delete"], ["table:leads"])]
         users.extend([("acme", "limited"), ("acme", "remove")])
+    config_keys = ["config:red.config/rest.enabled"]
+    config_keys.extend("config:red.config/rest.pagination." + key for key in REST_PAGE_DEFAULTS)
     for name, rules in policies.items():
-        rules.append(allow(["config:read"], ["config:red.config/rest.pagination." + key
-                                             for key in REST_PAGE_DEFAULTS], scoped=False))
+        rules.append(allow(["config:read"], config_keys, scoped=False))
         request(db, "PUT", "/admin/policies/" + name,
                 {"id": name, "version": 1, "statements": rules}, admin)
     sessions = {}
@@ -167,6 +168,7 @@ def main():
     parser.add_argument("--red", default="red", help="Path to the RedDB executable")
     parser.add_argument("--check", action="store_true", help="Run the HTTP scenarios and exit")
     parser.add_argument("--open", action="store_true", help="Open the local playground in a browser")
+    parser.add_argument("--enable-rest", action="store_true", help="Enable REST on this disposable database")
     parser.add_argument("--port", type=int, default=0, help="Loopback playground port (default: auto)")
     args = parser.parse_args()
     exe = shutil.which(args.red)
@@ -190,6 +192,11 @@ def main():
                     server.shutdown()
                     thread.join()
             else:
+                if args.enable_rest:
+                    query(db, admin, "SET CONFIG rest.enabled = true")
+                print(f"Native RedDB endpoint: {db}", flush=True)
+                if not args.enable_rest:
+                    print("Collections REST is off. Enable it with SET CONFIG rest.enabled = true.", flush=True)
                 # The URL fragment stays in the browser. Only disposable, non-admin sessions.
                 playground = f"{origin}/#{urlencode(sessions)}"
                 launcher = root / "playground.html"

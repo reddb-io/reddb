@@ -3,11 +3,21 @@
 Run a disposable RedDB 1.45 instance and a loopback HTTP adapter with Python 3.10 or later. The adapter forwards each request using the caller's RedDB session. The temporary database contains synthetic records for Acme and Orbit.
 
 ```sh
-python examples/rest-collections/demo.py --open
+python examples/rest-collections/demo.py --enable-rest --open
 python examples/rest-collections/demo.py --check
 ```
 
 Use `--red /path/to/red` to select a binary. The launcher prints the path to a private local HTML file that opens the playground with its disposable sessions. Ctrl+C stops both servers and removes the file and temporary database.
+
+## Enable REST per database
+
+The collections API is off by default. The demo's `--enable-rest` option opts its disposable database in. To change a running database, use an authorized session on its native RedDB endpoint:
+
+```sql
+SET CONFIG rest.enabled = true;
+```
+
+`rest.enabled` is a boolean key in `red.config`. Set it to `false` to disable the API. The adapter checks it for each authenticated request to `/rest/v1/`, including relationship reads, writes and queue operations. A missing key or any value other than boolean `true` yields 404 before the operation runs. Changes apply to new requests. Collection and tenant policies still govern each operation when enabled.
 
 ## Try the workflow
 

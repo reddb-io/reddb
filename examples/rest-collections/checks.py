@@ -58,6 +58,17 @@ def check(origin, sessions, db, admin):
         assert match, link
         return rows, match.group(1)
 
+    call(sales, "GET", "leads", 404)  # no rest.enabled key
+    try:
+        query(db, sessions[writer], "SET CONFIG rest.enabled = true")
+    except Problem as err:
+        assert err.status == 403, (err.status, str(err))
+    else:
+        raise AssertionError("An intake session enabled REST")
+    for invalid in ("1", "'true'"):
+        query(db, admin, f"SET CONFIG rest.enabled = {invalid}")
+        call(sales, "GET", "leads", 404)
+    query(db, admin, "SET CONFIG rest.enabled = true")
     first, more = page("leads?include=form,tags&limit=1")
     assert [row["id"] for row in first] == ["L42"] and more
     assert first[0]["form"]["id"] == "site"
@@ -144,6 +155,15 @@ def check(origin, sessions, db, admin):
     assert call(sales, "GET", "leads/" + key)["status"] == "contacted"
     call(sales, "GET", "crm/deliveries", 405)
     call(sales, "POST", "crm/deliveries", 403)
+    query(db, admin, "SET CONFIG rest.enabled = false")
+    call(sales, "GET", more, 404)
+    call(other, "GET", "forms/expo/leads", 404)
+    call(writer, "POST", "leads", 404, {"form_id":"site", "email":"disabled@example.test"})
+    call(sales, "PATCH", "leads/" + key, 404, {"status":"new"})
+    raw(sales, "DELETE", "leads/" + key, 404, prefer="return=representation")
+    call(worker, "POST", "crm/deliveries", 404)
+    query(db, admin, "SET CONFIG rest.enabled = true")
+    assert call(sales, "GET", "leads?email=eq.disabled%40example.test") == []
     delivery, = call(worker, "POST", "crm/deliveries")
     assert delivery["payload"]["after"]["id"] == key
     assert delivery["payload"]["tenant"] == "acme"
