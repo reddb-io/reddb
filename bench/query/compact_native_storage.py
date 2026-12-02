@@ -55,6 +55,8 @@ def main():
                         })
                         sample = json.loads(result.read_text())
                         assert sample["rows"] == 4096 and sample["type"] == kind and sample["collections"] == collections
+                        if label != "before":
+                            assert sample["column_type"] == ("TEXT" if args.text_control else kind)
                         if args.embedded:
                             assert sample["snapshot_bytes"] > 0
                             if label != "text":

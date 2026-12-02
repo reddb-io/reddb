@@ -175,7 +175,7 @@ fn compact_native_storage_benchmark() {
     drop(db);
     let db = open(&p);
     assert!(query(&db, "SELECT v FROM items").result.records.is_empty());
-    let output = serde_json::json!({"rows":n,"collections":collections,"type":ty,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"snapshot_bytes":snapshot_bytes,"snapshot_version":snapshot_version,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"joins_us":joins,"delete_checkpoint_us":delete_checkpoint});
+    let output = serde_json::json!({"rows":n,"collections":collections,"type":ty,"column_type":column_type,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"snapshot_bytes":snapshot_bytes,"snapshot_version":snapshot_version,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"joins_us":joins,"delete_checkpoint_us":delete_checkpoint});
     fs::write(
         env::var("BENCH_OUT").expect("BENCH_OUT"),
         output.to_string(),
