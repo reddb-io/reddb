@@ -1,0 +1,156 @@
+// Run inside a dedicated client against a fresh RedDB or Redis instance.
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { connect } from '@reddb-io/client'
+import { createClient } from 'redis'
+import { Agent, setGlobalDispatcher } from 'undici'
+
+const [engine, url, mode, tokenArg, opsArg, roundArg] = process.argv.slice(2)
+assert.ok(['reddb', 'redis'].includes(engine))
+assert.ok(['load', 'replay', 'clock'].includes(mode))
+const tokens = Number(tokenArg)
+const ops = Number(opsArg)
+const round = Number(roundArg)
+const workers = 32
+const limit = 100
+const ttl = 120_000
+const prefix = randomUUID()
+const lua = "local n = redis.call('INCR', KEYS[1]); redis.call('PEXPIRE', KEYS[1], ARGV[1]); return n"
+
+async function open() {
+  if (engine === 'reddb') {
+    const agent = new Agent({ connections: workers, pipelining: 1 })
+    setGlobalDispatcher(agent)
+    const db = await connect(url)
+    await db.query('CREATE KV IF NOT EXISTS rate_limits')
+    const kv = db.kv('rate_limits')
+    return {
+      incr: (_lane, key, expires) => kv.incr(key, { expireMs: expires }),
+      get: key => kv.get(key),
+      close: async () => { await db.close(); await agent.close() },
+    }
+  }
+  const sockets = Array.from({ length: workers }, () => createClient({
+    url, disableOfflineQueue: true, socket: { reconnectStrategy: false },
+  }))
+  await Promise.all(sockets.map(s => s.connect()))
+  const sha = await sockets[0].scriptLoad(lua)
+  return {
+    incr: (lane, key, expires) => sockets[lane].evalSha(sha, {
+      keys: [key], arguments: [String(expires)],
+    }),
+    get: async key => {
+      const value = await sockets[0].get(key)
+      return value === null ? null : Number(value)
+    },
+    close: () => Promise.all(sockets.map(s => s.close())),
+  }
+}
+
+function windowKey(token, timeMs) {
+  return `${prefix}:${token}:${Math.floor(timeMs / 60_000)}`
+}
+
+async function load(store) {
+  assert.ok(Number.isSafeInteger(tokens) && tokens > 0 && tokens <= ops)
+  assert.ok(Number.isSafeInteger(ops) && ops >= workers)
+  // The replay control assigns identical arrival times within one logical minute.
+  const replayStart = Math.floor(Date.now() / 60_000) * 60_000
+  const counts = new Uint32Array(ops)
+  const allowed = new Uint8Array(ops)
+  const latencyMs = new Float64Array(ops)
+  const requestTimes = new Float64Array(ops)
+  await Promise.all(Array.from({ length: workers }, async (_, lane) => {
+    for (let i = 0; i < 16; i++) {
+      assert.equal(await store.incr(lane, windowKey(`warm-${lane}`, replayStart), ttl), i + 1)
+    }
+  }))
+  let next = 0
+  const start = performance.now()
+  await Promise.all(Array.from({ length: workers }, async (_, lane) => {
+    while (next < ops) {
+      const i = next++
+      const begin = performance.now()
+      const token = i % tokens
+      const requestTime = mode === 'replay' ? replayStart + Math.floor(i * 60_000 / ops) : Date.now()
+      requestTimes[i] = requestTime
+      const n = await store.incr(lane, windowKey(token, requestTime), ttl)
+      allowed[i] = Number(n <= limit)
+      latencyMs[i] = performance.now() - begin
+      assert.ok(Number.isSafeInteger(n) && n > 0 && n <= ops)
+      counts[i] = n
+    }
+  }))
+  const elapsedMs = performance.now() - start
+  const windows = new Map()
+  for (let i = 0; i < ops; i++) {
+    const token = i % tokens
+    const minute = Math.floor(requestTimes[i] / 60_000)
+    if (!windows.has(minute)) windows.set(minute, new Map())
+    const groups = windows.get(minute)
+    if (!groups.has(token)) groups.set(token, { values: [], admitted: 0, lastStart: 0 })
+    const group = groups.get(token)
+    group.values.push(counts[i])
+    group.admitted += allowed[i]
+    group.lastStart = Math.max(group.lastStart, requestTimes[i])
+  }
+  const perMinute = []
+  let verifiedStored = 0
+  for (const [minute, groups] of windows) {
+    let attempts = 0, admissions = 0, maxAdmitted = 0
+    for (const [token, group] of groups) {
+      group.values.sort((a, b) => a - b)
+      for (let i = 0; i < group.values.length; i++) assert.equal(group.values[i], i + 1)
+      assert.equal(group.admitted, Math.min(limit, group.values.length))
+      // Counters in older real windows may already have expired before readback.
+      if (mode === 'replay' || Date.now() - group.lastStart < ttl - 2000) {
+        assert.equal(await store.get(windowKey(token, minute * 60_000)), group.values.length)
+        verifiedStored++
+      }
+      attempts += group.values.length
+      admissions += group.admitted
+      maxAdmitted = Math.max(maxAdmitted, group.admitted)
+    }
+    perMinute.push({ minute, tokens: groups.size, attempts, allowed: admissions, maxAdmitted })
+  }
+  latencyMs.sort()
+  const admissions = perMinute.reduce((sum, row) => sum + row.allowed, 0)
+  return { engine, mode, round, tokens, workers, ops, elapsedMs, opsPerSec: ops * 1000 / elapsedMs,
+    p99Ms: latencyMs[Math.ceil(0.99 * ops) - 1], allowed: admissions, blocked: ops - admissions,
+    errors: 0, verifiedStored, perMinute }
+}
+
+async function checkClock(store) {
+  // Leave enough time to issue and verify 101 calls before the real minute changes.
+  if (Date.now() % 60_000 > 45_000) await sleep(60_000 - Date.now() % 60_000 + 20)
+  const first = windowKey('clock', Date.now())
+  for (let i = 1; i <= 101; i++) {
+    const key = windowKey('clock', Date.now())
+    assert.equal(key, first, 'setup crossed the minute boundary')
+    assert.equal(await store.incr(0, key, ttl), i)
+  }
+  await sleep(60_000 - Date.now() % 60_000 + 20)
+  const second = windowKey('clock', Date.now())
+  assert.notEqual(second, first)
+  assert.equal(await store.incr(0, second, ttl), 1)
+  assert.equal(await store.get(first), 101)
+  // Observe expiry and the upsert from zero without waiting two extra minutes.
+  const short = windowKey('expiry', Date.now())
+  assert.equal(await store.incr(0, short, 1000), 1)
+  const deadline = performance.now() + 10_000
+  while (await store.get(short) !== null) {
+    assert.ok(performance.now() < deadline, 'counter did not expire')
+    await sleep(100)
+  }
+  assert.equal(await store.incr(0, short, 1000), 1)
+  return { engine, realMinuteReset: true, priorCount: 101, nextCount: 1, ttlExpiry: true }
+}
+
+const store = await open()
+try {
+  console.log(JSON.stringify(mode === 'clock' ? await checkClock(store) : await load(store)))
+} finally {
+  await store.close()
+}
