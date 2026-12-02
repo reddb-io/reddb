@@ -686,7 +686,8 @@ async fn read_edge_request(
     for (name, value) in parts.headers.iter() {
         let value = String::from_utf8_lossy(value.as_bytes());
         let value = value.trim();
-        if name == http::header::HeaderName::from_static("prefer") && path.starts_with("/rest/v1/")
+        if name == http::header::HeaderName::from_static("prefer")
+            && super::rest::is_collection_path(&path)
         {
             if let Some(previous) = headers.get_mut("prefer") {
                 previous.push(',');
@@ -697,7 +698,7 @@ async fn read_edge_request(
         headers.insert(name.as_str().to_ascii_lowercase(), value.to_string());
     }
 
-    let max_body_bytes = if path.starts_with("/rest/v1/") {
+    let max_body_bytes = if super::rest::is_collection_path(&path) {
         max_body_bytes.min(super::rest::MAX_BODY_BYTES)
     } else {
         max_body_bytes

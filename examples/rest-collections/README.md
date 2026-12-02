@@ -19,7 +19,7 @@ SET CONFIG rest.resources = '{"projects":{"fields":["slug","title"],"key":"slug"
 SET CONFIG rest.enabled = true;
 ```
 
-An authenticated client can now request `GET /rest/v1/projects` and `GET /rest/v1/projects/my-project` subject to the collection's native policies. Setting `rest.enabled` to `false` disables all collection routes. A missing key or any value other than boolean `true` yields 404 for an authenticated caller. The server reloads a changed publication on the next request. Replacing the JSON document replaces the entire publication.
+The HTTP catalog also exposes the standard `/v1/rest/` alias. Continuation links use `/rest/v1/`. An authenticated client can now request `GET /rest/v1/projects` and `GET /rest/v1/projects/my-project` subject to the collection's native policies. Setting `rest.enabled` to `false` disables all collection routes. A missing key or any value other than boolean `true` yields 404 for an authenticated caller. The server reloads a changed publication on the next request. Replacing the JSON document replaces the entire publication.
 
 Each resource can declare a list of required `insert` fields, optional UUID generation in its text key via `generate_key`, a list of writable `update` fields, and `delete: true`. The schema supplies defaults and validates inputs. A `relations` entry declares its `target`, `local` and `foreign` fields. For a to-one result set `one: true`. A many-to-many relation adds `via: [bridge, source_reference, target_reference]` and uses the destination's public key. Configure unique bridge pairs and a unique, immutable public key. See `publish()` in `demo.py` for the complete fixture.
 

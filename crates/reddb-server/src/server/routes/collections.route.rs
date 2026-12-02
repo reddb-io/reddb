@@ -34,10 +34,11 @@ macro_rules! collections_aliases {
 }
 
 const COLLECTIONS_ROUTES: &[RouteEntry] = &[
-    RouteEntry::new(
+    RouteEntry::with_aliases(
         "collections.rest",
         RouteMethod::Any,
         "/rest/v1/*",
+        collections_aliases!(RouteMethod::Any, "/v1/rest/*"),
         rest_collections,
     ),
     // Collection-level DDL / listing.

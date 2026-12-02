@@ -128,6 +128,9 @@ def check(origin, sessions, db, admin):
     assert [row["id"] for row in call(reader, "GET", "leads")] == ["L42", "L43"]
     assert call(reader, "GET", "leads/L42?include=form")["form"]["id"] == "site"
     call(reader, "GET", "leads/L99", 404)
+    alias = request(origin, "GET", "/v1/rest/leads?limit=1&status=eq.contacted", token=sessions[reader])
+    assert alias[0] == 200 and [row["id"] for row in alias[1]] == ["L43"]
+    checks += 1
     for method, path in [("POST", "leads"), ("PATCH", "leads/L42"), ("DELETE", "leads/L42"),
                          ("POST", "crm/deliveries")]:
         call(reader, method, path, 403)

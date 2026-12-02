@@ -18,6 +18,11 @@ type Row = BTreeMap<String, JsonValue>;
 type Args = BTreeMap<String, String>;
 pub(super) const MAX_BODY_BYTES: usize = 8192;
 
+// Used before the route catalog normalizes aliases at dispatch.
+pub(super) fn is_collection_path(path: &str) -> bool {
+    path.starts_with("/rest/v1/") || path.starts_with("/v1/rest/")
+}
+
 fn bad() -> HttpResponse {
     json_error(400, "Invalid REST request")
 }
