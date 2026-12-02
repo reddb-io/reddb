@@ -42,7 +42,7 @@ use super::http_connection_limiter::HttpConnectionPermit;
 use super::http_handler_metrics::{HttpRejectReason, HttpTransport};
 use super::http_principal_limiter::{PrincipalCapExceeded, PrincipalInflightPermit};
 use super::transport::{
-    cors_header_pairs, find_header_end, json_error, parse_query_string, HttpRequest, HttpResponse,
+    cors_header_pairs, find_header_end, json_error, query_for_path, HttpRequest, HttpResponse,
 };
 use super::RedDBServer;
 use crate::transport::execution_admission::ExecutionAdmissionError;
@@ -679,17 +679,29 @@ async fn read_edge_request(
     let query = parts
         .uri
         .query()
-        .map(parse_query_string)
+        .map(|raw| query_for_path(&path, raw))
         .unwrap_or_default();
 
-    let mut headers = std::collections::BTreeMap::new();
+    let mut headers = std::collections::BTreeMap::<String, String>::new();
     for (name, value) in parts.headers.iter() {
-        headers.insert(
-            name.as_str().to_ascii_lowercase(),
-            String::from_utf8_lossy(value.as_bytes()).trim().to_string(),
-        );
+        let value = String::from_utf8_lossy(value.as_bytes());
+        let value = value.trim();
+        if name == http::header::HeaderName::from_static("prefer") && path.starts_with("/rest/v1/")
+        {
+            if let Some(previous) = headers.get_mut("prefer") {
+                previous.push(',');
+                previous.push_str(value);
+                continue;
+            }
+        }
+        headers.insert(name.as_str().to_ascii_lowercase(), value.to_string());
     }
 
+    let max_body_bytes = if path.starts_with("/rest/v1/") {
+        max_body_bytes.min(super::rest::MAX_BODY_BYTES)
+    } else {
+        max_body_bytes
+    };
     let body = match axum::body::to_bytes(body, max_body_bytes).await {
         Ok(bytes) => bytes.to_vec(),
         Err(_) => {

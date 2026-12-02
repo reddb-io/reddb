@@ -906,7 +906,9 @@ impl RedDBServer {
                 let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
                 if admin_role_required {
                     role.can_admin()
-                } else if is_self_probe {
+                } else if is_self_probe || path.starts_with("/rest/v1/") {
+                    // REST checks mutation capability after resolving a session, so a
+                    // valid read-only caller receives 403 on writes and can use GET.
                     role.can_read()
                 } else if is_write {
                     role.can_write()

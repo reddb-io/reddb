@@ -3130,11 +3130,16 @@ impl RedDBRuntime {
                     "DELETE ... RETURNING: cannot rewrite query for pre-image scan".to_string(),
                 )
             })?;
-            let captured = self.execute_query(&select_sql)?;
+            let mut captured = self.execute_query(&select_sql)?;
 
             let mut inner_query = query.clone();
             inner_query.returning = None;
-            let _ = self.execute_delete(raw_query, &inner_query)?;
+            let deleted = self.execute_delete(raw_query, &inner_query)?;
+            // SELECT and DELETE can have different row policies. A readable
+            // pre-image is not a successful deletion.
+            if deleted.affected_rows == 0 {
+                captured.result.records.clear();
+            }
 
             let snapshots: Vec<Vec<(String, Value)>> = captured
                 .result

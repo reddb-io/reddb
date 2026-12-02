@@ -1,4 +1,4 @@
-"""Run with Python 3.10+ and a RedDB 1.46 red executable."""
+"""Run with Python 3.10+ and the red executable built from this branch."""
 import argparse
 import contextlib
 from html import escape
@@ -9,14 +9,13 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import threading
+import json
 import time
 import webbrowser
-from http.server import ThreadingHTTPServer
 from urllib.parse import urlencode
 from urllib.error import URLError
 
-from api import Handler, Problem, REST_PAGE_DEFAULTS, query, request
+from api import  REST_PAGE_DEFAULTS, query, request
 
 
 def free_port():
@@ -26,21 +25,26 @@ def free_port():
 
 
 @contextlib.contextmanager
-def database(executable):
+def database(executable, port=0, meter=None):
     with tempfile.TemporaryDirectory(prefix="reddb-rest-") as temp:
         root = Path(temp)
         password = secrets.token_urlsafe(32)
         secret = root / "bootstrap-password"
         secret.write_text(password, encoding="ascii")
-        port = free_port()
+        ui = root / "ui"
+        ui.mkdir()
+        shutil.copyfile(Path(__file__).with_name("playground.html"), ui / "index.html")
+        port = port or free_port()
         origin = f"http://127.0.0.1:{port}"
-        args = [executable, "server", "--http", "--http-bind", f"127.0.0.1:{port}",
+        args = [executable, "server", "--ui", "--ui-dir", str(ui), "--http", "--http-bind", f"127.0.0.1:{port}",
                 "--path", str(root / "demo.rdb"), "--require-auth", "--vault", "true",
                 "--bootstrap-preset", "production", "--bootstrap-admin", "demo_setup",
                 "--bootstrap-admin-password-file", str(secret),
                 "--bootstrap-cert-out", str(root / "unseal"), "--no-log-file"]
         # Isolate the demo from operator credentials and deployment presets.
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RED_", "REDDB_"))}
+        if meter:
+            env["REDDB_REST_COUNTER_ORIGIN"], env["REDDB_REST_COUNTER_TOKEN"] = meter
         with (root / "startup.log").open("wb") as log:
             proc = subprocess.Popen(args, cwd=root, env=env, stdout=log, stderr=log,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -67,28 +71,30 @@ def database(executable):
                     proc.wait()
 
 
-@contextlib.contextmanager
-def counter_store(executable, *, disposable=False):
-    origin = os.environ.get("REDDB_REST_COUNTER_ORIGIN")
-    token = os.environ.get("REDDB_REST_COUNTER_TOKEN")
-    if not disposable and (origin or token):
-        if not (origin and token):
-            raise ValueError("Set both REDDB_REST_COUNTER_ORIGIN and REDDB_REST_COUNTER_TOKEN")
-        yield origin.rstrip("/"), token
-        return
-    # Application credentials have no identity in this private database.
-    with database(executable) as (db, admin, _):
-        query(db, admin, "CREATE KV rest_counters")
-        name = "rest_meter"
-        request(db, "POST", "/auth/users", {"username": name, "password": secrets.token_urlsafe(32),
-                                            "role": "write"}, admin)
-        rule = {"effect": "allow", "actions": ["select", "insert"], "resources": ["collection:rest_counters"]}
-        request(db, "PUT", "/admin/policies/" + name,
-                {"id": name, "version": 1, "statements": [rule]}, admin)
-        request(db, "PUT", f"/admin/users/{name}/policies/{name}", {}, admin)
-        _, key = request(db, "POST", "/auth/api-keys",
-                         {"username": name, "role": "write", "name": "rest-counter"}, admin)
-        yield db, key["key"]
+def publish(sql):
+    # The public key and fields are application-owned. The bridge itself has no REST route.
+    resources = {
+        "forms": {"fields": ["id", "name"], "key": "id", "relations": {
+            "leads": {"target": "leads", "local": "id", "foreign": "form_id"},
+            "visits": {"target": "visits", "local": "id", "foreign": "metric"}}},
+        "leads": {"fields": ["id", "form_id", "email", "status"], "key": "id",
+                  "insert": ["form_id", "email"], "generate_key": True,
+                  "update": ["status"], "delete": True, "relations": {
+            "form": {"target": "forms", "local": "form_id", "foreign": "id", "one": True},
+            "notes": {"target": "notes", "local": "id", "foreign": "lead_id"},
+            "tags": {"target": "tags", "local": "id", "foreign": "id",
+                     "via": ["lead_tags", "lead_id", "tag_id"]}}},
+        "tags": {"fields": ["id", "label"], "key": "id", "relations": {
+            "leads": {"target": "leads", "local": "id", "foreign": "id",
+                      "via": ["lead_tags", "tag_id", "lead_id"]}}},
+        "notes": {"fields": ["lead_id", "title"]},
+        "visits": {"fields": ["metric", "timestamp_ns", "value"], "time": "timestamp_ns",
+                   "nested_only": True},
+        "settings": {"fields": ["key", "value"], "key": "key"},
+        "crm": {"queue_group": "workers"},
+    }
+    payload = json.dumps(resources, separators=(",", ":")).replace("'", "''")
+    sql(f"SET CONFIG rest.resources = '{payload}'")
 
 
 def seed(db, admin, check=False):
@@ -96,16 +102,24 @@ def seed(db, admin, check=False):
     def sql(statement, *params):
         return query(db, admin, statement, *params)
 
+    publish(sql)
     for key, value in REST_PAGE_DEFAULTS.items():
         sql(f"SET CONFIG rest.pagination.{key} = {value}")
     sql("SET CONFIG rest.rate_limit.max_requests = 0")
     sql("SET CONFIG rest.rate_limit.window_seconds = 60")
     definitions = {
         "forms": "id TEXT PRIMARY KEY, name TEXT, org TEXT",
-        "leads": "id TEXT PRIMARY KEY, form_id TEXT, email EMAIL, status TEXT, org TEXT",
+        "leads": "id TEXT PRIMARY KEY, form_id TEXT, email EMAIL, status TEXT DEFAULT='new' CHECK (status IN ('new','contacted')), org TEXT",
         "tags": "id TEXT PRIMARY KEY, label TEXT, org TEXT",
         "lead_tags": "lead_id TEXT NOT NULL, tag_id TEXT NOT NULL, org TEXT, UNIQUE (org, lead_id, tag_id)",
     }
+    # The two intake forms are fixed fixtures. Enforce their ownership in the
+    # collection schema so engine writes through any transport see the same rule.
+    allowed_forms = [(key, org) for key, _, org in forms]
+    if check:
+        allowed_forms.append(("retired", "orbit"))
+    owners = " OR ".join(f"(form_id='{key}' AND org='{org}')" for key, org in allowed_forms)
+    definitions["leads"] += f" NOT NULL CHECK ({owners})"
     if check:
         # A schema-specific conflict for the HTTP test, independent of the REST contract.
         definitions["leads"] += ", UNIQUE (org, form_id, email)"
@@ -130,7 +144,7 @@ def seed(db, admin, check=False):
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','partner','acme')")
     if check:
         sql("INSERT INTO forms (id,name,org) VALUES ('empty','Empty','acme')")
-        sql("INSERT INTO leads (id,form_id,org) VALUES ('Lhidden','site','orbit')")
+        sql("INSERT INTO leads (id,form_id,org) VALUES ('Lhidden','retired','orbit')")
         labels = [f"Z{i:02d}" for i in range(27)]
         sql("INSERT INTO tags (id,label,org) VALUES " +
             ",".join(f"('{label}','Example','orbit')" for label in labels))
@@ -162,32 +176,29 @@ def seed(db, admin, check=False):
         return rule
 
     policies = {
+        "reader": [allow(["select"], ["table:" + name for name in [*definitions, "notes", "visits", "settings"]])],
         "capture": [allow(["insert"], ["table:leads"])],
         "sales": [allow(["select"], ["table:" + name for name in [*definitions, "notes", "visits", "settings"]]),
                   allow(["update", "delete"], ["table:leads"])],
         "worker": [allow(["queue:read", "queue:ack"], ["queue:acme__crm"])],
     }
-    users = [("acme", "capture"), ("acme", "sales"), ("orbit", "sales"), ("acme", "worker")]
+    users = [("acme", "reader"), ("acme", "capture"), ("acme", "sales"), ("orbit", "sales"), ("acme", "worker")]
     if check:
         policies["limited"] = [allow(["select"], ["table:leads", "table:tags"])]
         policies["remove"] = [allow(["delete"], ["table:leads"])]
         users.extend([("acme", "limited"), ("acme", "remove")])
-    config_keys = ["config:red.config/rest.enabled", "config:red.config/rest.rate_limit.max_requests",
-                   "config:red.config/rest.rate_limit.window_seconds"]
-    config_keys.extend("config:red.config/rest.pagination." + key for key in REST_PAGE_DEFAULTS)
     for name, rules in policies.items():
-        rules.append(allow(["config:read"], config_keys, scoped=False))
         request(db, "PUT", "/admin/policies/" + name,
                 {"id": name, "version": 1, "statements": rules}, admin)
     sessions = {}
     for tenant, name in users:
         password = secrets.token_urlsafe(32)
         login = {"username": name, "tenant_id": tenant, "password": password}
-        request(db, "POST", "/auth/users", {**login, "role": "write"}, admin)
+        request(db, "POST", "/auth/users", {**login, "role": "read" if name in ("reader", "limited") else "write"}, admin)
         request(db, "PUT", f"/admin/users/{tenant}.{name}/policies/{name}", {}, admin)
         _, reply = request(db, "POST", "/auth/login", login)
         sessions[f"{tenant}.{name}"] = reply["token"]
-    return sessions, {key: org for key, _, org in forms}
+    return sessions
 
 
 def main():
@@ -200,43 +211,40 @@ def main():
     args = parser.parse_args()
     exe = shutil.which(args.red)
     if not exe:
-        parser.error("Provide a RedDB 1.46 executable with --red")
+        parser.error("Provide the red executable built from this branch with --red")
     print("Starting a disposable RedDB instance...", flush=True)
     exe = os.path.abspath(exe)
-    with database(exe) as (db, admin, root), counter_store(exe, disposable=args.check) as meter:
-        sessions, owners = seed(db, admin, check=args.check)
-        with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-            server.db = db
-            server.meter = meter
-            server.form_owners = owners
-            server.page = Path(__file__).with_name("playground.html").read_bytes()
-            origin = f"http://127.0.0.1:{server.server_port}"
-            if args.check:
-                from checks import check
-                thread = threading.Thread(target=server.serve_forever, daemon=True)
-                thread.start()
-                try:
-                    check(origin, sessions, db, admin, meter)
-                finally:
-                    server.shutdown()
-                    thread.join()
-            else:
-                if args.enable_rest:
-                    query(db, admin, "SET CONFIG rest.enabled = true")
-                print(f"Native RedDB endpoint: {db}", flush=True)
-                if not args.enable_rest:
-                    print("Collections REST is off. Enable it with SET CONFIG rest.enabled = true.", flush=True)
-                # The URL fragment stays in the browser. Only disposable, non-admin sessions.
-                playground = f"{origin}/#{urlencode(sessions)}"
-                launcher = root / "playground.html"
-                launcher.write_text(
-                    '<!doctype html><meta charset="utf-8"><title>RedDB</title>'
-                    f'<meta http-equiv="refresh" content="0;url={escape(playground)}">'
-                    f'<a href="{escape(playground)}">Open RedDB playground</a>', encoding="utf-8")
-                print(f"Open the local playground:\n{launcher}", flush=True)
-                if args.open:
-                    webbrowser.open(playground)
-                server.serve_forever()
+    meter = None
+    if not args.check:
+        origin = os.environ.get("REDDB_REST_COUNTER_ORIGIN")
+        token = os.environ.get("REDDB_REST_COUNTER_TOKEN")
+        if bool(origin) != bool(token):
+            parser.error("Set both REDDB_REST_COUNTER_ORIGIN and REDDB_REST_COUNTER_TOKEN")
+        if origin:
+            meter = origin, token
+    with database(exe, args.port, meter=meter) as (db, admin, root):
+        sessions = seed(db, admin, check=args.check)
+        if args.check:
+            from checks import check, check_shared_meter
+            check(db, sessions, db, admin)
+            check_shared_meter(database, exe, db, admin)
+            return
+        if args.enable_rest:
+            query(db, admin, "SET CONFIG rest.enabled = true")
+        print(f"Native RedDB endpoint: {db}", flush=True)
+        if not args.enable_rest:
+            print("Collections REST is off. Enable it with SET CONFIG rest.enabled = true.", flush=True)
+        playground = f"{db}/#{urlencode(sessions)}"
+        launcher = root / "playground.html"
+        launcher.write_text(
+            '<!doctype html><meta charset="utf-8"><title>RedDB</title>'
+            f'<meta http-equiv="refresh" content="0;url={escape(playground)}">'
+            f'<a href="{escape(playground)}">Open RedDB playground</a>', encoding="utf-8")
+        print(f"Open the local playground:\n{launcher}", flush=True)
+        if args.open:
+            webbrowser.open(playground)
+        while True:
+            time.sleep(60)
 
 
 if __name__ == "__main__":

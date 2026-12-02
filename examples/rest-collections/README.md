@@ -1,42 +1,40 @@
 # REST collections playground
 
-Run the collections adapter with Python 3.10+ and RedDB 1.46.0. The demo starts a disposable application database for Acme and Orbit and a private RedDB instance for rate-limit counters.
+Build the RedDB branch containing the native HTTP routes. Python 3.10+ provisions the disposable Acme and Orbit database. RedDB serves both the playground and its API on one loopback port.
 
 ```sh
-python examples/rest-collections/demo.py --enable-rest --open
-python examples/rest-collections/demo.py --check
+cargo build --locked --bin red
+python examples/rest-collections/demo.py --red target/debug/red --enable-rest --open
+python examples/rest-collections/demo.py --red target/debug/red --check
 ```
 
-Use `--red /path/to/red` to select a binary. The launcher prints the path to a private local HTML file that opens the playground with its disposable sessions. Ctrl+C stops the local servers and removes the temporary files.
+On Windows use `target/debug/red.exe`. The launcher prints a private local HTML file containing disposable application sessions. Ctrl+C stops the server and removes its temporary database.
 
-## Enable REST per database
+## Publish a collection
 
-The collections API is off by default. The demo's `--enable-rest` option opts its disposable database in. To change a running database, use an authorized session on its native RedDB endpoint:
+The HTTP listener reads two operator-managed keys from `red.config`. The publication names the application-owned fields and unique public key. For example, for an existing collection named `projects`:
 
 ```sql
+SET CONFIG rest.resources = '{"projects":{"fields":["slug","title"],"key":"slug"}}';
 SET CONFIG rest.enabled = true;
 ```
 
-`rest.enabled` is a boolean key in `red.config`. Set it to `false` to disable the API. The adapter checks it for each authenticated request to `/rest/v1/`, including relationship reads, writes and queue operations. A missing key or any value other than boolean `true` yields 404 before the operation runs. Changes apply to new requests. Collection and tenant policies still govern each operation when enabled.
+An authenticated client can now request `GET /rest/v1/projects` and `GET /rest/v1/projects/my-project` subject to the collection's native policies. Setting `rest.enabled` to `false` disables all collection routes. A missing key or any value other than boolean `true` yields 404 for an authenticated caller. The server reloads a changed publication on the next request. Replacing the JSON document replaces the entire publication.
+
+Each resource can declare a list of required `insert` fields, optional UUID generation in its text key via `generate_key`, a list of writable `update` fields, and `delete: true`. The schema supplies defaults and validates inputs. A `relations` entry declares its `target`, `local` and `foreign` fields. For a to-one result set `one: true`. A many-to-many relation adds `via: [bridge, source_reference, target_reference]` and uses the destination's public key. Configure unique bridge pairs and a unique, immutable public key. See `publish()` in `demo.py` for the complete fixture.
 
 ## Authentication and rate limits
 
-The playground logs in to the application database with `POST /auth/login` using `tenant_id`, `username` and `password`. RedDB issues an expiring session token. Clients send `Authorization: Bearer <token>` to the collections adapter, which forwards the credential to RedDB. Service clients can present a native API key in the same header. RedDB authenticates the principal and applies its policies and row-level access on every data operation.
-
-RedDB 1.46 checks the credential's role on HTTP `POST /query`, which the adapter uses even for a REST GET. Provision these credentials with the native `write` role and use an explicit policy to restrict their collection actions (for example, `select` only). The demo uses this arrangement for its application sessions.
-
-Set the quota and fixed UTC window in the application database. For example:
+RedDB resolves the bearer on the HTTP request and installs its principal, role and tenant before calling the query executor. Use a native session from `POST /auth/login` or a native API key in `Authorization: Bearer <token>`. A `read` session with a select policy can GET its authorized rows, filters and relations. Mutations and queue reservations require `write` or `admin` plus the corresponding native policy. A missing or invalid session receives 401. A denied operation receives 403. A tenant-invisible item receives 404. REST uses the server's policy store and requires no configuration-read permissions for application identities.
 
 ```sql
 SET CONFIG rest.rate_limit.window_seconds = 60;
 SET CONFIG rest.rate_limit.max_requests = 100;
 ```
 
-The demo seeds a 60-second window and a quota of zero (off). When upgrading an existing demo database, initialize both integer keys and allow its REST principals to read them. A positive quota admits that many requests per authenticated tenant and username across all routes, sessions and API keys. Requests admitted to a route count even if its policy or input validation later rejects them. An excess request receives 429 and a `Retry-After` header in seconds before the operation runs. Invalid or unreadable quota configuration and counter-store failures return 503 when they prevent an admission decision.
+The defaults are 60 seconds and zero requests (meter disabled). A positive quota spans all routes, sessions and API keys for the same tenant and username. A request is counted before checking the collection policy or validating its inputs. Excess requests receive 429 and a `Retry-After` header in seconds. Invalid quota configuration and counter failures return 503 before the data operation.
 
-Each metered request performs one atomic `KV INCR` on the counter writer. The key includes the window duration and UTC window number. RedDB refreshes the counter TTL to twice the window on increment. All replicas serving one application database must use the same private counter writer and synchronized clocks.
-
-To use an existing writer, create the `rest_counters` KV collection and set `REDDB_REST_COUNTER_ORIGIN` and `REDDB_REST_COUNTER_TOKEN` on the adapter. On that separate database, provision a dedicated credential with role `write` and a policy allowing `select` and `insert` on `collection:rest_counters`. Use HTTPS for a remote origin. The browser receives only application credentials. The default demo and `--check` provision a local meter for you.
+The meter uses an atomic KV increment with a TTL of twice the UTC window. A persistent database lazily opens a private sibling directory ending in `.rest-quota` with a separate database and WAL. A memory-only database keeps a private memory-only counter store. For multiple serving nodes, configure the same dedicated KV writer using `REDDB_REST_COUNTER_ORIGIN` and `REDDB_REST_COUNTER_TOKEN` on every node and synchronize their clocks. The writer needs a `rest_counters` KV collection and a dedicated credential with select and insert access to that collection. Use HTTPS for remote origins. Only loopback origins support HTTP. The native meter uses the writer's `/v1/kv/.../incr` verb.
 
 ## Try the workflow
 
@@ -55,7 +53,7 @@ GET /rest/v1/forms?include=leads
 GET /rest/v1/forms/site/leads?status=eq.new&include=tags
 ```
 
-List bodies stay JSON arrays. The default page size is 25. Clients can set a positive integer `limit` up to the configured maximum (initially 1,000). A page with more visible matches carries an HTTP `Link: <...>; rel="next"` header containing the opaque `cursor`. Follow that URI, including its filters and inclusions. The last page has no next link. Bookmarks are scoped to the session and query and expire when the adapter restarts. Each page reads current data. Keyed collections sort by application key, documents by RedDB item order, and time-series windows by timestamp with an item-key tiebreaker.
+List bodies stay JSON arrays. The default page size is 25. Clients can set a positive integer `limit` up to the configured maximum (initially 1,000). A page with more visible matches carries an HTTP `Link: <...>; rel="next"` header containing the opaque `cursor`. Follow that URI, including its filters and inclusions. The last page has no next link. Bookmarks are scoped to the session and query and expire when the RedDB process restarts. Each page reads current data. Keyed collections sort by application key, documents by RedDB item order, and time-series windows by timestamp with an item-key tiebreaker.
 
 Both settings are integer content keys in `red.config`. An operator can change them on the running database. For example:
 
@@ -64,11 +62,11 @@ SET CONFIG rest.pagination.max_size = 500;
 SET CONFIG rest.pagination.default_size = 50;
 ```
 
-Every list request reads both keys with the caller's session. Demo policies grant read access to these two keys. The default must be between 1 and the maximum. Invalid or unavailable configuration returns 503. A client limit outside the configured range returns 400.
+Each list request uses the current database settings. The default must be between 1 and the maximum. Invalid or unavailable configuration returns 503. A client limit outside the configured range returns 400.
 
-`include` accepts one or more comma-separated relationship names from the resource being returned, for lists and single items. A to-one relation returns an object or `null`; a to-many relation returns an array, including `[]` when there are no visible matches. The caller needs read access to each collection involved. RLS applies to the parent, association and target. The adapter expands only the returned page and batches related reads across its rows.
+`include` accepts one or more comma-separated relationship names from the resource being returned, for lists and single items. A to-one relation returns an object or `null`; a to-many relation returns an array, including `[]` when there are no visible matches. The caller needs read access to each collection involved. RLS applies to the parent, association and target. RedDB expands only the returned page and batches related reads across its rows.
 
-Embedded relations support one hop and up to 25 visible children per parent. A larger expansion returns HTTP 422. Its relationship route, for example `/rest/v1/leads/L99/tags?limit=100`, supports independent pagination. The adapter batches expansions in groups of 25 parents and bounds work scanning filtered or invisible associations.
+Embedded relations support one hop and up to 25 visible children per parent. A larger expansion returns HTTP 422. Its relationship route, for example `/rest/v1/leads/L99/tags?limit=100`, supports independent pagination. RedDB batches expansions in groups of 25 parents and bounds work scanning filtered or invisible associations.
 
 ## Validation and deletion
 
@@ -81,14 +79,14 @@ DELETE /rest/v1/leads/{id}
 Prefer: return=representation
 ```
 
-This returns 200 with the fields `id`, `form_id`, `email` and `status` from the native `DELETE ... RETURNING`. The adapter checks read access to those fields before deleting. Successful explicit preferences are echoed in `Preference-Applied`. An absent or tenant-hidden row returns 404, including on a repeat delete.
+This returns 200 with the fields `id`, `form_id`, `email` and `status` from the native `DELETE ... RETURNING`. RedDB checks read access to those fields before deleting. Successful explicit preferences are echoed in `Preference-Applied`. An absent or tenant-hidden row returns 404, including on a repeat delete.
 
 ## Executable contracts
 
 | Model | Example route | Behavior |
 | --- | --- | --- |
 | Table | `GET /rest/v1/forms/site/leads?status=eq.new` | Read the authorized parent, then its visible leads. The reverse route is `/leads/L42/form`. |
-| Table | `POST /rest/v1/leads` | RedDB checks INSERT and validates the Email column. The adapter generates an application UUID and fixes the initial status. |
+| Table | `POST /rest/v1/leads` | RedDB checks INSERT and validates the Email column. RedDB generates an application UUID and fixes the initial status. |
 | Table | `PATCH` or `DELETE /rest/v1/leads/{id}` | Edit status or physically delete one visible row using the caller's native permissions. |
 | Association table | `GET /rest/v1/leads/L42/tags` | Read visible bridge keys, then read the visible targets in one bounded batch. Also supports `/tags/vip/leads`. |
 | Document | `GET /rest/v1/leads/L42/notes` | Match a table key to a top-level JSON field on a document. |
@@ -107,8 +105,8 @@ This returns 200 with the fields `id`, `form_id`, `email` and `status` from the 
 
 ## Scope
 
-The relationship map in `api.py` stands in for future catalog FK metadata. Application keys and published fields are declared in this fixture. The forms are immutable while the demo is running, so a validated fixture map can check references for the insert-only identity. A production FK would have to validate every writer and concurrent parent changes inside the engine.
+The publication explicitly describes the relationships. The fixture encodes the two immutable intake forms and their tenants in a native collection CHECK constraint. Changing form ownership in this demo requires updating that constraint.
 
-Reads across collections issue bounded statements under the same token, each with its own read snapshot. Filtered bulk writes, soft deletion and shared response caching are outside this slice.
+Reads across collections issue bounded statements under the same request identity, each with its own read snapshot. Filtered bulk writes, soft deletion and shared response caching are outside this slice.
 
-The local browser holds four disposable sessions so a developer can switch identities. The bootstrap administrator is only used for setup and is never handed to the adapter or browser.
+The local browser holds five disposable sessions so a developer can switch identities. The bootstrap administrator is used exclusively for setup.

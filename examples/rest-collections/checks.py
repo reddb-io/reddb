@@ -1,84 +1,66 @@
 import json
 import re
-import threading
+import secrets
+import time
 from concurrent.futures import ThreadPoolExecutor
-from http.server import ThreadingHTTPServer
-from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from api import Handler, LOCAL_HTTP, Problem, query, request
+from api import LOCAL_HTTP, Problem, query, request
 
 
-def check_rate_limit(origin, sessions, db, admin, meter, owners):
-    # Both adapters share the native counter writer. Pin the application clock
-    # to test a UTC window boundary without sleeping through a real minute.
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as replica:
-        replica.db, replica.meter, replica.form_owners = db, meter, owners
-        second = f"http://127.0.0.1:{replica.server_port}"
-        thread = threading.Thread(target=replica.serve_forever, daemon=True)
-        thread.start()
-        responses = []
-
-        def send(target, token, method="GET", path="leads", body=None):
-            req = Request(target + "/rest/v1/" + path, method=method,
-                          headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-                          data=None if body is None else json.dumps(body).encode())
-            try:
-                result = LOCAL_HTTP.open(req, timeout=20)
-            except HTTPError as err:
-                result = err
-            with result:
-                return result.status, result.headers.get("Retry-After")
-
-        _, key = request(db, "POST", "/auth/api-keys", {"username": "sales", "tenant_id": "acme",
-                         "role": "write", "name": "rest-check", "expires_in_secs": 600}, admin)
-        sales, writer, worker = (sessions["acme." + name] for name in ("sales", "capture", "worker"))
-        tokens = [sales, key["key"]]
-        def race(i):
-            return send((origin, second)[(i // 2) % 2], tokens[i % 2])
-
-        def verify(actual, expected):
-            assert actual == expected, (actual, expected)
-            responses.append(actual)
-
+def check_rate_limit(origin, sessions, db, admin):
+    statuses = []
+    def send(token, method="GET", path="leads", body=None):
+        req = Request(origin + "/rest/v1/" + path, method=method,
+                      headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                      data=None if body is None else json.dumps(body).encode())
         try:
-            query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 2")
-            with patch("api.time_ns", return_value=6005 * 10**9) as clock:
-                verify(send(origin, "invalid-test-token"), (401, None))
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    results = list(pool.map(race, range(12)))
-                assert results.count((200, None)) == 2 and results.count((429, "55")) == 10, results
-                responses.extend(results)
-                verify(send(second, sales, "DELETE", "leads/L42"), (429, "55"))
-                verify(send(second, sessions["orbit.sales"], path="leads/L99"), (200, None))
-                verify(send(origin, writer), (403, None))
-                verify(send(second, writer), (403, None))
-                verify(send(origin, writer, "POST", body={"form_id":"site", "email":"blocked@example.test"}), (429, "55"))
-                for _ in range(2):
-                    verify(send(origin, worker), (403, None))
-                verify(send(second, worker, "POST", "crm/deliveries"), (429, "55"))
-                clock.return_value = 6060 * 10**9
-                verify(send(origin, key["key"], path="leads/L42"), (200, None))
-                verify(send(second, sales, path="leads/L99"), (404, None))
-                query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 3")
-                verify(send(second, sales), (200, None))
-                verify(send(origin, sales), (429, "60"))
-                replica.meter = (meter[0], "invalid-meter-credential")
-                verify(send(second, writer, "POST", body={"form_id":"site", "email":"blocked@example.test"}), (503, None))
-            query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 0")
-            verify(send(origin, sales), (503, None))
-            query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 60")
-            query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 0")
-            verify(send(second, sales), (200, None))  # disabled even with an unavailable counter
-            assert request(origin, "GET", "/rest/v1/leads?email=eq.blocked%40example.test", token=sales)[1] == []
-            return len(responses) + 1
-        finally:
-            replica.shutdown()
-            thread.join()
+            result = LOCAL_HTTP.open(req, timeout=20)
+        except HTTPError as err:
+            result = err
+        with result:
+            statuses.append(result.status)
+            return result.status, int(result.headers.get("Retry-After", 0))
+
+    _, key = request(db, "POST", "/auth/api-keys", {"username": "reader", "tenant_id": "acme",
+                     "role": "read", "name": "rest-check", "expires_in_secs": 600}, admin)
+    reader, writer, worker = (sessions["acme." + name] for name in ("reader", "capture", "worker"))
+    tokens = [reader, key["key"]]
+    # Choose a real UTC window with enough time left for all concurrent calls.
+    seconds = next(n for n in (3600, 4001, 86401) if n - int(time.time()) % n > 30)
+    query(db, admin, f"SET CONFIG rest.rate_limit.window_seconds = {seconds}")
+    query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 2")
+    assert send("invalid-test-token") == (401, 0)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda i: send(tokens[i % 2]), range(12)))
+    assert results.count((200, 0)) == 2, results
+    assert sum(code == 429 and 1 <= retry <= seconds for code, retry in results) == 10, results
+    assert send(sessions["orbit.sales"], path="leads/L99") == (200, 0)
+    assert send(writer) == send(writer) == (403, 0)
+    assert send(writer, "POST", body={"form_id": "site", "email": "blocked@example.test"})[0] == 429
+    assert send(worker) == send(worker) == (403, 0)
+    assert send(worker, "POST", "crm/deliveries")[0] == 429
+    query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 3")
+    assert send(writer) == (403, 0)
+    query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 0")
+    assert send(reader) == (503, 0)
+    query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 1")
+    query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 3")
+    assert send(reader) == (200, 0)
+    status, retry = send(reader)
+    if status == 200:  # the first pair straddled the boundary
+        status, retry = send(reader)
+    assert status == 429 and 1 <= retry <= 3
+    time.sleep(retry + 0.05)
+    assert send(reader) == (200, 0)
+    query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 0")
+    assert send(reader) == (200, 0)
+    assert request(origin, "GET", "/rest/v1/leads?email=eq.blocked%40example.test", token=reader)[1] == []
+    return len(statuses) + 1
 
 
-def check(origin, sessions, db, admin, meter):
+def check(origin, sessions, db, admin):
     checks = 0
     def call(actor, method, path, status=200, body=None):
         nonlocal checks
@@ -141,6 +123,20 @@ def check(origin, sessions, db, admin, meter):
         query(db, admin, f"SET CONFIG rest.enabled = {invalid}")
         call(sales, "GET", "leads", 404)
     query(db, admin, "SET CONFIG rest.enabled = true")
+    reader = "acme.reader"
+    assert [row["id"] for row in call(reader, "GET", "leads")] == ["L42", "L43"]
+    assert call(reader, "GET", "leads/L42?include=form")["form"]["id"] == "site"
+    call(reader, "GET", "leads/L99", 404)
+    for method, path in [("POST", "leads"), ("PATCH", "leads/L42"), ("DELETE", "leads/L42"),
+                         ("POST", "crm/deliveries")]:
+        call(reader, method, path, 403)
+    try:
+        query(db, sessions[reader], "SELECT id FROM leads")
+    except Problem as err:
+        assert err.status == 401
+    else:
+        raise AssertionError("read session unexpectedly passed the POST /query gate")
+    call(reader, "GET", "lead_tags", 404)
     first, more = page("leads?include=form,tags&limit=1")
     assert [row["id"] for row in first] == ["L42"] and more
     assert first[0]["form"]["id"] == "site"
@@ -209,16 +205,16 @@ def check(origin, sessions, db, admin, meter):
     call(writer, "GET", "forms", 403)
     call(writer, "PATCH", "leads/L42", 403, {"status":"contacted"})
     call(sales, "POST", "leads", 403, {"form_id":"site", "email":"ignored@example.test"})
-    call(writer, "POST", "leads", 403, {"form_id":"expo", "email":"ignored@example.test"})
+    call(writer, "POST", "leads", 400, {"form_id":"expo", "email":"ignored@example.test"})
     call(writer, "POST", "leads", 422, {"form_id":"site", "email":"a@example.test", "org":"orbit"})
     raw(writer, "POST", "leads", 400, b'{"email":')
     raw(writer, "POST", "leads", 400, b'[]')
     call(writer, "POST", "leads", 422, {"form_id":"site"})
-    call(sales, "PATCH", "leads/L42", 422, {"status":"invalid"})
+    call(sales, "PATCH", "leads/L42", 400, {"status":"invalid"})
     call(writer, "POST", "leads", 400, {"form_id":"site", "email":"invalid"})
     assert call(writer, "POST", "leads", 201, {"form_id":"site", "email":"test@example.test"}) is None
     assert raw(writer, "POST", "leads", 409, b'{"form_id":"site","email":"test@example.test"}') == {
-        "error": "Lead conflicts with a uniqueness constraint"}
+        "ok": False, "error": "Resource conflicts with a uniqueness constraint"}
     rows = call(sales, "GET", "forms/site/leads?email=eq.test%40example.test")
     assert len(rows) == 1
     key = rows[0]["id"]
@@ -236,7 +232,7 @@ def check(origin, sessions, db, admin, meter):
     call(worker, "POST", "crm/deliveries", 404)
     query(db, admin, "SET CONFIG rest.enabled = true")
     assert call(sales, "GET", "leads?email=eq.disabled%40example.test") == []
-    checks += check_rate_limit(origin, sessions, db, admin, meter, {"site":"acme", "expo":"orbit"})
+    checks += check_rate_limit(origin, sessions, db, admin)
     delivery, = call(worker, "POST", "crm/deliveries")
     assert delivery["payload"]["after"]["id"] == key
     assert delivery["payload"]["tenant"] == "acme"
@@ -255,6 +251,42 @@ def check(origin, sessions, db, admin, meter):
     call(sales, "GET", "leads/" + key, 404)
     raw(other, "DELETE", "leads/L43", 404)
     raw(sales, "DELETE", "leads/L43", 204, prefer="return=minimal")
-    raw(sales, "DELETE", "leads/L42", 204)
+    raw("acme.remove", "DELETE", "leads/L42", 204)
     assert call(sales, "GET", "leads") == []
     print(f"Passed {checks} HTTP checks.")
+
+
+def check_shared_meter(database, exe, writer, admin):
+    # Two independent native listeners represent one logical quota domain.
+    query(writer, admin, "CREATE KV rest_counters")
+    rule = {"effect": "allow", "actions": ["select", "insert"], "resources": ["collection:rest_counters"]}
+    request(writer, "POST", "/auth/users", {"username": "meter", "password": secrets.token_urlsafe(32),
+                                            "role": "write"}, admin)
+    request(writer, "PUT", "/admin/policies/meter", {"id": "meter", "version": 1, "statements": [rule]}, admin)
+    request(writer, "PUT", "/admin/users/meter/policies/meter", {}, admin)
+    _, key = request(writer, "POST", "/auth/api-keys", {"username": "meter", "role": "write", "name": "shared"}, admin)
+    meter = writer, key["key"]
+    with database(exe, meter=meter) as first, database(exe, meter=meter) as second:
+        for origin, session, _ in (first, second):
+            for sql in ["CREATE TABLE projects (slug TEXT PRIMARY KEY)",
+                        """SET CONFIG rest.resources = '{"projects":{"fields":["slug"],"key":"slug"}}'""",
+                        "SET CONFIG rest.enabled = true", "SET CONFIG rest.rate_limit.window_seconds = 86401",
+                        "SET CONFIG rest.rate_limit.max_requests = 1"]:
+                query(origin, session, sql)
+        assert request(first[0], "GET", "/rest/v1/projects", token=first[1]) == (200, [])
+        try:
+            request(second[0], "GET", "/rest/v1/projects", token=second[1])
+        except Problem as err:
+            assert err.status == 429, (err.status, str(err))
+        else:
+            raise AssertionError("second listener exceeded shared quota")
+        deny = {**rule, "effect": "deny"}
+        request(writer, "PUT", "/admin/policies/meter", {"id": "meter", "version": 2, "statements": [deny]}, admin)
+        request(writer, "PUT", "/admin/users/meter/policies/meter", {}, admin)
+        try:
+            request(second[0], "GET", "/rest/v1/projects", token=second[1])
+        except Problem as err:
+            assert err.status == 503, (err.status, str(err))
+        else:
+            raise AssertionError("counter failure admitted a request")
+    print("Shared native KV meter passed across two RedDB listeners.")

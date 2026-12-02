@@ -34,6 +34,12 @@ macro_rules! collections_aliases {
 }
 
 const COLLECTIONS_ROUTES: &[RouteEntry] = &[
+    RouteEntry::new(
+        "collections.rest",
+        RouteMethod::Any,
+        "/rest/v1/*",
+        rest_collections,
+    ),
     // Collection-level DDL / listing.
     RouteEntry::with_aliases(
         "collections.list",
@@ -315,8 +321,15 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // Handlers. Each route above binds one of these by fn pointer, so a
 // declared route always has a live handler behind it.
 
+fn rest_collections(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.rest_collections(req.method, req.path, req.query, req.headers, req.body))
+}
+
 fn collections_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let values = server.runtime.db().collections()
+    let values = server
+        .runtime
+        .db()
+        .collections()
         .into_iter()
         .map(JsonValue::String)
         .collect();

@@ -668,9 +668,16 @@ mod transport_tests {
 }
 pub(crate) fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
     match target.split_once('?') {
-        Some((path, raw_query)) => (path.to_string(), parse_query_string(raw_query)),
+        Some((path, raw_query)) => (path.to_string(), query_for_path(path, raw_query)),
         None => (target.to_string(), BTreeMap::new()),
     }
+}
+
+pub(crate) fn query_for_path(path: &str, raw: &str) -> BTreeMap<String, String> {
+    if path.starts_with("/rest/v1/") {
+        return BTreeMap::from([(String::new(), raw.to_owned())]);
+    }
+    parse_query_string(raw)
 }
 
 pub(crate) fn parse_query_string(input: &str) -> BTreeMap<String, String> {
