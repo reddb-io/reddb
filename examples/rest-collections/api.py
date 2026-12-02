@@ -1,10 +1,15 @@
 """Loopback REST prototype. All data operations use the caller's RedDB session."""
+import base64
+import hmac
 import json
 import re
+import secrets
 import uuid
+from collections import defaultdict
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 
@@ -14,6 +19,7 @@ FIELDS = {
     "leads": ("id", "form_id", "email", "status"),
     "tags": ("id", "label"),
     "notes": ("lead_id", "title"),
+    "visits": ("metric", "timestamp_ns", "value"),
     "settings": ("key", "value"),
 }
 KEYS = {"forms": "id", "leads": "id", "tags": "id", "settings": "key"}
@@ -26,6 +32,7 @@ RELATIONS = {
 BRIDGES = {("leads", "tags"): ("lead_id", "tag_id"),
            ("tags", "leads"): ("tag_id", "lead_id")}
 PAGE = 25
+CURSOR_SECRET = secrets.token_bytes(32)
 LOCAL_HTTP = build_opener(ProxyHandler({}))
 
 
@@ -71,6 +78,144 @@ def one(rows):
     return rows[0]
 
 
+@dataclass
+class Page:
+    items: list
+    next_cursor: str | None
+
+
+def cursor_codec(token, parts, filters):
+    # Bind the bookmark to the caller, route and query without storing a session.
+    scope = [token, parts, sorted((k, v) for k, v in filters if k not in ("cursor", "limit"))]
+    scope_key = hmac.digest(CURSOR_SECRET, json.dumps(scope).encode(), "sha256")
+
+    def encode(position):
+        payload = json.dumps(position, separators=(",", ":")).encode()
+        signature = hmac.digest(scope_key, payload, "sha256")
+        return base64.urlsafe_b64encode(signature + payload).decode().rstrip("=")
+
+    def decode(cursor):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", cursor):
+            raise Problem(400, "Invalid cursor")
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        signature, payload = raw[:32], raw[32:]
+        if not hmac.compare_digest(signature, hmac.digest(scope_key, payload, "sha256")):
+            raise Problem(400, "Cursor does not match this request")
+        return json.loads(payload)
+
+    return encode, decode
+
+
+def matches(column, values, start=1):
+    return ("(" + " OR ".join(f"{column}=${i}" for i in range(start, start + len(values))) + ")"
+            if values else "rid IS NULL")
+
+
+def related_rows(db, token, table, columns, field, keys, order, limit):
+    values = list(dict.fromkeys(keys))
+    return select(db, token, table, columns, [matches(field, values)], values, order, limit)
+
+
+def populate(db, token, source, rows, includes):
+    for name in includes:
+        pair = (source, name)
+        by_key = defaultdict(list)
+        # Fetch a whole page's references in batches. Fail explicitly if an embedded
+        # set exceeds the bound; its ordinary relationship route is paginatable.
+        budget = max(1, len(rows)) * PAGE
+        if pair in BRIDGES:
+            local, foreign = BRIDGES[pair]
+            keys = [row["id"] for row in rows]
+            links = related_rows(db, token, "lead_tags", [local, foreign], local, keys,
+                                 foreign, PAGE * PAGE + 1)
+            if len(links) > PAGE * PAGE:
+                raise Problem(422, f"Use the /{name} relationship route to page through results")
+            ids = list(dict.fromkeys(link[foreign] for link in links))
+            targets = {}
+            for start in range(0, max(1, len(ids)), PAGE):
+                batch = related_rows(db, token, name, FIELDS[name], "id",
+                                     ids[start:start + PAGE], "id", PAGE)
+                targets.update((row["id"], row) for row in batch)
+            for link in links:
+                if link[foreign] in targets:
+                    by_key[link[local]].append(targets[link[foreign]])
+            source_key, single = "id", False
+        else:
+            target, source_key, foreign, single = RELATIONS[pair]
+            children = related_rows(db, token, target, FIELDS[target], foreign,
+                                    [row[source_key] for row in rows], KEYS.get(target, "rid"),
+                                    budget + 1)
+            for child in children:
+                by_key[child[foreign]].append(child)
+        for row in rows:
+            found = by_key[row[source_key]]
+            if len(found) > PAGE:
+                raise Problem(422, f"Use the /{name} relationship route to page through results")
+            row[name] = next(iter(found), None) if single else found
+
+
+def bridge_page(db, token, target, bridge, conditions, values, after, count):
+    local, foreign, parent = bridge
+    items = []
+    # Walk visible bridge keys in order and check target permissions and filters
+    # before counting a row. Unreadable targets never become client bookmarks.
+    for _ in range(PAGE):
+        predicates, params = [local + "=$1"], [parent]
+        if after is not None:
+            predicates.append(foreign + ">$2")
+            params.append(after)
+        links = select(db, token, "lead_tags", [foreign], predicates, params, foreign, PAGE + 1)
+        keys = [link[foreign] for link in links[:PAGE]]
+        targets = select(db, token, target, FIELDS[target],
+                         [*conditions, matches("id", keys, start=len(values) + 1)],
+                         [*values, *keys], "id", PAGE)
+        by_id = {row["id"]: row for row in targets}
+        items.extend(by_id[key] for key in keys if key in by_id)
+        if len(items) >= count or len(links) <= PAGE:
+            return items[:count]
+        after = keys[-1]
+    raise Problem(422, "Relationship scan budget exceeded")
+
+
+def read_page(db, token, parts, filters, resource, conditions, values, single, options, bridge):
+    includes = options["include"].split(",") if "include" in options else []
+    if len(includes) != len(set(includes)) or any(
+        (resource, name) not in RELATIONS and (resource, name) not in BRIDGES for name in includes
+    ):
+        raise Problem(400, "Expected distinct, published, one-hop relations in include")
+    if single and ("limit" in options or "cursor" in options):
+        raise Problem(400, "Pagination requires a collection")
+    raw_limit = options.get("limit", str(PAGE))
+    if not re.fullmatch(r"[0-9]{1,2}", raw_limit) or not 1 <= int(raw_limit) <= PAGE:
+        raise Problem(400, f"limit must be between 1 and {PAGE}")
+    limit = int(raw_limit)
+    order = ("timestamp_ns", "rid") if resource == "visits" else (KEYS.get(resource, "rid"),)
+    fields = FIELDS[resource]
+    columns = list(dict.fromkeys((*fields, *order)))
+    encode, decode = cursor_codec(token, parts, filters)
+    position = None
+    if "cursor" in options:
+        position = decode(options["cursor"])
+        index = len(values) + 1
+        after = f"{order[0]} > ${index}"
+        if len(order) == 2:
+            after = f"({after} OR ({order[0]}=${index} AND {order[1]} > ${index + 1}))"
+        conditions.append(after)
+        values.extend(position)
+    if bridge:
+        rows = bridge_page(db, token, resource, bridge, conditions, values,
+                           position[0] if position else None, limit + 1)
+    else:
+        rows = select(db, token, resource, columns, conditions, values, ", ".join(order),
+                      1 if single else limit + 1)
+    if single:
+        one(rows)
+    cursor = encode([rows[limit - 1][k] for k in order]) if len(rows) > limit else None
+    items = [{k: row[k] for k in fields} for row in rows[:limit]]
+    populate(db, token, resource, items, includes)
+    return items[0] if single else Page(items, cursor)
+
+
 def dispatch(db, token, method, parts, filters, body, form_owners):
     resource = parts[0]
     def run(sql, *params):
@@ -93,7 +238,7 @@ def dispatch(db, token, method, parts, filters, body, form_owners):
             return 200, run(f"QUEUE ACK {queue} GROUP workers '{parts[2]}'")
         raise Problem(404, "Unknown queue operation")
 
-    if resource not in FIELDS:
+    if resource not in FIELDS or resource == "visits":
         raise Problem(404, "Unknown resource")
     if method == "POST" and parts == ["leads"] and not filters:
         if set(body) != {"form_id", "email"} or not all(isinstance(v, str) for v in body.values()):
@@ -123,36 +268,34 @@ def dispatch(db, token, method, parts, filters, body, form_owners):
     if method != "GET":
         raise Problem(405, "Unsupported operation")
 
+    options, predicates = {}, []
+    bridge = None
+    for key, value in filters:
+        if key in ("limit", "cursor", "include"):
+            if key in options:
+                raise Problem(400, f"Repeated argument: {key}")
+            options[key] = value
+        else:
+            predicates.append((key, value))
     if len(parts) == 3:
         pair = resource, parts[2]
         if pair not in RELATIONS and pair not in BRIDGES and pair != ("forms", "visits"):
             raise Problem(404, "Unknown relationship")
         parent = one(select(db, token, resource, FIELDS[resource], ["id=$1"], [parts[1]], "id", 1))
         if pair == ("forms", "visits"):
-            bounds = dict(filters)
-            if len(filters) != 2 or set(bounds) != {"from_ns", "until_ns"}:
+            bounds = dict(predicates)
+            if len(predicates) != 2 or set(bounds) != {"from_ns", "until_ns"}:
                 raise Problem(400, "Provide from_ns and until_ns")
             start, stop = int(bounds["from_ns"]), int(bounds["until_ns"])
             if not (0 <= start < stop < 2**63 and stop - start <= 86400 * 10**9):
                 raise Problem(422, "Time window must be positive and at most one day")
-            rows = select(db, token, "visits", ["metric", "timestamp_ns", "value"],
-                          ["metric=$1", "timestamp_ns >= $2", "timestamp_ns < $3"],
-                          [parent["id"], start, stop], "timestamp_ns", PAGE + 1)
-            if len(rows) > PAGE:
-                raise Problem(422, "Narrow the time window")
-            return 200, rows
-        if pair in BRIDGES:
+            resource, single = "visits", False
+            conditions = ["metric=$1", "timestamp_ns >= $2", "timestamp_ns < $3"]
+            values, predicates = [parent["id"], start, stop], []
+        elif pair in BRIDGES:
             local, foreign = BRIDGES[pair]
-            links = select(db, token, "lead_tags", [foreign], [local + "=$1"],
-                           [parent["id"]], foreign, PAGE + 1)
-            if len(links) > PAGE:
-                raise Problem(422, "Demo association limit exceeded")
-            resource = parts[2]
-            values = [link[foreign] for link in links]
-            # An empty bridge still checks authorization on the destination.
-            conditions = ["(" + " OR ".join(f"id=${i+1}" for i in range(len(values))) + ")"
-                          if values else "id IS NULL"]
-            single = False
+            bridge = local, foreign, parent["id"]
+            resource, single, conditions, values = parts[2], False, [], []
         else:
             resource, local, foreign, single = RELATIONS[pair]
             conditions, values = [foreign + "=$1"], [parent[local]]
@@ -163,20 +306,18 @@ def dispatch(db, token, method, parts, filters, body, form_owners):
     else:
         raise Problem(404, "No item key for this resource")
 
-    for key, value in filters:
+    for key, value in predicates:
         if single or key not in FIELDS[resource] or not value.startswith("eq."):
             raise Problem(400, "Expected an equality filter on a published field")
         values.append(value[3:])
         conditions.append(f"{key}=${len(values)}")
-    rows = select(db, token, resource, FIELDS[resource], conditions, values,
-                  KEYS.get(resource, "title"), 1 if single else PAGE + 1)
-    if len(rows) > PAGE:
-        raise Problem(422, "Demo page limit exceeded. Narrow the filter.")
-    return 200, one(rows) if single else rows
+    return 200, read_page(db, token, parts, filters, resource, conditions, values, single,
+                          options, bridge)
 
 
 class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
+        next_url = None
         try:
             address = urlsplit(self.path)
             if address.path == "/" and self.command == "GET":
@@ -204,6 +345,12 @@ class Handler(BaseHTTPRequestHandler):
                                  max_num_fields=8) if address.query else [])
             status, result = dispatch(self.server.db, auth[7:], self.command, parts,
                                       filters, body, self.server.form_owners)
+            if isinstance(result, Page):
+                if result.next_cursor:
+                    args = [(k, v) for k, v in filters if k != "cursor"]
+                    args.append(("cursor", result.next_cursor))
+                    next_url = address.path + "?" + urlencode(args)
+                result = result.items
         except Problem as err:
             status, result = err.status, {"error": str(err)}
         except ValueError:
@@ -214,6 +361,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        if next_url:
+            self.send_header("Link", f'<{next_url}>; rel="next"')
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)

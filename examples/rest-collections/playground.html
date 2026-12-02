@@ -26,12 +26,14 @@ output{display:block;color:#ffa090;margin:.7rem 0}pre{white-space:pre-wrap;overf
 <label for="route">Recurso</label><input id="route" required>
 <div id="payload"><label for="body">Corpo JSON</label><textarea id="body" rows="4"></textarea></div>
 <button>Executar requisição</button></form>
-<aside aria-live="polite"><h2>Resposta HTTP</h2><output id="status">Aguardando requisição</output><pre id="result"></pre></aside></main>
+<aside aria-live="polite"><h2>Resposta HTTP</h2><output id="status">Aguardando requisição</output><pre id="result"></pre><button type="button" id="next" hidden>Próxima página</button></aside></main>
 <script>
 const el = id => document.getElementById(id);
 const tokens = new URLSearchParams(location.hash.slice(1));
 history.replaceState(null, "", "/");
 const choices = [
+ ["Leads com formulário e tags · paginado","GET","leads?limit=1&include=form,tags"],
+ ["Formulários com seus leads","GET","forms?include=leads"],
  ["Leads do formulário","GET","forms/site/leads?status=eq.new"],
  ["Formulário do lead","GET","leads/L42/form"],
  ["Notas do lead · documentos","GET","leads/L42/notes"],
@@ -47,17 +49,33 @@ for(const [key,label] of [["acme.sales","Acme · vendas"],["acme.capture","Acme 
  el("actor").add(new Option(label,key));
 }
 choices.forEach(([label],index)=>el("example").add(new Option(label,index)));
-let lastMessage;
+let lastMessage, nextPath;
+let revision=0;
+function clearNext(){
+ revision++;
+ nextPath=undefined;
+ el("next").hidden=true;
+}
 function preset(){
+ clearNext();
  const [,method,path,body]=choices[el("example").value];
  el("method").value=method;
  el("route").value="/rest/v1/"+path.replace("{message_id}",lastMessage || "{message_id}");
  el("body").value=body ? JSON.stringify(body,null,2):"";
  el("payload").hidden=method==="GET";
 }
-el("example").onchange=preset; el("method").onchange=()=>{el("payload").hidden=el("method").value==="GET"};preset();
+el("example").onchange=preset; el("method").onchange=()=>{clearNext();el("payload").hidden=el("method").value==="GET"};preset();
+el("actor").onchange=clearNext;
+el("route").oninput=clearNext;
+el("next").onclick=()=>{
+ if(!nextPath)return;
+ el("route").value=nextPath;
+ el("console").requestSubmit();
+};
 el("console").onsubmit=async event=>{
  event.preventDefault();
+ clearNext();
+ const current=revision;
  try{
   const token=tokens.get(el("actor").value);
   if(!token)throw Error("Abra o link gerado pelo demo.py para usar as sessões locais.");
@@ -67,10 +85,13 @@ el("console").onsubmit=async event=>{
   const data=method!=="GET" && el("body").value.trim() ? JSON.stringify(JSON.parse(el("body").value)):undefined;
   const res=await fetch(url,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:data,redirect:"error"});
   const text=await res.text();
+  if(current!==revision)return;
   const json=text?JSON.parse(text):null;
+  const more=/^<(\/rest\/v1\/[^>]+)>; rel="next"$/.exec(res.headers.get("Link") || "");
+  if(res.ok && more){nextPath=more[1];el("next").hidden=false}
   if(Array.isArray(json) && json[0]?.message_id)lastMessage=json[0].message_id;
   el("status").value=method+" · HTTP "+res.status;
   el("result").textContent=text?JSON.stringify(json,null,2):"Sem corpo de resposta";
- } catch(error){el("status").value="Requisição indisponível";el("result").textContent=error.message}
+ } catch(error){if(current===revision){el("status").value="Requisição indisponível";el("result").textContent=error.message}}
 };
 </script></html>

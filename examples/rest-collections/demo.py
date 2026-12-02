@@ -67,7 +67,7 @@ def database(executable):
                     proc.wait()
 
 
-def seed(db, admin):
+def seed(db, admin, check=False):
     forms = [("site", "Site", "acme"), ("expo", "Expo", "orbit")]
     def sql(statement, *params):
         return query(db, admin, statement, *params)
@@ -82,17 +82,29 @@ def seed(db, admin):
         sql(f"CREATE TABLE {name} ({columns})")
     for row in forms:
         sql("INSERT INTO forms (id,name,org) VALUES ($1,$2,$3)", *row)
-    for rid, form, org in [("L42", "site", "acme"), ("L99", "expo", "orbit")]:
+    for key, form, status, org in [("L42", "site", "new", "acme"),
+                                  ("L43", "site", "contacted", "acme"),
+                                  ("L99", "expo", "new", "orbit")]:
         sql("INSERT INTO leads (id,form_id,email,status,org) VALUES ($1,$2,$3,$4,$5)",
-            rid, form, f"{rid}@example.test", "new", org)
+            key, form, f"{key}@example.test", status, org)
     for tag, label, org in [("vip", "VIP", "acme"), ("partner", "Partner", "orbit")]:
         sql("INSERT INTO tags (id,label,org) VALUES ($1,$2,$3)", tag, label, org)
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','vip','acme')")
+    sql("INSERT INTO tags (id,label,org) VALUES ('web','Web','acme')")
+    sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','web','acme')")
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L99','partner','orbit')")
     # These deliberately inconsistent links exercise RLS on both join hops.
     sql("INSERT INTO tags (id,label,org) VALUES ('internal','Internal','acme')")
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','internal','orbit')")
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','partner','acme')")
+    if check:
+        sql("INSERT INTO forms (id,name,org) VALUES ('empty','Empty','acme')")
+        sql("INSERT INTO leads (id,form_id,org) VALUES ('Lhidden','site','orbit')")
+        labels = [f"Z{i:02d}" for i in range(27)]
+        sql("INSERT INTO tags (id,label,org) VALUES " +
+            ",".join(f"('{label}','Example','orbit')" for label in labels))
+        sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES " +
+            ",".join(f"('L99','{label}','orbit')" for label in labels))
     sql("CREATE DOCUMENT notes")
     sql('INSERT INTO notes DOCUMENT VALUES ({"lead_id":"L42","title":"Demo requested","org":"acme"})')
     # Same apparent application key on a document outside Acme exercises destination RLS.
@@ -101,6 +113,7 @@ def seed(db, admin):
         sql(f"ALTER TABLE {name} ENABLE TENANCY ON (org)")
     sql("CREATE TIMESERIES visits")
     sql("""INSERT INTO visits (metric,value,tags,timestamp) VALUES ('site',2,{"org":"acme"},101)""")
+    sql("""INSERT INTO visits (metric,value,tags,timestamp) VALUES ('site',3,{"org":"acme"},101)""")
     sql("""INSERT INTO visits (metric,value,tags,timestamp) VALUES ('site',17,{"org":"orbit"},102)""")
     sql("ALTER TABLE visits ENABLE TENANCY ON (tags.org)")
     sql("CREATE KV settings")
@@ -123,11 +136,15 @@ def seed(db, admin):
                   allow(["update", "delete"], ["table:leads"])],
         "worker": [allow(["queue:read", "queue:ack"], ["queue:acme__crm"])],
     }
+    users = [("acme", "capture"), ("acme", "sales"), ("orbit", "sales"), ("acme", "worker")]
+    if check:
+        policies["limited"] = [allow(["select"], ["table:leads", "table:tags"])]
+        users.append(("acme", "limited"))
     for name, rules in policies.items():
         request(db, "PUT", "/admin/policies/" + name,
                 {"id": name, "version": 1, "statements": rules}, admin)
     sessions = {}
-    for tenant, name in [("acme", "capture"), ("acme", "sales"), ("orbit", "sales"), ("acme", "worker")]:
+    for tenant, name in users:
         password = secrets.token_urlsafe(32)
         login = {"username": name, "tenant_id": tenant, "password": password}
         request(db, "POST", "/auth/users", {**login, "role": "write"}, admin)
@@ -149,7 +166,7 @@ def main():
         parser.error("Provide a RedDB 1.45 executable with --red")
     print("Starting a disposable RedDB instance...", flush=True)
     with database(os.path.abspath(exe)) as (db, admin, root):
-        sessions, owners = seed(db, admin)
+        sessions, owners = seed(db, admin, check=args.check)
         with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
             server.db = db
             server.form_owners = owners

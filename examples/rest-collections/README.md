@@ -16,6 +16,22 @@ Use `--red /path/to/red` to select a binary. The launcher prints the path to a p
 3. Open the seeded lead's form, documents and tags. Open the form's visits for a time window. The demo includes an invisible document, association and time-series point to exercise destination and bridge policies.
 4. Select **Acme · worker** and reserve an event. Read its application key in `payload.after.id`. Confirm the delivery with the ACK example, then reserve again.
 
+## Paginate and include relationships
+
+Open **Leads com formulário e tags · paginado** and execute the request. With the Acme sales session, the first page contains L42, its form and its visible tags. **Próxima página** follows the server's continuation link to L43.
+
+```http
+GET /rest/v1/leads?limit=1&include=form,tags
+GET /rest/v1/forms?include=leads
+GET /rest/v1/forms/site/leads?status=eq.new&include=tags
+```
+
+List bodies stay JSON arrays. Set `limit` to 1–25 (default 25). A page with more visible matches carries an HTTP `Link: <...>; rel="next"` header containing the opaque `cursor`. Follow that URI, including its filters and inclusions. The last page has no next link. Bookmarks are scoped to the session and query and expire when the adapter restarts. Each page reads current data. Keyed collections sort by application key, documents by RedDB item order, and time-series windows by timestamp with an item-key tiebreaker.
+
+`include` accepts one or more comma-separated relationship names from the resource being returned, for lists and single items. A to-one relation returns an object or `null`; a to-many relation returns an array, including `[]` when there are no visible matches. The caller needs read access to each collection involved. RLS applies to the parent, association and target. The adapter expands only the returned page and batches related reads across its rows.
+
+Embedded relations support one hop and up to 25 visible children per parent. A larger expansion returns HTTP 422. Its relationship route, for example `/rest/v1/leads/L99/tags?limit=10`, supports independent pagination. Bridge scans have a work budget of 625 association keys per page or inclusion.
+
 ## Executable contracts
 
 | Model | Example route | Behavior |
@@ -42,6 +58,6 @@ Use `--red /path/to/red` to select a binary. The launcher prints the path to a p
 
 The relationship map in `api.py` stands in for future catalog FK metadata. Application keys and published fields are declared in this fixture. The forms are immutable while the demo is running, so a validated fixture map can check references for the insert-only identity. A production FK would have to validate every writer and concurrent parent changes inside the engine.
 
-Reads across collections issue bounded statements under the same token. They do not promise a shared snapshot across those statements. Each result or association is capped at 25 items and larger results return an explicit error. Cursor pagination, filtered bulk writes, soft deletion and shared response caching are outside this slice. The prototype measures correctness, not throughput.
+Reads across collections issue bounded statements under the same token, each with its own read snapshot. Filtered bulk writes, soft deletion and shared response caching are outside this slice.
 
 The local browser holds four disposable sessions so a developer can switch identities. The bootstrap administrator is only used for setup and is never handed to the adapter or browser.
