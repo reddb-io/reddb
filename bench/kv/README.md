@@ -1,5 +1,8 @@
 # KV benchmark suite
 
+The [fixed-window rate limiter comparison](../../docs/perf/kv-rate-limit-46k-2026-12-02.md)
+measures RedDB and Redis with 46,000 requests across 256 tokens and one shared token.
+
 For signed counters, see the [INCR and DECR comparison](../../docs/perf/kv-counter-rmw-2026-12-01.md)
 and its [native Rust benchmark](../../examples/kv_counter_bench.rs).
 
