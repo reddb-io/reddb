@@ -86,13 +86,7 @@ pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Resul
             visitor.auxiliary(auxiliary)?;
         }
     }
-    Ok(
-        if version == reddb_file::native_store::COMPACT_SNAPSHOT_VERSION {
-            reddb_file::STORE_VERSION_V14
-        } else {
-            version
-        },
-    )
+    Ok(version)
 }
 
 fn check_count(count: u32, bytes: &[u8], position: usize, size_min: usize) -> Result<(), String> {
