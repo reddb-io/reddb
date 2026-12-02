@@ -1222,7 +1222,7 @@ fn current_unix_ms() -> u64 {
 // ── Helper ────────────────────────────────────────────────────────────────
 
 /// Build a `UnifiedEntity` from validated fields, mirroring `BatchBuilder::add_row`.
-fn build_table_entity(
+pub(super) fn build_table_entity(
     store: &UnifiedStore,
     collection: &str,
     fields: Vec<(String, Value)>,

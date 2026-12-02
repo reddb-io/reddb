@@ -1,0 +1,145 @@
+--- a/crates/reddb-file/src/lib.rs
++++ b/crates/reddb-file/src/lib.rs
+@@ -483,3 +483,32 @@
+ pub use zone_map::{
+     read_zone_map_sidecar, write_zone_map_sidecar, PersistedZone, ZoneMapPersistError,
+ };
++
++// Private benchmark build. All timings belong to one blocking HTTP worker.
++pub mod kv_phase_probe {
++    use std::cell::Cell;
++    use std::time::Instant;
++
++    #[derive(Clone, Copy, Default)]
++    pub struct Sample {
++        pub key_wait_ns: u64,
++        pub publication_wait_ns: u64,
++        pub wal_append_ns: u64,
++        pub frame_sync_ns: u64,
++        pub superblock_sync_ns: u64,
++        pub frame_sync_count: u64,
++        pub superblock_sync_count: u64,
++        pub kv_ns: u64,
++    }
++    thread_local! {
++        pub static SAMPLE: Cell<Sample> = Cell::default();
++    }
++    pub fn record(start: Instant, add: impl FnOnce(&mut Sample, u64)) {
++        let ns = start.elapsed().as_nanos() as u64;
++        SAMPLE.with(|slot| {
++            let mut sample = slot.get();
++            add(&mut sample, ns);
++            slot.set(sample);
++        });
++    }
++}
+--- a/crates/reddb-server/src/runtime/impl_kv.rs
++++ b/crates/reddb-server/src/runtime/impl_kv.rs
+@@ -720,8 +720,11 @@
+                 "VAULT INCR is not supported for sealed secrets".to_string(),
+             ));
+         }
++        let kv_start = std::time::Instant::now();
++        let key_start = std::time::Instant::now();
+         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
+         let _rmw_guard = rmw_lock.lock();
++        reddb_file::kv_phase_probe::record(key_start, |s, ns| s.key_wait_ns += ns);
+         let history_store = self.runtime.db().store();
+         let versioned = self.is_versioned_collection(model, collection)?;
+         let _publication = versioned.then(|| history_store.vault_publication_lock.lock());
+@@ -834,6 +837,7 @@
+             ))),
+         );
+
++        reddb_file::kv_phase_probe::record(kv_start, |s, ns| s.kv_ns += ns);
+         self.runtime.inner.kv_stats.incr_incrs();
+         Ok(next)
+     }
+--- a/crates/reddb-server/src/storage/unified/store/keyed_write.rs
++++ b/crates/reddb-server/src/storage/unified/store/keyed_write.rs
+@@ -103,7 +103,9 @@
+             })?;
+             return Ok(id);
+         }
++        let lock_start = std::time::Instant::now();
+         let mut publication = Some(self.vault_publication_lock.lock());
++        reddb_file::kv_phase_probe::record(lock_start, |s, ns| s.publication_wait_ns += ns);
+         let session =
+             if let Some(path) = self.config.embedded_wal_path.as_deref() {
+                 Some(self.embedded_commit_session.get_or_init(|| {
+--- a/crates/reddb-server/src/storage/unified/store/commit.rs
++++ b/crates/reddb-server/src/storage/unified/store/commit.rs
+@@ -2330,6 +2330,7 @@
+         let payloads: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
+         let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
+             .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
++        let append_start = std::time::Instant::now();
+         let result = match self.append_embedded_payloads(path, &payloads) {
+             Ok(_) => Ok(()),
+             Err(crate::api::RedDBError::InvalidOperation(msg))
+@@ -2339,6 +2340,7 @@
+             }
+             Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
+         };
++        reddb_file::kv_phase_probe::record(append_start, |s, ns| s.wal_append_ns += ns);
+         if result.is_ok() {
+             if let Some(guard) = epoch_guard {
+                 guard.commit();
+--- a/crates/reddb-file/src/embedded.rs
++++ b/crates/reddb-file/src/embedded.rs
+@@ -1258,7 +1258,12 @@
+
+     write_circular_wal_bytes(file, &open, &encoded)?;
+     crash_inject("wal_after_frame_write");
++    let sync_start = std::time::Instant::now();
+     file.sync_data()?;
++    crate::kv_phase_probe::record(sync_start, |s, ns| {
++        s.frame_sync_ns += ns;
++        s.frame_sync_count += 1;
++    });
+     crash_inject("wal_after_frame_sync");
+
+     let next_copy_index = if open.selected_superblock.copy_index == 0 {
+@@ -1276,7 +1281,12 @@
+     };
+     write_superblock_copy(file, &next_superblock)?;
+     crash_inject("wal_after_superblock_write");
++    let sync_start = std::time::Instant::now();
+     file.sync_all()?;
++    crate::kv_phase_probe::record(sync_start, |s, ns| {
++        s.superblock_sync_ns += ns;
++        s.superblock_sync_count += 1;
++    });
+     // A warm append writes only WAL bytes and the alternate superblock:
+     // it does not change the snapshot. The matching identity/mutation
+     // stamp above proves no intervening file edit since its validation.
+--- a/crates/reddb-server/src/server/axum_edge.rs
++++ b/crates/reddb-server/src/server/axum_edge.rs
+@@ -472,6 +472,7 @@
+             // as long as the request is in flight.
+             let _permit = permit;
+             let _principal_permit = principal_permit;
++            let queue = execution_permit.as_ref().map_or(0, |p| p.wait().as_nanos());
+             let _execution_permit = execution_permit;
+             // Test-only hook (shared with the retired sync path): a slow
+             // injection keeps the request in flight while it sleeps, so an
+@@ -485,7 +486,18 @@
+             if !is_health_request || !server.test_slow_inject_is_blocking_gate() {
+                 server.apply_test_slow_inject();
+             }
+-            server.route(request)
++            reddb_file::kv_phase_probe::SAMPLE.with(|slot| slot.set(Default::default()));
++            let route_start = std::time::Instant::now();
++            let response = server.route(request);
++            let route = route_start.elapsed().as_nanos();
++            let sample = reddb_file::kv_phase_probe::SAMPLE.with(|slot| slot.take());
++            let phases = format!("{queue},{route},{},{},{},{},{},{},{},{}",
++                sample.kv_ns, sample.key_wait_ns, sample.publication_wait_ns,
++                sample.wal_append_ns, sample.frame_sync_ns, sample.superblock_sync_ns,
++                sample.frame_sync_count, sample.superblock_sync_count);
++            let value = super::header_escape_guard::HeaderEscapeGuard::header_value(&phases)
++                .expect("benchmark phases contain only decimal numbers and commas");
++            response.with_header("x-reddb-kv-phases", value)
+         });
+         let remaining = self.handler_timeout.saturating_sub(started.elapsed());
+         match tokio::time::timeout(remaining, join).await {

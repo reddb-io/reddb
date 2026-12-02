@@ -1,5 +1,7 @@
 # @reddb-io/client
 
+## 1.46.1
+
 ## 1.46.0
 
 ### Minor Changes
