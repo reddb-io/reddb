@@ -92,6 +92,7 @@ def publish(sql):
                    "nested_only": True},
         "settings": {"fields": ["key", "value"], "key": "key"},
         "crm": {"queue_group": "workers"},
+        "reports": {"cache_namespace": "daily_reports"},
     }
     payload = json.dumps(resources, separators=(",", ":")).replace("'", "''")
     sql(f"SET CONFIG rest.resources = '{payload}'")
@@ -182,11 +183,15 @@ def seed(db, admin, check=False):
                   allow(["update", "delete"], ["table:leads"])],
         "worker": [allow(["queue:read", "queue:ack"], ["queue:acme__crm"])],
     }
+    policies["reader"].append(allow(["cache:read"], ["cache:daily_reports"]))
+    policies["sales"].append(allow(["cache:read", "cache:write", "cache:invalidate"], ["cache:daily_reports"]))
     users = [("acme", "reader"), ("acme", "capture"), ("acme", "sales"), ("orbit", "sales"), ("acme", "worker")]
     if check:
         policies["limited"] = [allow(["select"], ["table:leads", "table:tags"])]
+        policies["maintainer"] = [allow(["select", "insert", "update", "delete"],
+                                        ["table:tags", "table:forms", "table:lead_tags"])]
         policies["remove"] = [allow(["delete"], ["table:leads"])]
-        users.extend([("acme", "limited"), ("acme", "remove")])
+        users.extend([("acme", "limited"), ("acme", "remove"), ("acme", "maintainer")])
     for name, rules in policies.items():
         request(db, "PUT", "/admin/policies/" + name,
                 {"id": name, "version": 1, "statements": rules}, admin)
@@ -231,6 +236,7 @@ def main():
             return
         if args.enable_rest:
             query(db, admin, "SET CONFIG rest.enabled = true")
+            query(db, admin, "SET CONFIG rest.cache.enabled = true")
         print(f"Native RedDB endpoint: {db}", flush=True)
         if not args.enable_rest:
             print("Collections REST is off. Enable it with SET CONFIG rest.enabled = true.", flush=True)

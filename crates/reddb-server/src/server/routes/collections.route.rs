@@ -323,7 +323,7 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // declared route always has a live handler behind it.
 
 fn rest_collections(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.rest_collections(req.method, req.path, req.query, req.headers, req.body))
+    Some(server.rest_collections(req))
 }
 
 fn collections_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {

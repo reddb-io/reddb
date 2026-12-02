@@ -966,26 +966,28 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 };
-                Ok(RuntimeQueryResult {
-                    query: query.to_string(),
-                    mode,
-                    statement,
-                    engine: "runtime-table",
-                    // #885: lend the frame-owned row-buffer arena to the
-                    // streaming path so chunk buffers are reused across
-                    // this statement's chunk-fetches instead of allocated
-                    // fresh per chunk. This is the table-query dispatch
-                    // that receives a frame-owned arena; the prepared and
-                    // subquery dispatch paths keep `None` for the arena.
-                    result: self.execute_table_with_having_exists(
-                        table_with_rls,
-                        &frame,
-                        Some(frame.row_arena()),
-                    )?,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
+                super::rest_read_cache::authorized(self, table_with_rls, query, |table_with_rls| {
+                    Ok(RuntimeQueryResult {
+                        query: query.to_string(),
+                        mode,
+                        statement,
+                        engine: "runtime-table",
+                        // #885: lend the frame-owned row-buffer arena to the
+                        // streaming path so chunk buffers are reused across
+                        // this statement's chunk-fetches instead of allocated
+                        // fresh per chunk. This is the table-query dispatch
+                        // that receives a frame-owned arena; the prepared and
+                        // subquery dispatch paths keep `None` for the arena.
+                        result: self.execute_table_with_having_exists(
+                            table_with_rls,
+                            &frame,
+                            Some(frame.row_arena()),
+                        )?,
+                        affected_rows: 0,
+                        statement_type: "select",
+                        bookmark: None,
+                        notice: None,
+                    })
                 })
             }
             QueryExpr::Join(join) => {
@@ -3165,17 +3167,28 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 };
-                Ok(RuntimeQueryResult {
-                    query: query_str.to_string(),
-                    mode,
-                    statement,
-                    engine: "runtime-table",
-                    result: self.execute_table_with_having_exists(table_with_rls, &scope, None)?,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                super::rest_read_cache::authorized(
+                    self,
+                    table_with_rls,
+                    query_str,
+                    |table_with_rls| {
+                        Ok(RuntimeQueryResult {
+                            query: query_str.to_string(),
+                            mode,
+                            statement,
+                            engine: "runtime-table",
+                            result: self.execute_table_with_having_exists(
+                                table_with_rls,
+                                &scope,
+                                None,
+                            )?,
+                            affected_rows: 0,
+                            statement_type: "select",
+                            bookmark: None,
+                            notice: None,
+                        })
+                    },
+                )
             }
             QueryExpr::Join(join) => {
                 let scope = self.ai_scope();

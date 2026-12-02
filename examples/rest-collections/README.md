@@ -68,6 +68,14 @@ Each list request uses the current database settings. The default must be betwee
 
 Embedded relations support one hop and up to 25 visible children per parent. A larger expansion returns HTTP 422. Its relationship route, for example `/rest/v1/leads/L99/tags?limit=100`, supports independent pagination. RedDB batches expansions in groups of 25 parents and bounds work scanning filtered or invisible associations.
 
+## Cache
+
+The demo enables `rest.cache.enabled` with `--enable-rest`. Repeat the first paginated request in the playground to see its cache status. A `hit` means all table reads reused results after live authorization. A `partial` means some reads ran again. A `miss` means lookups found no reusable result, and `bypass` means the request performed no cache lookup.
+
+The engine tracks each read of a parent, target or association table independently. The key includes the identity, tenant, fields, bound filter, effective row policy, ordering and page size. The native `runtime.result_cache.ttl_seconds` and `runtime.result_cache.capacity_entries` settings control retention. A result larger than 64 KiB of retained memory is served live. Models other than plain tables, tables with TTL or retention, unsupported policy expressions and reads requiring historical visibility also run live.
+
+The `reports` resource publishes the native `daily_reports` namespace. Choose the sales session and put `{"value":"UmVkREI=","ttl_ms":30000}` at `/rest/v1/reports/hoje`. GET returns the base64 value and remaining lifetime. Switching tenants, deleting the key or waiting for expiry lets you observe a miss with `"value":null`. These operations share the namespace and data with `/v1/cache/ns/daily_reports/hoje`. The collection route accepts URL-safe key segments up to 100 bytes and JSON write bodies up to 8 KiB.
+
 ## Validation and deletion
 
 Errors have a JSON body with an `error` string. Malformed JSON, a non-object body, invalid native email values and invalid query parameters return 400. A well-formed JSON object with missing, extra or unsupported mutation fields returns 422. A rejected uniqueness constraint on INSERT returns 409. The HTTP checks exercise a real composite unique constraint on tenant, form and email in their disposable fixture. Applications choose their own uniqueness rules.
@@ -92,6 +100,7 @@ This returns 200 with the fields `id`, `form_id`, `email` and `status` from the 
 | Document | `GET /rest/v1/leads/L42/notes` | Match a table key to a top-level JSON field on a document. |
 | Time series | `GET /rest/v1/forms/site/visits?from_ns=100&until_ns=200` | Match the form key to a metric, bound the half-open time window to one day, and enforce RLS on the point's tenant tag. |
 | KV | `GET /rest/v1/settings/language` | Read a shared project setting by its native string key. Sales identities have read permission. |
+| Cache | `PUT /rest/v1/reports/hoje` | Store bytes in the active tenant's published cache namespace with an optional TTL. GET fetches the entry and DELETE invalidates the key. |
 | Queue | `POST /rest/v1/crm/deliveries`, `POST /rest/v1/crm/deliveries/{message_id}/ack` | Reserve and acknowledge native deliveries. The CRM collection receives INSERT events in the current tenant's queue. |
 
 ## Contracts to explore next
@@ -101,7 +110,6 @@ This returns 200 with the fields `id`, `form_id`, `email` and `status` from the 
 | Graph | `GET /rest/v1/network/nodes/{label}/neighbors?edge=owns` | One directed hop by a public node label. Apply node, edge and destination policies before returning neighbors. Cap fan-out. |
 | Vector | `POST /rest/v1/embeddings/search` | Rank visible vectors with a bounded top-k. Resolve matched application keys under destination policies. |
 | Vault | An authorized server-side operation references a secret alias | Secret access is a separate capability. Publish an authorized operation or metadata projection. Generic traversal must never reveal secret values. |
-| Cache | Keyed reads with explicit TTL and invalidation policy | Cache reuse depends on the model, tenant, identity, policy and committed data versions. Queue deliveries and secret values cannot share generic response caching. |
 
 ## Scope
 

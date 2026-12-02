@@ -22,7 +22,7 @@ output{display:block;color:#ffa090;margin:.7rem 0}pre{white-space:pre-wrap;overf
 <main><form id="console">
 <label for="actor">Sessão</label><select id="actor"></select>
 <label for="example">Operação de exemplo</label><select id="example"></select>
-<label for="method">Método</label><select id="method"><option>GET</option><option>POST</option><option>PATCH</option><option>DELETE</option></select>
+<label for="method">Método</label><select id="method"><option>GET</option><option>PUT</option><option>POST</option><option>PATCH</option><option>DELETE</option></select>
 <label for="route">Recurso</label><input id="route" required>
 <div id="delete-options" hidden><label for="preference">Resposta da exclusão</label><select id="preference"><option value="">Padrão · 204 sem corpo</option><option value="return=representation">Última versão · 200 com JSON</option></select></div>
 <div id="payload"><label for="body">Corpo JSON</label><textarea id="body" rows="4"></textarea></div>
@@ -41,6 +41,9 @@ const choices = [
  ["Visitas do formulário · série temporal","GET","forms/site/visits?from_ns=100&until_ns=200"],
  ["Tags do lead · muitos para muitos","GET","leads/L42/tags"],
  ["Idioma do projeto · KV","GET","settings/language"],
+ ["Gravar valor no cache por 30 segundos","PUT","reports/hoje",{value:"UmVkREI=",ttl_ms:30000}],
+ ["Ler valor do cache","GET","reports/hoje"],
+ ["Remover valor do cache","DELETE","reports/hoje"],
  ["Cadastrar lead","POST","leads",{form_id:"site",email:"ana@example.test"}],
  ["Validar e-mail inválido","POST","leads",{form_id:"site",email:"invalido"}],
  ["Editar status","PATCH","leads/L42",{status:"contacted"}],
@@ -101,7 +104,8 @@ el("console").onsubmit=async event=>{
   if(res.ok && more){nextPath=more[1];el("next").hidden=false}
   if(Array.isArray(json) && json[0]?.message_id)lastMessage=json[0].message_id;
   const retry=res.status===429 && res.headers.get("Retry-After");
-  el("status").value=method+" · HTTP "+res.status+(retry?" · tente novamente em "+retry+" s":"");
+  const cache=res.headers.get("X-RedDB-Cache");
+  el("status").value=method+" · HTTP "+res.status+(cache?" · cache "+cache:"")+(retry?" · tente novamente em "+retry+" s":"");
   el("result").textContent=text?JSON.stringify(json,null,2):"Sem corpo de resposta";
  } catch(error){if(current===revision){el("status").value="Requisição indisponível";el("result").textContent=error.message}}
 };

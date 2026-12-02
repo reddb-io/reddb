@@ -57,6 +57,20 @@ fn read_session_uses_engine_policy_and_tenancy_on_native_rest() {
         403
     );
     assert_eq!(call("POST", "/query", Some(&token)).status, 401);
+    rt.execute_query("SET CONFIG rest.cache.enabled = true")
+        .expect("enable native REST result reuse");
+    for expected in ["miss", "hit"] {
+        let cached = call("GET", "/rest/v1/projects", Some(&token));
+        assert_eq!(cached.body, rows.body);
+        assert!(
+            cached
+                .extra_headers
+                .iter()
+                .any(|(k, v)| *k == "x-reddb-cache" && v == expected),
+            "expected {expected}, got {:?}",
+            cached.extra_headers
+        );
+    }
     store.put_policy(Policy::from_json_str(r#"{"id":"projects","version":2,"statements":[{"effect":"deny","actions":["select"],"resources":["table:projects"]}]}"#).expect("deny policy")).expect("revoke");
     assert_eq!(call("GET", "/rest/v1/projects", Some(&token)).status, 403);
 }

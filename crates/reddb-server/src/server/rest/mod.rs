@@ -64,6 +64,7 @@ struct Resource {
     update: Vec<String>,
     delete: bool,
     queue_group: Option<String>,
+    cache_namespace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +112,23 @@ impl Resource {
     fn validate(&self, name: &str) -> Result<()> {
         if !ident(name) || name.starts_with('_') || name.eq_ignore_ascii_case("red") {
             return Err(config_error());
+        }
+        if let Some(namespace) = &self.cache_namespace {
+            if !valid_segment(namespace)
+                || !self.fields.is_empty()
+                || self.key.is_some()
+                || self.time.is_some()
+                || self.nested_only
+                || !self.relations.is_empty()
+                || !self.insert.is_empty()
+                || self.generate_key
+                || !self.update.is_empty()
+                || self.delete
+                || self.queue_group.is_some()
+            {
+                return Err(config_error());
+            }
+            return Ok(());
         }
         let spec = self;
         let published = |field: &String| spec.fields.contains(field);
@@ -254,6 +272,7 @@ fn select(
         sql.push_str(&format!(" WHERE {}", pred.join(" AND ")))
     }
     sql.push_str(&format!(" ORDER BY {} LIMIT {limit}", order.join(", ")));
+    let _read = crate::runtime::rest_read_cache::RestReads::statement(rt, name, &sql);
     run(rt, sql, params)
 }
 fn item(rt: &RedDBRuntime, name: &str, spec: &Resource, id: &str) -> Result<Row> {
@@ -282,12 +301,15 @@ fn empty(status: u16) -> HttpResponse {
 impl RedDBServer {
     pub(super) fn rest_collections(
         &self,
-        method: &str,
-        path: &str,
-        query: &Args,
-        headers: &Args,
-        body: &[u8],
+        request: &super::route_catalog::RouteRequest<'_>,
     ) -> HttpResponse {
+        let (method, path, query, headers, body) = (
+            request.method,
+            request.path,
+            request.query,
+            request.headers,
+            request.body,
+        );
         let result = (|| {
             let principal =
                 current_auth_principal().ok_or_else(|| json_error(401, "Session required"))?;
@@ -329,6 +351,21 @@ impl RedDBServer {
             if body.len() > MAX_BODY_BYTES {
                 return Err(json_error(413, "Body too large"));
             }
+            if let Some(namespace) = &spec.cache_namespace {
+                let [_, key] = path_parts.as_slice() else {
+                    return Err(missing());
+                };
+                if !opts.is_empty() || (method != "PUT" && !body.is_empty()) {
+                    return Err(bad());
+                }
+                let (operation, action) = match method {
+                    "GET" => ("get", "cache:read"),
+                    "PUT" => ("put", "cache:write"),
+                    "DELETE" => ("invalidate", "cache:invalidate"),
+                    _ => return Err(json_error(405, "Unsupported cache method")),
+                };
+                return self.cache_operation(request, namespace, Some(key), operation, action);
+            }
             if let Some(group) = &spec.queue_group {
                 return write::queue(
                     &self.runtime,
@@ -345,7 +382,14 @@ impl RedDBServer {
                 if !body.is_empty() {
                     return Err(bad());
                 }
-                return read::get(
+                let cache = match config(&self.runtime, "rest.cache.enabled")? {
+                    Some(Value::Boolean(true)) => {
+                        Some(crate::runtime::rest_read_cache::RestReads::enter())
+                    }
+                    None | Some(Value::Boolean(false)) => None,
+                    _ => return Err(config_error()),
+                };
+                let response = read::get(
                     &self.runtime,
                     &catalog,
                     spec,
@@ -354,6 +398,11 @@ impl RedDBServer {
                     path,
                     headers,
                     &opts,
+                )?;
+                return header(
+                    response,
+                    "x-reddb-cache",
+                    cache.as_ref().map_or("bypass", |c| c.status()),
                 );
             }
             if !opts.is_empty() {

@@ -125,6 +125,81 @@ def check(origin, sessions, db, admin):
         call(sales, "GET", "leads", 404)
     query(db, admin, "SET CONFIG rest.enabled = true")
     reader = "acme.reader"
+    def cached_get(actor, path):
+        nonlocal checks
+        req = Request(origin + "/rest/v1/" + path,
+                      headers={"Authorization": "Bearer " + sessions[actor]})
+        with LOCAL_HTTP.open(req, timeout=20) as response:
+            checks += 1
+            return response.headers["X-RedDB-Cache"], json.load(response), response.headers.get("Link")
+
+    joined = "leads/L42?include=form,tags"
+    assert cached_get(reader, joined)[0] == "bypass"
+    query(db, admin, "SET CONFIG rest.cache.enabled = 'true'")
+    call(reader, "GET", joined, 503)
+    query(db, admin, "SET CONFIG rest.cache.enabled = true")
+    cold, value, _ = cached_get(reader, joined)
+    warm, repeated, _ = cached_get(reader, joined)
+    assert (cold, warm) == ("miss", "hit"), (cold, warm)
+    assert repeated == value and value["form"]["name"] == "Site"
+    print(f"GET with form, bridge and tags: {cold} -> {warm}", flush=True)
+    for actor, ids in [(sales, ["L42"]), (other, ["L99"])]:
+        path = "leads?limit=1"
+        _, rows, link = cached_get(actor, path)
+        assert [row["id"] for row in rows] == ids and link
+        assert cached_get(actor, path) == ("hit", rows, link)
+    call(other, "GET", joined, 404)
+    # Change dependencies through native SQL, independently of the REST handler.
+    def acme_sql(sql):
+        query(db, sessions["acme.maintainer"], sql)
+
+    acme_sql("UPDATE tags SET label='Priority' WHERE id='vip'")
+    assert any(t["label"] == "Priority" for t in cached_get(reader, joined)[1]["tags"])
+    acme_sql("DELETE FROM lead_tags WHERE lead_id='L42' AND tag_id='vip'")
+    assert [t["id"] for t in cached_get(reader, joined)[1]["tags"]] == ["web"]
+    acme_sql("UPDATE forms SET name='Updated' WHERE id='site'")
+    assert cached_get(reader, joined)[1]["form"]["name"] == "Updated"
+    acme_sql("UPDATE forms SET name='Site' WHERE id='site'")
+    acme_sql("UPDATE tags SET label='VIP' WHERE id='vip'")
+    acme_sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','vip','acme')")
+    # Grant just the bridge, warm it, then revoke it on the same live session.
+    bridge_policy = {"id": "cache_bridge", "version": 1, "statements": [
+        {"effect": "allow", "actions": ["select"], "resources": ["table:lead_tags"],
+         "condition": {"tenant_match": True}}]}
+    request(db, "PUT", "/admin/policies/cache_bridge", bridge_policy, admin)
+    attachment = "/admin/users/acme.limited/policies/cache_bridge"
+    request(db, "PUT", attachment, {}, admin)
+    tags = "leads/L42?include=tags"
+    cached_get("acme.limited", tags)
+    assert cached_get("acme.limited", tags)[0] == "hit"
+    request(db, "DELETE", attachment, token=admin)
+    call("acme.limited", "GET", tags, 403)
+    assert call("acme.limited", "GET", "leads/L42")["id"] == "L42"
+    assert cached_get(reader, "settings/language")[0] == "bypass"
+
+    key_path = "reports/daily"
+    call("anonymous", "GET", key_path, 401)
+    call(writer, "GET", key_path, 403)
+    call(reader, "PUT", key_path, 403, {"value": "YQ=="})
+    call(sales, "PUT", key_path, 400, {"value": "invalid base64"})
+    for actor, data, tier in [(sales, "AP8=", "always"), (other, "Yg==", "never")]:
+        assert call(actor, "PUT", key_path, body={"value": data, "ttl_ms": 60000,
+                    "policy": {"l1_admission": tier}})["ok"]
+        entry = call(actor, "GET", key_path)
+        assert entry["value"] == data and 0 < entry["ttl_ms"] <= 60000
+    assert call(reader, "GET", key_path)["value"] == "AP8="
+    assert request(db, "GET", "/v1/cache/ns/daily_reports/daily", token=sessions[other])[1]["value"] == "Yg=="
+    call(reader, "DELETE", key_path, 403)
+    assert call(sales, "DELETE", key_path)["removed"]
+    assert call(sales, "GET", key_path)["value"] is None
+    assert call(other, "GET", key_path)["value"] == "Yg=="
+    call(other, "PUT", key_path, body={"value": "Yw==", "ttl_ms": 100})
+    time.sleep(0.15)
+    assert call(other, "GET", key_path)["value"] is None
+    call(sales, "GET", "daily_reports/daily", 404)
+    query(db, admin, "SET CONFIG rest.cache.enabled = false")
+    assert cached_get(reader, joined)[0] == "bypass"
+    query(db, admin, "SET CONFIG rest.cache.enabled = true")
     assert [row["id"] for row in call(reader, "GET", "leads")] == ["L42", "L43"]
     assert call(reader, "GET", "leads/L42?include=form")["form"]["id"] == "site"
     call(reader, "GET", "leads/L99", 404)

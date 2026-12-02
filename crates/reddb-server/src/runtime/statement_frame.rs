@@ -1267,7 +1267,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn result_cache_safe(&self, conn_id: u64) -> bool {
+    pub(super) fn result_cache_safe(&self, conn_id: u64) -> bool {
         let has_unsafe_xids = self
             .inner
             .transaction_state

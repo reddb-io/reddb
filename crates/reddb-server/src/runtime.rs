@@ -1776,6 +1776,7 @@ pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
 pub mod resource_limits;
+pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
 pub(crate) mod retention_filter;
 pub(crate) mod retention_sweeper;

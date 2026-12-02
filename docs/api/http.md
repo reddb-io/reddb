@@ -17,6 +17,10 @@ SET CONFIG rest.enabled = true;
 
 Send a RedDB session or API key as a bearer to `GET /rest/v1/projects?limit=25` or `GET /rest/v1/projects/my-project`. A credential with role `read` and a select policy can read its visible rows. Published writes also require write capability and the corresponding collection policy. Relationships apply engine policies at each hop. The [collections playground](../../examples/rest-collections/README.md) documents publication, pagination, rate limits, mutations and queue operations.
 
+Set `rest.cache.enabled = true` to reuse eligible table reads inside collection GETs. The default is off. Authorization runs on each request and on each relationship hop. The `X-RedDB-Cache` response header reports `hit`, `partial`, `miss` or `bypass`. Cached requests count toward the REST rate limit.
+
+To publish an application cache, add an entry such as `"reports":{"cache_namespace":"daily_reports"}` to `rest.resources`. Use `PUT`, `GET` or `DELETE /rest/v1/reports/{key}`. The session selects the tenant partition. The corresponding IAM actions are `cache:write`, `cache:read` and `cache:invalidate` on `cache:daily_reports`. The value and TTL use the [native Blob Cache contract](cache.md).
+
 ## Concurrency Model
 
 The HTTP server spawns one OS thread per accepted TCP connection. Requests are handled concurrently without blocking each other. No configuration is required -- the server detects available CPU cores at startup and automatically skips thread parallelism on single-core machines where the overhead would exceed the gains.
