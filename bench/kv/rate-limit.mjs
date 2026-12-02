@@ -62,12 +62,15 @@ async function load(store) {
   const allowed = new Uint8Array(ops)
   const latencyMs = new Float64Array(ops)
   const requestTimes = new Float64Array(ops)
+  const profileFile = process.env.KV_BENCH_PROFILE
+  const phases = profileFile && (await import('./phases/profile.mjs')).profile(engine, profileFile)
   await Promise.all(Array.from({ length: workers }, async (_, lane) => {
     for (let i = 0; i < 16; i++) {
       assert.equal(await store.incr(lane, windowKey(`warm-${lane}`, replayStart), ttl), i + 1)
     }
   }))
   let next = 0
+  phases?.start()
   const start = performance.now()
   await Promise.all(Array.from({ length: workers }, async (_, lane) => {
     while (next < ops) {
@@ -76,7 +79,9 @@ async function load(store) {
       const token = i % tokens
       const requestTime = mode === 'replay' ? replayStart + Math.floor(i * 60_000 / ops) : Date.now()
       requestTimes[i] = requestTime
-      const n = await store.incr(lane, windowKey(token, requestTime), ttl)
+      const key = windowKey(token, requestTime)
+      const n = phases ? await phases.measure(i, () => store.incr(lane, key, ttl))
+        : await store.incr(lane, key, ttl)
       allowed[i] = Number(n <= limit)
       latencyMs[i] = performance.now() - begin
       assert.ok(Number.isSafeInteger(n) && n > 0 && n <= ops)
@@ -84,6 +89,7 @@ async function load(store) {
     }
   }))
   const elapsedMs = performance.now() - start
+  phases?.finish(latencyMs)
   const windows = new Map()
   for (let i = 0; i < ops; i++) {
     const token = i % tokens
