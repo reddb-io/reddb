@@ -28,6 +28,11 @@ def main():
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--embedded", action="store_true", help="measure the default embedded checkpoint")
     parser.add_argument("--text-control", action="store_true", help="measure equivalent TEXT columns on the candidate")
+    workloads = [(kind, 32) for kind in ("ROWREF", "VECTORREF", "DOCREF", "ARRAY")]
+    workloads.extend([("DOCREF", 1), ("DOCREF", 4096)])
+    parser.add_argument("--case", action="append", choices=[
+        f"{kind}/{count}/{size}" for kind, count in workloads for size in ("small", "large")
+    ], help="repeat selected SQL cases")
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("repetitions must be positive")
@@ -38,10 +43,11 @@ def main():
             versions.reverse()
         if args.text_control:
             versions = [("text", args.after)]
-        workloads = [(kind,32) for kind in ("ROWREF","VECTORREF","DOCREF","ARRAY")]
-        workloads.extend([("DOCREF",1),("DOCREF",4096)])
         for kind, collections in workloads:
             for high in [0, 1]:
+                name = f"{kind}/{collections}/{'large' if high else 'small'}"
+                if args.case and name not in args.case:
+                    continue
                 for label, binary in versions:
                     dest = args.output / f"{run}-{kind}-{collections}-{high}-{label}.json"
                     if dest.exists():
@@ -68,7 +74,7 @@ def main():
                         dest.write_text(json.dumps(sample), encoding="utf-8")
                         print(dest.name, sample["bytes"], flush=True)
         dest = args.output / f"{run}-merge.json"
-        if not args.embedded and not args.text_control and not dest.exists():
+        if not args.embedded and not args.text_control and not args.case and not dest.exists():
             order = {"REDDB_BENCH_COMPACT_FIRST": "1"} if run % 2 else {}
             stdout = measure(args.tree.resolve(), "reference_dictionary_survives_page_moves_and_reopen", [], order)
             pattern = r"physical_merge compact=(false|true) delete_us=(\d+) pages_freed=(\d+)"
