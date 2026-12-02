@@ -90,6 +90,11 @@ test(
       assert.equal(many.rows[1].id, 2)
       assert.equal(many.rows[1].name, 'Grace')
 
+      const limits = db.kv('grpc_limits')
+      const key = 'quoted "value":9007199254740999'
+      assert.equal(await limits.incr(key, { by: Number.MAX_SAFE_INTEGER }), Number.MAX_SAFE_INTEGER)
+      assert.equal(await limits.incr(key, { by: 2, expireMs: 60_000 }), 9007199254740993n)
+
       await db.close()
     } finally {
       server.kill()
