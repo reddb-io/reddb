@@ -16,7 +16,7 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import urlencode
 from urllib.error import URLError
 
-from api import Handler, Problem, query, request
+from api import Handler, Problem, REST_PAGE_DEFAULTS, query, request
 
 
 def free_port():
@@ -72,12 +72,17 @@ def seed(db, admin, check=False):
     def sql(statement, *params):
         return query(db, admin, statement, *params)
 
+    for key, value in REST_PAGE_DEFAULTS.items():
+        sql(f"SET CONFIG rest.pagination.{key} = {value}")
     definitions = {
         "forms": "id TEXT PRIMARY KEY, name TEXT, org TEXT",
         "leads": "id TEXT PRIMARY KEY, form_id TEXT, email EMAIL, status TEXT, org TEXT",
         "tags": "id TEXT PRIMARY KEY, label TEXT, org TEXT",
         "lead_tags": "lead_id TEXT NOT NULL, tag_id TEXT NOT NULL, org TEXT, UNIQUE (org, lead_id, tag_id)",
     }
+    if check:
+        # A schema-specific conflict for the HTTP test, independent of the REST contract.
+        definitions["leads"] += ", UNIQUE (org, form_id, email)"
     for name, columns in definitions.items():
         sql(f"CREATE TABLE {name} ({columns})")
     for row in forms:
@@ -139,8 +144,11 @@ def seed(db, admin, check=False):
     users = [("acme", "capture"), ("acme", "sales"), ("orbit", "sales"), ("acme", "worker")]
     if check:
         policies["limited"] = [allow(["select"], ["table:leads", "table:tags"])]
-        users.append(("acme", "limited"))
+        policies["remove"] = [allow(["delete"], ["table:leads"])]
+        users.extend([("acme", "limited"), ("acme", "remove")])
     for name, rules in policies.items():
+        rules.append(allow(["config:read"], ["config:red.config/rest.pagination." + key
+                                             for key in REST_PAGE_DEFAULTS], scoped=False))
         request(db, "PUT", "/admin/policies/" + name,
                 {"id": name, "version": 1, "statements": rules}, admin)
     sessions = {}
@@ -177,7 +185,7 @@ def main():
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    check(origin, sessions)
+                    check(origin, sessions, db, admin)
                 finally:
                     server.shutdown()
                     thread.join()

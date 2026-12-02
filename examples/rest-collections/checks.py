@@ -1,11 +1,12 @@
 import json
 import re
+from urllib.error import HTTPError
 from urllib.request import Request
 
-from api import LOCAL_HTTP, Problem, request
+from api import LOCAL_HTTP, Problem, query, request
 
 
-def check(origin, sessions):
+def check(origin, sessions, db, admin):
     checks = 0
     def call(actor, method, path, status=200, body=None):
         nonlocal checks
@@ -20,6 +21,29 @@ def check(origin, sessions):
         return result
 
     sales, other, writer, worker = "acme.sales", "orbit.sales", "acme.capture", "acme.worker"
+    def raw(actor, method, path, status, data=None, prefer=None):
+        nonlocal checks
+        headers = {"Authorization": "Bearer " + sessions[actor], "Content-Type": "application/json"}
+        if prefer:
+            headers["Prefer"] = prefer
+        req = Request(origin + "/rest/v1/" + path, data=data, headers=headers, method=method)
+        try:
+            response = LOCAL_HTTP.open(req, timeout=20)
+        except HTTPError as err:
+            response = err
+        with response:
+            payload = response.read()
+            assert response.status == status, (response.status, payload)
+            checks += 1
+            if status == 204:
+                assert not payload and "Content-Length" not in response.headers
+            if status >= 400:
+                assert isinstance(json.loads(payload)["error"], str)
+                assert "Preference-Applied" not in response.headers
+            elif prefer:
+                assert response.headers["Preference-Applied"] == prefer
+            return json.loads(payload) if payload else None
+
     def page(path, actor=sales):
         nonlocal checks
         req = Request(origin + "/rest/v1/" + path,
@@ -45,7 +69,7 @@ def check(origin, sessions):
     call(sales, "GET", more + "&status=eq.new", 400)
     call(sales, "GET", more.replace("leads?", "tags?").replace("include=form%2Ctags&", ""), 400)
     assert page("leads?status=eq.new&limit=1")[1] is None
-    for args in ("limit=0", "limit=26", "limit=1&limit=2", "cursor=broken",
+    for args in ("limit=0", "limit=-1", "limit=", "limit=1.5", "limit=1001", "limit=1&limit=2", "cursor=broken",
                  "include=form.tags", "include=unknown", "include=form,form"):
         call(sales, "GET", "leads?" + args, 400)
     call(sales, "GET", "leads/L42?limit=1", 400)
@@ -64,6 +88,24 @@ def check(origin, sessions):
     last_tags, end = page(more_tags, other)
     assert [r["id"] for r in first_tags + last_tags] == [f"Z{i:02d}" for i in range(27)]
     assert len(first_tags) == 19 and end is None
+    route = "leads/L99/tags?label=eq.Example"
+    for argument, expected in [("", 25), ("&limit=26", 26), ("&limit=1000", 27)]:
+        batch, link = page(route + argument, other)
+        assert len(batch) == expected and bool(link) == (expected < 27)
+    expanded, _ = page("tags?limit=26&include=leads", other)
+    assert len(expanded) == 26 and all([r["id"] for r in tag["leads"]] == ["L99"] for tag in expanded)
+    query(db, admin, "SET CONFIG rest.pagination.default_size = 2")
+    query(db, admin, "SET CONFIG rest.pagination.max_size = 1100")
+    batch, link = page(route, other)
+    assert [tag["id"] for tag in batch] == ["Z00", "Z01"] and link
+    resized, end = page(link + "&limit=1100", other)
+    assert len(resized) == 25 and resized[0]["id"] == "Z02" and end is None
+    query(db, admin, "SET CONFIG rest.pagination.max_size = 3")
+    call(other, "GET", route + "&limit=4", 400)
+    query(db, admin, "SET CONFIG rest.pagination.default_size = 4")
+    call(other, "GET", route, 503)
+    query(db, admin, "SET CONFIG rest.pagination.max_size = 1000")
+    query(db, admin, "SET CONFIG rest.pagination.default_size = 25")
     call(other, "GET", "leads/L99?include=tags", 422)
     first_point, more_points = page("forms/site/visits?from_ns=100&until_ns=200&limit=1")
     last_point, end = page(more_points)
@@ -86,8 +128,14 @@ def check(origin, sessions):
     call(sales, "POST", "leads", 403, {"form_id":"site", "email":"ignored@example.test"})
     call(writer, "POST", "leads", 403, {"form_id":"expo", "email":"ignored@example.test"})
     call(writer, "POST", "leads", 422, {"form_id":"site", "email":"a@example.test", "org":"orbit"})
+    raw(writer, "POST", "leads", 400, b'{"email":')
+    raw(writer, "POST", "leads", 400, b'[]')
+    call(writer, "POST", "leads", 422, {"form_id":"site"})
+    call(sales, "PATCH", "leads/L42", 422, {"status":"invalid"})
     call(writer, "POST", "leads", 400, {"form_id":"site", "email":"invalid"})
     assert call(writer, "POST", "leads", 201, {"form_id":"site", "email":"test@example.test"}) is None
+    assert raw(writer, "POST", "leads", 409, b'{"form_id":"site","email":"test@example.test"}') == {
+        "error": "Lead conflicts with a uniqueness constraint"}
     rows = call(sales, "GET", "forms/site/leads?email=eq.test%40example.test")
     assert len(rows) == 1
     key = rows[0]["id"]
@@ -101,6 +149,19 @@ def check(origin, sessions):
     assert delivery["payload"]["tenant"] == "acme"
     call(worker, "POST", "crm/deliveries/" + delivery["message_id"] + "/ack")
     assert call(worker, "POST", "crm/deliveries") == []
-    call(sales, "DELETE", "leads/" + key, 204)
+    target = "leads/" + key
+    raw(sales, "DELETE", target, 400, prefer="return=unknown")
+    raw(sales, "DELETE", target, 400, prefer="return=minimal, return=representation")
+    raw(sales, "DELETE", target, 422, data=b'{"status":"new"}')
+    raw(other, "DELETE", target, 404, prefer="return=representation")
+    raw("acme.remove", "DELETE", target, 403, prefer="return=representation")
+    before = call(sales, "GET", target)
+    assert before == {"id": key, "form_id":"site", "email":"test@example.test", "status":"contacted"}
+    assert raw(sales, "DELETE", target, 200, prefer="return=representation") == before
+    raw(sales, "DELETE", target, 404, prefer="return=representation")
     call(sales, "GET", "leads/" + key, 404)
+    raw(other, "DELETE", "leads/L43", 404)
+    raw(sales, "DELETE", "leads/L43", 204, prefer="return=minimal")
+    raw(sales, "DELETE", "leads/L42", 204)
+    assert call(sales, "GET", "leads") == []
     print(f"Passed {checks} HTTP checks.")

@@ -26,11 +26,33 @@ GET /rest/v1/forms?include=leads
 GET /rest/v1/forms/site/leads?status=eq.new&include=tags
 ```
 
-List bodies stay JSON arrays. Set `limit` to 1–25 (default 25). A page with more visible matches carries an HTTP `Link: <...>; rel="next"` header containing the opaque `cursor`. Follow that URI, including its filters and inclusions. The last page has no next link. Bookmarks are scoped to the session and query and expire when the adapter restarts. Each page reads current data. Keyed collections sort by application key, documents by RedDB item order, and time-series windows by timestamp with an item-key tiebreaker.
+List bodies stay JSON arrays. The default page size is 25. Clients can set a positive integer `limit` up to the configured maximum (initially 1,000). A page with more visible matches carries an HTTP `Link: <...>; rel="next"` header containing the opaque `cursor`. Follow that URI, including its filters and inclusions. The last page has no next link. Bookmarks are scoped to the session and query and expire when the adapter restarts. Each page reads current data. Keyed collections sort by application key, documents by RedDB item order, and time-series windows by timestamp with an item-key tiebreaker.
+
+Both settings are integer content keys in `red.config`. An operator can change them on the running database. For example:
+
+```sql
+SET CONFIG rest.pagination.max_size = 500;
+SET CONFIG rest.pagination.default_size = 50;
+```
+
+Every list request reads both keys with the caller's session. Demo policies grant read access to these two keys. The default must be between 1 and the maximum. Invalid or unavailable configuration returns 503. A client limit outside the configured range returns 400.
 
 `include` accepts one or more comma-separated relationship names from the resource being returned, for lists and single items. A to-one relation returns an object or `null`; a to-many relation returns an array, including `[]` when there are no visible matches. The caller needs read access to each collection involved. RLS applies to the parent, association and target. The adapter expands only the returned page and batches related reads across its rows.
 
-Embedded relations support one hop and up to 25 visible children per parent. A larger expansion returns HTTP 422. Its relationship route, for example `/rest/v1/leads/L99/tags?limit=10`, supports independent pagination. Bridge scans have a work budget of 625 association keys per page or inclusion.
+Embedded relations support one hop and up to 25 visible children per parent. A larger expansion returns HTTP 422. Its relationship route, for example `/rest/v1/leads/L99/tags?limit=100`, supports independent pagination. The adapter batches expansions in groups of 25 parents and bounds work scanning filtered or invisible associations.
+
+## Validation and deletion
+
+Errors have a JSON body with an `error` string. Malformed JSON, a non-object body, invalid native email values and invalid query parameters return 400. A well-formed JSON object with missing, extra or unsupported mutation fields returns 422. A rejected uniqueness constraint on INSERT returns 409. The HTTP checks exercise a real composite unique constraint on tenant, form and email in their disposable fixture. Applications choose their own uniqueness rules.
+
+`DELETE /rest/v1/leads/{id}` physically deletes the matching visible row. The default and `Prefer: return=minimal` return 204 with an empty body. To request its last published values, use:
+
+```http
+DELETE /rest/v1/leads/{id}
+Prefer: return=representation
+```
+
+This returns 200 with the fields `id`, `form_id`, `email` and `status` from the native `DELETE ... RETURNING`. The adapter checks read access to those fields before deleting. Successful explicit preferences are echoed in `Preference-Applied`. An absent or tenant-hidden row returns 404, including on a repeat delete.
 
 ## Executable contracts
 

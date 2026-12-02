@@ -24,6 +24,7 @@ output{display:block;color:#ffa090;margin:.7rem 0}pre{white-space:pre-wrap;overf
 <label for="example">Operação de exemplo</label><select id="example"></select>
 <label for="method">Método</label><select id="method"><option>GET</option><option>POST</option><option>PATCH</option><option>DELETE</option></select>
 <label for="route">Recurso</label><input id="route" required>
+<div id="delete-options" hidden><label for="preference">Resposta da exclusão</label><select id="preference"><option value="">Padrão · 204 sem corpo</option><option value="return=representation">Última versão · 200 com JSON</option></select></div>
 <div id="payload"><label for="body">Corpo JSON</label><textarea id="body" rows="4"></textarea></div>
 <button>Executar requisição</button></form>
 <aside aria-live="polite"><h2>Resposta HTTP</h2><output id="status">Aguardando requisição</output><pre id="result"></pre><button type="button" id="next" hidden>Próxima página</button></aside></main>
@@ -41,7 +42,9 @@ const choices = [
  ["Tags do lead · muitos para muitos","GET","leads/L42/tags"],
  ["Idioma do projeto · KV","GET","settings/language"],
  ["Cadastrar lead","POST","leads",{form_id:"site",email:"ana@example.test"}],
+ ["Validar e-mail inválido","POST","leads",{form_id:"site",email:"invalido"}],
  ["Editar status","PATCH","leads/L42",{status:"contacted"}],
+ ["Excluir lead por ID","DELETE","leads/{id}"],
  ["Reservar evento · fila","POST","crm/deliveries"],
  ["Confirmar evento · fila","POST","crm/deliveries/{message_id}/ack"]
 ];
@@ -56,15 +59,20 @@ function clearNext(){
  nextPath=undefined;
  el("next").hidden=true;
 }
+function showMethod(){
+ const method=el("method").value;
+ el("payload").hidden=method==="GET" || method==="DELETE";
+ el("delete-options").hidden=method!=="DELETE";
+}
 function preset(){
  clearNext();
  const [,method,path,body]=choices[el("example").value];
  el("method").value=method;
  el("route").value="/rest/v1/"+path.replace("{message_id}",lastMessage || "{message_id}");
  el("body").value=body ? JSON.stringify(body,null,2):"";
- el("payload").hidden=method==="GET";
+ showMethod();
 }
-el("example").onchange=preset; el("method").onchange=()=>{clearNext();el("payload").hidden=el("method").value==="GET"};preset();
+el("example").onchange=preset; el("method").onchange=()=>{clearNext();showMethod()};preset();
 el("actor").onchange=clearNext;
 el("route").oninput=clearNext;
 el("next").onclick=()=>{
@@ -82,8 +90,10 @@ el("console").onsubmit=async event=>{
   const url=new URL(el("route").value,location.origin);
   if(url.origin!==location.origin || !url.pathname.startsWith("/rest/v1/"))throw Error("Use um recurso local em /rest/v1/.");
   const method=el("method").value;
-  const data=method!=="GET" && el("body").value.trim() ? JSON.stringify(JSON.parse(el("body").value)):undefined;
-  const res=await fetch(url,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:data,redirect:"error"});
+  const data=!el("payload").hidden && el("body").value.trim() ? el("body").value:undefined;
+  const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
+  if(method==="DELETE" && el("preference").value)headers.Prefer=el("preference").value;
+  const res=await fetch(url,{method,headers,body:data,redirect:"error"});
   const text=await res.text();
   if(current!==revision)return;
   const json=text?JSON.parse(text):null;

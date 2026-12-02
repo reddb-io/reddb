@@ -31,7 +31,9 @@ RELATIONS = {
 }
 BRIDGES = {("leads", "tags"): ("lead_id", "tag_id"),
            ("tags", "leads"): ("tag_id", "lead_id")}
-PAGE = 25
+REST_PAGE_DEFAULTS = {"default_size": 25, "max_size": 1000}
+RELATION_BATCH = 25
+MAX_BRIDGE_SKIPS = 625
 CURSOR_SECRET = secrets.token_bytes(32)
 LOCAL_HTTP = build_opener(ProxyHandler({}))
 
@@ -116,25 +118,38 @@ def related_rows(db, token, table, columns, field, keys, order, limit):
     return select(db, token, table, columns, [matches(field, values)], values, order, limit)
 
 
+def page_size(db, token, raw_limit):
+    config, = query(db, token, "SELECT $config.rest.pagination.default_size AS size, "
+                               "$config.rest.pagination.max_size AS cap")
+    size, cap = config["size"], config["cap"]
+    if (type(size) is not int or type(cap) is not int or not 1 <= size <= cap < 2**63 - 1):
+        raise Problem(503, "Invalid or unavailable REST pagination configuration")
+    if raw_limit is None:
+        return size
+    if not re.fullmatch(r"[0-9]+", raw_limit) or not 1 <= int(raw_limit) <= cap:
+        raise Problem(400, f"limit must be between 1 and {cap}")
+    return int(raw_limit)
+
+
 def populate(db, token, source, rows, includes):
     for name in includes:
         pair = (source, name)
         by_key = defaultdict(list)
         # Fetch a whole page's references in batches. Fail explicitly if an embedded
         # set exceeds the bound; its ordinary relationship route is paginatable.
-        budget = max(1, len(rows)) * PAGE
+        budget = max(1, len(rows)) * RELATION_BATCH
         if pair in BRIDGES:
             local, foreign = BRIDGES[pair]
             keys = [row["id"] for row in rows]
             links = related_rows(db, token, "lead_tags", [local, foreign], local, keys,
-                                 foreign, PAGE * PAGE + 1)
-            if len(links) > PAGE * PAGE:
+                                 foreign, RELATION_BATCH**2 + 1)
+            if len(links) > RELATION_BATCH**2:
                 raise Problem(422, f"Use the /{name} relationship route to page through results")
             ids = list(dict.fromkeys(link[foreign] for link in links))
             targets = {}
-            for start in range(0, max(1, len(ids)), PAGE):
+            for start in range(0, max(1, len(ids)), RELATION_BATCH):
                 batch = related_rows(db, token, name, FIELDS[name], "id",
-                                     ids[start:start + PAGE], "id", PAGE)
+                                     ids[start:start + RELATION_BATCH], "id", RELATION_BATCH)
                 targets.update((row["id"], row) for row in batch)
             for link in links:
                 if link[foreign] in targets:
@@ -149,7 +164,7 @@ def populate(db, token, source, rows, includes):
                 by_key[child[foreign]].append(child)
         for row in rows:
             found = by_key[row[source_key]]
-            if len(found) > PAGE:
+            if len(found) > RELATION_BATCH:
                 raise Problem(422, f"Use the /{name} relationship route to page through results")
             row[name] = next(iter(found), None) if single else found
 
@@ -159,19 +174,19 @@ def bridge_page(db, token, target, bridge, conditions, values, after, count):
     items = []
     # Walk visible bridge keys in order and check target permissions and filters
     # before counting a row. Unreadable targets never become client bookmarks.
-    for _ in range(PAGE):
+    for _ in range(0, count + MAX_BRIDGE_SKIPS, RELATION_BATCH):
         predicates, params = [local + "=$1"], [parent]
         if after is not None:
             predicates.append(foreign + ">$2")
             params.append(after)
-        links = select(db, token, "lead_tags", [foreign], predicates, params, foreign, PAGE + 1)
-        keys = [link[foreign] for link in links[:PAGE]]
+        links = select(db, token, "lead_tags", [foreign], predicates, params, foreign, RELATION_BATCH + 1)
+        keys = [link[foreign] for link in links[:RELATION_BATCH]]
         targets = select(db, token, target, FIELDS[target],
                          [*conditions, matches("id", keys, start=len(values) + 1)],
-                         [*values, *keys], "id", PAGE)
+                         [*values, *keys], "id", RELATION_BATCH)
         by_id = {row["id"]: row for row in targets}
         items.extend(by_id[key] for key in keys if key in by_id)
-        if len(items) >= count or len(links) <= PAGE:
+        if len(items) >= count or len(links) <= RELATION_BATCH:
             return items[:count]
         after = keys[-1]
     raise Problem(422, "Relationship scan budget exceeded")
@@ -185,10 +200,7 @@ def read_page(db, token, parts, filters, resource, conditions, values, single, o
         raise Problem(400, "Expected distinct, published, one-hop relations in include")
     if single and ("limit" in options or "cursor" in options):
         raise Problem(400, "Pagination requires a collection")
-    raw_limit = options.get("limit", str(PAGE))
-    if not re.fullmatch(r"[0-9]{1,2}", raw_limit) or not 1 <= int(raw_limit) <= PAGE:
-        raise Problem(400, f"limit must be between 1 and {PAGE}")
-    limit = int(raw_limit)
+    limit = 1 if single else page_size(db, token, options.get("limit"))
     order = ("timestamp_ns", "rid") if resource == "visits" else (KEYS.get(resource, "rid"),)
     fields = FIELDS[resource]
     columns = list(dict.fromkeys((*fields, *order)))
@@ -212,11 +224,14 @@ def read_page(db, token, parts, filters, resource, conditions, values, single, o
         one(rows)
     cursor = encode([rows[limit - 1][k] for k in order]) if len(rows) > limit else None
     items = [{k: row[k] for k in fields} for row in rows[:limit]]
-    populate(db, token, resource, items, includes)
+    if includes:
+        # An empty page still checks access to each requested collection.
+        for start in range(0, max(1, len(items)), RELATION_BATCH):
+            populate(db, token, resource, items[start:start + RELATION_BATCH], includes)
     return items[0] if single else Page(items, cursor)
 
 
-def dispatch(db, token, method, parts, filters, body, form_owners):
+def dispatch(db, token, method, parts, filters, body, form_owners, delete_return=None):
     resource = parts[0]
     def run(sql, *params):
         return query(db, token, sql, *params)
@@ -248,8 +263,18 @@ def dispatch(db, token, method, parts, filters, body, form_owners):
         tenant = one(run("SELECT CURRENT_TENANT() AS org"))["org"]
         if form_owners.get(body["form_id"]) != tenant or tenant is None:
             raise Problem(403, "forbidden")
-        run("INSERT INTO leads (id, form_id, email, status) VALUES ($1,$2,$3,$4)",
-            str(uuid.uuid4()), body["form_id"], body["email"], "new")
+        try:
+            run("INSERT INTO leads (id, form_id, email, status) VALUES ($1,$2,$3,$4)",
+                str(uuid.uuid4()), body["form_id"], body["email"], "new")
+        except Problem as err:
+            # The 1.45 query endpoint reports uniqueness errors as HTTP 400 text.
+            if err.status == 400 and re.fullmatch(
+                r"query error: (?:(?:primary key|unique constraint) '[^']+' violated on "
+                r"collection 'leads' for columns \[[\w, ]+\]|duplicate key violates unique "
+                r"index '[^']+' on collection 'leads')", str(err)
+            ):
+                raise Problem(409, "Lead conflicts with a uniqueness constraint") from err
+            raise
         return 201, None
     if method in ("PATCH", "DELETE") and resource == "leads" and len(parts) == 2 and not filters:
         if method == "PATCH" and set(body) == {"status"} and body["status"] in ("new", "contacted"):
@@ -260,7 +285,14 @@ def dispatch(db, token, method, parts, filters, body, form_owners):
             # Only the demo's ASCII public key alphabet may enter this literal.
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", parts[1]):
                 raise Problem(400, "Invalid application key")
-            rows = run(f"DELETE FROM leads WHERE id='{parts[1]}' RETURNING id")
+            fields = "id"
+            if delete_return == "representation":
+                # Validate read permission (including the projection) before mutating.
+                one(select(db, token, "leads", FIELDS["leads"], ["id=$1"], [parts[1]], "id", 1))
+                fields = ", ".join(FIELDS["leads"])
+            rows = run(f"DELETE FROM leads WHERE id='{parts[1]}' RETURNING {fields}")
+            if delete_return == "representation":
+                return 200, one(rows)
         else:
             raise Problem(422, "Invalid mutation")
         one(rows)
@@ -317,7 +349,7 @@ def dispatch(db, token, method, parts, filters, body, form_owners):
 
 class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
-        next_url = None
+        next_url = delete_return = None
         try:
             address = urlsplit(self.path)
             if address.path == "/" and self.command == "GET":
@@ -343,8 +375,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(400, "Expected a JSON object")
             filters = (parse_qsl(address.query, keep_blank_values=True, strict_parsing=True,
                                  max_num_fields=8) if address.query else [])
+            if self.command == "DELETE":
+                for value in ",".join(self.headers.get_all("Prefer", [])).split(","):
+                    name, _, mode = value.strip().lower().partition("=")
+                    if name == "return":
+                        if delete_return is not None or mode not in ("minimal", "representation"):
+                            raise Problem(400, "Expected one return preference: minimal or representation")
+                        delete_return = mode
             status, result = dispatch(self.server.db, auth[7:], self.command, parts,
-                                      filters, body, self.server.form_owners)
+                                      filters, body, self.server.form_owners, delete_return)
             if isinstance(result, Page):
                 if result.next_cursor:
                     args = [(k, v) for k, v in filters if k != "cursor"]
@@ -359,11 +398,14 @@ class Handler(BaseHTTPRequestHandler):
             status, result = 503, {"error": "RedDB unavailable"}
         raw = b"" if result is None else json.dumps(result, ensure_ascii=False).encode()
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        if status != 204:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         if next_url:
             self.send_header("Link", f'<{next_url}>; rel="next"')
-        self.send_header("Content-Length", str(len(raw)))
+        if delete_return and status in (200, 204):
+            self.send_header("Preference-Applied", "return=" + delete_return)
         self.end_headers()
         self.wfile.write(raw)
 
