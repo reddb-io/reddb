@@ -26,7 +26,9 @@ fn compact_native_storage_benchmark() {
     let db = open(&p);
     let query =
         |db: &RedDBRuntime, s: &str| db.execute_query(s).unwrap_or_else(|e| panic!("{s}: {e}"));
-    query(&db, &format!("CREATE TABLE items (v {ty})"));
+    let as_text = env::var_os("BENCH_AS_TEXT").is_some();
+    let column_type = if as_text { "TEXT" } else { &ty };
+    query(&db, &format!("CREATE TABLE items (v {column_type})"));
     let value = |j: usize| {
         let id = if high {
             u64::MAX - j as u64
@@ -34,7 +36,7 @@ fn compact_native_storage_benchmark() {
             j as u64 + 1
         };
         let name = format!("collection_{:016x}", j % collections);
-        match ty.as_str() {
+        let typed = match ty.as_str() {
             "ROWREF" => Value::RowRef(name, id),
             "VECTORREF" => Value::VectorRef(name, id),
             "DOCREF" => Value::DocRef(name, id),
@@ -50,6 +52,25 @@ fn compact_native_storage_benchmark() {
                     .collect(),
             ),
             _ => panic!("unknown type"),
+        };
+        if !as_text {
+            return typed;
+        }
+        match typed {
+            Value::RowRef(n, id) | Value::VectorRef(n, id) | Value::DocRef(n, id) => {
+                Value::text(format!("{n}#{id}"))
+            }
+            Value::Array(items) => {
+                let numbers: Vec<_> = items
+                    .iter()
+                    .map(|v| match v {
+                        Value::Integer(i) => *i,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                Value::text(serde_json::to_string(&numbers).unwrap())
+            }
+            _ => unreachable!(),
         }
     };
     let start = Instant::now();
@@ -129,7 +150,7 @@ fn compact_native_storage_benchmark() {
     }
     let mut joins = vec![];
     if ty != "ARRAY" {
-        query(&db, &format!("CREATE TABLE probes (p {ty})"));
+        query(&db, &format!("CREATE TABLE probes (p {column_type})"));
         let params = (1..=16)
             .map(|j| format!("(${j})"))
             .collect::<Vec<_>>()

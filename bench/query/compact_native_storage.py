@@ -27,6 +27,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--embedded", action="store_true", help="measure the default embedded checkpoint")
+    parser.add_argument("--text-control", action="store_true", help="measure equivalent TEXT columns on the candidate")
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("repetitions must be positive")
@@ -35,6 +36,8 @@ def main():
         versions = [("before", args.before), ("after", args.after)]
         if run % 2:
             versions.reverse()
+        if args.text_control:
+            versions = [("text", args.after)]
         workloads = [(kind,32) for kind in ("ROWREF","VECTORREF","DOCREF","ARRAY")]
         workloads.extend([("DOCREF",1),("DOCREF",4096)])
         for kind, collections in workloads:
@@ -48,12 +51,14 @@ def main():
                         measure(binary.resolve(), "compact_native_storage_benchmark", ["--ignored"], {
                             "BENCH_TYPE": kind, "BENCH_COLLECTIONS": str(collections), "BENCH_HIGH": str(high), "BENCH_OUT": str(result),
                             **({"BENCH_EMBEDDED": "1"} if args.embedded else {}),
+                            **({"BENCH_AS_TEXT": "1"} if args.text_control else {}),
                         })
                         sample = json.loads(result.read_text())
                         assert sample["rows"] == 4096 and sample["type"] == kind and sample["collections"] == collections
                         if args.embedded:
                             assert sample["snapshot_bytes"] > 0
-                            assert sample["snapshot_version"] == (15 if label == "after" else 14)
+                            if label != "text":
+                                assert sample["snapshot_version"] == (15 if label == "after" else 14)
                         elif label == "after" and kind != "ARRAY":
                             assert sample["dictionary_pages"] > 0, "no dictionary pages in SQL file"
                         elif label == "before":
@@ -61,7 +66,7 @@ def main():
                         dest.write_text(json.dumps(sample), encoding="utf-8")
                         print(dest.name, sample["bytes"], flush=True)
         dest = args.output / f"{run}-merge.json"
-        if not args.embedded and not dest.exists():
+        if not args.embedded and not args.text_control and not dest.exists():
             order = {"REDDB_BENCH_COMPACT_FIRST": "1"} if run % 2 else {}
             stdout = measure(args.tree.resolve(), "reference_dictionary_survives_page_moves_and_reopen", [], order)
             pattern = r"physical_merge compact=(false|true) delete_us=(\d+) pages_freed=(\d+)"
