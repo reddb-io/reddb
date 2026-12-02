@@ -30,6 +30,37 @@ fn entry(page: &Page, at: usize) -> BTreeResult<(usize, &[u8])> {
 pub(super) fn live_bound(page: &Page) -> usize {
     (page.right_child() >> 16) as usize
 }
+
+/// Count each live vocabulary once without expanding any record. A leaf can
+/// retain orphaned entries after deletes, so the linked list alone overcounts.
+pub(super) fn full_enough(page: &Page, minimum: usize) -> BTreeResult<bool> {
+    if page.right_child() == 0 {
+        return Ok(leaf_used_bytes(page)? >= minimum);
+    }
+    if live_bound(page) >= minimum {
+        return Ok(true);
+    }
+    let mut seen = [0u64; PAGE_SIZE.div_ceil(64)];
+    let mut used = 0;
+    for i in 0..usize::from(page.cell_count()) {
+        let (key, value) = read_leaf_cell_borrowed(page, i)?;
+        used += 6 + key.len() + value.len();
+        if shared(value) {
+            let offset = value.get(1..3).ok_or_else(corrupt)?;
+            let at = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
+            let word = seen.get_mut(at / 64).ok_or_else(corrupt)?;
+            let bit = 1 << (at % 64);
+            if *word & bit == 0 {
+                used += entry(page, at)?.1.len() + 2;
+                *word |= bit;
+            }
+        }
+        if used >= minimum {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 pub(super) fn account_insert(page: &mut Page, bytes: usize) {
     if page.right_child() != 0 {
         let live = (live_bound(page) + bytes).min(PAGE_SIZE);

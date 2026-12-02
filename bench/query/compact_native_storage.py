@@ -53,10 +53,11 @@ def main():
                         assert sample["rows"] == 4096 and sample["type"] == kind and sample["collections"] == collections
                         if args.embedded:
                             assert sample["snapshot_bytes"] > 0
-                            if label == "after":
-                                assert sample["snapshot_version"] == 15
+                            assert sample["snapshot_version"] == (15 if label == "after" else 14)
                         elif label == "after" and kind != "ARRAY":
                             assert sample["dictionary_pages"] > 0, "no dictionary pages in SQL file"
+                        elif label == "before":
+                            assert sample["dictionary_pages"] == 0
                         dest.write_text(json.dumps(sample), encoding="utf-8")
                         print(dest.name, sample["bytes"], flush=True)
         dest = args.output / f"{run}-merge.json"

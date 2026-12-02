@@ -879,8 +879,8 @@ impl<P: PageStore> BTree<P> {
                     // If the cell carries a spill pointer, return every
                     // overflow page to the free list before the leaf cell
                     // goes away; otherwise the chain leaks (slice F).
-                    let (_, stored) = read_leaf_cell(&page, pos)?;
-                    self.free_chain_if_pointer(&stored)?;
+                    let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
+                    self.free_chain_if_pointer(stored)?;
                     delete_from_leaf(&mut page, pos)?;
                     self.finish_leaf_delete(page, root_id, path)?;
                     return Ok(true);
@@ -1354,9 +1354,8 @@ impl<P: PageStore> BTree<P> {
         // parent says it is. Answer that from the page bytes: decoding the
         // leaf and its parent for every deleted row was most of a checkpoint
         // that applied a retention sweep.
-        if reference_dictionary::live_bound(&leaf) >= min_bytes
-            || leaf_used_bytes(&leaf)? >= min_bytes
-        {
+        let full_enough = reference_dictionary::full_enough(&leaf, min_bytes)?;
+        if full_enough {
             match interior_child_slot(&parent, leaf_id)? {
                 None => return Err(BTreeError::Corrupted("Leaf missing from parent".into())),
                 Some((_, None)) => return Ok(None),
@@ -1388,7 +1387,7 @@ impl<P: PageStore> BTree<P> {
             }
         }
 
-        if leaf_entries_size(&leaf_entries) >= min_bytes {
+        if full_enough {
             return Ok(None);
         }
 
