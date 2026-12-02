@@ -48,17 +48,17 @@ mod tests {
         {
             let _guard = key.lock();
             assert!(ops
-                .try_increment_group("rate", "token", 1000, 2)
+                .try_increment_group("rate", "token", 120000, 2)
                 .expect("preflight")
                 .is_none());
         }
         assert_eq!(
-            ops.incr(CollectionModel::Kv, "rate", "token", 1, Some(1000))
+            ops.incr(CollectionModel::Kv, "rate", "token", 1, Some(120000))
                 .expect("last valid value"),
             i64::MAX
         );
         assert!(ops
-            .incr(CollectionModel::Kv, "rate", "token", 1, Some(1000))
+            .incr(CollectionModel::Kv, "rate", "token", 1, Some(120000))
             .is_err());
         assert_eq!(
             ops.get(CollectionModel::Kv, "rate", "token")
@@ -181,7 +181,10 @@ pub(super) fn increment(
     let store = runtime.db().store();
     let config = store.config();
     let limit = config.group_commit.max_statements.min(MAX_REQUESTS);
-    if limit < 2
+    // Expiry is stored relative to whole-second entity timestamps. With a
+    // subsecond TTL the predecessor may already be expired at creation.
+    if ttl_ms < 1000
+        || limit < 2
         || config.durability_mode != crate::api::DurabilityMode::WalDurableGrouped
         || config.embedded_wal_path.is_none()
         || store.vault_publication_lock.is_owned_by_current_thread()
