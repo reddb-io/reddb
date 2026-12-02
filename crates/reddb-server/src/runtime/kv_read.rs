@@ -91,28 +91,27 @@ impl<'a> KvReadResolver<'a> {
         let Some(manager) = store.get_collection(self.collection) else {
             return Ok(None);
         };
-        let _publication = manager
-            .has_backing()
-            .then(|| store.vault_publication_lock.lock());
-        let (snapshot, _retention) = if self.versioned {
-            if let Some(snapshot) = super::impl_core::capture_current_snapshot() {
-                (Some(snapshot), None)
+        store.read_keyed(self.collection, key, manager.has_backing(), || {
+            let (snapshot, _retention) = if self.versioned {
+                if let Some(snapshot) = super::impl_core::capture_current_snapshot() {
+                    (Some(snapshot), None)
+                } else {
+                    let (snapshot, retention) = self.runtime.native_read_snapshot()?;
+                    (Some(snapshot), Some(retention))
+                }
             } else {
-                let (snapshot, retention) = self.runtime.native_read_snapshot()?;
-                (Some(snapshot), Some(retention))
-            }
-        } else {
-            (None, None)
-        };
-        manager
-            .try_project_key_entity(
-                key,
-                snapshot.as_ref(),
-                self.versioned,
-                usize::MAX,
-                projection,
-            )
-            .map_err(RedDBError::from)
+                (None, None)
+            };
+            manager
+                .try_project_key_entity(
+                    key,
+                    snapshot.as_ref(),
+                    self.versioned,
+                    usize::MAX,
+                    &mut projection,
+                )
+                .map_err(RedDBError::from)
+        })
     }
 }
 

@@ -52,9 +52,47 @@ struct QueueState {
 pub(super) struct RowPublicationQueue {
     state: parking_lot::Mutex<QueueState>,
     changed: parking_lot::Condvar,
+    counter_generations: [std::sync::atomic::AtomicU64; 32],
 }
 
 impl UnifiedStore {
+    fn counter_generation(&self, collection: &str, key: &str) -> &std::sync::atomic::AtomicU64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (Self::canonical_collection(collection), key).hash(&mut hash);
+        let stripes = &self.row_publications.counter_generations;
+        &stripes[hash.finish() as usize % stripes.len()]
+    }
+
+    /// A resident point lookup normally needs no publication lock. Retry if
+    /// it overlapped the staged part of a counter chain, including rollback.
+    pub(crate) fn read_keyed<T>(
+        &self,
+        collection: &str,
+        key: &str,
+        backed: bool,
+        mut read: impl FnMut() -> T,
+    ) -> T {
+        if !backed {
+            if self.config.embedded_wal_path.is_none()
+                || self.config.durability_mode != DurabilityMode::WalDurableGrouped
+            {
+                return read();
+            }
+            let generation = self.counter_generation(collection, key);
+            let before = generation.load(Ordering::Acquire);
+            if before % 2 == 0 {
+                let result = read();
+                std::sync::atomic::fence(Ordering::Acquire);
+                if before == generation.load(Ordering::Acquire) {
+                    return result;
+                }
+            }
+        }
+        let _publication = self.vault_publication_lock.lock();
+        read()
+    }
+
     pub(crate) fn can_group_same_table_updates(&self) -> bool {
         #[cfg(test)]
         if super::commit_bench::SERIAL_POINT_UPDATES.load(Ordering::Relaxed) {
@@ -324,6 +362,7 @@ impl UnifiedStore {
     pub(crate) fn publish_keyed_chain(
         &self,
         collection: &str,
+        key: &str,
         entities: Vec<UnifiedEntity>,
         metadata: &Metadata,
         mut previous: Option<EntityId>,
@@ -347,6 +386,16 @@ impl UnifiedStore {
             }
             rows.push(publication);
         }
+        let _publication = self.vault_publication_lock.lock();
+        let generation = self.counter_generation(collection, key);
+        struct EndChain<'a>(&'a std::sync::atomic::AtomicU64);
+        impl Drop for EndChain<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        generation.fetch_add(1, Ordering::AcqRel);
+        let _chain = EndChain(generation);
         self.publish_row_group_with_transients(rows, &ids)?;
         Ok(true)
     }

@@ -1,10 +1,10 @@
 //! Combine compatible waiters already blocked on the same RMW lock. An idle
-//! key never enters the queue. Every caller still crosses the same key fence
-//! as PUT, DELETE and CAS before returning a result.
+//! key never enters the queue. The group leader holds the same key fence
+//! as PUT, DELETE and CAS through publication.
 
 use super::{execution_context, RmwRowLock};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
-use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::mpsc::{self, Sender};
 
 const MAX_REQUESTS: usize = 32;
 
@@ -16,6 +16,150 @@ struct Scope {
     identity: Option<(String, crate::auth::Role)>,
     principal: Option<crate::auth::UserId>,
     tenant: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::CollectionModel;
+    use crate::runtime::impl_kv::KvAtomicOps;
+    use reddb_types::Value;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn overflow_leaves_the_valid_prefix_on_the_scalar_path() {
+        let dir = tempfile::tempdir().expect("database directory");
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("overflow.rdb"),
+        ))
+        .expect("open");
+        let ops = KvAtomicOps::new(&runtime);
+        ops.set(
+            CollectionModel::Kv,
+            "rate",
+            "token",
+            Value::Integer(i64::MAX - 1),
+            None,
+            false,
+        )
+        .expect("seed");
+        let key = runtime.inner.rmw_locks.lock_for("rate", "token");
+        {
+            let _guard = key.lock();
+            assert!(ops
+                .try_increment_group("rate", "token", 1000, 2)
+                .expect("preflight")
+                .is_none());
+        }
+        assert_eq!(
+            ops.incr(CollectionModel::Kv, "rate", "token", 1, Some(1000))
+                .expect("last valid value"),
+            i64::MAX
+        );
+        assert!(ops
+            .incr(CollectionModel::Kv, "rate", "token", 1, Some(1000))
+            .is_err());
+        assert_eq!(
+            ops.get(CollectionModel::Kv, "rate", "token")
+                .expect("preserved"),
+            Some(Value::Integer(i64::MAX))
+        );
+    }
+
+    #[test]
+    fn contended_increments_keep_each_result_and_watch_event_and_rollback_together() {
+        let dir = tempfile::tempdir().expect("database directory");
+        let options = crate::RedDBOptions::persistent(dir.path().join("rate.rdb"));
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
+        runtime
+            .execute_query("CREATE KV rate")
+            .expect("create rate");
+        let ops = KvAtomicOps::new(&runtime);
+        ops.set_with_tags(
+            "rate",
+            "token",
+            Value::Integer(98),
+            Some(120000),
+            &["api".into()],
+            false,
+        )
+        .expect("tagged counter");
+        for fail in [true, false] {
+            let lock = runtime.inner.rmw_locks.lock_for("rate", "token");
+            let gate = lock.lock();
+            let mut writers = Vec::new();
+            for _ in 0..8 {
+                let rt = runtime.clone();
+                writers.push(std::thread::spawn(move || {
+                    KvAtomicOps::new(&rt).incr(
+                        CollectionModel::Kv,
+                        "rate",
+                        "token",
+                        1,
+                        Some(120000),
+                    )
+                }));
+            }
+            let until = Instant::now() + Duration::from_secs(10);
+            let registered = loop {
+                let queued = lock
+                    .counter_waiters
+                    .get()
+                    .and_then(|waiters| waiters.0.lock().as_ref().map(|group| group.replies.len()))
+                    .unwrap_or(0);
+                if queued == writers.len() || Instant::now() >= until {
+                    break queued;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            runtime
+                .db()
+                .store()
+                .test_fail_deferred_wal_append
+                .store(fail, Ordering::Release);
+            drop(gate);
+            assert_eq!(registered, writers.len());
+            let results: Vec<_> = writers
+                .into_iter()
+                .map(|t| t.join().expect("writer"))
+                .collect();
+            let events = runtime.kv_watch_events_since("rate", "token", 0, 128);
+            if fail {
+                assert!(results.iter().all(Result::is_err));
+                assert_eq!(events.len(), 1);
+                assert_eq!(
+                    ops.get(CollectionModel::Kv, "rate", "token")
+                        .expect("original"),
+                    Some(Value::Integer(98))
+                );
+            } else {
+                let mut returned: Vec<_> = results
+                    .into_iter()
+                    .collect::<Result<_, _>>()
+                    .expect("durable results");
+                returned.sort_unstable();
+                assert_eq!(returned, (99..=106).collect::<Vec<_>>());
+                assert_eq!(events.len(), 9);
+                for (event, value) in events[1..].iter().zip(99..=106) {
+                    assert_eq!(event.before, Some(Value::Integer(value - 1).to_json()));
+                    assert_eq!(event.after, Some(Value::Integer(value).to_json()));
+                }
+            }
+        }
+        drop(runtime);
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(
+            KvAtomicOps::new(&reopened)
+                .get(CollectionModel::Kv, "rate", "token")
+                .expect("read"),
+            Some(Value::Integer(106))
+        );
+        assert_eq!(
+            reopened.inner.kv_tag_index.tags_for_key("rate", "token"),
+            vec!["api".to_owned()]
+        );
+    }
 }
 
 type Reply = Result<Option<i64>, String>;
@@ -60,46 +204,47 @@ pub(super) fn increment(
     };
     let waiters = row.counter_waiters.get_or_init(Default::default);
     let (send, receive) = mpsc::channel();
-    {
+    let leader = {
         let mut open = waiters.0.lock();
-        if open
-            .as_ref()
-            .is_some_and(|g| g.scope != scope || g.replies.len() >= limit)
-        {
-            return Ok(None);
+        if let Some(group) = open.as_mut() {
+            if group.scope != scope || group.replies.len() >= limit {
+                return Ok(None);
+            }
+            group.replies.push(send);
+            false
+        } else {
+            *open = Some(Group {
+                scope,
+                replies: vec![send],
+            });
+            true
         }
-        open.get_or_insert_with(|| Group {
-            scope,
-            replies: Vec::new(),
-        })
-        .replies
-        .push(send);
+    };
+    if !leader {
+        return receive
+            .recv()
+            .map_err(|_| RedDBError::Internal("counter publication was interrupted".into()))?
+            .map_err(RedDBError::Internal);
     }
     let _key = row.lock();
-    match receive.try_recv() {
-        Ok(reply) => return reply.map_err(RedDBError::Internal),
-        Err(TryRecvError::Disconnected) => {
-            return Err(RedDBError::Internal(
-                "counter publication was interrupted".into(),
-            ))
-        }
-        Err(TryRecvError::Empty) => {}
-    }
     let group = waiters
         .0
         .lock()
         .take()
         .expect("unanswered waiter owns an open group");
-    let result = if group.replies.len() > 1 {
-        super::impl_kv::KvAtomicOps::new(runtime).try_increment_group(
-            collection,
-            key,
-            ttl_ms,
-            group.replies.len(),
-        )
-    } else {
-        Ok(None)
-    };
+    let ops = super::impl_kv::KvAtomicOps::new(runtime);
+    if group.replies.len() == 1 {
+        return ops
+            .incr_locked(
+                crate::catalog::CollectionModel::Kv,
+                collection,
+                key,
+                1,
+                Some(ttl_ms),
+            )
+            .map(Some);
+    }
+    let result = ops.try_increment_group(collection, key, ttl_ms, group.replies.len());
     match result {
         Ok(Some(values)) => {
             assert_eq!(values.len(), group.replies.len());

@@ -741,7 +741,7 @@ impl<'a> KvAtomicOps<'a> {
         self.incr_locked(model, collection, key, by, ttl_ms)
     }
 
-    fn incr_locked(
+    pub(super) fn incr_locked(
         &self,
         model: crate::catalog::CollectionModel,
         collection: &str,
@@ -906,6 +906,10 @@ impl<'a> KvAtomicOps<'a> {
             Some((Value::Integer(n), _)) => *n,
             _ => return Ok(None),
         };
+        self.runtime
+            .check_write(super::write_gate::WriteKind::Dml)?;
+        self.runtime
+            .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         let Some(last) = start.checked_add(count as i64) else {
             // The valid prefix must still succeed on each caller's scalar path.
             return Ok(None);
@@ -942,12 +946,17 @@ impl<'a> KvAtomicOps<'a> {
             entities.push(entity);
         }
         let previous = existing.as_ref().map(|(_, id)| *id);
+        let publication = self
+            .runtime
+            .index_store_ref()
+            .begin_indexed_mutation(collection);
         if !store
-            .publish_keyed_chain(collection, entities, &metadata, previous)
+            .publish_keyed_chain(collection, key, entities, &metadata, previous)
             .map_err(|e| RedDBError::Internal(format!("{e:?}")))?
         {
             return Ok(None);
         }
+        drop(publication);
         drop(_topology);
         self.runtime.inner.kv_tag_index.replace(
             collection,

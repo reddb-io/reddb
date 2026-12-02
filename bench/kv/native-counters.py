@@ -1,180 +1,153 @@
-"""Compare two Linux RedDB binaries and Redis with identical fixed-minute traffic."""
+"""Run the durable rate limiter matrix with two Linux x86-64 RedDB binaries in Docker."""
 
+import argparse
+from contextlib import ExitStack
+import hashlib
 import json
-import os
 from pathlib import Path
-import shutil
-import signal
-import socket
 import subprocess
-import sys
-import tempfile
 import time
-from urllib.request import urlopen
 import uuid
 
 SOURCE = Path(__file__).resolve().parent
-REDIS_IMAGE = "redis:8.4.0-bookworm@sha256:c22af04bb576503bf16b3e34a1fd2fd82de0f765afd866d2e380145e0af30d78"
+REDIS = "redis@sha256:c22af04bb576503bf16b3e34a1fd2fd82de0f765afd866d2e380145e0af30d78"
+REDDB = "ghcr.io/reddb-io/reddb@sha256:f1e6a29a44d633132913691c974eb85a3f3697d9cbb2e410902326423559025d"
 
 
-def run(*args, **options):
-    return subprocess.run(args, text=True, check=True, **options)
+def docker(*args):
+    return subprocess.run(["docker", *args], text=True, check=True, stdout=subprocess.PIPE).stdout.strip()
 
 
-def main(baseline, candidate, output):
-    output.mkdir(exist_ok=True, parents=True)
-    output = output.resolve()
-    binaries = {"baseline": baseline.resolve(), "candidate": candidate.resolve()}
-    cpus = sorted(os.sched_getaffinity(0))
-    server_cpus = cpus[:max(1, min(4, len(cpus) - 1))]
-    client_cpus = cpus[len(server_cpus):] or server_cpus
-    cpu_list = lambda group: ",".join(map(str, group))
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        for file in ("rate-limit.mjs", "counter-crash.mjs"):
-            shutil.copy(SOURCE / file, work)
-        shutil.copytree(SOURCE / "phases", work / "phases")
-        run("npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-save",
-            "@reddb-io/client@1.46.0", "redis@5.12.4", "undici@6.21.3", cwd=work)
-        run("cc", "-O2", "-shared", "-fPIC", str(SOURCE / "phases/sync-count.c"),
-            "-o", str(work / "probe.so"))
-        run("docker", "pull", REDIS_IMAGE)
-        os.chmod(work, 0o755)
+def run_matrix(baseline, candidate, output, ops):
+    output.mkdir(parents=True, exist_ok=False)
+    prefix = "kv-incr-" + uuid.uuid4().hex[:12]
+    net, probe, client = (prefix + suffix for suffix in ("-net", "-probe", "-client"))
+    cores = int(docker("info", "--format", "{{.NCPU}}"))
+    server_cores = min(4, max(1, cores - 1))
+    server_set = ",".join(map(str, range(server_cores)))
+    client_set = ",".join(map(str, range(server_cores, min(cores, server_cores + 2)))) or "0"
+    manifest = dict(ops=ops, redImage=REDDB, redisImage=REDIS, serverCpuSet=server_set,
+                    clientCpuSet=client_set, durability="wal_durable_grouped", redisFsync="always",
+                    baselineSha256=hashlib.sha256(baseline.read_bytes()).hexdigest(),
+                    candidateSha256=hashlib.sha256(candidate.read_bytes()).hexdigest())
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    with ExitStack() as cleanup:
+        docker("network", "create", "--internal", net)
+        cleanup.callback(docker, "network", "rm", net)
+        docker("volume", "create", probe)
+        cleanup.callback(docker, "volume", "rm", probe)
+        docker("run", "-d", "--name", client, "--cpuset-cpus", client_set, "--memory", "1g",
+               "-v", probe + ":/probe", "-w", "/bench", "node:22-bookworm", "sleep", "infinity")
+        cleanup.callback(docker, "rm", "-fv", client)
+        docker("exec", client, "npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
+               "--no-save", "@reddb-io/client@1.46.0", "redis@5.12.4", "undici@6.21.3")
+        docker("network", "connect", net, client)
+        docker("network", "disconnect", "bridge", client)
+        for script in ("phases", "rate-limit.mjs", "counter-crash.mjs"):
+            docker("cp", str(SOURCE / script), client + ":/bench/")
+        for variant, binary in (("baseline", baseline), ("candidate", candidate)):
+            docker("cp", str(binary), client + ":/probe/" + variant)
+            docker("exec", client, "chmod", "755", "/probe/" + variant)
+        docker("exec", client, "cc", "-O2", "-shared", "-fPIC", "phases/sync-count.c", "-o", "/probe/count.so")
+        docker("exec", client, "sh", "-ec", "truncate -s 24 /probe/count && chmod 666 /probe/count")
 
         def cell(variant, workers, tokens, crash=False):
             redis = variant == "redis"
-            engine = "redis" if redis else "reddb"
             label = f"{variant}-{workers}-{tokens}" + ("-inflight" if crash else "")
-            print(f"Starting {label}", flush=True)
-            with tempfile.TemporaryDirectory(dir=work) as data:
-                data = Path(data)
-                counter = data / "sync-count"
-                counter.write_bytes(bytes(24))
-                counter.chmod(0o666)
-                container = "reddb-counter-" + uuid.uuid4().hex
-                with socket.socket() as sock:
-                    sock.bind(("127.0.0.1", 0))
-                    port = sock.getsockname()[1]
-                url = f"{'redis' if redis else 'http'}://127.0.0.1:{port}"
-                client = dict(os.environ, KV_BENCH_SYNC_COUNTER=str(counter),
-                              KV_BENCH_WORKERS=str(workers))
-                server = dict(os.environ, REDDB_BOOTSTRAP_PRESET="", REDDB_AUTH="false",
-                              REDDB_REQUIRE_AUTH="false", REDDB_VAULT="false",
-                              REDDB_WIRE_BIND_ADDR="", REDDB_GRPC_BIND_ADDR="",
-                              REDDB_RUNTIME_RESULT_CACHE_ENABLED="false",
-                              REDDB_DURABILITY_MODE="sync", REDDB_DURABILITY="sync",
-                              REDDB_MEMORY_BUDGET=str(1 << 30), LD_PRELOAD=str(work / "probe.so"),
-                              KV_BENCH_SYNC_COUNTER=str(counter))
-                node = ["taskset", "-c", cpu_list(client_cpus), "node"]
-                proc = None
-                created = False
-                with (output / (label + ".log")).open("w") as log:
-                    def start():
-                        nonlocal proc, created
-                        if redis:
-                            if created:
-                                run("docker", "start", container, stdout=log)
-                            else:
-                                run("docker", "run", "-d", "--name", container,
-                                    "--cpuset-cpus", cpu_list(server_cpus),
-                                    "-p", f"127.0.0.1:{port}:6379",
-                                    "-v", f"{work}/probe.so:/probe.so:ro",
-                                    "-v", f"{counter}:/sync-count",
-                                    "-e", "LD_PRELOAD=/probe.so", "-e", "KV_BENCH_SYNC_COUNTER=/sync-count",
-                                    REDIS_IMAGE, "redis-server", "--save", "", "--appendonly", "yes",
-                                    "--appendfsync", "always", "--io-threads", "4",
-                                    "--maxmemory", "1gb", "--maxmemory-policy", "noeviction", stdout=log)
-                                created = True
-                        else:
-                            proc = subprocess.Popen(["taskset", "-c", cpu_list(server_cpus),
-                                binaries[variant], "server", "--http", "--http-bind",
-                                f"127.0.0.1:{port}", "--path", str(data / "bench.rdb"),
-                                "--workers", "4", "--http-max-handlers", "64", "--no-auth"],
-                                env=server, stdout=log, stderr=log)
-                        deadline = time.monotonic() + 90
-                        while time.monotonic() < deadline:
-                            if proc and proc.poll() is not None:
-                                raise RuntimeError(f"{label}: RedDB exited {proc.returncode}")
-                            try:
-                                if redis:
-                                    with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-                                        s.sendall(b"*1\r\n$4\r\nPING\r\n")
-                                        if s.recv(64).startswith(b"+PONG"):
-                                            return
-                                else:
-                                    with urlopen(url + "/health", timeout=2) as response:
-                                        if response.status == 200:
-                                            return
-                            except OSError:
-                                pass
-                            time.sleep(.2)
-                        raise RuntimeError(f"{label}: startup timed out")
+            print("Starting", label, flush=True)
+            server = prefix + "-server"
+            args = ["run", "-d", "--name", server, "--network", net, "--network-alias", "db",
+                    "--cpuset-cpus", server_set, "--memory", "2g", "--memory-swap", "2g",
+                    "--log-opt", "max-size=5m", "-v", probe + ":/probe",
+                    "-e", "LD_PRELOAD=/probe/count.so", "-e", "KV_BENCH_SYNC_COUNTER=/probe/count"]
+            if redis:
+                args += [REDIS, "redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "always",
+                         "--io-threads", "4", "--maxmemory", "1gb", "--maxmemory-policy", "noeviction",
+                         "--protected-mode", "no"]
+            else:
+                for setting in ("REDDB_AUTH=false", "REDDB_REQUIRE_AUTH=false", "REDDB_VAULT=false",
+                                "REDDB_WIRE_BIND_ADDR=", "REDDB_GRPC_BIND_ADDR=", "REDDB_BOOTSTRAP_PRESET=",
+                                "REDDB_MEMORY_BUDGET=1073741824", "REDDB_RUNTIME_RESULT_CACHE_ENABLED=false",
+                                "REDDB_DURABILITY=sync", "REDDB_DURABILITY_MODE=sync"):
+                    args += ["-e", setting]
+                args += ["-v", "/data/red", "--entrypoint", "/probe/" + variant, REDDB,
+                         "server", "--http", "--http-bind", "0.0.0.0:5000", "--path", "/data/red/bench.rdb",
+                         "--workers", "4", "--http-max-handlers", "64", "--no-auth"]
+            server_id = docker(*args)
+            try:
+                def ready():
+                    for _ in range(100):
+                        if docker("inspect", "-f", "{{.State.Running}}", server_id) != "true":
+                            raise RuntimeError(label + ": server exited before readiness")
+                        check = (["exec", server_id, "redis-cli", "ping"] if redis else
+                                 ["exec", client, "node", "-e", "fetch('http://db:5000/health').then(r=>console.log(r.status)).catch(()=>{})"])
+                        if docker(*check) == ("PONG" if redis else "200"):
+                            return
+                        time.sleep(.25)
+                    raise RuntimeError(label + ": startup timeout")
 
-                    def kill():
-                        if redis:
-                            run("docker", "kill", "--signal=KILL", container, stdout=log)
-                            code = run("docker", "inspect", "-f", "{{.State.ExitCode}}",
-                                       container, capture_output=True).stdout.strip()
-                            assert code == "137"
-                        else:
-                            proc.kill()
-                            assert proc.wait(30) == -signal.SIGKILL
+                def kill():
+                    docker("kill", "--signal=KILL", server_id)
+                    assert docker("inspect", "-f", "{{.State.ExitCode}}", server_id) == "137"
 
-                    def result(args, env):
-                        return json.loads(run(*node, *args, cwd=work, env=env,
-                                              stdout=subprocess.PIPE, timeout=3600).stdout)
-
-                    try:
-                        start()
-                        if crash:
-                            ledger = str(data / "flight.json")
-                            with subprocess.Popen([*node, "counter-crash.mjs", "write", url, ledger],
-                                                  cwd=work, env=client, stdout=subprocess.PIPE,
-                                                  text=True) as writer:
-                                assert writer.stdout.readline().strip() == "READY"
-                                kill()
-                                assert writer.wait(120) == 0
-                            start()
-                            row = {"inFlight": result(["counter-crash.mjs", "read", url, ledger], client)}
-                        else:
-                            ledger = data / "ledger.json"
-                            profile = data / "sync.json"
-                            client.update(KV_BENCH_RECOVERY_LEDGER=str(ledger))
-                            sample = ["rate-limit.mjs", engine, url]
-                            counts = [str(tokens), "46000", "1"]
-                            row = result(sample + ["replay"] + counts, dict(client,
-                                KV_BENCH_PROFILE=str(profile), KV_BENCH_SYNC_ONLY="1",
-                                KV_BENCH_OBSERVE_503="1"))
-                            kill()
-                            start()
-                            row["recovery"] = result(sample + ["recover"] + counts, client)
-                            row["physicalSyncs"] = json.loads(profile.read_text())
-                            row["recoveredCount"] = sum(entry["stored"] or 0 for entry in json.loads(ledger.read_text()))
-                            assert row["recovery"]["acknowledged"] + row["errors"] == row["ops"]
-                            assert row["physicalSyncs"]["failed"] == 0
-                            if row["errors"] == 0:
-                                assert row["allowed"] == 100 * tokens
-                            if (data / "sync.json.unavailable.json").exists():
-                                shutil.copy(data / "sync.json.unavailable.json", output / (label + "-errors.json"))
-                        row.update(variant=variant, serverCpus=server_cpus, clientCpus=client_cpus)
-                        with (output / "results.jsonl").open("a") as f:
-                            print(json.dumps(row, separators=(",", ":")), file=f)
-                        print(label, json.dumps(row), flush=True)
-                    finally:
-                        if proc and proc.poll() is None:
-                            proc.kill()
-                            proc.wait()
-                        if created:
-                            run("docker", "rm", "-f", "-v", container, stdout=log)
+                ready()
+                url = "redis://db:6379" if redis else "http://db:5000"
+                if redis:
+                    for key, value in (("appendonly", "yes"), ("appendfsync", "always")):
+                        assert docker("exec", server_id, "redis-cli", "--raw", "CONFIG", "GET", key).splitlines() == [key, value]
+                if crash:
+                    cmd = ["exec", client, "node", "counter-crash.mjs"]
+                    with subprocess.Popen(["docker", *cmd, "write", url, "/bench/flight.json"],
+                                          stdout=subprocess.PIPE, text=True) as writer:
+                        assert writer.stdout.readline().strip() == "READY"
+                        kill()
+                        assert writer.wait(120) == 0
+                    docker("start", server_id)
+                    ready()
+                    row = {"inFlight": json.loads(docker(*cmd, "read", url, "/bench/flight.json"))}
+                else:
+                    dest = "/bench/" + label
+                    client_env = ["-e", f"KV_BENCH_WORKERS={workers}", "-e", "KV_BENCH_RECOVERY_LEDGER=" + dest + ".ledger"]
+                    driver = [client, "node", "rate-limit.mjs", "redis" if redis else "reddb", url]
+                    counts = [str(tokens), str(ops), "1"]
+                    row = json.loads(docker("exec", *client_env, "-e", "KV_BENCH_PROFILE=" + dest + ".sync",
+                            "-e", "KV_BENCH_SYNC_ONLY=1", "-e", "KV_BENCH_SYNC_COUNTER=/probe/count",
+                            "-e", "KV_BENCH_OBSERVE_503=1", *driver, "replay", *counts))
+                    kill()
+                    docker("start", server_id)
+                    ready()
+                    row["recovery"] = json.loads(docker("exec", *client_env, *driver, "recover", *counts))
+                    row["physicalSyncs"] = json.loads(docker("exec", client, "cat", dest + ".sync"))
+                    ledger = json.loads(docker("exec", client, "cat", dest + ".ledger"))
+                    row["recoveredCount"] = sum(entry["stored"] or 0 for entry in ledger)
+                    assert row["recovery"]["acknowledged"] + row["errors"] == ops
+                    assert row["physicalSyncs"]["failed"] == 0
+                    if row["errors"]:
+                        docker("cp", client + ":" + dest + ".sync.unavailable.json", str(output / (label + "-errors.json")))
+                    else:
+                        assert row["allowed"] == min(ops, 100 * tokens)
+                row.update(variant=variant)
+                with (output / "results.jsonl").open("a") as f:
+                    print(json.dumps(row, separators=(",", ":")), file=f)
+                print("Completed", label, json.dumps(row), flush=True)
+            finally:
+                with (output / (label + ".log")).open("w") as f:
+                    subprocess.run(["docker", "logs", "--tail", "100", server_id], stdout=f, stderr=subprocess.STDOUT)
+                docker("rm", "-fv", server_id)
 
         for workers in (1, 32):
             for tokens in (1, 256):
                 order = ("baseline", "redis", "candidate") if tokens == 1 else ("candidate", "redis", "baseline")
                 for variant in order:
                     cell(variant, workers, tokens)
-        for variant in binaries:
+        for variant in ("baseline", "candidate"):
             cell(variant, 32, 1, crash=True)
 
 
 if __name__ == "__main__":
-    main(*(Path(arg) for arg in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    for argument in ("baseline", "candidate", "output"):
+        parser.add_argument(argument, type=Path)
+    parser.add_argument("--ops", type=int, default=46000)
+    args = parser.parse_args()
+    run_matrix(args.baseline, args.candidate, args.output, args.ops)
