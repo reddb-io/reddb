@@ -313,6 +313,7 @@ impl RedDBServer {
             if path_parts.len() > 4 || !path_parts.iter().all(|s| valid_segment(s)) {
                 return Err(bad());
             }
+            let _live_policies = crate::runtime::execution_context::UncachedResults::enter();
             let name = path_parts[0];
             let catalog = self.rest_publications.snapshot(&self.runtime)?;
             let spec = catalog.get(name).ok_or_else(missing)?;

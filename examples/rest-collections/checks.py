@@ -41,7 +41,8 @@ def check_rate_limit(origin, sessions, db, admin):
     assert send(writer, "POST", body={"form_id": "site", "email": "blocked@example.test"})[0] == 429
     assert send(worker) == send(worker) == (403, 0)
     assert send(worker, "POST", "crm/deliveries")[0] == 429
-    query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 3")
+    # Rejected attempts also increment the fixed-window counter.
+    query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 4")
     assert send(writer) == (403, 0)
     query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 0")
     assert send(reader) == (503, 0)
@@ -212,6 +213,7 @@ def check(origin, sessions, db, admin):
     call(writer, "POST", "leads", 422, {"form_id":"site"})
     call(sales, "PATCH", "leads/L42", 400, {"status":"invalid"})
     call(writer, "POST", "leads", 400, {"form_id":"site", "email":"invalid"})
+    call(writer, "POST", "leads", 400, {"form_id":"site", "email":None})
     assert call(writer, "POST", "leads", 201, {"form_id":"site", "email":"test@example.test"}) is None
     assert raw(writer, "POST", "leads", 409, b'{"form_id":"site","email":"test@example.test"}') == {
         "ok": False, "error": "Resource conflicts with a uniqueness constraint"}

@@ -109,7 +109,7 @@ def seed(db, admin, check=False):
     sql("SET CONFIG rest.rate_limit.window_seconds = 60")
     definitions = {
         "forms": "id TEXT PRIMARY KEY, name TEXT, org TEXT",
-        "leads": "id TEXT PRIMARY KEY, form_id TEXT, email EMAIL, status TEXT DEFAULT='new' CHECK (status IN ('new','contacted')), org TEXT",
+        "leads": "id TEXT PRIMARY KEY, form_id TEXT NOT NULL, email EMAIL NOT NULL, status TEXT DEFAULT='new' CHECK (status IN ('new','contacted')), org TEXT",
         "tags": "id TEXT PRIMARY KEY, label TEXT, org TEXT",
         "lead_tags": "lead_id TEXT NOT NULL, tag_id TEXT NOT NULL, org TEXT, UNIQUE (org, lead_id, tag_id)",
     }
@@ -144,7 +144,7 @@ def seed(db, admin, check=False):
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','partner','acme')")
     if check:
         sql("INSERT INTO forms (id,name,org) VALUES ('empty','Empty','acme')")
-        sql("INSERT INTO leads (id,form_id,org) VALUES ('Lhidden','retired','orbit')")
+        sql("INSERT INTO leads (id,form_id,email,org) VALUES ('Lhidden','retired','old@example.test','orbit')")
         labels = [f"Z{i:02d}" for i in range(27)]
         sql("INSERT INTO tags (id,label,org) VALUES " +
             ",".join(f"('{label}','Example','orbit')" for label in labels))

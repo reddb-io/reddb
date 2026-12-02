@@ -11,6 +11,8 @@ use crate::storage::RedDB;
 use reddb_types::Value;
 
 thread_local! {
+    static BYPASS_RESULT_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
     /// Current connection id for the executing statement. Set by the
     /// per-connection wrapper (stdio/gRPC handlers) before dispatching
     /// into `execute_query`; falls back to `0` for embedded callers.
@@ -105,6 +107,26 @@ pub fn clear_current_connection_id() {
 /// `0` when no wrapper installed one — auto-commit path.
 pub fn current_connection_id() -> u64 {
     CURRENT_CONN_ID.with(|c| c.get())
+}
+
+/// Result cache keys include the identity but not time-dependent policy decisions
+/// or policy revisions. This scope forces live authorization on nested statements.
+pub(crate) struct UncachedResults(bool);
+
+impl UncachedResults {
+    pub(crate) fn enter() -> Self {
+        Self(BYPASS_RESULT_CACHE.replace(true))
+    }
+
+    pub(super) fn active() -> bool {
+        BYPASS_RESULT_CACHE.get()
+    }
+}
+
+impl Drop for UncachedResults {
+    fn drop(&mut self) {
+        BYPASS_RESULT_CACHE.set(self.0);
+    }
 }
 
 /// Install the authenticated identity for the current thread (Phase 2.5.2

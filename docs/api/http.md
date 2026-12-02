@@ -6,6 +6,17 @@ RedDB exposes a comprehensive HTTP/REST API. Start the HTTP server with:
 red server --http --path ./data/reddb.rdb --bind 0.0.0.0:5000
 ```
 
+## Published collection resources
+
+Enable the native collection routes per database and publish the application key and fields of an existing collection.
+
+```sql
+SET CONFIG rest.resources = '{"projects":{"key":"slug","fields":["slug","title"]}}';
+SET CONFIG rest.enabled = true;
+```
+
+Send a RedDB session or API key as a bearer to `GET /rest/v1/projects?limit=25` or `GET /rest/v1/projects/my-project`. A credential with role `read` and a select policy can read its visible rows. Published writes also require write capability and the corresponding collection policy. Relationships apply engine policies at each hop. The [collections playground](../../examples/rest-collections/README.md) documents publication, pagination, rate limits, mutations and queue operations.
+
 ## Concurrency Model
 
 The HTTP server spawns one OS thread per accepted TCP connection. Requests are handled concurrently without blocking each other. No configuration is required -- the server detects available CPU cores at startup and automatically skips thread parallelism on single-core machines where the overhead would exceed the gains.
