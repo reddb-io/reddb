@@ -959,6 +959,7 @@ struct RmwLockTable {
 
 struct RmwRowLock {
     mutex: Arc<parking_lot::Mutex<()>>,
+    counter_waiters: std::sync::OnceLock<Box<kv_counter_queue::Waiters>>,
     shard: std::sync::Weak<RmwLockShard>,
     key: String,
 }
@@ -1029,6 +1030,7 @@ impl RmwLockTable {
         }
         let lock = Arc::new(RmwRowLock {
             mutex: Arc::new(parking_lot::Mutex::new(())),
+            counter_waiters: Default::default(),
             shard: Arc::downgrade(&self.shards[shard_idx]),
             key: map_key.clone(),
         });
@@ -1727,6 +1729,7 @@ mod index_intersection_memory;
 pub mod integrity_tombstone;
 mod join_filter;
 mod keyed_spine;
+mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
 pub(crate) mod kv_write;
