@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.46.1
+
+### Patch Changes
+
+- [#3105](https://github.com/reddb-io/reddb/pull/3105) [`dc40035`](https://github.com/reddb-io/reddb/commit/dc40035fc9e8ace53249c8ecf42340368c7ff7e1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Share a durable WAL write among concurrent increments on the same ordinary KV key with the same expiry. Each caller still receives its own counter value.
+
+- [#3104](https://github.com/reddb-io/reddb/pull/3104) [`c6c1ff4`](https://github.com/reddb-io/reddb/commit/c6c1ff41850e255bc1a1f11b831870aa0ca767fb) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Validate SQL literals for native columns and preserve their declared value type during writes. UUID, MACADDR, IPADDR, reference and DECIMAL_TEXT columns now use their native representation. Malformed literals return a conversion error.
+
+  Before upgrading a database that stored textual literals in affected columns, recreate the affected tables and their indexes in a fresh database and reload their values through the new writer. Existing rows and index keys are not rewritten on open. Mixing legacy text and native keys can invalidate uniqueness checks.
+
 ## 1.46.0
 
 ### Patch Changes
