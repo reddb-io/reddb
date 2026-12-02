@@ -1,0 +1,224 @@
+"""Loopback REST prototype. All data operations use the caller's RedDB session."""
+import json
+import re
+import uuid
+from http.server import BaseHTTPRequestHandler
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qsl, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
+
+
+# All SQL identifiers come from this demo contract.
+FIELDS = {
+    "forms": ("id", "name"),
+    "leads": ("id", "form_id", "email", "status"),
+    "tags": ("id", "label"),
+    "notes": ("lead_id", "title"),
+    "settings": ("key", "value"),
+}
+KEYS = {"forms": "id", "leads": "id", "tags": "id", "settings": "key"}
+# (source, route): target, local column, target column, to-one.
+RELATIONS = {
+    ("forms", "leads"): ("leads", "id", "form_id", False),
+    ("leads", "form"): ("forms", "form_id", "id", True),
+    ("leads", "notes"): ("notes", "id", "lead_id", False),
+}
+BRIDGES = {("leads", "tags"): ("lead_id", "tag_id"),
+           ("tags", "leads"): ("tag_id", "lead_id")}
+PAGE = 25
+LOCAL_HTTP = build_opener(ProxyHandler({}))
+
+
+class Problem(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def request(origin, method, path, body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None if body is None else json.dumps(body).encode()
+    req = Request(origin + path, data=data, headers=headers, method=method)
+    try:
+        with LOCAL_HTTP.open(req, timeout=20) as res:
+            raw = res.read()
+            return res.status, json.loads(raw) if raw else None
+    except HTTPError as err:
+        try:
+            detail = json.load(err).get("error", err.reason)
+        except (ValueError, AttributeError):
+            detail = err.reason
+        raise Problem(err.code, detail) from err
+
+
+def query(origin, token, sql, *params):
+    _, reply = request(origin, "POST", "/query", {"query": sql, "params": params}, token)
+    return [r["values"] for r in reply["result"]["records"]]
+
+
+def select(origin, token, name, columns, conditions, values, order, limit):
+    sql = f"SELECT {', '.join(columns)} FROM {name}"
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
+    return query(origin, token, sql + f" ORDER BY {order} LIMIT {limit}", *values)
+
+
+def one(rows):
+    if not rows:
+        raise Problem(404, "Item unavailable")
+    return rows[0]
+
+
+def dispatch(db, token, method, parts, filters, body, form_owners):
+    resource = parts[0]
+    def run(sql, *params):
+        return query(db, token, sql, *params)
+
+    # Queue READ reserves a delivery. GET and relationship traversal cannot consume one.
+    if resource == "crm":
+        if method != "POST" or filters:
+            raise Problem(405, "Use POST for a queue operation")
+        org = one(run("SELECT CURRENT_TENANT() AS org"))["org"]
+        if org not in ("acme", "orbit"):
+            raise Problem(403, "Tenant queue unavailable")
+        queue = org + "__crm"
+        if parts == ["crm", "deliveries"] and not body:
+            return 200, run(f"QUEUE READ {queue} GROUP workers CONSUMER demo COUNT 1")
+        if len(parts) == 4 and parts[1] == "deliveries" and parts[3] == "ack" and not body:
+            if not re.fullmatch(r"[0-9]{1,20}", parts[2]):
+                raise Problem(400, "Invalid message identifier")
+            # The queue grammar takes a quoted numeric message id, not a SQL bind.
+            return 200, run(f"QUEUE ACK {queue} GROUP workers '{parts[2]}'")
+        raise Problem(404, "Unknown queue operation")
+
+    if resource not in FIELDS:
+        raise Problem(404, "Unknown resource")
+    if method == "POST" and parts == ["leads"] and not filters:
+        if set(body) != {"form_id", "email"} or not all(isinstance(v, str) for v in body.values()):
+            raise Problem(422, "Expected form_id and email")
+        # The parent fixtures are immutable during this process. The tenant is
+        # resolved by RedDB from the same authenticated token used for the insert.
+        tenant = one(run("SELECT CURRENT_TENANT() AS org"))["org"]
+        if form_owners.get(body["form_id"]) != tenant or tenant is None:
+            raise Problem(403, "forbidden")
+        run("INSERT INTO leads (id, form_id, email, status) VALUES ($1,$2,$3,$4)",
+            str(uuid.uuid4()), body["form_id"], body["email"], "new")
+        return 201, None
+    if method in ("PATCH", "DELETE") and resource == "leads" and len(parts) == 2 and not filters:
+        if method == "PATCH" and set(body) == {"status"} and body["status"] in ("new", "contacted"):
+            rows = run("UPDATE leads SET status=$1 WHERE id=$2 RETURNING id",
+                       body["status"], parts[1])
+        elif method == "DELETE" and not body:
+            # RedDB 1.45 does not bind a parameter in DELETE ... RETURNING.
+            # Only the demo's ASCII public key alphabet may enter this literal.
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", parts[1]):
+                raise Problem(400, "Invalid application key")
+            rows = run(f"DELETE FROM leads WHERE id='{parts[1]}' RETURNING id")
+        else:
+            raise Problem(422, "Invalid mutation")
+        one(rows)
+        return 204, None
+    if method != "GET":
+        raise Problem(405, "Unsupported operation")
+
+    if len(parts) == 3:
+        pair = resource, parts[2]
+        if pair not in RELATIONS and pair not in BRIDGES and pair != ("forms", "visits"):
+            raise Problem(404, "Unknown relationship")
+        parent = one(select(db, token, resource, FIELDS[resource], ["id=$1"], [parts[1]], "id", 1))
+        if pair == ("forms", "visits"):
+            bounds = dict(filters)
+            if len(filters) != 2 or set(bounds) != {"from_ns", "until_ns"}:
+                raise Problem(400, "Provide from_ns and until_ns")
+            start, stop = int(bounds["from_ns"]), int(bounds["until_ns"])
+            if not (0 <= start < stop < 2**63 and stop - start <= 86400 * 10**9):
+                raise Problem(422, "Time window must be positive and at most one day")
+            rows = select(db, token, "visits", ["metric", "timestamp_ns", "value"],
+                          ["metric=$1", "timestamp_ns >= $2", "timestamp_ns < $3"],
+                          [parent["id"], start, stop], "timestamp_ns", PAGE + 1)
+            if len(rows) > PAGE:
+                raise Problem(422, "Narrow the time window")
+            return 200, rows
+        if pair in BRIDGES:
+            local, foreign = BRIDGES[pair]
+            links = select(db, token, "lead_tags", [foreign], [local + "=$1"],
+                           [parent["id"]], foreign, PAGE + 1)
+            if len(links) > PAGE:
+                raise Problem(422, "Demo association limit exceeded")
+            resource = parts[2]
+            values = [link[foreign] for link in links]
+            # An empty bridge still checks authorization on the destination.
+            conditions = ["(" + " OR ".join(f"id=${i+1}" for i in range(len(values))) + ")"
+                          if values else "id IS NULL"]
+            single = False
+        else:
+            resource, local, foreign, single = RELATIONS[pair]
+            conditions, values = [foreign + "=$1"], [parent[local]]
+    elif len(parts) == 2 and resource in KEYS:
+        conditions, values, single = [KEYS[resource] + "=$1"], [parts[1]], True
+    elif len(parts) == 1:
+        conditions, values, single = [], [], False
+    else:
+        raise Problem(404, "No item key for this resource")
+
+    for key, value in filters:
+        if single or key not in FIELDS[resource] or not value.startswith("eq."):
+            raise Problem(400, "Expected an equality filter on a published field")
+        values.append(value[3:])
+        conditions.append(f"{key}=${len(values)}")
+    rows = select(db, token, resource, FIELDS[resource], conditions, values,
+                  KEYS.get(resource, "title"), 1 if single else PAGE + 1)
+    if len(rows) > PAGE:
+        raise Problem(422, "Demo page limit exceeded. Narrow the filter.")
+    return 200, one(rows) if single else rows
+
+
+class Handler(BaseHTTPRequestHandler):
+    def handle_request(self):
+        try:
+            address = urlsplit(self.path)
+            if address.path == "/" and self.command == "GET":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.end_headers()
+                self.wfile.write(self.server.page)
+                return
+            if len(self.path) > 2048 or not address.path.startswith("/rest/v1/"):
+                raise Problem(404, "Unknown route")
+            parts = address.path[len("/rest/v1/"):].split("/")
+            if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,100}", part) for part in parts):
+                raise Problem(400, "Invalid path segment")
+            auth = self.headers.get("Authorization", "")
+            if not auth.startswith("Bearer ") or not auth[7:]:
+                raise Problem(401, "Session required")
+            size = int(self.headers.get("Content-Length", "0"))
+            if size < 0 or size > 8192:
+                raise Problem(413, "Body too large")
+            body = json.loads(self.rfile.read(size)) if size else {}
+            if not isinstance(body, dict):
+                raise Problem(400, "Expected a JSON object")
+            filters = (parse_qsl(address.query, keep_blank_values=True, strict_parsing=True,
+                                 max_num_fields=8) if address.query else [])
+            status, result = dispatch(self.server.db, auth[7:], self.command, parts,
+                                      filters, body, self.server.form_owners)
+        except Problem as err:
+            status, result = err.status, {"error": str(err)}
+        except ValueError:
+            status, result = 400, {"error": "Invalid request"}
+        except (URLError, TimeoutError):
+            status, result = 503, {"error": "RedDB unavailable"}
+        raw = b"" if result is None else json.dumps(result, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    do_GET = do_POST = do_PATCH = do_DELETE = handle_request
+
+    def log_message(self, *args):
+        pass
