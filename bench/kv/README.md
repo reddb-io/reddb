@@ -1,5 +1,8 @@
 # KV benchmark suite
 
+For signed counters, see the [INCR and DECR comparison](../../docs/perf/kv-counter-rmw-2026-12-01.md)
+and its [native Rust benchmark](../../examples/kv_counter_bench.rs).
+
 For durable KV pipelines and complete queue cycles against Redis, RabbitMQ and
 Kafka, see [BATCHING.md](BATCHING.md). That matrix includes process-crash checks.
 
