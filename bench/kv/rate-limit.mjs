@@ -70,7 +70,7 @@ async function load(store) {
     }
   }))
   let next = 0
-  phases?.start()
+  phases?.start(latencyMs)
   const start = performance.now()
   await Promise.all(Array.from({ length: workers }, async (_, lane) => {
     while (next < ops) {
@@ -82,6 +82,12 @@ async function load(store) {
       const key = windowKey(token, requestTime)
       const n = phases ? await phases.measure(i, () => store.incr(lane, key, ttl))
         : await store.incr(lane, key, ttl)
+      // The diagnostic observer records HTTP 503 separately. Its write
+      // outcome is unknown and the client never retries the increment.
+      if (phases && n === null) {
+        latencyMs[i] = performance.now() - begin
+        continue
+      }
       allowed[i] = Number(n <= limit)
       latencyMs[i] = performance.now() - begin
       assert.ok(Number.isSafeInteger(n) && n > 0 && n <= ops)
@@ -96,36 +102,52 @@ async function load(store) {
     const minute = Math.floor(requestTimes[i] / 60_000)
     if (!windows.has(minute)) windows.set(minute, new Map())
     const groups = windows.get(minute)
-    if (!groups.has(token)) groups.set(token, { values: [], admitted: 0, lastStart: 0 })
+    if (!groups.has(token)) groups.set(token, { values: [], admitted: 0, errors: 0, lastStart: 0 })
     const group = groups.get(token)
-    group.values.push(counts[i])
+    if (counts[i] > 0) group.values.push(counts[i])
+    else group.errors++
     group.admitted += allowed[i]
     group.lastStart = Math.max(group.lastStart, requestTimes[i])
   }
   const perMinute = []
   let verifiedStored = 0
   for (const [minute, groups] of windows) {
-    let attempts = 0, admissions = 0, maxAdmitted = 0
+    let attempts = 0, admissions = 0, maxAdmitted = 0, errors = 0
     for (const [token, group] of groups) {
       group.values.sort((a, b) => a - b)
-      for (let i = 0; i < group.values.length; i++) assert.equal(group.values[i], i + 1)
-      assert.equal(group.admitted, Math.min(limit, group.values.length))
+      const total = group.values.length + group.errors
+      if (group.errors === 0) {
+        for (let i = 0; i < group.values.length; i++) assert.equal(group.values[i], i + 1)
+        assert.equal(group.admitted, Math.min(limit, total))
+      } else {
+        // A timed-out mutation might commit. Each gap must be explainable by
+        // an unconfirmed call and every confirmed count must be unique.
+        assert.equal(new Set(group.values).size, group.values.length)
+        assert.ok((group.values.at(-1) ?? 0) <= total)
+        assert.ok(group.admitted <= Math.min(limit, total))
+        assert.ok(group.admitted >= Math.min(limit, total) - group.errors)
+      }
       // Counters in older real windows may already have expired before readback.
       if (mode === 'replay' || Date.now() - group.lastStart < ttl - 2000) {
-        assert.equal(await store.get(windowKey(token, minute * 60_000)), group.values.length)
+        const stored = await store.get(windowKey(token, minute * 60_000))
+        if (!group.errors) assert.equal(stored, total)
+        else assert.ok((stored ?? 0) >= (group.values.at(-1) ?? 0) && (stored ?? 0) <= total)
         verifiedStored++
       }
-      attempts += group.values.length
+      attempts += total
+      errors += group.errors
       admissions += group.admitted
       maxAdmitted = Math.max(maxAdmitted, group.admitted)
     }
-    perMinute.push({ minute, tokens: groups.size, attempts, allowed: admissions, maxAdmitted })
+    perMinute.push({ minute, tokens: groups.size, attempts, allowed: admissions, maxAdmitted,
+      ...(errors ? { errors } : {}) })
   }
   latencyMs.sort()
   const admissions = perMinute.reduce((sum, row) => sum + row.allowed, 0)
+  const errors = perMinute.reduce((sum, row) => sum + (row.errors ?? 0), 0)
   return { engine, mode, round, tokens, workers, ops, elapsedMs, opsPerSec: ops * 1000 / elapsedMs,
-    p99Ms: latencyMs[Math.ceil(0.99 * ops) - 1], allowed: admissions, blocked: ops - admissions,
-    errors: 0, verifiedStored, perMinute }
+    p99Ms: latencyMs[Math.ceil(0.99 * ops) - 1], allowed: admissions, blocked: ops - admissions - errors,
+    errors, verifiedStored, perMinute }
 }
 
 async function checkClock(store) {
