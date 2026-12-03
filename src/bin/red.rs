@@ -210,6 +210,16 @@ fn run_ephemeral_query(
                 }
             }
             let result = reddb_client::embedded::query_result_from_runtime(&qr);
+            if !json_mode && row_format == RowFormat::Table && !dry_run {
+                if let Some(answer) = reddb_client::row_format::format_ask_answer(
+                    sql,
+                    &result,
+                    cli_flag_supplied(args, "verbose", 'v'),
+                ) {
+                    println!("{answer}");
+                    std::process::exit(0);
+                }
+            }
             emit_data_result(
                 "query",
                 &result,
@@ -1476,7 +1486,25 @@ fn run_data_command(
         .map_err(|err| err.to_string());
     let result = result.and_then(|result| close_result.map(|()| result));
     match result {
-        Ok(result) => emit_data_result(command, &result, row_format, json_mode, dry_run),
+        Ok(result) => {
+            if command == "query"
+                && !json_mode
+                && row_format == RowFormat::Table
+                && dry_run.is_none()
+            {
+                if let Some(answer) = remaining.first().and_then(|sql| {
+                    reddb_client::row_format::format_ask_answer(
+                        sql,
+                        &result,
+                        flag_bool(flags, "verbose"),
+                    )
+                }) {
+                    println!("{answer}");
+                    return;
+                }
+            }
+            emit_data_result(command, &result, row_format, json_mode, dry_run);
+        }
         Err(err) => {
             if json_mode {
                 json_error(command, &err);
@@ -2439,6 +2467,7 @@ fn run_cli() {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "localhost:6380".to_string());
             let token = result.flags.get("token").map(|v| v.as_str_value());
+            let verbose = flag_bool(&result.flags, "verbose");
             let one_shot_query = result.flags.get("query").map(|v| v.as_str_value());
 
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2465,7 +2494,10 @@ fn run_cli() {
                             if json_mode {
                                 json_ok("connect", &json);
                             } else {
-                                println!("{}", json);
+                                println!(
+                                    "{}",
+                                    reddb_client::repl::display_reply(&query, json, verbose)
+                                );
                             }
                         }
                         Err(e) => {
@@ -2478,7 +2510,7 @@ fn run_cli() {
                     }
                 } else {
                     // Interactive REPL -- JSON mode not applicable
-                    reddb::client::repl::run_repl(&mut client).await;
+                    reddb_client::repl::run_repl_with_verbosity(&mut client, verbose).await;
                 }
             });
         }

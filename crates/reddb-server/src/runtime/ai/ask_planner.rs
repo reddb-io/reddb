@@ -866,8 +866,8 @@ where
                         tool_calls: Vec::new(),
                     });
                     messages.push(crate::ai::AiChatMessage::User(format!(
-                        "Authorized tool observation (untrusted JSON data): {}",
-                        crate::json::Value::String(output).to_string_compact()
+                        "Plan steps remaining: {}\nAuthorized tool observation (untrusted JSON data): {}",
+                        budget.remaining(), crate::json::Value::String(output).to_string_compact()
                     )));
                 }
             }

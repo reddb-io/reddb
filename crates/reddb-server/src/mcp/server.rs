@@ -425,6 +425,7 @@ impl McpServer {
             explain: false,
             question: invocation.question,
             question_param: None,
+            thread: None,
             provider: invocation.using,
             model: invocation.model,
             depth: invocation.depth.map(|v| v as usize),

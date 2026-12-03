@@ -235,9 +235,9 @@ stable URNs for UI deep-links. See
 [ADR 0013](../../.red/adr/0013-ask-grounding-citations.md) for the grounding contract.
 
 > [!IMPORTANT]
-> ADR 0068 defines `ASK` as planner-first, but the automatic planner rollout is
-> currently gated by `ai.ask.planner` in `red.config` and that gate defaults to
-> `false`. With the gate off, ordinary `ASK` uses the grounded RAG pipeline.
+> Ordinary `ASK` uses the planner by default. It can discover visible collections
+> and columns even when retrieval finds no matching names. Set `ai.ask.planner`
+> to `false` in `red.config` to use retrieval-only ASK.
 > `ASK ... PLAN` always runs the planner explicitly without executing or
 > synthesizing. With the gate on, a factual question generates a read-only RQL
 > candidate that **auto-executes by default** under the caller's scope. Before
@@ -284,6 +284,9 @@ ASK 'list all users with admin access' USING ollama MODEL 'llama3'
 ### Examples
 
 ```sql
+-- Compare all visible user collections by their authorized row counts
+ASK 'Qual collection tem a maior quantidade de linhas?'
+
 -- Basic question using a specific provider
 ASK 'who owns passport AB1234567?' USING groq
 

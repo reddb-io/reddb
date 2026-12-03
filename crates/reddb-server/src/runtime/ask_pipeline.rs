@@ -1196,11 +1196,12 @@ impl Drop for AskScopeGuard {
             Some(tenant) => crate::runtime::impl_core::set_current_tenant(tenant),
             None => crate::runtime::impl_core::clear_current_tenant(),
         }
-        match (self.prev_principal.take(), self.prev_auth.take()) {
-            (Some(principal), Some((_, role))) => {
-                crate::runtime::impl_core::set_current_auth_principal(principal, role)
+        crate::runtime::impl_core::clear_current_auth_identity();
+        if let Some((user, role)) = self.prev_auth.take() {
+            if let Some(principal) = self.prev_principal.take() {
+                super::execution_context::set_current_auth_principal(principal, role);
             }
-            _ => crate::runtime::impl_core::clear_current_auth_identity(),
+            super::execution_context::set_current_auth_projection(user, role);
         }
     }
 }

@@ -312,7 +312,7 @@ silently re-routes to a different provider.
 |:----|:--------|:------------|
 | `ai.ask.provider` | — | ASK planner provider (wins over the inference pointer) |
 | `ai.ask.model` | inference model | ASK model (wins over the provider models block) |
-| `ai.ask.planner` | `false` | Enable planner-first routing and read-only candidate execution for ordinary ASK queries; `ASK ... PLAN` remains explicit |
+| `ai.ask.planner` | `true` | Enable planner-first routing and read-only candidate execution for ordinary ASK queries; `ASK ... PLAN` remains explicit |
 | `ai.ask.planner_model` | ASK model | Planner model for the ASK planner |
 | `ai.ask.effort` | — | Planner effort hint (e.g. `low`/`medium`/`high`) |
 | `ai.ask.max_plan_steps` | `3` | Hard cap shared by ASK metadata-tool calls and the terminal read-only query |

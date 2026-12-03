@@ -492,8 +492,14 @@ pub(crate) fn ask_answer_tokens_from_unified_result(result: &UnifiedResult) -> O
 }
 
 pub(super) fn ask_json(records: &[UnifiedRecord]) -> Option<JsonValue> {
-    ask_result_from_records(records)
-        .map(|ask| crate::runtime::ai::ask_response_envelope::build(&ask))
+    let ask = ask_result_from_records(records)?;
+    let mut envelope = crate::runtime::ai::ask_response_envelope::build(&ask);
+    if let (JsonValue::Object(fields), Some(token)) =
+        (&mut envelope, text_field(&records[0], "continuation"))
+    {
+        fields.insert("continuation".into(), JsonValue::String(token));
+    }
+    Some(envelope)
 }
 
 fn empty_ask_json() -> JsonValue {

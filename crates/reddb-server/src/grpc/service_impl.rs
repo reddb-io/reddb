@@ -212,6 +212,7 @@ fn ask_query_from_request(
         explain: false,
         question: request.question,
         question_param: None,
+        thread: None,
         provider: request.provider,
         model: request.model,
         depth: request.depth.map(|v| v as usize),

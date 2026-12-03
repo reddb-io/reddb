@@ -25,6 +25,7 @@ use std::io::{BufRead, Write};
 pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
     let mut content_length: Option<usize> = None;
     let mut header = String::new();
+    let mut first_line = true;
 
     loop {
         header.clear();
@@ -36,6 +37,14 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
         }
 
         let trimmed = header.trim_end_matches(['\n', '\r']);
+        // Consume the optional separator when the next request starts.
+        // Peeking past a complete body blocks a client waiting for its reply.
+        if first_line {
+            first_line = false;
+            if trimmed.is_empty() {
+                continue;
+            }
+        }
         if trimmed.is_empty() {
             break;
         }
@@ -55,20 +64,6 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
     reader
         .read_exact(&mut buffer)
         .map_err(|e| format!("failed to read payload: {}", e))?;
-
-    // Consume optional trailing newline between messages.
-    if let Ok(buf) = reader.fill_buf() {
-        let to_consume = if buf.starts_with(b"\r\n") {
-            Some(2)
-        } else if buf.starts_with(b"\n") {
-            Some(1)
-        } else {
-            None
-        };
-        if let Some(count) = to_consume {
-            reader.consume(count);
-        }
-    }
 
     String::from_utf8(buffer)
         .map(Some)
@@ -280,6 +275,22 @@ mod tests {
         let mut reader = std::io::BufReader::new(msg.as_bytes());
         assert_eq!(read_payload(&mut reader).unwrap(), Some(first.to_string()));
         assert_eq!(read_payload(&mut reader).unwrap(), Some(second.to_string()));
+    }
+
+    #[test]
+    fn complete_frame_returns_before_client_sends_another_byte() {
+        use std::io::{BufReader, Read};
+
+        struct AwaitingReply;
+        impl Read for AwaitingReply {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("client is waiting for the response")
+            }
+        }
+
+        let request = b"Content-Length: 2\r\n\r\n{}";
+        let mut stream = BufReader::new(request.as_slice().chain(AwaitingReply));
+        assert_eq!(read_payload(&mut stream).unwrap().as_deref(), Some("{}"));
     }
 
     #[test]

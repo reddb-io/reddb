@@ -408,6 +408,7 @@ impl RedDBRuntime {
                     None,
                     db.store().result_cache_epoch().unwrap_or(0),
                 )),
+                ask_threads: Default::default(),
                 ask_answer_cache_entries: parking_lot::RwLock::new((
                     HashSet::new(),
                     std::collections::VecDeque::new(),
