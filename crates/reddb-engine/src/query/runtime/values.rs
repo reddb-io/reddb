@@ -34,6 +34,12 @@ pub fn compare_runtime_values(
 }
 
 pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::RowRef(a, id), Value::RowRef(b, other))
+        | (Value::VectorRef(a, id), Value::VectorRef(b, other))
+        | (Value::DocRef(a, id), Value::DocRef(b, other)) => return id == other && a == b,
+        _ => {}
+    }
     if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return ordering == Ordering::Equal;
     }
@@ -342,5 +348,32 @@ pub fn table_column_name(field: &FieldRef) -> Option<&str> {
     match field {
         FieldRef::TableColumn { column, .. } => Some(column.as_str()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_equality_preserves_formatted_comparisons() {
+        for kind in [Value::RowRef, Value::VectorRef, Value::DocRef] {
+            let value = kind("tenant:a#1".into(), u64::MAX);
+            for other in [
+                value.clone(),
+                kind("tenant:a#2".into(), u64::MAX),
+                kind("tenant:a#1".into(), u64::MAX - 1),
+                Value::RowRef("tenant:a#1".into(), u64::MAX),
+                Value::VectorRef("tenant:a#1".into(), u64::MAX),
+                Value::DocRef("tenant:a#1".into(), u64::MAX),
+            ] {
+                let expected = runtime_value_text(&value) == runtime_value_text(&other);
+                assert_eq!(runtime_values_equal(&value, &other), expected);
+                assert_eq!(
+                    compare_runtime_values(&value, &other, CompareOp::Ne, &Some),
+                    !expected
+                );
+            }
+        }
     }
 }

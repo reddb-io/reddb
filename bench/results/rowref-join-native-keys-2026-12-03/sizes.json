@@ -1,0 +1,56 @@
+[
+  {
+    "ids": "large",
+    "writer": "pre_compaction",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "ids": "large",
+    "writer": "filter_only",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "ids": "large",
+    "writer": "native_join",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "ids": "small",
+    "writer": "pre_compaction",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "ids": "small",
+    "writer": "filter_only",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "ids": "small",
+    "writer": "native_join",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "dictionary_leaves": 34
+  }
+]
