@@ -25,7 +25,7 @@ red server [flags]
 | `--role` | `-r` | Replication role: `standalone`, `primary`, `replica` | `standalone` |
 | `--primary-addr` | | Primary gRPC address for replica mode | |
 | `--read-only` | | Open database in read-only mode | `false` |
-| `--no-create-if-missing` | | Fail if database file doesn't exist | `false` |
+| `--no-create-if-missing` / `REDDB_NO_CREATE_IF_MISSING=true` | | Refuse to start (exit `66`, `RED_DATA_MISSING`) unless `--path` already holds a store, even with `--vault` / `--bootstrap-preset`. See [Requiring existing data](/api/cli.md#requiring-existing-data) | `false` |
 | `--auth` / `REDDB_AUTH=true` | | Enable authentication | `false` |
 | `--require-auth` / `REDDB_REQUIRE_AUTH=true` | | Reject anonymous requests; implies auth | `false` |
 | `--vault` / `REDDB_VAULT=true` | | Enable encrypted auth/secret vault | `false` |
