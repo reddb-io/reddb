@@ -75,17 +75,40 @@ impl RedDBRuntime {
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(None);
         };
+        let store = self.inner.db.store();
+        let _publication = store.vault_publication_lock.lock();
         self.flush()?;
         let checkpoint_lsn = self
             .primary_logical_head_lsn()
             .max(self.replication_commit_lsn());
-        let snapshot = self.inner.db.store().to_binary_dump_bytes();
         let backup = reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
+        let path = plan.basebackup_path(&backup);
+        if self.inner.db.replication.is_some() && path.try_exists()? {
+            // Registering another replica changes local metadata without advancing the
+            // logical WAL. Resume from the bytes already published for this frontier.
+            let manifest = reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(&path)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if (
+                manifest.timeline,
+                manifest.start_lsn,
+                manifest.checkpoint_lsn,
+            ) != (backup.timeline, backup.start_lsn, backup.checkpoint_lsn)
+            {
+                return Err(RedDBError::Internal(
+                    "basebackup manifest frontier mismatch".into(),
+                ));
+            }
+            manifest
+                .verify_snapshot_parts(plan.basebackup_dir())
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            return Ok(Some(manifest));
+        }
+        let snapshot = store.to_binary_dump_bytes();
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, &snapshot, chunk_bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         manifest
-            .write_to_path(plan.basebackup_path(&backup))
+            .write_to_path(path)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(Some(manifest))
     }

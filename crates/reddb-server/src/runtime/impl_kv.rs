@@ -1353,13 +1353,7 @@ impl<'a> KvAtomicOps<'a> {
         let mut entries: std::collections::BTreeMap<String, crate::storage::UnifiedEntity> =
             std::collections::BTreeMap::new();
         super::function_budget::try_scan(
-            |visit| {
-                if versioned {
-                    manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
-                } else {
-                    manager.try_for_each_entity(usize::MAX, visit)
-                }
-            },
+            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
             |entity| {
                 let Some(reddb_types::Value::Text(key)) =
                     entity.data.as_row().and_then(|row| row.get_field("key"))
