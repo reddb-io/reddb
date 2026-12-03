@@ -2737,6 +2737,23 @@ impl RedDBRuntime {
             // Cancellation after this point cannot safely abort a prefix.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
             let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, applied_chunk.len());
+            // A retryable conflict must precede the first durable chunk. All
+            // row RMW and topology locks have already been acquired.
+            let multi_chunk_autocommit = applied_chunk.len() > UPDATE_APPLY_CHUNK_SIZE
+                && applied_chunk
+                    .iter()
+                    .any(|item| item.autocommit_update.is_some());
+            let _publication = multi_chunk_autocommit.then(|| store.vault_publication_lock.lock());
+            if multi_chunk_autocommit {
+                let manager = store
+                    .get_collection(&query.table)
+                    .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
+                self.check_autocommit_update_predecessors(
+                    &manager,
+                    self.vcs_writer_epoch(&query.table)?,
+                    &applied_chunk,
+                )?;
+            }
             for chunk in applied_chunk.chunks(UPDATE_APPLY_CHUNK_SIZE) {
                 if compiled_plan.row_touches_unique_columns
                     || compiled_plan
@@ -3246,28 +3263,41 @@ impl RedDBRuntime {
             effective_filter.as_ref(),
             maintenance_limit,
         );
-        let ids_to_delete = {
+        let (ids_to_delete, batch_size) = {
             let _topology_guard = topology_lock.read();
             let ids = scan.find_target_ids()?;
-            if ids.len() > UPDATE_APPLY_CHUNK_SIZE
-                && self.current_xid().is_none()
-                && UnifiedStore::deferred_store_wal_capture_active()
-            {
+            let bulk = ids.len() > UPDATE_APPLY_CHUNK_SIZE && self.current_xid().is_none();
+            let bulk_table = bulk
+                && self
+                    .db()
+                    .collection_contract_arc(&query.table)
+                    .is_some_and(|contract| {
+                        contract.declared_model == crate::catalog::CollectionModel::Table
+                    });
+            // Keep the table's topology and all logical row locks through
+            // conflict checking, WAL and visibility before emitting any CDC.
+            let batch_size = if bulk_table {
+                ids.len()
+            } else {
+                UPDATE_APPLY_CHUNK_SIZE
+            };
+            let ids = if bulk && !bulk_table && UnifiedStore::deferred_store_wal_capture_active() {
                 super::delete_publication::order_target_ids(self, &query.table, ids)?
             } else {
                 ids
-            }
+            };
+            (ids, batch_size)
         };
 
         let needs_delete_events =
             !query.suppress_events && self.collection_has_delete_subscriptions(&query.table);
-        let mut affected: u64 = 0;
         // Final cooperative checkpoint before DELETE begins publishing its
         // prepared target set. A later timeout must not strand a partial
         // statement merely to stop sooner.
         let _durable_publication = super::query_budget::begin_durable_publication()?;
         self.validate_graph_changes(&query.table, &[], &ids_to_delete)?;
-        for chunk in ids_to_delete.chunks(UPDATE_APPLY_CHUNK_SIZE) {
+        let mut affected = 0;
+        for chunk in ids_to_delete.chunks(batch_size) {
             let deleted = self.delete_entities_batch(
                 &query.table,
                 chunk,
@@ -3325,7 +3355,129 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn captured_bulk_delete_keeps_global_row_lock_order_across_chunks() {
+    fn late_writer_conflict_leaves_no_durable_bulk_update_or_delete_prefix() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
+        )
+        .unwrap();
+        runtime
+            .execute_query("CREATE TABLE bulk_conflict (id INTEGER, rev INTEGER)")
+            .unwrap();
+        let rows = super::UPDATE_APPLY_CHUNK_SIZE + 2;
+        for batch in (0..rows).collect::<Vec<_>>().chunks(512) {
+            let values = batch
+                .iter()
+                .map(|id| format!("({id},0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO bulk_conflict (id, rev) VALUES {values}"
+                ))
+                .unwrap();
+        }
+        let mut keys: Vec<_> = runtime
+            .db()
+            .store()
+            .get_collection("bulk_conflict")
+            .unwrap()
+            .query_all(|_| true)
+            .iter()
+            .map(|row| row.logical_id())
+            .collect();
+        keys.sort_by_key(|id| format!("row:{}", id.raw()));
+        let tail = keys[rows - 2].raw();
+        let (start, ready) = mpsc::channel();
+        let (staged, done) = mpsc::channel();
+        let peer = runtime.clone();
+        let writer = std::thread::spawn(move || {
+            ready
+                .recv_timeout(Duration::from_secs(60))
+                .expect("prepared tail row");
+            set_current_connection_id(875_100);
+            peer.execute_query("BEGIN").unwrap();
+            let write = peer
+                .execute_query(&format!(
+                    "UPDATE bulk_conflict SET rev = 7 WHERE rid = {tail}"
+                ))
+                .unwrap();
+            assert_eq!(write.affected_rows, 1);
+            clear_current_connection_id();
+            staged.send(()).unwrap();
+        });
+        let calls = AtomicUsize::new(0);
+        let done = Mutex::new(done);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == "bulk_conflict"
+                    && phase == super::super::index_store::MutationTestPhase::DmlPostImageCandidate
+                    && calls.fetch_add(1, Ordering::Relaxed) == rows - 1
+                {
+                    start.send(()).unwrap();
+                    done.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("writer staged before publication");
+                }
+            })));
+        let update = "UPDATE bulk_conflict SET rev = rev + 1";
+        for sql in [update, "DELETE FROM bulk_conflict"] {
+            let before = runtime.cdc_current_lsn();
+            let error = runtime
+                .execute_query(sql)
+                .expect_err("pending tail row conflicts");
+            assert!(
+                error.to_string().contains("serialization conflict"),
+                "{sql}: {error}"
+            );
+            assert!(
+                runtime
+                    .cdc_poll(before, rows + 1)
+                    .iter()
+                    .all(|event| event.collection != "bulk_conflict"
+                        || event.operation != crate::replication::cdc::ChangeOperation::Delete),
+                "aborted statement emitted a deletion"
+            );
+            let scan = runtime
+                .execute_query("SELECT rev FROM bulk_conflict")
+                .unwrap();
+            assert_eq!(scan.result.records.len(), rows, "{sql}");
+            assert!(
+                scan.result
+                    .records
+                    .iter()
+                    .all(|row| row.get("rev") == Some(&Value::Integer(0))),
+                "{sql} changed a prefix"
+            );
+        }
+        writer.join().unwrap();
+        runtime.index_store_ref().set_mutation_test_hook(None);
+        set_current_connection_id(875_100);
+        runtime.execute_query("ROLLBACK").unwrap();
+        clear_current_connection_id();
+        assert_eq!(
+            runtime.execute_query(update).unwrap().affected_rows,
+            rows as u64
+        );
+        let scan = runtime
+            .execute_query("SELECT rev FROM bulk_conflict")
+            .unwrap();
+        assert_eq!(scan.result.records.len(), rows);
+        assert!(scan
+            .result
+            .records
+            .iter()
+            .all(|row| row.get("rev") == Some(&Value::Integer(1))));
+    }
+
+    #[test]
+    fn captured_bulk_table_delete_locks_all_rows_in_global_order() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -3385,8 +3537,7 @@ mod tests {
                     let runtime = weak_runtime.upgrade().expect("writer still alive");
                     let held =
                         super::super::delete_publication::pending_lock_keys(&runtime, collection);
-                    assert!(!held.is_empty());
-                    assert!(held.len() <= expected.len());
+                    assert_eq!(held.len(), expected.len());
                     let mismatch = held
                         .iter()
                         .zip(&expected)
@@ -3407,10 +3558,7 @@ mod tests {
             result.affected_rows,
             u64::try_from(count).expect("small fixture")
         );
-        assert!(
-            calls.load(Ordering::SeqCst) >= 2,
-            "fixture must cross an apply chunk"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(runtime
             .execute_query("SELECT id FROM bulk_lock_order")
             .expect("deleted rows")

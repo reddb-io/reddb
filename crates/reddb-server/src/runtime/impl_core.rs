@@ -1545,12 +1545,17 @@ impl RedDBRuntime {
                             for sub in &ctx.released_sub_xids {
                                 own_xids.insert(*sub);
                             }
+                            // Autocommit publishes under this same fence. Keep it from
+                            // conflict validation through WAL append and xid visibility.
+                            // Undo takes index topology first and must run outside it.
+                            let publication = store.vault_publication_lock.lock();
                             if let Err(err) = self.check_table_row_write_conflicts(
                                 conn_id,
                                 &ctx.snapshot,
                                 &own_xids,
                                 ctx.isolation,
                             ) {
+                                drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
                                 self.discard_pending_kv_watch_events(conn_id);
@@ -1565,6 +1570,7 @@ impl RedDBRuntime {
                                 &ctx.snapshot,
                                 &own_xids,
                             ) {
+                                drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
                                 self.discard_pending_queue_dedup(conn_id);
@@ -1576,6 +1582,7 @@ impl RedDBRuntime {
                                 return Err(err);
                             }
                             if let Err(err) = self.prepare_pending_vault_writes(conn_id, ctx) {
+                                drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
                                 self.discard_pending_queue_dedup(conn_id);
@@ -1586,11 +1593,6 @@ impl RedDBRuntime {
                                 undo?;
                                 return Err(err);
                             }
-                            // Validate before taking the publication fence:
-                            // conflict rollback can acquire index topology.
-                            // Retain the fence through WAL and visibility so a
-                            // checkpoint cannot discard a durable commit's WAL.
-                            let publication = store.vault_publication_lock.lock();
                             self.restore_pending_write_stamps(conn_id);
                             if let Err(err) = self.flush_pending_store_wal_actions(conn_id) {
                                 drop(publication);
@@ -3327,6 +3329,7 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>()
         };
         let mut reverted = 0usize;
+        let store = self.db().store();
         for candidate in candidates {
             let (collection, old_id, new_id, xid, previous_xmax) = &candidate;
             let topology_lock = self.index_store_ref().collection_topology_lock(collection);
@@ -3336,6 +3339,9 @@ impl RedDBRuntime {
                 super::index_store::MutationTestPhase::BeforeUndoTopology,
             );
             let topology_guard = topology_lock.read();
+            // Commit takes publication before reading this journal. Keep that
+            // order while revalidating and undoing a savepoint entry, too.
+            let _publication = store.vault_publication_lock.lock();
             let mut guard = self.inner.pending_versioned_updates.write();
             let Some(pending) = guard.get_mut(&conn_id) else {
                 continue;
