@@ -112,10 +112,11 @@ fn replica_relay_manifest_corruption_fails_closed() {
 fn replica_checks_retained_segments_at_promotion_and_recovery() {
     let data_path = primary_replica_file::temp_data_path("relay_history");
     let mut options = RedDBOptions::persistent(&data_path);
+    // Seed the file locally. A replica with no base image must fetch a snapshot.
+    let runtime = RedDBRuntime::with_options(options.clone()).expect("open fixture database");
     options.replication =
         reddb_server::replication::ReplicationConfig::replica("http://127.0.0.1:1");
     options.replica_loop_enabled = false;
-    let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime boots");
     runtime
         .db()
         .store()
@@ -128,6 +129,7 @@ fn replica_checks_retained_segments_at_promotion_and_recovery() {
     runtime
         .record_replica_relay_batch(id, &[(1, b"first")], 1)
         .expect("publish first segment");
+    runtime.flush().expect("checkpoint fixture database");
     let plan = runtime.primary_replica_file_plan().expect("file plan");
     let first = plan
         .relay_dir(id)
