@@ -177,6 +177,7 @@ thread_local! {
 }
 
 pub(super) struct HashProjection {
+    uuid_columns: Arc<[String]>,
     columns: Vec<String>,
     key_bytes_max: usize,
     schema: Option<Arc<Vec<String>>>,
@@ -191,6 +192,18 @@ impl HashProjection {
             return digest;
         }
         Sha256::digest(key).into()
+    }
+    fn field<'a>(
+        &self,
+        column: &str,
+        get: impl Fn(&str) -> Option<&'a reddb_types::Value>,
+    ) -> Option<std::borrow::Cow<'a, reddb_types::Value>> {
+        let value = index_field_value_from(column, get)?;
+        Some(
+            super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref())
+                .map(std::borrow::Cow::Owned)
+                .unwrap_or(value),
+        )
     }
     fn raw_key(
         &self,
@@ -207,14 +220,14 @@ impl HashProjection {
             bounded_hash_index_key_from(
                 &self.columns,
                 bytes_max.min(self.key_bytes_max),
-                |column| index_field_value_from(column, |name| named.get(name)),
+                |column| self.field(column, |name| named.get(name)),
             )
         } else if let Some(schema) = row.schema.as_ref().or(self.schema.as_ref()) {
             bounded_hash_index_key_from(
                 &self.columns,
                 bytes_max.min(self.key_bytes_max),
                 |column| {
-                    index_field_value_from(column, |name| {
+                    self.field(column, |name| {
                         schema
                             .iter()
                             .position(|candidate| candidate == name)
@@ -234,7 +247,7 @@ impl HashProjection {
         fields: &[(String, reddb_types::Value)],
     ) -> Result<Option<Vec<u8>>, StoreError> {
         bounded_hash_index_key_from(&self.columns, self.key_bytes_max, |column| {
-            index_field_value_from(column, |name| {
+            self.field(column, |name| {
                 fields
                     .iter()
                     .find(|(candidate, _)| candidate == name)
@@ -290,6 +303,7 @@ fn projection_identity(
     columns: &[String],
     schema: Option<&[String]>,
     uuid_keys: bool,
+    uuid_columns: &[String],
 ) -> SecondaryIndexIdentity {
     let codec_version =
         crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
@@ -301,6 +315,12 @@ fn projection_identity(
         // contain debug strings and cannot answer a miss under this identity.
         _ => b"runtime-current-hash-sha256-v4".as_slice(),
     });
+    for (position, name) in columns.iter().enumerate() {
+        if uuid_columns.contains(name) {
+            digest.update(b"uuid-16");
+            digest.update((position as u64).to_le_bytes());
+        }
+    }
     digest.update([u8::from(schema.is_some())]);
     for names in [columns, schema.unwrap_or(&[])] {
         digest.update((names.len() as u64).to_le_bytes());
@@ -849,18 +869,21 @@ impl RedDBRuntime {
                 )
             )
         });
+        let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &index.collection);
         let identity = projection_identity(
             &index.columns,
             schema.as_deref().map(Vec::as_slice),
             uuid_keys,
+            &uuid_columns,
         );
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key.
         let predecessors = earlier_schemas(schema.as_deref().map(Vec::as_slice))
             .into_iter()
-            .map(|earlier| projection_identity(&index.columns, earlier, uuid_keys))
+            .map(|earlier| projection_identity(&index.columns, earlier, uuid_keys, &uuid_columns))
             .collect();
         let projection = Arc::new(HashProjection {
+            uuid_columns,
             columns: index.columns.clone(),
             key_bytes_max: usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
                 .unwrap_or(usize::MAX)
@@ -2185,6 +2208,7 @@ mod tests {
         let (_directory, runtime) = fixture();
         let store = runtime.db().store();
         let projection = Arc::new(HashProjection {
+            uuid_columns: Arc::default(),
             columns: vec!["email".into()],
             key_bytes_max: 4 * 1024 * 1024,
             schema: store
@@ -2241,6 +2265,7 @@ mod tests {
             &["email".into()],
             schema.as_deref().map(Vec::as_slice),
             false,
+            &[],
         );
         let native = store
             .secondary_index("hash_rows", "by_email", &identity)

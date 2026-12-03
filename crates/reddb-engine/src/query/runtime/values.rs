@@ -34,6 +34,9 @@ pub fn compare_runtime_values(
 }
 
 pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
+    if let (Value::Uuid(left), Value::Uuid(right)) = (left, right) {
+        return left == right;
+    }
     match (left, right) {
         (Value::RowRef(a, id), Value::RowRef(b, other))
         | (Value::VectorRef(a, id), Value::VectorRef(b, other))
@@ -87,6 +90,23 @@ pub fn runtime_partial_cmp(
         let left = secret_input(left.clone())?;
         let right = secret_input(right.clone())?;
         return runtime_partial_cmp(&left, &right, secret_input);
+    }
+    match (left, right) {
+        (Value::Uuid(a), Value::Uuid(b)) => return Some(a.cmp(b)),
+        (Value::Uuid(uuid), Value::Text(text)) | (Value::Text(text), Value::Uuid(uuid)) => {
+            let Value::Uuid(parsed) =
+                reddb_types::coerce::coerce(text, reddb_types::DataType::Uuid, None).ok()?
+            else {
+                return None;
+            };
+            let order = uuid.cmp(&parsed);
+            return Some(if matches!(left, Value::Uuid(_)) {
+                order
+            } else {
+                order.reverse()
+            });
+        }
+        _ => {}
     }
     if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return Some(ordering);

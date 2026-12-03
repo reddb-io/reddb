@@ -525,6 +525,7 @@ impl RedDBRuntime {
             (registered.len() as u64).saturating_mul(4096),
         )?;
         let prepared = super::index_store::IndexStore::new();
+        prepared.bind_uuid_columns(collection, &self.db());
         let mut resident = false;
         #[cfg(test)]
         let mut rebuilt_unique_indexes = 0usize;

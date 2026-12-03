@@ -114,7 +114,7 @@ pub(crate) fn extract_bloom_key_for_pk(filter: &reddb_rql::ast::Filter) -> Optio
     }
 }
 
-/// Bind equality literals once, before choosing between the sorted, hash and scan paths.
+/// Bind UUID literals before choosing between the sorted, hash and scan paths.
 /// Only a declared UUID column supplies this coercion; UUID-shaped TEXT stays TEXT.
 pub(crate) fn bind_uuid_filter(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
     use reddb_types::DataType;
@@ -150,11 +150,15 @@ pub(crate) fn bind_uuid_filter(db: &RedDB, table: &str, alias: &str, filter: &mu
     }
     fn visit(filter: &mut Filter, is_uuid: &impl Fn(&FieldRef) -> bool) {
         match filter {
-            Filter::Compare {
-                field,
-                op: CompareOp::Eq,
-                value,
-            } if matches!(value, Value::Text(_)) && is_uuid(field) => bind(value),
+            Filter::Compare { field, value, .. }
+                if matches!(value, Value::Text(_)) && is_uuid(field) =>
+            {
+                bind(value)
+            }
+            Filter::Between { field, low, high } if is_uuid(field) => {
+                bind(low);
+                bind(high);
+            }
             Filter::In { field, values } if is_uuid(field) => {
                 for value in values {
                     bind(value);
