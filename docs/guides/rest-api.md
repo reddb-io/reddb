@@ -39,37 +39,35 @@ CREATE POLICY edit_leads ON leads FOR UPDATE TO write USING (org=CURRENT_TENANT(
 CREATE POLICY remove_leads ON leads FOR DELETE TO write USING (org=CURRENT_TENANT());
 ```
 
-Publish the fields and relationships the app needs. The server generates the lead's public `id`. Item URLs use the declared application key. The internal `rid` stays private.
+On each server restart, reapply the five `CREATE POLICY` statements above from your startup migrations before serving traffic. This candidate persists the publication, IAM attachments and the requirement for a row policy. The SQL row policy definitions live in memory. Until the visitor's insert rule is restored, public submissions to this table are denied. [Row-level security](/security/rls.md#observability)
+
+Collection routes are off by default. Enable them for this database with `rest.enabled`. Set it back to `false` to turn them off.
 
 ```sql
-SET CONFIG rest.resources = '{
-  "forms": {
-    "key": "id", "fields": ["id", "name"],
-    "relations": {"leads": {"target": "leads", "local": "id", "foreign": "form_id"}}
-  },
-  "leads": {
-    "key": "id", "generate_key": true, "fields": ["id", "form_id", "email", "status"],
-    "insert": ["form_id", "email"], "update": ["status"], "delete": true,
-    "relations": {"form": {"target": "forms", "local": "form_id", "foreign": "id", "one": true}},
-    "visitor_insert": {"relation": "form", "open_field": "accepting", "deduplicate_by": "email"}
-  }
-}';
 SET CONFIG rest.enabled = true;
 ```
 
-These are per-database settings in `red.config`. REST is off by default. Replacing `rest.resources` replaces the entire publication. Changes take effect on the next request. Set `rest.enabled = false` to turn off the collection routes for this database.
+In the administrator's shell, publish the form first so the lead can refer to it. Each command declares the complete publication for one table. RedDB uses a published single-column primary key as its item ID. Here it generates the lead's ID and accepts only the form and email from the visitor.
+
+```bash
+export REDDB_HTTP_URL="$BASE"
+export REDDB_API_KEY="$ADMIN_TOKEN"
+red rest publish forms --fields id,name
+red rest publish leads --fields id,form_id,email,status --generate-key \
+  --insert form_id,email --update status --delete \
+  --to-one form:form_id:forms:id \
+  --visitor-from form --open-field accepting --deduplicate-by email
+```
+
+The `form` relationship connects `leads.form_id` to `forms.id`. Its `accepting` field decides whether a form is open. Repeat emails are deduplicated within that form and tenant.
 
 ## Authorize and submit a public lead
 
-As the administrator, create an IAM policy and attach it to the reserved visitor group. Publishing the route and granting the policy are separate steps. Ordinary application tables can act as forms and leads.
+Allow visitor inserts and inspect access for the Acme tenant. The command installs a collection-specific IAM policy on the visitor group. The description shows the accepted fields, tenant source and row conditions. A conditional result means that RedDB still checks the form and the submitted row at request time.
 
 ```bash
-curl -fsS -X PUT "$BASE/admin/policies/public_capture" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"id":"public_capture","version":1,"statements":[{"effect":"allow","actions":["insert"],"resources":["table:leads"],"condition":{"tenant_match":true}}]}'
-
-curl -fsS -X PUT "$BASE/admin/groups/__rest_visitor__/policies/public_capture" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{}'
+red rest allow-visitor leads
+red rest describe leads --tenant acme
 ```
 
 Now send the request a browser would send. The caller supplies only the fields listed in `insert`.
@@ -96,11 +94,10 @@ async function submitLead(formId, email) {
 
 The visitor has no login or individual `CURRENT_USER()`. Public intake grants no read access, including through relationships and warm caches. A supplied invalid bearer receives 401. The SQL endpoint `POST /query` keeps its own authentication requirements.
 
-To revoke public intake, detach the IAM policy. Subsequent visitor submissions to this publication receive 403 while the visitor has no applicable allow policy, including repeat submissions.
+To close public intake, remove the visitor binding from this publication and detach its generated policy. Anonymous submissions then require a session, including repeat submissions. To reopen it, run the lead publication and authorization commands again.
 
 ```bash
-curl -fsS -X DELETE "$BASE/admin/groups/__rest_visitor__/policies/public_capture" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+red rest revoke-visitor leads
 ```
 
 ## Read and manage leads as a tenant user
@@ -119,7 +116,7 @@ curl -fsS -X PUT "$BASE/admin/users/acme.sales/policies/manage_leads" \
 List the leads for the site form, or fetch the leads and embed their form in a single request. The second request returns a JSON array with a `form` object on each matching lead. Copy the generated `id` of a lead into `LEAD_ID` for the item requests below.
 
 ```bash
-curl -fsS "$BASE/rest/v1/forms/site/leads" -H "Authorization: Bearer $STAFF_TOKEN"
+curl -fsS "$BASE/rest/v1/leads?form_id=eq.site" -H "Authorization: Bearer $STAFF_TOKEN"
 curl -i "$BASE/rest/v1/leads?status=eq.new&include=form&limit=25" -H "Authorization: Bearer $STAFF_TOKEN"
 ```
 

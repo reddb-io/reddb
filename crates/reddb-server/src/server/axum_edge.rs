@@ -710,11 +710,12 @@ async fn read_edge_request(
         }
     }
 
-    let max_body_bytes = if super::rest::is_collection_path(&path) {
-        max_body_bytes.min(super::rest::MAX_BODY_BYTES)
-    } else {
-        max_body_bytes
-    };
+    let max_body_bytes =
+        if super::rest::is_collection_path(&path) || super::rest::is_publication_path(&path) {
+            max_body_bytes.min(super::rest::MAX_BODY_BYTES)
+        } else {
+            max_body_bytes
+        };
     let body = match axum::body::to_bytes(body, max_body_bytes).await {
         Ok(bytes) => bytes.to_vec(),
         Err(_) => {

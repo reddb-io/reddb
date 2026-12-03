@@ -1878,6 +1878,16 @@ fn run_cli() {
             }
         }
 
+        "rest" => match cli::rest::run(remaining, &result.flags, wants_json(&result.flags)) {
+            Ok(output) => println!("{output}"),
+            Err(error) => {
+                if wants_json(&result.flags) {
+                    json_error("rest", &error);
+                }
+                eprintln!("rest: {error}");
+                std::process::exit(1);
+            }
+        },
         "doctor" => {
             std::process::exit(run_doctor(&result));
         }

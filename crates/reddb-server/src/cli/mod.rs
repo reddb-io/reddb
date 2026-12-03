@@ -9,6 +9,7 @@ pub mod commands;
 pub mod complete;
 pub mod error;
 pub mod help;
+pub mod rest;
 pub mod router;
 pub mod schema;
 pub mod token;

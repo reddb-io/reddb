@@ -81,6 +81,12 @@ pub fn all_commands() -> Vec<CommandDef> {
       flags: service_flags(),
     },
     CommandDef {
+      name: "rest",
+      summary: "Publish a table and inspect or revoke visitor access",
+      usage: "red rest <publish|describe|allow-visitor|revoke-visitor> <collection> [--url URL]",
+      flags: rest_flags(),
+    },
+    CommandDef {
       name: "query",
       summary: "Execute a query against the database",
       usage: "red query \"SELECT * FROM users WHERE age > $1\" -p 21",
@@ -924,6 +930,29 @@ fn acp_flags() -> Vec<FlagSchema> {
         .with_default("")]
 }
 
+fn rest_flags() -> Vec<FlagSchema> {
+    vec![
+        FlagSchema::new("url")
+            .with_description("HTTP origin (default REDDB_HTTP_URL or local port 5000)"),
+        FlagSchema::new("fields").with_description("Published fields, comma-separated"),
+        FlagSchema::new("key").with_description("Unique public item key"),
+        FlagSchema::boolean("generate-key").with_description("Generate a UUID for new items"),
+        FlagSchema::new("insert").with_description("Required insert fields, comma-separated"),
+        FlagSchema::new("update").with_description("Writable update fields, comma-separated"),
+        FlagSchema::boolean("delete").with_description("Publish DELETE for individual items"),
+        FlagSchema::new("to-one").with_description("alias:local:target:foreign (comma-separated)"),
+        FlagSchema::new("to-many").with_description("alias:local:target:foreign (comma-separated)"),
+        FlagSchema::new("visitor-from")
+            .with_description("Take the visitor tenant from this to-one relation"),
+        FlagSchema::new("open-field")
+            .with_description("Boolean field that opens the parent for visitor intake"),
+        FlagSchema::new("deduplicate-by")
+            .with_description("Deduplicate this input field within each form and tenant"),
+        FlagSchema::new("tenant")
+            .with_description("Evaluate the visitor IAM rules for this tenant"),
+    ]
+}
+
 fn connect_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("token")
@@ -1056,6 +1085,7 @@ pub fn completion_domains() -> Vec<(String, Vec<String>)> {
         ("service".to_string(), vec![]),
         ("replica".to_string(), vec![]),
         ("tick".to_string(), vec![]),
+        ("rest".to_string(), vec![]),
         ("query".to_string(), vec!["q".to_string()]),
         ("insert".to_string(), vec!["i".to_string()]),
         ("get".to_string(), vec![]),

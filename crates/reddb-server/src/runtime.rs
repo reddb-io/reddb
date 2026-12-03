@@ -1780,6 +1780,7 @@ pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
+pub(crate) use red_schema::render_filter_for_catalog;
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;
 mod result_cache_runtime;

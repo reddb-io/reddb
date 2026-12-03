@@ -676,7 +676,7 @@ pub(crate) fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
 }
 
 pub(crate) fn query_for_path(path: &str, raw: &str) -> BTreeMap<String, String> {
-    if super::rest::is_collection_path(path) {
+    if super::rest::is_collection_path(path) || super::rest::is_publication_path(path) {
         return BTreeMap::from([(String::new(), raw.to_owned())]);
     }
     parse_query_string(raw)

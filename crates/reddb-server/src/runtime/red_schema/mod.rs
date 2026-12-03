@@ -1357,6 +1357,7 @@ fn virtual_table_kind(name: &str) -> RedDBResult<VirtualTableKind> {
 mod catalog_views;
 mod control_event_reads;
 mod governance_views;
+pub(crate) use governance_views::render_filter_for_catalog;
 mod helpers;
 mod model_views;
 mod ops_views;

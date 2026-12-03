@@ -4335,13 +4335,33 @@ impl AuthStore {
     /// tests can register synthetic `_grant_*` policies without going
     /// through the SQL frontend.
     pub fn put_policy_internal(&self, p: Policy) -> Result<(), AuthError> {
+        self.store_policy(p, true)
+    }
+
+    /// Keep an existing operator-authored definition intact on a name collision.
+    pub(crate) fn ensure_rest_insert_policy(&self, p: Policy) -> Result<(), AuthError> {
+        self.store_policy(p, false)
+    }
+
+    fn store_policy(&self, p: Policy, replace: bool) -> Result<(), AuthError> {
         p.validate()
             .map_err(|e| AuthError::Forbidden(format!("invalid policy `{}`: {e}", p.id)))?;
         let id = p.id.clone();
-        self.policies
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::new(p));
+        {
+            let mut policies = self.policies.write().unwrap_or_else(|e| e.into_inner());
+            if !replace {
+                if let Some(existing) = policies.get(&id) {
+                    return if existing.to_json_string() == p.to_json_string() {
+                        Ok(())
+                    } else {
+                        Err(AuthError::Forbidden(format!(
+                            "policy {id} already has a different definition"
+                        )))
+                    };
+                }
+            }
+            policies.insert(id, Arc::new(p));
+        }
         self.iam_authorization_enabled
             .store(true, Ordering::Release);
         self.iam_effective_cache

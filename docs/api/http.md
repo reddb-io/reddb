@@ -12,6 +12,15 @@ The v1.47.0 candidate serves `/rest/v1/{collection}` and the alias `/v1/rest/{co
 
 ### Routes and permissions
 
+Platform administrators can publish a table with `red rest publish`, inspect it with `red rest describe`, and manage anonymous inserts with `allow-visitor` and `revoke-visitor`. These commands use the HTTP origin in `REDDB_HTTP_URL` and a native administrator bearer in `REDDB_API_KEY`. The CLI checks TLS for remote origins. Existing whole-catalog configurations in `rest.resources` keep working. A per-table update replaces that table's definition and preserves the others.
+
+| Administrative request | Result |
+| --- | --- |
+| `PUT /collections/{collection}/rest-publication` | Validates a table publication against its schema and the referenced publications. Returns 204, or 422 for an invalid field, key or relation. |
+| `GET /collections/{collection}/rest-publication?tenant=acme` | Describes the published fields, relationships and current visitor rules. Supplying a tenant evaluates its IAM conditions. |
+| `PUT /collections/{collection}/rest-publication/visitor` | Installs and attaches the tenant-scoped insert policy for an existing intake binding. Accepts an empty body. |
+| `DELETE /collections/{collection}/rest-publication/visitor` | Closes the intake binding and detaches its generated policy. Authenticated routes remain available. |
+
 Send a native session token or API key in `Authorization: Bearer <token>`. A `read` session can GET rows permitted by its policies. Authenticated mutations require a write-capable role and authorization for the action. Tenant and row policies apply in the engine. Public access requires the explicit visitor INSERT configuration described in the guide.
 
 | Method and path | Request | Success |

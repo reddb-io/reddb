@@ -7,6 +7,7 @@ use crate::runtime::query_request::{
 };
 use serde::Deserialize;
 
+mod admin;
 mod meter;
 mod read;
 #[cfg(test)]
@@ -22,6 +23,16 @@ pub(super) const MAX_BODY_BYTES: usize = 8192;
 // Used before the route catalog normalizes aliases at dispatch.
 pub(super) fn is_collection_path(path: &str) -> bool {
     path.starts_with("/rest/v1/") || path.starts_with("/v1/rest/")
+}
+
+pub(super) fn is_publication_path(path: &str) -> bool {
+    path.strip_prefix("/v1")
+        .unwrap_or(path)
+        .strip_prefix("/collections/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(_, suffix)| {
+            matches!(suffix, "rest-publication" | "rest-publication/visitor")
+        })
 }
 
 pub(super) fn visitor_insert_candidate(method: &str, path: &str, headers: &Args) -> bool {

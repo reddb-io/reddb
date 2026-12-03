@@ -1,6 +1,8 @@
 import json
+import os
 import re
 import secrets
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
@@ -445,6 +447,110 @@ def check_visitor(db, sessions, admin):
     send("POST", leads, 201, submission, {"X-Forwarded-For": "192.0.2.1"})
     send("POST", leads, 429, submission, {"X-Forwarded-For": "192.0.2.2"})
     print("Visitor INSERT passed for duplicate receipts, form tenancy, revocation, warm includes and SQL.", flush=True)
+
+
+def check_publications(db, sessions, admin, exe):
+    """Exercise the public CLI and server on a catalog created by SET CONFIG."""
+    env = {**os.environ, "REDDB_HTTP_URL": db, "REDDB_API_KEY": admin}
+    env.pop("REDDB_API_KEY_FILE", None)
+
+    def cli(*args, success=True):
+        run = subprocess.run([exe, "rest", *args], env=env, capture_output=True,
+                             text=True, encoding="utf-8", timeout=40)
+        assert (run.returncode == 0) == success, (args, run.stdout, run.stderr)
+        return run.stdout if success else run.stderr
+
+    def publication(name):
+        return json.loads(cli("describe", name, "--tenant", "acme", "--json"))
+
+    def denied(method, path, body=None, token=None, statuses=(401, 403)):
+        try:
+            request(db, method, path, body, token)
+        except Problem as problem:
+            assert problem.status in statuses, (method, path, problem.status)
+        else:
+            raise AssertionError((method, path, "unexpected success"))
+
+    query(db, admin, "SET CONFIG rest.enabled = true")
+    query(db, admin, "SET CONFIG rest.rate_limit.visitor_per_ip = 0")
+    query(db, admin, "SET CONFIG rest.cache.enabled = true")
+    query(db, admin, "CREATE POLICY publication_staff ON leads FOR SELECT TO write USING (org=CURRENT_TENANT())")
+    query(db, admin, "CREATE POLICY publication_intake ON leads FOR INSERT TO visitor USING (form_id='site')")
+    legacy_forms = publication("forms")
+    denied("GET", "/v1/collections/forms/rest-publication?tenant=acme&tenant=orbit",
+           token=admin, statuses=(400,))
+    names = ["contacts_web", "contacts_event", "visitor"]
+    for name in names:
+        query(db, admin, f"CREATE TABLE {name} (id TEXT PRIMARY KEY, email EMAIL)")
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        list(pool.map(lambda n: cli("publish", n, "--fields", "id,email"), names))
+    for name in names:
+        assert publication(name)["key"] == "id"
+
+    before = publication("leads")
+    assert "422" in cli("publish", "leads", "--fields", "id,unknown", success=False)
+    assert "422" in cli("publish", "leads", "--fields", "id,email", "--key", "email", success=False)
+    assert "422" in cli("publish", "leads", "--fields", "id,form_id,email,status",
+                        "--to-one", "form:form_id:forms:missing", success=False)
+    assert publication("leads") == before
+    for token in (None, sessions["acme.sales"]):
+        denied("GET", "/collections/leads/rest-publication", token=token)
+        denied("PUT", "/collections/leads/rest-publication", {"fields": ["id"]}, token)
+        denied("DELETE", "/collections/leads/rest-publication/visitor", token=token)
+
+    request(db, "DELETE", "/admin/groups/__rest_visitor__/policies/public_capture", token=admin)
+    cli("publish", "leads", "--fields", "id,form_id,email,status", "--generate-key",
+        "--insert", "form_id,email", "--update", "status", "--delete",
+        "--to-one", "form:form_id:forms:id",
+        "--visitor-from", "form", "--open-field", "accepting", "--deduplicate-by", "email")
+    assert publication("leads")["visitor_insert"]["status"] == "denied"
+    data = {"form_id": "site", "email": "cli@example.test"}
+    denied("POST", "/rest/v1/leads", data, statuses=(403,))
+    policy_path = "/admin/policies/rest_visitor_insert_leads"
+    different = {"id": "rest_visitor_insert_leads", "version": 1,
+                 "statements": [{"effect": "deny", "actions": ["insert"], "resources": ["table:leads"]}]}
+    request(db, "PUT", policy_path, different, admin)
+    assert "409" in cli("allow-visitor", "leads", success=False)
+    assert request(db, "GET", policy_path, token=admin)[1]["statements"][0]["effect"] == "deny"
+    request(db, "DELETE", policy_path, token=admin)
+    cli("allow-visitor", "leads")
+    cli("allow-visitor", "leads")
+    info = publication("leads")["visitor_insert"]
+    assert info["status"] == "conditional" and info["tenant_from"] == "forms.org", info
+    assert info["fields"] == ["form_id", "email"] and info["row_conditions"]
+    assert "Visitor GET: denied" in cli("describe", "leads", "--tenant", "acme")
+    for _ in range(2):
+        assert request(db, "POST", "/rest/v1/leads", data) == (201, None)
+    listed = "/rest/v1/leads?email=eq.cli%40example.test"
+    rows = request(db, "GET", listed, token=sessions["acme.sales"])[1]
+    assert len(rows) == 1, rows
+    assert request(db, "GET", listed, token=sessions["orbit.sales"])[1] == []
+    path = f"/rest/v1/leads/{rows[0]['id']}?include=form"
+    lead = request(db, "GET", path, token=sessions["acme.sales"])[1]
+    req = Request(db + path, headers={"Authorization": "Bearer " + sessions["acme.sales"]})
+    with LOCAL_HTTP.open(req, timeout=20) as warm:
+        assert warm.headers["X-RedDB-Cache"] == "hit" and json.load(warm) == lead
+    assert lead["form"]["id"] == "site", lead
+    denied("GET", path, token=sessions["orbit.sales"], statuses=(404,))
+    denied("GET", path)
+    denied("POST", "/query", {"query": "SELECT 1"})
+    explicit_deny = {"id": "pause_intake", "version": 1,
+                     "statements": [{"effect": "deny", "actions": ["insert"], "resources": ["table:leads"]}]}
+    request(db, "PUT", "/admin/policies/pause_intake", explicit_deny, admin)
+    deny_binding = "/admin/groups/__rest_visitor__/policies/pause_intake"
+    request(db, "PUT", deny_binding, {}, admin)
+    decision = publication("leads")["visitor_insert"]
+    assert decision["status"] == "denied" and "pause_intake" in decision["reason"], decision
+    denied("POST", "/rest/v1/leads", data, statuses=(403,))
+    request(db, "DELETE", deny_binding, token=admin)
+    cli("revoke-visitor", "leads")
+    cli("revoke-visitor", "leads")
+    assert publication("leads")["visitor_insert"] is None
+    denied("POST", "/rest/v1/leads", data, statuses=(401,))
+    denied("GET", path)
+    assert request(db, "GET", path, token=sessions["acme.sales"])[1] == lead
+    assert publication("forms") == legacy_forms
+    print("REST CLI publication, concurrent edits, validation, visitor policies and revocation passed.", flush=True)
 
 
 def check_shared_meter(database, exe, writer, admin):

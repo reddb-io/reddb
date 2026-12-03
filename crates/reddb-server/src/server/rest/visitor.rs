@@ -14,9 +14,9 @@ use reddb_engine::catalog::enforcement::{resolved_uniqueness_rules, uniqueness_c
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Publication {
-    relation: String,
-    open_field: String,
-    deduplicate_by: String,
+    pub(super) relation: String,
+    pub(super) open_field: String,
+    pub(super) deduplicate_by: String,
 }
 
 impl Publication {
@@ -140,7 +140,7 @@ impl RedDBServer {
     }
 }
 
-fn visitor_conflict_columns(
+pub(super) fn visitor_conflict_columns(
     rt: &RedDBRuntime,
     name: &str,
     spec: &Resource,

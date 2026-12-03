@@ -136,7 +136,7 @@ fn related(
     select(rt, name, fields, &[pred], &vals, order, limit)
 }
 
-fn target<'a>(catalog: &'a Catalog, rel: &Relation) -> Result<&'a Resource> {
+pub(super) fn target<'a>(catalog: &'a Catalog, rel: &Relation) -> Result<&'a Resource> {
     let dest = catalog.get(&rel.target).ok_or_else(config_error)?;
     if !dest.fields.contains(&rel.foreign)
         || (rel.via.is_some() && dest.key.as_ref() != Some(&rel.foreign))

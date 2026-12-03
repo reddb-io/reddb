@@ -247,10 +247,11 @@ def main():
     with database(exe, args.port, meter=meter) as (db, admin, root):
         sessions = seed(db, admin, check=args.check)
         if args.check:
-            from checks import check, check_shared_meter, check_visitor
+            from checks import check, check_publications, check_shared_meter, check_visitor
             check(db, sessions, db, admin)
             check_visitor(db, sessions, admin)
             check_shared_meter(database, exe, db, admin)
+            check_publications(db, sessions, admin, exe)
             return
         if args.enable_rest:
             query(db, admin, "SET CONFIG rest.enabled = true")
