@@ -14,7 +14,9 @@ pub(super) use reddb_engine::query::records::{
 use reddb_rql::sql_lowering::effective_table_projections;
 
 pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
-    record.set_arc(sys_key_collection(), Value::text(collection.to_string()));
+    if !matches!(record.get("collection"), Some(Value::Text(name)) if name.as_ref() == collection) {
+        record.set_arc(sys_key_collection(), Value::text(collection));
+    }
 }
 
 #[inline(never)]
@@ -161,8 +163,10 @@ pub(super) fn scan_runtime_table_source_records_matching(
             if !db.entity_visible_at_read(table, entity) {
                 return Ok(true);
             }
-            let hydrated =
-                crate::runtime::impl_timeseries::hydrate_timeseries_entity(store.as_ref(), entity);
+            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
+                store.as_ref(),
+                entity,
+            );
             if let Some(mut record) =
                 runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
             {

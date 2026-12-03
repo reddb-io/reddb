@@ -104,14 +104,12 @@ fn set_public_row_envelope(
         sys_key_rid(),
         Value::UnsignedInteger(entity.logical_id().raw()),
     );
-    record.set_arc(
-        sys_key_collection(),
-        Value::text(entity.kind.collection().to_string()),
-    );
-    record.set_arc(
-        sys_key_kind(),
-        Value::text(public_row_kind(row).to_string()),
-    );
+    let collection = match &entity.kind {
+        EntityKind::TableRow { table, .. } => Value::text(table.clone()),
+        kind => Value::text(kind.collection()),
+    };
+    record.set_arc(sys_key_collection(), collection);
+    record.set_arc(sys_key_kind(), Value::text(public_row_kind(row)));
     record.set_arc(sys_key_tenant(), runtime_row_tenant_value(row));
     // Managed `created_at` / `updated_at` row columns (WITH timestamps =
     // true) take precedence over the second-precision envelope values.

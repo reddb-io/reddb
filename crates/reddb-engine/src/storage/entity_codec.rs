@@ -352,7 +352,10 @@ pub(super) fn read_entity_from_reader(
     let id = EntityId::new(reader.variable_u64()?);
     let kind = match reader.byte()? {
         0 => {
-            let table = super::system_collection_names::canonical_owned(reader.string()?);
+            let bytes = reader.bytes()?;
+            reader.reserve_bytes(bytes.len())?;
+            let name = std::str::from_utf8(bytes).map_err(invalid)?;
+            let table = super::system_collection_names::canonical_or_self(name);
             reader.reserve_bytes(table.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
             EntityKind::TableRow {
                 table: table.into(),
