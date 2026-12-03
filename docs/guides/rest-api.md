@@ -1,10 +1,27 @@
 # Publish a collection through the REST API
 
-The RedDB server includes a REST module that serves published collections on its HTTP listener. A static web app can call `/rest/v1` directly. The module runs queries inside the database process and uses native RedDB sessions, IAM policies and row-level security (RLS). This guide describes the v1.47.0 candidate.
+A static page can send a lead directly to `POST /rest/v1/leads`. A signed-in salesperson can read it with `GET /rest/v1/leads`. RedDB serves both requests and applies the database's policies. This guide uses the v1.47.0 candidate.
 
-In this example a visitor submits an email to a form. The database assigns the form's tenant. An authenticated sales user can list, update and delete leads belonging to that tenant.
+## Try it locally
 
-## Create the tables and publish the routes
+From the source checkout, run the following command with Python 3.10+ and the candidate `red` on your PATH. The launcher opens a playground backed by a temporary database with two organizations, Acme and Orbit, and their access policies already in place.
+
+```sh
+python examples/rest-collections/demo.py --enable-rest --port 5080 --open
+```
+
+If you're building from source, run `cargo build --locked --bin red` first and add `--red target/debug/red` to the launcher command (`--red target/debug/red.exe` on Windows).
+
+1. In the playground, keep **Acme · vendas** and click **Executar requisição**. The first GET returns lead `L42` with its form and tags. Switch to **Orbit · vendas** and run the same request. You now see Orbit's lead `L99`.
+2. In a second terminal, run the command below to submit a lead as a visitor. It returns **201** with an empty body. Run it again with the same email and you get the same receipt.
+
+   ```sh
+   curl -i http://127.0.0.1:5080/rest/v1/leads -H 'Content-Type: application/json' -d '{"form_id":"site","email":"hello@example.test"}'
+   ```
+
+3. Back in the playground, select **Acme · vendas** and **Leads do formulário**, then click **Executar requisição**. You'll find one lead with `hello@example.test`. RedDB took its tenant from the form. Press Ctrl+C in the launcher's terminal when you're done.
+
+## Set up public intake in your own database
 
 Use a fresh database with the HTTP listener, required authentication and native IAM enabled. Run the following SQL as an administrator. The shell examples use `$BASE` for the listener URL (for example `http://127.0.0.1:5000` locally), `$ADMIN_TOKEN` for setup and `$STAFF_TOKEN` for a tenant-scoped user's native session. Keep the administrator token in the operator's shell. [First-boot setup](/deployment/first-boot.md) · [Authentication](/security/overview.md)
 
