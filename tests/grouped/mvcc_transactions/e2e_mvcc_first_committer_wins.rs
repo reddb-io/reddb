@@ -92,22 +92,37 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
             &rt,
             &format!("INSERT INTO fcw_simultaneous (id, revision) VALUES ('case_{attempt}', 0)"),
         );
+        let sessions = [439_500 + attempt * 2, 439_501 + attempt * 2];
+        let begin = if attempt < 6 {
+            "BEGIN"
+        } else {
+            "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        };
+        for session in sessions {
+            set_current_connection_id(session);
+            exec(&rt, begin);
+        }
+        let sql = format!(
+            "UPDATE fcw_simultaneous SET revision = revision + 1 WHERE id = 'case_{attempt}'"
+        );
+        for session in sessions {
+            set_current_connection_id(session);
+            let update = rt.execute_query(&sql).expect("stage update");
+            assert_eq!(update.affected_rows, 1);
+        }
+        clear_current_connection_id();
+
         let ready = Arc::new(Barrier::new(2));
         let mut writers = Vec::new();
-        for writer in 0..2 {
+        for session in sessions {
             let rt = Arc::clone(&rt);
             let ready = Arc::clone(&ready);
             writers.push(thread::spawn(move || {
-                set_current_connection_id(439_500 + attempt * 2 + writer);
-                exec(&rt, "BEGIN");
-                exec(
-                    &rt,
-                    &format!(
-                        "UPDATE fcw_simultaneous SET revision = revision + 1 WHERE id = 'case_{attempt}'"
-                    ),
-                );
+                set_current_connection_id(session);
                 ready.wait();
-                let result = rt.execute_query("COMMIT").map_err(|error| error.to_string());
+                let result = rt
+                    .execute_query("COMMIT")
+                    .map_err(|error| error.to_string());
                 clear_current_connection_id();
                 result
             }));
@@ -137,6 +152,7 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
         assert_eq!(scanned.result.records.len(), (attempt + 1) as usize);
     }
 
+    rt.checkpoint().expect("checkpoint committed rows");
     drop(rt);
     let reopened = open();
     let scanned = reopened
