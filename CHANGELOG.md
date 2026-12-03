@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.46.2
+
+### Patch Changes
+
+- [#3110](https://github.com/reddb-io/reddb/pull/3110) [`2dfcf04`](https://github.com/reddb-io/reddb/commit/2dfcf04b1acef87bea2ec83d836a291066d6b40e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK now investigates factual questions with read-only database tools by default. It can discover collections without a matching schema keyword and compare their row counts under the caller's row-level policies. RedUI clients and RQL can continue a conversation using a caller-scoped continuation. The CLI prints the answer by default and shows executed tool steps with `--verbose`.
+
+- [#3108](https://github.com/reddb-io/reddb/pull/3108) [`cf03b54`](https://github.com/reddb-io/reddb/commit/cf03b54ef0af54bce8e75c13e3eeac948eeabf94) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce repeated row copies in paged SQL joins and collection lookups during embedded snapshot recovery while preserving the compact file format.
+
+- [#3112](https://github.com/reddb-io/reddb/pull/3112) [`9a8c50a`](https://github.com/reddb-io/reddb/commit/9a8c50af14358497f10aa3f403fe00436858b599) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Compare native references of the same type directly in SQL equality filters and use native collection and ID pairs for indexed joins over ROWREF columns.
+
+- [#3109](https://github.com/reddb-io/reddb/pull/3109) [`9286db9`](https://github.com/reddb-io/reddb/commit/9286db967f53c82cd7fb082f3894165af0d80d91) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate keyed replacements atomically and reuse the verified base backup when multiple replicas bootstrap at the same WAL position. A fresh replica reports a failed snapshot before serving reads.
+
 ## 1.46.1
 
 ### Patch Changes
