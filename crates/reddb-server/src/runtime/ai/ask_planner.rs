@@ -819,10 +819,47 @@ where
             Some(budget.remaining()),
         );
         let response = model.chat(&messages, &tools)?;
-        let plan = plan_from_chat_response(&response)?;
+        let mut plan = plan_from_chat_response(&response)?;
+        let final_query = matches!(
+            (&plan.query, &plan.tool),
+            (Some(_), None)
+                | (
+                    None,
+                    Some(PlannerToolCall::Query {
+                        phase: QueryPhase::Final,
+                        ..
+                    })
+                )
+        );
+        let routing = match route_plan(&plan) {
+            Err(_) if final_query && budget.remaining() >= 2 => {
+                // Use one spare planning round. Rejected SQL never enters the execution trace.
+                messages.push(crate::ai::AiChatMessage::User(
+                    "The proposed final SQL failed validation and was not executed. Call reddb_final_query with exactly one read-only statement answering the current question.".to_string(),
+                ));
+                let final_tool = tools
+                    .iter()
+                    .find(|tool| tool.name == "reddb_final_query")
+                    .ok_or_else(|| {
+                        RedDBError::Internal("ASK final query tool is unavailable".to_string())
+                    })?;
+                let corrected = model.chat(&messages, std::slice::from_ref(final_tool))?;
+                plan = plan_from_chat_response(&corrected)?;
+                match route_plan(&plan)? {
+                    terminal @ (PlanRouting::Execute { .. }
+                    | PlanRouting::RefuseMutating { .. }) => terminal,
+                    _ => {
+                        return Err(RedDBError::Query(
+                            "ASK final query correction must produce one final query".to_string(),
+                        ))
+                    }
+                }
+            }
+            result => result?,
+        };
         let route = PlannedRoute {
             prompt,
-            routing: route_plan(&plan)?,
+            routing,
             plan,
         };
 
@@ -1180,6 +1217,52 @@ mod tests {
         assert!(prompt.contains("passport"));
         // A collection outside the narrowed slice must never appear.
         assert!(!prompt.contains("secret_ledger"));
+    }
+
+    #[test]
+    fn final_query_correction_is_bounded_and_still_refuses_writes() {
+        let proposal = |id: &str, sql: &str| {
+            tool_response(
+                id,
+                "reddb_final_query",
+                vec![("sql", crate::json::Value::String(sql.to_string()))],
+            )
+        };
+        for (limit, correction, refused) in [
+            (1, "SELECT 1", false),
+            (3, "SELECT 1; SELECT 2", false),
+            (3, "DELETE FROM travelers", true),
+        ] {
+            let model = TestChatModel::new(vec![
+                proposal("first", "SELECT 1; SELECT 2;"),
+                proposal("correction", correction),
+            ]);
+            let mut budget = PlanBudget::new(Some(limit), 3);
+            let outcome = run_bounded_chat_agent_loop(
+                "second largest?",
+                &slice(),
+                &mut budget,
+                &model,
+                &|_| panic!("rejected proposals must never execute"),
+            );
+            if refused {
+                let AgentLoopOutcome::Routed { route, .. } = outcome.unwrap() else {
+                    panic!("expected refusal")
+                };
+                assert!(matches!(route.routing, PlanRouting::RefuseMutating { .. }));
+            } else {
+                assert!(outcome
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid RQL candidate"));
+            }
+            let requests = model.requests.borrow();
+            assert_eq!(requests.len(), if limit == 1 { 1 } else { 2 });
+            if let Some((_, tools)) = requests.get(1) {
+                assert_eq!(tools, &["reddb_final_query"]);
+            }
+            assert_eq!(budget.executed_count(), 0);
+        }
     }
 
     #[test]

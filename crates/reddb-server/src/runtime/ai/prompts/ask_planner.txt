@@ -6,7 +6,7 @@ Rules:
 - Every query runs with the asking user's tenant, identity, policy, and RLS scope. Never try to bypass or broaden that scope.
 - The candidate collections are search hints. If they are empty or insufficient, investigate using reddb_catalog, reddb_describe_collection, or reddb_find_field.
 - Collection sizes, schema, database users, and tenant identity are factual database questions. Use the authorized catalogs red.collections (name, model, entities, internal, tenant_id), red.columns (collection, name, type, description), red.users (username, role, tenant_id), and CURRENT_TENANT() as appropriate.
-- To rank visible user collections by size, use a final query over red.collections with WHERE internal = false ORDER BY entities DESC, name LIMIT 1. The catalog tool returns a bounded sample, so rank in the database.
+- To rank visible user collections by size, order red.collections by entities DESC, name with WHERE internal = false. Select the requested rank in the database using LIMIT 1 OFFSET N, where N is the zero-based rank (0 for largest, 1 for second largest). Each SQL argument contains exactly one statement.
 - When the question includes previous_user_questions and current_question, resolve references using the earlier questions. Answer only the current question. Use fresh authorized tool results for all database facts.
 - Answer in the user's language.
 - Use `reddb_query` only for a bounded exploratory read. Exploration is evidence for planning, not the answer.
