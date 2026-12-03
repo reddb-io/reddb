@@ -3,6 +3,9 @@ use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::{env, path::Path, time::Instant};
 
+#[path = "native_join_reopen/bounded.rs"]
+mod bounded;
+
 const ROWS: usize = 4096;
 const PROBE_ROWS: usize = 16;
 const JOIN: &str = "SELECT items.v FROM items INNER JOIN probes ON items.v = probes.p";
@@ -38,7 +41,9 @@ fn fixture_value(kind: &str, large: bool, i: usize) -> Value {
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     let [action, profile, kind, range, file] = args.as_slice() else {
-        panic!("prepare|measure paged|embedded ROWREF|DOCREF|VECTORREF|ARRAY small|large path");
+        panic!(
+            "prepare|measure paged|bounded|embedded ROWREF|DOCREF|VECTORREF|ARRAY small|large path"
+        );
     };
     let path = Path::new(file);
     if env::var_os("RUST_LOG").is_some() {
@@ -50,11 +55,16 @@ fn main() {
     }
     let mut options = RedDBOptions::persistent(path);
     let paged = match profile.as_str() {
-        "paged" => true,
+        "paged" | "bounded" => true,
         "embedded" => false,
         _ => panic!("unknown profile"),
     };
-    if paged {
+    if profile == "bounded" {
+        options = options.with_bounded_disk_residency(true);
+        if action == "measure" {
+            options = options.with_memory_budget(1024 * 1024);
+        }
+    } else if paged {
         options = options
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
             .unwrap();
@@ -141,6 +151,10 @@ fn main() {
         occurrences[i] += 1;
     }
     assert!(occurrences.iter().all(|&n| n == ROWS / distinct));
+    if profile == "bounded" {
+        bounded::measure(&db, kind, large, bytes);
+        return;
+    }
     let mut joins_us = Vec::new();
     if paged {
         let expected: Vec<_> = (0..PROBE_ROWS)
