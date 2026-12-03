@@ -53,6 +53,7 @@ fn logical_wal_spool_roundtrip_and_prune() {
     let data_path = temp_data_path("logical_spool");
     let spool_path = LogicalWalSpool::path_for(&data_path);
     let spool = LogicalWalSpool::open(&data_path).expect("open spool");
+    assert_eq!(spool.oldest_lsn().unwrap(), None);
 
     let record1 = ChangeRecord {
         term: 2,
@@ -94,6 +95,7 @@ fn logical_wal_spool_roundtrip_and_prune() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].0, 7);
     assert_eq!(entries[1].0, 8);
+    assert_eq!(spool.oldest_lsn().unwrap(), Some(7));
     assert_eq!(ChangeRecord::decode(&entries[0].1).unwrap().term, 2);
 
     let framed =
@@ -105,8 +107,16 @@ fn logical_wal_spool_roundtrip_and_prune() {
     let retained = spool.read_since(0, usize::MAX).expect("read retained");
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].0, 8);
+    assert_eq!(spool.oldest_lsn().unwrap(), Some(8));
     assert_eq!(ChangeRecord::decode(&retained[0].1).unwrap().term, 2);
 
+    drop(spool);
+    let spool = LogicalWalSpool::open(&data_path).expect("reopen pruned spool");
+    assert_eq!(spool.oldest_lsn().unwrap(), Some(8));
+    spool.prune_through(8).expect("prune last record");
+    assert_eq!(spool.oldest_lsn().unwrap(), None);
+    spool.append(12, b"next").expect("append after prune");
+    assert_eq!(spool.oldest_lsn().unwrap(), Some(12));
     let _ = fs::remove_file(spool_path);
 }
 

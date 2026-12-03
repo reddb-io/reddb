@@ -401,11 +401,9 @@ impl LogicalWalSpool {
     }
 
     pub fn oldest_lsn(&self) -> io::Result<Option<u64>> {
-        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(reddb_file::read_and_repair_logical_wal_entries(&self.path)?
-            .into_iter()
-            .next()
-            .map(|entry| entry.lsn))
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Ordinal zero is indexed on append and on rebuild after open or prune.
+        Ok(state.seek_index.first().map(|&(lsn, _)| lsn))
     }
 
     pub fn prune_through(&self, upto_lsn: u64) -> io::Result<()> {
