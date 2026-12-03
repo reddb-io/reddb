@@ -1514,6 +1514,7 @@ impl RedDBRuntime {
                         ("begin", format!("BEGIN — xid={xid} (snapshot isolation)"))
                     }
                     TxnControl::Commit => {
+                        let commit_validation = self.inner.commit_validation_lock.lock();
                         let has_vault_writes = self
                             .inner
                             .pending_vault_writes
@@ -1612,6 +1613,7 @@ impl RedDBRuntime {
                             self.discard_pending_vault_writes(conn_id)?;
                         }
                         let context = context?;
+                        drop(commit_validation);
                         match context {
                             Some(ctx) => {
                                 self.finalize_pending_vault_writes(conn_id);

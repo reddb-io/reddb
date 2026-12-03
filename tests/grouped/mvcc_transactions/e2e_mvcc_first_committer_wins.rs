@@ -1,8 +1,16 @@
 //! First-committer-wins conflicts for table-row logical identities.
 
+#[allow(dead_code)]
+#[path = "../../support/mod.rs"]
+mod support;
+
+use reddb::api::DurabilityMode;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use std::collections::HashSet;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 fn rt() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
@@ -65,6 +73,91 @@ fn assert_conflict(message: &str) {
         message.contains("serialization conflict"),
         "expected serialization conflict, got {message}"
     );
+}
+
+#[test]
+fn simultaneous_commits_to_same_row_allow_one_writer() {
+    let db = support::temp_db_file("fcw-simultaneous");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(db.path())
+                .with_durability_mode(DurabilityMode::WalDurableGrouped),
+        )
+        .expect("persistent runtime")
+    };
+    let rt = Arc::new(open());
+    exec(
+        &rt,
+        "CREATE TABLE fcw_simultaneous (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)",
+    );
+
+    for attempt in 0..12 {
+        exec(
+            &rt,
+            &format!("INSERT INTO fcw_simultaneous (id, revision) VALUES ('case_{attempt}', 0)"),
+        );
+        let ready = Arc::new(Barrier::new(2));
+        let mut writers = Vec::new();
+        for writer in 0..2 {
+            let rt = Arc::clone(&rt);
+            let ready = Arc::clone(&ready);
+            writers.push(thread::spawn(move || {
+                set_current_connection_id(439_500 + attempt * 2 + writer);
+                exec(&rt, "BEGIN");
+                exec(
+                    &rt,
+                    &format!(
+                        "UPDATE fcw_simultaneous SET revision = revision + 1 WHERE id = 'case_{attempt}'"
+                    ),
+                );
+                ready.wait();
+                let result = rt.execute_query("COMMIT").map_err(|error| error.to_string());
+                clear_current_connection_id();
+                result
+            }));
+        }
+        let outcomes = writers
+            .into_iter()
+            .map(|writer| writer.join().expect("writer joined"))
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+        assert_conflict(
+            outcomes
+                .iter()
+                .find_map(|outcome| outcome.as_ref().err())
+                .expect("second writer conflicts"),
+        );
+
+        let rows = rt
+            .execute_query(&format!(
+                "SELECT id, revision, rid FROM fcw_simultaneous WHERE id = 'case_{attempt}'"
+            ))
+            .expect("indexed read");
+        assert_eq!(rows.result.records.len(), 1);
+        assert_eq!(uint(&rows.result.records[0], "revision"), 1);
+        let scanned = rt
+            .execute_query("SELECT id, revision, rid FROM fcw_simultaneous")
+            .expect("full scan");
+        assert_eq!(scanned.result.records.len(), (attempt + 1) as usize);
+    }
+
+    drop(rt);
+    let reopened = open();
+    let scanned = reopened
+        .execute_query("SELECT id, revision, rid FROM fcw_simultaneous")
+        .expect("full scan after reopen");
+    let ids = scanned
+        .result
+        .records
+        .iter()
+        .map(|row| {
+            assert_eq!(uint(row, "revision"), 1);
+            text(row, "id")
+        })
+        .collect::<HashSet<_>>();
+    let expected = (0..12).map(|attempt| format!("case_{attempt}")).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(scanned.result.records.len(), 12);
 }
 
 #[test]

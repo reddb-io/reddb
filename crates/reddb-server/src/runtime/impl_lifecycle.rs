@@ -434,6 +434,7 @@ impl RedDBRuntime {
                     crate::runtime::retention_sweeper::RetentionSweeperState::new(),
                 ),
                 transaction_state: crate::runtime::transaction_state::TransactionState::new(),
+                commit_validation_lock: parking_lot::Mutex::new(()),
                 env_config_overrides,
                 lock_manager: Arc::new({
                     // Sourced from the matrix: Tier B key
