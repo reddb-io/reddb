@@ -685,6 +685,7 @@ impl RedDBRuntime {
             self.inner.index_store.drop_index(name, &query.name);
         }
 
+        self.clear_dropped_rls_definitions(&query.name)?;
         store
             .drop_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -2110,6 +2111,7 @@ impl RedDBRuntime {
             self.inner.index_store.drop_index(index_name, name);
         }
 
+        self.clear_dropped_rls_definitions(name)?;
         store
             .drop_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;

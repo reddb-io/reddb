@@ -2083,22 +2083,13 @@ impl RedDBRuntime {
                     }
                 }
             }
-            // Row Level Security (Phase 2.5 PG parity).
-            //
-            // Policies live in an in-memory registry keyed by (table, name).
-            // Enforcement (AND-ing the policy's USING clause into every
-            // query's WHERE for the table) arrives in Phase 2.5.2 via the
-            // filter compiler; this dispatch only manages the catalog.
+            // Row-level security DDL publishes the durable definition before
+            // replacing or removing the runtime predicate.
             QueryExpr::CreatePolicy(ref q) => {
                 if q.name.eq_ignore_ascii_case("__tenant_iso") {
                     return Err(RedDBError::Query("reserved tenant policy name".into()));
                 }
-                self.require_application_rls_policy(&q.table)?;
-                let key = (q.table.clone(), q.name.clone());
-                self.inner
-                    .rls_policies
-                    .write()
-                    .insert(key, Arc::new(q.clone()));
+                self.store_rls_policy(q)?;
                 self.invalidate_plan_cache();
                 self.invalidate_result_cache();
                 // Issue #120 — surface policy names in the
@@ -2120,12 +2111,7 @@ impl RedDBRuntime {
                 if q.name.eq_ignore_ascii_case("__tenant_iso") {
                     return Err(RedDBError::Query("reserved tenant policy name".into()));
                 }
-                let removed = self
-                    .inner
-                    .rls_policies
-                    .write()
-                    .remove(&(q.table.clone(), q.name.clone()))
-                    .is_some();
+                let removed = self.remove_rls_policy(&q.table, &q.name)?;
                 if !removed && !q.if_exists {
                     return Err(RedDBError::Internal(format!(
                         "policy {} on {} does not exist",

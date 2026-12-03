@@ -31,8 +31,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    // Policy definitions are volatile. Remember that this table requires one even
-    // after DROP POLICY or a restart, when there may be no definitions to match.
+    // Keep the independent gate even after the last policy is revoked.
     pub(super) fn require_application_rls_policy(&self, table: &str) -> RedDBResult<()> {
         self.db().store().try_set_config_tree(
             &format!("rls.required.{table}"),
@@ -96,6 +95,10 @@ impl RedDBRuntime {
             return Err(RedDBError::Internal(format!(
                 "invalid row security marker: {key}"
             )));
+        }
+        let tables = self.inner.rls_requires_policy.read().clone();
+        for table in tables {
+            self.restore_rls_definitions(&table)?;
         }
         Ok(())
     }
@@ -236,6 +239,7 @@ impl RedDBRuntime {
         };
 
         let policy = CreatePolicyQuery {
+            source_sql: None,
             name: "__tenant_iso".to_string(),
             table: table.to_string(),
             action: None, // None = ALL actions (SELECT/INSERT/UPDATE/DELETE)

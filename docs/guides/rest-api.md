@@ -39,7 +39,7 @@ CREATE POLICY edit_leads ON leads FOR UPDATE TO write USING (org=CURRENT_TENANT(
 CREATE POLICY remove_leads ON leads FOR DELETE TO write USING (org=CURRENT_TENANT());
 ```
 
-On each server restart, reapply the five `CREATE POLICY` statements above from your startup migrations before serving traffic. This candidate persists the publication, IAM attachments and the requirement for a row policy. The SQL row policy definitions live in memory. Until the visitor's insert rule is restored, public submissions to this table are denied. [Row-level security](/security/rls.md#observability)
+Run these policies once on a persistent database. RedDB restores their predicates, roles and operations before serving the first request after a cold start. Dropping a policy is durable too. If you are upgrading a database created by a build that kept SQL policy definitions in memory, apply the policy migration once during the upgrade. [Row-level security](/security/rls.md#observability)
 
 Collection routes are off by default. Enable them for this database with `rest.enabled`. Set it back to `false` to turn them off.
 

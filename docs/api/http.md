@@ -64,7 +64,7 @@ Publish the target resources and give the caller select access to each collectio
 
 Zero disables the corresponding quota. Behind a reverse proxy, visitors share its peer IP budget. Cached GETs count toward the limit. For table reads, `X-RedDB-Cache` reports `hit`, `partial`, `miss` or `bypass`. The server rechecks authorization at each relationship hop.
 
-The default counter store is local to the serving database. To share quotas across nodes, point every node at the same KV writer with `REDDB_REST_COUNTER_ORIGIN` and `REDDB_REST_COUNTER_TOKEN`. The writer needs a `rest_counters` KV collection and a credential with select and insert access to it.
+The default counter store is local to the serving database. For serverless workers with disposable local disks, or to share quotas across nodes, point every worker at the same persistent KV writer with `REDDB_REST_COUNTER_ORIGIN` and `REDDB_REST_COUNTER_TOKEN`. The writer needs a `rest_counters` KV collection and a credential with select and insert access to it.
 
 ### Other resource types
 

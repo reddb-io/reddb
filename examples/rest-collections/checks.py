@@ -3,6 +3,7 @@ import os
 import re
 import secrets
 import subprocess
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
@@ -551,6 +552,38 @@ def check_publications(db, sessions, admin, exe):
     assert request(db, "GET", path, token=sessions["acme.sales"])[1] == lead
     assert publication("forms") == legacy_forms
     print("REST CLI publication, concurrent edits, validation, visitor policies and revocation passed.", flush=True)
+
+
+def check_policy_restart(database, seed, exe):
+    route = "/rest/v1/leads"
+    data = {"form_id": "site", "email": "cold@example.test"}
+
+    def rejected(db, method, path, status, body=None):
+        try:
+            request(db, method, path, body)
+        except Problem as err:
+            assert err.status == status, (method, path, err.status)
+        else:
+            raise AssertionError((method, path, "unexpected success"))
+
+    with tempfile.TemporaryDirectory(prefix="reddb-rest-cold-") as directory:
+        with database(exe, directory=directory) as (db, admin, _):
+            seed(db, admin)
+            query(db, admin, "SET CONFIG rest.enabled = true")
+            query(db, admin, "CREATE POLICY intake ON leads FOR INSERT TO visitor USING (form_id='site')")
+            assert request(db, "POST", route, data) == (201, None)
+            # The fixture exits the process without a graceful shutdown.
+        with database(exe, directory=directory) as (db, admin, _):
+            assert request(db, "POST", route, data) == (201, None)
+            assert request(db, "POST", route, {**data, "email": "new@example.test"}) == (201, None)
+            rejected(db, "POST", route, 403, {**data, "form_id": "expo"})
+            rejected(db, "GET", route + "?include=form,tags", 401)
+            rejected(db, "POST", "/query", 401, {"query": "SELECT 1"})
+            query(db, admin, "DROP POLICY intake ON leads")
+        with database(exe, directory=directory) as (db, _, _):
+            rejected(db, "POST", route, 403, data)
+            rejected(db, "POST", route, 403, {**data, "email": "after-drop@example.test"})
+    print("Cold REST workers restored visitor row policies and their revocation.", flush=True)
 
 
 def check_shared_meter(database, exe, writer, admin):

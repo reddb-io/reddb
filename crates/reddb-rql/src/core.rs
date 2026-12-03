@@ -515,6 +515,9 @@ pub struct DropForeignTableQuery {
 /// Row-level security policy definition.
 #[derive(Debug, Clone)]
 pub struct CreatePolicyQuery {
+    /// Original DDL, including predicate literals and identifier quoting.
+    /// The implicit tenant policy is reconstructed from its tenancy declaration.
+    pub source_sql: Option<std::sync::Arc<str>>,
     pub name: String,
     pub table: String,
     /// Which action this policy gates. `None` = `ALL` (applies to all four).

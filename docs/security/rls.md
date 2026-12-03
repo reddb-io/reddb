@@ -186,8 +186,9 @@ CREATE POLICY public_reads
 -- Only public articles in the active tenant are visible. No writes are allowed.
 ```
 
-Dropping the last application policy keeps access closed. Reapply policies
-when upgrading an existing store, before accepting traffic. Older releases
+Dropping the last application policy keeps access closed, including after restart.
+When upgrading from a release with volatile policy definitions, reapply the
+original SQL once before accepting traffic. Older releases
 did not persist evidence that a tenant table had a custom policy unless RLS
 was also enabled explicitly. Review publications that previously used the
 automatic tenant policy to share rows across tenants.
@@ -197,9 +198,15 @@ See [Multi-Tenancy](multi-tenancy.md) for the declarative form.
 ## Observability
 
 `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` persists the toggle to
-the `rls.enabled.{table}` key in `red.config` so it survives restart. Policy
-definitions live in memory for now — re-run `CREATE POLICY` on boot
-if you need them preserved.
+the `rls.enabled.{table}` key in `red.config`. On a persistent database,
+`CREATE POLICY` records the definition in the database and `DROP POLICY`
+records its removal. Run each as an autocommit statement.
+On open, RedDB validates and compiles the definitions
+before serving requests. An invalid stored definition stops the open.
+
+On a serverless deployment, policies travel with the database snapshot and WAL.
+A replacement worker recovers the policy version at the database's recovery
+point. [Serverless WAL archive and RPO](../deployment/serverless.md#wal-archive-and-rpo)
 
 ## Limitations
 
@@ -207,8 +214,6 @@ if you need them preserved.
   the proposed row before publication. For a state transition such as
   `ready` to `claimed`, authorize both states and select the source state
   in the query. There is no separate `WITH CHECK` clause yet.
-- Policies are in-memory; persistence of `CREATE POLICY` definitions
-  across restart is on the roadmap.
 - `BYPASSRLS` privilege for admin users is planned.
 
 ## See also

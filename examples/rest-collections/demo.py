@@ -25,14 +25,15 @@ def free_port():
 
 
 @contextlib.contextmanager
-def database(executable, port=0, meter=None):
-    with tempfile.TemporaryDirectory(prefix="reddb-rest-") as temp:
+def database(executable, port=0, meter=None, directory=None):
+    with (contextlib.nullcontext(directory) if directory else tempfile.TemporaryDirectory(prefix="reddb-rest-")) as temp:
         root = Path(temp)
-        password = secrets.token_urlsafe(32)
         secret = root / "bootstrap-password"
-        secret.write_text(password, encoding="ascii")
+        if not secret.exists():
+            secret.write_text(secrets.token_urlsafe(32), encoding="ascii")
+        password = secret.read_text(encoding="ascii")
         ui = root / "ui"
-        ui.mkdir()
+        ui.mkdir(exist_ok=True)
         shutil.copyfile(Path(__file__).with_name("playground.html"), ui / "index.html")
         port = port or free_port()
         origin = f"http://127.0.0.1:{port}"
@@ -43,6 +44,8 @@ def database(executable, port=0, meter=None):
                 "--bootstrap-cert-out", str(root / "unseal"), "--no-log-file"]
         # Isolate the demo from operator credentials and deployment presets.
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RED_", "REDDB_"))}
+        if (root / "unseal").exists():
+            env["REDDB_CERTIFICATE_FILE"] = str(root / "unseal")
         if meter:
             env["REDDB_REST_COUNTER_ORIGIN"], env["REDDB_REST_COUNTER_TOKEN"] = meter
         with (root / "startup.log").open("wb") as log:
@@ -57,7 +60,7 @@ def database(executable, port=0, meter=None):
                         _, reply = request(origin, "POST", "/auth/login",
                                            {"username": "demo_setup", "password": password})
                         break
-                    except (URLError, TimeoutError):
+                    except (URLError, ConnectionResetError, TimeoutError):
                         time.sleep(0.15)
                 else:
                     raise RuntimeError("RedDB startup timed out")
@@ -247,11 +250,12 @@ def main():
     with database(exe, args.port, meter=meter) as (db, admin, root):
         sessions = seed(db, admin, check=args.check)
         if args.check:
-            from checks import check, check_publications, check_shared_meter, check_visitor
+            from checks import check, check_policy_restart, check_publications, check_shared_meter, check_visitor
             check(db, sessions, db, admin)
             check_visitor(db, sessions, admin)
             check_shared_meter(database, exe, db, admin)
             check_publications(db, sessions, admin, exe)
+            check_policy_restart(database, seed, exe)
             return
         if args.enable_rest:
             query(db, admin, "SET CONFIG rest.enabled = true")

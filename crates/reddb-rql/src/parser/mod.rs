@@ -108,6 +108,10 @@ pub(crate) enum PlaceholderMode {
 }
 
 impl<'a> Parser<'a> {
+    pub(crate) fn source_through_current_token(&self) -> &'a str {
+        &self.lexer.source()[..self.current.end.offset as usize]
+    }
+
     /// Create a new parser with default DoS limits.
     pub fn new(input: &'a str) -> Result<Self, ParseError> {
         Self::with_limits(input, ParserLimits::default())

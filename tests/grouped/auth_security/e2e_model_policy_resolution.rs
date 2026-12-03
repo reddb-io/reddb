@@ -6,35 +6,110 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 #[test]
-fn restart_requires_owner_policy_before_tenant_rows_are_visible(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn restart_restores_owner_policy_and_preserves_revocation() -> Result<(), Box<dyn std::error::Error>>
+{
     use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
+    use reddb::storage::backend::LocalBackend;
+    use std::sync::Arc;
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("owned.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(path.clone()));
+    let remote = directory.path().join("objects").join("owned.rdb");
+    let open = |worker: &str| {
+        let backend = Arc::new(LocalBackend);
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join(worker).join("owned.rdb"))
+                .with_remote_backend(backend.clone(), remote.to_string_lossy())
+                .with_atomic_remote_backend(backend),
+        )
+    };
     let own = "CREATE POLICY own ON notes USING (owner=CURRENT_USER())";
     {
-        let rt = open()?;
+        let rt = open("creator")?;
         rt.execute_query("CREATE TABLE notes (id INT, org TEXT, owner TEXT) TENANT BY (org)")?;
         rt.execute_query("INSERT INTO notes (id,org,owner) VALUES (1,'a','writer'),(2,'a','peer'),(3,'b','writer')")?;
         rt.execute_query(own)?;
         rt.checkpoint()?;
     }
-    let rt = open()?;
-    set_current_auth_identity("writer".into(), Role::Write);
-    set_current_tenant("a".into());
-    let visible = || rt.execute_query("SELECT id FROM notes ORDER BY id");
-    assert!(visible()?.result.records.is_empty());
-    clear_current_auth_identity();
-    clear_current_tenant();
-    rt.execute_query(own)?;
-    set_current_auth_identity("writer".into(), Role::Write);
-    set_current_tenant("a".into());
-    let rows = visible()?.result.records;
-    clear_current_auth_identity();
-    clear_current_tenant();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
+    let ids = |rt: &RedDBRuntime, user: &str| {
+        set_current_auth_identity(user.into(), Role::Write);
+        set_current_tenant("a".into());
+        let result = rt.execute_query("SELECT id FROM notes ORDER BY id");
+        clear_current_auth_identity();
+        clear_current_tenant();
+        result.map(|r| {
+            r.result
+                .records
+                .into_iter()
+                .filter_map(|row| row.get("id").cloned())
+                .collect::<Vec<_>>()
+        })
+    };
+    {
+        let rt = open("replacement")?;
+        assert_eq!(ids(&rt, "writer")?, [Value::Integer(1)]);
+        assert_eq!(ids(&rt, "peer")?, [Value::Integer(2)]);
+        rt.execute_query("BEGIN")?;
+        assert!(rt.execute_query("DROP POLICY own ON notes").is_err());
+        rt.execute_query("ROLLBACK")?;
+        assert_eq!(ids(&rt, "writer")?, [Value::Integer(1)]);
+        rt.execute_query(
+            "CREATE POLICY own ON notes FOR SELECT TO write USING (owner=CURRENT_USER() AND id=2)",
+        )?;
+        rt.checkpoint()?;
+    }
+    {
+        let rt = open("revoker")?;
+        assert!(ids(&rt, "writer")?.is_empty());
+        assert_eq!(ids(&rt, "peer")?, [Value::Integer(2)]);
+        rt.execute_query("DROP POLICY own ON notes")?;
+        rt.checkpoint()?;
+    }
+    let rt = open("observer")?;
+    assert!(ids(&rt, "writer")?.is_empty());
+    assert!(ids(&rt, "peer")?.is_empty());
+    rt.execute_query("DROP POLICY IF EXISTS own ON notes")?;
+    Ok(())
+}
+
+#[test]
+fn cold_catalog_validates_policy_kind_and_keeps_legacy_gates_closed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("models.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(path.clone()));
+    {
+        let rt = open()?;
+        rt.execute_query("CREATE GRAPH links")?;
+        rt.execute_query("ALTER TABLE links ENABLE ROW LEVEL SECURITY")?;
+        rt.execute_query(
+            "  CREATE POLICY visible ON NODES OF links FOR SELECT TO read USING (label='ação')",
+        )?;
+        rt.execute_query("CREATE TABLE legacy (id INT)")?;
+        rt.execute_query("ALTER TABLE legacy ENABLE ROW LEVEL SECURITY")?;
+        rt.checkpoint()?;
+    }
+    {
+        let rt = open()?;
+        let matching = |kind| {
+            rt.matching_rls_policies_for_kind("links", Some("read"), PolicyAction::Select, kind)
+        };
+        assert_eq!(matching(PolicyTargetKind::Nodes).len(), 1);
+        assert!(matching(PolicyTargetKind::Edges).is_empty());
+        assert!(rt.is_rls_enabled("legacy"));
+        assert!(rt
+            .matching_rls_policies("legacy", Some("read"), PolicyAction::Select)
+            .is_empty());
+        rt.db().store().try_set_storage_metadata(
+            "rls.policies.v1.links",
+            &reddb::json::Value::String(
+                r#"{"visible":"CREATE POLICY visible ON wrong_table USING (id=1)"}"#.into(),
+            ),
+        )?;
+        rt.checkpoint()?;
+    }
+    assert!(open()
+        .err()
+        .is_some_and(|e| e.to_string().contains("invalid stored row policy")));
     Ok(())
 }
 
