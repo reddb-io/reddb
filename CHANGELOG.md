@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.48.2
+
+### Patch Changes
+
+- [#3137](https://github.com/reddb-io/reddb/pull/3137) [`0fe2d2f`](https://github.com/reddb-io/reddb/commit/0fe2d2f6c61bcbdb3f93320433398b92fe483863) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use the same 16-byte UUID key for indexed writes and lookups. Preserve declared UUID columns when converting an embedded database to paged storage so indexed AND queries continue to find legacy rows after reopening.
+
 ## 1.48.1
 
 ### Patch Changes
