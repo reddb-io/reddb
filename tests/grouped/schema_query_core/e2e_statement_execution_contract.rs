@@ -689,6 +689,57 @@ fn blob_cache_standalone_l2_recovers_after_namespace_flush() {
 }
 
 #[test]
+fn range_cache_survives_disjoint_updates_and_reloads_on_row_entry() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.path().join("range-cache.rdb"))
+            .with_durability_mode(reddb::api::DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0)
+            .with_bounded_disk_residency(true)
+            .with_memory_budget(1 << 30),
+    )
+    .expect("file-backed runtime");
+    for sql in [
+        "CREATE TABLE range_orders (id INTEGER PRIMARY KEY, store_id INTEGER, amount INTEGER)",
+        "CREATE INDEX range_orders_store ON range_orders (store_id) USING BTREE",
+        "INSERT INTO range_orders (id, store_id, amount) VALUES (1, 10, 100), (2, 20, 200)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    runtime.checkpoint().expect("checkpoint setup");
+    let low = "SELECT id, amount FROM range_orders WHERE store_id < 15 ORDER BY id";
+    let empty = "SELECT id FROM range_orders WHERE store_id = 30";
+    let read = |sql| runtime.execute_query(sql).expect("cached or uncached read");
+    assert_eq!(read(low).result.records.len(), 1);
+    assert!(read(empty).result.records.is_empty());
+
+    runtime
+        .execute_query("UPDATE range_orders SET amount = 250 WHERE id = 2")
+        .expect("disjoint update");
+    let hits = runtime.result_cache_metrics().0;
+    assert_eq!(read(low).result.records.len(), 1);
+    assert!(read(empty).result.records.is_empty());
+    assert_eq!(runtime.result_cache_metrics().0 - hits, 2);
+
+    runtime
+        .execute_query("UPDATE range_orders SET store_id = 30 WHERE id = 1")
+        .expect("move a row between the cached intervals");
+    assert!(read(low).result.records.is_empty());
+    assert_eq!(
+        read(empty).result.records[0].get("id"),
+        Some(&reddb_types::Value::Integer(1))
+    );
+
+    runtime
+        .execute_query("INSERT INTO range_orders (id, store_id, amount) VALUES (3, 3, 300)")
+        .expect("insert");
+    assert_eq!(
+        read(low).result.records[0].get("id"),
+        Some(&reddb_types::Value::Integer(3))
+    );
+}
+
+#[test]
 fn blob_result_cache_keeps_unrelated_entries_after_table_write() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE items (id INT)");

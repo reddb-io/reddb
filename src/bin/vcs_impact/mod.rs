@@ -278,7 +278,7 @@ mod tests {
         for sql in [
             "CREATE TABLE orders (id INT PRIMARY KEY, blocked BOOLEAN)",
             "ALTER TABLE orders SET VERSIONED = true",
-            "INSERT INTO orders VALUES (1, false), (2, true)",
+            "INSERT INTO orders (id, blocked) VALUES (1, false), (2, true)",
         ] {
             runtime.execute_query(sql).expect(sql);
         }
