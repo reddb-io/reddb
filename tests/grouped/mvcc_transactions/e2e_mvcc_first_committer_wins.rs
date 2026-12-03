@@ -1,9 +1,5 @@
 //! First-committer-wins conflicts for table-row logical identities.
 
-#[allow(dead_code)]
-#[path = "../../support/mod.rs"]
-mod support;
-
 use reddb::api::DurabilityMode;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -77,11 +73,11 @@ fn assert_conflict(message: &str) {
 
 #[test]
 fn simultaneous_commits_to_same_row_allow_one_writer() {
-    let db = support::temp_db_file("fcw-simultaneous");
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("data.rdb");
     let open = || {
         RedDBRuntime::with_options(
-            RedDBOptions::persistent(db.path())
-                .with_durability_mode(DurabilityMode::WalDurableGrouped),
+            RedDBOptions::persistent(&path).with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
         .expect("persistent runtime")
     };
