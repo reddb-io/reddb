@@ -1,0 +1,170 @@
+[
+  {
+    "kind": "DOCREF",
+    "ids": "small",
+    "writer": "precompact",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "kind": "DOCREF",
+    "ids": "large",
+    "writer": "precompact",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "kind": "VECTORREF",
+    "ids": "small",
+    "writer": "precompact",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "kind": "VECTORREF",
+    "ids": "large",
+    "writer": "precompact",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "kind": "DOCREF",
+    "ids": "small",
+    "writer": "baseline",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "kind": "DOCREF",
+    "ids": "large",
+    "writer": "baseline",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "kind": "VECTORREF",
+    "ids": "small",
+    "writer": "baseline",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "kind": "VECTORREF",
+    "ids": "large",
+    "writer": "baseline",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "kind": "DOCREF",
+    "ids": "small",
+    "writer": "candidate",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "kind": "DOCREF",
+    "ids": "large",
+    "writer": "candidate",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "kind": "VECTORREF",
+    "ids": "small",
+    "writer": "candidate",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "kind": "VECTORREF",
+    "ids": "large",
+    "writer": "candidate",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  }
+]

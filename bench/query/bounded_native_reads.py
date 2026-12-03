@@ -29,24 +29,22 @@ def main():
     parser.add_argument("output", type=Path, help="raw JSON Lines measurements")
     parser.add_argument("--candidate", type=Path, help="also test a new reader on the current compact files")
     parser.add_argument("--same-compact-file", action="store_true",
-                        help="measure all three readers on copies of the current writer's file")
-    parser.add_argument("--case", choices=["-".join(case[1:]) for case in cases],
-                        help="limit runs to one fixture")
-    parser.add_argument("--cycles", type=int, default=1, help="complete six-order repetitions")
+                        help="measure all readers on copies of the current writer's file")
+    parser.add_argument("--case", action="append", choices=["-".join(case[1:]) for case in cases],
+                        help="limit runs to selected fixtures (repeatable)")
+    parser.add_argument("--cycles", type=int, default=1, help="complete repetitions of all reader orders")
     args = parser.parse_args()
     if args.cycles < 1:
         parser.error("--cycles must be positive")
-    if args.same_compact_file and not args.candidate:
-        parser.error("--same-compact-file requires --candidate")
     builds = {"legacy": args.legacy.resolve(), "current": args.current.resolve()}
     if args.case:
-        cases = [case for case in cases if "-".join(case[1:]) == args.case]
+        cases = [case for case in cases if "-".join(case[1:]) in args.case]
     arms = [("legacy", "legacy"), ("current", "legacy"), ("current", "current")]
     if args.candidate:
         builds["candidate"] = args.candidate.resolve()
         arms = [("legacy", "legacy"), ("current", "current"), ("candidate", "current")]
     if args.same_compact_file:
-        arms = [(reader, "current") for reader, _ in arms]
+        arms = [(reader, "current") for reader in builds]
     with tempfile.TemporaryDirectory() as temp, args.output.open("w", encoding="utf-8") as out:
         root = Path(temp)
         for writer in dict.fromkeys(writer for _, writer in arms):
