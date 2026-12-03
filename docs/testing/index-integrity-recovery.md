@@ -61,8 +61,10 @@ A writable embedded close also writes a snapshot. Disk-resident paged tables
 bind the mark to the sealed primary tree and publish it in the catalog. Pending
 row overlays, an unavailable tree proof, and changes to the covered columns
 require a new scan. A hidden legacy value prevents certification even if it
-does not reserve a UNIQUE key today. The mark adds 36 bytes plus the table
-name per verified table, with a shared four-byte header per snapshot or catalog.
+does not reserve a UNIQUE key today. After a paged repair, the next clean open
+checks the replacement tree once before certifying its new generation.
+The mark adds 36 bytes plus the table
+name per verified table, with a shared four-byte tag and a variable-length table count.
 
 Older files receive the ordinary scan on their first open. The extension is
 optional and keeps the existing file version. Writers that omit the extension
@@ -83,3 +85,42 @@ the affected table are fenced while other tables continue serving writes.
 Invalid UUID values also require operator attention. A read-only open preserves
 the source. A versioned table with legacy keys requires branch-aware repair.
 For replicated stores, reconcile the files offline before starting replication.
+
+### Reopen qualification
+
+The Windows x86-64 qualification used 100,000 distinct native UUIDs, one
+128-byte text payload per row and a 128 MiB engine budget. The measured call
+opens a writable runtime, recovers the database and finishes startup. Closing
+the runtime, copying the fixture and starting the test process are outside the
+timer. The OS managed its file cache throughout the run.
+
+In the confirmation run, each observation opened a byte-identical copy in a
+fresh process. Eight pairs alternated the order of the forced scan and the
+normal verified open. The table reports medians.
+
+| Storage | Fixture bytes | Check with scan | Check with mark | Total with scan | Total with mark |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Embedded | 44,227,309 | 13.43 ms | 15 µs | 3,496 ms | 3,173 ms |
+| Disk-resident paged | 68,026,376 | 305.45 ms | 4 µs | 405 ms | 92 ms |
+
+All eight paged pairs improved. Their median paired saving was 317 ms. Only
+four embedded pairs improved. Embedded startup spanned 0.81–5.69 s across the
+two conditions. The embedded results isolate the saving in the UUID check.
+The first open of the unmarked file, timed once per fixture, took 594 ms
+embedded and 789 ms paged, including paged catalog publication.
+
+A second experiment repeatedly closed and reopened the same writable file
+within one process. Across eight alternating pairs, embedded opens had medians
+of 567.15 ms with the scan and 567.46 ms with the mark. The check itself took
+12.49 ms and 3.5 µs, respectively. Four of eight embedded pairs improved.
+Paged opens went from 341.94 ms to 61.20 ms, with all eight pairs improving.
+The paged check went from 281.01 ms to 3 µs.
+
+The following command runs the qualification with an optimized build.
+
+```sh
+cargo test --profile release-fast -p reddb-io-server --lib runtime::legacy_uuid_unique::tests::measure_verified_uuid_reopen -- --exact --ignored --nocapture
+```
+
+Set `REDDB_UUID_BENCH_SAME_FILE=1` to alternate opens of the same file in
+one process. Set `REDDB_UUID_BENCH_ROWS` to change the fixture size.

@@ -504,11 +504,17 @@ fn verified_checkpoint_with_new_legacy_wal_does_not_mask_collision() {
             _ => unreachable!(),
         };
         if !row.columns.is_empty() {
-            row.columns[1] = Value::text(ALT);
+            let pos = row
+                .schema
+                .as_ref()
+                .and_then(|names| names.iter().position(|c| c == "token"))
+                .unwrap_or(1);
+            row.columns[pos] = Value::text(ALT);
         }
         if let Some(named) = &mut row.named {
             named.insert("token".into(), Value::text(ALT));
         }
+        assert_eq!(field(row, 1, "token"), Some(&Value::text(ALT)));
         let mut changes = RowPublication::default();
         changes.replacements.push((TABLE.into(), old, None));
         rt.db().store().publish_rows(changes).unwrap();
@@ -541,7 +547,15 @@ fn verified_checkpoint_with_new_legacy_wal_does_not_mask_collision() {
         for _ in 0..2 {
             let rt = open(&path, paged);
             assert!(!OBSERVATION.get().unwrap().0);
-            let diagnostic = rt.legacy_uuid_unique_diagnostic(TABLE).expect("collision");
+            let diagnostic = rt.legacy_uuid_unique_diagnostic(TABLE).unwrap_or_else(|| {
+                panic!(
+                    "paged={paged} rows after WAL recovery: {:?}",
+                    rt.execute_query("SELECT id, token, payload FROM assets ORDER BY id")
+                        .unwrap()
+                        .result
+                        .records
+                );
+            });
             assert!(diagnostic.contains("1001 and 1002"), "{diagnostic}");
             assert_eq!(
                 rt.execute_query("SELECT id FROM assets")
@@ -609,19 +623,24 @@ fn newly_unique_column_requires_new_verification() {
 fn measure_verified_uuid_reopen() {
     use std::time::Instant;
     const TEST: &str = "runtime::legacy_uuid_unique::tests::measure_verified_uuid_reopen";
-    if let Some(path) = std::env::var_os("REDDB_UUID_BENCH_DB") {
-        let force = std::env::var_os("REDDB_UUID_FORCE_SCAN").is_some();
+    fn timed_open(path: &Path, paged: bool, force: bool) -> (u128, u128) {
         FORCE_SCAN.set(force);
         let start = Instant::now();
-        let rt = open(
-            Path::new(&path),
-            std::env::var_os("REDDB_UUID_PAGED").is_some(),
-        );
+        let rt = open(path, paged);
         let elapsed = start.elapsed();
         let (skipped, check) = OBSERVATION.get().unwrap();
         assert_eq!(skipped, !force);
-        println!("UUID_REOPEN {} {}", elapsed.as_micros(), check.as_micros());
         assert!(rt.legacy_uuid_unique_diagnostic(TABLE).is_none());
+        FORCE_SCAN.set(false);
+        (elapsed.as_micros(), check.as_micros())
+    }
+    if let Some(path) = std::env::var_os("REDDB_UUID_BENCH_DB") {
+        let (total, check) = timed_open(
+            Path::new(&path),
+            std::env::var_os("REDDB_UUID_PAGED").is_some(),
+            std::env::var_os("REDDB_UUID_FORCE_SCAN").is_some(),
+        );
+        println!("UUID_REOPEN {total} {check}");
         return;
     }
     fn copy_tree(from: &Path, to: &Path) -> u64 {
@@ -702,6 +721,11 @@ fn measure_verified_uuid_reopen() {
         }
         for pair in 0..8 {
             for force in [pair % 2 == 0, pair % 2 != 0] {
+                if std::env::var_os("REDDB_UUID_BENCH_SAME_FILE").is_some() {
+                    let (total, check) = timed_open(&path, paged, force);
+                    println!("same_file paged={paged} rows={rows} pair={pair} scan={force} open_us/check_us {total} {check}");
+                    continue;
+                }
                 let trial = tempfile::tempdir().unwrap();
                 let dest = trial.path().join("clone");
                 let bytes = copy_tree(&seed, &dest);

@@ -162,7 +162,8 @@ pub fn encode_verified_uuid_tables(out: &mut Vec<u8>, tables: &BTreeMap<String, 
     if tables.is_empty() {
         return;
     }
-    out.extend_from_slice(b"RDU1");
+    out.extend_from_slice(b"RDU2");
+    encode_native_dump_count(out, tables.len() as u32);
     for (name, signature) in tables {
         encode_native_dump_entity_record(out, name.as_bytes());
         out.extend_from_slice(signature);
@@ -173,17 +174,21 @@ pub fn decode_verified_uuid_tables(
     mut tail: &[u8],
     table_limit: u32,
 ) -> Option<BTreeMap<String, [u8; 32]>> {
-    tail = tail.strip_prefix(b"RDU1")?;
+    tail = tail.strip_prefix(b"RDU2")?;
+    // A small catalog occupies a fixed-size, zero-padded manifest page.
+    let mut header = 0;
+    let count = decode_native_dump_count(tail, &mut header).ok()?;
+    tail = tail.get(header..)?;
+    if count > table_limit || u64::from(count) > (tail.len() / 37) as u64 {
+        return None;
+    }
     let mut tables = BTreeMap::new();
-    while !tail.is_empty() {
+    for _ in 0..count {
         let mut pos = 0;
         let name = decode_native_dump_entity_record(tail, &mut pos).ok()?;
         let name = std::str::from_utf8(name).ok()?;
         let (signature, rest) = tail.get(pos..)?.split_first_chunk::<32>()?;
-        if tables.len() >= table_limit as usize
-            || name.is_empty()
-            || tables.insert(name.to_owned(), *signature).is_some()
-        {
+        if name.is_empty() || tables.insert(name.to_owned(), *signature).is_some() {
             return None;
         }
         tail = rest;
@@ -475,6 +480,12 @@ mod tests {
         let mut data = catalog();
         encode_catalog_resume(&mut data, &state).expect("encode");
         assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+        let mut padded = data.clone();
+        padded.resize(padded.len() + 4096, 0);
+        assert_eq!(
+            decode_catalog_resume(&padded).expect("inline catalog"),
+            decode_catalog_resume(&data).expect("catalog")
+        );
         data.pop();
         assert!(decode_catalog_resume(&data)
             .expect("valid resume")
