@@ -8,7 +8,7 @@ red server --http --path ./data/reddb.rdb --http-bind 127.0.0.1:5000
 
 ## Published collection resources
 
-The v1.48.0 candidate serves `/rest/v1/{collection}` and the alias `/v1/rest/{collection}` on the server's HTTP listener. REST is off by default for each database. An administrator sets `rest.resources` in `red.config` to publish existing collections and enables them with `SET CONFIG rest.enabled = true`. The server picks up changes on the next request. For a working example with schema, policies and curl requests, see the [REST collection guide](/guides/rest-api.md).
+Starting in v1.48.0, RedDB serves `/rest/v1/{collection}` and the alias `/v1/rest/{collection}` on the server's HTTP listener. REST is off by default for each database. An administrator sets `rest.resources` in `red.config` to publish existing collections and enables them with `SET CONFIG rest.enabled = true`. The server picks up changes on the next request. For a working example with schema, policies and curl requests, see the [REST collection guide](/guides/rest-api.md).
 
 ### Routes and permissions
 
