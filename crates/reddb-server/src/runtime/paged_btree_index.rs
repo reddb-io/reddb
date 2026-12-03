@@ -2214,6 +2214,114 @@ mod tests {
         }
     }
 
+    #[test]
+    fn embedded_1460_uuid_conversion_preserves_declared_type_and_conjunction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("converted.rdb");
+        let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
+        let mut source = flate2::read::GzDecoder::new(&fixture[..]);
+        std::io::copy(&mut source, &mut std::fs::File::create(&path).unwrap()).unwrap();
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(64 << 20)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        let uid = "uid='00112233-4455-6677-8899-aabbccddeeff'";
+        for phase in ["conversion", "reopen"] {
+            let runtime = open(&options);
+            assert!(runtime.db().store().pager().is_some());
+            assert!(
+                runtime
+                    .index_store_ref()
+                    .find_hash_index_for_column("events", "uid")
+                    .is_some(),
+                "missing UUID index at {phase}"
+            );
+            let contract = runtime.db().collection_contract("events").expect(phase);
+            let column = contract
+                .declared_columns
+                .iter()
+                .find(|c| c.name == "uid")
+                .expect(phase);
+            assert_eq!(
+                reddb_types::knowledge::resolve_type_name(&column.data_type),
+                Some(reddb_types::DataType::Uuid),
+                "{phase}"
+            );
+            for predicate in [format!("id=7 AND {uid}"), format!("{uid} AND id=7")] {
+                assert_eq!(
+                    ids(
+                        &runtime,
+                        &format!("SELECT id FROM events WHERE {predicate}")
+                    ),
+                    [7],
+                    "{phase}: {predicate}"
+                );
+            }
+            assert!(ids(
+                &runtime,
+                &format!("SELECT id FROM events WHERE {uid} AND id=8")
+            )
+            .is_empty());
+            runtime.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn embedded_conversion_replays_committed_wal_before_publishing() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("embedded.rdb");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&source)).unwrap();
+        runtime
+            .execute_query("CREATE TABLE events (id INTEGER, uid UUID)")
+            .unwrap();
+        runtime
+            .execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
+            .unwrap();
+        runtime.flush().unwrap();
+        runtime
+            .execute_query(
+                "INSERT INTO events (id,uid) VALUES (42,'00112233-4455-6677-8899-aabbccddeeff')",
+            )
+            .unwrap();
+        // Copy before close checkpoints the committed insert out of the WAL.
+        let path = directory.path().join("copy.rdb");
+        std::fs::copy(&source, &path).unwrap();
+        drop(runtime);
+        let artifact = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
+        assert!(
+            !crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact)
+                .unwrap()
+                .is_empty()
+        );
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        for _ in 0..2 {
+            let runtime = open(&options);
+            assert_eq!(ids(&runtime, "SELECT id FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' AND id=42"), [42]);
+            runtime.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn embedded_conversion_keeps_source_on_invalid_contracts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.rdb");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        runtime
+            .db()
+            .store()
+            .persist_aux_metadata(vec![0xff])
+            .unwrap();
+        drop(runtime);
+        let before = std::fs::read(&path).unwrap();
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        assert!(RedDBRuntime::with_options(options).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     /// `column IN (…)` and the targets of UPDATE and DELETE are found
     /// through the paged BTREE indexes: the collection itself cannot be walked.
     #[test]
