@@ -74,19 +74,31 @@ impl PrimaryReplicaWalRecord {
 }
 
 impl PrimaryReplicaFilePlan {
-    pub fn append_wal_record(&self, lsn: u64, payload: &[u8]) -> RdbFileResult<PathBuf> {
-        let segment_index = self.wal_segment_index(lsn);
-        let segment_end = self.wal_segment_end_lsn(segment_index);
-        let record_end = lsn
-            .checked_add(1)
-            .ok_or_else(|| RdbFileError::InvalidOperation("wal record lsn overflow".into()))?;
-        if record_end > segment_end {
-            return Err(RdbFileError::InvalidOperation(format!(
-                "wal record lsn range {lsn}..{record_end} crosses segment boundary {segment_end}"
-            )));
-        }
+    pub const WAL_APPEND_BATCH_LIMIT: usize = 8;
 
-        let path = self.wal_segment_path(lsn);
+    pub fn append_wal_record(&self, lsn: u64, payload: &[u8]) -> RdbFileResult<PathBuf> {
+        self.append_wal_records(&[(lsn, payload)])?;
+        Ok(self.wal_segment_path(lsn))
+    }
+
+    /// Publish in input order, replacing a segment once per group of at most eight.
+    /// Already durable prefixes are verified on retry.
+    pub fn append_wal_records(&self, records: &[(u64, &[u8])]) -> RdbFileResult<()> {
+        for chunk in records.chunks(Self::WAL_APPEND_BATCH_LIMIT) {
+            for group in
+                chunk.chunk_by(|a, b| self.wal_segment_index(a.0) == self.wal_segment_index(b.0))
+            {
+                self.append_segment_records(group)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_segment_records(&self, group: &[(u64, &[u8])]) -> RdbFileResult<()> {
+        let first = group[0].0;
+        let segment_index = self.wal_segment_index(first);
+        let segment_end = self.wal_segment_end_lsn(segment_index);
+        let path = self.wal_segment_path(first);
         let mut segment = match PrimaryReplicaWalSegment::read_from_path(&path) {
             Ok(segment) => segment,
             Err(RdbFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -110,22 +122,37 @@ impl PrimaryReplicaFilePlan {
                 segment.segment_index, segment_index
             )));
         }
-        if let Some(existing) = segment.records.iter().find(|record| record.lsn == lsn) {
-            if existing.payload == payload {
-                return Ok(path);
+        let original_len = segment.records.len();
+        for &(lsn, payload) in group {
+            let end = lsn
+                .checked_add(1)
+                .ok_or_else(|| RdbFileError::InvalidOperation("wal record lsn overflow".into()))?;
+            if end > segment_end {
+                return Err(RdbFileError::InvalidOperation(format!(
+                    "wal record lsn range {lsn}..{end} crosses segment boundary {segment_end}"
+                )));
             }
-            return Err(RdbFileError::InvalidOperation(format!(
-                "wal record lsn {lsn} already exists with a different payload"
-            )));
+            if let Ok(index) = segment
+                .records
+                .binary_search_by_key(&lsn, |record| record.lsn)
+            {
+                if segment.records[index].payload == payload {
+                    continue;
+                }
+                return Err(RdbFileError::InvalidOperation(format!(
+                    "wal record lsn {lsn} already exists with a different payload"
+                )));
+            }
+            let sequence = segment
+                .records
+                .last()
+                .map_or(0, |record| record.sequence.saturating_add(1));
+            segment.push(PrimaryReplicaWalRecord::new(sequence, lsn, payload))?;
         }
-        let sequence = segment
-            .records
-            .last()
-            .map(|record| record.sequence.saturating_add(1))
-            .unwrap_or(0);
-        segment.push(PrimaryReplicaWalRecord::new(sequence, lsn, payload))?;
-        segment.write_to_path(&path)?;
-        Ok(path)
+        if original_len < segment.records.len() {
+            segment.write_to_path(&path)?;
+        }
+        Ok(())
     }
 
     pub fn catchup_mode(&self, available_from_lsn: u64, replica_lsn: u64) -> ReplicaCatchupMode {

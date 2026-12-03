@@ -39,7 +39,7 @@ impl DurableLogicalRecord {
 }
 
 thread_local! {
-    static COMMIT_RECEIPTS: std::cell::RefCell<Vec<(usize, Option<u64>)>> =
+    static COMMIT_RECEIPTS: std::cell::RefCell<Vec<(usize, Option<u64>, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -55,13 +55,17 @@ impl CommitReceiptScope {
         let index = COMMIT_RECEIPTS.with(|frames| {
             let mut frames = frames.borrow_mut();
             let index = frames.len();
-            frames.push((Arc::as_ptr(&runtime.inner) as usize, None));
+            frames.push((Arc::as_ptr(&runtime.inner) as usize, None, false));
             index
         });
         Self {
             index,
             _thread: std::marker::PhantomData,
         }
+    }
+
+    pub(super) fn defer_counter_projection(&self) {
+        COMMIT_RECEIPTS.with(|frames| frames.borrow_mut()[self.index].2 = true);
     }
 
     pub(super) fn lsn(&self) -> Option<u64> {
@@ -127,6 +131,19 @@ impl PendingLogicalChanges {
 
 impl RedDBRuntime {
     pub(super) fn stage_or_publish_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
+        self.stage_logical_record(record, false)
+    }
+
+    pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
+        let defer = COMMIT_RECEIPTS.with(|frames| {
+            frames.borrow().last().is_some_and(|(owner, _, defer)| {
+                *defer && *owner == Arc::as_ptr(&self.inner) as usize
+            })
+        });
+        self.stage_logical_record(record, defer)
+    }
+
+    fn stage_logical_record(&self, record: ChangeRecord, defer: bool) -> RedDBResult<()> {
         if let Some(xid) = self
             .current_xid()
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
@@ -148,6 +165,9 @@ impl RedDBRuntime {
         // This path also retains already-running autocommits when an earlier
         // transaction's projection failed. Never skip an unpublished prefix.
         self.persist_logical_outbox(vec![record], 0, DeferredStoreWalActions::default())?;
+        if defer {
+            return Ok(());
+        }
         self.recover_transactional_replication().map_err(|error| {
             RedDBError::Internal(format!(
                 "commit is locally durable; replication publication is pending: {error}"
@@ -325,7 +345,7 @@ impl RedDBRuntime {
             .logical_allocated_lsn
             .store(last, Ordering::Release);
         COMMIT_RECEIPTS.with(|frames| {
-            for (runtime, receipt) in frames.borrow_mut().iter_mut() {
+            for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
                 if *runtime == Arc::as_ptr(&self.inner) as usize {
                     *receipt = Some(last);
                 }
@@ -389,16 +409,30 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn publish_transaction_outbox(&self, records: Vec<DurableLogicalRecord>) -> RedDBResult<()> {
+    fn publish_transaction_outbox(
+        &self,
+        records: impl Iterator<Item = DurableLogicalRecord>,
+    ) -> RedDBResult<()> {
         let Some(primary) = &self.inner.db.replication else {
             return Ok(());
         };
-        let publishes_new = records
-            .last()
-            .is_some_and(|record| record.lsn > primary.current_logical_lsn());
+        let head = primary.current_logical_lsn();
+        let mut publishes_new = false;
+        let mut pending =
+            Vec::with_capacity(reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT);
+        let flush = |pending: &mut Vec<(u64, Vec<u8>)>| -> RedDBResult<()> {
+            primary
+                .try_append_logical_records(pending)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            pending.clear();
+            Ok(())
+        };
         for record in records {
-            if record.lsn > primary.current_logical_lsn() {
-                if let Some(catalog) = &record.catalog_transaction {
+            publishes_new |= record.lsn > head;
+            if let Some(catalog) = &record.catalog_transaction {
+                // Keep the previous records visible before applying catalog changes.
+                flush(&mut pending)?;
+                if record.lsn > primary.current_logical_lsn() {
                     use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
                     LogicalChangeApplier::apply_record(
                         &self.inner.db,
@@ -407,10 +441,14 @@ impl RedDBRuntime {
                     )?;
                 }
             }
-            primary
-                .try_append_logical_record(record.lsn, record.bytes)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            pending.push((record.lsn, record.bytes));
+            if pending.len() == reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT
+                || record.catalog_transaction.is_some()
+            {
+                flush(&mut pending)?;
+            }
         }
+        flush(&mut pending)?;
         if publishes_new {
             replication_crash_point("after_projection");
         }
@@ -470,18 +508,31 @@ impl RedDBRuntime {
             decoded.push((id, xid, records));
         }
         decoded.sort_by_key(|(_, _, records)| records.first().map(|record| record.lsn));
+        let mut ready = decoded
+            .into_iter()
+            .take_while(|(_, xid, _)| !self.snapshot_manager().is_active(*xid));
         let mut previous = None;
-        for (id, xid, records) in decoded {
-            if self.snapshot_manager().is_active(xid) {
+        loop {
+            // Only coalesce outboxes already committed under the publication fence.
+            let mut group: Vec<_> = ready
+                .by_ref()
+                .take(reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT)
+                .collect();
+            if group.is_empty() {
                 break;
             }
-            self.publish_transaction_outbox(records)?;
-            // Retain the latest durable envelope as the canonical logical and
-            // CDC frontier, independent of the derived spool's lifetime.
-            if let Some(previous) = previous.replace(id) {
-                store
-                    .delete(OUTBOX_COLLECTION, previous)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            self.publish_transaction_outbox(
+                group
+                    .iter_mut()
+                    .flat_map(|(_, _, records)| records.drain(..)),
+            )?;
+            // Retain the latest durable envelope as the logical and CDC frontier.
+            for (id, _, _) in group {
+                if let Some(previous) = previous.replace(id) {
+                    store
+                        .delete(OUTBOX_COLLECTION, previous)
+                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                }
             }
         }
         Ok(())
