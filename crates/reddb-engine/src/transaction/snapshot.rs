@@ -779,15 +779,6 @@ impl SnapshotManager {
         }
     }
 
-    pub(super) fn forget_contested_predecessors(&self, writers: &[Xid]) {
-        if !writers.is_empty() {
-            let mut state = self.state.write();
-            for xid in writers {
-                state.contested_predecessors.remove(xid);
-            }
-        }
-    }
-
     pub(super) fn hides_contested_predecessor(
         &self,
         row: EntityId,

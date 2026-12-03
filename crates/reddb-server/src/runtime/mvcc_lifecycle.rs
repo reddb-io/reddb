@@ -560,6 +560,26 @@ impl RedDBRuntime {
         }
     }
 
+    /// The caller holds the publication fence. Keep individual WAL actions
+    /// bounded while appending the complete set before CDC or row visibility.
+    pub(super) fn persist_delete_postimages(
+        &self,
+        collection: &str,
+        entities: &[UnifiedEntity],
+    ) -> RedDBResult<()> {
+        let store = self.db().store();
+        let size = super::impl_dml::UPDATE_APPLY_CHUNK_SIZE;
+        let capture = (entities.len() > size && !UnifiedStore::deferred_store_wal_capture_active())
+            .then(|| DmlWalCapture::begin(self, false));
+        for chunk in entities.chunks(size) {
+            store.persist_entities_to_pager_wal_only(collection, chunk)?;
+        }
+        if let Some(capture) = capture {
+            store.append_deferred_store_wal_actions(capture.finish().actions)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_deferred_store_wal_for_dml<T>(
         &self,
         capture_autocommit_events: bool,

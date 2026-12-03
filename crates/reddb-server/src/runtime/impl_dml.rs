@@ -3229,25 +3229,30 @@ impl RedDBRuntime {
             effective_filter.as_ref(),
             maintenance_limit,
         );
-        let (ids_to_delete, capture_bulk) = {
+        let (ids_to_delete, batch_size) = {
             let _topology_guard = topology_lock.read();
             let ids = scan.find_target_ids()?;
             let bulk = ids.len() > UPDATE_APPLY_CHUNK_SIZE && self.current_xid().is_none();
-            let capturing = UnifiedStore::deferred_store_wal_capture_active();
-            let capture_bulk = bulk
-                && !capturing
+            let bulk_table = bulk
                 && self
                     .db()
                     .collection_contract_arc(&query.table)
                     .is_some_and(|contract| {
                         contract.declared_model == crate::catalog::CollectionModel::Table
                     });
-            let ids = if bulk && (capturing || capture_bulk) {
+            // Keep the table's topology and all logical row locks through
+            // conflict checking, WAL and visibility before emitting any CDC.
+            let batch_size = if bulk_table {
+                ids.len()
+            } else {
+                UPDATE_APPLY_CHUNK_SIZE
+            };
+            let ids = if bulk && !bulk_table && UnifiedStore::deferred_store_wal_capture_active() {
                 super::delete_publication::order_target_ids(self, &query.table, ids)?
             } else {
                 ids
             };
-            (ids, capture_bulk)
+            (ids, batch_size)
         };
 
         let needs_delete_events =
@@ -3257,43 +3262,33 @@ impl RedDBRuntime {
         // statement merely to stop sooner.
         let _durable_publication = super::query_budget::begin_durable_publication()?;
         self.validate_graph_changes(&query.table, &[], &ids_to_delete)?;
-        let publish = || -> RedDBResult<u64> {
-            let mut affected = 0;
-            for chunk in ids_to_delete.chunks(UPDATE_APPLY_CHUNK_SIZE) {
-                let deleted = self.delete_entities_batch(
+        let mut affected = 0;
+        for chunk in ids_to_delete.chunks(batch_size) {
+            let deleted = self.delete_entities_batch(
+                &query.table,
+                chunk,
+                topology_lock.read(),
+                effective_filter.as_ref(),
+                needs_delete_events,
+            )?;
+            #[cfg(test)]
+            self.index_store_ref().mutation_test_hook(
+                &query.table,
+                super::index_store::MutationTestPhase::BeforeEvents,
+            );
+            affected += deleted.affected;
+            if needs_delete_events && !deleted.changes.is_empty() {
+                let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
+                let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
+                self.emit_delete_events_for_collection(
                     &query.table,
-                    chunk,
-                    topology_lock.read(),
-                    effective_filter.as_ref(),
-                    needs_delete_events,
+                    &ids,
+                    &lsns,
+                    &deleted.pre_images,
                 )?;
-                #[cfg(test)]
-                self.index_store_ref().mutation_test_hook(
-                    &query.table,
-                    super::index_store::MutationTestPhase::BeforeEvents,
-                );
-                affected += deleted.affected;
-                if needs_delete_events && !deleted.changes.is_empty() {
-                    let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
-                    let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
-                    self.emit_delete_events_for_collection(
-                        &query.table,
-                        &ids,
-                        &lsns,
-                        &deleted.pre_images,
-                    )?;
-                }
             }
+        }
 
-            Ok(affected)
-        };
-        // Retain the earlier batches' tombstones and WAL until the final
-        // batch has passed conflict checking. Failure unwinds the full DELETE.
-        let affected = if capture_bulk {
-            self.with_deferred_store_wal_for_dml(true, publish)?
-        } else {
-            publish()?
-        };
         if affected > 0 {
             self.note_table_write(&query.table);
         }
@@ -3399,12 +3394,21 @@ mod tests {
             })));
         let update = "UPDATE bulk_conflict SET rev = rev + 1";
         for sql in [update, "DELETE FROM bulk_conflict"] {
+            let before = runtime.cdc_current_lsn();
             let error = runtime
                 .execute_query(sql)
                 .expect_err("pending tail row conflicts");
             assert!(
                 error.to_string().contains("serialization conflict"),
                 "{sql}: {error}"
+            );
+            assert!(
+                runtime
+                    .cdc_poll(before, rows + 1)
+                    .iter()
+                    .all(|event| event.collection != "bulk_conflict"
+                        || event.operation != crate::replication::cdc::ChangeOperation::Delete),
+                "aborted statement emitted a deletion"
             );
             let scan = runtime
                 .execute_query("SELECT rev FROM bulk_conflict")
@@ -3439,7 +3443,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_bulk_delete_keeps_global_row_lock_order_across_chunks() {
+    fn captured_bulk_table_delete_locks_all_rows_in_global_order() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -3499,8 +3503,7 @@ mod tests {
                     let runtime = weak_runtime.upgrade().expect("writer still alive");
                     let held =
                         super::super::delete_publication::pending_lock_keys(&runtime, collection);
-                    assert!(!held.is_empty());
-                    assert!(held.len() <= expected.len());
+                    assert_eq!(held.len(), expected.len());
                     let mismatch = held
                         .iter()
                         .zip(&expected)
@@ -3521,10 +3524,7 @@ mod tests {
             result.affected_rows,
             u64::try_from(count).expect("small fixture")
         );
-        assert!(
-            calls.load(Ordering::SeqCst) >= 2,
-            "fixture must cross an apply chunk"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(runtime
             .execute_query("SELECT id FROM bulk_lock_order")
             .expect("deleted rows")

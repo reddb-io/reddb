@@ -401,6 +401,52 @@ fn delete_then_update_same_logical_row_conflicts() {
 }
 
 #[test]
+fn enclosing_rollback_discards_released_writes_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("released.rdb");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_durability_mode(DurabilityMode::WalDurableGrouped),
+        )
+        .unwrap()
+    };
+    let rt = open();
+    exec(&rt, "CREATE TABLE released_writes (id INT, label TEXT)");
+    exec(
+        &rt,
+        "INSERT INTO released_writes (id, label) VALUES (1,'base')",
+    );
+    let row = rid(&rt, "released_writes", 1);
+    rt.checkpoint().unwrap();
+    for sql in [
+        "BEGIN",
+        "SAVEPOINT prior",
+        "UPDATE released_writes SET label='keep' WHERE id=1",
+        "RELEASE SAVEPOINT prior",
+        "SAVEPOINT enclosing",
+        "SAVEPOINT nested",
+        "UPDATE released_writes SET label='discard' WHERE id=1",
+        "RELEASE SAVEPOINT nested",
+        "ROLLBACK TO SAVEPOINT enclosing",
+        "COMMIT",
+    ] {
+        exec(&rt, sql);
+    }
+    assert_eq!(
+        label_for(&rt, "released_writes", row).as_deref(),
+        Some("keep")
+    );
+    drop(rt);
+    let reopened = open();
+    let rows = reopened
+        .execute_query("SELECT id, label, rid FROM released_writes")
+        .unwrap();
+    assert_eq!(rows.result.records.len(), 1);
+    assert_eq!(text(&rows.result.records[0], "label"), "keep");
+    assert_eq!(uint(&rows.result.records[0], "rid"), row);
+}
+
+#[test]
 fn stale_transaction_conflicts_with_autocommit_update() {
     let rt = rt();
     set_current_connection_id(43941);
