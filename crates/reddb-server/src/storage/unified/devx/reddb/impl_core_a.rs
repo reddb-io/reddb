@@ -320,7 +320,15 @@ impl RedDB {
         if let Some(parent) = local_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(local_path, bytes)?;
+        // Publish the image last. Its presence tells the next boot it can skip bootstrap.
+        let mut image = tempfile::NamedTempFile::new_in(
+            local_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        std::io::Write::write_all(image.as_file_mut(), &bytes)?;
+        image.as_file().sync_all()?;
 
         let metadata_binary_path =
             crate::physical::PhysicalMetadataFile::metadata_binary_path_for(local_path);
@@ -329,6 +337,7 @@ impl RedDB {
         let metadata_json_path =
             crate::physical::PhysicalMetadataFile::metadata_path_for(local_path);
         write_optional_snapshot_sidecar(&json, "metadata_json_hex", &metadata_json_path)?;
+        image.persist_noclobber(local_path)?;
         Ok(Some(snapshot_lsn))
     }
 
@@ -435,7 +444,8 @@ impl RedDB {
                         .map_err(|_| "authenticated replica snapshot bootstrap failed")?
                         .ok_or("authenticated replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
-                } else if let Ok(Some(snapshot_lsn)) = snapshot {
+                } else {
+                    let snapshot_lsn = snapshot?.ok_or("replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
                 }
             }

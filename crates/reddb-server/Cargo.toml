@@ -17,6 +17,7 @@ name = "reddb_server"
 path = "src/lib.rs"
 
 [dependencies]
+tempfile = "3"
 reddb-engine = { workspace = true }
 # Neutral keystone: the logical type vocabulary (Value/DataType/...) re-homed
 # from storage::schema (#1061, ADR 0052). storage::schema keeps a re-export shim.
@@ -206,8 +207,6 @@ harness = false
 http-body-util = "0.1"
 # Criterion benchmark harness for blob_cache_bench (#190).
 criterion = { version = "0.8", features = ["html_reports"] }
-# tempfile: L2-backed scenarios need a temp directory per bench group.
-tempfile = "3"
 # Used by `tests/compile_fail.rs` to assert that misuse of
 # `LeaseStore::new` (passing a non-CAS backend) fails to compile.
 trybuild = "1"
