@@ -754,7 +754,12 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     let access = json_field(&replies[0].body, "access_token").unwrap();
     let (mut open, handshake) = oauth_jwt_handshake(wire, access).await;
     assert_eq!(handshake.kind, MessageKind::AuthOk);
-    std::fs::write(east_record, "incomplete record").unwrap();
+    write_frame(&mut open, &build_query_frame(11, "SELECT 1").unwrap()).await;
+    assert_eq!(read_frame(&mut open).await.kind, MessageKind::Result);
+    // Keep the file length and all grant fields intact, but corrupt its JSON.
+    let mut damaged = saved.clone();
+    *damaged.last_mut().unwrap() = b'!';
+    std::fs::write(east_record, damaged).unwrap();
     write_frame(&mut open, &build_query_frame(12, "SELECT 1").unwrap()).await;
     let refused = read_frame(&mut open).await;
     assert_eq!(refused.kind, MessageKind::Error);

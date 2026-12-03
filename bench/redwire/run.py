@@ -71,7 +71,8 @@ def login(endpoint, tenant, secret):
         conn.close()
 
 
-def measure_cluster(server, client, counts, warmup, duration, worker_log_dir=None):
+def measure_cluster(server, client, counts, warmup, duration, worker_log_dir=None,
+                    logins_per_tenant=1):
     secret = secrets.token_hex(32)
     with tempfile.TemporaryDirectory(prefix="redwire-session-") as directory, ExitStack() as stack:
         root = Path(directory)
@@ -80,10 +81,17 @@ def measure_cluster(server, client, counts, warmup, duration, worker_log_dir=Non
             log = (stack.enter_context((worker_log_dir / f"{i}.log").open("wb"))
                    if worker_log_dir is not None else None)
             workers.append(start_worker(stack, root, i, server, secret, log))
+        for _ in range(logins_per_tenant - 1):
+            for i in range(4):
+                login(workers[0]["http"], i, secret)
         tokens = [login(workers[0]["http"], i, secret) for i in range(4)]
         records = list((root / "shared/db.rdb.credentials.v1").glob("?" * 64))
         if len(records) != len(tokens):
             raise RuntimeError("Expected one persistent grant record per tenant")
+        for record in records:
+            grants = json.loads(record.read_bytes())["grants"]
+            if sum(key.startswith("r:") for key in grants) != logins_per_tenant:
+                raise RuntimeError("Unexpected number of live logins in tenant record")
         runs = []
         for count in counts:
             cfg = {"workers": [w["wire"] for w in workers], "tokens": tokens,
@@ -112,9 +120,10 @@ def main():
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--duration", type=int, default=10)
+    parser.add_argument("--logins-per-tenant", type=int, default=1)
     args = parser.parse_args()
-    if min(args.rounds, args.warmup, args.duration) < 1:
-        parser.error("Rounds, warmup and duration must be positive")
+    if min(args.rounds, args.warmup, args.duration, args.logins_per_tenant) < 1:
+        parser.error("Rounds, warmup, duration and logins per tenant must be positive")
     bins = {"before": args.before.resolve(), "after": args.after.resolve()}
     hashes = {k: sha256(v) for k, v in bins.items()}
     if hashes["before"] == hashes["after"]:
@@ -126,7 +135,8 @@ def main():
         "revisions": {"before": args.before_revision, "after": args.after_revision},
         "binary_sha256": hashes, "client_binary": "after", "cargo_profile": "release",
         "query": "SELECT 1", "wire": "TCP loopback, one outstanding query per connection",
-        "storage": "Serverless + shared LocalBackend, one active browser login per tenant",
+        "storage": "Serverless + shared LocalBackend",
+        "active_logins_per_tenant": args.logins_per_tenant,
         "workers": 4, "tenants": 4, "connections": counts, "rounds": args.rounds,
         "p95_method": "Nearest rank of client round trips pooled across all sockets within a run",
         "qps_method": "Validated Result frames / wall seconds, including the final in-flight replies",
@@ -137,7 +147,7 @@ def main():
         versions = ["before", "after"] if i % 2 == 0 else ["after", "before"]
         for version in versions:
             for run in measure_cluster(bins[version], bins["after"], counts if i % 2 == 0 else counts[::-1],
-                                       args.warmup, args.duration):
+                                       args.warmup, args.duration, logins_per_tenant=args.logins_per_tenant):
                 run.update(round=i + 1, version=version)
                 report["runs"].append(run)
                 print(f"{i+1} {version} c{run['connections']} {run['qps']:.1f} qps, "

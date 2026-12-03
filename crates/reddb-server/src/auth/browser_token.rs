@@ -47,7 +47,9 @@
 //! the database credential registry. The connection rechecks that family before
 //! admitting each new data command. Logout removes the family for this login.
 
-use super::credential_registry::{owner_key, session_keys, CredentialRegistry, Grant};
+use super::credential_registry::{
+    owner_key, session_keys, CredentialRegistry, Grant, LoginGrantMemo,
+};
 use super::UserId;
 use parking_lot::RwLock;
 use std::collections::HashSet;
@@ -174,6 +176,7 @@ pub(crate) struct VerifiedBrowserCredential {
     owner: String,
     kind: TokenType,
     id: String,
+    grant_memo: LoginGrantMemo,
 }
 
 /// Reasons a token is refused. Kept distinct so the WS handshake and the
@@ -630,6 +633,7 @@ impl BrowserTokenAuthority {
             owner,
             kind: expected,
             id,
+            grant_memo: LoginGrantMemo::default(),
         };
         self.require_live(&credential, epoch_ms(now))?;
         Ok(credential)
@@ -642,8 +646,12 @@ impl BrowserTokenAuthority {
     ) -> Result<(), BrowserTokenError> {
         let registry = self.registry.read();
         let grant = match credential.kind {
-            TokenType::Access => registry.refresh_family(&credential.owner, &credential.id),
-            TokenType::Refresh => registry.get(&credential.owner, &format!("r:{}", credential.id)),
+            TokenType::Access => {
+                registry.refresh_family(&credential.owner, &credential.id, &credential.grant_memo)
+            }
+            TokenType::Refresh => registry
+                .get(&credential.owner, &format!("r:{}", credential.id))
+                .map(|grant| grant.map(Arc::new)),
         }
         .map_err(|_| BrowserTokenError::Unavailable)?
         .ok_or(BrowserTokenError::Revoked)?;

@@ -20,6 +20,11 @@ pub(crate) struct Grant {
 
 type Grants = BTreeMap<String, Grant>;
 
+// One memo belongs to one verified login. Its fingerprint is taken over all
+// bytes freshly read from the authoritative backend, including the revision.
+#[derive(Default)]
+pub(super) struct LoginGrantMemo(Mutex<Option<(blake3::Hash, Arc<Grant>)>>);
+
 // Local and S3 versions can be content hashes. Keep versions distinct even
 // when issuing and then revoking a token restores the previous set of grants.
 #[derive(Default, Serialize, Deserialize)]
@@ -132,12 +137,37 @@ impl CredentialRegistry {
     }
 
     /// Exactly one refresh grant per live family, including during rotation.
-    pub(super) fn refresh_family(&self, owner: &str, sid: &str) -> Result<Option<Grant>, String> {
-        let prefix = format!("r:{sid}.");
-        self.read_grant(owner, |grants| {
+    pub(super) fn refresh_family(
+        &self,
+        owner: &str,
+        sid: &str,
+        memo: &LoginGrantMemo,
+    ) -> Result<Option<Arc<Grant>>, String> {
+        let select = |grants: &Grants| {
+            let prefix = format!("r:{sid}.");
             let (key, grant) = grants.range(prefix.clone()..).next()?;
             key.starts_with(&prefix).then(|| grant.clone())
-        })
+        };
+        let Self::Shared(backend, root) = self else {
+            return self
+                .read_grant(owner, select)
+                .map(|grant| grant.map(Arc::new));
+        };
+        let Some(bytes) = backend
+            .read_control_record(&format!("{root}/{owner}"))
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let hash = blake3::hash(&bytes);
+        let mut saved = memo.0.lock();
+        if let Some((_, grant)) = saved.as_ref().filter(|(h, _)| *h == hash) {
+            return Ok(Some(Arc::clone(grant)));
+        }
+        let record: RemoteRecord = ::serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let grant = select(&record.grants).map(Arc::new);
+        *saved = grant.clone().map(|g| (hash, g));
+        Ok(grant)
     }
 
     /// Retry only on CAS contention. The closure is pure and may run again.
