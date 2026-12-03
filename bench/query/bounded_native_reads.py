@@ -26,17 +26,21 @@ def main():
     parser.add_argument("legacy", type=Path)
     parser.add_argument("current", type=Path)
     parser.add_argument("output", type=Path, help="raw JSON Lines measurements")
+    parser.add_argument("--candidate", type=Path, help="also test a new reader on the current compact files")
     args = parser.parse_args()
     builds = {"legacy": args.legacy.resolve(), "current": args.current.resolve()}
     cases = list(itertools.product(("bounded",), ("ROWREF", "DOCREF", "VECTORREF"), ("small", "large")))
     arms = [("legacy", "legacy"), ("current", "legacy"), ("current", "current")]
+    if args.candidate:
+        builds["candidate"] = args.candidate.resolve()
+        arms = [("legacy", "legacy"), ("current", "current"), ("candidate", "current")]
     with tempfile.TemporaryDirectory() as temp, args.output.open("w", encoding="utf-8") as out:
         root = Path(temp)
-        for writer, binary in builds.items():
+        for writer in ("legacy", "current"):
             for case in cases:
                 seed = root / writer / "-".join(case)
                 seed.mkdir(parents=True)
-                run(binary, "prepare", case, seed)
+                run(builds[writer], "prepare", case, seed)
         for trial, order in enumerate(itertools.permutations(arms), start=1):
             random.Random(trial).shuffle(cases)
             for case in cases:
