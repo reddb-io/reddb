@@ -209,20 +209,27 @@ impl DeletePublication {
                 .manager
                 .try_get(original.id, usize::MAX)?
                 .ok_or_else(|| RedDBError::NotFound(original.id.to_string()))?;
+            let xmax = self
+                .branch_epoch
+                .map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
             if self.autocommit_xid.is_some() {
-                let xmax = self
-                    .branch_epoch
-                    .map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
                 self.runtime.check_autocommit_predecessor(
                     &self.collection,
                     entity.logical_id(),
                     xmax,
                 )?;
             }
-            if let Some(epoch) = self.branch_epoch {
-                entity.set_branch_xmax(epoch, self.stamp);
-            } else {
-                entity.set_xmax(self.stamp);
+            if !self.runtime.xid_is_committed(xmax) {
+                if xmax != 0 && xmax != self.stamp {
+                    self.runtime
+                        .snapshot_manager()
+                        .record_contested_predecessor(entity.id, self.branch_epoch, xmax);
+                }
+                if let Some(epoch) = self.branch_epoch {
+                    entity.set_branch_xmax(epoch, self.stamp);
+                } else {
+                    entity.set_xmax(self.stamp);
+                }
             }
             self.manager
                 .update(entity.clone())
@@ -240,13 +247,20 @@ impl DeletePublication {
 
     pub(super) fn finish_transaction(mut self, connection_id: u64) {
         for original in &self.preimages {
+            let previous = self
+                .branch_epoch
+                .map_or(original.xmax, |epoch| original.branch_xmax(epoch));
+            if previous != 0 && previous != self.stamp {
+                self.runtime
+                    .snapshot_manager()
+                    .record_contested_predecessor(original.id, self.branch_epoch, self.stamp);
+            }
             self.runtime.record_pending_tombstone(
                 connection_id,
                 &self.collection,
                 original.id,
                 self.stamp,
-                self.branch_epoch
-                    .map_or(original.xmax, |epoch| original.branch_xmax(epoch)),
+                previous,
                 self.branch_epoch,
             );
         }

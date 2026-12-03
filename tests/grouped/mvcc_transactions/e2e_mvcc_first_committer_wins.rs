@@ -175,7 +175,7 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
 #[test]
 fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
     let dir = tempfile::tempdir().expect("temporary directory");
-    let path = dir.path().join("mixed.rdb");
+    let path = dir.path().join("data.rdb");
     let open = || {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_durability_mode(DurabilityMode::WalDurableGrouped),
@@ -183,10 +183,10 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
         .expect("persistent runtime")
     };
     let rt = open();
-    exec(&rt, "CREATE TABLE mixed (id INT PRIMARY KEY, rev INT)");
-    exec(&rt, "INSERT INTO mixed (id, rev) VALUES (1, 0)");
-    let original = rid(&rt, "mixed", 1);
-    let update = "UPDATE mixed SET rev = rev + 1 WHERE id = 1";
+    exec(&rt, "CREATE TABLE fcw_mixed_writers (id INT PRIMARY KEY, rev INT)");
+    exec(&rt, "INSERT INTO fcw_mixed_writers (id, rev) VALUES (1, 0)");
+    let original = rid(&rt, "fcw_mixed_writers", 1);
+    let update = "UPDATE fcw_mixed_writers SET rev = rev + 1 WHERE id = 1";
 
     set_current_connection_id(43971);
     exec(&rt, "BEGIN");
@@ -198,7 +198,7 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
     );
     set_current_connection_id(43972);
     assert_conflict(&exec_err(&rt, update));
-    assert_conflict(&exec_err(&rt, "DELETE FROM mixed WHERE id = 1"));
+    assert_conflict(&exec_err(&rt, "DELETE FROM fcw_mixed_writers WHERE id = 1"));
     set_current_connection_id(43971);
     exec(&rt, "COMMIT");
     set_current_connection_id(43972);
@@ -218,11 +218,16 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
 
     let verify = |rt: &RedDBRuntime| {
         for query in [
-            "SELECT rev, rid FROM mixed",
-            "SELECT rev, rid FROM mixed WHERE id = 1",
+            "SELECT id, rev, rid FROM fcw_mixed_writers",
+            "SELECT id, rev, rid FROM fcw_mixed_writers WHERE id = 1",
         ] {
             let result = rt.execute_query(query).expect("read committed row");
-            assert_eq!(result.result.records.len(), 1, "{query}");
+            assert_eq!(
+                result.result.records.len(),
+                1,
+                "{query}: {:?}",
+                result.result.records.iter().take(3).collect::<Vec<_>>()
+            );
             assert_eq!(uint(&result.result.records[0], "rev"), 2);
             assert_eq!(uint(&result.result.records[0], "rid"), original);
         }
@@ -402,6 +407,8 @@ fn stale_transaction_conflicts_with_autocommit_update() {
 
     set_current_connection_id(43942);
     exec(&rt, "BEGIN");
+    set_current_connection_id(43945);
+    exec(&rt, "BEGIN");
 
     set_current_connection_id(43943);
     exec(
@@ -414,7 +421,43 @@ fn stale_transaction_conflicts_with_autocommit_update() {
         &rt,
         &format!("UPDATE fcw_autocommit SET label = 'stale' WHERE rid = {eid}"),
     );
+    let own = rt
+        .execute_query("SELECT label FROM fcw_autocommit")
+        .expect("own staged row");
+    assert_eq!(own.result.records.len(), 1);
+    assert_eq!(text(&own.result.records[0], "label"), "stale");
+    set_current_connection_id(43944);
+    let scanned = rt
+        .execute_query("SELECT label FROM fcw_autocommit")
+        .expect("fresh reader");
+    assert_eq!(scanned.result.records.len(), 1);
+    assert_eq!(text(&scanned.result.records[0], "label"), "auto");
+    set_current_connection_id(43942);
     assert_conflict(&exec_err(&rt, "COMMIT"));
+
+    set_current_connection_id(43945);
+    exec(&rt, "SAVEPOINT before_delete");
+    exec(
+        &rt,
+        &format!("DELETE FROM fcw_autocommit WHERE rid = {eid}"),
+    );
+    let own = rt
+        .execute_query("SELECT label FROM fcw_autocommit")
+        .expect("own deletion");
+    assert!(own.result.records.is_empty());
+    set_current_connection_id(43944);
+    let scanned = rt
+        .execute_query("SELECT label FROM fcw_autocommit")
+        .expect("fresh reader during delete");
+    assert_eq!(scanned.result.records.len(), 1);
+    assert_eq!(text(&scanned.result.records[0], "label"), "auto");
+    set_current_connection_id(43945);
+    exec(&rt, "ROLLBACK TO SAVEPOINT before_delete");
+    assert_eq!(
+        label_for(&rt, "fcw_autocommit", eid).as_deref(),
+        Some("base")
+    );
+    exec(&rt, "COMMIT");
 
     set_current_connection_id(43944);
     assert_eq!(

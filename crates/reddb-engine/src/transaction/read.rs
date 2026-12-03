@@ -84,6 +84,15 @@ pub fn entity_visibility_check(
     ctx: &SnapshotContext,
     entity: &crate::storage::entity::UnifiedEntity,
 ) -> bool {
+    if (entity.xmax != 0 || entity.branch_version().is_some())
+        && ctx.manager.hides_contested_predecessor(
+            entity.id,
+            ctx.branch.as_ref().map(|view| view.writer_epoch),
+            &ctx.own_xids,
+        )
+    {
+        return false;
+    }
     let (Some(view), Some(version)) = (&ctx.branch, entity.branch_version()) else {
         return visibility_check(ctx, entity.xmin, entity.xmax);
     };

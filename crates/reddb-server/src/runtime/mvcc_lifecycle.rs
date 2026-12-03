@@ -725,19 +725,17 @@ impl RedDBRuntime {
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> bool {
-        xid != 0
-            && !own_xids.contains(&xid)
-            && !self
-                .inner
-                .transaction_state
-                .snapshot_manager()
-                .is_aborted(xid)
-            && !self
-                .inner
-                .transaction_state
-                .snapshot_manager()
-                .is_active(xid)
+        !own_xids.contains(&xid)
             && (xid > snapshot.xid || snapshot.in_progress.contains(&xid))
+            && self.xid_is_committed(xid)
+    }
+
+    pub(crate) fn xid_is_committed(&self, xid: u64) -> bool {
+        if xid == 0 {
+            return false;
+        }
+        let snapshots = self.snapshot_manager();
+        !snapshots.is_active(xid) && !snapshots.is_aborted(xid)
     }
 
     pub(crate) fn check_autocommit_predecessor(
