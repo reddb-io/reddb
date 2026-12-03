@@ -124,7 +124,7 @@ test-chaos-all:
 # duplicate allocation, growth beyond the warmup plateau, or checkpoint regression.
 # One sub-target per suite, so that `make -k` runs every suite and still fails
 # when any of them does: a failing line inside one recipe stops the recipe.
-STORAGE_APOCALYPSE_SUITES := storage-apocalypse-page-cache storage-apocalypse-portable storage-apocalypse-commit storage-apocalypse-checkpoint-deferral storage-apocalypse-inline storage-apocalypse-engine storage-apocalypse-integration
+STORAGE_APOCALYPSE_SUITES := storage-apocalypse-page-cache storage-apocalypse-portable storage-apocalypse-commit storage-apocalypse-cold-refill-plateau storage-apocalypse-checkpoint-deferral storage-apocalypse-inline storage-apocalypse-engine storage-apocalypse-integration
 .PHONY: test-storage-apocalypse $(STORAGE_APOCALYPSE_SUITES)
 test-storage-apocalypse: $(STORAGE_APOCALYPSE_SUITES)
 storage-apocalypse-page-cache:
@@ -132,7 +132,11 @@ storage-apocalypse-page-cache:
 storage-apocalypse-portable:
 	cargo test --locked -p reddb-io-engine --test portable -- --test-threads=1
 storage-apocalypse-commit:
-	cargo test --locked -p reddb-io-server --lib storage::unified::store::commit:: -- --test-threads=1 --nocapture
+	cargo test --locked -p reddb-io-server --lib storage::unified::store::commit:: -- --test-threads=1 --nocapture --skip cold_delete_refill_and_overflow_resize_plateau_100_cycles
+# Alone: it overflows its stack and aborts the process (reddb#3147), which
+# would keep every other suite of the same binary from running.
+storage-apocalypse-cold-refill-plateau:
+	cargo test --locked -p reddb-io-server --lib storage::unified::store::commit::storage_apocalypse::cold_delete_refill_and_overflow_resize_plateau_100_cycles -- --exact --test-threads=1
 storage-apocalypse-checkpoint-deferral:
 	cargo test --locked -p reddb-io-server --lib storage::unified::store::checkpoint_delta::reader_deferral_tests:: -- --test-threads=1
 storage-apocalypse-inline:
