@@ -281,6 +281,28 @@ impl SpillCodec for String {
     }
 }
 
+enum SpillDirectory {
+    Provided(PathBuf),
+    Temporary(Option<tempfile::TempDir>),
+}
+
+impl SpillDirectory {
+    fn for_write(&mut self) -> std::io::Result<&Path> {
+        match self {
+            Self::Provided(path) => Ok(path),
+            Self::Temporary(directory) => {
+                let dir = match directory {
+                    Some(dir) => dir,
+                    None => {
+                        directory.insert(tempfile::Builder::new().prefix("reddb-agg-").tempdir()?)
+                    }
+                };
+                Ok(dir.path())
+            }
+        }
+    }
+}
+
 /// Hash aggregation table with optional spill-to-disk overflow.
 ///
 /// Owns the in-memory `HashMap<K, S>` plus a list of `PathBuf`s
@@ -303,7 +325,7 @@ where
     mem_limit_bytes: usize,
     /// Directory where spill batches land. Each batch is a single
     /// file named `spill_{seq}.bin`.
-    spill_dir: PathBuf,
+    spill_dir: SpillDirectory,
     /// Owned batches in order of creation, including their committed framing.
     spilled_batches: Vec<SpillBatch>,
     /// Monotonic batch counter for unique filenames.
@@ -328,11 +350,31 @@ where
         mem_limit_bytes: usize,
         avg_entry_bytes: usize,
     ) -> Self {
+        Self::with_directory(
+            SpillDirectory::Provided(spill_dir.as_ref().to_owned()),
+            mem_limit_bytes,
+            avg_entry_bytes,
+        )
+    }
+
+    pub(crate) fn temporary(mem_limit_bytes: usize, avg_entry_bytes: usize) -> Self {
+        Self::with_directory(
+            SpillDirectory::Temporary(None),
+            mem_limit_bytes,
+            avg_entry_bytes,
+        )
+    }
+
+    fn with_directory(
+        spill_dir: SpillDirectory,
+        mem_limit_bytes: usize,
+        avg_entry_bytes: usize,
+    ) -> Self {
         Self {
             table: HashMap::new(),
             avg_entry_bytes,
             mem_limit_bytes,
-            spill_dir: spill_dir.as_ref().to_path_buf(),
+            spill_dir,
             spilled_batches: Vec::new(),
             next_seq: 0,
             total_spilled_bytes: 0,
@@ -377,7 +419,10 @@ where
         if self.table.is_empty() {
             return Ok(());
         }
-        let path = self.spill_dir.join(format!("spill_{}.bin", self.next_seq));
+        let path = self
+            .spill_dir
+            .for_write()?
+            .join(format!("spill_{}.bin", self.next_seq));
         self.next_seq += 1;
         let file = OpenOptions::new()
             .write(true)
@@ -669,8 +714,7 @@ impl AvgState {
 
 /// Phase 3.3 wiring entry point. Builds a `SpilledHashAgg` with
 /// production-grade defaults (`mem_limit_bytes = 64 MiB`,
-/// `avg_entry_bytes = 128`) targeting reddb's tmpfs at
-/// `/tmp/reddb-spill`. Used by `executors/aggregation.rs::execute_group_by`
+/// `avg_entry_bytes = 128`). Used by `executors/aggregation.rs::execute_group_by`
 /// when the input row count exceeds the in-memory threshold.
 ///
 /// The caller is expected to feed every row via `accumulate` and
@@ -679,22 +723,33 @@ impl AvgState {
 /// into its existing per-row loop without re-implementing the
 /// spill bookkeeping.
 ///
-/// Spill files land in a process-unique subdirectory so concurrent
-/// queries don't collide; the directory is auto-cleaned on Drop.
+/// The first spill creates a private temporary directory, removed on drop.
 pub fn spilled_hash_agg_default<K, S>() -> std::io::Result<SpilledHashAgg<K, S>>
 where
     K: std::hash::Hash + Eq + Clone + SpillCodec,
     S: Clone + Mergeable + SpillCodec,
 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("reddb-spill-{pid}-{seq}"));
-    std::fs::create_dir_all(&dir)?;
-    Ok(SpilledHashAgg::new(
-        dir,
-        64 * 1024 * 1024, // 64 MiB soft limit
-        128,              // avg bytes per (key, state) — tuned for SUM/COUNT
-    ))
+    Ok(SpilledHashAgg::temporary(64 * 1024 * 1024, 128))
+}
+
+#[cfg(test)]
+mod temporary_directory_tests {
+    use super::*;
+
+    #[test]
+    fn creates_directory_only_on_spill_and_removes_it_after_drain() {
+        let mut agg = SpilledHashAgg::<i64, CountState>::temporary(1024, 600);
+        agg.spill_partition().expect("empty partition");
+        agg.accumulate(1, CountState(2)).expect("in-memory group");
+        assert!(matches!(agg.spill_dir, SpillDirectory::Temporary(None)));
+        agg.accumulate(2, CountState(1)).expect("first spill");
+        let path = agg.spilled_batches[0].path.clone();
+        assert!(path.is_file());
+        agg.accumulate(1, CountState(5))
+            .expect("merge with spilled group");
+        let groups = agg.drain().expect("drain spilled and resident groups");
+        assert_eq!(groups[&1].0, 7);
+        assert_eq!(groups[&2].0, 1);
+        assert!(!path.parent().expect("spill directory").exists());
+    }
 }
