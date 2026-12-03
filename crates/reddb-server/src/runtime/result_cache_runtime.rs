@@ -298,6 +298,108 @@ fn decode_result_cache_payload(
 }
 
 impl RedDBRuntime {
+    pub(super) fn result_cache_range(
+        &self,
+        expr: &reddb_rql::ast::QueryExpr,
+    ) -> Option<crate::storage::unified::store::ResultCacheRange> {
+        use reddb_rql::ast::{
+            CompareOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, TableSource,
+        };
+        use reddb_types::{DataType, Value};
+
+        let QueryExpr::Table(query) = expr else {
+            return None;
+        };
+        // Bound the evidence to a direct table read with a single integer
+        // predicate. Expressions that could read other rows or resources use
+        // the ordinary collection proof.
+        if query.as_of.is_some()
+            || query.expand.is_some()
+            || query.sessionize.is_some()
+            || query.having.is_some()
+            || query.having_expr.is_some()
+            || !query.group_by.is_empty()
+            || !query.group_by_exprs.is_empty()
+            || matches!(query.source, Some(TableSource::Subquery(_)))
+            || query.order_by.iter().any(|order| {
+                order
+                    .expr
+                    .as_ref()
+                    .is_some_and(|expr| !matches!(expr, Expr::Column { .. }))
+            })
+            || query.select_items.is_empty()
+            || !query.select_items.iter().all(|item| match item {
+                SelectItem::Wildcard
+                | SelectItem::Expr {
+                    expr: Expr::Column { .. },
+                    ..
+                } => true,
+                SelectItem::Expr {
+                    expr: Expr::FunctionCall { name, args, .. },
+                    ..
+                } => {
+                    name.eq_ignore_ascii_case("count")
+                        && args
+                            .iter()
+                            .all(|arg| matches!(arg, Expr::Column { .. } | Expr::Literal { .. }))
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        let Filter::Compare {
+            field: FieldRef::TableColumn { table, column },
+            op,
+            value,
+        } = reddb_rql::sql_lowering::effective_table_filter(query)?
+        else {
+            return None;
+        };
+        if !(table.is_empty() || table == query.table || query.alias.as_deref() == Some(&table))
+            || !self
+                .index_store_ref()
+                .indexed_columns_set(&query.table)
+                .contains(&column)
+        {
+            return None;
+        }
+        let contract = self.db().collection_contract_arc(&query.table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::Table
+            || !contract.table_def.as_ref().is_some_and(|table| {
+                table
+                    .columns
+                    .iter()
+                    .any(|field| field.name == column && field.data_type == DataType::Integer)
+            })
+            || super::rls_injection::rls_is_enabled(self, &query.table)
+            || self.inner.views.read().contains_key(&query.table)
+        {
+            return None;
+        }
+        let value = match value {
+            Value::Integer(value) => value,
+            Value::UnsignedInteger(value) => i64::try_from(value).ok()?,
+            _ => return None,
+        };
+        let (start, end) = match op {
+            CompareOp::Eq => (value, value),
+            CompareOp::Lt => (i64::MIN, value.checked_sub(1)?),
+            CompareOp::Le => (i64::MIN, value),
+            CompareOp::Gt => (value.checked_add(1)?, i64::MAX),
+            CompareOp::Ge => (value, i64::MAX),
+            CompareOp::Ne => return None,
+        };
+        let range = crate::storage::unified::store::ResultCacheRange {
+            table: query.table.clone(),
+            column,
+            start,
+            end,
+        };
+        self.inner.db.store().enable_result_cache_ranges();
+        Some(range)
+    }
+
     fn invalidate_result_cache_during_wal_capture(&self) {
         DEFERRED_CACHE_INVALIDATION.with(|pending| pending.set(true));
         let store = self.inner.db.store();
@@ -474,7 +576,11 @@ impl RedDBRuntime {
         {
             return store.result_cache_epoch() == Some(entry.data_epoch);
         }
-        store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
+        if let Some(range) = entry.range.as_ref() {
+            store.result_cache_range_unchanged_since(entry.data_epoch, &entry.scopes, Some(range))
+        } else {
+            store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
+        }
     }
 
     fn get_blob_result_cache_entry(&self, key: &str, epoch: u64) -> Option<RuntimeQueryResult> {
@@ -524,6 +630,7 @@ impl RedDBRuntime {
             result: result.clone(),
             cached_at: std::time::Instant::now(),
             scopes,
+            range: None,
             data_epoch,
         };
         // The lifecycle gate may close while the durable cache read is in
@@ -817,6 +924,57 @@ impl RedDBRuntime {
 mod crash_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use std::sync::Arc;
+
+    #[test]
+    fn range_cache_survives_disjoint_updates_and_reloads_on_row_entry() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("range-cache.rdb"))
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0)
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(1 << 30),
+        )
+        .expect("file-backed runtime");
+        for sql in [
+            "CREATE TABLE range_orders (id INTEGER PRIMARY KEY, store_id INTEGER, amount INTEGER)",
+            "CREATE INDEX range_orders_store ON range_orders (store_id) USING BTREE",
+            "INSERT INTO range_orders VALUES (1, 10, 100), (2, 20, 200)",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        runtime.checkpoint().expect("checkpoint setup");
+        let low = "SELECT id, amount FROM range_orders WHERE store_id < 15 ORDER BY id";
+        let empty = "SELECT id FROM range_orders WHERE store_id = 30";
+        let read = |sql| runtime.execute_query(sql).expect("cached or uncached read");
+        assert_eq!(read(low).result.records.len(), 1);
+        assert!(read(empty).result.records.is_empty());
+
+        runtime
+            .execute_query("UPDATE range_orders SET amount = 250 WHERE id = 2")
+            .expect("disjoint update");
+        let hits = runtime.result_cache_metrics().0;
+        assert_eq!(read(low).result.records.len(), 1);
+        assert!(read(empty).result.records.is_empty());
+        assert_eq!(runtime.result_cache_metrics().0 - hits, 2);
+
+        runtime
+            .execute_query("UPDATE range_orders SET store_id = 30 WHERE id = 1")
+            .expect("move a row between the cached intervals");
+        assert!(read(low).result.records.is_empty());
+        assert_eq!(
+            read(empty).result.records[0].get("id"),
+            Some(&reddb_types::Value::Integer(1))
+        );
+
+        runtime
+            .execute_query("INSERT INTO range_orders VALUES (3, 3, 300)")
+            .expect("insert");
+        assert_eq!(
+            read(low).result.records[0].get("id"),
+            Some(&reddb_types::Value::Integer(3))
+        );
+    }
 
     const CHILD_PATH: &str = "REDDB_RESULT_CACHE_COMMIT_GAP_TEST_PATH";
     const CHILD_OPERATION: &str = "REDDB_RESULT_CACHE_COMMIT_GAP_TEST_OPERATION";

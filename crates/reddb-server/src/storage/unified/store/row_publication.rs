@@ -436,6 +436,15 @@ impl UnifiedStore {
         let mut before = Vec::new();
         let mut inserted = Vec::new();
         let mut deleted_ids = std::collections::HashSet::new();
+        let mut row_updates = (self.result_cache_ranges_enabled()
+            && rows.len() <= 16
+            && rows.iter().all(|row| {
+                row.versioned_update.is_some()
+                    && row.inserts.is_empty()
+                    && row.replacements.is_empty()
+                    && row.deletes.is_empty()
+            }))
+        .then(|| Vec::with_capacity(rows.len()));
         for request in &rows {
             for (collection, id, update) in request
                 .deletes
@@ -473,6 +482,19 @@ impl UnifiedStore {
                     return Err(StoreError::Io(std::io::Error::other(
                         "serialization conflict: row changed before grouped update publication",
                     )));
+                }
+                if let Some(evidence) = row_updates.as_mut() {
+                    if let Some(change) = update.and_then(|update| {
+                        super::result_cache_epoch::ResultCacheRowUpdate::from_entities(
+                            collection,
+                            &entity,
+                            &update.replacement,
+                        )
+                    }) {
+                        evidence.push(change);
+                    } else {
+                        row_updates = None;
+                    }
                 }
                 let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
                 before.push((
@@ -544,7 +566,10 @@ impl UnifiedStore {
             }) {
                 let track =
                     self.config.resident_memory_bytes_max.is_some() || !durable_updates.is_empty();
-                let epoch_guard = self.append_result_cache_epoch_action(&mut actions.actions)?;
+                let epoch_guard = self.append_result_cache_epoch_with_row_updates(
+                    &mut actions.actions,
+                    row_updates,
+                )?;
                 let references = commit
                     .append_ready_actions(&actions.actions, track)
                     .map_err(StoreError::Io)?;
