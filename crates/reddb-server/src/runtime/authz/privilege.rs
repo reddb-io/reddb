@@ -14,7 +14,10 @@ use super::policy_columns::*;
 /// hybrid search, and vector sources. The top-level table is the caller's
 /// business; synthetic subquery wrappers (`__subq_N`) and the source-free
 /// scalar table (`any`) name no real table and are skipped.
-fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<String>) {
+pub(in crate::runtime) fn collect_nested_read_tables(
+    expr: &reddb_rql::ast::QueryExpr,
+    out: &mut Vec<String>,
+) {
     use reddb_rql::ast::{QueryExpr, TableSource, VectorSource};
 
     fn push_table(name: &str, out: &mut Vec<String>) {
@@ -64,10 +67,31 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
             for e in &t.group_by_exprs {
                 collect_expr_subqueries(e, out);
             }
+            for order in &t.order_by {
+                if let Some(e) = &order.expr {
+                    collect_expr_subqueries(e, out);
+                }
+            }
         }
         QueryExpr::Join(j) => {
             walk_nested(&j.left, out);
             walk_nested(&j.right, out);
+            for item in &j.return_items {
+                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                    collect_expr_subqueries(expr, out);
+                }
+            }
+            if let Some(filter) = &j.filter {
+                collect_expr_subqueries(&reddb_rql::sql_lowering::filter_to_expr(filter), out);
+            }
+            if let Some(e) = &j.having {
+                collect_expr_subqueries(e, out);
+            }
+            for order in &j.order_by {
+                if let Some(e) = &order.expr {
+                    collect_expr_subqueries(e, out);
+                }
+            }
         }
         QueryExpr::Hybrid(h) => {
             walk_nested(&h.structured, out);

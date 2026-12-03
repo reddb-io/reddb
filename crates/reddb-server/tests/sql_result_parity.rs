@@ -15,6 +15,20 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn native_temporary_ddl_does_not_create_a_persistent_relation() {
+    let runtime = runtime_with_rows();
+    let error = runtime
+        .execute_query("CREATE TEMP TABLE transient_rows (id INT)")
+        .expect_err("session-less temporary DDL")
+        .to_string();
+    assert!(error.contains("temporary tables require a PostgreSQL session"));
+    assert!(runtime
+        .db()
+        .collection_contract_arc("transient_rows")
+        .is_none());
+}
+
+#[test]
 fn is_distinct_from_returns_a_boolean_for_nulls_and_values() {
     let runtime = runtime_with_rows();
     let result = runtime

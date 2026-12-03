@@ -21,6 +21,7 @@ use crate::auth::Role;
 use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
+use crate::runtime::temporary_tables::TemporaryTables;
 use crate::runtime::RedDBRuntime;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use reddb_rql::ast::QueryExpr;
@@ -77,6 +78,33 @@ struct PgPortal {
     row_description_sent: bool,
     result: Option<crate::runtime::OwnedQueryResult>,
     row_offset: usize,
+}
+
+struct PgQueryScope<'a> {
+    auth_context: Option<&'a PgAuthContext>,
+    temporary_tables: &'a mut TemporaryTables,
+}
+
+impl PgQueryScope<'_> {
+    fn execute_temporary(
+        &mut self,
+        runtime: &RedDBRuntime,
+        sql: &str,
+        params: &[ParamValue],
+    ) -> crate::RedDBResult<Option<crate::runtime::OwnedQueryResult>> {
+        if !self.temporary_tables.may_handle(sql) {
+            return Ok(None);
+        }
+        run_runtime_blocking(|| {
+            execute_with_pg_auth_context(self.auth_context, || {
+                let values = params.iter().cloned().map(Value::from).collect::<Vec<_>>();
+                self.temporary_tables
+                    .try_execute(runtime, sql, &values)?
+                    .map(|result| runtime.own_query_result(result))
+                    .transpose()
+            })
+        })
+    }
 }
 
 impl Default for PgWireConfig {
@@ -485,6 +513,7 @@ where
 
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
+    let mut temporary_tables = TemporaryTables::default();
     let prepared_registry = PreparedRegistry::new();
     let mut discard_until_sync = false;
 
@@ -532,11 +561,15 @@ where
             None
         };
 
+        let mut scope = PgQueryScope {
+            auth_context: auth_context.as_ref(),
+            temporary_tables: &mut temporary_tables,
+        };
         match frame {
             FrontendMessage::Query(sql) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_simple_query(&mut response, &runtime, auth_context.as_ref(), &sql).await?;
+                handle_simple_query(&mut response, &runtime, &mut scope, &sql).await?;
             }
             FrontendMessage::Parse(msg) => {
                 let mut response =
@@ -567,7 +600,7 @@ where
                 handle_describe(
                     &mut response,
                     &runtime,
-                    auth_context.as_ref(),
+                    &mut scope,
                     &prepared_registry,
                     &prepared,
                     &mut portals,
@@ -581,7 +614,7 @@ where
                 handle_execute(
                     &mut response,
                     &runtime,
-                    auth_context.as_ref(),
+                    &mut scope,
                     &prepared_registry,
                     &mut portals,
                     msg,
@@ -755,7 +788,7 @@ where
 async fn handle_describe<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
-    auth_context: Option<&PgAuthContext>,
+    scope: &mut PgQueryScope<'_>,
     prepared_registry: &PreparedRegistry,
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
@@ -803,7 +836,7 @@ where
             } else if is_row_returning_query(&portal.sql) {
                 let result = match execute_pg_query_result(
                     runtime,
-                    auth_context,
+                    scope,
                     prepared_registry,
                     portal.prepared_id,
                     &portal.sql,
@@ -831,7 +864,7 @@ where
 async fn handle_execute<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
-    auth_context: Option<&PgAuthContext>,
+    scope: &mut PgQueryScope<'_>,
     prepared_registry: &PreparedRegistry,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::ExecuteMessage,
@@ -862,7 +895,7 @@ where
     if portal.result.is_none() {
         match execute_pg_query_result(
             runtime,
-            auth_context,
+            scope,
             prepared_registry,
             portal.prepared_id,
             &portal.sql,
@@ -975,7 +1008,7 @@ fn bind_pg_params(
 
 fn execute_pg_query_result(
     runtime: &RedDBRuntime,
-    auth_context: Option<&PgAuthContext>,
+    scope: &mut PgQueryScope<'_>,
     prepared_registry: &PreparedRegistry,
     prepared_id: PreparedId,
     sql: &str,
@@ -985,6 +1018,13 @@ fn execute_pg_query_result(
     let bound = executor
         .bind(QueryRequest::prepared(prepared_id, params.to_vec()))
         .map_err(|err| err.to_string())?;
+    if let Some(result) = scope
+        .execute_temporary(runtime, sql, params)
+        .map_err(|err| err.to_string())?
+    {
+        return Ok(result);
+    }
+    let auth_context = scope.auth_context;
     if pg_scalar_select_param_index(sql).is_some() {
         let values = params.iter().cloned().map(Value::from).collect::<Vec<_>>();
         if let Some(result) = try_execute_pg_scalar_select(sql, &values) {
@@ -1364,7 +1404,7 @@ where
 async fn handle_simple_query<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
-    auth_context: Option<&PgAuthContext>,
+    scope: &mut PgQueryScope<'_>,
     sql: &str,
 ) -> Result<(), PgWireError>
 where
@@ -1392,26 +1432,30 @@ where
         return Ok(());
     }
 
-    let query_result = match translate_pg_catalog_query(runtime, sql) {
-        Ok(Some(result)) => runtime.own_query_result(crate::runtime::RuntimeQueryResult {
-            query: sql.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "pg-catalog",
-            result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        }),
-        Ok(None) => run_runtime_blocking(|| {
-            execute_with_pg_auth_context(auth_context, || {
-                runtime
-                    .execute_query(sql)
-                    .and_then(|result| runtime.own_query_result(result))
-            })
-        }),
+    let query_result = match scope.execute_temporary(runtime, sql, &[]) {
+        Ok(Some(result)) => Ok(result),
         Err(err) => Err(err),
+        Ok(None) => match translate_pg_catalog_query(runtime, sql) {
+            Ok(Some(result)) => runtime.own_query_result(crate::runtime::RuntimeQueryResult {
+                query: sql.to_string(),
+                mode: reddb_rql::modes::QueryMode::Sql,
+                statement: "select",
+                engine: "pg-catalog",
+                result,
+                affected_rows: 0,
+                statement_type: "select",
+                bookmark: None,
+                notice: None,
+            }),
+            Ok(None) => run_runtime_blocking(|| {
+                execute_with_pg_auth_context(scope.auth_context, || {
+                    runtime
+                        .execute_query(sql)
+                        .and_then(|result| runtime.own_query_result(result))
+                })
+            }),
+            Err(err) => Err(err),
+        },
     };
 
     match query_result {
@@ -1838,6 +1882,8 @@ fn classify_sqlstate(msg: &str) -> &'static str {
         || lower.contains("filter requires a boolean expression")
     {
         "42804" // datatype_mismatch
+    } else if detail.starts_with("temporary tables do not support ") {
+        "0A000" // feature_not_supported
     } else if lower.contains("aggregate functions are not allowed in filter")
         || detail == "aggregate functions are not allowed in where"
         || detail.starts_with("subquery uses ungrouped column ")
@@ -1874,6 +1920,107 @@ mod tests {
     use crate::storage::query::unified::UnifiedResult;
     use reddb_rql::modes::QueryMode;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn pg_temporary_tables_shadow_and_disappear_with_the_connection() {
+        async fn connect(
+            runtime: &Arc<RedDBRuntime>,
+        ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+            let (server, mut client) = tokio::io::duplex(64 * 1024);
+            let runtime = Arc::clone(runtime);
+            let handle = tokio::spawn(async move {
+                handle_connection(server, runtime, Arc::new(PgWireConfig::default()), None)
+                    .await
+                    .unwrap();
+            });
+            write_startup_params(&mut client, &[("user", "reddb")]).await;
+            while read_backend_frame(&mut client).await.0 != b'Z' {}
+            (client, handle)
+        }
+
+        async fn query(client: &mut tokio::io::DuplexStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+            write_frontend_frame(client, b'Q', cstring_body(sql)).await;
+            let mut frames = Vec::new();
+            loop {
+                let frame = read_backend_frame(client).await;
+                if frame.0 == b'Z' {
+                    return frames;
+                }
+                assert_ne!(frame.0, b'E', "{sql}: {:?}", frame.1);
+                frames.push(frame);
+            }
+        }
+
+        fn assert_row(frames: &[(u8, Vec<u8>)], expected: u8) {
+            let rows: Vec<_> = frames.iter().filter(|(tag, _)| *tag == b'D').collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1, [0, 1, 0, 0, 0, 1, expected]);
+        }
+
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        runtime
+            .execute_query("CREATE TABLE shared_name (n INT)")
+            .unwrap();
+        runtime
+            .execute_query("CREATE TABLE persistent_only (n INT)")
+            .unwrap();
+        runtime
+            .execute_query("INSERT INTO shared_name (n) VALUES (7)")
+            .unwrap();
+        let (mut first, first_handle) = connect(&runtime).await;
+        let (mut second, second_handle) = connect(&runtime).await;
+
+        let frames = query(&mut first, "CREATE TEMP TABLE shared_name (n INT)").await;
+        assert!(frames
+            .iter()
+            .any(|(tag, body)| *tag == b'C' && body == b"CREATE TABLE\0"));
+        query(&mut first, "INSERT INTO SHARED_NAME VALUES (1)").await;
+        assert_row(&query(&mut second, "SELECT n FROM shared_name").await, b'7');
+        query(
+            &mut second,
+            "CREATE TEMPORARY TABLE IF NOT EXISTS shared_name (n INT)",
+        )
+        .await;
+        query(&mut second, "INSERT INTO shared_name VALUES (2)").await;
+        assert_row(&query(&mut first, "SELECT * FROM SHARED_NAME").await, b'1');
+        assert_row(&query(&mut second, "SELECT n FROM shared_name").await, b'2');
+        for sql in [
+            "SELECT a.n FROM shared_name a JOIN persistent_only b ON a.n=b.n",
+            "SELECT n FROM persistent_only ORDER BY (SELECT n FROM shared_name)",
+        ] {
+            write_frontend_frame(&mut first, b'Q', cstring_body(sql)).await;
+            let (tag, body) = read_backend_frame(&mut first).await;
+            assert_eq!(tag, b'E', "{sql}");
+            assert_eq!(error_response_field(&body, b'C'), Some("0A000"));
+            assert_eq!(read_backend_frame(&mut first).await.0, b'Z');
+        }
+
+        query(&mut first, "BEGIN").await;
+        write_frontend_frame(
+            &mut first,
+            b'Q',
+            cstring_body("INSERT INTO shared_name VALUES (9)"),
+        )
+        .await;
+        let (tag, body) = read_backend_frame(&mut first).await;
+        assert_eq!(tag, b'E');
+        assert_eq!(error_response_field(&body, b'C'), Some("0A000"));
+        assert_eq!(read_backend_frame(&mut first).await.0, b'Z');
+        query(&mut first, "ROLLBACK").await;
+        assert_row(&query(&mut first, "SELECT n FROM shared_name").await, b'1');
+
+        query(&mut first, "DROP TABLE shared_name").await;
+        assert_row(&query(&mut first, "SELECT n FROM shared_name").await, b'7');
+
+        drop(second);
+        second_handle.await.unwrap();
+        let (mut third, third_handle) = connect(&runtime).await;
+        assert_row(&query(&mut third, "SELECT n FROM shared_name").await, b'7');
+        drop(first);
+        drop(third);
+        first_handle.await.unwrap();
+        third_handle.await.unwrap();
+    }
 
     async fn assert_pg_password_rejected(auth: Arc<AuthStore>, username: &str, password: &str) {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
@@ -2119,7 +2266,12 @@ mod tests {
             let prepared = registry
                 .prepare(&runtime, sql)
                 .expect("prepare utility or DML");
-            execute_pg_query_result(&runtime, None, &registry, prepared.id, sql, &params)
+            let mut temporary_tables = TemporaryTables::default();
+            let mut scope = PgQueryScope {
+                auth_context: None,
+                temporary_tables: &mut temporary_tables,
+            };
+            execute_pg_query_result(&runtime, &mut scope, &registry, prepared.id, sql, &params)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"))
         };
         execute("CREATE TABLE pg_utilities (id INT)", Vec::new());
@@ -2192,11 +2344,16 @@ mod tests {
         .await
         .unwrap();
 
+        let mut temporary_tables = TemporaryTables::default();
+        let mut scope = PgQueryScope {
+            auth_context: None,
+            temporary_tables: &mut temporary_tables,
+        };
         for _ in 0..2 {
             handle_execute(
                 &mut server_io,
                 &runtime,
-                None,
+                &mut scope,
                 &prepared_registry,
                 &mut portals,
                 super::super::protocol::ExecuteMessage {
