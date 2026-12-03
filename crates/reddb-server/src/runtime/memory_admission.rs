@@ -370,7 +370,10 @@ impl crate::RedDBRuntime {
         // every other writer for the whole table. One by memory pressure may
         // not: it is taken to make resident rows evictable, and a deferred
         // table keeps every changed row resident and its WAL uncut.
-        let deferral = if outgrowing.is_some() && self.reader_deferral_available() {
+        let deferral = if outgrowing.is_some()
+            && self.reader_deferral_available()
+            && crate::storage::unified::store::volume_checkpoint_deferral_enabled()
+        {
             crate::storage::unified::store::ReaderDeferral::Allowed
         } else {
             crate::storage::unified::store::ReaderDeferral::Never

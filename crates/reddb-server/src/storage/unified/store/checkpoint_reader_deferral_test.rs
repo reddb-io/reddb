@@ -238,9 +238,15 @@ impl Deadline {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let step = step.lock().map(|step| step.clone()).unwrap_or_default();
-                eprintln!("{test}: still at `{step}` after {limit:?}; threads:");
-                eprintln!("{}", thread_states());
-                eprintln!("{}", thread_stacks());
+                // Straight to the file descriptor: the test harness captures
+                // `eprintln!`, and loses it when the process aborts.
+                use std::io::Write;
+                let report = format!(
+                    "{test}: still at `{step}` after {limit:?}; threads:\n{}\n{}\n",
+                    thread_states(),
+                    thread_stacks()
+                );
+                let _ = std::io::stderr().write_all(report.as_bytes());
                 std::process::abort();
             });
         }
@@ -263,27 +269,25 @@ impl Drop for Deadline {
 }
 
 /// Every thread's stack, which names the lock each one waits for, from gdb
-/// when the machine has it.
+/// when the machine has it. gdb stops every thread of this process, the one
+/// waiting for it included, so its output goes to a file: through a pipe it
+/// would fill the pipe and wait for a reader it has stopped.
 fn thread_stacks() -> String {
-    match std::process::Command::new("timeout")
-        .args([
-            "60",
-            "gdb",
-            "-p",
-            &std::process::id().to_string(),
-            "-batch",
-            "-nx",
-        ])
-        .args(["-ex", "thread apply all bt 40"])
-        .output()
-    {
-        Ok(output) => format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-        Err(error) => format!("(no gdb: {error})"),
-    }
+    let path = std::env::temp_dir().join(format!("deferral-stacks-{}.txt", std::process::id()));
+    let Ok(file) = std::fs::File::create(&path) else {
+        return "(no file for the stacks)".into();
+    };
+    let errors = file.try_clone().expect("stack file");
+    let status = std::process::Command::new("timeout")
+        .args(["-s", "KILL", "300", "gdb", "-p", &std::process::id().to_string()])
+        .args(["-batch", "-nx", "-ex", "thread apply all bt 40"])
+        .stdin(std::process::Stdio::null())
+        .stdout(file)
+        .stderr(errors)
+        .status();
+    let stacks = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    format!("{status:?}\n{stacks}")
 }
 
 /// Name, scheduler state and kernel wait channel of every thread.
@@ -343,6 +347,7 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     deadline.step("deferring checkpoint");
     runtime
         .checkpoint_deferring_read_collections()
+        .map(|deferred| deferred.expect("deferral available"))
         .expect("checkpoint");
     deadline.step("stop writers");
     let checkpoint = started.elapsed();
@@ -390,6 +395,7 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     deadline.step("next checkpoint");
     runtime
         .checkpoint_deferring_read_collections()
+        .map(|deferred| deferred.expect("deferral available"))
         .expect("next checkpoint");
     assert!(of_ratings(take_republished_collections()).is_empty());
     assert!(of_ratings(take_deferred_collections()).is_empty());
@@ -424,6 +430,7 @@ fn a_crash_after_a_deferring_checkpoint_recovers_every_change() {
         deadline.step("deferring checkpoint");
         runtime
             .checkpoint_deferring_read_collections()
+            .map(|deferred| deferred.expect("deferral available"))
             .expect("deferring checkpoint");
         assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
         deadline.step("inserts after the deferring checkpoint");
@@ -468,6 +475,7 @@ fn a_crash_after_a_deferring_checkpoint_recovers_every_change() {
     deadline.step("checkpoint after recovery");
     recovered
         .checkpoint_deferring_read_collections()
+        .map(|deferred| deferred.expect("deferral available"))
         .expect("checkpoint after recovery");
     drop(recovered);
     deadline.step("reopen");
@@ -510,6 +518,7 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         let started = Instant::now();
         runtime
             .checkpoint_deferring_read_collections()
+            .map(|deferred| deferred.expect("deferral available"))
             .expect("checkpoint");
         let took = started.elapsed();
         let (written, longest_wait) = writers.stop();
@@ -552,6 +561,7 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
     deadline.step("checkpoint at the WAL bound");
     runtime
         .checkpoint_deferring_read_collections()
+        .map(|deferred| deferred.expect("deferral available"))
         .expect("checkpoint at the bound");
     set_reader_deferral_wal_bytes_max_for_test(0);
     release.join().expect("release thread");
@@ -583,6 +593,7 @@ fn without_a_reader_the_checkpoint_writes_the_delta_and_cuts_the_wal() {
     prepare(&runtime);
     runtime
         .checkpoint_deferring_read_collections()
+        .map(|deferred| deferred.expect("deferral available"))
         .expect("checkpoint");
     assert!(of_ratings(take_republished_collections()).is_empty());
     assert!(of_ratings(take_deferred_collections()).is_empty());
@@ -800,7 +811,7 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
     }
     if let Some(rows) = model.get("ratings") {
         // Through the index on `payload`, declared while the table was deferred.
-        if context.contains("explicit") || !context.contains("stage Some") {
+        {
             for id in [5i64, 1_050, 5_005, ROWS as i64 + 60] {
                 let found: Vec<i64> = runtime
                     .execute_query(&format!(
@@ -862,19 +873,30 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
     }
 }
 
-/// Where the child stops: `None` runs the whole scenario.
-const KILL_STAGES: &[&str] = &[
-    "first-deferral:collections",
-    "first-deferral:published",
-    "first-deferral:cut",
-    "after-first-deferral",
-    "second-deferral:published",
-    "second-deferral:cut",
-    "after-second-deferral",
-    "explicit:collections",
-    "explicit:published",
-    "explicit:cut",
-];
+/// How the store of a scenario is configured.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Profile {
+    /// Bounded disk residency, as the control stores run: scans hold bases
+    /// and checkpoints defer.
+    Bounded,
+    /// No bounded residency: no base to hold, nothing deferred, but the WAL
+    /// images kept for deltas (`finish_paged_write`) are exercised.
+    Unbounded,
+    /// Bounded, with strict checkpoints and no scans.
+    Control,
+}
+
+fn open_profile(path: &Path, profile: Profile) -> RedDBRuntime {
+    if profile != Profile::Unbounded {
+        return open(path);
+    }
+    let mut runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(path).with_memory_budget(64 * 1024 * 1024),
+    )
+    .expect("open runtime");
+    runtime.stop_background_tasks_for_test();
+    runtime
+}
 
 fn kill_now() -> ! {
     // SAFETY: sends a signal to this process; touches no memory.
@@ -884,11 +906,80 @@ fn kill_now() -> ! {
     unreachable!("SIGKILL returned");
 }
 
-/// The scenario, run in a child process: `stage` names where it is killed.
-/// `control` runs the same statements with strict checkpoints and no scans,
-/// to tell a defect of deferral from one of the statements themselves.
-fn deferral_scenario(directory: &Path, stage: Option<&str>, control: bool, deadline: &Deadline) {
-    let runtime = open(&directory.join("store.rdb"));
+/// Inserts one row at a time into `concurrent` while a checkpoint runs, and
+/// records each id after its statement returned: those must survive a kill.
+struct ConcurrentWriter {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl ConcurrentWriter {
+    fn start(runtime: &RedDBRuntime, directory: &Path) -> Self {
+        let runtime = runtime.clone();
+        let log_path = directory.join("concurrent.log");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let mut log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .expect("concurrent log");
+                let mut next: u64 = std::fs::read_to_string(&log_path)
+                    .map(|text| text.lines().count() as u64)
+                    .unwrap_or(0);
+                while !stop.load(Ordering::Acquire) {
+                    runtime
+                        .execute_query(&format!(
+                            "INSERT INTO concurrent (id, score, payload) VALUES ({next}, 1, 'c')"
+                        ))
+                        .expect("concurrent insert");
+                    writeln!(log, "{next}").expect("log");
+                    log.flush().expect("flush");
+                    next += 1;
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            })
+        };
+        Self { stop, thread }
+    }
+
+    fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        self.thread.join().expect("concurrent writer");
+    }
+}
+
+/// Every insert into `concurrent` that returned is there; at most the one in
+/// flight when the process died is there besides.
+fn verify_concurrent(runtime: &RedDBRuntime, directory: &Path, context: &str) {
+    let returned = std::fs::read_to_string(directory.join("concurrent.log"))
+        .map(|text| text.lines().count() as i64)
+        .unwrap_or(0);
+    let found: Vec<i64> = runtime
+        .execute_query("SELECT id FROM concurrent ORDER BY id")
+        .unwrap_or_else(|error| panic!("{context}: concurrent: {error}"))
+        .result
+        .records
+        .iter()
+        .map(|row| integer(row.get("id")))
+        .collect();
+    let prefix = found.len() as i64;
+    assert!(
+        found.iter().copied().eq(0..prefix) && (returned..=returned + 1).contains(&prefix),
+        "{context}: {returned} concurrent inserts returned, found {prefix}: {:?}",
+        &found[..found.len().min(20)]
+    );
+}
+
+/// The scenario, run in a child process: `stage` names where it is killed:
+/// `<checkpoint>:<point>` inside a checkpoint (see `arm_checkpoint_kill`), or
+/// `after-<checkpoint>` right after it.
+fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, deadline: &Deadline) {
+    let scans_held = profile == Profile::Bounded;
+    let runtime = open_profile(&directory.join("store.rdb"), profile);
     let mut scenario = Scenario {
         runtime: &runtime,
         model: Model::new(),
@@ -906,17 +997,24 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, control: bool, deadl
             "cut" => "cut",
             other => panic!("unknown kill point {other}"),
         });
+        // Writes keep arriving while the checkpoint runs.
+        let writer =
+            (name != "baseline").then(|| ConcurrentWriter::start(scenario.runtime, directory));
         arm_checkpoint_kill(point);
-        let deferred = if deferring && !control {
+        let deferred = if deferring && profile != Profile::Control {
             scenario
                 .runtime
                 .checkpoint_deferring_read_collections()
                 .expect("deferring checkpoint")
+                .expect("deferral available")
         } else {
             scenario.runtime.checkpoint().expect("checkpoint");
             Vec::new()
         };
         arm_checkpoint_kill(None);
+        if let Some(writer) = writer {
+            writer.stop();
+        }
         assert!(
             point.is_none(),
             "the kill at {name}:{point:?} was not reached"
@@ -929,9 +1027,17 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, control: bool, deadl
             kill_now();
         }
     };
+    let expect_deferred = |deferred: Vec<String>, expected: &[&str], context: &str| {
+        let expected: Vec<String> = if scans_held {
+            expected.iter().map(|name| name.to_string()).collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(deferred, expected, "{context}");
+    };
 
-    deadline.step("setup");
     // A table that will be deferred, with an index, and others beside it.
+    deadline.step("setup");
     scenario.create("ratings");
     scenario.insert("ratings", 0..ROWS as i64, |id| id % 7);
     scenario.sql("CREATE INDEX ratings_score ON ratings (score)");
@@ -939,11 +1045,13 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, control: bool, deadl
     scenario.insert("side", 0..2_000, |id| id % 5);
     scenario.create("doomed");
     scenario.insert("doomed", 0..100, |id| id);
+    scenario.sql("CREATE TABLE concurrent (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
     checkpoint(&scenario, "baseline", false);
 
-    deadline.step("changes before the first deferral");
     // Changes of every kind to the table a scan will hold, and to another
-    // that the same checkpoint publishes; a transaction left open across it.
+    // that the same checkpoint publishes; one transaction left open across it
+    // that commits later, another that rolls back.
+    deadline.step("changes before the first deferral");
     scenario.add_score("ratings", 0..UPDATED as i64, 100);
     scenario.delete("ratings", 1_000..1_100);
     scenario.insert("ratings", ROWS as i64..ROWS as i64 + 50, |_| 3);
@@ -951,32 +1059,36 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, control: bool, deadl
     scenario.delete("side", 1_500..1_600);
     {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        // Not in the model: uncommitted until after the first deferral.
         set_current_connection_id(901);
         scenario.sql("BEGIN");
-        // Not in the model: uncommitted until after the first deferral.
         scenario.sql("UPDATE ratings SET score = score + 7000 WHERE id >= 5000 AND id < 5010");
+        set_current_connection_id(902);
+        scenario.sql("BEGIN");
+        scenario.sql("UPDATE ratings SET score = score + 9000 WHERE id >= 6000 AND id < 6010");
+        scenario.sql("DELETE FROM side WHERE id >= 1000 AND id < 1010");
         clear_current_connection_id();
     }
     deadline.step("hold a scan of ratings");
-    let scan = (!control).then(|| HeldScan::start_on(&runtime, "ratings", None));
+    let scan = scans_held.then(|| HeldScan::start_on(&runtime, "ratings", None));
     let deferred = checkpoint(&scenario, "first-deferral", true);
-    assert!(
-        control || deferred == vec!["ratings".to_string()],
-        "first deferral: {deferred:?}"
-    );
+    expect_deferred(deferred, &["ratings"], "first deferral");
     if let Some(scan) = scan {
         scan.release();
     }
     stop_after(&scenario, "after-first-deferral");
 
+    // Between the two deferrals: one transaction commits and the other rolls
+    // back, the deferred table changes again and has its schema and indexes
+    // changed, tables are created, truncated and dropped, and another table
+    // gets an index.
     deadline.step("between the deferrals");
-    // Between the two deferrals: the transaction commits, the deferred table
-    // changes again and has its schema and indexes changed, tables are
-    // created, truncated and dropped, and another table gets an index.
     {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         set_current_connection_id(901);
         scenario.sql("COMMIT");
+        set_current_connection_id(902);
+        scenario.sql("ROLLBACK");
         clear_current_connection_id();
         scenario.add_score_model_only("ratings", 5_000..5_010, 7_000);
     }
@@ -997,23 +1109,20 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, control: bool, deadl
     scenario.drop_table("transient");
     scenario.drop_table("doomed");
 
-    deadline.step("hold scans of ratings and side");
     // Two tables held: the first deferred again, the second for the first time.
-    let scans = (!control).then(|| {
+    deadline.step("hold scans of ratings and side");
+    let scans = scans_held.then(|| {
         (
             HeldScan::start_on(&runtime, "ratings", None),
             HeldScan::start_on(&runtime, "side", None),
         )
     });
     let deferred = checkpoint(&scenario, "second-deferral", true);
-    assert!(
-        control || deferred == vec!["ratings".to_string(), "side".to_string()],
-        "second deferral: {deferred:?}"
-    );
+    expect_deferred(deferred, &["ratings", "side"], "second deferral");
     stop_after(&scenario, "after-second-deferral");
 
-    deadline.step("changes before the explicit checkpoint");
     // More changes, then an operator's checkpoint while both scans still run.
+    deadline.step("changes before the explicit checkpoint");
     scenario.add_score("ratings", 4_000..4_010, 3);
     scenario.delete("side", 0..10);
     scenario.insert("fresh", 50..60, |id| id);
@@ -1035,6 +1144,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, control: bool, deadl
         "an explicit checkpoint left a deferral"
     );
     verify(&runtime, &scenario.model, "after the explicit checkpoint");
+    verify_concurrent(&runtime, directory, "after the explicit checkpoint");
     scenario.save(directory);
 }
 
@@ -1052,76 +1162,125 @@ impl Scenario<'_> {
 fn the_deferral_scenario_without_deferral() {
     let deadline = Deadline::new("control scenario", Duration::from_secs(420));
     let directory = tempfile::tempdir().expect("temporary store");
-    deferral_scenario(directory.path(), None, true, &deadline);
+    deferral_scenario(directory.path(), None, Profile::Control, &deadline);
 }
 
-/// Kill the scenario at every stage, recover, compare everything, and do it
-/// again after a checkpoint and a reopen.
+/// Run the scenario in a child process killed at `stage`, recover, and
+/// compare everything; then a checkpoint that may defer, with a scan held, a
+/// reopen, an explicit checkpoint and another reopen, comparing each time.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_store_killed_around_deferring_checkpoints_recovers_every_committed_change() {
+fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile) {
     const CHILD: &str = "REDDB_TEST_DEFERRAL_SCENARIO_DIR";
-    const STAGE: &str = "REDDB_TEST_DEFERRAL_SCENARIO_STAGE";
     if let Some(directory) = std::env::var_os(CHILD) {
         let deadline = Deadline::new("deferral scenario child", Duration::from_secs(420));
-        let stage = std::env::var(STAGE).ok().filter(|stage| !stage.is_empty());
-        deferral_scenario(Path::new(&directory), stage.as_deref(), false, &deadline);
+        deferral_scenario(Path::new(&directory), stage, profile, &deadline);
         std::process::exit(0);
     }
-    let deadline = Deadline::new("deferral scenario", Duration::from_secs(3_000));
-    let stages: Vec<Option<&str>> = std::iter::once(None)
-        .chain(KILL_STAGES.iter().copied().map(Some))
-        .collect();
-    for stage in stages {
-        deadline.step(format!("stage {stage:?}"));
-        let directory = tempfile::tempdir().expect("temporary store");
-        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "storage::unified::store::checkpoint_delta::reader_deferral_tests::a_store_killed_around_deferring_checkpoints_recovers_every_committed_change",
-                "--nocapture",
-            ])
-            .env(CHILD, directory.path())
-            .env(STAGE, stage.unwrap_or(""))
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("scenario child");
-        let started = Instant::now();
-        while child.try_wait().expect("child status").is_none() {
-            if started.elapsed() > Duration::from_secs(900) {
-                let _ = child.kill();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+    let deadline = Deadline::new(test, Duration::from_secs(600));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            &format!("storage::unified::store::checkpoint_delta::reader_deferral_tests::{test}"),
+            "--nocapture",
+        ])
+        .env(CHILD, directory.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("scenario child");
+    let started = Instant::now();
+    while child.try_wait().expect("child status").is_none() {
+        if started.elapsed() > Duration::from_secs(500) {
+            let _ = child.kill();
+            break;
         }
-        let output = child.wait_with_output().expect("child output");
-        use std::os::unix::process::ExitStatusExt;
-        let killed = output.status.signal() == Some(libc::SIGKILL);
-        assert!(
-            if stage.is_some() {
-                killed
-            } else {
-                output.status.success()
-            },
-            "stage {stage:?}: {:?}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let model = load_model(directory.path());
-        let path = directory.path().join("store.rdb");
-        let context = format!("stage {stage:?}");
-        let recovered = open(&path);
-        verify(&recovered, &model, &format!("{context}, recovered"));
-        recovered.checkpoint().expect("checkpoint after recovery");
-        drop(recovered);
-        let reopened = open(&path);
-        verify(
-            &reopened,
-            &model,
-            &format!("{context}, checkpointed and reopened"),
-        );
+        std::thread::sleep(Duration::from_millis(50));
     }
+    let output = child.wait_with_output().expect("child output");
+    use std::os::unix::process::ExitStatusExt;
+    let killed = output.status.signal() == Some(libc::SIGKILL);
+    assert!(
+        if stage.is_some() {
+            killed
+        } else {
+            output.status.success()
+        },
+        "stage {stage:?}: {:?}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let model = load_model(directory.path());
+    let path = directory.path().join("store.rdb");
+    let context = format!("{profile:?} stage {stage:?}");
+    deadline.step("recover");
+    let recovered = open_profile(&path, profile);
+    verify(&recovered, &model, &format!("{context}, recovered"));
+    verify_concurrent(
+        &recovered,
+        directory.path(),
+        &format!("{context}, recovered"),
+    );
+    deadline.step("deferring checkpoint after recovery");
+    let scan = (profile == Profile::Bounded).then(|| HeldScan::start(&recovered, None));
+    recovered
+        .checkpoint_deferring_read_collections()
+        .expect("deferring checkpoint after recovery");
+    if let Some(scan) = scan {
+        scan.release();
+    }
+    verify(
+        &recovered,
+        &model,
+        &format!("{context}, deferring checkpoint after recovery"),
+    );
+    drop(recovered);
+    deadline.step("reopen");
+    let reopened = open_profile(&path, profile);
+    verify(&reopened, &model, &format!("{context}, reopened after it"));
+    reopened.checkpoint().expect("explicit checkpoint");
+    drop(reopened);
+    let reopened = open_profile(&path, profile);
+    verify(
+        &reopened,
+        &model,
+        &format!("{context}, explicit checkpoint and reopen"),
+    );
+    verify_concurrent(
+        &reopened,
+        directory.path(),
+        &format!("{context}, at the end"),
+    );
+}
+
+/// One test per stage, so each fits its own timeout and names what failed.
+macro_rules! kill_stage_tests {
+    ($($name:ident => $stage:expr, $profile:expr;)*) => {$(
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn $name() {
+            kill_stage(stringify!($name), $stage, $profile);
+        }
+    )*};
+}
+
+kill_stage_tests! {
+    killed_nowhere => None, Profile::Bounded;
+    killed_collecting_the_first_deferral => Some("first-deferral:collections"), Profile::Bounded;
+    killed_publishing_the_first_deferral => Some("first-deferral:published"), Profile::Bounded;
+    killed_keeping_the_wal_of_the_first_deferral => Some("first-deferral:cut"), Profile::Bounded;
+    killed_after_the_first_deferral => Some("after-first-deferral"), Profile::Bounded;
+    killed_collecting_the_second_deferral => Some("second-deferral:collections"), Profile::Bounded;
+    killed_publishing_the_second_deferral => Some("second-deferral:published"), Profile::Bounded;
+    killed_keeping_the_wal_of_the_second_deferral => Some("second-deferral:cut"), Profile::Bounded;
+    killed_after_the_second_deferral => Some("after-second-deferral"), Profile::Bounded;
+    killed_collecting_the_explicit_checkpoint => Some("explicit:collections"), Profile::Bounded;
+    killed_publishing_the_explicit_checkpoint => Some("explicit:published"), Profile::Bounded;
+    killed_cutting_the_wal_of_the_explicit_checkpoint => Some("explicit:cut"), Profile::Bounded;
+    unbounded_killed_nowhere => None, Profile::Unbounded;
+    unbounded_killed_publishing_the_first_checkpoint => Some("first-deferral:published"), Profile::Unbounded;
+    unbounded_killed_after_the_first_checkpoint => Some("after-first-deferral"), Profile::Unbounded;
+    unbounded_killed_publishing_the_explicit_checkpoint => Some("explicit:published"), Profile::Unbounded;
 }
 
 /// Rows of about a kilobyte into `side`, `count` of them from `first`.
@@ -1166,6 +1325,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
         assert_eq!(
             runtime
                 .checkpoint_deferring_read_collections()
+                .map(|deferred| deferred.expect("deferral available"))
                 .expect("checkpoint"),
             vec!["ratings".to_string()]
         );
@@ -1212,7 +1372,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
     let path = directory.path().join("store.rdb");
     let runtime = open(&path);
     assert_eq!(state(&runtime), expected(0));
-    assert_eq!(scalar(&runtime, "SELECT COUNT(*) AS n FROM side"), rows);
+    assert_side_holds(&runtime, rows, "recovered under the memory limit");
     // Past the bound a checkpoint that may defer does not: it cuts the WAL.
     deadline.step("past the bound");
     let store = runtime.db().store();
@@ -1232,16 +1392,52 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
     });
     let deferred = runtime
         .checkpoint_deferring_read_collections()
+        .map(|deferred| deferred.expect("deferral available"))
         .expect("checkpoint past the bound");
     release.join().expect("release");
     assert!(deferred.is_empty(), "deferred past the bound: {deferred:?}");
     let stats = store.checkpoint_deferral_stats();
     assert_eq!(stats.retained_wal_bytes, 0, "{stats:?}");
-    assert_eq!(scalar(&runtime, "SELECT COUNT(*) AS n FROM side"), next);
+    assert_side_holds(&runtime, next, "past the bound");
+    assert_eq!(state(&runtime), expected_with_first_ten_bumped());
     drop(store);
     drop(runtime);
     let reopened = open(&path);
-    assert_eq!(scalar(&reopened, "SELECT COUNT(*) AS n FROM side"), next);
+    assert_side_holds(&reopened, next, "reopened");
+    assert_eq!(state(&reopened), expected_with_first_ten_bumped());
+}
+
+/// `side` holds exactly the rows `fill_side` wrote, ids `0..rows`, each with
+/// its full payload.
+fn assert_side_holds(runtime: &RedDBRuntime, rows: u64, context: &str) {
+    let payload = "x".repeat(1_000);
+    let records = runtime
+        .execute_query("SELECT id, score, payload FROM side ORDER BY id")
+        .expect("scan side")
+        .result
+        .records;
+    assert_eq!(records.len() as u64, rows, "{context}: rows of side");
+    for (expected, row) in records.iter().enumerate() {
+        assert_eq!(integer(row.get("id")), expected as i64, "{context}: id");
+        assert_eq!(
+            integer(row.get("score")),
+            1,
+            "{context}: score of {expected}"
+        );
+        match row.get("payload") {
+            Some(reddb_types::Value::Text(text)) if **text == *payload => {}
+            other => panic!(
+                "{context}: payload of {expected}: {:?}",
+                other.map(|v| v.display_string().len())
+            ),
+        }
+    }
+}
+
+/// `expected(0)` with the score of ids 0..10 raised by one.
+fn expected_with_first_ten_bumped() -> (u64, u64) {
+    let (rows, sum) = expected(0);
+    (rows, sum + 10)
 }
 
 /// Each checkpoint validates the WAL's ownership journal before it may cut
@@ -1278,6 +1474,7 @@ fn measure_the_write_stall_with_200_mib_of_kept_wal() {
         let started = Instant::now();
         let deferred = runtime
             .checkpoint_deferring_read_collections()
+            .map(|deferred| deferred.expect("deferral available"))
             .expect("checkpoint");
         let took = started.elapsed();
         let (written, longest) = writers.stop();
@@ -1297,4 +1494,268 @@ fn measure_the_write_stall_with_200_mib_of_kept_wal() {
         measure(&format!("{label}, incremental again"), false);
         measure(&format!("{label}, full read"), true);
     }
+}
+
+/// A table of `2 * MAINTENANCE_PACED_FROM_ROWS + 500` rows and an empty one,
+/// published by a checkpoint.
+fn wide_store(directory: &Path) -> RedDBRuntime {
+    use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
+    let mut runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.join("wide.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true),
+    )
+    .expect("runtime");
+    runtime.stop_background_tasks_for_test();
+    for table in ["wide", "other"] {
+        runtime
+            .execute_query(&format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"
+            ))
+            .expect("create");
+    }
+    let rows = 2 * MAINTENANCE_PACED_FROM_ROWS as usize + 500;
+    for start in (0..rows).step_by(500) {
+        let values = (start..(start + 500).min(rows))
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!("INSERT INTO wide (id, grp) VALUES {values}"))
+            .expect("load");
+    }
+    runtime.checkpoint().expect("baseline");
+    runtime
+}
+
+/// A checkpoint by volume deferred a table a lazy cursor pinned, and was
+/// asked for again before every later statement: 40 statements took 40
+/// checkpoints and 40 deferrals. A deferred table is not the reason for one
+/// again for a while.
+#[test]
+fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
+    let _deadline = Deadline::new("volume backoff", Duration::from_secs(300));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let runtime = wide_store(directory.path());
+    let checkpoints = || runtime.checkpoints_completed_for_test();
+    let deferrals = || {
+        runtime
+            .db()
+            .store()
+            .checkpoint_deferral_stats()
+            .deferrals_total
+    };
+    let manager = runtime.db().store().get_collection("wide").expect("wide");
+    let mut cursor = manager
+        .try_paged_physical_cursor()
+        .expect("cursor")
+        .expect("paged cursor");
+    assert!(cursor.next().is_some());
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 2100")
+            .expect("update")
+            .affected_rows,
+        2_100
+    );
+    let (checkpoints_before, deferrals_before) = (checkpoints(), deferrals());
+    for id in 0..40 {
+        std::thread::sleep(Duration::from_millis(10));
+        runtime
+            .execute_query(&format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"))
+            .expect("insert");
+    }
+    let (taken, deferred) = (
+        checkpoints() - checkpoints_before,
+        deferrals() - deferrals_before,
+    );
+    drop(cursor);
+    assert!(taken <= 2, "40 statements took {taken} checkpoints");
+    assert!(
+        deferred <= 1,
+        "40 statements deferred the table {deferred} times"
+    );
+    // The cursor is gone: the table is published as usual.
+    runtime.checkpoint().expect("checkpoint");
+    assert!(runtime
+        .db()
+        .store()
+        .checkpoint_deferred_collections()
+        .is_empty());
+}
+
+/// The checkpoint's own staged copy of a table, gone stale because a writer
+/// kept writing, held the table's base and was taken for a reader: the
+/// flagged checkpoint copied the table and then left it unpublished with the
+/// WAL uncut, every time. With no reader, it must publish and cut.
+#[test]
+fn a_stale_staged_copy_is_not_taken_for_a_reader() {
+    let _deadline = Deadline::new("stale staged copy", Duration::from_secs(600));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let runtime = Arc::new(wide_store(directory.path()));
+    // More changed rows than a delta takes: the next checkpoint copies.
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
+            .expect("update")
+            .affected_rows,
+        6_000
+    );
+    let mut written = 0;
+    for round in 0..2u64 {
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let runtime = Arc::clone(&runtime);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut id = 10_000_000 + round * 1_000_000;
+                let first = id;
+                while !stop.load(Ordering::Relaxed) {
+                    runtime
+                        .execute_query(&format!("INSERT INTO wide (id, grp) VALUES ({id}, 7)"))
+                        .expect("concurrent insert");
+                    id += 1;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                id - first
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let deferred = runtime
+            .checkpoint_deferring_read_collections()
+            .expect("checkpoint")
+            .expect("deferral available");
+        stop.store(true, Ordering::Relaxed);
+        written += writer.join().expect("writer");
+        assert!(
+            deferred.is_empty(),
+            "round {round}: deferred {deferred:?} with no reader"
+        );
+        assert_eq!(
+            runtime
+                .db()
+                .store()
+                .checkpoint_deferral_stats()
+                .retained_wal_bytes,
+            0,
+            "round {round}: the WAL was not cut"
+        );
+    }
+    let total = 2 * crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS + 500 + written;
+    assert_eq!(scalar(&runtime, "SELECT COUNT(*) AS n FROM wide"), total);
+    assert_eq!(
+        scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+        6_000
+    );
+}
+
+/// A reader that arrives between the copy of a table and the installation of
+/// the copy as its base used to hold the writers until it ended. A checkpoint
+/// that may defer holds the base's lock from the copy to the installation, so
+/// no reader arrives in between, and finishes within its bounded waits.
+#[test]
+fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
+    let _deadline = Deadline::new("reader during copy", Duration::from_secs(600));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let runtime = Arc::new(wide_store(directory.path()));
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
+            .expect("update")
+            .affected_rows,
+        6_000
+    );
+    // Scans of `wide` back to back from another thread, each a fresh reader.
+    let stop = Arc::new(AtomicBool::new(false));
+    let scanner = {
+        let runtime = Arc::clone(&runtime);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut scans = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                runtime
+                    .execute_query("SELECT COUNT(*) AS n FROM wide WHERE grp = 0")
+                    .expect("scan");
+                scans += 1;
+            }
+            scans
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    let deferred = runtime
+        .checkpoint_deferring_read_collections()
+        .expect("checkpoint")
+        .expect("deferral available");
+    let took = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    let scans = scanner.join().expect("scanner");
+    eprintln!("checkpoint {took:?} with {scans} scans, deferred {deferred:?}");
+    assert!(
+        took < Duration::from_secs(60),
+        "the checkpoint took {took:?} with scans arriving"
+    );
+    // Published or deferred, the store holds every row.
+    assert_eq!(
+        scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+        6_000
+    );
+    runtime.checkpoint().expect("explicit");
+    assert!(runtime
+        .db()
+        .store()
+        .checkpoint_deferred_collections()
+        .is_empty());
+}
+
+#[test]
+fn volume_checkpoint_deferral_can_be_turned_off() {
+    // Read once per checkpoint by volume; the default is on.
+    let key = "RED_CHECKPOINT_DEFER_BY_VOLUME";
+    let before = std::env::var_os(key);
+    std::env::set_var(key, "false");
+    assert!(!crate::storage::unified::store::volume_checkpoint_deferral_enabled());
+    std::env::set_var(key, "on");
+    assert!(crate::storage::unified::store::volume_checkpoint_deferral_enabled());
+    match before {
+        Some(value) => std::env::set_var(key, value),
+        None => std::env::remove_var(key),
+    }
+}
+
+#[test]
+fn probe_negative_key_lookup_after_checkpoint() {
+    let directory = tempfile::tempdir().expect("temporary store");
+    let runtime = open(&directory.path().join("neg.rdb"));
+    runtime
+        .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)")
+        .expect("create");
+    let values = (0..100)
+        .map(|id| format!("({id}, {id}, 'p')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    runtime
+        .execute_query(&format!("INSERT INTO t (id, score, payload) VALUES {values}"))
+        .expect("insert");
+    let lookup = |label: &str| {
+        let records = runtime
+            .execute_query("SELECT id, score FROM t WHERE id = -1")
+            .expect("lookup")
+            .result
+            .records;
+        eprintln!("PROBE {label}: {:?}", records.iter().map(|row| (row.get("id").cloned(), row.get("score").cloned())).collect::<Vec<_>>());
+        records.len()
+    };
+    let before = lookup("resident");
+    runtime.checkpoint().expect("checkpoint");
+    let after = lookup("after checkpoint");
+    drop(runtime);
+    let reopened = open(&directory.path().join("neg.rdb"));
+    let records = reopened
+        .execute_query("SELECT id, score FROM t WHERE id = -1")
+        .expect("lookup")
+        .result
+        .records;
+    eprintln!("PROBE reopened: {}", records.len());
+    assert_eq!((before, after, records.len()), (0, 0, 0));
 }

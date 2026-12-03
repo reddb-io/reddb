@@ -21,6 +21,10 @@ fn runtime_pool_lock(runtime: &RedDBRuntime) -> std::sync::MutexGuard<'_, PoolSt
 /// holds waits at most `DEFERRING_READER_PATIENCE` (see
 /// `checkpoint_deferring_read_collections`).
 const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a checkpoint that may defer waits for scans, before it holds writers,
+/// once the WAL has stayed uncut for long enough: well inside the 30 s an HTTP
+/// handler gets by default.
+const DEFERRING_READER_PATIENCE_DUE: std::time::Duration = std::time::Duration::from_secs(20);
 /// The wait never exceeds this, whatever the read limit is.
 const CHECKPOINT_READER_PATIENCE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -101,20 +105,23 @@ impl RedDBRuntime {
     /// Only a store nothing copies the data file of right after a checkpoint
     /// may do that: with a remote backend, a serverless WAL archive or a
     /// writer lease, the checkpoint is followed by a snapshot of that file,
-    /// and this is the ordinary `checkpoint`.
-    pub fn checkpoint_deferring_read_collections(&self) -> RedDBResult<Vec<String>> {
+    /// and this is the ordinary `checkpoint`: the answer is then `None`.
+    pub fn checkpoint_deferring_read_collections(&self) -> RedDBResult<Option<Vec<String>>> {
         if !self.reader_deferral_available() {
             self.checkpoint()?;
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.checkpoint_local_with(crate::storage::unified::store::ReaderDeferral::Allowed)?;
-        Ok(self.inner.db.store().checkpoint_deferred_collections())
+        Ok(Some(
+            self.inner.db.store().checkpoint_deferred_collections(),
+        ))
     }
 
     /// Whether this store's checkpoints may ever defer a collection a reader
     /// holds: not when a snapshot of the data file follows them.
     pub(super) fn reader_deferral_available(&self) -> bool {
         self.inner.db.remote_backend.is_none()
+            && self.inner.db.remote_backend_atomic.is_none()
             && self.serverless_wal_archive().is_none()
             && self.lease_lifecycle().is_none()
     }
@@ -173,6 +180,11 @@ impl RedDBRuntime {
             // the WAL has stayed uncut for long enough.
             if store.checkpoint_may_defer_without_waiting(deferral) {
                 patience = patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE);
+            } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
+                // Asked for over HTTP, whose handlers are cut at 30 s by
+                // default: past that the request answers 503 and the store
+                // reports itself not ready until the checkpoint ends.
+                patience = patience.min(DEFERRING_READER_PATIENCE_DUE);
             }
             store.await_readers_of_changed_collections(patience);
         }

@@ -384,10 +384,13 @@ pub(super) fn pause_catalog_publication() {
     });
 }
 
+/// An SQL statement is admitted after a checkpoint and appends under its
+/// publication fence: with the publication paused it waits, and a process
+/// that dies then recovers without its row.
 #[test]
-fn unrelated_insert_recovers_while_sparse_catalog_publication_is_paused() {
+fn an_sql_insert_waits_for_a_paused_sparse_publication_and_recovery_drops_it() {
     sparse_catalog_recovery(
-        "unrelated_insert_recovers_while_sparse_catalog_publication_is_paused",
+        "an_sql_insert_waits_for_a_paused_sparse_publication_and_recovery_drops_it",
         true,
         |db| {
             let result = db
@@ -491,7 +494,7 @@ fn sparse_catalog_recovery(
     // with the publication half done: the row is there if and only if its
     // statement returned.
     let committed = match child.status.code() {
-        Some(72) => true,
+        Some(72) if !sql_waits_for_publication => true,
         Some(73) if sql_waits_for_publication => false,
         _ => panic!(
             "{test_name}: {:?}: {}",

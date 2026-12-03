@@ -17,6 +17,29 @@ const UNSHARED_BACKING_WAIT: std::time::Duration = std::time::Duration::from_mil
 const UNSHARED_BACKING_WAIT_PER_ROW: std::time::Duration = std::time::Duration::from_micros(25);
 const UNSHARED_BACKING_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// A collection's base locked for writing by a host that will install a new
+/// base under it; see `SegmentManager::reserve_backing`.
+pub struct BackingReservation<'a> {
+    guard: parking_lot::RwLockWriteGuard<'a, Option<BackingRead>>,
+    manager: &'a SegmentManager,
+}
+
+impl BackingReservation<'_> {
+    /// `SegmentManager::backing_root_page`, read under the reservation: the
+    /// manager's own accessor would wait for it.
+    pub fn root_page(&self) -> Option<u32> {
+        self.guard.as_ref().map(|base| base.root_page)
+    }
+
+    /// `SegmentManager::backing_count_at_root`, read under the reservation.
+    pub fn count_at_root(&self, root_page: u32) -> Option<u64> {
+        self.guard
+            .as_ref()
+            .filter(|base| base.root_page == root_page)
+            .map(|base| base.total_entities)
+    }
+}
+
 /// Why a delta could not have a collection's base to itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackingRefusal {
@@ -317,8 +340,79 @@ impl SegmentManager {
         format_version: u32,
         read_bytes_max: usize,
     ) -> Option<Vec<(u64, u64)>> {
-        if let Some(cut) = cut {
+        {
+            // What needs no change of the base is answered without its write
+            // lock, which waits for every reader of it.
             let backing = self.backing.read();
+            let cut_matches = cut.is_some_and(|cut| {
+                backing.as_ref().is_some_and(|base| {
+                    cut.matches(base, root_page, format_version, read_bytes_max)
+                }) && source.shares_primary_with(cut.source.as_ref())
+            });
+            if cut_matches {
+                if cut.is_some_and(|cut| source.shares_trees_with(cut.source.as_ref())) {
+                    return None;
+                }
+            } else if backing.as_ref().is_some_and(|base| {
+                self.installed_base_matches(
+                    base,
+                    &source,
+                    root_page,
+                    format_version,
+                    read_bytes_max,
+                    self.count() as u64,
+                )
+            }) {
+                return Some(self.checkpoint_revisions());
+            }
+        }
+        let mut backing = self.backing.write();
+        self.publish_checkpoint_backing_in(
+            &mut backing,
+            cut,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        )
+    }
+
+    /// As `publish_checkpoint_backing`, under a lock the host reserved
+    /// beforehand: no reader can arrive between that and this.
+    pub fn publish_checkpoint_backing_reserved<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        mut reservation: BackingReservation<'_>,
+        cut: Option<&CleanBackingCut>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+    ) -> Option<Vec<(u64, u64)>> {
+        debug_assert!(std::ptr::eq(reservation.manager, self));
+        self.publish_checkpoint_backing_in(
+            &mut reservation.guard,
+            cut,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        )
+    }
+
+    fn publish_checkpoint_backing_in<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        backing: &mut Option<BackingRead>,
+        cut: Option<&CleanBackingCut>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+    ) -> Option<Vec<(u64, u64)>> {
+        if let Some(cut) = cut {
             if backing
                 .as_ref()
                 .is_some_and(|base| cut.matches(base, root_page, format_version, read_bytes_max))
@@ -327,25 +421,34 @@ impl SegmentManager {
                 if source.shares_trees_with(cut.source.as_ref()) {
                     return None;
                 }
-                // Only the lookup tree changed. Writers are fenced by the host,
-                // so releasing the shared guard here cannot replace the base.
-                drop(backing);
-                self.backing
-                    .write()
-                    .as_mut()
-                    .expect("fenced checkpoint base")
-                    .source = Arc::new(source);
+                // Only the lookup tree changed.
+                backing.as_mut().expect("fenced checkpoint base").source = Arc::new(source);
                 return None;
             }
         }
-        self.install_paged_backing(
+        let total_entities = self.count() as u64;
+        self.install_paged_backing_in(
+            backing,
             source,
             root_page,
             format_version,
             read_bytes_max,
-            self.count() as u64,
+            total_entities,
         );
         Some(self.checkpoint_revisions())
+    }
+
+    /// The base's lock, held for writing within `wait`: no reader of the base
+    /// is in progress, and none can start until the reservation is used or
+    /// dropped. For a host that installs a new base later in the same
+    /// publication and must not wait for a reader then.
+    pub fn reserve_backing(&self, wait: std::time::Duration) -> Option<BackingReservation<'_>> {
+        self.backing
+            .try_write_for(wait)
+            .map(|guard| BackingReservation {
+                guard,
+                manager: self,
+            })
     }
 
     /// Install a published base under the host's write fence. An untouched cold
@@ -361,20 +464,74 @@ impl SegmentManager {
         total_entities: u64,
     ) {
         if self.backing.read().as_ref().is_some_and(|base| {
-            base.root_page == root_page
-                && base.format_version == format_version
-                && base.read_bytes_max == read_bytes_max
-                && base.total_entities == total_entities
-                && base.removed.is_empty()
-                && base.logged_removals.is_empty()
-                && source.shares_trees_with(base.source.as_ref())
-                && self.consolidation.read().is_none()
-                && self.growing.read().is_none()
-                && self.sealed.read().is_empty()
+            self.installed_base_matches(
+                base,
+                &source,
+                root_page,
+                format_version,
+                read_bytes_max,
+                total_entities,
+            )
         }) {
             return;
         }
-        self.install_backing(
+        let mut backing = self.backing.write();
+        self.install_paged_backing_in(
+            &mut backing,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+            total_entities,
+        );
+    }
+
+    fn installed_base_matches<P: crate::storage::page_store::PageStore + Send + Sync + 'static>(
+        &self,
+        base: &BackingRead,
+        source: &crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+        total_entities: u64,
+    ) -> bool {
+        base.root_page == root_page
+            && base.format_version == format_version
+            && base.read_bytes_max == read_bytes_max
+            && base.total_entities == total_entities
+            && base.removed.is_empty()
+            && base.logged_removals.is_empty()
+            && source.shares_trees_with(base.source.as_ref())
+            && self.consolidation.read().is_none()
+            && self.growing.read().is_none()
+            && self.sealed.read().is_empty()
+    }
+
+    fn install_paged_backing_in<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        backing: &mut Option<BackingRead>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+        total_entities: u64,
+    ) {
+        if backing.as_ref().is_some_and(|base| {
+            self.installed_base_matches(
+                base,
+                &source,
+                root_page,
+                format_version,
+                read_bytes_max,
+                total_entities,
+            )
+        }) {
+            return;
+        }
+        self.install_backing_in(
+            backing,
             Arc::new(source),
             root_page,
             format_version,
@@ -394,6 +551,25 @@ impl SegmentManager {
         total_entities: u64,
     ) {
         let mut backing = self.backing.write();
+        self.install_backing_in(
+            &mut backing,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+            total_entities,
+        );
+    }
+
+    fn install_backing_in(
+        &self,
+        backing: &mut Option<BackingRead>,
+        source: Arc<dyn CollectionRead + Send + Sync>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+        total_entities: u64,
+    ) {
         let mut consolidation = self.consolidation.write();
         let mut growing = self.growing.write();
         let mut sealed = self.sealed.write();
@@ -1279,6 +1455,25 @@ impl SegmentManager {
     ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
         let backing = self.backing.read();
         let backing = backing.as_ref()?;
+        let mut overlay: FrozenOverlay = backing.removed.iter().map(|id| (*id, None)).collect();
+        self.for_each_entity_with_metadata(|entity, metadata| {
+            if let Some(bytes) = encode(entity, metadata) {
+                overlay.insert(entity.id, Some(Arc::from(bytes)));
+            }
+            true
+        });
+        Some((Arc::clone(&backing.source), Arc::new(overlay)))
+    }
+
+    /// `backing_overlay`, reading the base through a reservation the caller
+    /// holds: the copy it feeds is installed under the same reservation.
+    pub fn backing_overlay_reserved(
+        &self,
+        reservation: &BackingReservation<'_>,
+        mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
+    ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
+        debug_assert!(std::ptr::eq(reservation.manager, self));
+        let backing = reservation.guard.as_ref()?;
         let mut overlay: FrozenOverlay = backing.removed.iter().map(|id| (*id, None)).collect();
         self.for_each_entity_with_metadata(|entity, metadata| {
             if let Some(bytes) = encode(entity, metadata) {

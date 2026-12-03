@@ -69,18 +69,28 @@ checkpoint published it. A scheduler asks for one with
 ```bash
 curl -X POST http://127.0.0.1:5000/checkpoint \
   -H 'content-type: application/json' -d '{"defer_read_collections": true}'
-# {"ok":true,"message":"checkpoint completed","deferred_collections":["usage_ratings"]}
+# {"ok":true,"message":"checkpoint completed","deferral_available":true,"deferred_collections":["usage_ratings"]}
 ```
 
-and a checkpoint by write volume does it on its own. Then:
+and a checkpoint by write volume does it on its own (turn that off with
+`RED_CHECKPOINT_DEFER_BY_VOLUME=false`). Then:
 
 - Before it holds writers it waits up to 5 seconds for scans of the large
-  tables it is about to write, as every checkpoint does (10 to 60 seconds
-  for the others). A scan that is still running after that, or that starts
-  later, is waited for 50 ms with writers held; if a reader is all that keeps
-  the delta out, the table is left as it was published and the log says
-  `checkpoint defers a collection a reader holds`. Every other collection is
-  published.
+  tables it is about to write (10 to 60 seconds for other checkpoints, 20 for
+  one that may defer but has deferred for long enough). A scan still running
+  after that, or one that starts later, is waited for 50 ms with writers
+  held. If a reader is all that keeps the delta out, or a copy of the table
+  would have to wait for a reader of its base to be installed, the table is
+  left as it was published: `checkpoint defers a collection a reader holds`.
+  Every other collection is published.
+- A table it copies has its base locked from the copy to the installation
+  of the copy, so a reader arriving in between waits for the checkpoint
+  instead of the checkpoint waiting for it. If the lock is not free within
+  the same bounded wait, the copy is dropped and the table deferred. A base
+  that would only change because of a delta applied in place, or that the
+  table never had, is left installed when a reader holds it: the old base and
+  the resident rows read the same, and a later checkpoint installs the new
+  one.
 - That checkpoint does not cut the WAL, which holds the table's changes
   since its last publication. Recovery replays the whole WAL over the new
   catalog, as after a crash between a publication and its cut: a row's last
@@ -88,9 +98,12 @@ and a checkpoint by write volume does it on its own. Then:
 - The next checkpoint writes all of the table's changes since its last
   publication as one delta and cuts the WAL.
 - After three checkpoints in a row (or 15 minutes) that left the WAL uncut,
-  whatever tables they deferred, the next ones wait for the readers first:
-  up to the full patience without writers held, then one second with them
-  held and new readers queued, before deferring again, with a warning.
+  whatever tables they deferred, the next ones wait for the readers first,
+  then one second with writers held and new readers queued, before deferring
+  again, with a warning.
+- A table a checkpoint deferred is not the reason for a checkpoint by volume
+  for 30 seconds: a cursor left open would otherwise make every statement
+  take one.
 - Nothing is deferred once the WAL reaches 256 MiB or a quarter of the
   store's resident memory, whichever is less: recovery replays that WAL into
   memory. The table is then copied as before and the checkpoint waits for its
@@ -102,7 +115,7 @@ fork takes, because they copy the data file and need every change in it. A
 checkpoint by memory pressure never defers either: it must make resident
 rows evictable. A store with a remote backend, a serverless WAL archive or a
 writer lease never defers, since a snapshot of its data file follows every
-checkpoint.
+checkpoint; its answer to the flag says `"deferral_available": false`.
 
 Metrics: `reddb_checkpoint_reader_deferrals_total`,
 `reddb_checkpoint_deferred_collections`, `reddb_checkpoint_deferred_wal_bytes`,

@@ -470,7 +470,8 @@ mod impl_pages;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 pub(crate) use checkpoint_delta::{
-    CheckpointDeferralStats, ReaderDeferral, DEFERRING_READER_PATIENCE,
+    volume_checkpoint_deferral_enabled, CheckpointDeferralStats, ReaderDeferral,
+    DEFERRING_READER_PATIENCE,
 };
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{

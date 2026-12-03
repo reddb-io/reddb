@@ -1541,6 +1541,15 @@ impl RedDBRuntime {
         drop(self.background_tasks.take());
     }
 
+    /// Checkpoints this runtime completed, for a test outside this module.
+    #[cfg(test)]
+    pub(crate) fn checkpoints_completed_for_test(&self) -> u64 {
+        self.inner
+            .checkpoint_projection_stats
+            .snapshot(0)
+            .checkpoints_completed
+    }
+
     pub(crate) fn execution_admission(
         &self,
     ) -> crate::transport::execution_admission::ExecutionAdmission {

@@ -133,13 +133,17 @@ pub(crate) enum ReaderDeferral {
 pub(in crate::storage::unified) struct PublicationDeferral {
     pub(super) checkpoints: u32,
     pub(super) since: std::time::Instant,
+    /// When the last checkpoint deferred it.
+    pub(super) last: std::time::Instant,
 }
 
 impl PublicationDeferral {
     pub(super) fn first() -> Self {
+        let now = std::time::Instant::now();
         Self {
             checkpoints: 1,
-            since: std::time::Instant::now(),
+            since: now,
+            last: now,
         }
     }
 
@@ -147,8 +151,31 @@ impl PublicationDeferral {
         Self {
             checkpoints: self.checkpoints.saturating_add(1),
             since: self.since,
+            last: std::time::Instant::now(),
         }
     }
+}
+
+/// How long a collection a checkpoint deferred is not the reason for a
+/// checkpoint by volume. The reader that held it is likely still there; asked
+/// again at the next statement, the checkpoint deferred it again, before
+/// every statement, while a cursor stayed open.
+const VOLUME_CHECKPOINT_DEFERRAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a checkpoint by volume may defer a collection a reader holds.
+/// `RED_CHECKPOINT_DEFER_BY_VOLUME=false` (or `REDDB_...`) turns it off: such
+/// a checkpoint then copies the collection, as before deferral existed.
+pub(crate) fn volume_checkpoint_deferral_enabled() -> bool {
+    let value = std::env::var("RED_CHECKPOINT_DEFER_BY_VOLUME")
+        .or_else(|_| std::env::var("REDDB_CHECKPOINT_DEFER_BY_VOLUME"));
+    !matches!(
+        value
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
 }
 
 /// Checkpoints in a row that left the WAL uncut, and since when.
@@ -362,9 +389,26 @@ impl UnifiedStore {
             .references
             .memory_bytes()
             >= self.row_references_limit() / 4 * 3;
+        let recently_deferred: std::collections::HashSet<String> = self
+            .checkpoint_versions
+            .read()
+            .iter()
+            .filter(|(_, version)| {
+                version
+                    .publication_deferral
+                    .as_ref()
+                    .is_some_and(|deferral| {
+                        deferral.last.elapsed() < VOLUME_CHECKPOINT_DEFERRAL_BACKOFF
+                    })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         large
             .into_iter()
             .find(|(name, manager)| {
+                if recently_deferred.contains(name.as_str()) {
+                    return false;
+                }
                 // A table no checkpoint has published has no delta to
                 // outgrow, and its first checkpoint writes all of it: 358,000
                 // rows loaded in 19 seconds held every writer for 13.6.
