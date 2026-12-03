@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.48.3
+
+### Patch Changes
+
+- [#3140](https://github.com/reddb-io/reddb/pull/3140) [`49213a4`](https://github.com/reddb-io/reddb/commit/49213a4783c9d0b7318bafaf8c8f861c749fc0ff) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Group WAL publication for concurrent increments of the same replicated KV key while preserving each increment's result and replication bookmark.
+
 ## 1.48.2
 
 ### Patch Changes
