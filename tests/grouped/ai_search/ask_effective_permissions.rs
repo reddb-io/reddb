@@ -205,6 +205,20 @@ fn assert_turn(
     let calls = stub.chat_bodies();
     let calls = &calls[start..];
     assert_eq!(calls.len(), 6, "five tools and synthesis");
+    let initial: Value = serde_json::from_str(&calls[0]).unwrap();
+    let mut advertised: Vec<_> = initial["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    let mut exercised = steps;
+    advertised.sort_unstable();
+    exercised.sort_unstable();
+    assert_eq!(
+        advertised, exercised,
+        "every tool advertised by ASK needs policy coverage"
+    );
     if thread != "new" {
         assert!(calls[0].contains(FIRST) && calls[0].contains(FOLLOW_UP));
     }

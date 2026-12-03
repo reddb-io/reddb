@@ -2531,7 +2531,8 @@ mod tests {
             envelope.get("cache_hit").and_then(JsonValue::as_bool),
             Some(false)
         );
-        let source = parse_json(envelope["sources_flat"][0]["payload"].as_str().unwrap());
+        let sources = envelope["sources_flat"].as_array().unwrap();
+        let source = parse_json(sources[0]["payload"].as_str().unwrap());
         assert_eq!(
             source["payload"]["notes"].as_str(),
             Some("incident FDD-12313 escalated")
