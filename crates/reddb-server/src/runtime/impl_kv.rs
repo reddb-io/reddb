@@ -721,6 +721,20 @@ impl<'a> KvAtomicOps<'a> {
             ));
         }
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
+        if model == crate::catalog::CollectionModel::Kv
+            && self.runtime.inner.db.replication.is_some()
+            && !self
+                .runtime
+                .db()
+                .store()
+                .vault_publication_lock
+                .is_owned_by_current_thread()
+            && super::kv_write::atomic_available(self.runtime, collection)?
+        {
+            return super::kv_counter_queue::replicated_increment(self.runtime, &rmw_lock, || {
+                self.incr_locked(model, collection, key, by, ttl_ms)
+            });
+        }
         if let Some(_guard) = rmw_lock.try_lock() {
             return self.incr_locked(model, collection, key, by, ttl_ms);
         }

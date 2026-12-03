@@ -180,7 +180,7 @@ impl RedDBRuntime {
             } else {
                 record
             };
-            self.stage_or_publish_logical_record(record)?;
+            self.stage_keyed_logical_record(record)?;
         }
         Ok(lsn)
     }

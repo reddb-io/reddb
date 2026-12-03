@@ -39,7 +39,7 @@ impl DurableLogicalRecord {
 }
 
 thread_local! {
-    static COMMIT_RECEIPTS: std::cell::RefCell<Vec<(usize, Option<u64>)>> =
+    static COMMIT_RECEIPTS: std::cell::RefCell<Vec<(usize, Option<u64>, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -55,13 +55,17 @@ impl CommitReceiptScope {
         let index = COMMIT_RECEIPTS.with(|frames| {
             let mut frames = frames.borrow_mut();
             let index = frames.len();
-            frames.push((Arc::as_ptr(&runtime.inner) as usize, None));
+            frames.push((Arc::as_ptr(&runtime.inner) as usize, None, false));
             index
         });
         Self {
             index,
             _thread: std::marker::PhantomData,
         }
+    }
+
+    pub(super) fn defer_counter_projection(&self) {
+        COMMIT_RECEIPTS.with(|frames| frames.borrow_mut()[self.index].2 = true);
     }
 
     pub(super) fn lsn(&self) -> Option<u64> {
@@ -127,6 +131,19 @@ impl PendingLogicalChanges {
 
 impl RedDBRuntime {
     pub(super) fn stage_or_publish_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
+        self.stage_logical_record(record, false)
+    }
+
+    pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
+        let defer = COMMIT_RECEIPTS.with(|frames| {
+            frames.borrow().last().is_some_and(|(owner, _, defer)| {
+                *defer && *owner == Arc::as_ptr(&self.inner) as usize
+            })
+        });
+        self.stage_logical_record(record, defer)
+    }
+
+    fn stage_logical_record(&self, record: ChangeRecord, defer: bool) -> RedDBResult<()> {
         if let Some(xid) = self
             .current_xid()
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
@@ -148,6 +165,9 @@ impl RedDBRuntime {
         // This path also retains already-running autocommits when an earlier
         // transaction's projection failed. Never skip an unpublished prefix.
         self.persist_logical_outbox(vec![record], 0, DeferredStoreWalActions::default())?;
+        if defer {
+            return Ok(());
+        }
         self.recover_transactional_replication().map_err(|error| {
             RedDBError::Internal(format!(
                 "commit is locally durable; replication publication is pending: {error}"
@@ -325,7 +345,7 @@ impl RedDBRuntime {
             .logical_allocated_lsn
             .store(last, Ordering::Release);
         COMMIT_RECEIPTS.with(|frames| {
-            for (runtime, receipt) in frames.borrow_mut().iter_mut() {
+            for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
                 if *runtime == Arc::as_ptr(&self.inner) as usize {
                     *receipt = Some(last);
                 }
