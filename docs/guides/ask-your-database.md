@@ -687,7 +687,7 @@ silently hand calculations off to the LLM.
 
 In RedUI, ask which collection has the most rows, then ask “And the second largest?” in the same conversation. Expand **Executed steps** on an answer to inspect the ordered tool calls, their arguments, the observed row counts, and the final SQL. **New conversation** starts another thread.
 
-The human-readable CLI prints the answer by default. Pass `--verbose` to display the executed steps with the answer. Use the structured result to obtain a continuation when driving a conversation programmatically.
+The human-readable CLI prints the answer by default. Pass `--verbose` to display the executed steps with the answer. Use the structured JSON result to obtain a continuation when driving a conversation programmatically. Send both commands to the same running server. Separate local CLI invocations each open a new database runtime.
 
 ```sql
 ASK 'Which collection has the most rows?' THREAD 'new';
