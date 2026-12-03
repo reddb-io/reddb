@@ -51,13 +51,21 @@ pub(super) fn run(
 
     let before = read(&base)?;
     let after = read(&head)?;
-    let before_keys: Vec<_> = before.records.iter().map(row_key).collect();
-    let after_keys: Vec<_> = after.records.iter().map(row_key).collect();
+    let before_keys: Vec<_> = before
+        .records
+        .iter()
+        .map(|row| row_key(row, &before.columns))
+        .collect();
+    let after_keys: Vec<_> = after
+        .records
+        .iter()
+        .map(|row| row_key(row, &after.columns))
+        .collect();
     let removed = unmatched(&before_keys, &after_keys)
-        .map(|index| row_json(&before.records[index]))
+        .map(|index| row_json(&before.records[index], &before.columns))
         .collect::<Vec<_>>();
     let added = unmatched(&after_keys, &before_keys)
-        .map(|index| row_json(&after.records[index]))
+        .map(|index| row_json(&after.records[index], &after.columns))
         .collect::<Vec<_>>();
     let reordered = ordered && added.is_empty() && removed.is_empty() && before_keys != after_keys;
     let columns_changed = before.columns != after.columns;
@@ -194,23 +202,29 @@ fn query_source(sql: &str) -> Result<(usize, bool, bool), String> {
 
 type RowKey = Vec<(String, Vec<u8>)>;
 
-fn row_key(row: &reddb_engine::query::unified::UnifiedRecord) -> RowKey {
-    let mut fields = row
-        .iter_fields()
-        .map(|(column, value)| {
+fn row_key(row: &reddb_engine::query::unified::UnifiedRecord, columns: &[String]) -> RowKey {
+    columns
+        .iter()
+        .map(|column| {
+            let value = row.get(column).unwrap_or(&reddb_types::Value::Null);
             let mut encoded = Vec::new();
             reddb_types::value_codec::encode(value, &mut encoded);
-            (column.to_string(), encoded)
+            (column.clone(), encoded)
         })
-        .collect::<Vec<_>>();
-    fields.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    fields
+        .collect()
 }
 
-fn row_json(row: &reddb_engine::query::unified::UnifiedRecord) -> reddb::json::Value {
+fn row_json(
+    row: &reddb_engine::query::unified::UnifiedRecord,
+    columns: &[String],
+) -> reddb::json::Value {
     reddb::json::Value::Object(
-        row.iter_fields()
-            .map(|(column, value)| (column.to_string(), value.to_json()))
+        columns
+            .iter()
+            .map(|column| {
+                let value = row.get(column).unwrap_or(&reddb_types::Value::Null);
+                (column.clone(), value.to_json())
+            })
             .collect(),
     )
 }
@@ -324,6 +338,11 @@ mod tests {
         assert_eq!(json["after_count"], 2);
         assert_eq!(json["added"], serde_json::json!([{"id": 1}]));
         assert_eq!(json["removed"], serde_json::json!([]));
+        let raw = run(&flags, &["main", "proposed", "SELECT id FROM orders"])
+            .expect("compare an unchanged projection");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("parse unchanged report");
+        assert_eq!(json["changed"], false);
+        assert_eq!(json["before_columns"], serde_json::json!(["id"]));
     }
 
     #[test]
