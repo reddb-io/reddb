@@ -21,6 +21,7 @@ pub enum ChangeOperation {
     Refresh,
     /// One committed transaction; payload contains encoded member records.
     Transaction,
+    CreateKv,
 }
 
 impl ChangeOperation {
@@ -36,6 +37,7 @@ impl ChangeOperation {
             "delete" => Some(Self::Delete),
             "refresh" => Some(Self::Refresh),
             "transaction" => Some(Self::Transaction),
+            "create_kv" => Some(Self::CreateKv),
             _ => None,
         }
     }
@@ -47,6 +49,7 @@ impl ChangeOperation {
             Self::Delete => "delete",
             Self::Refresh => "refresh",
             Self::Transaction => "transaction",
+            Self::CreateKv => "create_kv",
         }
     }
 
