@@ -2117,15 +2117,42 @@ mod tests {
 
     #[test]
     fn uuid_equality_projects_mixed_legacy_and_native_rows() {
-        use crate::storage::{EntityData, UnifiedEntity};
         for paged in [false, true] {
             let directory = tempfile::tempdir().expect("mixed UUID fixture");
-            let mut options = RedDBOptions::persistent(directory.path().join("mixed.rdb"));
+            let database = directory.path().join("mixed.rdb");
+            let mut options = RedDBOptions::persistent(&database);
             if paged {
                 options = options
                     .with_memory_budget(64 << 20)
                     .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
                     .expect("paged");
+                // Publish the historical paged layout: textual rows and postings beneath
+                // a UUID declaration. Changing the contract alone leaves the old root intact.
+                let seed = open(&options);
+                seed.execute_query("CREATE TABLE events (id INTEGER, uid TEXT)")
+                    .unwrap();
+                seed.execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
+                    .unwrap();
+                seed.execute_query(
+                    "INSERT INTO events (id,uid) VALUES (7,'00112233445566778899AABBCCDDEEFF')",
+                )
+                .unwrap();
+                seed.flush().unwrap();
+                let mut contract = seed.db().collection_contract("events").unwrap();
+                let uid = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|column| column.name == "uid")
+                    .unwrap();
+                uid.data_type = "UUID".into();
+                uid.sql_type = Some(reddb_types::SqlTypeName::new("UUID"));
+                seed.db().save_collection_contract(contract).unwrap();
+                seed.flush().unwrap();
+            } else {
+                // Same table, index and row created with the public embedded release 1.46.0.
+                let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
+                let mut source = flate2::read::GzDecoder::new(&fixture[..]);
+                std::io::copy(&mut source, &mut std::fs::File::create(&database).unwrap()).unwrap();
             }
             let open_fixture = || {
                 if paged {
@@ -2135,39 +2162,11 @@ mod tests {
                 }
             };
             let rt = open_fixture();
-            rt.execute_query("CREATE TABLE events (id INTEGER, uid UUID)")
-                .expect("table");
-            // Pre-1.46.4 physically stored the original spelling. Seed below SQL coercion.
-            let store = rt.db().store();
-            let mut entity = UnifiedEntity::table_row(
-                EntityId::new(2001),
-                "events",
-                2001,
-                vec![
-                    Value::Integer(7),
-                    Value::text("00112233445566778899AABBCCDDEEFF"),
-                ],
+            assert_eq!(
+                ids(&rt, "SELECT id FROM events WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'"),
+                [7],
+                "old index on first open, paged={paged}"
             );
-            let EntityData::Row(row) = &mut entity.data else {
-                unreachable!()
-            };
-            row.schema = store
-                .get_collection("events")
-                .expect("table")
-                .column_schema();
-            let fields = row
-                .iter_fields()
-                .map(|(name, value)| (name.to_string(), value.clone()))
-                .collect::<Vec<_>>();
-            let entity_id = entity.id;
-            store.insert("events", entity).expect("legacy row");
-            // A normal insert also maintains the automatically registered id index.
-            rt.index_store_ref()
-                .index_entity_insert("events", entity_id, &fields)
-                .expect("legacy id posting");
-            drop(store);
-            rt.execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
-                .expect("build");
             rt.execute_query(
                 "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')",
             )
