@@ -514,6 +514,9 @@ pub struct PrimaryReplication {
     pub replicas: RwLock<Vec<ReplicaState>>,
     pub(crate) routing_endpoints: RwLock<BTreeMap<String, reddb_wire::routing::RoutingEndpoints>>,
     wal_appended: (Mutex<u64>, Condvar),
+    wal_published: tokio::sync::Notify,
+    // Serving a replica must make progress while every query worker waits for its ACK.
+    pub(crate) wal_read_admission: crate::transport::execution_admission::ExecutionAdmission,
     metadata_store: Option<Arc<crate::storage::unified::UnifiedStore>>,
     metadata_error: Mutex<Option<String>>,
     slot_path: Option<PathBuf>,
@@ -731,6 +734,9 @@ impl PrimaryReplication {
             replicas: RwLock::new(Vec::new()),
             routing_endpoints: RwLock::new(BTreeMap::new()),
             wal_appended: (Mutex::new(current_lsn), Condvar::new()),
+            wal_published: tokio::sync::Notify::new(),
+            wal_read_admission: crate::transport::execution_admission::ExecutionAdmission::for_host(
+            ),
             metadata_store: None,
             metadata_error: Mutex::new(None),
             slot_path,
@@ -882,9 +888,27 @@ impl PrimaryReplication {
         }
         let (lock, cvar) = &self.wal_appended;
         let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
-        *latest = (*latest).max(lsn);
-        cvar.notify_all();
+        if lsn > *latest {
+            *latest = lsn;
+            cvar.notify_all();
+            self.wal_published.notify_waiters();
+        }
         Ok(())
+    }
+
+    pub(crate) async fn await_logical_lsn_after(&self, since_lsn: u64, timeout: Duration) {
+        let wait = async {
+            loop {
+                // notify_waiters also wakes Notified futures created before the
+                // notification but not yet polled. Subscribe before checking the head.
+                let published = self.wal_published.notified();
+                if self.current_logical_lsn() > since_lsn {
+                    return;
+                }
+                published.await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, wait).await;
     }
 
     pub fn wait_for_logical_lsn_after(&self, since_lsn: u64, timeout: Duration) -> bool {

@@ -499,9 +499,20 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    grpc_spawn_blocking_admitted(runtime, &runtime.execution_admission(), f).await
+}
+
+async fn grpc_spawn_blocking_admitted<F, R>(
+    runtime: &RedDBRuntime,
+    admission: &crate::transport::execution_admission::ExecutionAdmission,
+    f: F,
+) -> Result<R, Status>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
     use crate::transport::execution_admission::ExecutionAdmissionError;
 
-    let admission = runtime.execution_admission();
     let permit =
         match tokio::time::timeout(runtime.execution_queue_timeout(), admission.acquire()).await {
             Ok(Ok(permit)) => permit,
