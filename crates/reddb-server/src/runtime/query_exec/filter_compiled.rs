@@ -555,6 +555,54 @@ impl CompiledEntityFilterDecision {
 }
 
 impl CompiledEntityFilter {
+    /// An exact integer mismatch can discard a physical table row before visibility
+    /// checks. Missing, promoted, encrypted and coerced values need the normal scan.
+    pub(super) fn integer_equality_rejection(
+        &self,
+    ) -> Option<impl Fn(&UnifiedEntity) -> bool + '_> {
+        let [CompiledEntityOp::Compare {
+            kind,
+            op: CompareOp::Eq,
+            value: literal,
+        }] = self.ops.as_slice()
+        else {
+            return None;
+        };
+        if !matches!(
+            literal,
+            Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_)
+        ) {
+            return None;
+        }
+        let (name, idx) = match kind {
+            EntityFieldKind::RowFieldFast { name, idx } => (name, Some(*idx as usize)),
+            EntityFieldKind::RowField(name) => (name, None),
+            _ => return None,
+        };
+        Some(move |entity: &UnifiedEntity| {
+            let Some(row) = entity.data.as_row() else {
+                return false;
+            };
+            let value = match idx {
+                Some(i)
+                    if row.named.is_none()
+                        && row.schema.as_ref().is_none_or(|s| s.get(i) == Some(name)) =>
+                {
+                    row.columns.get(i)
+                }
+                _ => row.get_field(name),
+            };
+            let Some(value @ (Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_))) =
+                value
+            else {
+                return false;
+            };
+            reddb_engine::query::runtime::values::runtime_exact_integer_cmp(value, literal)
+                .is_some_and(|ord| !ord.is_eq())
+                && !matches!(row.get_field("body"), Some(Value::Json(_)))
+        })
+    }
+
     /// Walk the AST filter once and produce a flat opcode list.
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Self {
         let mut ops = Vec::new();
@@ -1352,6 +1400,53 @@ mod tests {
             kind,
             crate::storage::EntityData::Row(row),
         )
+    }
+
+    #[test]
+    fn early_integer_rejection_requires_a_definite_physical_mismatch() {
+        let filter = Filter::Compare {
+            field: FieldRef::TableColumn {
+                table: String::new(),
+                column: "amount".into(),
+            },
+            op: CompareOp::Eq,
+            value: Value::UnsignedInteger(1 << 63),
+        };
+        let schema = vec!["amount".into(), "other".into()];
+        let compiled =
+            CompiledEntityFilter::compile_with_schema(&filter, "users", "users", &schema);
+        let reject = compiled.integer_equality_rejection().unwrap();
+        for (value, rejected) in [
+            (Value::Integer(i64::MAX), true),
+            (Value::Integer(-1), true),
+            (Value::UnsignedInteger(1 << 63), false),
+            (Value::Float(3.0), false),
+            (Value::Null, false),
+        ] {
+            let entity = make_row_entity(1, vec![("amount".into(), value)]);
+            assert_eq!(reject(&entity), rejected);
+            if rejected {
+                assert!(matches!(
+                    compiled.try_evaluate(&entity).unwrap(),
+                    CompiledEntityFilterDecision::Reject
+                ));
+            }
+        }
+        let promoted = make_row_entity(
+            1,
+            vec![
+                ("amount".into(), Value::Integer(0)),
+                ("body".into(), Value::Json(Vec::new().into())),
+            ],
+        );
+        assert!(!reject(&promoted));
+        let mut reordered = make_row_entity(2, Vec::new());
+        if let EntityData::Row(row) = &mut reordered.data {
+            row.named = None;
+            row.schema = Some(std::sync::Arc::new(vec!["other".into(), "amount".into()]));
+            row.columns = vec![Value::Integer(0), Value::UnsignedInteger(1 << 63)];
+        }
+        assert!(!reject(&reordered));
     }
 
     #[test]

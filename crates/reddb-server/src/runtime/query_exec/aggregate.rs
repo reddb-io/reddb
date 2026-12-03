@@ -651,6 +651,22 @@ fn aggregate_rows(
     >::temporary(WORK_MEM_BYTES, ESTIMATED_ENTRY_BYTES);
     let mut spill_err: Option<String> = None;
 
+    // SSI records every visible row read and CALL charges for visited rows.
+    // Keep their scan order even when an integer comparison could reject early.
+    let reject_integer = if declared_table
+        && declared_schema
+        && !sensitive_query
+        && !crate::runtime::function_budget::active()
+        && snapshot
+            .as_ref()
+            .is_none_or(|ctx| ctx.serializable_reader.is_none())
+    {
+        compiled_filter
+            .as_ref()
+            .and_then(|f| f.integer_equality_rejection())
+    } else {
+        None
+    };
     let consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         if !db.entity_visible_at_read(table_name, entity) {
             return Ok(true);
@@ -878,7 +894,19 @@ fn aggregate_rows(
     };
     match &indexed {
         None => crate::runtime::function_budget::try_scan_result(
-            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+            |visit| {
+                if let Some(reject) = reject_integer {
+                    return manager.try_for_each_entity(usize::MAX, |entity| {
+                        reject(entity)
+                            || !crate::storage::unified::SegmentManager::scan_entity_visible(
+                                snapshot.as_ref(),
+                                entity,
+                            )
+                            || visit(entity)
+                    });
+                }
+                manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
+            },
             consume,
         )?,
         Some(rows) => {
@@ -3784,6 +3812,21 @@ mod streaming_group_memory_tests {
     }
 
     #[test]
+    fn an_absent_integer_still_charges_the_filtered_count_scan() {
+        let runtime = grouped_runtime();
+        let budget =
+            crate::runtime::function_budget::Scope::enter(256, 10_000).expect("bounded scan work");
+        let sql = "SELECT COUNT(*) AS n FROM grouped_rows WHERE cohort=99999";
+        let error = runtime
+            .execute_query(sql)
+            .expect_err("charge nonmatching rows");
+        assert!(error.to_string().contains("work_max"), "{error}");
+        drop(budget);
+        let result = runtime.execute_query(sql).expect("unbudgeted scan");
+        assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(0)));
+    }
+
+    #[test]
     fn interrupted_group_scan_does_not_return_or_cache_partial_aggregates() {
         let runtime = grouped_runtime();
         let sql = "SELECT cohort, COUNT(*) FROM grouped_rows GROUP BY cohort";
@@ -4009,6 +4052,28 @@ mod indexed_aggregate_tests {
             .execute_query(&format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}"))
             .expect("count");
         integer(&result.result.records[0], "n", "COUNT(*)").unwrap_or(0)
+    }
+
+    #[test]
+    fn filtered_count_ignores_expired_and_deleted_matching_rows() {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        for sql in [
+            "CREATE TABLE ledger (entry INT, bucket INT)",
+            "INSERT INTO ledger (entry, bucket) VALUES (1,7),(2,7),(3,9)",
+            "INSERT INTO ledger (entry, bucket, _expires_at) VALUES (4,7,1)",
+            "DELETE FROM ledger WHERE entry=2",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        for (bucket, expected) in [(7, 1), (9, 1), (8, 0)] {
+            let sql = format!("SELECT COUNT(*) AS n FROM ledger WHERE bucket={bucket}");
+            let result = runtime.execute_query(&sql).expect("filtered count");
+            assert_eq!(
+                integer(&result.result.records[0], "n", "COUNT(*)"),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
