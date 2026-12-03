@@ -543,7 +543,13 @@ fn collections_query_needs_column(query: &TableQuery, name: &str) -> bool {
         .iter()
         .any(|order| field_is_column(&order.field, name) || order.expr.is_some());
 
-    projection_needs_column || filter_needs_column || order_needs_column
+    projection_needs_column
+        || filter_needs_column
+        || order_needs_column
+        || !query.group_by.is_empty()
+        || !query.group_by_exprs.is_empty()
+        || query.having.is_some()
+        || query.having_expr.is_some()
 }
 
 fn collections_query_needs_legacy_payloads(query: &TableQuery) -> bool {
@@ -623,13 +629,7 @@ pub(super) fn collections_snapshot(
         .filter(|collection| {
             visible_collections.is_none_or(|visible| visible.contains(&collection.name))
         })
-        .filter(|collection| {
-            tenant.is_none_or(|tenant| {
-                collection_tenant(store.as_ref(), &collection.name)
-                    .as_deref()
-                    .is_none_or(|owner| owner == tenant)
-            })
-        })
+        .filter(|collection| catalog_collection_visible(runtime, tenant, &collection.name))
         .map(|collection| {
             let contract = runtime.db().collection_contract(&collection.name);
             let collection_tenant = collection_tenant(store.as_ref(), &collection.name);
@@ -677,7 +677,9 @@ pub(super) fn collections_snapshot(
                     .list_indices(&collection.name)
                     .len()
             };
-            let entities = if needs_entities && runtime.is_rls_enabled(&collection.name) {
+            let entities = if !needs_entities {
+                Value::Null
+            } else if runtime.is_rls_enabled(&collection.name) {
                 // The catalog's stored total includes every tenant. Use the same
                 // authorized aggregate and statement snapshot as a direct read.
                 scoped_entity_count(runtime, &collection.name)?
@@ -1851,7 +1853,7 @@ fn most_common_values(
 
 pub(super) fn columns_snapshot(
     runtime: &RedDBRuntime,
-    tenant: Option<&str>,
+    frame: &dyn crate::runtime::statement_frame::ReadFrame,
     visible_collections: Option<&std::collections::HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let db = runtime.db();
@@ -1873,10 +1875,7 @@ pub(super) fn columns_snapshot(
         if visible_collections.is_some_and(|visible| !visible.contains(&collection.name)) {
             continue;
         }
-        if tenant.is_some_and(|tenant| {
-            collection_tenant(db.store().as_ref(), &collection.name)
-                .is_some_and(|owner| owner != tenant)
-        }) {
+        if !catalog_collection_visible(runtime, frame.effective_scope(), &collection.name) {
             continue;
         }
         let Some(contract) = contracts_by_name.get(collection.name.as_str()).copied() else {
@@ -1913,6 +1912,20 @@ pub(super) fn columns_snapshot(
         }
     }
 
+    if frame.identity().is_some() {
+        records.retain(|row| {
+            let (Some(Value::Text(collection)), Some(Value::Text(field))) =
+                (row.get("collection"), row.get("name"))
+            else {
+                return false;
+            };
+            let mut select = TableQuery::new(collection);
+            select.columns.push(Projection::Column(field.to_string()));
+            runtime
+                .check_table_column_projection_authz(&select, frame)
+                .is_ok()
+        });
+    }
     Ok(records)
 }
 
@@ -2207,7 +2220,8 @@ mod scoped_stats_memory_tests {
                     Some(&Value::UnsignedInteger(2))
                 );
                 (
-                    columns_snapshot(&runtime, None, Some(&visible)).expect("column catalog"),
+                    columns_snapshot(&runtime, &runtime.ai_scope(), Some(&visible))
+                        .expect("column catalog"),
                     stats,
                 )
             })

@@ -413,9 +413,8 @@ impl RedDBServer {
         let credential = json_string_field(&payload, "credential");
         let use_planner = self.runtime.ask_planner_enabled()
             && context_input.field.is_none()
-            && context_input.collections.as_ref().is_none_or(Vec::is_empty)
-            && credential.is_none();
-        let scope = self.runtime.ai_scope();
+            && context_input.collections.is_none();
+        let scope = self.runtime.ask_retrieval_scope();
         let context_result = match if use_planner
             && scope
                 .visible_collections
@@ -426,7 +425,7 @@ impl RedDBServer {
                 query: question.clone(),
                 ..Default::default()
             })
-        } else if scope.identity.is_some() {
+        } else if scope.visible_collections.is_some() {
             crate::runtime::authorized_search::AuthorizedSearch::execute_context(
                 &self.runtime,
                 &scope,
@@ -467,7 +466,12 @@ impl RedDBServer {
                 plan_only: false,
                 steps: None,
             };
-            let result = match self.runtime.execute_ask("ASK via HTTP", &ask) {
+            let result = match self.runtime.execute_ask_with_options(
+                "ASK via HTTP",
+                &ask,
+                credential.as_deref(),
+                None,
+            ) {
                 Ok(result) => result,
                 Err(error) => {
                     let (status, message) = crate::server::transport::map_runtime_error(&error);

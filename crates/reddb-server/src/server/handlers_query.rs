@@ -4138,6 +4138,9 @@ mod tests {
     }
 
     fn read_stub_request_text(stream: &mut TcpStream) -> String {
+        stream
+            .set_nonblocking(false)
+            .expect("blocking mock request");
         let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
         let mut out = Vec::new();
         let mut buffer = [0_u8; 4096];
@@ -4339,6 +4342,8 @@ mod tests {
         stream
             .write_all(response.as_bytes())
             .expect("write stub response");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.read(&mut [0u8; 1]);
     }
 
     fn write_openai_streaming_response(

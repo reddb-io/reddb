@@ -322,7 +322,13 @@ fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
         &rt,
         "INSERT INTO lotes (id,org) VALUES (1,'acme'),(2,'other'),(3,'other'),(4,'other')",
     );
+    exec(&rt, "SET TENANT 'other'");
+    exec(&rt, "CREATE TABLE private_archive (hidden_field INT)");
     exec(&rt, "SET TENANT 'acme'");
+    let columns = rt
+        .execute_query("SELECT name FROM red.columns WHERE collection = 'private_archive'")
+        .expect("query scoped field catalog");
+    assert!(columns.result.records.is_empty());
     let result = rt.execute_query("ASK 'Qual collection tem a maior quantidade de linhas?'");
     reddb::runtime::mvcc::clear_current_tenant();
     let result = result.expect("ordinary ASK can investigate without a schema keyword");
@@ -342,6 +348,9 @@ fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
     assert!(bodies[0].contains(r#""tools":["#));
     assert!(bodies[1].contains(r#""tool_call_id":"catalog""#));
     assert!(bodies[2].contains("caixas") && !bodies[2].contains("lotes"));
+    assert!(bodies
+        .iter()
+        .all(|body| !body.contains("private_archive") && !body.contains("hidden_field")));
 }
 
 #[test]

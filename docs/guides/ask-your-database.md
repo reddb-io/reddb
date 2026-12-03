@@ -366,7 +366,7 @@ The SSH brute force and privilege escalation incidents matched, even though neit
 
 ## Step 8: Ask a Question
 
-This is the headline feature. `ASK` combines context retrieval with LLM synthesis in a single command.
+Factual `ASK` questions can inspect the caller's catalog and run a read-only query. The answer cites the rows from the final query.
 
 ### Via HTTP
 
@@ -379,6 +379,10 @@ curl -X POST http://127.0.0.1:5000/ai/ask \
     "model": "llama-3.3-70b-versatile"
   }'
 ```
+
+The HTTP response includes `sources_flat` for citations and `final_query` for
+factual answers. The `sources` object carries the retrieval context. Requests
+with an explicit `field` or `collections` filter use the scoped retrieval path.
 
 Expected response:
 

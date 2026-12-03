@@ -2250,8 +2250,10 @@ mod tests {
             "batch",
             "auto-embed",
         ] {
-            let response_body = if matches!(operation, "prompt" | "ask") {
+            let response_body = if operation == "prompt" {
                 r#"{"choices":[{"message":{"content":"hello"}}],"model":"Gateway/Chat"}"#
+            } else if operation == "ask" {
+                r#"{"choices":[{"message":{"content":"{\"intent\":\"synthesis\",\"query\":null,\"rationale\":\"summarize the matching rows\"}"}}],"model":"Gateway/Chat"}"#
             } else {
                 embedding_body
             };
@@ -2303,8 +2305,9 @@ mod tests {
                     );
                 }
                 "ask" => {
-                    let response =
-                        server.handle_ai_ask(br#"{"question":"hi","credential":"mine"}"#.to_vec());
+                    let response = server.handle_ai_ask(
+                        br#"{"question":"summarize yesterday","credential":"mine"}"#.to_vec(),
+                    );
                     assert_eq!(
                         response.status,
                         200,

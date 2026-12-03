@@ -469,6 +469,9 @@ impl MockOpenAiStub {
             while !server_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .expect("blocking mock request");
                         let path = read_request_path(&mut stream);
                         server_requests.fetch_add(1, Ordering::Relaxed);
                         if path.contains("/embeddings") {
@@ -476,6 +479,8 @@ impl MockOpenAiStub {
                         } else {
                             write_chat_response(&mut stream, answer);
                         }
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        let _ = stream.read(&mut [0u8; 1]);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));

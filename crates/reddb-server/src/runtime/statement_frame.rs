@@ -101,6 +101,11 @@ pub(crate) trait ReadFrame {
     /// or feed RLS policy lookups without re-reading thread-locals.
     fn identity(&self) -> Option<(&str, Role)>;
 
+    /// Immutable credential principal behind the SQL identity projection.
+    fn auth_principal(&self) -> Option<&crate::auth::UserId> {
+        None
+    }
+
     /// MVCC snapshot the statement reads against. For autocommit
     /// this is a fresh snapshot; inside an active transaction it
     /// is the txn's snapshot; under AS OF it is the resolved
@@ -326,6 +331,7 @@ pub(super) struct StatementExecutionFrame {
     /// Auth identity captured at frame-build time. `None` for
     /// embedded / anonymous callers.
     identity: Option<(String, Role)>,
+    auth_principal: Option<crate::auth::UserId>,
     /// `Some(xid)` when AS OF resolved to a historical xid; `None`
     /// for live reads.
     as_of_floor: Option<Xid>,
@@ -542,6 +548,7 @@ impl StatementExecutionFrame {
             cache_safe,
             effective_scope,
             identity,
+            auth_principal: super::execution_context::current_auth_principal(),
             as_of_floor,
             requires_index_fallback,
             hidden_writers_only,
@@ -949,6 +956,9 @@ impl ReadFrame for StatementExecutionFrame {
     fn identity(&self) -> Option<(&str, Role)> {
         self.identity.as_ref().map(|(u, r)| (u.as_str(), *r))
     }
+    fn auth_principal(&self) -> Option<&crate::auth::UserId> {
+        self.auth_principal.as_ref()
+    }
 
     fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -1036,6 +1046,9 @@ impl ReadFrame for EffectiveScope {
     }
     fn identity(&self) -> Option<(&str, Role)> {
         self.identity.as_ref().map(|(u, r)| (u.as_str(), *r))
+    }
+    fn auth_principal(&self) -> Option<&crate::auth::UserId> {
+        self.auth_principal.as_ref()
     }
     fn snapshot(&self) -> &Snapshot {
         &self.snapshot

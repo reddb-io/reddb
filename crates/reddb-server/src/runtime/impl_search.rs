@@ -1350,7 +1350,7 @@ impl RedDBRuntime {
         raw_query: &str,
         ask: &reddb_rql::ast::AskQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.execute_ask_with_stream_frames(raw_query, ask, None)
+        self.execute_ask_with_options(raw_query, ask, None, None)
     }
 
     pub(crate) fn execute_ask_streaming_frames(
@@ -1359,13 +1359,14 @@ impl RedDBRuntime {
         ask: &reddb_rql::ast::AskQuery,
         emit: &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.execute_ask_with_stream_frames(raw_query, ask, Some(emit))
+        self.execute_ask_with_options(raw_query, ask, None, Some(emit))
     }
 
-    fn execute_ask_with_stream_frames(
+    pub(crate) fn execute_ask_with_options(
         &self,
         raw_query: &str,
         ask: &reddb_rql::ast::AskQuery,
+        credential: Option<&str>,
         mut stream_emit: Option<
             &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
         >,
@@ -1378,7 +1379,7 @@ impl RedDBRuntime {
         // the `ai.ask.planner` gate is off — because it is an
         // explicit request to inspect the plan. Zero execution, zero synthesis.
         if ask.plan_only {
-            match self.execute_ask_planner_prepass(raw_query, ask, true)? {
+            match self.execute_ask_planner_prepass(raw_query, ask, credential, true)? {
                 PlannerPrepass::Handled(result) => return Ok(*result),
                 PlannerPrepass::FallThrough { .. } => {
                     unreachable!("plan_only prepass builds the plan before routing")
@@ -1394,7 +1395,7 @@ impl RedDBRuntime {
         // downstream audit row records the routing decision (#1749).
         let mut routed_intent: Option<&'static str> = None;
         if !ask.explain && self.ask_planner_enabled() {
-            match self.execute_ask_planner_prepass(raw_query, ask, false)? {
+            match self.execute_ask_planner_prepass(raw_query, ask, credential, false)? {
                 PlannerPrepass::Handled(result) => {
                     if let Some(emit) = stream_emit.as_deref_mut() {
                         let sources = result
@@ -1442,7 +1443,7 @@ impl RedDBRuntime {
         // schema-vocabulary lookup + scoped vector search + value
         // filter. Empty token sets short-circuit with a structured
         // error inside the pipeline.
-        let scope = self.ai_scope();
+        let scope = self.ask_retrieval_scope();
         let row_cap = ask
             .limit
             .unwrap_or(crate::runtime::ask_pipeline::DEFAULT_ROW_CAP);
@@ -1588,7 +1589,7 @@ impl RedDBRuntime {
             let mut retry_count = 0_u32;
             let mut prompt_for_call = full_prompt.clone();
             let crate::ai::AiConnection { api_key, api_base } =
-                crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
+                crate::ai::resolve_connection_from_runtime(&provider, credential, self)?;
             let (
                 answer,
                 answer_tokens,
@@ -1889,6 +1890,31 @@ impl RedDBRuntime {
         })
     }
 
+    pub(crate) fn ask_retrieval_scope(&self) -> crate::runtime::statement_frame::EffectiveScope {
+        let mut scope = self.ai_scope();
+        if scope.identity.is_some() || scope.tenant.is_some() {
+            let mut visible = scope
+                .visible_collections
+                .take()
+                .unwrap_or_else(|| self.db().store().list_collections().into_iter().collect());
+            visible.retain(|name| {
+                if !super::red_schema::catalog_collection_visible(
+                    self,
+                    scope.tenant.as_deref(),
+                    name,
+                ) {
+                    return false;
+                }
+                let mut select = reddb_rql::ast::TableQuery::new(name);
+                select.columns.push(reddb_rql::ast::Projection::All);
+                self.check_table_column_projection_authz(&select, &scope)
+                    .is_ok()
+            });
+            scope.visible_collections = Some(visible);
+        }
+        scope
+    }
+
     pub(crate) fn ask_planner_enabled(&self) -> bool {
         self.config_bool("ai.ask.planner", true)
     }
@@ -1913,6 +1939,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         ask: &reddb_rql::ast::AskQuery,
+        credential: Option<&str>,
         plan_only: bool,
     ) -> RedDBResult<PlannerPrepass> {
         use crate::ai::parse_provider;
@@ -1941,7 +1968,7 @@ impl RedDBRuntime {
         // here: when the first pass grounds nothing, exactly one
         // refine_retrieval re-funnel runs with expanded tokens (relaxed score
         // floor, wider row cap) before the planner chooses its first action.
-        let scope = self.ai_scope();
+        let scope = self.ask_retrieval_scope();
         let base_row_cap = ask
             .limit
             .unwrap_or(crate::runtime::ask_pipeline::DEFAULT_ROW_CAP);
@@ -2018,7 +2045,8 @@ impl RedDBRuntime {
             for name in &provider_names {
                 let provider = parse_provider(name)?;
                 crate::runtime::ai::provider_gate::enforce(self, &provider)?;
-                let connection = crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
+                let connection =
+                    crate::ai::resolve_connection_from_runtime(&provider, credential, self)?;
                 let started = std::time::Instant::now();
                 let response = match call_ask_chat(
                     &provider,
@@ -2154,6 +2182,7 @@ impl RedDBRuntime {
                 let executed = self.execute_planner_candidate_and_synthesize(
                     raw_query,
                     ask,
+                    credential,
                     &scope,
                     &route.plan,
                     &candidate.rql,
@@ -2178,6 +2207,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         ask: &reddb_rql::ast::AskQuery,
+        credential: Option<&str>,
         scope: &crate::runtime::statement_frame::EffectiveScope,
         plan: &crate::runtime::ai::ask_planner::AskPlan,
         candidate_rql: &str,
@@ -2231,6 +2261,7 @@ impl RedDBRuntime {
         for provider_name in provider_names {
             match self.synthesize_over_rows(
                 provider_name,
+                credential,
                 synth_model,
                 &synthesis_prompt,
                 sources_count,
@@ -2453,6 +2484,7 @@ impl RedDBRuntime {
     fn synthesize_over_rows(
         &self,
         provider_name: &str,
+        credential: Option<&str>,
         model: &str,
         base_prompt: &str,
         sources_count: usize,
@@ -2493,7 +2525,7 @@ impl RedDBRuntime {
         );
 
         let crate::ai::AiConnection { api_key, api_base } =
-            crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
+            crate::ai::resolve_connection_from_runtime(&provider, credential, self)?;
         let mut attempt = crate::runtime::ai::strict_validator::Attempt::First;
         let mut retry_count = 0_u32;
         let mut prompt_for_call = base_prompt.to_string();
