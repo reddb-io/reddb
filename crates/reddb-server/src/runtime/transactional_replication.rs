@@ -320,6 +320,11 @@ impl RedDBRuntime {
         tenant: Option<String>,
     ) -> RedDBResult<()> {
         use crate::replication::cdc::ChangeOperation;
+        crate::replication::logical::kv_catalog_already_installed(
+            &self.inner.db,
+            &contract,
+            tenant.as_deref(),
+        )?;
         let record = ChangeRecord {
             term: self.current_replication_term(),
             lsn: 0,

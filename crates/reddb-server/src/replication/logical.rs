@@ -43,32 +43,19 @@ pub(crate) fn apply_create_kv(db: &RedDB, record: &ChangeRecord) -> RedDBResult<
     let store = db.store();
     let _publication = store.vault_publication_lock.lock();
     let name = &record.collection;
-    let exists = store.get_collection(name).is_some();
-    let existing = db.collection_contract(name);
-    let owner_key = format!("collection_tenants.{name}");
-    let owner = store.get_config(&owner_key);
-    if existing.as_ref().is_some_and(|saved| {
-        reddb_engine::catalog::codec::collection_contract_to_json(saved)
-            != reddb_engine::catalog::codec::collection_contract_to_json(&contract)
-    }) || (exists && existing.is_none())
-        || (owner.is_some() || exists) && owner.as_ref().and_then(|v| v.as_text()) != tenant
-    {
-        return Err(RedDBError::InvalidOperation(format!(
-            "replicated CREATE KV conflicts with {name}"
-        )));
-    }
-    // Install ownership and the native model before exposing an empty collection.
-    // Re-delivery after a crash may find any completed prefix of these writes.
-    if let Some(tenant) = tenant.filter(|_| owner.is_none()) {
-        store
-            .try_set_config_tree(&owner_key, &crate::serde_json::Value::String(tenant.into()))
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
-    }
-    if existing.is_none() {
+    if !kv_catalog_already_installed(db, &contract, tenant)? {
+        // Install ownership and the model before exposing the collection.
+        // After a crash, either metadata write may already be durable.
+        if let Some(tenant) = tenant {
+            store
+                .try_set_config_tree(
+                    &format!("collection_tenants.{name}"),
+                    &crate::serde_json::Value::String(tenant.into()),
+                )
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
         db.save_collection_contract(contract)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
-    }
-    if !exists {
         store
             .create_collection(name)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
@@ -83,6 +70,33 @@ pub(crate) fn apply_create_kv(db: &RedDB, record: &ChangeRecord) -> RedDBResult<
         runtime.invalidate_result_cache_process_only();
     }
     Ok(())
+}
+
+/// Under the storage publication fence, distinguish an idempotent delivery
+/// from a conflicting name or owner. Check on the primary before outbox admission.
+pub(crate) fn kv_catalog_already_installed(
+    db: &RedDB,
+    contract: &crate::physical::CollectionContract,
+    tenant: Option<&str>,
+) -> RedDBResult<bool> {
+    use reddb_engine::catalog::codec::collection_contract_to_json;
+    let name = &contract.name;
+    let exists = db.store().get_collection(name).is_some();
+    let saved = db.collection_contract(name);
+    let owner = db
+        .store()
+        .try_get_config(&format!("collection_tenants.{name}"))
+        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    if saved.as_ref().is_some_and(|saved| {
+        collection_contract_to_json(saved) != collection_contract_to_json(contract)
+    }) || (exists && saved.is_none())
+        || ((exists || owner.is_some()) && owner != tenant.map(reddb_types::Value::text))
+    {
+        return Err(RedDBError::InvalidOperation(format!(
+            "replicated CREATE KV conflicts with {name}"
+        )));
+    }
+    Ok(exists)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
