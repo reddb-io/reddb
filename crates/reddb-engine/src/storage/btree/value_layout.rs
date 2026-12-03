@@ -119,6 +119,38 @@ impl From<OverflowError> for ValueLayoutError {
     }
 }
 
+fn try_compression(value: &[u8]) -> bool {
+    value.len() > COMPRESSION_THRESHOLD
+        || (value.len() < COMPRESSION_THRESHOLD
+            && value.starts_with(reddb_file::native_store::ENTITY_RECORD_MAGIC)
+            && single_vector_row(value) == Some(true))
+}
+
+// Experiment on single-column SQL rows. Only the encoding decision changes;
+// the cell uses the existing compressed flag and ordinary read path.
+fn single_vector_row(value: &[u8]) -> Option<bool> {
+    let frame = reddb_file::decode_native_entity_record_frame(value).ok()??;
+    let mut pos = 0;
+    let mut r = reddb_file::native_value::NativeReader::new(frame.entity, &mut pos);
+    r.variable_u64().ok()?; // entity ID
+    if r.byte().ok()? != 0 {
+        // table row
+        return Some(false);
+    }
+    let name_len = r.variable_u32().ok()?;
+    r.take(name_len as usize).ok()?;
+    r.variable_u64().ok()?; // row ID
+    let shape = r.byte().ok()?;
+    if !matches!(shape, 0 | 6) || r.variable_u32().ok()? != 1 {
+        return Some(false);
+    }
+    if shape == 6 {
+        let field_len = r.variable_u32().ok()?;
+        r.take(field_len as usize).ok()?;
+    }
+    Some(r.byte().ok()? == reddb_types::DataType::Vector.to_byte())
+}
+
 /// Encode only when the result fits in a leaf, without allocating pages.
 pub(crate) fn encode_inline_without_pages(
     value: &[u8],
@@ -126,7 +158,7 @@ pub(crate) fn encode_inline_without_pages(
     if value.len() > MAX_VALUE_SIZE {
         return Err(ValueLayoutError::ValueTooLarge(value.len()));
     }
-    if value.len() <= COMPRESSION_THRESHOLD {
+    if !try_compression(value) {
         return Ok(Some(reddb_file::encode_btree_inline_raw(value)));
     }
     let (flag, bytes) = value_codec::encode(value);
@@ -147,10 +179,8 @@ pub fn encode<P: PageStore>(pager: &P, value: &[u8]) -> Result<Vec<u8>, ValueLay
         return Err(ValueLayoutError::ValueTooLarge(value.len()));
     }
 
-    // Step 1: small values short-circuit to inline raw. No LZ4 work, no
-    // overflow allocation — preserves the legacy hot path for tiny
-    // values like entity IDs or short JSON.
-    if value.len() <= COMPRESSION_THRESHOLD {
+    // Keep small non-vector values inline without running LZ4.
+    if !try_compression(value) {
         return Ok(reddb_file::encode_btree_inline_raw(value));
     }
 
@@ -264,6 +294,54 @@ pub fn pointer_head(stored: &[u8]) -> Option<u32> {
 #[inline]
 #[allow(dead_code)]
 pub fn projected_cell_len(input: &[u8]) -> usize {
-    let codec_len = value_codec::would_encode_to(input);
-    reddb_file::btree_projected_cell_len(input.len(), codec_len)
+    if input.len() <= COMPRESSION_THRESHOLD {
+        return 1 + if try_compression(input) {
+            value_codec::would_encode_to(input)
+        } else {
+            input.len()
+        };
+    }
+    reddb_file::btree_projected_cell_len(input.len(), value_codec::would_encode_to(input))
+}
+
+#[cfg(test)]
+mod small_vector_tests {
+    use super::*;
+    use crate::storage::entity::{EntityId, UnifiedEntity};
+    use crate::storage::metadata_codec::serialize_paged_entity_record;
+    use reddb_types::Value;
+
+    #[test]
+    fn only_single_vector_rows_get_the_small_cell_trial() {
+        let vector = Value::Vector(vec![0.5; 128]);
+        for (columns, compressed) in [
+            (vec![vector.clone()], true),
+            (vec![Value::text("x".repeat(512))], false),
+            (vec![vector, Value::Integer(1)], false),
+        ] {
+            let row = UnifiedEntity::table_row(EntityId::new(17), "items", 1, columns);
+            let bytes = serialize_paged_entity_record(
+                &row,
+                None,
+                reddb_file::native_store::STORE_VERSION_CURRENT,
+            );
+            assert!(bytes.len() < COMPRESSION_THRESHOLD);
+            let cell = encode_inline_without_pages(&bytes)
+                .expect("encode")
+                .expect("fits inline");
+            assert_eq!(cell.len(), projected_cell_len(&bytes));
+            let BTreeValueCell::Inline {
+                is_compressed,
+                payload,
+            } = reddb_file::decode_btree_value_cell(&cell).expect("cell")
+            else {
+                panic!("expected inline")
+            };
+            assert_eq!(is_compressed, compressed);
+            assert_eq!(
+                reddb_file::decode_btree_inline_payload(is_compressed, payload).expect("expand"),
+                bytes
+            );
+        }
+    }
 }
