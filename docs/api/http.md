@@ -1,33 +1,94 @@
 # HTTP API
 
-RedDB exposes a comprehensive HTTP/REST API. Start the HTTP server with:
+Start the local HTTP listener with this command.
 
 ```bash
-red server --http --path ./data/reddb.rdb --bind 0.0.0.0:5000
+red server --http --path ./data/reddb.rdb --http-bind 127.0.0.1:5000
 ```
 
 ## Published collection resources
 
-Enable the native collection routes per database and publish the application key and fields of an existing collection.
+The v1.47.0 candidate serves `/rest/v1/{collection}` and the alias `/v1/rest/{collection}` on the server's HTTP listener. REST is off by default for each database. An administrator sets `rest.resources` in `red.config` to publish existing collections and enables them with `SET CONFIG rest.enabled = true`. The server picks up changes on the next request. For a working example with schema, policies and curl requests, see the [REST collection guide](/guides/rest-api.md).
 
-```sql
-SET CONFIG rest.resources = '{"projects":{"key":"slug","fields":["slug","title"]}}';
-SET CONFIG rest.enabled = true;
-```
+### Routes and permissions
 
-Send a RedDB session or API key as a bearer to `GET /rest/v1/projects?limit=25` or `GET /rest/v1/projects/my-project`. A credential with role `read` and a select policy can read its visible rows. Published writes also require write capability and the corresponding collection policy. Relationships apply engine policies at each hop. The [collections playground](../../examples/rest-collections/README.md) documents publication, pagination, rate limits, mutations and queue operations.
+Send a native session token or API key in `Authorization: Bearer <token>`. A `read` session can GET rows permitted by its policies. Authenticated mutations require a write-capable role and authorization for the action. Tenant and row policies apply in the engine. Public access requires the explicit visitor INSERT configuration described in the guide.
 
-Set `rest.cache.enabled = true` to reuse eligible table reads inside collection GETs. The default is off. Authorization runs on each request and on each relationship hop. The `X-RedDB-Cache` response header reports `hit`, `partial`, `miss` or `bypass`. Cached requests count toward the REST rate limit.
+| Method and path | Request | Success |
+| --- | --- | --- |
+| `GET /rest/v1/leads` | Optional filters, `limit`, `cursor`, `include` | 200, JSON array |
+| `GET /rest/v1/leads/{id}` | Application key and optional `include` | 200, JSON object |
+| `GET /rest/v1/forms/{id}/leads` | Published relationship name | 200, related rows visible to the caller |
+| `POST /rest/v1/leads` | JSON object containing exactly the published `insert` fields | 201, empty body |
+| `PATCH /rest/v1/leads/{id}` | Nonempty JSON object containing a subset of the `update` fields | 204, empty body |
+| `DELETE /rest/v1/leads/{id}` | Requires `delete: true`, accepts `Prefer: return=representation` | 204 by default, or 200 with the deleted row's published fields when the caller also has read access |
 
-To publish an application cache, add an entry such as `"reports":{"cache_namespace":"daily_reports"}` to `rest.resources`. Use `PUT`, `GET` or `DELETE /rest/v1/reports/{key}`. The session selects the tenant partition. The corresponding IAM actions are `cache:write`, `cache:read` and `cache:invalidate` on `cache:daily_reports`. The value and TTL use the [native Blob Cache contract](cache.md).
+Collection names and field lists come from the publication. Set `key` to an application-owned unique key for item mutations. Set `generate_key: true` for server-generated UUIDs on insert. Item key segments accept 1–100 ASCII letters, digits, hyphens or underscores. PATCH and DELETE operate on a single item. DELETE physically removes it.
+
+### Filters, pagination and relationships
+
+List filters use `field=eq.value` on published fields. Combine filters with `&` and URL-encode their values. For example, `GET /rest/v1/leads?status=eq.new&include=form&limit=10` returns up to ten matching leads with their forms. Follow the URI in `Link: <...>; rel="next"` with the same bearer, path, filters and includes. The last page omits this header. Cursors expire when the server process restarts. Each page reads current data.
+
+Declare each relationship under `relations` on the source resource. In the following examples, `local` belongs to the source and `foreign` belongs to the target.
+
+| Source and alias | Relation declaration | Result in `include` |
+| --- | --- | --- |
+| `leads.form` | `{"target":"forms","local":"form_id","foreign":"id","one":true}` | One object or `null` |
+| `forms.leads` | `{"target":"leads","local":"id","foreign":"form_id"}` | Array |
+| `leads.tags` | `{"target":"tags","local":"id","foreign":"id","via":["lead_tags","lead_id","tag_id"]}` | Array through the bridge table |
+
+Publish the target resources and give the caller select access to each collection involved, including the bridge. `GET /rest/v1/leads/{id}?include=form,tags` expands both aliases one hop. A to-many expansion exceeding 25 visible children returns 422. Use the paginated relationship route, such as `/rest/v1/leads/{id}/tags?limit=50`, for larger sets.
+
+### Settings in red.config
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `rest.enabled` | `false` | Enables collection REST for this database |
+| `rest.resources` | Unset | JSON publication document with resource names, fields, keys, relationships and permitted operations |
+| `rest.pagination.default_size` | `25` | Page size when `limit` is omitted |
+| `rest.pagination.max_size` | `1000` | Upper bound for a positive `limit` |
+| `rest.cache.enabled` | `false` | Reuses eligible table reads after checking the caller's current permissions |
+| `rest.rate_limit.window_seconds` | `60` | Window shared by the REST rate counters |
+| `rest.rate_limit.max_requests` | `0` | Authenticated quota per tenant and username across REST routes |
+| `rest.rate_limit.visitor_per_ip` | `60` | Visitor quota per publication and TCP peer IP |
+| `rest.rate_limit.visitor_per_publication` | `1000` | Visitor quota across all callers for the publication |
+
+Zero disables the corresponding quota. Behind a reverse proxy, visitors share its peer IP budget. Cached GETs count toward the limit. For table reads, `X-RedDB-Cache` reports `hit`, `partial`, `miss` or `bypass`. The server rechecks authorization at each relationship hop.
+
+The default counter store is local to the serving database. To share quotas across nodes, point every node at the same KV writer with `REDDB_REST_COUNTER_ORIGIN` and `REDDB_REST_COUNTER_TOKEN`. The writer needs a `rest_counters` KV collection and a credential with select and insert access to it.
+
+### Other resource types
+
+The publication determines the operations available on each model. A document collection can be the read target of a relationship. A time-series publication with a `time` field takes `from_ns` (inclusive) and `until_ns` (exclusive), spanning at most one day. A KV publication with fields `key` and `value` can expose `GET /rest/v1/settings/{key}`. The collections playground in the source checkout includes each of these examples.
+
+For graph traversal and secret access, use their native interfaces. [Graph operations](/data-models/graphs.md) · [Vault](/security/vault.md)
+
+A queue publication with `queue_group` enables `POST /rest/v1/{queue}/deliveries` to reserve a message and `POST /rest/v1/{queue}/deliveries/{message_id}/ack` to acknowledge it. The server uses the session's tenant queue and checks its queue policies.
+
+A resource such as `"reports":{"cache_namespace":"daily_reports"}` exposes `PUT`, `GET` and `DELETE /rest/v1/reports/{key}`. Its values belong to a tenant-scoped application cache. These operations require `cache:write`, `cache:read` and `cache:invalidate` respectively on `cache:daily_reports`. [Blob Cache value and TTL format](/api/cache.md)
+
+### Errors
+
+| Status | Typical cause |
+| --- | --- |
+| 400 | Malformed JSON, unsupported filter or include, or invalid limit or cursor |
+| 401 | Missing or invalid credentials on a protected route |
+| 403 | An operation denied by policy, including a visitor submission after its allow policy is revoked |
+| 404 | Unpublished resource, item outside the caller's visibility, or closed or unknown intake form |
+| 405 | Unsupported method or unpublished mutation on a resource |
+| 409 | An authenticated insert conflicts with a unique constraint |
+| 413 | Request body exceeds 8 KiB |
+| 422 | Invalid resource data, missing or extra write fields, or a to-many include exceeding its bound |
+| 429 | Quota exceeded. `Retry-After` gives the wait in seconds |
+| 503 | Invalid publication configuration or unavailable policy or quota storage |
 
 ## Concurrency Model
 
-The HTTP server spawns one OS thread per accepted TCP connection. Requests are handled concurrently without blocking each other. No configuration is required -- the server detects available CPU cores at startup and automatically skips thread parallelism on single-core machines where the overhead would exceed the gains.
+The HTTP listener handles connections asynchronously. It admits requests up to its configured limits and dispatches synchronous database work to a worker pool. Collection REST shares this listener and the database runtime.
 
 ## Result Caching
 
-Identical `SELECT` queries are transparently cached for 30 seconds (max 1000 entries). Cached results return in <1ms. The cache is automatically invalidated whenever an `INSERT`, `UPDATE`, or `DELETE` modifies data, so clients always see fresh results without any extra headers or parameters.
+The engine's result cache defaults to a 30-second TTL and 1,000 entries, configured through `runtime.result_cache.ttl_seconds` and `runtime.result_cache.capacity_entries`. Collection GETs can reuse eligible reads when `rest.cache.enabled` is true. Writes to a participating table invalidate its cached reads. Collection responses carry `Cache-Control: no-store` for browsers and proxies, including when the server reports an internal cache hit.
 
 ## Health & Status
 

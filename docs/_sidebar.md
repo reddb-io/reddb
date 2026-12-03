@@ -230,7 +230,7 @@
   - [Multi-Model Queries](/guides/multi-model-queries.md)
   - [Local Dev with Docker](/guides/local-dev-docker.md)
   - [Read Replica Tutorial](/guides/read-replica-tutorial.md)
-  - [Building a REST API](/guides/rest-api.md)
+  - [Publish a collection through REST](/guides/rest-api.md)
   - [Vector Search App](/guides/vector-search.md)
   - [Graph Analytics](/guides/graph-analytics.md)
   - [Using with AI Agents (MCP)](/guides/mcp-agents.md)
