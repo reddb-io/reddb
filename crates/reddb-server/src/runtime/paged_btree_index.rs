@@ -2052,6 +2052,52 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn uuid_equality_and_conjunction_survive_reopen() {
+        let directory = tempfile::tempdir().expect("UUID fixture");
+        let options = RedDBOptions::persistent(directory.path().join("uuid.rdb"));
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+        for sql in [
+            "CREATE TABLE events (id INTEGER, uid UUID)",
+            "CREATE INDEX events_uid ON events (uid) USING BTREE",
+            "INSERT INTO events (id,uid) VALUES (7,'00112233-4455-6677-8899-aabbccddeeff')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let verify = |runtime: &RedDBRuntime| {
+            let literal = "'00112233-4455-6677-8899-aabbccddeeff'";
+            for predicate in [
+                format!("uid={literal}"),
+                format!("id=7 AND uid={literal}"),
+                format!("uid={literal} AND id=7"),
+                format!("uid=CAST({literal} AS UUID)"),
+                format!("uid={}", literal.to_uppercase()),
+            ] {
+                assert_eq!(
+                    ids(runtime, &format!("SELECT id FROM events WHERE {predicate}")),
+                    [7]
+                );
+            }
+            assert!(ids(
+                runtime,
+                &format!("SELECT id FROM events WHERE id=8 AND uid={literal}")
+            )
+            .is_empty());
+        };
+        verify(&runtime);
+        runtime.flush().expect("UUID checkpoint");
+        drop(runtime);
+        let runtime = open(&options);
+        verify(&runtime);
+        runtime
+            .execute_query("CREATE INDEX events_id ON events (id) USING BTREE")
+            .expect("second index");
+        verify(&runtime);
+        runtime.flush().expect("checkpoint both indexes");
+        drop(runtime);
+        verify(&open(&options));
+    }
+
     /// `column IN (…)` and the targets of UPDATE and DELETE are found
     /// through the paged BTREE indexes: the collection itself cannot be walked.
     #[test]

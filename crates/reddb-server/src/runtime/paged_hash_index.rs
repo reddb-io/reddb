@@ -286,13 +286,20 @@ pub(super) fn earlier_schemas(schema: Option<&[String]>) -> Vec<Option<&[String]
         .collect()
 }
 
-fn projection_identity(columns: &[String], schema: Option<&[String]>) -> SecondaryIndexIdentity {
+fn projection_identity(
+    columns: &[String],
+    schema: Option<&[String]>,
+    uuid_keys: bool,
+) -> SecondaryIndexIdentity {
     let codec_version =
         crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
     let mut digest = Sha256::new();
     digest.update(match codec_version {
         2 => b"runtime-current-hash-sha256-v2".as_slice(),
-        _ => b"runtime-current-hash-sha256-v3".as_slice(),
+        _ if !uuid_keys => b"runtime-current-hash-sha256-v3".as_slice(),
+        // The equality projection stores UUIDs as 16 raw bytes. Older roots
+        // contain debug strings and cannot answer a miss under this identity.
+        _ => b"runtime-current-hash-sha256-v4".as_slice(),
     });
     digest.update([u8::from(schema.is_some())]);
     for names in [columns, schema.unwrap_or(&[])] {
@@ -820,12 +827,38 @@ impl RedDBRuntime {
             .get_collection(&index.collection)
             .and_then(|m| m.column_schema());
         // Encoding and schema bind the root to the complete immutable projection.
-        let identity = projection_identity(&index.columns, schema.as_deref().map(Vec::as_slice));
+        // Only projections that may contain physical UUIDs need a new identity.
+        // Schemaless collections can store a UUID under any field name.
+        let contract = self.db().collection_contract_arc(&index.collection);
+        let uuid_keys = index.columns.iter().any(|name| {
+            let ty = contract
+                .as_ref()
+                .filter(|c| c.declared_model == crate::catalog::CollectionModel::Table)
+                .and_then(|c| {
+                    c.declared_columns
+                        .iter()
+                        .find(|column| column.name == *name)
+                })
+                .and_then(|column| reddb_types::knowledge::resolve_type_name(&column.data_type));
+            matches!(
+                ty,
+                None | Some(
+                    reddb_types::DataType::Uuid
+                        | reddb_types::DataType::Unknown
+                        | reddb_types::DataType::Nullable
+                )
+            )
+        });
+        let identity = projection_identity(
+            &index.columns,
+            schema.as_deref().map(Vec::as_slice),
+            uuid_keys,
+        );
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key.
         let predecessors = earlier_schemas(schema.as_deref().map(Vec::as_slice))
             .into_iter()
-            .map(|earlier| projection_identity(&index.columns, earlier))
+            .map(|earlier| projection_identity(&index.columns, earlier, uuid_keys))
             .collect();
         let projection = Arc::new(HashProjection {
             columns: index.columns.clone(),
@@ -2204,7 +2237,11 @@ mod tests {
             .get_collection("hash_rows")
             .expect("hash_rows")
             .column_schema();
-        let identity = projection_identity(&["email".into()], schema.as_deref().map(Vec::as_slice));
+        let identity = projection_identity(
+            &["email".into()],
+            schema.as_deref().map(Vec::as_slice),
+            false,
+        );
         let native = store
             .secondary_index("hash_rows", "by_email", &identity)
             .expect("published native root");

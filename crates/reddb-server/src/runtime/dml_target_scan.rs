@@ -20,7 +20,7 @@ use reddb_types::Value;
 pub(super) struct DmlTargetScan<'a> {
     runtime: &'a RedDBRuntime,
     table: &'a str,
-    filter: Option<&'a Filter>,
+    filter: Option<Filter>,
     limit: Option<usize>,
     target: Option<UpdateTarget>,
     table_row_resolver: TableRowMvccReadResolver,
@@ -67,7 +67,10 @@ impl<'a> DmlTargetScan<'a> {
         Self {
             runtime,
             table,
-            filter,
+            filter: filter.cloned().map(|mut filter| {
+                query_exec::bind_uuid_filter(&runtime.db(), table, table, &mut filter);
+                filter
+            }),
             limit,
             target: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
@@ -86,7 +89,10 @@ impl<'a> DmlTargetScan<'a> {
         Self {
             runtime,
             table,
-            filter,
+            filter: filter.cloned().map(|mut filter| {
+                query_exec::bind_uuid_filter(&runtime.db(), table, table, &mut filter);
+                filter
+            }),
             limit,
             target: Some(target),
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
@@ -134,9 +140,9 @@ impl<'a> DmlTargetScan<'a> {
             Some(UpdateTarget::Nodes) | Some(UpdateTarget::Edges)
         ) {
             let entity_id = if matches!(self.target, Some(UpdateTarget::Documents)) {
-                extract_document_entity_id_from_filter(self.filter)
+                extract_document_entity_id_from_filter(self.filter.as_ref())
             } else {
-                query_exec::extract_entity_id_from_filter(&self.filter.cloned())
+                query_exec::extract_entity_id_from_filter(&self.filter.clone())
             };
             if let Some(entity_id) = entity_id {
                 let logical_id = EntityId::new(entity_id);
@@ -176,7 +182,7 @@ impl<'a> DmlTargetScan<'a> {
         // autocommit statement. Current index entries cannot recover old values.
         // Only retry a pure filter outside stored-function work limits if
         // publication raced the lookup. Query deadlines still cover both scans.
-        let can_retry = self.filter.is_some_and(dml_filter_can_retry)
+        let can_retry = self.filter.as_ref().is_some_and(dml_filter_can_retry)
             && compiled_filter.is_some()
             && !super::function_budget::stored_function_active();
         let scan_required = self.target.is_none() && self.limit.is_some()
@@ -194,7 +200,7 @@ impl<'a> DmlTargetScan<'a> {
                     .real_writer_of_began_after(&ctx.snapshot, self.table)
             });
         if !scan_required {
-            if let Some(filter) = self.filter {
+            if let Some(filter) = self.filter.as_ref() {
                 #[cfg(test)]
                 index_store.mutation_test_hook(
                     self.table,
@@ -220,7 +226,7 @@ impl<'a> DmlTargetScan<'a> {
 
         let mut ids = Vec::new();
         let mut predicate_failure = None;
-        if let Some(filter) = self.filter {
+        if let Some(filter) = self.filter.as_ref() {
             let mut owned_zone_preds = Vec::new();
             if !(matches!(self.target, Some(UpdateTarget::Documents))
                 || self.target.is_none() && self.limit.is_some())
@@ -319,7 +325,7 @@ impl<'a> DmlTargetScan<'a> {
     /// Accept positive evidence for one row of a primary-key equality. A peer
     /// can be replacing index entries, so a miss is never an answer here.
     pub(super) fn indexed_point_update_target(&self) -> RedDBResult<Option<EntityId>> {
-        let Some(filter) = self.filter else {
+        let Some(filter) = self.filter.as_ref() else {
             return Ok(None);
         };
         if !query_exec::runtime_indexes_queryable(self.table, self.runtime.index_store_ref()) {
@@ -370,7 +376,7 @@ impl<'a> DmlTargetScan<'a> {
     }
 
     fn compiled_filter(&self) -> Option<query_exec::CompiledEntityFilter> {
-        let filter = self.filter?;
+        let filter = self.filter.as_ref()?;
         let db = self.runtime.db();
         let store = db.store();
         let manager = store.get_collection(self.table)?;
@@ -532,14 +538,16 @@ impl<'a> DmlTargetScan<'a> {
         entity: &crate::storage::UnifiedEntity,
         compiled_filter: Option<&query_exec::CompiledEntityFilter>,
     ) -> RedDBResult<bool> {
-        match (self.filter, compiled_filter) {
+        match (self.filter.as_ref(), compiled_filter) {
             (_, Some(compiled)) => compiled
                 .try_evaluate(entity)?
                 .try_resolve_with_fallback(|| {
                     query_exec::evaluate_entity_filter_result_with_db(
                         Some(self.runtime.db().as_ref()),
                         entity,
-                        self.filter.expect("compiled target has a source filter"),
+                        self.filter
+                            .as_ref()
+                            .expect("compiled target has a source filter"),
                         self.table,
                         self.table,
                     )

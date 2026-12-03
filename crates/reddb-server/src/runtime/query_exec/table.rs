@@ -24,8 +24,7 @@ use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::manager::SegmentScanStats;
 use reddb_rql::ast::geo_predicate::{geo_within_truth_test, GeoWithinPredicate};
 use reddb_rql::sql_lowering::{
-    effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
-    effective_table_projections,
+    effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
 };
 
 thread_local! {
@@ -704,7 +703,7 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     };
     // A transaction, AS OF or a branch pins the snapshot: nothing to wait for.
     if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
-        || !indexed_query_can_retry(query, store)
+        || !indexed_query_can_retry(db, query, store)
         || crate::runtime::function_budget::stored_function_active()
     {
         return execute_runtime_canonical_table_query_indexed(db, query, index_store);
@@ -754,7 +753,7 @@ fn try_indexed_table_query(
     // Only mutations of this collection (and those that name none) can leave
     // its indexes behind this read.
     let start = index_store.indexed_mutation_generation_for(&query.table);
-    if !indexed_query_can_retry(query, index_store)
+    if !indexed_query_can_retry(db, query, index_store)
         || crate::runtime::function_budget::stored_function_active()
         || index_store.indexed_mutation_active_for(&query.table)
         || !index_store.await_insert_publications(&query.table, Some(&snapshot.snapshot))
@@ -797,7 +796,11 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
 
 // The optimistic path may repeat a read when a writer races it. Never repeat
 // arbitrary expressions, subqueries, graph expansion, or metered work.
-fn indexed_query_can_retry(query: &TableQuery, store: &super::index_store::IndexStore) -> bool {
+fn indexed_query_can_retry(
+    db: &RedDB,
+    query: &TableQuery,
+    store: &super::index_store::IndexStore,
+) -> bool {
     use reddb_rql::ast::{Expr, SelectItem, TableSource};
 
     let plain_source = matches!(query.source, None | Some(TableSource::Name(_)));
@@ -820,7 +823,7 @@ fn indexed_query_can_retry(query: &TableQuery, store: &super::index_store::Index
                 | Projection::Field(_, _)
         )
     });
-    let filter = effective_table_filter(query);
+    let filter = super::bound_table_filter(db, query);
     // Pure trailing expression conjuncts are applied to index candidates (#3074).
     let expression_residual = filter.as_ref().is_some_and(|filter| {
         runtime_filter_contains_compare_expr(filter)
@@ -939,6 +942,17 @@ fn cron_filter_window<'a>(filter: &'a Filter, query: &TableQuery) -> Option<(&'a
 
 fn indexed_where_can_retry(expr: &Expr) -> bool {
     match expr {
+        Expr::Cast {
+            inner,
+            target: reddb_types::DataType::Uuid,
+            ..
+        } => matches!(
+            inner.as_ref(),
+            Expr::Literal {
+                value: Value::Text(_),
+                ..
+            }
+        ),
         Expr::FunctionCall { .. } => cron_call_window(expr).is_some(),
         Expr::BinaryOp { lhs, rhs, .. } => {
             indexed_where_can_retry(lhs) && indexed_where_can_retry(rhs)
@@ -980,7 +994,7 @@ fn execute_runtime_canonical_table_query_inner(
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let effective_projections = effective_table_projections(query);
-    let effective_filter = effective_table_filter(query);
+    let effective_filter = super::bound_table_filter(db, query);
     let effective_group_by = effective_table_group_by_exprs(query);
     let effective_having = effective_table_having_filter(query);
     // Filtered/index-only shortcuts materialize source column names. An
@@ -1155,7 +1169,8 @@ fn execute_runtime_canonical_table_query_inner(
         effective_filter.as_ref(),
     ) {
         if let Some((column, start, end)) = cron_filter_window(filter, query) {
-            if indexed_query_can_retry(query, store) && !is_universal_query_source(&query.table) {
+            if indexed_query_can_retry(db, query, store) && !is_universal_query_source(&query.table)
+            {
                 // Keep exact WHERE, projection, ordering and pagination in the normal plan.
                 let ids = store.cron_candidates(&query.table, column, start, end);
                 if let Some(ids) = &ids {
@@ -1183,7 +1198,7 @@ fn execute_runtime_canonical_table_query_inner(
         index_store,
         effective_filter.as_ref(),
     ) {
-        if !is_universal_query_source(&query.table) && indexed_query_can_retry(query, store) {
+        if !is_universal_query_source(&query.table) && indexed_query_can_retry(db, query, store) {
             if let Some(lookup) =
                 super::expression_residual::lookup_filter(filter, &query.table, store)
             {
@@ -2496,7 +2511,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
     ) -> RedDBResult<Vec<UnifiedRecord>> {
         let db = self.db;
         let context = self.context;
-        let effective_filter = effective_table_filter(context.query);
+        let effective_filter = super::bound_table_filter(db, context.query);
         let effective_projections = effective_table_projections(context.query);
         let uses_document_projection =
             runtime_projections_use_document_path(&effective_projections, context.query);
@@ -2710,7 +2725,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         }
         let db = self.db;
         let context = self.context;
-        let effective_filter = effective_table_filter(context.query);
+        let effective_filter = super::bound_table_filter(db, context.query);
         let effective_projections = effective_table_projections(context.query);
         let uses_document_projection =
             runtime_projections_use_document_path(&effective_projections, context.query);
@@ -2747,7 +2762,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
     ) -> RedDBResult<Vec<UnifiedRecord>> {
         let db = self.db;
         let context = self.context;
-        let Some(filter) = effective_table_filter(context.query) else {
+        let Some(filter) = super::bound_table_filter(db, context.query) else {
             return Ok(records);
         };
         filter_records_result(records, |record| {
