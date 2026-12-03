@@ -509,12 +509,15 @@ impl UnifiedStore {
                     manager.update_with_metadata(entity.clone(), metadata.as_ref())?;
                     self.persist_entities_to_pager_wal_only(&collection, &[entity])?;
                     #[cfg(test)]
-                    if std::env::var("REDDB_TEST_PAUSE_STAGED_UUID_ROW").as_ref() == Ok(&collection) {
+                    if std::env::var("REDDB_TEST_PAUSE_STAGED_UUID_ROW").as_ref() == Ok(&collection)
+                    {
                         use std::io::Write;
                         println!("UUID replacement staged");
                         std::io::stdout().flush().expect("signal crash test");
                         let mut line = String::new();
-                        std::io::stdin().read_line(&mut line).expect("wait for parent");
+                        std::io::stdin()
+                            .read_line(&mut line)
+                            .expect("wait for parent");
                         panic!("parent must kill the repair process");
                     }
                 }
