@@ -712,6 +712,14 @@ fn range_cache_survives_disjoint_updates_and_reloads_on_row_entry() {
     let read = |sql| runtime.execute_query(sql).expect("cached or uncached read");
     assert_eq!(read(low).result.records.len(), 1);
     assert!(read(empty).result.records.is_empty());
+    let warm_hits = runtime.result_cache_metrics().0;
+    assert_eq!(read(low).result.records.len(), 1);
+    assert!(read(empty).result.records.is_empty());
+    assert_eq!(
+        runtime.result_cache_metrics().0 - warm_hits,
+        2,
+        "the fixture must warm both queries",
+    );
 
     runtime
         .execute_query("UPDATE range_orders SET amount = 250 WHERE id = 2")

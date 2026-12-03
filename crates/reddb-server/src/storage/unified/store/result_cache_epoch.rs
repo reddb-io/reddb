@@ -20,18 +20,40 @@ pub(crate) struct ResultCacheRange {
     pub end: i64,
 }
 
-pub(super) struct ResultCacheRowUpdate {
+struct ResultCacheRowUpdate {
     collection: String,
     before: Vec<(String, i64)>,
     after: Vec<(String, i64)>,
 }
 
 impl ResultCacheRowUpdate {
-    pub(super) fn from_entities(
-        collection: &str,
-        before: &UnifiedEntity,
-        after: &UnifiedEntity,
-    ) -> Option<Self> {
+    fn from_action(action: &StoreWalAction, format_version: u32) -> Option<Self> {
+        let StoreWalAction::BulkUpsertEntityRecords { collection, records } = action else {
+            return None;
+        };
+        let [before, after] = records.as_slice() else {
+            return None;
+        };
+        if before.len() > 16 * 1024 || after.len() > 16 * 1024 {
+            return None;
+        }
+        let (before, _) = UnifiedStore::deserialize_entity_record(before, format_version).ok()?;
+        let (after, _) = UnifiedStore::deserialize_entity_record(after, format_version).ok()?;
+        // A native MVCC update publishes the old and replacement versions
+        // as a pair. Two arbitrary bulk upserts cannot prove prior keys.
+        if !matches!(before.kind, EntityKind::TableRow { .. })
+            || !matches!(after.kind, EntityKind::TableRow { .. })
+            || before.id == after.id
+            || before.logical_id() != after.logical_id()
+            || before.xmax == 0
+            || before.xmax != after.xmin
+            || after.xmax != 0
+            || before.branch_version().is_some()
+            || after.branch_version().is_some()
+        {
+            return None;
+        }
+
         fn integers(entity: &UnifiedEntity) -> Option<Vec<(String, i64)>> {
             let row = entity.data.as_row()?;
             let mut keys = Vec::new();
@@ -47,8 +69,8 @@ impl ResultCacheRowUpdate {
 
         Some(Self {
             collection: collection.to_owned(),
-            before: integers(before)?,
-            after: integers(after)?,
+            before: integers(&before)?,
+            after: integers(&after)?,
         })
     }
 
@@ -109,12 +131,6 @@ impl UnifiedStore {
         self.result_cache_epoch
             .ranges_enabled
             .store(true, Ordering::Relaxed);
-    }
-
-    pub(super) fn result_cache_ranges_enabled(&self) -> bool {
-        self.result_cache_epoch
-            .ranges_enabled
-            .load(Ordering::Relaxed)
     }
 
     pub(crate) fn result_cache_format_fenced(&self) -> bool {
@@ -453,14 +469,6 @@ impl UnifiedStore {
         &self,
         actions: &mut Vec<StoreWalAction>,
     ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
-        self.append_result_cache_epoch_with_row_updates(actions, None)
-    }
-
-    pub(super) fn append_result_cache_epoch_with_row_updates(
-        &self,
-        actions: &mut Vec<StoreWalAction>,
-        row_updates: Option<Vec<ResultCacheRowUpdate>>,
-    ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
         let state = &self.result_cache_epoch;
         let epoch = state.epoch.load(Ordering::SeqCst);
         if BOOT_SYSTEM_INFO_UPDATE.with(Cell::get)
@@ -527,13 +535,18 @@ impl UnifiedStore {
             changed.insert(collection.clone());
             true
         });
-        let row_updates = row_updates.filter(|updates| {
-            actions.len() == updates.len()
-                && actions.iter().zip(updates).all(|(action, update)| {
-                    matches!(action, StoreWalAction::BulkUpsertEntityRecords { collection, records }
-                        if collection == &update.collection && records.len() == 2)
-                })
-        });
+        let row_updates = if scoped
+            && actions.len() <= 16
+            && state.ranges_enabled.load(Ordering::Relaxed)
+        {
+            let format = self.format_version();
+            actions
+                .iter()
+                .map(|action| ResultCacheRowUpdate::from_action(action, format))
+                .collect()
+        } else {
+            None
+        };
         history.push_back(CachePublication {
             epoch: next,
             collections: scoped.then_some(changed),

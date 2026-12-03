@@ -408,6 +408,10 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn note_table_write(&self, table: &str) {
+        self.note_table_write_with_ranges(table, false);
+    }
+
+    pub(super) fn note_table_write_with_ranges(&self, table: &str, native_row_update: bool) {
         // Skip the write lock when the table is already marked
         // dirty. With single-row UPDATEs in a loop this used to
         // grab the planner_dirty_tables write lock N times even
@@ -419,6 +423,6 @@ impl RedDBRuntime {
                 .write()
                 .insert(table.to_string());
         }
-        self.invalidate_result_cache_for_table(table);
+        self.invalidate_result_cache_after_table_write(table, native_row_update);
     }
 }

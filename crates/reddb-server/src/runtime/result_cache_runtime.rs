@@ -851,6 +851,14 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn invalidate_result_cache_for_table(&self, table: &str) {
+        self.invalidate_result_cache_after_table_write(table, false);
+    }
+
+    pub(super) fn invalidate_result_cache_after_table_write(
+        &self,
+        table: &str,
+        native_row_update: bool,
+    ) {
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             table,
@@ -866,7 +874,21 @@ impl RedDBRuntime {
         {
             let mut blob_entries = self.inner.result_blob_entries.write();
             let previous_epoch = blob_entries.6;
-            if let Some(epoch) = self.inner.db.store().result_cache_epoch() {
+            let mut retained_ranges = std::collections::HashSet::new();
+            if let Some(epoch) = store.result_cache_epoch() {
+                if native_row_update {
+                    for (key, entry) in blob_entries.0.iter_mut() {
+                        if entry.range.as_ref().is_some_and(|range| {
+                            range.table == table
+                                && store.result_cache_range_unchanged_since(
+                                    entry.data_epoch, &entry.scopes, Some(range),
+                                )
+                        }) {
+                            entry.data_epoch = epoch;
+                            retained_ranges.insert(key.clone());
+                        }
+                    }
+                }
                 if previous_epoch.checked_add(1) == Some(epoch) {
                     for entry in blob_entries.0.values_mut() {
                         if entry.data_epoch == previous_epoch && !entry.scopes.contains(table) {
@@ -883,31 +905,31 @@ impl RedDBRuntime {
             }
             // A query that started before any write must not publish after it.
             blob_entries.3 = blob_entries.3.wrapping_add(1);
-            let has_match = blob_entries
-                .0
-                .values()
-                .any(|entry| entry.scopes.contains(table));
-            let has_durable_match = blob_entries
-                .0
-                .iter()
-                .any(|(key, entry)| entry.scopes.contains(table) && !blob_entries.4.contains(key));
-            if blob_entries.2 || has_durable_match {
-                blob_entries.0.clear();
-                blob_entries.1.clear();
-                blob_entries.4.clear();
+            let invalidated = |key: &String, entry: &RuntimeResultCacheEntry| {
+                entry.scopes.contains(table) && !retained_ranges.contains(key)
+            };
+            let has_match = blob_entries.0.iter().any(|(key, entry)| invalidated(key, entry));
+            let has_durable_match = blob_entries.0.iter().any(|(key, entry)| {
+                !blob_entries.4.contains(key) && invalidated(key, entry)
+            });
+            let invalidate_namespace = blob_entries.2 || has_durable_match;
+            if invalidate_namespace {
+                blob_entries.0.retain(|key, _| retained_ranges.contains(key));
                 blob_entries.2 = self.invalidate_blob_result_namespace();
-                blob_entries.3 = blob_entries.3.wrapping_add(1);
             } else if has_match {
-                blob_entries
-                    .0
-                    .retain(|_, entry| !entry.scopes.contains(table));
-                let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
-                    *blob_entries;
+                blob_entries.0.retain(|key, entry| !invalidated(key, entry));
+            }
+            let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
+                *blob_entries;
+            if invalidate_namespace || has_match {
                 order.retain(|key| map.contains_key(key));
                 volatile_keys.retain(|key| map.contains_key(key));
                 *revision = revision.wrapping_add(1);
             }
-            if has_match {
+            if has_match || !retained_ranges.is_empty() {
+                // The disk dependency remains collection-scoped. Publish the
+                // proved entries from memory until the normal L2 promotion.
+                volatile_keys.extend(retained_ranges);
                 blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
         }
