@@ -787,6 +787,16 @@ impl RedDBRuntime {
             }
         }
         runtime.recover_transactional_replication()?;
+        if matches!(
+            options.replication.role,
+            crate::replication::ReplicationRole::Replica { .. }
+        ) {
+            let replica_id = runtime.replication_replica_id();
+            if !replica_id.is_empty() {
+                // Check the recovered cursor's backing files before the replica can serve or ACK.
+                runtime.validate_replica_relay_history(&replica_id)?;
+            }
+        }
 
         // Save system info to red.config on boot
         {

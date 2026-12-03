@@ -174,6 +174,22 @@ impl RedDBServer {
             return json_error(409, "promotion refused — replication term exhausted");
         };
 
+        let replica_id = self.runtime.resolve_replica_id();
+        if let Err(err) = self.runtime.validate_replica_relay_history(&replica_id) {
+            let reason = format!("promotion refused — {err}");
+            if let Err(err) = self.runtime.emit_control_event(
+                crate::runtime::control_events::EventKind::ReplicationSafety,
+                crate::runtime::control_events::Outcome::Denied,
+                "promotion_refused",
+                Some("replication:relay".to_string()),
+                Some(reason.clone()),
+                Vec::new(),
+            ) {
+                return json_error(500, err.to_string());
+            }
+            return json_error(409, reason);
+        }
+
         match crate::runtime::lease_lifecycle::admin_promote_lease(
             &store,
             self.runtime.audit_log(),
@@ -183,10 +199,9 @@ impl RedDBServer {
             promotion_term,
         ) {
             Ok(lease) => {
-                let replica_id = self.runtime.resolve_replica_id();
                 let timeline = match self
                     .runtime
-                    .record_failover_timeline_promotion(&replica_id, applied_lsn)
+                    .record_verified_failover_timeline_promotion(&replica_id, applied_lsn)
                 {
                     Ok(timeline) => timeline,
                     Err(err) => {
