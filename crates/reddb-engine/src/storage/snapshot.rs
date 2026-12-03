@@ -18,6 +18,7 @@ pub trait SnapshotVisitor {
         entity: UnifiedEntity,
         metadata: Option<Metadata>,
     ) -> Result<(), String>;
+    fn verified_uuid_table(&mut self, _name: &str, _signature: [u8; 32]) {}
     fn cross_ref(&mut self, cross_ref: reddb_file::NativeDumpCrossRef) -> Result<(), String>;
     fn auxiliary(&mut self, bytes: &[u8]) -> Result<(), String>;
 }
@@ -84,6 +85,13 @@ pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Resul
             .map_err(|err| err.to_string())?;
         if !auxiliary.is_empty() {
             visitor.auxiliary(auxiliary)?;
+        }
+        if let Some(tables) =
+            reddb_file::native_resume::decode_verified_uuid_tables(&bytes[position..], count)
+        {
+            for (name, signature) in tables {
+                visitor.verified_uuid_table(&name, signature);
+            }
         }
     }
     Ok(version)

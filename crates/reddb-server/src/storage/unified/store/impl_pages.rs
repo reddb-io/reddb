@@ -960,6 +960,10 @@ impl UnifiedStore {
                 );
             }
             let resume = CatalogResume {
+                verified_uuid_tables: collections
+                    .iter()
+                    .filter_map(|(name, manager)| Some((name.clone(), manager.verified_uuid()?)))
+                    .collect(),
                 entity_id_next,
                 xid_high_water_mark,
                 metadata_expiry_prepared,
@@ -2534,6 +2538,14 @@ impl UnifiedStore {
                                 usize::try_from(limit).unwrap_or(usize::MAX),
                                 persisted_entities,
                             );
+                        }
+                        if let (Some(manager), Some(signature)) = (
+                            &manager,
+                            resume
+                                .as_ref()
+                                .and_then(|r| r.verified_uuid_tables.get(&name)),
+                        ) {
+                            manager.remember_verified_uuid(*signature);
                         }
                         self.btree_indices.write().insert(name.clone(), btree);
                         if format_version == STORE_VERSION_V11 {

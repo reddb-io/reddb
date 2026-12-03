@@ -35,6 +35,10 @@ pub struct CleanBackingCut {
 }
 
 impl CleanBackingCut {
+    pub fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
+        self.source.sealed_primary_image()
+    }
+
     fn matches(&self, base: &BackingRead, root: u32, format: u32, read_limit: usize) -> bool {
         Arc::ptr_eq(&base.source, &self.source)
             && base.root_page == root

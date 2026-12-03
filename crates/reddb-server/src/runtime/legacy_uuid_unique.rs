@@ -2,7 +2,7 @@
 //! not admitted sessions yet. WAL replay precedes this pass. Reopening after
 //! publication restores index overlays from the replayed rows in the usual way.
 use crate::storage::unified::store::RowPublication;
-use crate::storage::{EntityData, EntityId, UnifiedEntity};
+use crate::storage::{EntityData, EntityId, SegmentManager, UnifiedEntity};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
 use reddb_engine::catalog::enforcement::resolved_uniqueness_rules;
 use reddb_types::{DataType, Value};
@@ -30,6 +30,7 @@ impl RedDBRuntime {
 
     pub(super) fn heal_legacy_uuid_unique(&self) -> RedDBResult<()> {
         let mut conflicts = BTreeMap::new();
+        let mut publish_catalog = false;
         for contract in self.db().collection_contracts() {
             if contract.declared_model != crate::catalog::CollectionModel::Table
                 || !contract
@@ -58,10 +59,48 @@ impl RedDBRuntime {
             if columns.is_empty() {
                 continue;
             }
-            if let Some(reason) = self.heal_uuid_table(&contract.name, &columns)? {
+            #[cfg(test)]
+            let started = std::time::Instant::now();
+            let Some(manager) = self.db().store().get_collection(&contract.name) else {
+                continue;
+            };
+            let signature = verification_signature(
+                &contract.name,
+                contract.declared_columns.iter().map(|c| c.name.as_str()),
+                &columns,
+                &manager,
+                self.db().is_paged(),
+            );
+            let already_verified = signature.is_some() && signature == manager.verified_uuid();
+            let skip = already_verified;
+            #[cfg(test)]
+            let skip = skip && !tests::FORCE_SCAN.get();
+            if skip {
+                #[cfg(test)]
+                tests::OBSERVATION.set(Some((true, started.elapsed())));
+                continue;
+            }
+            let finding = self.heal_uuid_table(&manager, &columns, signature)?;
+            publish_catalog |= self.db().is_paged()
+                && !already_verified
+                && signature.is_some()
+                && manager.verified_uuid() == signature;
+            #[cfg(test)]
+            tests::OBSERVATION.set(Some((false, started.elapsed())));
+            if let Some(reason) = finding {
                 tracing::error!(collection = %contract.name, %reason, "legacy UUID UNIQUE repair requires operator intervention");
                 conflicts.insert(contract.name.clone(), reason);
             }
+        }
+        if publish_catalog
+            && !self.db().options().read_only
+            && !self.write_gate().is_read_only()
+            && self.db().options().replication.role
+                == crate::replication::ReplicationRole::Standalone
+        {
+            // Persist the small updated catalog once for all freshly checked
+            // immutable bases. No user rows or runtime indexes need rewriting.
+            self.db().store().flush_paged_registry()?;
         }
         if !conflicts.is_empty() {
             self.inner
@@ -74,23 +113,30 @@ impl RedDBRuntime {
 
     fn heal_uuid_table(
         &self,
-        table: &str,
+        manager: &SegmentManager,
         columns: &[(usize, &str)],
+        signature: Option<[u8; 32]>,
     ) -> RedDBResult<Option<String>> {
         let store = self.db().store();
-        let Some(manager) = store.get_collection(table) else {
-            return Ok(None);
-        };
+        let table = manager.collection();
         let snapshots = self.snapshot_manager();
         let own = Default::default();
-        let (mut workspace, limit) = self.reserve_index_scan(&manager)?;
+        let (mut workspace, limit) = self.reserve_index_scan(manager)?;
         let mut plan = UuidRepairPlan::default();
         let mut finding = None;
+        let mut hidden_legacy = false;
         manager.try_for_each_entity(limit, |entity| {
             if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own) {
                 finding = plan
                     .stage_legacy_row(table, columns, entity, &mut workspace)
                     .err();
+            } else if let Some(row) = entity.data.as_row() {
+                hidden_legacy |= columns.iter().any(|&(offset, name)| {
+                    !matches!(
+                        field(row, offset, name),
+                        None | Some(Value::Null | Value::Uuid(_))
+                    )
+                });
             }
             finding.is_none()
         })?;
@@ -104,6 +150,11 @@ impl RedDBRuntime {
             return Err(RedDBError::InvalidOperation(format!(
                 "legacy UUID UNIQUE on '{table}' requires offline standalone repair before starting replication"
             )));
+        }
+        if finding.is_none() && plan.replacements.is_empty() && !hidden_legacy {
+            if let Some(signature) = signature {
+                manager.remember_verified_uuid(signature);
+            }
         }
         if finding.is_some() || plan.replacements.is_empty() {
             return Ok(finding);
@@ -162,6 +213,13 @@ impl RedDBRuntime {
         }
         drop(workspace);
         self.rebuild_runtime_indexes_for_table(table)?;
+        // The old paged signature describes the pre-repair tree. The next
+        // clean open can certify its replacement after publication.
+        if !self.db().is_paged() && !hidden_legacy {
+            if let Some(signature) = signature {
+                manager.remember_verified_uuid(signature);
+            }
+        }
         self.checkpoint_local()?;
         tracing::info!(
             collection = table,
@@ -169,6 +227,41 @@ impl RedDBRuntime {
             "repaired legacy UUID UNIQUE rows"
         );
         Ok(None)
+    }
+}
+
+/// Embedded marks belong to the checksummed row snapshot. A paged mark also
+/// identifies the sealed primary tree and is unusable with a resident overlay.
+fn verification_signature<'a>(
+    table: &'a str,
+    names: impl ExactSizeIterator<Item = &'a str>,
+    columns: &[(usize, &str)],
+    manager: &SegmentManager,
+    paged: bool,
+) -> Option<[u8; 32]> {
+    let mut hash = blake3::Hasher::new_derive_key("RedDB legacy UUID UNIQUE check v1");
+    hash.update(&(names.len() as u64).to_le_bytes());
+    for name in std::iter::once(table).chain(names) {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+    }
+    hash.update(&(columns.len() as u64).to_le_bytes());
+    for &(offset, _) in columns {
+        hash.update(&(offset as u64).to_le_bytes());
+    }
+    if paged {
+        manager
+            .clean_backing_cut()?
+            .sealed_primary_image()
+            .map(|(root, digest)| {
+                hash.update(b"paged");
+                hash.update(&root.to_le_bytes());
+                hash.update(&digest);
+                *hash.finalize().as_bytes()
+            })
+    } else {
+        hash.update(b"embedded");
+        Some(*hash.finalize().as_bytes())
     }
 }
 

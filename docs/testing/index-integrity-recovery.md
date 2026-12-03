@@ -50,8 +50,24 @@ RedDB 1.46.0 could store a UUID literal as text. Two spellings of the same UUID
 could then pass the same UNIQUE constraint. A persistent runtime now checks
 declared UUID columns covered by a single-column uniqueness rule or unique
 index during startup. It scans live rows, including the disk base and replayed
-WAL. Healthy tables incur one scan on open. A table with legacy text requires a
-second pass to check for collisions with UUIDs already stored in binary.
+WAL. An unverified table takes one pass. Legacy text requires a second pass
+to check for collisions with UUIDs already stored in binary.
+
+A successful pass can certify the table's physical UUID representation, including
+older row versions. With unchanged columns and uniqueness coverage, the next
+open can reuse that certificate. Embedded checkpoints carry the mark inside the
+checksummed snapshot only while the verified segment revisions still match.
+A writable embedded close also writes a snapshot. Disk-resident paged tables
+bind the mark to the sealed primary tree and publish it in the catalog. Pending
+row overlays, an unavailable tree proof, and changes to the covered columns
+require a new scan. A hidden legacy value prevents certification even if it
+does not reserve a UNIQUE key today. The mark adds 36 bytes plus the table
+name per verified table, with a shared four-byte header per snapshot or catalog.
+
+Older files receive the ordinary scan on their first open. The extension is
+optional and keeps the existing file version. Writers that omit the extension
+leave the next reader to verify again. This certificate covers legacy UUID
+representation. Independent index integrity checks still apply.
 
 A standalone writer converts the affected rows in one WAL publication per
 table, preserving their entity IDs, metadata and MVCC stamps. It restores the
