@@ -1740,6 +1740,16 @@ impl RedDBRuntime {
         let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =
             entities.iter().map(|e| (e.id, index_fields(e))).collect();
 
+        let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &query.table);
+        for (_, fields) in &mut entity_fields {
+            for (name, value) in fields {
+                if let Some(uuid) =
+                    super::index_store::legacy_index_uuid(&uuid_columns, name, value)
+                {
+                    *value = uuid;
+                }
+            }
+        }
         if query.unique
             && matches!(
                 method_kind,
@@ -1858,6 +1868,9 @@ impl RedDBRuntime {
             method: method_kind,
             unique: query.unique,
         };
+        self.inner
+            .index_store
+            .bind_uuid_columns(&query.table, &self.db());
         self.inner.index_store.register(descriptor.clone());
         if let Err(error) = self.persist_runtime_index_descriptor(descriptor) {
             if method_kind == super::index_store::IndexMethodKind::Cron {

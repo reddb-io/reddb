@@ -273,7 +273,7 @@ fn indexed_aggregate_rows<'a>(
     use reddb_rql::ast::TableSource;
 
     let table = query.table.as_str();
-    let Some(filter) = effective_table_filter(query) else {
+    let Some(filter) = super::bound_table_filter(db, query) else {
         return Ok(None);
     };
     let Some(manager) = db.store().get_collection(table) else {
@@ -505,7 +505,7 @@ fn aggregate_rows(
     }
 
     let effective_projections = effective_table_projections(query);
-    let effective_filter = effective_table_filter(query);
+    let effective_filter = super::bound_table_filter(db, query);
     let runtime_plan = prepare_aggregate_runtime_plan(query)
         .map_err(|message| RedDBError::Query(message.into()))?;
     let all_aggregate_projections = &runtime_plan.aggregate_projections;

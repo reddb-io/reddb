@@ -2305,7 +2305,10 @@ impl RedDBRuntime {
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
-        let effective_filter = effective_update_filter(query);
+        let mut effective_filter = effective_update_filter(query);
+        if let Some(filter) = &mut effective_filter {
+            super::query_exec::bind_uuid_filter(&self.db(), &query.table, &query.table, filter);
+        }
         let mut compiled_plan = self.compile_update_plan(query)?;
         compiled_plan.post_image_policy = post_image_policy;
         // Autocommit table-row UPDATE replaces an MVCC version even when its
@@ -3246,7 +3249,10 @@ impl RedDBRuntime {
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
-        let effective_filter = effective_delete_filter(query);
+        let mut effective_filter = effective_delete_filter(query);
+        if let Some(filter) = &mut effective_filter {
+            super::query_exec::bind_uuid_filter(&self.db(), &query.table, &query.table, filter);
+        }
 
         // Find the rows that match the WHERE clause. The "find target
         // rows" loop lives in DmlTargetScan so UPDATE (#52) can reuse

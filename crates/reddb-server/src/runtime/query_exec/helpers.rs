@@ -114,6 +114,102 @@ pub(crate) fn extract_bloom_key_for_pk(filter: &reddb_rql::ast::Filter) -> Optio
     }
 }
 
+/// Bind UUID literals before choosing between the sorted, hash and scan paths.
+/// Only a declared UUID column supplies this coercion; UUID-shaped TEXT stays TEXT.
+pub(crate) fn bind_uuid_filter(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
+    use reddb_types::DataType;
+    let contract = std::cell::OnceCell::new();
+    let is_uuid = |field: &FieldRef| {
+        let FieldRef::TableColumn {
+            table: qualifier,
+            column,
+        } = field
+        else {
+            return false;
+        };
+        if !qualifier.is_empty() && qualifier != table && qualifier != alias {
+            return false;
+        }
+        contract
+            .get_or_init(|| db.collection_contract_arc(table))
+            .as_ref()
+            .is_some_and(|contract| {
+                contract.declared_columns.iter().any(|c| {
+                    c.name == *column
+                        && reddb_types::knowledge::resolve_type_name(&c.data_type)
+                            == Some(DataType::Uuid)
+                })
+            })
+    };
+    fn bind(value: &mut Value) {
+        if let Value::Text(text) = value {
+            if let Ok(uuid) = reddb_types::coerce::coerce(text, DataType::Uuid, None) {
+                *value = uuid;
+            }
+        }
+    }
+    fn visit(filter: &mut Filter, is_uuid: &impl Fn(&FieldRef) -> bool) {
+        match filter {
+            Filter::Compare { field, value, .. }
+                if matches!(value, Value::Text(_)) && is_uuid(field) =>
+            {
+                bind(value)
+            }
+            Filter::Between { field, low, high } if is_uuid(field) => {
+                bind(low);
+                bind(high);
+            }
+            Filter::In { field, values } if is_uuid(field) => {
+                for value in values {
+                    bind(value);
+                }
+            }
+            Filter::CompareExpr {
+                lhs: Expr::Column { field, .. },
+                op: CompareOp::Eq,
+                rhs:
+                    Expr::Cast {
+                        inner,
+                        target: DataType::Uuid,
+                        ..
+                    },
+            } if is_uuid(field) => {
+                if let Expr::Literal {
+                    value: Value::Text(text),
+                    ..
+                } = inner.as_ref()
+                {
+                    if let Ok(value) = reddb_types::coerce::coerce(text, DataType::Uuid, None) {
+                        *filter = Filter::Compare {
+                            field: field.clone(),
+                            op: CompareOp::Eq,
+                            value,
+                        };
+                    }
+                }
+            }
+            Filter::And(left, right) | Filter::Or(left, right) => {
+                visit(left, is_uuid);
+                visit(right, is_uuid);
+            }
+            Filter::Not(inner) => visit(inner, is_uuid),
+            _ => {}
+        }
+    }
+    visit(filter, &is_uuid);
+}
+
+pub(crate) fn bound_table_filter(db: &RedDB, query: &TableQuery) -> Option<Filter> {
+    let mut filter = effective_table_filter(query)?;
+    bind_uuid_filter(
+        db,
+        &query.table,
+        query.alias.as_deref().unwrap_or(&query.table),
+        &mut filter,
+    );
+    Some(filter)
+}
+
 /// Extract a (column_name, value_bytes) from a simple equality filter for index lookup.
 pub(crate) fn extract_index_candidate(
     filter: &reddb_rql::ast::Filter,
@@ -125,12 +221,7 @@ pub(crate) fn extract_index_candidate(
                 FieldRef::TableColumn { column, .. } => column.clone(),
                 _ => return None,
             };
-            let bytes = match value {
-                Value::Text(s) => s.as_bytes().to_vec(),
-                Value::Integer(n) => n.to_le_bytes().to_vec(),
-                Value::UnsignedInteger(n) => n.to_le_bytes().to_vec(),
-                _ => return None,
-            };
+            let bytes = hash_lookup_key(value)?.as_ref().to_vec();
             Some((column, bytes))
         }
         Filter::And(left, right) => {
@@ -147,7 +238,7 @@ fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Va
         Filter::Compare { field, op, value } if *op == CompareOp::Eq => match (field, value) {
             (
                 FieldRef::TableColumn { column, .. },
-                Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_),
+                Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_) | Value::Uuid(_),
             ) => Some((column.as_str(), value)),
             _ => None,
         },
@@ -187,7 +278,8 @@ pub(crate) fn hash_miss_answers_filter(
             reddb_types::knowledge::resolve_type_name(&declared.data_type),
             literal
         ),
-        (Some(DataType::Text), Value::Text(_))
+        (Some(DataType::Uuid), Value::Uuid(_))
+            | (Some(DataType::Text), Value::Text(_))
             | (
                 Some(DataType::Integer | DataType::BigInt),
                 Value::Integer(_) | Value::UnsignedInteger(_)
@@ -215,13 +307,10 @@ pub(crate) fn extract_all_eq_candidates(
                 FieldRef::TableColumn { column, .. } => column.clone(),
                 _ => return,
             };
-            let bytes = match value {
-                reddb_types::Value::Text(s) => s.as_bytes().to_vec(),
-                reddb_types::Value::Integer(n) => n.to_le_bytes().to_vec(),
-                reddb_types::Value::UnsignedInteger(n) => n.to_le_bytes().to_vec(),
-                _ => return,
+            let Some(key) = hash_lookup_key(value) else {
+                return;
             };
-            out.push((col, bytes, value.clone()));
+            out.push((col, key.as_ref().to_vec(), value.clone()));
         }
         Filter::And(left, right) => {
             extract_all_eq_candidates(left, out);
@@ -580,6 +669,7 @@ impl AsRef<[u8]> for HashLookupKey<'_> {
 fn hash_lookup_key(value: &Value) -> Option<HashLookupKey<'_>> {
     match value {
         Value::Text(text) => Some(HashLookupKey::Borrowed(text.as_bytes())),
+        Value::Uuid(bytes) => Some(HashLookupKey::Borrowed(bytes)),
         Value::Integer(value) => Some(HashLookupKey::Inline(value.to_le_bytes())),
         Value::UnsignedInteger(value) => Some(HashLookupKey::Inline(value.to_le_bytes())),
         _ => None,
