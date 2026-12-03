@@ -3285,7 +3285,8 @@ mod tests {
         let content = rows[0]["content"].as_str().expect("text for RedUI");
         let evidence: crate::json::Value = crate::json::from_str(content).expect("cited row");
         assert_eq!(evidence["username"].as_str(), Some("alice"));
-        assert_eq!(rows[0]["urn"], row["citations"][0]["urn"]);
+        let citations = row["citations"].as_array().expect("citations");
+        assert_eq!(rows[0]["urn"], citations[0]["urn"]);
         assert!(rows[0].get("payload").is_none());
         assert!(!body.contains("hidden_user"));
     }
