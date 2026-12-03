@@ -401,6 +401,9 @@ fn aggregate_rows(
     validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
     let mut sensitivity_source = UnifiedRecord::new();
     let contract = db.collection_contract(&query.table);
+    let declared_table = contract
+        .as_ref()
+        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Table);
     let declared_schema = contract
         .as_ref()
         .is_some_and(|contract| !contract.declared_columns.is_empty());
@@ -529,9 +532,14 @@ fn aggregate_rows(
     // See `runtime/query_exec/filter_compiled.rs` for the algorithm
     // and `runtime/query_exec/table.rs` for the canonical scan-path
     // wire-up.
-    let compiled_filter = effective_filter
-        .as_ref()
-        .map(|f| super::filter_compiled::CompiledEntityFilter::compile(f, table_name, table_alias));
+    let compiled_filter = effective_filter.as_ref().map(|filter| {
+        use super::filter_compiled::CompiledEntityFilter;
+        if let Some(schema) = declared_table.then(|| manager.column_schema()).flatten() {
+            CompiledEntityFilter::compile_with_schema(filter, table_name, table_alias, &schema)
+        } else {
+            CompiledEntityFilter::compile(filter, table_name, table_alias)
+        }
+    });
 
     // ── GROUP BY fast path ───────────────────────────────────────────────
     // Pre-classify each GROUP BY expression once. When all expressions are
