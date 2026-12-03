@@ -638,6 +638,7 @@ impl RedDBRuntime {
         query: &DropTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.name)?;
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
@@ -790,6 +791,7 @@ impl RedDBRuntime {
         query: &DropCollectionQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -952,6 +954,7 @@ impl RedDBRuntime {
         query: &AlterTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.name)?;
         let expression_contract =
             self.db()
                 .collection_contract(&query.name)
@@ -1610,6 +1613,7 @@ impl RedDBRuntime {
         query: &CreateIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.table)?;
         let topology_lock = self
             .inner
             .index_store
@@ -1889,6 +1893,7 @@ impl RedDBRuntime {
         query: &DropIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.table)?;
         let topology_lock = self
             .inner
             .index_store
@@ -1973,6 +1978,7 @@ impl RedDBRuntime {
         query: &TruncateQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }

@@ -119,6 +119,7 @@ impl<'rt> MutationEngine<'rt> {
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
+        self.runtime.check_legacy_uuid_writable(&collection)?;
         self.enforce_tenant_scope(&collection, &mut rows)?;
         self.enforce_insert_rls(&collection, &rows)?;
 

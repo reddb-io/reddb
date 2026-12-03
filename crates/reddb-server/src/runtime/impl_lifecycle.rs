@@ -352,6 +352,7 @@ impl RedDBRuntime {
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
+                legacy_uuid_conflicts: Default::default(),
                 functions: parking_lot::RwLock::new(
                     super::function_catalog::FunctionCatalog::load(&db)?,
                 ),
@@ -788,6 +789,9 @@ impl RedDBRuntime {
             }
         }
         runtime.recover_transactional_replication()?;
+        if options.mode.is_persistent() {
+            runtime.heal_legacy_uuid_unique()?;
+        }
         if matches!(
             options.replication.role,
             crate::replication::ReplicationRole::Replica { .. }
