@@ -251,8 +251,8 @@ fn operational_store_from_embedded_artifact(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
-    let image = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
-    let store = UnifiedStore::open_with_config(&*image, config.clone())?;
+    let image = staging.path().join("converted.rdb");
+    let store = UnifiedStore::open_with_config(&image, config.clone())?;
     for collection in source.list_collections() {
         store.create_collection(collection.clone())?;
         let Some(manager) = source.get_collection(&collection) else {
@@ -276,7 +276,7 @@ fn operational_store_from_embedded_artifact(
         let staged = RedDB::finish_open(
             &RedDBOptions::persistent(path),
             store,
-            Some(image.to_path_buf()),
+            Some(image.clone()),
             true,
             None,
             None,
@@ -296,7 +296,13 @@ fn operational_store_from_embedded_artifact(
     } else {
         drop(store);
     }
-    image.persist(path)?;
+    std::fs::set_permissions(&image, std::fs::metadata(path)?.permissions())?;
+    File::options()
+        .read(true)
+        .write(true)
+        .open(&image)?
+        .sync_all()?;
+    std::fs::rename(&image, path)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(Some(UnifiedStore::open_with_config(path, config)?))
