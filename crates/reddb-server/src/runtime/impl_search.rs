@@ -877,14 +877,7 @@ impl RedDBRuntime {
         if !self.is_rls_enabled(collection) {
             return true;
         }
-        let kind = match &entity.kind {
-            EntityKind::GraphNode(_) => PolicyTargetKind::Nodes,
-            EntityKind::GraphEdge(_) => PolicyTargetKind::Edges,
-            EntityKind::Vector { .. } => PolicyTargetKind::Vectors,
-            EntityKind::TimeSeriesPoint(_) => PolicyTargetKind::Points,
-            EntityKind::QueueMessage { .. } => PolicyTargetKind::Messages,
-            EntityKind::TableRow { .. } => PolicyTargetKind::Table,
-        };
+        let kind = super::rls_injection::entity_policy_target_kind(self, collection, entity);
         let cache_key = format!("{}\0{}", collection, kind.as_ident());
         let filter = rls_cache.entry(cache_key).or_insert_with(|| {
             if kind == PolicyTargetKind::Table {
@@ -1402,7 +1395,26 @@ impl RedDBRuntime {
         let mut routed_intent: Option<&'static str> = None;
         if !ask.explain && self.ask_planner_enabled() {
             match self.execute_ask_planner_prepass(raw_query, ask, false)? {
-                PlannerPrepass::Handled(result) => return Ok(*result),
+                PlannerPrepass::Handled(result) => {
+                    if let Some(emit) = stream_emit.as_deref_mut() {
+                        let sources = result
+                            .result
+                            .records
+                            .first()
+                            .and_then(|row| row.get("sources_flat"))
+                            .and_then(|value| match value {
+                                Value::Json(bytes) => crate::json::from_slice(bytes).ok(),
+                                _ => None,
+                            });
+                        emit(crate::runtime::ai::sse_frame_encoder::Frame::Sources {
+                            sources_flat: sources
+                                .as_ref()
+                                .map(sse_source_rows_from_sources_json)
+                                .unwrap_or_default(),
+                        })?;
+                    }
+                    return Ok(*result);
+                }
                 PlannerPrepass::FallThrough { intent } => {
                     routed_intent = Some(intent.as_str());
                 }
@@ -1877,11 +1889,8 @@ impl RedDBRuntime {
         })
     }
 
-    /// ADR 0068 §1: is the planner-first ASK path enabled? Config-gated so
-    /// this slice can land the factual path without flipping the default
-    /// RAG contract (a later slice makes planner-first the default).
-    fn ask_planner_enabled(&self) -> bool {
-        self.config_bool("ai.ask.planner", false)
+    pub(crate) fn ask_planner_enabled(&self) -> bool {
+        self.config_bool("ai.ask.planner", true)
     }
 
     /// ADR 0068 / #1747 / #1749 — the planner-first pre-pass, end-to-end.
@@ -1931,9 +1940,7 @@ impl RedDBRuntime {
         // Stage 1-4 funnel behind a closure seam. The self-critique folds in
         // here: when the first pass grounds nothing, exactly one
         // refine_retrieval re-funnel runs with expanded tokens (relaxed score
-        // floor, wider row cap) before we give up — the single-retry analogy
-        // of ADR 0013. When grounding still fails, ASK answers honestly with a
-        // structured "no matching sources" outcome instead of inventing.
+        // floor, wider row cap) before the planner chooses its first action.
         let scope = self.ai_scope();
         let base_row_cap = ask
             .limit
@@ -1961,13 +1968,9 @@ impl RedDBRuntime {
         };
 
         let slice = match ask_planner::ground_with_refine(&funnel)? {
-            ask_planner::GroundingOutcome::NoMatchingSources => {
-                // No planner or synthesis LLM call is made — the model can
-                // never invent an answer over an empty `(none)` slice.
-                return Ok(PlannerPrepass::Handled(Box::new(
-                    self.build_no_matching_sources_result(raw_query, &scope, ask)?,
-                )));
-            }
+            // A catalog-wide question need not name any collection or field.
+            // The planner can discover schema through its scoped tools.
+            ask_planner::GroundingOutcome::NoMatchingSources => Default::default(),
             ask_planner::GroundingOutcome::Grounded { slice, refined } => {
                 if refined {
                     // The single refine_retrieval re-funnel is a plan step.
@@ -1990,26 +1993,70 @@ impl RedDBRuntime {
 
         let settings = self.ask_cost_guard_settings();
         let transport = crate::runtime::ai::transport::AiTransport::from_runtime(self);
-        let crate::ai::AiConnection {
-            api_key: planner_api_key,
-            api_base: planner_api_base,
-        } = crate::ai::resolve_connection_from_runtime(&planner_provider, None, self)?;
-
-        // The provider-neutral chat seam owns a native tool transcript. The
-        // adapter only performs one deterministic model turn.
+        let tenant_key = ask_cost_guard_tenant_key(scope.tenant.as_deref());
         let planner_chat = |messages: &[crate::ai::AiChatMessage],
                             tools: &[crate::ai::AiToolDefinition]|
          -> RedDBResult<crate::ai::AiChatResponse> {
-            call_ask_chat(
-                &planner_provider,
-                transport.clone(),
-                planner_api_key.clone(),
-                planner_model.clone(),
-                planner_api_base.clone(),
-                messages.to_vec(),
-                tools.to_vec(),
-                settings.max_completion_tokens as usize,
-            )
+            let now = ask_cost_guard_now();
+            let prompt_tokens = estimate_prompt_tokens(&flatten_ask_chat(messages, tools));
+            let mut usage = crate::runtime::ai::cost_guard::Usage {
+                prompt_tokens,
+                estimated_cost_usd: estimate_ask_cost_usd(
+                    prompt_tokens,
+                    settings.max_completion_tokens,
+                ),
+                ..Default::default()
+            };
+            let state = self.ask_daily_cost_state(&tenant_key, now);
+            if let crate::runtime::ai::cost_guard::Decision::Reject { limit, detail, .. } =
+                crate::runtime::ai::cost_guard::evaluate(&usage, &state, &settings, now)
+            {
+                return Err(cost_guard_rejection_to_error(limit, detail));
+            }
+
+            let mut failed = Vec::new();
+            for name in &provider_names {
+                let provider = parse_provider(name)?;
+                crate::runtime::ai::provider_gate::enforce(self, &provider)?;
+                let connection = crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
+                let started = std::time::Instant::now();
+                let response = match call_ask_chat(
+                    &provider,
+                    transport.clone(),
+                    connection.api_key,
+                    planner_model.clone(),
+                    connection.api_base,
+                    messages.to_vec(),
+                    tools.to_vec(),
+                    settings.max_completion_tokens as usize,
+                ) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let attempt = ask_attempt_error_from_reddb(&error);
+                        if !attempt.is_retryable() {
+                            return Err(error);
+                        }
+                        failed.push((name.to_string(), attempt));
+                        continue;
+                    }
+                };
+                usage.prompt_tokens = response
+                    .prompt_tokens
+                    .map(u64_to_u32_saturating)
+                    .unwrap_or(prompt_tokens);
+                usage.completion_tokens = response
+                    .completion_tokens
+                    .map(u64_to_u32_saturating)
+                    .unwrap_or(0);
+                usage.elapsed_ms = duration_millis_u32(started.elapsed());
+                usage.estimated_cost_usd =
+                    estimate_ask_cost_usd(usage.prompt_tokens, usage.completion_tokens);
+                self.check_and_record_ask_daily_cost(&tenant_key, &usage, &settings)?;
+                return Ok(response);
+            }
+            Err(ask_failover_exhausted_to_error(
+                crate::runtime::ai::provider_failover::FailoverExhausted { attempts: failed },
+            ))
         };
         // `ASK ... PLAN` shows the first typed action but executes no metadata
         // tool, query, or synthesis call.
@@ -2070,6 +2117,11 @@ impl RedDBRuntime {
             )),
             // #1749: synthesis / how-to route to the ADR 0013 RAG path
             // unchanged; the routed intent rides along for the audit row.
+            ask_planner::PlanRouting::Unsupported { .. } if slice.is_empty() => {
+                Ok(PlannerPrepass::Handled(Box::new(
+                    self.build_no_matching_sources_result(raw_query, &scope, ask)?,
+                )))
+            }
             ask_planner::PlanRouting::Unsupported { intent } => {
                 Ok(PlannerPrepass::FallThrough { intent })
             }
@@ -2822,10 +2874,8 @@ impl RedDBRuntime {
     }
 
     /// Honest "no matching sources" outcome (ADR 0068 §4, #1748). Reached only
-    /// after the funnel *and* the single refine_retrieval retry both ground
-    /// nothing. No planner or synthesis LLM call is made, so the model can
-    /// never invent an answer — grounding failure is reported, not papered
-    /// over. The empty outcome is audited like any other ASK.
+    /// when the planner routes to retrieval-based synthesis and both retrieval
+    /// passes returned no sources.
     fn build_no_matching_sources_result(
         &self,
         raw_query: &str,
@@ -4465,6 +4515,8 @@ fn flatten_ask_chat(
     prompt.push_str("AVAILABLE_TOOLS (JSON schemas):\n");
     for tool in tools {
         prompt.push_str(&tool.name);
+        prompt.push(' ');
+        prompt.push_str(&tool.description);
         prompt.push(' ');
         prompt.push_str(&tool.input_schema.to_string_compact());
         prompt.push('\n');

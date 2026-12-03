@@ -2303,7 +2303,8 @@ mod tests {
                     );
                 }
                 "ask" => {
-                    let response = server.handle_ai_ask(br#"{"question":"hi"}"#.to_vec());
+                    let response =
+                        server.handle_ai_ask(br#"{"question":"hi","credential":"mine"}"#.to_vec());
                     assert_eq!(
                         response.status,
                         200,

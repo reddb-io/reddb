@@ -385,16 +385,10 @@ impl RedDBServer {
             let (status, msg) = crate::server::transport::map_runtime_error(&err);
             return json_error(status, msg);
         }
-        let credential = json_string_field(&payload, "credential");
-        let crate::ai::AiConnection { api_key, api_base } =
-            match crate::ai::resolve_connection_from_runtime(
-                &provider,
-                credential.as_deref(),
-                &self.runtime,
-            ) {
-                Ok(connection) => connection,
-                Err(err) => return json_error(400, err.to_string()),
-            };
+        if let Err(error) = crate::runtime::ai::provider_gate::enforce(&self.runtime, &provider) {
+            let (status, message) = crate::server::transport::map_runtime_error(&error);
+            return json_error(status, message);
+        }
 
         // Search context
         let context_input = crate::application::SearchContextInput {
@@ -416,7 +410,31 @@ impl RedDBServer {
             min_score: None,
         };
 
-        let context_result = match self.runtime.search_context(context_input) {
+        let credential = json_string_field(&payload, "credential");
+        let use_planner = self.runtime.ask_planner_enabled()
+            && context_input.field.is_none()
+            && context_input.collections.as_ref().is_none_or(Vec::is_empty)
+            && credential.is_none();
+        let scope = self.runtime.ai_scope();
+        let context_result = match if use_planner
+            && scope
+                .visible_collections
+                .as_ref()
+                .is_some_and(|visible| visible.is_empty())
+        {
+            Ok(crate::runtime::ContextSearchResult {
+                query: question.clone(),
+                ..Default::default()
+            })
+        } else if scope.identity.is_some() {
+            crate::runtime::authorized_search::AuthorizedSearch::execute_context(
+                &self.runtime,
+                &scope,
+                context_input,
+            )
+        } else {
+            self.runtime.search_context(context_input)
+        } {
             Ok(r) => r,
             Err(err) => return json_error(400, err.to_string()),
         };
@@ -424,16 +442,76 @@ impl RedDBServer {
         // Build context for LLM
         let context_json =
             crate::presentation::query_json::context_search_result_json(&context_result);
-        let context_str =
-            crate::json::to_string(&context_json).unwrap_or_else(|_| "{}".to_string());
-
         let explicit_model = json_string_field(&payload, "model");
         let model = crate::ai::resolve_prompt_model_from_runtime(
             &self.runtime,
             &provider,
             explicit_model.as_deref(),
         );
+        if use_planner {
+            let ask = reddb_rql::ast::AskQuery {
+                question,
+                provider: Some(provider.token().to_string()),
+                model: Some(model.clone()),
+                limit: json_usize_field(&payload, "limit"),
+                depth: json_usize_field(&payload, "depth"),
+                question_param: None,
+                explain: false,
+                min_score: None,
+                collection: None,
+                temperature: None,
+                seed: None,
+                strict: true,
+                stream: false,
+                cache: reddb_rql::ast::AskCacheClause::Default,
+                plan_only: false,
+                steps: None,
+            };
+            let result = match self.runtime.execute_ask("ASK via HTTP", &ask) {
+                Ok(result) => result,
+                Err(error) => {
+                    let (status, message) = crate::server::transport::map_runtime_error(&error);
+                    return json_error(status, message);
+                }
+            };
+            let Some(row) = result.result.records.first() else {
+                return json_error(500, "missing ASK result");
+            };
+            let mut response = Map::new();
+            for (name, value) in row.iter_fields() {
+                response.insert(
+                    name.to_string(),
+                    crate::presentation::entity_json::storage_value_to_json(value),
+                );
+            }
+            response.insert("ok".into(), JsonValue::Bool(true));
+            response.insert("sources".into(), context_json);
+            response
+                .entry("provider".to_string())
+                .or_insert(JsonValue::String(provider.token().to_string()));
+            response
+                .entry("model".to_string())
+                .or_insert(JsonValue::String(model));
+            for field in ["prompt_tokens", "completion_tokens"] {
+                response
+                    .entry(field.to_string())
+                    .or_insert(JsonValue::Number(0.0));
+            }
+            return json_response(200, JsonValue::Object(response));
+        }
 
+        let crate::ai::AiConnection { api_key, api_base } =
+            match crate::ai::resolve_connection_from_runtime(
+                &provider,
+                credential.as_deref(),
+                &self.runtime,
+            ) {
+                Ok(connection) => connection,
+                Err(err) => return json_error(400, err.to_string()),
+            };
+
+        let context_str =
+            crate::json::to_string(&context_json).unwrap_or_else(|_| "{}".to_string());
         let system_prompt = format!(
             "You are an AI assistant answering questions based on data from a multi-modal database. \
              Use the following context to answer the user's question. \

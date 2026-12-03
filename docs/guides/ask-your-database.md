@@ -587,7 +587,7 @@ ASK 'question'
   └─ Audit + optional cache             ← red_ask_audit, CACHE TTL / NOCACHE
 ```
 
-With `ai.ask.planner = false` in `red.config` (the current rollout default), plain
+With `ai.ask.planner = false` in `red.config` (explicit opt-out), plain
 `ASK` follows the retrieval-RAG path above. With the planner enabled, factual
 questions enter a bounded tool loop: visible catalog discovery, optional
 parameterized exploratory reads through `reddb_query`, then one final

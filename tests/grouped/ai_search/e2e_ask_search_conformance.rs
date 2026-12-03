@@ -264,6 +264,7 @@ fn ask_with_mock_provider_cites_grounded_sources() {
     let _model = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "mock-chat");
 
     let rt = open_rt();
+    exec(&rt, "SET CONFIG ai.ask.planner = false");
     seed_multi_model(&rt);
     // Disable transport retries so a single mock request is enough to
     // satisfy the test; default retry behaviour would otherwise wait

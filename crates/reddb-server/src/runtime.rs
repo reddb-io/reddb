@@ -839,7 +839,7 @@ pub struct RuntimeGraphPropertiesResult {
 // Context Search types
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextSearchResult {
     pub query: String,
     pub tables: Vec<ContextEntity>,
@@ -879,7 +879,7 @@ pub enum DiscoveryMethod {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextGraphResult {
     pub nodes: Vec<ContextEntity>,
     pub edges: Vec<ContextEntity>,
@@ -900,7 +900,7 @@ pub enum ContextConnectionType {
     VectorSimilarity(f32),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextSummary {
     pub total_entities: usize,
     pub direct_matches: usize,

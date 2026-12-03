@@ -884,7 +884,9 @@ pub(super) fn red_query(
         VirtualTableKind::Collections => {
             catalog_views::collections_snapshot(runtime, tenant, visible_collections, query)?
         }
-        VirtualTableKind::Columns => catalog_views::columns_snapshot(runtime, visible_collections)?,
+        VirtualTableKind::Columns => {
+            catalog_views::columns_snapshot(runtime, tenant, visible_collections)?
+        }
         VirtualTableKind::Describe => {
             catalog_views::describe_snapshot(runtime, visible_collections, query)?
         }

@@ -59,20 +59,13 @@ the normal `ai.*` keys in `red.config` also apply. See
 [AI providers](../guides/ai-providers.md) and
 [configuration](../getting-started/configuration.md).
 
-### 2. Enable tool-driven investigation when needed
+### 2. Check the ASK configuration
 
-The planner-first ASK loop is currently opt-in. Before starting the ACP host,
-enable it in the database when you want visible-catalog discovery, exploratory
-queries, one final validation query, and an auditable reasoning trace:
-
-```bash
-red query "SET CONFIG ai.ask.planner = true" --path /absolute/path/to/data.rdb
-```
-
-With the setting left at its default `false`, ACP still works, but ordinary
-prompts use the grounded retrieval-RAG ASK path instead of the bounded tool
-loop. See [ASK](../query/search-commands.md#ask) for the two execution paths
-and their result contracts.
+ACP uses the planner-first ASK loop by default. It can discover visible
+collections and fields, perform exploratory reads, and execute a final query
+under the connected identity. An explicit `ai.ask.planner = false` selects
+retrieval-only ASK. See [ASK](../query/search-commands.md#ask) for the
+execution paths and result contracts.
 
 ### 3. Choose the embedded database
 

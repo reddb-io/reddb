@@ -296,6 +296,55 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
 }
 
 #[test]
+fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
+    let _env = env_lock().lock().expect("env lock");
+    let ranking = "SELECT name, entities FROM red.collections WHERE internal = false \
+                   ORDER BY entities DESC, name LIMIT 1";
+    let stub = ScriptedStub::start(vec![
+        r#"{"tool_calls":[{"id":"catalog","type":"function","function":{"name":"reddb_catalog","arguments":"{}"}}]}"#.to_string(),
+        format!(r#"{{"tool_calls":[{{"id":"ranking","type":"function","function":{{"name":"reddb_final_query","arguments":"{{\"sql\":\"{ranking}\",\"params\":[],\"purpose\":\"Compare visible row counts\"}}"}}}}]}}"#),
+        "A collection caixas tem 2 linhas [^1]".to_string(),
+    ]);
+    let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
+    let _url = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
+    let _key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
+    let rt = open_rt();
+    exec(
+        &rt,
+        "CREATE TABLE caixas (id INT, org TEXT) TENANT BY (org)",
+    );
+    exec(&rt, "CREATE TABLE lotes (id INT, org TEXT) TENANT BY (org)");
+    exec(
+        &rt,
+        "INSERT INTO caixas (id,org) VALUES (1,'acme'),(2,'acme')",
+    );
+    exec(
+        &rt,
+        "INSERT INTO lotes (id,org) VALUES (1,'acme'),(2,'other'),(3,'other'),(4,'other')",
+    );
+    exec(&rt, "SET TENANT 'acme'");
+    let result = rt.execute_query("ASK 'Qual collection tem a maior quantidade de linhas?'");
+    reddb::runtime::mvcc::clear_current_tenant();
+    let result = result.expect("ordinary ASK can investigate without a schema keyword");
+    let record = &result.result.records[0];
+    assert_eq!(text(record, "executed_query").as_deref(), Some(ranking));
+    assert_eq!(
+        text(record, "answer").as_deref(),
+        Some("A collection caixas tem 2 linhas [^1]")
+    );
+    let sources = json(record, "sources_flat");
+    let rows = sources.as_array().expect("final rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["payload"]["name"].as_str(), Some("caixas"));
+    assert_eq!(rows[0]["payload"]["entities"].as_u64(), Some(2));
+    let bodies = stub.chat_bodies();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].contains(r#""tools":["#));
+    assert!(bodies[1].contains(r#""tool_call_id":"catalog""#));
+    assert!(bodies[2].contains("caixas") && !bodies[2].contains("lotes"));
+}
+
+#[test]
 fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     let _env = env_lock().lock().expect("env lock");
 
@@ -462,18 +511,17 @@ fn mutating_candidate_is_refused_and_never_executed() {
 
 // ===========================================================================
 // #1748 — grounding critique: a question that grounds nothing (even after the
-// single refine_retrieval re-funnel) returns the honest "no matching sources"
-// outcome and NEVER calls the LLM to invent an answer.
+// single refine_retrieval re-funnel) returns "no matching sources" when the
+// planner routes to retrieval-based synthesis.
 // ===========================================================================
 
 #[test]
-fn ungrounded_question_returns_no_matching_sources_without_inventing() {
+fn ungrounded_synthesis_stops_after_planning() {
     let _env = env_lock().lock().expect("env lock");
 
-    // The stub scripts no chat answers: if the planner/synthesis LLM were
-    // ever called for an ungrounded question, it would fall through to the
-    // canned filler — the test asserts that never happens.
-    let stub = ScriptedStub::start(vec![]);
+    let stub = ScriptedStub::start(vec![
+        r#"{"intent":"synthesis","query":null,"rationale":"summarize retrieved rows"}"#.to_string(),
+    ]);
     let _p = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
@@ -511,14 +559,7 @@ fn ungrounded_question_returns_no_matching_sources_without_inventing() {
         "answer must honestly report the grounding failure, got: {answer:?}"
     );
 
-    // The LLM was never called to invent an answer — grounding failure short
-    // circuits before any chat completion. (The funnel may still hit
-    // /embeddings, which is not a chat completion.)
-    assert_eq!(
-        stub.chat_bodies().len(),
-        0,
-        "no planner/synthesis chat call may be made for an ungrounded question"
-    );
+    assert_eq!(stub.chat_bodies().len(), 1, "no synthesis without sources");
 }
 
 // ===========================================================================
@@ -1065,8 +1106,13 @@ fn write_embedding_response(stream: &mut TcpStream) {
 
 fn write_chat_response(stream: &mut TcpStream, answer: &str) {
     let escaped = answer.replace('\\', "\\\\").replace('"', "\\\"");
+    let message = if answer.starts_with(r#"{"tool_calls":"#) {
+        answer.to_string()
+    } else {
+        format!(r#"{{"role":"assistant","content":"{escaped}"}}"#)
+    };
     let body = format!(
-        r#"{{"id":"chatcmpl-mock","object":"chat.completion","model":"mock-chat","choices":[{{"index":0,"message":{{"role":"assistant","content":"{escaped}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8}}}}"#
+        r#"{{"id":"chatcmpl-mock","object":"chat.completion","model":"mock-chat","choices":[{{"index":0,"message":{message},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8}}}}"#
     );
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",

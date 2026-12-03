@@ -521,31 +521,29 @@ fn filter_references_column(filter: &Filter, expected: &str) -> bool {
     }
 }
 
-fn collections_query_needs_on_disk_bytes(query: &TableQuery) -> bool {
-    let projection_needs_bytes =
+fn collections_query_needs_column(query: &TableQuery, name: &str) -> bool {
+    let projection_needs_column =
         effective_table_projections(query)
             .iter()
             .any(|projection| match projection {
                 Projection::All => true,
-                Projection::Column(column) | Projection::Alias(column, _) => {
-                    column == "on_disk_bytes"
-                }
-                Projection::Field(field, _) => field_is_column(field, "on_disk_bytes"),
+                Projection::Column(column) | Projection::Alias(column, _) => column == name,
+                Projection::Field(field, _) => field_is_column(field, name),
                 // Functions, expressions, and windows may contain nested field
                 // references. Be conservative rather than returning a wrong row.
                 Projection::Function(_, _)
                 | Projection::Expression(_, _)
                 | Projection::Window { .. } => true,
             });
-    let filter_needs_bytes = effective_table_filter(query)
+    let filter_needs_column = effective_table_filter(query)
         .as_ref()
-        .is_some_and(|filter| filter_references_column(filter, "on_disk_bytes"));
-    let order_needs_bytes = query
+        .is_some_and(|filter| filter_references_column(filter, name));
+    let order_needs_column = query
         .order_by
         .iter()
-        .any(|order| field_is_column(&order.field, "on_disk_bytes") || order.expr.is_some());
+        .any(|order| field_is_column(&order.field, name) || order.expr.is_some());
 
-    projection_needs_bytes || filter_needs_bytes || order_needs_bytes
+    projection_needs_column || filter_needs_column || order_needs_column
 }
 
 fn collections_query_needs_legacy_payloads(query: &TableQuery) -> bool {
@@ -611,9 +609,10 @@ pub(super) fn collections_snapshot(
     );
     let store = runtime.db().store();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
-    let needs_on_disk_bytes = collections_query_needs_on_disk_bytes(query);
+    let needs_on_disk_bytes = collections_query_needs_column(query, "on_disk_bytes");
+    let needs_entities = collections_query_needs_column(query, "entities");
 
-    Ok(snapshot
+    snapshot
         .collections
         .into_iter()
         .filter(|collection| {
@@ -678,13 +677,20 @@ pub(super) fn collections_snapshot(
                     .list_indices(&collection.name)
                     .len()
             };
-            UnifiedRecord::with_schema(
+            let entities = if needs_entities && runtime.is_rls_enabled(&collection.name) {
+                // The catalog's stored total includes every tenant. Use the same
+                // authorized aggregate and statement snapshot as a direct read.
+                scoped_entity_count(runtime, &collection.name)?
+            } else {
+                Value::UnsignedInteger(collection.entities as u64)
+            };
+            Ok(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
                     Value::text(collection.name),
                     Value::text(collection_model_name(collection.model)),
                     Value::text(schema_mode_name(collection.schema_mode)),
-                    Value::UnsignedInteger(collection.entities as u64),
+                    entities,
                     Value::UnsignedInteger(collection.segments as u64),
                     Value::UnsignedInteger(index_count as u64),
                     Value::UnsignedInteger(in_memory_bytes),
@@ -707,9 +713,29 @@ pub(super) fn collections_snapshot(
                             .is_some_and(|contract| contract.description_generated),
                     ),
                 ],
-            )
+            ))
         })
-        .collect())
+        .collect()
+}
+
+fn scoped_entity_count(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<Value> {
+    let identifier = render_sql_identifier(collection);
+    let query = format!("SELECT COUNT(*) AS visible_count FROM {identifier}");
+    let result = runtime.execute_query(&query)?;
+    // A deny-all RLS policy can short-circuit SELECT before aggregation.
+    match result
+        .result
+        .records
+        .first()
+        .and_then(|row| row.get("visible_count"))
+    {
+        Some(Value::UnsignedInteger(count)) => Ok(Value::UnsignedInteger(*count)),
+        Some(Value::Integer(count)) if *count >= 0 => Ok(Value::UnsignedInteger(*count as u64)),
+        None if result.result.records.is_empty() => Ok(Value::UnsignedInteger(0)),
+        _ => Err(RedDBError::Internal(
+            "unexpected catalog COUNT(*) result".into(),
+        )),
+    }
 }
 
 /// Number of most-common values surfaced per column in `red.stats`.
@@ -1825,6 +1851,7 @@ fn most_common_values(
 
 pub(super) fn columns_snapshot(
     runtime: &RedDBRuntime,
+    tenant: Option<&str>,
     visible_collections: Option<&std::collections::HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let db = runtime.db();
@@ -1844,6 +1871,12 @@ pub(super) fn columns_snapshot(
 
     for collection in snapshot.collections {
         if visible_collections.is_some_and(|visible| !visible.contains(&collection.name)) {
+            continue;
+        }
+        if tenant.is_some_and(|tenant| {
+            collection_tenant(db.store().as_ref(), &collection.name)
+                .is_some_and(|owner| owner != tenant)
+        }) {
             continue;
         }
         let Some(contract) = contracts_by_name.get(collection.name.as_str()).copied() else {
@@ -1929,7 +1962,12 @@ fn infer_document_columns(
     let Some(manager) = runtime.db().store().get_collection(collection) else {
         return Vec::new();
     };
+    let snapshot = crate::runtime::execution_context::capture_current_snapshot();
+    let mut policies = HashMap::new();
     manager.for_each_entity(|entity| {
+        if !runtime.search_entity_allowed(collection, entity, snapshot.as_ref(), &mut policies) {
+            return true;
+        }
         let EntityData::Row(row) = &entity.data else {
             return true;
         };
@@ -2169,7 +2207,7 @@ mod scoped_stats_memory_tests {
                     Some(&Value::UnsignedInteger(2))
                 );
                 (
-                    columns_snapshot(&runtime, Some(&visible)).expect("column catalog"),
+                    columns_snapshot(&runtime, None, Some(&visible)).expect("column catalog"),
                     stats,
                 )
             })
