@@ -15,6 +15,7 @@ pub mod action_catalog;
 pub mod browser_token;
 pub mod cert;
 pub mod column_policy_gate;
+pub(crate) mod credential_registry;
 pub mod enforcement_mode;
 pub mod locks;
 pub mod managed_config;
@@ -217,7 +218,7 @@ pub struct ApiKey {
 // Session
 // ---------------------------------------------------------------------------
 
-/// An ephemeral session created by login.
+/// A bearer session created by login.
 #[derive(Clone)]
 pub struct Session {
     /// Token value: `"rs_<hex32>"`

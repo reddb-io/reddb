@@ -904,10 +904,9 @@ impl RedDBServer {
                     BearerOutcome::Invalid => return false,
                     BearerOutcome::NoMatch => return false,
                 };
-                // POST /auth/can is a self-introspection probe — any
-                // authenticated principal (including read-only) can ask
-                // what they themselves are permitted to do.
-                let is_self_probe = matches!((method, path), ("POST", "/auth/can"));
+                // Read-only principals can inspect permissions and end their own session.
+                let is_self_probe =
+                    matches!((method, path), ("POST", "/auth/can" | "/auth/logout"));
                 let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
                 if admin_role_required {
                     role.can_admin()

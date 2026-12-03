@@ -386,6 +386,11 @@ pub fn support_dir_for(data_path: &Path) -> PathBuf {
     sibling_path(data_path, &format!("{file_name}.{SUPPORT_DIR_SUFFIX}"))
 }
 
+/// Live bearer grants are private control state, isolated from SQL and data snapshots.
+pub fn credential_registry_path(data_path: &Path) -> PathBuf {
+    support_dir_for(data_path).join("credentials.v1")
+}
+
 pub fn unified_wal_path(data_path: &Path) -> PathBuf {
     data_path.with_extension(UNIFIED_WAL_EXTENSION)
 }

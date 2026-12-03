@@ -183,6 +183,14 @@ impl RemoteBackend for LocalBackend {
 }
 
 impl AtomicRemoteBackend for LocalBackend {
+    fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
+        match fs::read(confined_path(key)?) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(BackendError::Transport(e.to_string())),
+        }
+    }
+
     fn object_version(
         &self,
         remote_key: &str,

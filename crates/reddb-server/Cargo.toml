@@ -92,6 +92,7 @@ h3o = { version = "0.10", features = ["geo"] }
 geo = "0.33"
 regex = "1"
 fs2 = "0.4"
+tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
@@ -207,8 +208,7 @@ harness = false
 http-body-util = "0.1"
 # Criterion benchmark harness for blob_cache_bench (#190).
 criterion = { version = "0.8", features = ["html_reports"] }
-# tempfile: L2-backed scenarios need a temp directory per bench group.
-tempfile = "3"
+
 # Used by `tests/compile_fail.rs` to assert that misuse of
 # `LeaseStore::new` (passing a non-CAS backend) fails to compile.
 trybuild = "1"

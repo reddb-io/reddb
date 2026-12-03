@@ -143,6 +143,18 @@ pub trait RemoteBackend: Send + Sync {
 /// caller that needs CAS will fail at compile time rather than at the
 /// first contended write.
 pub trait AtomicRemoteBackend: RemoteBackend {
+    /// Read a small control record. Backends may replace the destination
+    /// during download, so open the finished path after a successful transfer.
+    fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
+        let io_error = |e: std::io::Error| BackendError::Transport(e.to_string());
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let path = tmp.path().join("record");
+        if !self.download(key, &path)? {
+            return Ok(None);
+        }
+        std::fs::read(path).map(Some).map_err(io_error)
+    }
+
     /// Return the current opaque version token for an object.
     /// `Ok(None)` means the object does not exist.
     fn object_version(

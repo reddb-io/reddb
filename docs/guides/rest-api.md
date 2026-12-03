@@ -132,3 +132,13 @@ curl -i -X DELETE "$BASE/rest/v1/leads/$LEAD_ID" \
 The PATCH returns **204**. The DELETE above physically removes the row and returns **200** with its last published values. Omit `Prefer` for an empty **204**. On a list with more results, follow the URL in the HTTP `Link` header with the same bearer to retrieve the next page.
 
 The source checkout also includes a disposable playground in `examples/rest-collections/` with two tenants, a many-to-many tags relationship and an event queue. See the reference for relationship configuration, quotas, cache settings and errors. [Collection REST reference](/api/http.md#published-collection-resources)
+
+## Sessions across cold starts
+
+With a persistent database and its user vault enabled, a bearer from `POST /auth/login` works after a restart until its original `expires_at`. To end the session, send `POST /auth/logout` with the same bearer. No write role is required.
+
+For the browser credential flow, configure the same `REDDB_BROWSER_TOKEN_SECRET_FILE` on each worker (a signing secret of at least 32 bytes) and use HTTPS. `POST /auth/browser/login` sets an HttpOnly refresh cookie. `POST /auth/browser/refresh` rotates it once, and `POST /auth/browser/logout` revokes it. If two requests rotate the same cookie concurrently, one gets a replacement and the other gets HTTP 401. A logout racing with a rotation also revokes the replacement cookie for that login. The short-lived access JWT for RedWire remains valid until its expiry (15 minutes by default).
+
+Keep the local database's support directory (for example, `app.rdb.red/credentials.v1` for `app.rdb`) with the database when moving it. For serverless deployments, point all workers at the same database object key and a backend that supports conditional writes. Each worker checks the shared credential record. Logout completes after the revocation is stored, independently of data checkpoints.
+
+Protect this namespace with the same storage permissions as the database. Restoring an older copy of the credential registry itself can undo revocations. Sessions issued by an older, memory-only server require one fresh login after upgrade.

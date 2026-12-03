@@ -1560,7 +1560,18 @@ impl RedDBRuntime {
     /// after the vault has been bootstrapped, so that `Value::Secret`
     /// auto-encrypt/decrypt can reach the vault AES key.
     pub fn set_auth_store(&self, store: Arc<crate::auth::store::AuthStore>) {
+        *store.credential_registry.write() = self.persistent_credential_registry();
         *self.inner.auth_store.write() = Some(store);
+    }
+
+    fn persistent_credential_registry(
+        &self,
+    ) -> Option<Arc<crate::auth::credential_registry::CredentialRegistry>> {
+        crate::auth::credential_registry::CredentialRegistry::persistent(
+            self.inner.db.options(),
+            self.inner.db.path(),
+        )
+        .map(Arc::new)
     }
 
     /// Snapshot the current AuthStore (if any). Used by the wire listener
@@ -1592,6 +1603,11 @@ impl RedDBRuntime {
         &self,
         authority: Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>,
     ) {
+        if let (Some(authority), Some(registry)) =
+            (&authority, self.persistent_credential_registry())
+        {
+            authority.set_registry(registry);
+        }
         *self.inner.browser_token_authority.write() = authority;
     }
 
