@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.47.0
+
+### Minor Changes
+
+- [#3130](https://github.com/reddb-io/reddb/pull/3130) [`d08c0f5`](https://github.com/reddb-io/reddb/commit/d08c0f532998fede49fbc007ea49619d41301994) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Verify that native ASK tools, catalog counts, citations and conversation follow-ups respect the caller's tenant, collection and column permissions, and row-level policies across HTTP and RedWire.
+
+### Patch Changes
+
+- [#3125](https://github.com/reddb-io/reddb/pull/3125) [`a2edc52`](https://github.com/reddb-io/reddb/commit/a2edc52c67abe95372946ab18c33e6f037fdee35) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep WAL pulls available while synchronous writes wait for a replica ACK, including on two-vCPU deployments.
+
+- [#3119](https://github.com/reddb-io/reddb/pull/3119) [`4aa5839`](https://github.com/reddb-io/reddb/commit/4aa5839033248a5400038afc34b86f8120cf9aed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate CREATE KV and its native collection contract to connected replicas before acknowledging dependent increments.
+
+## 1.46.4
+
+### Patch Changes
+
+- [#3121](https://github.com/reddb-io/reddb/pull/3121) [`73162c2`](https://github.com/reddb-io/reddb/commit/73162c2a57fe9653fc0ada1a828140e2902f4c98) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK can correct a malformed final SQL proposal once within the planning budget. Relative rankings select the requested row in one read-only query.
+
+- [#3115](https://github.com/reddb-io/reddb/pull/3115) [`6a061ed`](https://github.com/reddb-io/reddb/commit/6a061ede73e358777288661ae509dc1a716a650f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use native collection names and 64-bit IDs as indexed SQL join keys for VECTORREF and DOCREF columns.
+
+- [#3113](https://github.com/reddb-io/reddb/pull/3113) [`f4e0f53`](https://github.com/reddb-io/reddb/commit/f4e0f53276018603c68f711b566c21b914dd0699) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read back each new replica relay segment before acknowledging it. Replicas check retained relay segments on recovery and before promotion, and retry a failed relay write before advancing their replication cursor.
+
+## 1.46.3
+
+### Patch Changes
+
+- [#3117](https://github.com/reddb-io/reddb/pull/3117) [`95d7e57`](https://github.com/reddb-io/reddb/commit/95d7e570d92f1ed76cecd8c29cbff268775ba028) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept an optional trailing semicolon in an ASK tool query and keep validating the entire statement before execution.
+
+- [#3116](https://github.com/reddb-io/reddb/pull/3116) [`cec7b66`](https://github.com/reddb-io/reddb/commit/cec7b66d82f29aec3f3739121270857875409b90) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `--no-create-if-missing` (and the new `REDDB_NO_CREATE_IF_MISSING=true`) now holds on the vault and bootstrap-preset boot path: a server that must reopen existing data refuses an empty or missing data path, or one holding only leftovers, with exit status 66 and a `RED_DATA_MISSING` message instead of creating a new empty database.
+
+## 1.46.2
+
+### Patch Changes
+
+- [#3110](https://github.com/reddb-io/reddb/pull/3110) [`2dfcf04`](https://github.com/reddb-io/reddb/commit/2dfcf04b1acef87bea2ec83d836a291066d6b40e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK now investigates factual questions with read-only database tools by default. It can discover collections without a matching schema keyword and compare their row counts under the caller's row-level policies. RedUI clients and RQL can continue a conversation using a caller-scoped continuation. The CLI prints the answer by default and shows executed tool steps with `--verbose`.
+
+- [#3108](https://github.com/reddb-io/reddb/pull/3108) [`cf03b54`](https://github.com/reddb-io/reddb/commit/cf03b54ef0af54bce8e75c13e3eeac948eeabf94) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce repeated row copies in paged SQL joins and collection lookups during embedded snapshot recovery while preserving the compact file format.
+
+- [#3112](https://github.com/reddb-io/reddb/pull/3112) [`9a8c50a`](https://github.com/reddb-io/reddb/commit/9a8c50af14358497f10aa3f403fe00436858b599) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Compare native references of the same type directly in SQL equality filters and use native collection and ID pairs for indexed joins over ROWREF columns.
+
+- [#3109](https://github.com/reddb-io/reddb/pull/3109) [`9286db9`](https://github.com/reddb-io/reddb/commit/9286db967f53c82cd7fb082f3894165af0d80d91) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate keyed replacements atomically and reuse the verified base backup when multiple replicas bootstrap at the same WAL position. A fresh replica reports a failed snapshot before serving reads.
+
 ## 1.46.1
 
 ### Patch Changes

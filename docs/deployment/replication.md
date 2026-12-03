@@ -63,9 +63,16 @@ The principal is also the stable replica ID used for acknowledgments. Use a
 distinct principal for each follower, and keep it stable across restarts. An
 existing persisted replica ID must agree with this principal; an identity
 conflict stops replication and reports `auth_error` rather than forging an ack.
-A failed authenticated first bootstrap stops startup instead of creating an
-empty database. A successful snapshot persists its WAL position before the
+A fresh replica requires a successful snapshot, including when authentication
+is disabled. A successful snapshot persists its WAL position before the
 background follower starts, so snapshot rows are not replayed twice.
+
+When upgrading a deployment that replicated KV replacements on 1.46.1,
+compare the value and live row count for a frequently updated key on each
+replica against the primary. A caught-up replica can contain duplicates from
+the older logical WAL. Bootstrap a replacement replica from a fresh primary
+snapshot if they differ. Upgrade replicas before the primary so keyed reads
+recognize rows superseded by a replicated transaction.
 
 Snapshot and WAL clients use the same bounded gRPC message size as the server
 (`REDDB_GRPC_MAX_MESSAGE_BYTES`, default 32 MiB). Physical snapshot hex encoding

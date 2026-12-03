@@ -849,6 +849,19 @@ pub(super) fn is_virtual_table(table: &str) -> bool {
         || table.eq_ignore_ascii_case(VERSIONED)
 }
 
+pub(super) fn catalog_collection_visible(
+    runtime: &RedDBRuntime,
+    tenant: Option<&str>,
+    collection: &str,
+) -> bool {
+    tenant.is_none_or(|tenant| {
+        collection_tenant(runtime.db().store().as_ref(), collection)
+            .is_none_or(|owner| owner == tenant)
+    }) && runtime
+        .check_collection_privilege(PolicyAction::Select, collection)
+        .is_ok()
+}
+
 pub(super) fn red_query(
     runtime: &RedDBRuntime,
     virtual_name: &str,
@@ -884,7 +897,9 @@ pub(super) fn red_query(
         VirtualTableKind::Collections => {
             catalog_views::collections_snapshot(runtime, tenant, visible_collections, query)?
         }
-        VirtualTableKind::Columns => catalog_views::columns_snapshot(runtime, visible_collections)?,
+        VirtualTableKind::Columns => {
+            catalog_views::columns_snapshot(runtime, frame, visible_collections)?
+        }
         VirtualTableKind::Describe => {
             catalog_views::describe_snapshot(runtime, visible_collections, query)?
         }

@@ -212,6 +212,7 @@ fn ask_query_from_request(
         explain: false,
         question: request.question,
         question_param: None,
+        thread: None,
         provider: request.provider,
         model: request.model,
         depth: request.depth.map(|v| v as usize),
@@ -374,12 +375,8 @@ async fn prepare_wal_pull(
     }
 
     if open.await_data && current_lsn <= since_lsn {
-        let primary_for_wait = primary.clone();
         let timeout = std::time::Duration::from_millis(await_timeout_ms);
-        grpc_spawn_blocking(&grpc.runtime, move || {
-            primary_for_wait.wait_for_logical_lsn_after(since_lsn, timeout)
-        })
-        .await?;
+        primary.await_logical_lsn_after(since_lsn, timeout).await;
         current_lsn = primary.current_logical_lsn();
         oldest_available_lsn = primary
             .logical_wal_spool
@@ -3292,7 +3289,7 @@ impl RedDb for GrpcRuntime {
         let first_records = if metadata_probe.needs_rebootstrap {
             Vec::new()
         } else {
-            grpc_spawn_blocking(&self.runtime, move || {
+            grpc_spawn_blocking_admitted(&self.runtime, &primary.wal_read_admission, move || {
                 read_wal_records_bounded(
                     &primary_for_read,
                     since_lsn,
@@ -3328,14 +3325,18 @@ impl RedDb for GrpcRuntime {
                 }
                 if pending.is_empty() {
                     let primary_for_read = Arc::clone(&primary);
-                    pending = match grpc_spawn_blocking(&runtime, move || {
-                        read_wal_records_bounded(
-                            &primary_for_read,
-                            since_lsn,
-                            remaining_count,
-                            max_payload_bytes,
-                        )
-                    })
+                    pending = match grpc_spawn_blocking_admitted(
+                        &runtime,
+                        &primary.wal_read_admission,
+                        move || {
+                            read_wal_records_bounded(
+                                &primary_for_read,
+                                since_lsn,
+                                remaining_count,
+                                max_payload_bytes,
+                            )
+                        },
+                    )
                     .await
                     {
                         Ok(Ok(records)) => std::collections::VecDeque::from(records),
@@ -3471,12 +3472,8 @@ impl RedDb for GrpcRuntime {
         }
 
         if await_data && current_lsn <= since_lsn {
-            let repl_for_wait = repl.clone();
             let timeout = std::time::Duration::from_millis(await_timeout_ms);
-            grpc_spawn_blocking(&self.runtime, move || {
-                repl_for_wait.wait_for_logical_lsn_after(since_lsn, timeout)
-            })
-            .await?;
+            repl.await_logical_lsn_after(since_lsn, timeout).await;
             current_lsn = repl
                 .logical_wal_spool
                 .as_ref()
@@ -3493,17 +3490,26 @@ impl RedDb for GrpcRuntime {
         // path hands back `Arc<[u8]>` clones (no per-replica byte copy,
         // issue #832); the spool path wraps each freshly-read record in an
         // `Arc` so both branches feed the same encoding loop.
-        let records: Vec<(u64, std::sync::Arc<[u8]>)> = if let Some(spool) = &repl.logical_wal_spool
-        {
-            spool
-                .read_since(since_lsn, max_count)
-                .map_err(|err| crate::grpc::control_support::internal_status(&err))?
-                .into_iter()
-                .map(|(lsn, data)| (lsn, std::sync::Arc::from(data.into_boxed_slice())))
-                .collect()
-        } else {
-            repl.wal_buffer.read_since_shared(since_lsn, max_count)
-        };
+        let primary_for_read = Arc::clone(repl);
+        let records =
+            grpc_spawn_blocking_admitted(&self.runtime, &repl.wal_read_admission, move || {
+                if let Some(spool) = &primary_for_read.logical_wal_spool {
+                    spool
+                        .read_since(since_lsn, max_count)
+                        .map(|records| {
+                            records
+                                .into_iter()
+                                .map(|(lsn, data)| (lsn, Arc::from(data.into_boxed_slice())))
+                                .collect()
+                        })
+                        .map_err(|err| crate::grpc::control_support::internal_status(&err))
+                } else {
+                    Ok(primary_for_read
+                        .wal_buffer
+                        .read_since_shared(since_lsn, max_count))
+                }
+            })
+            .await??;
         let mut entries = Vec::with_capacity(records.len());
         let mut max_sent_lsn = since_lsn;
         // JSON hex doubles each payload; reserve envelope/protobuf/routing
@@ -4354,6 +4360,40 @@ mod tests {
             max_chunk_bytes,
             installed_snapshot_token: None,
         }
+    }
+
+    #[tokio::test]
+    async fn wal_pull_progresses_while_query_holds_the_only_bulk_slot() {
+        let service = grpc_primary_with_wal(&[]);
+        let queries = service.runtime.configure_execution_admission(2, 0, 100);
+        let _writer = queries.acquire().await.expect("writer admission");
+        let db = service.runtime.db();
+        let primary = db.replication.as_ref().expect("primary");
+        let mut request = wal_stream_request(1024);
+        request.await_data = true;
+        request.await_timeout_ms = 5_000;
+        let open = RedDb::stream_wal_records(&service, Request::new(request));
+        tokio::pin!(open);
+        tokio::select! {
+            biased;
+            _ = &mut open => panic!("empty WAL should still be waiting for publication"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(primary.wal_read_admission.active(), 0);
+        primary.append_logical_record(1, vec![0x42]);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), open)
+            .await
+            .expect("a waiting writer must not stall replication")
+            .expect("WAL stream");
+        let mut stream = response.into_inner();
+        let first = stream
+            .next()
+            .await
+            .expect("published chunk")
+            .expect("read WAL");
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].lsn, 1);
+        assert_eq!(first.records[0].data.as_ref(), &[0x42]);
     }
 
     #[tokio::test]

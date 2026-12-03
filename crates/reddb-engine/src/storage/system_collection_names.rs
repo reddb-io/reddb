@@ -32,6 +32,9 @@ pub const LEGACY_NAMES: &[(&str, &str)] = &[
 
 /// Find the canonical identity of an exact legacy collection name.
 pub fn canonical_name(name: &str) -> Option<&'static str> {
+    if !name.starts_with("red_") {
+        return None;
+    }
     LEGACY_NAMES
         .iter()
         .find_map(|(legacy, canonical)| (*legacy == name).then_some(*canonical))

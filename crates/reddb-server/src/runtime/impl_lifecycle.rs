@@ -408,6 +408,7 @@ impl RedDBRuntime {
                     None,
                     db.store().result_cache_epoch().unwrap_or(0),
                 )),
+                ask_threads: Default::default(),
                 ask_answer_cache_entries: parking_lot::RwLock::new((
                     HashSet::new(),
                     std::collections::VecDeque::new(),
@@ -788,6 +789,16 @@ impl RedDBRuntime {
             }
         }
         runtime.recover_transactional_replication()?;
+        if matches!(
+            options.replication.role,
+            crate::replication::ReplicationRole::Replica { .. }
+        ) {
+            let replica_id = runtime.replication_replica_id();
+            if !replica_id.is_empty() {
+                // Check the recovered cursor's backing files before the replica can serve or ACK.
+                runtime.validate_replica_relay_history(&replica_id)?;
+            }
+        }
 
         // Save system info to red.config on boot
         {
@@ -1365,16 +1376,13 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
         let snapshot_manager = self.inner.transaction_state.snapshot_manager();
         let base_high_water_mark = store.startup_xid_high_water_mark();
-        if let Some(high_water_mark) = base_high_water_mark {
-            snapshot_manager.observe_committed_xid(high_water_mark);
-        }
+        let mut high_water_mark = base_high_water_mark.unwrap_or(0);
         for collection in store.list_collections() {
             let Some(manager) = store.get_collection(&collection) else {
                 continue;
             };
             let observe = |entity: &crate::storage::UnifiedEntity| {
-                snapshot_manager.observe_committed_xid(entity.xmin);
-                snapshot_manager.observe_committed_xid(entity.xmax);
+                high_water_mark = high_water_mark.max(entity.xmin).max(entity.xmax);
                 true
             };
             if base_high_water_mark.is_some() {
@@ -1387,6 +1395,8 @@ impl RedDBRuntime {
                 manager.try_for_each_entity(usize::MAX, observe)?;
             }
         }
+        // At boot only the maximum advances the allocator and retires reserved slots.
+        snapshot_manager.observe_committed_xid(high_water_mark);
         if base_high_water_mark.is_none() {
             store.remember_startup_xid_high_water_mark(
                 snapshot_manager.peek_next_xid().saturating_sub(1),

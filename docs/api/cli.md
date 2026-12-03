@@ -65,7 +65,7 @@ red server [--grpc] [--http] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.
 | `--role` | `-r` | `standalone` | Replication role: `standalone`, `primary`, `replica` |
 | `--primary-addr` | | | Primary gRPC address (for replica mode) |
 | `--read-only` | | | Open in read-only mode |
-| `--no-create-if-missing` | | | Fail if database doesn't exist |
+| `--no-create-if-missing` | | | Refuse to start unless `--path` already holds a store; also `REDDB_NO_CREATE_IF_MISSING=true`. See [Requiring existing data](#requiring-existing-data) |
 | `--auth` | | `false` | Enable authentication |
 | `--require-auth` | | `false` | Reject anonymous requests; implies `--auth` |
 | `--vault` | | `false` | Enable encrypted auth/secret vault |
@@ -100,6 +100,32 @@ red server --path ./data/primary.rdb --role primary --vault --grpc-bind 0.0.0.0:
 # First boot from mounted files, with no secrets on argv
 red server --path /data/reddb.rdb --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
+
+### Requiring existing data
+
+`--no-create-if-missing` (or `REDDB_NO_CREATE_IF_MISSING=true`) makes the server refuse to start instead of creating a new, empty database. It holds on every path, including `--vault`, `--bootstrap-preset` and the first-boot self-bootstrap: with the flag set, no store, vault, certificate or support directory is initialised.
+
+There is no separate "create" flag. A platform that provisions databases passes nothing on the first boot (the default creates the store and runs the bootstrap preset) and passes the flag on every later start:
+
+```bash
+# First provisioning: creates the store, the vault and the certificate
+red server --path /data/data.rdb --vault true --bootstrap-preset cloud ...
+
+# Every later start: the store must already be there
+red server --path /data/data.rdb --vault true --bootstrap-preset cloud ... --no-create-if-missing
+```
+
+`--path` holds a store when it is a non-empty regular file whose head carries a RedDB store signature (native paged file, embedded single-file artifact, or legacy binary dump). Only the data file counts, never the files beside it. Refused: a missing file, a directory, an empty file, and a file with no store signature. A directory holding only leftovers (a lock file, an empty WAL, a support directory, a lone `cert.pem`) has no data file, so it is refused too.
+
+Hydration runs before the check: a staged replica rebootstrap, a replica snapshot from the primary, or a remote restore (`RED_BACKEND` with auto-restore) may still bring the store in. If nothing does, the server stops.
+
+A refused start exits with status `66` and writes one line to stderr that begins with the stable code `RED_DATA_MISSING`:
+
+```text
+red server: RED_DATA_MISSING: refusing to create a new database at /data/data.rdb: the data file does not exist and --no-create-if-missing (REDDB_NO_CREATE_IF_MISSING) requires existing data
+```
+
+The reason after the path is one of: `the data file does not exist`, `the data path is a directory, not a database file`, `the data path is not a regular file`, `the data file is empty`, `the data file holds no RedDB store signature`. A refused start leaves no new files behind.
 
 ## red service
 

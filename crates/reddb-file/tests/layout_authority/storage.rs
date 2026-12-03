@@ -980,7 +980,7 @@ fn server_does_not_redeclare_native_store_file_contracts() {
 
     let impl_pages = read(root.join("crates/reddb-server/src/storage/unified/store/impl_pages.rs"));
     for required in [
-        "reddb_engine::storage::metadata_codec::serialize_entity_record",
+        "reddb_engine::storage::metadata_codec::serialize_paged_entity_record",
         "reddb_engine::storage::metadata_codec::deserialize_entity_record",
         "reddb_file::encode_native_metadata_overflow_header",
         "reddb_file::decode_native_metadata_overflow_header",

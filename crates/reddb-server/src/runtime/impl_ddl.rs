@@ -188,6 +188,9 @@ impl RedDBRuntime {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
         let store = self.inner.db.store();
+        let replicate_kv =
+            query.collection_model == CollectionModel::Kv && self.inner.db.replication.is_some();
+        let _publication = replicate_kv.then(|| store.vault_publication_lock.lock());
         let label = polymorphic_resolver::model_name(query.collection_model);
         if store.get_collection(&query.name).is_some() {
             if query.if_not_exists {
@@ -207,9 +210,11 @@ impl RedDBRuntime {
             self.reject_vault_transaction()?;
             self.provision_vault_key_material(&query.name, query.vault_own_master_key)?;
         }
-        store
-            .create_collection(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if !replicate_kv {
+            store
+                .create_collection(&query.name)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         if query.collection_model == CollectionModel::Vault {
             let key_scope = if query.vault_own_master_key {
                 "own"
@@ -292,20 +297,25 @@ impl RedDBRuntime {
             )
         };
         contract.description = query.description.clone();
-        self.inner
-            .db
-            .save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
+        if replicate_kv {
+            self.create_replicated_kv(contract, crate::runtime::impl_core::current_tenant())?;
+        } else {
+            self.inner
+                .db
+                .save_collection_contract(contract)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
+                store.set_config_tree(
+                    &format!("collection_tenants.{}", query.name),
+                    &crate::serde_json::Value::String(tenant_id),
+                );
+            }
+            self.inner
+                .db
+                .persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        self.inner
-            .db
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        drop(_publication);
         self.invalidate_result_cache();
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {

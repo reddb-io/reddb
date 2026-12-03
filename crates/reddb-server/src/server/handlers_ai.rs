@@ -385,16 +385,10 @@ impl RedDBServer {
             let (status, msg) = crate::server::transport::map_runtime_error(&err);
             return json_error(status, msg);
         }
-        let credential = json_string_field(&payload, "credential");
-        let crate::ai::AiConnection { api_key, api_base } =
-            match crate::ai::resolve_connection_from_runtime(
-                &provider,
-                credential.as_deref(),
-                &self.runtime,
-            ) {
-                Ok(connection) => connection,
-                Err(err) => return json_error(400, err.to_string()),
-            };
+        if let Err(error) = crate::runtime::ai::provider_gate::enforce(&self.runtime, &provider) {
+            let (status, message) = crate::server::transport::map_runtime_error(&error);
+            return json_error(status, message);
+        }
 
         // Search context
         let context_input = crate::application::SearchContextInput {
@@ -416,7 +410,45 @@ impl RedDBServer {
             min_score: None,
         };
 
-        let context_result = match self.runtime.search_context(context_input) {
+        let credential = json_string_field(&payload, "credential");
+        let thread = match payload.get("thread") {
+            None => None,
+            Some(JsonValue::String(token)) => Some(token.clone()),
+            Some(_) => return json_error(400, "ASK thread must be a string"),
+        };
+        if thread.is_some()
+            && (context_input.field.is_some() || context_input.collections.is_some())
+        {
+            return json_error(
+                400,
+                "Threaded ASK does not support field or collection filters",
+            );
+        }
+        let use_planner = (thread.is_some() || self.runtime.ask_planner_enabled())
+            && context_input.field.is_none()
+            && context_input.collections.is_none();
+        let scope = self.runtime.ask_retrieval_scope();
+        // Threaded turns retrieve their own grounded sources after checking the continuation.
+        let context_result = match if thread.is_some()
+            || use_planner
+                && scope
+                    .visible_collections
+                    .as_ref()
+                    .is_some_and(|visible| visible.is_empty())
+        {
+            Ok(crate::runtime::ContextSearchResult {
+                query: question.clone(),
+                ..Default::default()
+            })
+        } else if scope.visible_collections.is_some() {
+            crate::runtime::authorized_search::AuthorizedSearch::execute_context(
+                &self.runtime,
+                &scope,
+                context_input,
+            )
+        } else {
+            self.runtime.search_context(context_input)
+        } {
             Ok(r) => r,
             Err(err) => return json_error(400, err.to_string()),
         };
@@ -424,16 +456,100 @@ impl RedDBServer {
         // Build context for LLM
         let context_json =
             crate::presentation::query_json::context_search_result_json(&context_result);
-        let context_str =
-            crate::json::to_string(&context_json).unwrap_or_else(|_| "{}".to_string());
-
         let explicit_model = json_string_field(&payload, "model");
         let model = crate::ai::resolve_prompt_model_from_runtime(
             &self.runtime,
             &provider,
             explicit_model.as_deref(),
         );
+        if use_planner {
+            let ask = reddb_rql::ast::AskQuery {
+                question,
+                provider: Some(provider.token().to_string()),
+                model: Some(model.clone()),
+                limit: json_usize_field(&payload, "limit"),
+                depth: json_usize_field(&payload, "depth"),
+                question_param: None,
+                thread,
+                explain: false,
+                min_score: None,
+                collection: None,
+                temperature: None,
+                seed: None,
+                strict: true,
+                stream: false,
+                cache: reddb_rql::ast::AskCacheClause::Default,
+                plan_only: false,
+                steps: None,
+            };
+            let result = match self.runtime.execute_ask_with_options(
+                "ASK via HTTP",
+                &ask,
+                credential.as_deref(),
+                None,
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    let (status, message) = crate::server::transport::map_runtime_error(&error);
+                    return json_error(status, message);
+                }
+            };
+            let Some(row) = result.result.records.first() else {
+                return json_error(500, "missing ASK result");
+            };
+            let mut response = Map::new();
+            for (name, value) in row.iter_fields() {
+                response.insert(
+                    name.to_string(),
+                    crate::presentation::entity_json::storage_value_to_json(value),
+                );
+            }
+            // The HTTP Ask client renders each cited source as text. Factual
+            // rows carry structured payloads, while retrieval hits carry metadata.
+            if let Some(JsonValue::Array(sources)) = response.get_mut("sources_flat") {
+                for source in sources {
+                    let evidence = source
+                        .get("payload")
+                        .or_else(|| source.get("content"))
+                        .unwrap_or(source);
+                    let content = match evidence {
+                        JsonValue::String(text) => text.clone(),
+                        value => value.to_string_compact(),
+                    };
+                    if let JsonValue::Object(fields) = source {
+                        fields.remove("payload");
+                        fields.insert("content".into(), JsonValue::String(content));
+                    }
+                }
+            }
+            response.insert("ok".into(), JsonValue::Bool(true));
+            response.insert("sources".into(), context_json);
+            response
+                .entry("provider".to_string())
+                .or_insert(JsonValue::String(provider.token().to_string()));
+            response
+                .entry("model".to_string())
+                .or_insert(JsonValue::String(model));
+            for field in ["prompt_tokens", "completion_tokens"] {
+                response
+                    .entry(field.to_string())
+                    .or_insert(JsonValue::Number(0.0));
+            }
+            return json_response(200, JsonValue::Object(response));
+        }
 
+        let crate::ai::AiConnection { api_key, api_base } =
+            match crate::ai::resolve_connection_from_runtime(
+                &provider,
+                credential.as_deref(),
+                &self.runtime,
+            ) {
+                Ok(connection) => connection,
+                Err(err) => return json_error(400, err.to_string()),
+            };
+
+        let context_str =
+            crate::json::to_string(&context_json).unwrap_or_else(|_| "{}".to_string());
         let system_prompt = format!(
             "You are an AI assistant answering questions based on data from a multi-modal database. \
              Use the following context to answer the user's question. \

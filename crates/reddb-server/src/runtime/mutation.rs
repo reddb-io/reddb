@@ -390,11 +390,12 @@ impl<'rt> MutationEngine<'rt> {
         // CDC + cache invalidation (once)
         let cdc_item_kind =
             self.collection_cdc_item_kind_for_fields(&collection, Some(row.fields.as_slice()));
-        let lsn = self.runtime.cdc_emit(
+        let lsn = self.runtime.cdc_emit_with_replaced_id(
             crate::replication::cdc::ChangeOperation::Insert,
             &collection,
             id.raw(),
             cdc_item_kind,
+            self.keyed_previous.flatten(),
         )?;
         if !self.suppress_events {
             self.runtime

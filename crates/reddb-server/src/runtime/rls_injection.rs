@@ -99,7 +99,7 @@ pub(crate) fn entity_passes_rls_action(
     )
 }
 
-fn entity_policy_target_kind(
+pub(super) fn entity_policy_target_kind(
     runtime: &RedDBRuntime,
     collection: &str,
     entity: &crate::storage::unified::entity::UnifiedEntity,

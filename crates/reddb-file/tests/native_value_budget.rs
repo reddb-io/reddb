@@ -54,3 +54,77 @@ fn budget_denial_preserves_native_value_position_for_retry() {
     );
     assert_eq!(position, bytes.len());
 }
+
+#[test]
+fn compact_values_preserve_integer_kind_and_switch_width_only_when_smaller() {
+    use reddb_file::native_value::{NativeReader, StorageValueWriter};
+    let values = [
+        Value::Array(vec![]),
+        Value::Array(vec![
+            Value::Integer(-64),
+            Value::Integer(0),
+            Value::Integer(63),
+        ]),
+        Value::Array(vec![Value::Integer(i64::MIN), Value::Integer(i64::MAX)]),
+        Value::Array(vec![
+            Value::UnsignedInteger(0),
+            Value::UnsignedInteger(u64::MAX),
+        ]),
+        Value::Array(vec![
+            Value::Integer(0),
+            Value::UnsignedInteger(0),
+            Value::Null,
+            Value::Array(vec![Value::Integer(-1), Value::UnsignedInteger(u64::MAX)]),
+        ]),
+        Value::Array(vec![
+            Value::RowRef("α".into(), 1),
+            Value::DocRef("β".into(), u64::MAX),
+            Value::VectorRef("α".into(), 42),
+        ]),
+    ];
+    for value in values {
+        let mut out = vec![];
+        let mut w = StorageValueWriter::default();
+        w.write(&mut out, &value);
+        let mut pos = 0;
+        let read = NativeReader::new(&out, &mut pos)
+            .with_reference_names(w.names())
+            .value()
+            .expect("compact roundtrip");
+        assert_eq!(read, value);
+        assert_eq!(pos, out.len());
+        for end in 0..out.len() {
+            assert!(NativeReader::new(&out[..end], &mut 0)
+                .with_reference_names(w.names())
+                .value()
+                .is_err());
+        }
+    }
+    for (id, size) in [
+        (127, 3),
+        (128, 4),
+        ((1 << 49) - 1, 9),
+        (1 << 49, 10),
+        (u64::MAX, 10),
+    ] {
+        let mut w = StorageValueWriter::default();
+        let mut out = vec![];
+        w.write(&mut out, &Value::DocRef("c".into(), id));
+        assert_eq!(out.len(), size);
+        assert_eq!(out[0] & 1, u8::from(id < (1 << 49)));
+        assert!(NativeReader::new(&out, &mut 0)
+            .with_reference_names(&[])
+            .value()
+            .is_err());
+    }
+    assert!(read_native_value_with_budget(&[0xdc, 0xff, 0xff, 0xff, 0xff, 7], &mut 0, 64).is_err());
+    assert!(read_native_value_with_budget(
+        &[0xdb, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2],
+        &mut 0,
+        4096
+    )
+    .is_err());
+    let mut out = vec![];
+    StorageValueWriter::default().write(&mut out, &Value::Array(vec![Value::Integer(1); 1024]));
+    assert!(read_native_value_with_budget(&out, &mut 0, 4096).is_err());
+}

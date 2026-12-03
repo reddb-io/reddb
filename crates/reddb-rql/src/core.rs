@@ -968,6 +968,8 @@ pub struct AskQuery {
     pub question: String,
     /// Optional `$N` / `?` parameter slot for the question text.
     pub question_param: Option<usize>,
+    /// Opaque continuation from the previous turn, or `new` to start a conversation.
+    pub thread: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub depth: Option<usize>,

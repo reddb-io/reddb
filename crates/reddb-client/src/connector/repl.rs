@@ -4,6 +4,26 @@ use super::RedDBClient;
 use std::io::{self, BufRead, Write};
 
 pub async fn run_repl(client: &mut RedDBClient) {
+    run_repl_with_verbosity(client, false).await;
+}
+
+pub fn display_reply(sql: &str, json: String, verbose: bool) -> String {
+    if sql
+        .split_whitespace()
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ask"))
+    {
+        if let Ok(envelope) = serde_json::from_str(&json) {
+            let result = crate::QueryResult::from_envelope(envelope);
+            if let Some(answer) = crate::row_format::format_ask_answer(sql, &result, verbose) {
+                return answer;
+            }
+        }
+    }
+    json
+}
+
+pub async fn run_repl_with_verbosity(client: &mut RedDBClient, verbose: bool) {
     let stdin = io::stdin();
     let stdout = io::stdout();
 
@@ -105,7 +125,7 @@ pub async fn run_repl(client: &mut RedDBClient) {
             }
             // Default: treat as SQL query
             sql => match client.query(sql).await {
-                Ok(json) => println!("{}", json),
+                Ok(json) => println!("{}", display_reply(sql, json, verbose)),
                 Err(e) => eprintln!("error: {}", e),
             },
         }

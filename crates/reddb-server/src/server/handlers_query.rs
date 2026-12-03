@@ -3243,6 +3243,72 @@ mod tests {
     }
 
     #[test]
+    fn http_ai_ask_queries_only_users_in_the_callers_tenant() {
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+        use crate::runtime::mvcc::{
+            clear_current_auth_identity, clear_current_tenant, set_current_auth_principal,
+            set_current_tenant,
+        };
+
+        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let stub = SequenceOpenAiStub::start(vec![
+            r#"{"intent":"factual","query":"SELECT username, tenant_id FROM red.users"}"#,
+            "Alice pertence ao tenant acme [^1]",
+        ]);
+        let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
+        let _url = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
+        let _key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
+        let server = make_server();
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
+        for (tenant, user) in [("acme", "alice"), ("other", "hidden_user")] {
+            auth.create_user_in_tenant(Some(tenant), user, "test-password", Role::Read)
+                .expect("tenant user");
+        }
+        server.runtime.set_auth_store(auth);
+        set_current_tenant("acme".to_string());
+        set_current_auth_principal(UserId::scoped("acme", "alice"), Role::Read);
+        let response = server.handle_ai_ask(
+            br#"{"question":"Quem sao os usuarios do meu tenant?","thread":"new"}"#.to_vec(),
+        );
+        clear_current_auth_identity();
+        clear_current_tenant();
+
+        let body = body_str(&response);
+        assert_eq!(response.status, 200, "{body}");
+        let row: crate::json::Value = crate::json::from_str(&body).expect("ASK response");
+        assert_eq!(
+            row["final_query"].as_str(),
+            Some("SELECT username, tenant_id FROM red.users")
+        );
+        assert!(row["sources"].as_object().is_some());
+        let rows = row["sources_flat"].as_array().expect("grounding rows");
+        assert_eq!(rows.len(), 1);
+        let content = rows[0]["content"].as_str().expect("text for RedUI");
+        let evidence: crate::json::Value = crate::json::from_str(content).expect("cited row");
+        assert_eq!(evidence["username"].as_str(), Some("alice"));
+        let citations = row["citations"].as_array().expect("citations");
+        assert_eq!(rows[0]["urn"], citations[0]["urn"]);
+        assert!(rows[0].get("payload").is_none());
+        assert!(!body.contains("hidden_user"));
+        let token = row["continuation"]
+            .as_str()
+            .expect("server-issued continuation");
+        for (tenant, user) in [("acme", "bob"), ("other", "alice")] {
+            set_current_tenant(tenant.into());
+            set_current_auth_principal(UserId::scoped(tenant, user), Role::Read);
+            let sql = format!("ASK 'e a segunda?' THREAD '{token}'");
+            let denied = server
+                .runtime
+                .execute_query(&sql)
+                .expect_err("foreign conversation");
+            clear_current_auth_identity();
+            clear_current_tenant();
+            assert!(denied.to_string().contains("conversation unavailable"));
+        }
+        assert_eq!(stub.request_count(), 2);
+    }
+
+    #[test]
     fn http_query_ask_writes_five_audit_rows_with_fields() {
         let _guard = ASK_ENV_LOCK.lock().expect("env lock");
         let stub = SequenceOpenAiStub::start(vec![
@@ -3532,6 +3598,10 @@ mod tests {
             EnvVarGuard::set("REDDB_OLLAMA_API_BASE", &format!("http://{}", stub.addr()));
 
         let server = make_server();
+        server
+            .runtime
+            .execute_query("SET CONFIG ai.ask.planner = false")
+            .expect("retrieval-only ASK");
         server
             .runtime
             .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
@@ -3920,6 +3990,10 @@ mod tests {
         let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
 
         let server = make_server();
+        server
+            .runtime
+            .execute_query("SET CONFIG ai.ask.planner = false")
+            .expect("retrieval-only ASK");
         assert_eq!(
             server
                 .handle_query(br#"{"query": "CREATE TABLE incidents (body TEXT)"}"#.to_vec())
@@ -3957,6 +4031,10 @@ mod tests {
     }
 
     fn configure_ask_stub_runtime(server: &RedDBServer) {
+        server
+            .runtime
+            .execute_query("SET CONFIG ai.ask.planner = false")
+            .expect("exercise retrieval-only ASK");
         server
             .runtime
             .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
@@ -4082,6 +4160,9 @@ mod tests {
     }
 
     fn read_stub_request_text(stream: &mut TcpStream) -> String {
+        stream
+            .set_nonblocking(false)
+            .expect("blocking mock request");
         let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
         let mut out = Vec::new();
         let mut buffer = [0_u8; 4096];
@@ -4283,6 +4364,8 @@ mod tests {
         stream
             .write_all(response.as_bytes())
             .expect("write stub response");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.read(&mut [0u8; 1]);
     }
 
     fn write_openai_streaming_response(

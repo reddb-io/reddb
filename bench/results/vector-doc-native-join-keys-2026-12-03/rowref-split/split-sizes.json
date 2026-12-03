@@ -1,0 +1,282 @@
+[
+  {
+    "writer": "precompact",
+    "kind": "ROWREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "writer": "precompact",
+    "kind": "VECTORREF",
+    "ids": "small",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "writer": "precompact",
+    "kind": "VECTORREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "writer": "precompact",
+    "kind": "DOCREF",
+    "ids": "small",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "writer": "precompact",
+    "kind": "DOCREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3817472,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 0
+  },
+  {
+    "writer": "original",
+    "kind": "ROWREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "writer": "original",
+    "kind": "VECTORREF",
+    "ids": "small",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "writer": "original",
+    "kind": "VECTORREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "writer": "original",
+    "kind": "DOCREF",
+    "ids": "small",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "writer": "original",
+    "kind": "DOCREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "writer": "tagged",
+    "kind": "ROWREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "writer": "tagged",
+    "kind": "VECTORREF",
+    "ids": "small",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "writer": "tagged",
+    "kind": "VECTORREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "writer": "tagged",
+    "kind": "DOCREF",
+    "ids": "small",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "writer": "tagged",
+    "kind": "DOCREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "writer": "split",
+    "kind": "ROWREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "writer": "split",
+    "kind": "VECTORREF",
+    "ids": "small",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "writer": "split",
+    "kind": "VECTORREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  },
+  {
+    "writer": "split",
+    "kind": "DOCREF",
+    "ids": "small",
+    "files": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3555328,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 34
+  },
+  {
+    "writer": "split",
+    "kind": "DOCREF",
+    "ids": "large",
+    "files": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 8
+    },
+    "allocated": {
+      "data.rdb": 3604480,
+      "data.rdb-uwal": 4096
+    },
+    "dictionary_leaves": 37
+  }
+]

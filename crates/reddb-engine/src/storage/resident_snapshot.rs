@@ -7,7 +7,7 @@
 
 use super::entity::{EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
 use super::error::StoreError;
-use super::manager::ManagerConfig;
+use super::manager::{ManagerConfig, SegmentManager};
 use super::metadata::Metadata;
 use super::resident_store::ResidentStore;
 use super::snapshot::{visit_snapshot, SnapshotVisitor};
@@ -53,6 +53,7 @@ impl ResidentStore {
             auto_index_refs: bool,
             max_cross_refs: usize,
             source_names: HashMap<String, (String, bool)>,
+            manager: Option<std::sync::Arc<SegmentManager>>,
         }
         impl SnapshotVisitor for Restore<'_> {
             fn collection(&mut self, name: &str) -> Result<(), String> {
@@ -79,30 +80,29 @@ impl ResidentStore {
                     self.source_names
                         .insert(canonical.to_owned(), (name.to_owned(), entity_count > 0));
                 }
-                self.store
-                    .get_or_create_collection(canonical, self.manager_config);
+                self.manager = Some(
+                    self.store
+                        .get_or_create_collection(canonical, self.manager_config),
+                );
                 Ok(())
             }
 
             fn entity(
                 &mut self,
-                collection: &str,
+                _collection: &str,
                 entity: UnifiedEntity,
                 metadata: Option<Metadata>,
             ) -> Result<(), String> {
+                let manager = self
+                    .manager
+                    .as_ref()
+                    .expect("collection header precedes entities");
                 let id = entity.id;
                 self.store
-                    .restore_snapshot_entity(
-                        collection,
-                        entity,
-                        self.manager_config,
-                        self.auto_index_refs,
-                    )
+                    .restore_snapshot_entity(manager, entity, self.auto_index_refs)
                     .map_err(|err| err.to_string())?;
                 if let Some(metadata) = metadata {
-                    if let Some(manager) = self.store.get_collection(collection) {
-                        let _ = manager.set_metadata(id, metadata);
-                    }
+                    let _ = manager.set_metadata(id, metadata);
                 }
                 Ok(())
             }
@@ -152,6 +152,7 @@ impl ResidentStore {
                 auto_index_refs,
                 max_cross_refs,
                 source_names: HashMap::new(),
+                manager: None,
             },
         )?;
         Ok((store, version))
@@ -161,14 +162,12 @@ impl ResidentStore {
     /// stored sequence instead of assigning one from snapshot iteration order.
     fn restore_snapshot_entity(
         &self,
-        collection: &str,
+        manager: &SegmentManager,
         mut entity: UnifiedEntity,
-        manager_config: &ManagerConfig,
         auto_index_refs: bool,
     ) -> Result<EntityId, StoreError> {
-        let collection = super::system_collection_names::canonical_or_self(collection);
+        let collection = manager.collection();
         entity.canonicalize_system_collection_names();
-        let manager = self.get_or_create_collection(collection, manager_config);
         if entity.id.raw() == 0 {
             entity.id = self.next_entity_id();
         } else {
@@ -224,6 +223,7 @@ impl ResidentStore {
         reddb_file::encode_native_dump_count(&mut buf, collections.len() as u32);
 
         let fv = reddb_file::STORE_VERSION_CURRENT;
+        let mut compact = false;
         for (name, manager) in collections.iter() {
             let name = super::system_collection_names::canonical_or_self(name);
             // Get all entities from this collection
@@ -237,6 +237,7 @@ impl ResidentStore {
 
             // V7+: serialize entity+metadata as a length-prefixed record.
             // Each record: [u32 len][serialize_entity_record bytes]
+            let mut names = reddb_file::native_store::SnapshotNamesWriter::default();
             for mut entity in entities {
                 entity.retain_branch_deletions(|xid| !excluded_xids.contains(&xid));
                 // Unfinished and rolled-back deletions cannot become committed
@@ -254,9 +255,16 @@ impl ResidentStore {
                     });
                 }
                 let metadata = manager.get_metadata(entity.id);
-                let record =
-                    super::metadata_codec::serialize_entity_record(&entity, metadata.as_ref(), fv);
-                reddb_file::encode_native_dump_entity_record(&mut buf, &record);
+                compact = compact
+                    || super::entity_codec::required_file_capabilities(&entity)
+                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
+                        != 0;
+                let record = super::metadata_codec::serialize_paged_entity_record(
+                    &entity,
+                    metadata.as_ref(),
+                    fv,
+                );
+                names.write_record(&mut buf, &record);
             }
         }
 
@@ -304,6 +312,11 @@ impl ResidentStore {
 
         before_footer();
 
+        if compact {
+            buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(
+                reddb_file::native_store::COMPACT_SNAPSHOT_VERSION,
+            ));
+        }
         reddb_file::append_native_store_crc32_footer(&mut buf);
         buf
     }

@@ -32,6 +32,49 @@ impl RedDBRuntime {
         }
     }
 
+    fn current_replica_relay_manifest(
+        &self,
+        replica_id: &str,
+    ) -> RedDBResult<reddb_file::ReplicaRelayLogManifest> {
+        let manifest = match self.replica_relay_manifest(replica_id)? {
+            Some(manifest) => manifest,
+            None => reddb_file::ReplicaRelayLogManifest::new(
+                replica_id,
+                reddb_file::TimelineId::initial(),
+            ),
+        };
+        if manifest.replica_id != replica_id {
+            return Err(RedDBError::Internal(format!(
+                "relay manifest replica_id {} does not match {}",
+                manifest.replica_id, replica_id
+            )));
+        }
+        if manifest.timeline != reddb_file::TimelineId::initial() {
+            return Err(RedDBError::Internal(format!(
+                "relay manifest timeline {} is not current timeline {}",
+                manifest.timeline.0,
+                reddb_file::TimelineId::initial().0
+            )));
+        }
+
+        Ok(manifest)
+    }
+
+    pub(crate) fn validate_replica_relay_history(&self, replica_id: &str) -> RedDBResult<()> {
+        let store = self.inner.db.store();
+        let _publication = store.vault_publication_lock.lock();
+        let Some(plan) = self.primary_replica_file_plan_result()? else {
+            return Ok(());
+        };
+        self.current_replica_relay_manifest(replica_id)?
+            .validate_segments(plan.relay_dir(replica_id))
+            .map_err(|err| {
+                RedDBError::Internal(format!(
+                    "validate replica {replica_id} relay history: {err}"
+                ))
+            })
+    }
+
     pub fn primary_replica_file_plan(&self) -> Option<reddb_file::PrimaryReplicaFilePlan> {
         self.primary_replica_file_plan_result().ok().flatten()
     }
@@ -75,17 +118,40 @@ impl RedDBRuntime {
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(None);
         };
+        let store = self.inner.db.store();
+        let _publication = store.vault_publication_lock.lock();
         self.flush()?;
         let checkpoint_lsn = self
             .primary_logical_head_lsn()
             .max(self.replication_commit_lsn());
-        let snapshot = self.inner.db.store().to_binary_dump_bytes();
         let backup = reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
+        let path = plan.basebackup_path(&backup);
+        if self.inner.db.replication.is_some() && path.try_exists()? {
+            // Registering another replica changes local metadata without advancing the
+            // logical WAL. Resume from the bytes already published for this frontier.
+            let manifest = reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(&path)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if (
+                manifest.timeline,
+                manifest.start_lsn,
+                manifest.checkpoint_lsn,
+            ) != (backup.timeline, backup.start_lsn, backup.checkpoint_lsn)
+            {
+                return Err(RedDBError::Internal(
+                    "basebackup manifest frontier mismatch".into(),
+                ));
+            }
+            manifest
+                .verify_snapshot_parts(plan.basebackup_dir())
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            return Ok(Some(manifest));
+        }
+        let snapshot = store.to_binary_dump_bytes();
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, &snapshot, chunk_bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         manifest
-            .write_to_path(plan.basebackup_path(&backup))
+            .write_to_path(path)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(Some(manifest))
     }
@@ -588,6 +654,18 @@ impl RedDBRuntime {
     ) -> RedDBResult<reddb_file::TimelineHistory> {
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
+        self.validate_replica_relay_history(replica_id)?;
+        self.record_verified_failover_timeline_promotion(replica_id, applied_lsn)
+    }
+
+    /// The HTTP promotion path checks the immutable relay before acquiring the writer lease.
+    pub(crate) fn record_verified_failover_timeline_promotion(
+        &self,
+        replica_id: &str,
+        applied_lsn: u64,
+    ) -> RedDBResult<reddb_file::TimelineHistory> {
+        let store = self.inner.db.store();
+        let _publication = store.vault_publication_lock.lock();
         let Some(history) = self.primary_replica_timeline_history()? else {
             return Ok(reddb_file::TimelineHistory::new(
                 crate::utils::now_unix_millis(),
@@ -667,34 +745,7 @@ impl RedDBRuntime {
             .map(|(lsn, _)| *lsn)
             .max()
             .unwrap_or(*first_lsn);
-        let mut manifest = match self.replica_relay_manifest(replica_id)? {
-            Some(manifest) => {
-                let relay_dir = path.parent().ok_or_else(|| {
-                    RedDBError::Internal("relay manifest path has no parent".into())
-                })?;
-                manifest
-                    .validate_segments(relay_dir)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                manifest
-            }
-            None => reddb_file::ReplicaRelayLogManifest::new(
-                replica_id,
-                reddb_file::TimelineId::initial(),
-            ),
-        };
-        if manifest.replica_id != replica_id {
-            return Err(RedDBError::Internal(format!(
-                "relay manifest replica_id {} does not match {}",
-                manifest.replica_id, replica_id
-            )));
-        }
-        if manifest.timeline != reddb_file::TimelineId::initial() {
-            return Err(RedDBError::Internal(format!(
-                "relay manifest timeline {} is not current timeline {}",
-                manifest.timeline.0,
-                reddb_file::TimelineId::initial().0
-            )));
-        }
+        let mut manifest = self.current_replica_relay_manifest(replica_id)?;
 
         if end_lsn > manifest.flushed_lsn {
             let new_records = records
@@ -712,25 +763,14 @@ impl RedDBRuntime {
             let start_lsn = segment.start_lsn;
             let end_lsn = segment.end_lsn;
             let relative_path = reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
-            let segment_path = path
-                .parent()
-                .ok_or_else(|| RedDBError::Internal("relay manifest path has no parent".into()))?
-                .join(&relative_path);
-            segment
-                .write_to_path(&segment_path)
+            let checksum = segment
+                .write_verified_to_path(&plan.relay_dir(replica_id).join(&relative_path))
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            let segment_ref =
+                reddb_file::RelayLogSegmentRef::new(relative_path, start_lsn, end_lsn, checksum)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
             manifest
-                .push_segment(
-                    reddb_file::RelayLogSegmentRef::new(
-                        relative_path,
-                        start_lsn,
-                        end_lsn,
-                        segment
-                            .checksum()
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?,
-                    )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?,
-                )
+                .push_segment(segment_ref)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         manifest

@@ -425,6 +425,7 @@ impl McpServer {
             explain: false,
             question: invocation.question,
             question_param: None,
+            thread: None,
             provider: invocation.using,
             model: invocation.model,
             depth: invocation.depth.map(|v| v as usize),
@@ -1876,12 +1877,9 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
-    use std::time::Duration;
 
     static ASK_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2530,10 +2528,12 @@ mod tests {
             envelope.get("cache_hit").and_then(JsonValue::as_bool),
             Some(false)
         );
-        assert!(envelope
-            .get("sources_flat")
-            .and_then(JsonValue::as_array)
-            .is_some());
+        let sources = envelope["sources_flat"].as_array().unwrap();
+        let source = parse_json(sources[0]["payload"].as_str().unwrap());
+        assert_eq!(
+            source["payload"]["notes"].as_str(),
+            Some("incident FDD-12313 escalated")
+        );
         assert!(envelope
             .get("citations")
             .and_then(JsonValue::as_array)
@@ -2872,80 +2872,49 @@ mod tests {
 
     struct AskStub {
         addr: SocketAddr,
-        shutdown: Arc<AtomicBool>,
-        handle: Option<JoinHandle<()>>,
+        _runtime: tokio::runtime::Runtime,
     }
 
     impl AskStub {
         fn start() -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let server_shutdown = Arc::clone(&shutdown);
-            let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let request = read_stub_request(&mut stream);
-                            if request.contains("/embeddings") {
-                                write_json_response(
-                                    &mut stream,
-                                    r#"{"model":"mock-embedding","data":[{"index":0,"embedding":[1,0,0]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
-                                );
-                            } else {
-                                write_json_response(
-                                    &mut stream,
-                                    r#"{"model":"mock-ask","choices":[{"message":{"role":"assistant","content":"FDD-12313 escalated [^1]."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#,
-                                );
-                            }
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
+            use axum::{body::Bytes, extract::State, http::Uri, routing::post, Router};
 
+            async fn reply(
+                State(planned): State<Arc<AtomicBool>>,
+                uri: Uri,
+                _body: Bytes,
+            ) -> ([(&'static str, &'static str); 1], &'static str) {
+                let body = if uri.path().ends_with("/embeddings") {
+                    r#"{"model":"mock-embedding","data":[{"index":0,"embedding":[1,0,0]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#
+                } else if !planned.swap(true, Ordering::Relaxed) {
+                    r#"{"model":"mock-ask","choices":[{"message":{"role":"assistant","content":"{\"intent\":\"factual\",\"query\":\"SELECT notes FROM travel WHERE id = 1\"}"},"finish_reason":"stop"}]}"#
+                } else {
+                    r#"{"model":"mock-ask","choices":[{"message":{"role":"assistant","content":"FDD-12313 escalated [^1]."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#
+                };
+                ([("content-type", "application/json")], body)
+            }
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = Router::new()
+                .fallback(post(reply))
+                .with_state(Arc::new(AtomicBool::new(false)));
+            runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
             Self {
                 addr,
-                shutdown,
-                handle: Some(handle),
+                _runtime: runtime,
             }
         }
 
         fn addr(&self) -> SocketAddr {
             self.addr
         }
-    }
-
-    impl Drop for AskStub {
-        fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn read_stub_request(stream: &mut TcpStream) -> String {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let mut buffer = [0_u8; 4096];
-        let count = stream.read(&mut buffer).unwrap_or(0);
-        String::from_utf8_lossy(&buffer[..count]).into_owned()
-    }
-
-    fn write_json_response(stream: &mut TcpStream, body: &str) {
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
     }
 }

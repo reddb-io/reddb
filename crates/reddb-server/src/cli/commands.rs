@@ -474,7 +474,9 @@ fn server_flags() -> Vec<FlagSchema> {
             "Opt into bounded disk residency for standalone single-file databases; upgrades the writer format",
         ),
         FlagSchema::boolean("no-create-if-missing")
-            .with_description("Fail instead of creating the database file"),
+            .with_description(
+                "Refuse to start unless --path already holds a store (env REDDB_NO_CREATE_IF_MISSING)",
+            ),
         FlagSchema::boolean("auth").with_description("Enable authentication for this boot"),
         FlagSchema::boolean("require-auth")
             .with_description("Reject anonymous requests; implies --auth"),

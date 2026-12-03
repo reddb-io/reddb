@@ -306,7 +306,11 @@ impl ServerCommandConfig {
         };
 
         options.mode = StorageMode::Persistent;
-        options.create_if_missing = self.create_if_missing;
+        // `--no-create-if-missing` / `REDDB_NO_CREATE_IF_MISSING=true`: the
+        // data must already exist. No later step (first-boot self-bootstrap,
+        // preset, vault) may flip this back on.
+        let create_if_missing = self.create_if_missing && !env_truthy("REDDB_NO_CREATE_IF_MISSING");
+        options.create_if_missing = create_if_missing;
         options.bounded_disk_residency = self.bounded_disk_residency;
         // PLAN.md Phase 4.3 — read_only resolution priority:
         //   1. CLI flag (`--readonly`) — explicit operator intent.
@@ -414,6 +418,7 @@ impl ServerCommandConfig {
             && bootstrap_intent_present
             && path_absent
             && embedded_single_file
+            && create_if_missing
         {
             // Explicit disk residency already creates a native pager. Keep its
             // single-file selection instead of routing it through the legacy
