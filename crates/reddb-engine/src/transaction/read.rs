@@ -31,6 +31,16 @@ pub struct SnapshotContext {
     pub serializable_reader: Option<super::snapshot::Xid>,
 }
 
+impl SnapshotContext {
+    pub fn hides_contested_predecessor(&self, id: crate::storage::entity::EntityId) -> bool {
+        self.manager.hides_contested_predecessor(
+            id,
+            self.branch.as_ref().map(|view| view.writer_epoch),
+            &self.own_xids,
+        )
+    }
+}
+
 /// Each inherited epoch is frozen at its fork/merge snapshot. Only the current
 /// writer epoch follows the connection's live transaction snapshot.
 #[derive(Clone, Debug)]
@@ -85,11 +95,7 @@ pub fn entity_visibility_check(
     entity: &crate::storage::entity::UnifiedEntity,
 ) -> bool {
     if (entity.xmax != 0 || entity.branch_version().is_some())
-        && ctx.manager.hides_contested_predecessor(
-            entity.id,
-            ctx.branch.as_ref().map(|view| view.writer_epoch),
-            &ctx.own_xids,
-        )
+        && ctx.hides_contested_predecessor(entity.id)
     {
         return false;
     }

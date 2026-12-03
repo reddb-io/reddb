@@ -3323,6 +3323,7 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>()
         };
         let mut reverted = 0usize;
+        let store = self.db().store();
         for candidate in candidates {
             let (collection, old_id, new_id, xid, previous_xmax) = &candidate;
             let topology_lock = self.index_store_ref().collection_topology_lock(collection);
@@ -3332,6 +3333,9 @@ impl RedDBRuntime {
                 super::index_store::MutationTestPhase::BeforeUndoTopology,
             );
             let topology_guard = topology_lock.read();
+            // Commit takes publication before reading this journal. Keep that
+            // order while revalidating and undoing a savepoint entry, too.
+            let _publication = store.vault_publication_lock.lock();
             let mut guard = self.inner.pending_versioned_updates.write();
             let Some(pending) = guard.get_mut(&conn_id) else {
                 continue;

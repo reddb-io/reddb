@@ -443,10 +443,12 @@ fn stale_transaction_conflicts_with_autocommit_update() {
 
     set_current_connection_id(43945);
     exec(&rt, "SAVEPOINT before_delete");
+    exec(&rt, "SAVEPOINT inner_delete");
     exec(
         &rt,
         &format!("DELETE FROM fcw_autocommit WHERE rid = {eid}"),
     );
+    exec(&rt, "RELEASE SAVEPOINT inner_delete");
     let own = rt
         .execute_query("SELECT label FROM fcw_autocommit")
         .expect("own deletion");

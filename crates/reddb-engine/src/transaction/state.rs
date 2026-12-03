@@ -200,6 +200,14 @@ impl TransactionState {
             .into_iter()
             .map(|(_, xid)| xid)
             .collect::<Vec<_>>();
+        // RELEASE keeps a sub-xid in the parent's visibility set. Rolling
+        // back its enclosing savepoint nevertheless undoes its row writes.
+        let released = context
+            .released_sub_xids
+            .iter()
+            .copied()
+            .filter(|xid| *xid >= savepoint_xid)
+            .collect::<Vec<_>>();
         drop(contexts);
 
         let rollback = RollbackToSavepoint {
@@ -207,6 +215,10 @@ impl TransactionState {
             aborted_xids,
         };
         let prepared = prepare(&rollback);
+        if prepared.is_ok() {
+            self.snapshot_manager
+                .forget_contested_predecessors(&released);
+        }
         for xid in &rollback.aborted_xids {
             self.snapshot_manager.rollback(*xid);
         }

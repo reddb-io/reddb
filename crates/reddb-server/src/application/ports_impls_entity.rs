@@ -1384,6 +1384,27 @@ impl RedDBRuntime {
         })
     }
 
+    /// The caller holds store publication until every checked version has been installed.
+    pub(crate) fn check_autocommit_update_predecessors(
+        &self,
+        manager: &crate::storage::SegmentManager,
+        epoch: Option<u64>,
+        applied: &[AppliedEntityMutation],
+    ) -> RedDBResult<()> {
+        for item in applied
+            .iter()
+            .filter(|item| item.autocommit_update.is_some())
+        {
+            let previous = item.replaced_entity.as_ref().expect("versioned update");
+            let current = manager
+                .try_get(previous.id, usize::MAX)?
+                .ok_or_else(|| crate::RedDBError::NotFound(previous.id.to_string()))?;
+            let xmax = epoch.map_or(current.xmax, |epoch| current.branch_xmax(epoch));
+            self.check_autocommit_predecessor(&item.collection, current.logical_id(), xmax)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn persist_applied_entity_mutations(
         &self,
         applied: &[AppliedEntityMutation],
@@ -1419,17 +1440,7 @@ impl RedDBRuntime {
         let mut ordinary = Vec::with_capacity(applied.len());
         // Check the whole chunk before installing its first version. An explicit
         // writer may have claimed a preimage after the UPDATE selected its targets.
-        for item in applied
-            .iter()
-            .filter(|item| item.autocommit_update.is_some())
-        {
-            let previous = item.replaced_entity.as_ref().expect("versioned update");
-            let current = manager
-                .try_get(previous.id, usize::MAX)?
-                .ok_or_else(|| crate::RedDBError::NotFound(previous.id.to_string()))?;
-            let xmax = epoch.map_or(current.xmax, |epoch| current.branch_xmax(epoch));
-            self.check_autocommit_predecessor(collection, current.logical_id(), xmax)?;
-        }
+        self.check_autocommit_update_predecessors(&manager, epoch, applied)?;
         for item in applied {
             if let Some(old_version) = item.replaced_entity.as_ref() {
                 let mut old_version = manager
