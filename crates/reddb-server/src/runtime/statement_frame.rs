@@ -731,7 +731,17 @@ impl StatementExecutionFrame {
         let (cache_key, prescan_binds) = if bypass_plan_cache {
             (String::new(), Vec::new())
         } else {
-            crate::storage::query::planner::cache_key::normalize_and_extract(query)
+            let (shape, binds) =
+                crate::storage::query::planner::cache_key::normalize_and_extract(query);
+            // A comparison can fold unary minus into its literal, while an
+            // arithmetic expression can retain the operator in its AST. The
+            // lexical binds contain only the magnitude. Cache the parsed SQL
+            // by exact text when an operator minus survives normalization.
+            if shape.contains('-') {
+                (query.to_owned(), Vec::new())
+            } else {
+                (shape, binds)
+            }
         };
 
         let expr = if bypass_plan_cache {
@@ -787,7 +797,9 @@ impl StatementExecutionFrame {
                 // Cache miss — parse, parameterize, store.
                 let parsed =
                     parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
-                let (cached_expr, parameter_count) = if let Some(prepared) =
+                let (cached_expr, parameter_count) = if prescan_binds.is_empty() {
+                    (parsed.clone(), 0)
+                } else if let Some(prepared) =
                     crate::storage::query::planner::shape::parameterize_query_expr(&parsed)
                 {
                     (prepared.shape, prepared.parameter_count)

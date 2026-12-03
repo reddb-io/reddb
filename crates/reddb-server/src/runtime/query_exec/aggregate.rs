@@ -4062,6 +4062,37 @@ mod indexed_aggregate_tests {
         integer(&result.result.records[0], "n", "COUNT(*)").unwrap_or(0)
     }
 
+    #[test]
+    fn negative_filter_literals_retain_their_sign_on_one_connection() {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        runtime
+            .execute_query("CREATE TABLE ledger (bucket INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO ledger (bucket) VALUES (-10),(0),(29),(30),(31)")
+            .expect("rows");
+        for (predicate, expected) in [
+            ("bucket < -2", 1),
+            ("bucket < -30", 0),
+            ("bucket < -2", 1),
+            ("bucket < - 30", 0),
+            ("bucket < 30", 3),
+            ("bucket < -0", 1),
+        ] {
+            let result = runtime
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM ledger WHERE {predicate}"
+                ))
+                .expect("count");
+            assert_eq!(
+                integer(&result.result.records[0], "n", "COUNT(*)"),
+                Some(expected),
+                "{predicate}"
+            );
+        }
+    }
+
     fn disk_resident(directory: &tempfile::TempDir) -> RedDBRuntime {
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("ledger.rdb"))
