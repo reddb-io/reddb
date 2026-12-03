@@ -555,11 +555,11 @@ impl CompiledEntityFilterDecision {
 }
 
 impl CompiledEntityFilter {
-    /// An exact integer mismatch can discard a physical table row before visibility
-    /// checks. Missing, promoted, encrypted and coerced values need the normal scan.
-    pub(super) fn integer_equality_rejection(
+    /// Decide a single integer equality from its physical column when both inputs
+    /// are ordinary integers. A document body or a coerced value needs the normal evaluator.
+    pub(super) fn physical_integer_equality(
         &self,
-    ) -> Option<impl Fn(&UnifiedEntity) -> bool + '_> {
+    ) -> Option<impl FnMut(&UnifiedEntity) -> Option<bool> + '_> {
         let [CompiledEntityOp::Compare {
             kind,
             op: CompareOp::Eq,
@@ -579,28 +579,71 @@ impl CompiledEntityFilter {
             EntityFieldKind::RowField(name) => (name, None),
             _ => return None,
         };
+        // Recovered rows can share a physical order different from the catalog.
+        // Holding the Arc makes pointer identity valid for the lifetime of this binding.
+        let mut layout: Option<(Arc<Vec<String>>, Option<usize>, Option<usize>)> = None;
         Some(move |entity: &UnifiedEntity| {
-            let Some(row) = entity.data.as_row() else {
-                return false;
-            };
-            let value = match idx {
-                Some(i)
-                    if row.named.is_none()
-                        && row.schema.as_ref().is_none_or(|s| s.get(i) == Some(name)) =>
+            let row = entity.data.as_row()?;
+            let (value, body) = if let Some(named) = &row.named {
+                (named.get(name), named.get("body"))
+            } else if let Some(schema) = &row.schema {
+                let bind = || {
+                    let column = idx
+                        .filter(|&i| schema.get(i) == Some(name))
+                        .or_else(|| schema.iter().position(|c| c == name));
+                    (
+                        Arc::clone(schema),
+                        column,
+                        schema.iter().position(|c| c == "body"),
+                    )
+                };
+                if layout
+                    .as_ref()
+                    .is_some_and(|(last, _, _)| !Arc::ptr_eq(last, schema))
                 {
-                    row.columns.get(i)
+                    layout = None;
                 }
-                _ => row.get_field(name),
+                let (_, col, body) = layout.get_or_insert_with(bind);
+                (
+                    col.and_then(|i| row.columns.get(i)),
+                    body.and_then(|i| row.columns.get(i)),
+                )
+            } else {
+                (idx.and_then(|i| row.columns.get(i)), None)
             };
-            let Some(value @ (Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_))) =
-                value
+            if matches!(body, Some(Value::Json(_))) {
+                return None;
+            }
+            let value @ (Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_)) = value?
             else {
-                return false;
+                return None;
             };
-            reddb_engine::query::runtime::values::runtime_exact_integer_cmp(value, literal)
-                .is_some_and(|ord| !ord.is_eq())
-                && !matches!(row.get_field("body"), Some(Value::Json(_)))
+            let ordering =
+                reddb_engine::query::runtime::values::runtime_exact_integer_cmp(value, literal)?;
+            Some(ordering.is_eq() && !self.missing_required_field(entity))
         })
+    }
+
+    fn missing_required_field(&self, entity: &UnifiedEntity) -> bool {
+        // Field-name bloom gate: skip only when the filter shape proves that
+        // the whole predicate requires a field that this entity lacks.
+        // Only fires when entity.field_bloom is non-zero (named/document entities).
+        // Schema-based bulk rows have field_bloom == 0 (bloom tracked at segment
+        // level for those) so the gate is a no-op for the table hot path.
+        //
+        // Skip the gate for graph nodes / edges: their `field_bloom` only
+        // covers `properties`, but a SQL filter on `label` / `node_type`
+        // / `from_node` / `to_node` resolves to fields on `EntityKind`,
+        // not on `properties`. Without this carve-out the bloom would
+        // incorrectly reject a node whose `label` matches the filter.
+        let kind_field_query = matches!(
+            entity.kind,
+            EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
+        );
+        !kind_field_query
+            && self.required_bloom != 0
+            && entity.field_bloom != 0
+            && (entity.field_bloom & self.required_bloom) != self.required_bloom
     }
 
     /// Walk the AST filter once and produce a flat opcode list.
@@ -673,26 +716,7 @@ impl CompiledEntityFilter {
         &self,
         entity: &UnifiedEntity,
     ) -> RedDBResult<CompiledEntityFilterDecision> {
-        // Field-name bloom gate: skip only when the filter shape proves that
-        // the whole predicate requires a field that this entity lacks.
-        // Only fires when entity.field_bloom is non-zero (named/document entities).
-        // Schema-based bulk rows have field_bloom == 0 (bloom tracked at segment
-        // level for those) so the gate is a no-op for the table hot path.
-        //
-        // Skip the gate for graph nodes / edges: their `field_bloom` only
-        // covers `properties`, but a SQL filter on `label` / `node_type`
-        // / `from_node` / `to_node` resolves to fields on `EntityKind`,
-        // not on `properties`. Without this carve-out the bloom would
-        // incorrectly reject a node whose `label` matches the filter.
-        let kind_field_query = matches!(
-            entity.kind,
-            EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
-        );
-        if !kind_field_query
-            && self.required_bloom != 0
-            && entity.field_bloom != 0
-            && (entity.field_bloom & self.required_bloom) != self.required_bloom
-        {
+        if self.missing_required_field(entity) {
             return Ok(CompiledEntityFilterDecision::Reject);
         }
 
@@ -1403,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn early_integer_rejection_requires_a_definite_physical_mismatch() {
+    fn physical_integer_equality_only_proves_exact_results() {
         let filter = Filter::Compare {
             field: FieldRef::TableColumn {
                 table: String::new(),
@@ -1415,21 +1439,24 @@ mod tests {
         let schema = vec!["amount".into(), "other".into()];
         let compiled =
             CompiledEntityFilter::compile_with_schema(&filter, "users", "users", &schema);
-        let reject = compiled.integer_equality_rejection().unwrap();
-        for (value, rejected) in [
-            (Value::Integer(i64::MAX), true),
-            (Value::Integer(-1), true),
-            (Value::UnsignedInteger(1 << 63), false),
-            (Value::Float(3.0), false),
-            (Value::Null, false),
+        let mut compare = compiled.physical_integer_equality().unwrap();
+        for (value, expected) in [
+            (Value::Integer(i64::MAX), Some(false)),
+            (Value::Integer(-1), Some(false)),
+            (Value::UnsignedInteger(1 << 63), Some(true)),
+            (Value::Float(3.0), None),
+            (Value::Null, None),
         ] {
             let entity = make_row_entity(1, vec![("amount".into(), value)]);
-            assert_eq!(reject(&entity), rejected);
-            if rejected {
-                assert!(matches!(
-                    compiled.try_evaluate(&entity).unwrap(),
-                    CompiledEntityFilterDecision::Reject
-                ));
+            assert_eq!(compare(&entity), expected);
+            if let Some(matched) = expected {
+                assert_eq!(
+                    matches!(
+                        compiled.try_evaluate(&entity).unwrap(),
+                        CompiledEntityFilterDecision::Match
+                    ),
+                    matched
+                );
             }
         }
         let promoted = make_row_entity(
@@ -1439,14 +1466,31 @@ mod tests {
                 ("body".into(), Value::Json(Vec::new().into())),
             ],
         );
-        assert!(!reject(&promoted));
+        assert_eq!(compare(&promoted), None);
         let mut reordered = make_row_entity(2, Vec::new());
         if let EntityData::Row(row) = &mut reordered.data {
             row.named = None;
             row.schema = Some(std::sync::Arc::new(vec!["other".into(), "amount".into()]));
             row.columns = vec![Value::Integer(0), Value::UnsignedInteger(1 << 63)];
         }
-        assert!(!reject(&reordered));
+        assert_eq!(compare(&reordered), Some(true));
+        if let EntityData::Row(row) = &mut reordered.data {
+            row.schema = Some(Arc::new(vec!["amount".into(), "other".into()]));
+        }
+        assert_eq!(compare(&reordered), Some(false));
+        if let EntityData::Row(row) = &mut reordered.data {
+            row.schema = Some(Arc::new(vec!["body".into(), "amount".into()]));
+            row.columns[0] = Value::Json(Vec::new().into());
+        }
+        assert_eq!(compare(&reordered), None);
+        let mut bloom_reject =
+            make_row_entity(3, vec![("amount".into(), Value::UnsignedInteger(1 << 63))]);
+        bloom_reject.field_bloom = !field_name_bloom("amount");
+        assert_eq!(compare(&bloom_reject), Some(false));
+        assert!(matches!(
+            compiled.try_evaluate(&bloom_reject).unwrap(),
+            CompiledEntityFilterDecision::Reject
+        ));
     }
 
     #[test]

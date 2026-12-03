@@ -667,7 +667,8 @@ fn aggregate_rows(
 
     // SSI records every visible row read and CALL charges for visited rows.
     // Keep their scan order even when an integer comparison could reject early.
-    let reject_integer = if declared_table
+    let integer_equality = if indexed.is_none()
+        && declared_table
         && declared_schema
         && !sensitive_query
         && !crate::runtime::function_budget::active()
@@ -677,10 +678,12 @@ fn aggregate_rows(
     {
         compiled_filter
             .as_ref()
-            .and_then(|f| f.integer_equality_rejection())
+            .and_then(|f| f.physical_integer_equality())
     } else {
         None
     };
+    // The storage visitor is synchronous. A proof applies only to the row passed to visit.
+    let filter_proven = std::cell::Cell::new(false);
     let mut matched_count = 0u64;
     let consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         if !db.entity_visible_at_read(table_name, entity) {
@@ -720,7 +723,7 @@ fn aggregate_rows(
             }
         }
 
-        if let Some(c) = compiled_filter.as_ref() {
+        if let Some(c) = compiled_filter.as_ref().filter(|_| !filter_proven.get()) {
             let matches = c.try_evaluate(entity)?.try_resolve_with_fallback(|| {
                 let Some(record) = get_or_make_record!() else {
                     return Ok(false);
@@ -915,14 +918,19 @@ fn aggregate_rows(
     match &indexed {
         None => crate::runtime::function_budget::try_scan_result(
             |visit| {
-                if let Some(reject) = reject_integer {
+                if let Some(mut compare) = integer_equality {
                     return manager.try_for_each_entity(usize::MAX, |entity| {
-                        reject(entity)
+                        let matched = compare(entity);
+                        if matched == Some(false)
                             || !crate::storage::unified::SegmentManager::scan_entity_visible(
                                 snapshot.as_ref(),
                                 entity,
                             )
-                            || visit(entity)
+                        {
+                            return true;
+                        }
+                        filter_proven.set(matched == Some(true));
+                        visit(entity)
                     });
                 }
                 manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
@@ -4079,6 +4087,20 @@ mod indexed_aggregate_tests {
             .execute_query(&format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}"))
             .expect("count");
         integer(&result.result.records[0], "n", "COUNT(*)").unwrap_or(0)
+    }
+
+    #[test]
+    fn a_proven_integer_match_does_not_apply_to_the_next_row() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE ledger (bucket INT)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO ledger (bucket) VALUES (7),(NULL),(7),(9),(NULL)")
+            .expect("rows");
+        assert_eq!(count(&runtime, "bucket=7"), 2);
+        assert_eq!(count(&runtime, "bucket=9"), 1);
+        assert_eq!(count(&runtime, "bucket=8"), 0);
     }
 
     #[test]
