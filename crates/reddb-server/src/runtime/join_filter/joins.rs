@@ -157,16 +157,19 @@ pub(crate) fn execute_runtime_hash_join(
     let mut records = Vec::new();
 
     // Probe with left side — O(1) lookup per left record
+    use std::fmt::Write;
+    let mut key = String::new();
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
-        let key = resolve_runtime_field(
+        key.clear();
+        if let Some(value) = resolve_runtime_field(
             left_record,
             left_join_field,
             left_table_name,
             left_table_alias,
-        )
-        .map(|v| v.to_string())
-        .unwrap_or_default();
+        ) {
+            write!(key, "{value}").expect("String writes are infallible");
+        }
 
         let mut matched = false;
         if let Some(indices) = hash_table.get(&key) {

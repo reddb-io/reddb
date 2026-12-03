@@ -982,6 +982,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
         }
     };
 
+    let phase_start = tracing::enabled!(target: "reddb::runtime::join", tracing::Level::TRACE)
+        .then(std::time::Instant::now);
     let pruned_inputs = match join_strategy {
         CanonicalJoinStrategy::IndexedNestedLoop => paged_documents::try_inputs(
             runtime,
@@ -1045,6 +1047,11 @@ pub(crate) fn execute_runtime_canonical_join_base(
         join_strategy
     };
 
+    if let Some(start) = phase_start {
+        tracing::trace!(target: "reddb::runtime::join", ?join_strategy,
+            left = left_records.len(), right = right_records.len(),
+            input_us = start.elapsed().as_micros(), "join inputs ready");
+    }
     match join_strategy {
         CanonicalJoinStrategy::IndexedNestedLoop => execute_runtime_indexed_join(
             left_query,
