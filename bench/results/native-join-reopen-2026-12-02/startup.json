@@ -1,0 +1,50 @@
+{
+  "embedded-DOCREF-large": {
+    "storage": "storage_ready_ms=27 items_has_backing=false",
+    "open_us": 321291
+  },
+  "embedded-DOCREF-small": {
+    "storage": "storage_ready_ms=26 items_has_backing=false",
+    "open_us": 66392
+  },
+  "embedded-ROWREF-large": {
+    "storage": "storage_ready_ms=30 items_has_backing=false",
+    "open_us": 52359
+  },
+  "embedded-ROWREF-small": {
+    "storage": "storage_ready_ms=30 items_has_backing=false",
+    "open_us": 100286
+  },
+  "embedded-VECTORREF-large": {
+    "storage": "storage_ready_ms=23 items_has_backing=false",
+    "open_us": 60167
+  },
+  "embedded-VECTORREF-small": {
+    "storage": "storage_ready_ms=26 items_has_backing=false",
+    "open_us": 46171
+  },
+  "paged-DOCREF-large": {
+    "storage": "storage_ready_ms=67 items_has_backing=false",
+    "open_us": 133345
+  },
+  "paged-DOCREF-small": {
+    "storage": "storage_ready_ms=63 items_has_backing=false",
+    "open_us": 128424
+  },
+  "paged-ROWREF-large": {
+    "storage": "storage_ready_ms=76 items_has_backing=false",
+    "open_us": 144618
+  },
+  "paged-ROWREF-small": {
+    "storage": "storage_ready_ms=70 items_has_backing=false",
+    "open_us": 136815
+  },
+  "paged-VECTORREF-large": {
+    "storage": "storage_ready_ms=85 items_has_backing=false",
+    "open_us": 154726
+  },
+  "paged-VECTORREF-small": {
+    "storage": "storage_ready_ms=64 items_has_backing=false",
+    "open_us": 134500
+  }
+}

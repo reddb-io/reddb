@@ -7,7 +7,20 @@ const ROWS: usize = 4096;
 const PROBE_ROWS: usize = 16;
 const JOIN: &str = "SELECT items.v FROM items INNER JOIN probes ON items.v = probes.p";
 
-fn reference(kind: &str, large: bool, i: usize) -> Value {
+fn fixture_value(kind: &str, large: bool, i: usize) -> Value {
+    if kind == "ARRAY" {
+        return Value::Array(
+            (i..i + 3)
+                .map(|n| {
+                    Value::Integer(if large {
+                        i64::MAX - n as i64
+                    } else {
+                        (n % 64) as i64
+                    })
+                })
+                .collect(),
+        );
+    }
     let name = format!("collection_{:016x}", i % 32);
     let id = if large {
         u64::MAX - i as u64
@@ -25,7 +38,7 @@ fn reference(kind: &str, large: bool, i: usize) -> Value {
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     let [action, profile, kind, range, file] = args.as_slice() else {
-        panic!("prepare|measure paged|embedded ROWREF|DOCREF|VECTORREF small|large path");
+        panic!("prepare|measure paged|embedded ROWREF|DOCREF|VECTORREF|ARRAY small|large path");
     };
     let path = Path::new(file);
     if env::var_os("RUST_LOG").is_some() {
@@ -51,6 +64,10 @@ fn main() {
         "large" => true,
         _ => panic!("unknown range"),
     };
+    assert!(
+        !paged || kind != "ARRAY",
+        "ARRAY is an embedded reopen control"
+    );
     if action == "prepare" {
         assert!(!path.exists(), "fixture already exists");
         let db = RedDBRuntime::with_options(options).unwrap();
@@ -65,7 +82,7 @@ fn main() {
                 .unwrap();
             for start in (0..count).step_by(256) {
                 let values: Vec<_> = (start..count.min(start + 256))
-                    .map(|i| reference(kind, large, i))
+                    .map(|i| fixture_value(kind, large, i))
                     .collect();
                 let params = (1..=values.len())
                     .map(|i| format!("(${i})"))
@@ -104,21 +121,31 @@ fn main() {
         .result
         .records;
     let first_scan_us = start.elapsed().as_micros();
-    let mut ids = vec![false; ROWS];
+    let distinct = if kind == "ARRAY" && !large { 64 } else { ROWS };
+    let mut occurrences = vec![0usize; distinct];
     for row in all {
         let v = row.get("v").unwrap();
-        let id = match v {
-            Value::RowRef(_, id) | Value::DocRef(_, id) | Value::VectorRef(_, id) => *id,
+        let i = match v {
+            Value::RowRef(_, id) | Value::DocRef(_, id) | Value::VectorRef(_, id) => {
+                usize::try_from(if large { u64::MAX - id } else { id - 1 }).unwrap()
+            }
+            Value::Array(items) => {
+                let Value::Integer(n) = items[0] else {
+                    panic!("expected an integer array")
+                };
+                usize::try_from(if large { i64::MAX - n } else { n }).unwrap()
+            }
             _ => panic!("wrong type"),
         };
-        let i = usize::try_from(if large { u64::MAX - id } else { id - 1 }).unwrap();
-        assert_eq!(v, &reference(kind, large, i));
-        assert!(!std::mem::replace(&mut ids[i], true));
+        assert_eq!(v, &fixture_value(kind, large, i));
+        occurrences[i] += 1;
     }
-    assert!(ids.iter().all(|seen| *seen));
+    assert!(occurrences.iter().all(|&n| n == ROWS / distinct));
     let mut joins_us = Vec::new();
     if paged {
-        let expected: Vec<_> = (0..PROBE_ROWS).map(|i| reference(kind, large, i)).collect();
+        let expected: Vec<_> = (0..PROBE_ROWS)
+            .map(|i| fixture_value(kind, large, i))
+            .collect();
         for iteration in 0..10 {
             let start = Instant::now();
             let result = db.execute_query(JOIN).unwrap().result.records;

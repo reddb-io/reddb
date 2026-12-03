@@ -41,6 +41,7 @@ def main():
     parser.add_argument("after", type=Path, help="candidate release")
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--embedded-arrays", action="store_true", help="run the two integer array reopen controls")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -48,6 +49,8 @@ def main():
     cases = list(itertools.product(
         ("embedded", "paged"), ("ROWREF", "DOCREF", "VECTORREF"), ("small", "large"),
     ))
+    if args.embedded_arrays:
+        cases = [("embedded", "ARRAY", size) for size in ("small", "large")]
     orders = list(itertools.permutations(builds))
     results = {}
     with tempfile.TemporaryDirectory() as temp:
