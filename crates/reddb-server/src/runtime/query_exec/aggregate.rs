@@ -590,43 +590,57 @@ fn aggregate_rows(
     // on the full scan path. Reuse the ordinary result assembly for aliases,
     // empty input, materialization admission and OFFSET/LIMIT semantics.
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let scalar_count = !has_group_by
+        && !effective_projections.is_empty()
+        && effective_projections
+            .iter()
+            .chain(&runtime_plan.hidden_aggregates)
+            .all(|projection| {
+                matches!(projection, Projection::Function(name, args)
+                if base_function_name(name) == "COUNT" && projection_is_count_star(args))
+            });
+    // An empty scan admits zero groups; the result builder emits its scalar zero row.
+    let finish_count = |count: Option<u64>, sensitivity_source: Option<&UnifiedRecord>| {
+        use reddb_engine::query::runtime::aggregate_results::{
+            finish_aggregate_results_with_host, AggregateGroupRef, AggregateResultContext,
+        };
+        let mut state = SlottedAggState::new(&agg_plan);
+        state.count = count.unwrap_or(0);
+        finish_aggregate_results_with_host(
+            &NativeAggregateResultHost { db, exists },
+            AggregateResultContext {
+                query,
+                visible_projections: &effective_projections,
+                runtime_plan: &runtime_plan,
+                slots: &agg_plan,
+                sensitivity_source,
+            },
+            count
+                .map(|_| AggregateGroupRef {
+                    group_values: &[],
+                    state: &state,
+                })
+                .into_iter(),
+        )
+        .map(Some)
+    };
+
     let count_projection_has_no_ttl = db.store().get_collection(table_name).is_none_or(|manager| {
         manager.metadata_expiry_projection_ready() && manager.scheduled_metadata_expiry_count() == 0
     });
     if count_projection_has_no_ttl
         && effective_filter.is_none()
-        && !has_group_by
+        && scalar_count
         && effective_table_having_filter(query).is_none()
         && query.order_by.is_empty()
         && query.expand.is_none()
         && !crate::runtime::function_budget::active()
-        && !effective_projections.is_empty()
-        && effective_projections.iter().all(|projection| {
-            matches!(projection, Projection::Function(name, args)
-                if base_function_name(name) == "COUNT" && projection_is_count_star(args))
-        })
     {
         if let Some(count) = db
             .store()
             .try_count_from_index(table_name, snapshot.as_ref())?
         {
-            let mut state = SlottedAggState::new(&agg_plan);
-            state.count = count;
-            return reddb_engine::query::runtime::aggregate_results::finish_aggregate_results_with_host(
-                &NativeAggregateResultHost { db, exists },
-                reddb_engine::query::runtime::aggregate_results::AggregateResultContext {
-                    query,
-                    visible_projections: &effective_projections,
-                    runtime_plan: &runtime_plan,
-                    slots: &agg_plan,
-                    sensitivity_source: None,
-                },
-                std::iter::once(reddb_engine::query::runtime::aggregate_results::AggregateGroupRef {
-                    group_values: &[],
-                    state: &state,
-                }),
-            )
-            .map(Some);
+            return finish_count(Some(count), None);
         }
     }
 
@@ -667,6 +681,7 @@ fn aggregate_rows(
     } else {
         None
     };
+    let mut matched_count = 0u64;
     let consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         if !db.entity_visible_at_read(table_name, entity) {
             return Ok(true);
@@ -727,6 +742,11 @@ fn aggregate_rows(
             if !matches {
                 return Ok(true);
             }
+        }
+
+        if scalar_count {
+            matched_count += 1;
+            return Ok(true);
         }
 
         let group_values = if has_group_by {
@@ -940,6 +960,13 @@ fn aggregate_rows(
                 return Ok(None);
             }
         }
+    }
+
+    if scalar_count {
+        return finish_count(
+            (matched_count != 0).then_some(matched_count),
+            sensitive_query.then_some(&sensitivity_source),
+        );
     }
 
     // Propagate any spill I/O error from the iteration callback
@@ -4052,6 +4079,39 @@ mod indexed_aggregate_tests {
             .execute_query(&format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}"))
             .expect("count");
         integer(&result.result.records[0], "n", "COUNT(*)").unwrap_or(0)
+    }
+
+    #[test]
+    fn scalar_count_preserves_empty_results_aliases_and_other_aggregate_slots() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE ledger (bucket INT, amount INT)")
+            .expect("table");
+        let query = |sql: &str| runtime.execute_query(sql).expect(sql).result.records;
+        let empty = query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7");
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].get("n"), Some(&Value::Integer(0)));
+        runtime
+            .execute_query("INSERT INTO ledger (bucket, amount) VALUES (7,10),(7,NULL),(1,20)")
+            .expect("rows");
+        let same = query("SELECT COUNT(*) AS n, COUNT(*) AS total FROM ledger WHERE bucket=7");
+        for alias in ["n", "total"] {
+            assert_eq!(same[0].get(alias), Some(&Value::Integer(2)));
+        }
+        let mixed =
+            query("SELECT COUNT(*) AS n, COUNT(amount) AS present FROM ledger WHERE bucket=7");
+        assert_eq!(mixed[0].get("n"), Some(&Value::Integer(2)));
+        assert_eq!(mixed[0].get("present"), Some(&Value::Integer(1)));
+        let filtered = query("SELECT COUNT(*) FILTER (WHERE amount=10) AS n FROM ledger");
+        assert_eq!(filtered[0].get("n"), Some(&Value::Integer(1)));
+        let hidden = query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 HAVING SUM(amount)=10");
+        assert_eq!(hidden[0].get("n"), Some(&Value::Integer(2)));
+        assert!(
+            query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=8 HAVING COUNT(*)>0").is_empty()
+        );
+        assert!(
+            query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 LIMIT 1 OFFSET 1").is_empty()
+        );
     }
 
     #[test]
