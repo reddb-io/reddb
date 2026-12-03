@@ -2,7 +2,7 @@
 //! The outbox row shares that batch, so a crash cannot lose a committed projection.
 
 use super::*;
-use crate::replication::cdc::ChangeRecord;
+use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::runtime::execution_context::current_connection_id;
 use crate::storage::unified::{DeferredStoreWalActions, EntityData, RowData};
 use reddb_engine::storage::store_wal::StoreWalAction;
@@ -14,6 +14,29 @@ const OUTBOX_KEY: &str = "replication.transaction_outbox";
 // Leave room below the default 32 MiB gRPC message bound for both expansions.
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PENDING_RECORDS: usize = 65_536;
+
+/// Recovery must republish the original bytes. JSON key order can differ
+/// between builds, while the WAL checks duplicates byte for byte.
+struct DurableLogicalRecord {
+    lsn: u64,
+    bytes: Vec<u8>,
+    catalog_transaction: Option<ChangeRecord>,
+}
+
+impl DurableLogicalRecord {
+    fn decode(payload: String) -> Result<Self, String> {
+        let bytes = payload.into_bytes();
+        let record = ChangeRecord::decode(&bytes)?;
+        let is_kv_create = record.operation == ChangeOperation::Transaction
+            && record.metadata.as_ref().and_then(|value| value.as_str())
+                == Some(ChangeOperation::CreateKv.as_wire_str());
+        Ok(Self {
+            lsn: record.lsn,
+            bytes,
+            catalog_transaction: is_kv_create.then_some(record),
+        })
+    }
+}
 
 thread_local! {
     static COMMIT_RECEIPTS: std::cell::RefCell<Vec<(usize, Option<u64>)>> =
@@ -319,7 +342,6 @@ impl RedDBRuntime {
         contract: crate::physical::CollectionContract,
         tenant: Option<String>,
     ) -> RedDBResult<()> {
-        use crate::replication::cdc::ChangeOperation;
         crate::replication::logical::kv_catalog_already_installed(
             &self.inner.db,
             &contract,
@@ -347,7 +369,12 @@ impl RedDBRuntime {
         }
         // DDL takes effect immediately. Persist its intent under the caller's
         // storage fence before changing the catalog or exposing the logical LSN.
-        self.persist_logical_outbox(vec![record.clone()], 0, DeferredStoreWalActions::default())?;
+        // Older replicas reject the unknown member inside this known envelope.
+        // Store the exact envelope that will be published, including on retry.
+        let mut envelope = ChangeRecord::for_transaction(0, record.timestamp, vec![record.clone()])
+            .with_term(record.term);
+        envelope.metadata = Some(ChangeOperation::CreateKv.as_wire_str().into());
+        self.persist_logical_outbox(vec![envelope], 0, DeferredStoreWalActions::default())?;
         self.recover_transactional_replication()?;
         if self
             .inner
@@ -362,7 +389,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn publish_transaction_outbox(&self, records: &[ChangeRecord]) -> RedDBResult<()> {
+    fn publish_transaction_outbox(&self, records: Vec<DurableLogicalRecord>) -> RedDBResult<()> {
         let Some(primary) = &self.inner.db.replication else {
             return Ok(());
         };
@@ -370,20 +397,18 @@ impl RedDBRuntime {
             .last()
             .is_some_and(|record| record.lsn > primary.current_logical_lsn());
         for record in records {
-            let bytes = if record.operation == crate::replication::cdc::ChangeOperation::CreateKv {
-                if record.lsn > primary.current_logical_lsn() {
-                    crate::replication::logical::apply_create_kv(&self.inner.db, record)?;
+            if record.lsn > primary.current_logical_lsn() {
+                if let Some(catalog) = &record.catalog_transaction {
+                    use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
+                    LogicalChangeApplier::apply_record(
+                        &self.inner.db,
+                        catalog,
+                        ApplyMode::Restore,
+                    )?;
                 }
-                // A peer without catalog replay rejects the transaction member
-                // before it can acknowledge subsequent KV writes.
-                ChangeRecord::for_transaction(record.lsn, record.timestamp, vec![record.clone()])
-                    .with_term(record.term)
-                    .encode()
-            } else {
-                record.encode()
-            };
+            }
             primary
-                .try_append_logical_record(record.lsn, bytes)
+                .try_append_logical_record(record.lsn, record.bytes)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
         }
         if publishes_new {
@@ -433,8 +458,8 @@ impl RedDBRuntime {
             let payloads: Vec<String> = crate::serde_json::from_str(payload)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
             let records = payloads
-                .iter()
-                .map(|payload| ChangeRecord::decode(payload.as_bytes()))
+                .into_iter()
+                .map(DurableLogicalRecord::decode)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(RedDBError::Internal)?;
             if let Some(last) = records.last() {
@@ -450,7 +475,7 @@ impl RedDBRuntime {
             if self.snapshot_manager().is_active(xid) {
                 break;
             }
-            self.publish_transaction_outbox(&records)?;
+            self.publish_transaction_outbox(records)?;
             // Retain the latest durable envelope as the canonical logical and
             // CDC frontier, independent of the derived spool's lifetime.
             if let Some(previous) = previous.replace(id) {
@@ -478,6 +503,15 @@ fn replication_crash_point(point: &str) {
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+
+    #[test]
+    fn retained_outbox_keeps_the_original_wire_encoding() {
+        let payload = r#"{ "lsn": 1, "operation":"delete", "collection":"keys", "rid":12, "kind":"kv", "timestamp":7, "term":1 }"#;
+        let record = DurableLogicalRecord::decode(payload.to_string()).expect("valid outbox");
+        assert_eq!(record.lsn, 1);
+        assert_eq!(record.bytes, payload.as_bytes());
+        assert!(record.catalog_transaction.is_none());
+    }
 
     #[test]
     fn commit_receipt_ignores_other_connections_and_other_runtimes() {
