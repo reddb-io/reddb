@@ -22,14 +22,21 @@ def dictionary_leaves(path, page_bytes):
 
 
 def main():
+    cases = list(itertools.product(("bounded",), ("ROWREF", "DOCREF", "VECTORREF"), ("small", "large")))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("legacy", type=Path)
     parser.add_argument("current", type=Path)
     parser.add_argument("output", type=Path, help="raw JSON Lines measurements")
     parser.add_argument("--candidate", type=Path, help="also test a new reader on the current compact files")
+    parser.add_argument("--case", choices=["-".join(case[1:]) for case in cases],
+                        help="limit runs to one fixture")
+    parser.add_argument("--cycles", type=int, default=1, help="complete six-order repetitions")
     args = parser.parse_args()
+    if args.cycles < 1:
+        parser.error("--cycles must be positive")
     builds = {"legacy": args.legacy.resolve(), "current": args.current.resolve()}
-    cases = list(itertools.product(("bounded",), ("ROWREF", "DOCREF", "VECTORREF"), ("small", "large")))
+    if args.case:
+        cases = [case for case in cases if "-".join(case[1:]) == args.case]
     arms = [("legacy", "legacy"), ("current", "legacy"), ("current", "current")]
     if args.candidate:
         builds["candidate"] = args.candidate.resolve()
@@ -41,7 +48,10 @@ def main():
                 seed = root / writer / "-".join(case)
                 seed.mkdir(parents=True)
                 run(builds[writer], "prepare", case, seed)
-        for trial, order in enumerate(itertools.permutations(arms), start=1):
+        orders = list(itertools.permutations(arms))
+        rounds = len(orders) * args.cycles
+        for trial in range(1, rounds + 1):
+            order = orders[(trial - 1) % len(orders)]
             random.Random(trial).shuffle(cases)
             for case in cases:
                 for reader, writer in order:
@@ -58,7 +68,7 @@ def main():
                         record = dict(trial=trial, kind=case[1], ids=case[2], reader=reader,
                                       writer=writer, dictionary_leaves=leaves, files=sizes, **result)
                         print(json.dumps(record, separators=(",", ":")), file=out, flush=True)
-            print(f"Finished round {trial}/6", flush=True)
+            print(f"Finished round {trial}/{rounds}", flush=True)
 
 
 if __name__ == "__main__":
