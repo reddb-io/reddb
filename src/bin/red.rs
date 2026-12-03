@@ -29,6 +29,9 @@ use reddb_client::http::{HttpClient, HttpOptions};
 use reddb_client::{format_query_result, JsonValue, QueryResult, RowFormat};
 use reddb_types::encoding::json_escape;
 
+#[path = "vcs_impact/mod.rs"]
+mod vcs_impact;
+
 // ---------------------------------------------------------------------------
 // JSON output helpers
 // ---------------------------------------------------------------------------
@@ -54,10 +57,18 @@ fn json_ok(command: &str, data: &str) {
 /// in-memory runtime so one-shot commands like `red query "SELECT 1"`
 /// still work for smoke tests.
 fn open_local_runtime(flags: &HashMap<String, FlagValue>) -> Result<reddb::RedDBRuntime, String> {
+    open_local_runtime_with_read_only(flags, false)
+}
+
+fn open_local_runtime_with_read_only(
+    flags: &HashMap<String, FlagValue>,
+    read_only: bool,
+) -> Result<reddb::RedDBRuntime, String> {
     match flag_string(flags, "path") {
         Some(path) if !path.is_empty() => {
             let storage_profile = resolve_storage_profile(flags, "local")?;
             let options = reddb::api::RedDBOptions::persistent(&path)
+                .with_read_only(read_only)
                 .with_bounded_disk_residency(flag_bool(flags, "bounded-disk-residency"))
                 .with_storage_profile(storage_profile)
                 .map_err(|e| format!("storage profile: {e}"))?;
@@ -4171,6 +4182,20 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let json_mode = wants_json(flags);
     let subcommand = remaining.first().map(|s| s.as_str()).unwrap_or("help");
     let args: Vec<&str> = remaining.iter().skip(1).map(|s| s.as_str()).collect();
+    if subcommand == "impact" {
+        match vcs_impact::run(flags, &args) {
+            Ok(text) if json_mode => json_ok("vcs.impact", &text),
+            Ok(text) => print!("{text}"),
+            Err(error) => {
+                if json_mode {
+                    json_error("vcs.impact", &error);
+                }
+                eprintln!("vcs impact error: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     let rt = match open_local_runtime(flags) {
         Ok(rt) => rt,
@@ -4606,7 +4631,7 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
         }
         _ => Err(format!(
             "Unknown vcs subcommand `{subcommand}`\n\n\
-             Usage: red vcs <commit|branch|branches|tag|tags|checkout|merge|reset|log|status|lca|resolve|versioned> [args] [flags]\n"
+             Usage: red vcs <commit|branch|branches|tag|tags|checkout|merge|reset|log|status|lca|resolve|versioned|impact> [args] [flags]\n"
         )),
     };
 
