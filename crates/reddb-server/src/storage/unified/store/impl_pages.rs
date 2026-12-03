@@ -903,24 +903,25 @@ impl UnifiedStore {
                 })
             };
             let xid_high_water_mark =
-                self.base_xid_high_water_mark(&collections, reserved).map(|mut high| {
-                    // Ordinary metadata flushes retain the old immutable-base
-                    // bound; WAL overlays are observed at boot. Only replacement
-                    // data roots require a borrowed visit over resident headers.
-                    // The publication fence excludes concurrent header mutations.
-                    if publishes_rows {
-                        for manager in collections.values() {
-                            manager.for_each_entity(|entity| {
-                                high = high.max(entity.max_transaction_id());
-                                true
-                            });
+                self.base_xid_high_water_mark(&collections, reserved)
+                    .map(|mut high| {
+                        // Ordinary metadata flushes retain the old immutable-base
+                        // bound; WAL overlays are observed at boot. Only replacement
+                        // data roots require a borrowed visit over resident headers.
+                        // The publication fence excludes concurrent header mutations.
+                        if publishes_rows {
+                            for manager in collections.values() {
+                                manager.for_each_entity(|entity| {
+                                    high = high.max(entity.max_transaction_id());
+                                    true
+                                });
+                            }
                         }
-                    }
-                    if let Some(snapshots) = self.snapshot_manager.get() {
-                        high = high.max(snapshots.peek_next_xid().saturating_sub(1));
-                    }
-                    high
-                });
+                        if let Some(snapshots) = self.snapshot_manager.get() {
+                            high = high.max(snapshots.peek_next_xid().saturating_sub(1));
+                        }
+                        high
+                    });
             for (name, manager) in collections.iter() {
                 let tree = live.get(name);
                 let (entity_next, row_id_next) = manager.identity_counters();
@@ -1840,8 +1841,12 @@ impl UnifiedStore {
             }
             let tree = match reusable {
                 Some(tree) => tree,
-                None => {
-                    self.checkpoint_tree(pager, manager, indices.get(name), None, |entity, metadata| {
+                None => self.checkpoint_tree(
+                    pager,
+                    manager,
+                    indices.get(name),
+                    None,
+                    |entity, metadata| {
                         #[cfg(test)]
                         REPLAY_SERIALIZED_ROWS.with(|count| count.set(count.get() + 1));
                         Some(Self::serialize_entity_record(
@@ -1849,8 +1854,8 @@ impl UnifiedStore {
                             metadata.as_ref(),
                             self.format_version(),
                         ))
-                    })?
-                }
+                    },
+                )?,
             };
             if indices
                 .get(name)
@@ -3271,8 +3276,7 @@ impl UnifiedStore {
                 .is_some_and(|published| !Arc::ptr_eq(published, &btree));
             if let Some(reservation) = copy_reservation {
                 reservations.insert(name.clone(), reservation);
-            } else if let (Some(wait), true, true) =
-                (backing_wait, manager.has_backing(), replaced)
+            } else if let (Some(wait), true, true) = (backing_wait, manager.has_backing(), replaced)
             {
                 match manager.reserve_backing(wait) {
                     Some(reservation) => {
