@@ -154,9 +154,7 @@ impl RedDBRuntime {
                 let entities = publication.apply()?;
                 // Never dirty tree pages before this batch has durable WAL.
                 // Checkpoint and WAL replay merge the resident replacements.
-                store
-                    .persist_entities_to_pager_wal_only(collection, &entities)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                self.persist_delete_postimages(collection, &entities)?;
                 Ok(entities)
             })();
             let entities = match persistence {
