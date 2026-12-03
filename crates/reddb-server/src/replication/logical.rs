@@ -12,6 +12,93 @@ use crate::replication::cdc::{
 use crate::replication::fence::{FenceVerdict, MemoryTermStore, TermFence};
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
 
+pub(crate) fn apply_create_kv(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
+    let invalid = || RedDBError::InvalidOperation("invalid replicated CREATE KV contract".into());
+    if db.options().read_only
+        || record.collection.is_empty()
+        || crate::runtime::is_system_schema_name(&record.collection)
+    {
+        return Err(invalid());
+    }
+    let bytes = record.entity_bytes.as_deref().ok_or_else(invalid)?;
+    let mut contracts =
+        crate::physical::deserialize_collection_contracts(bytes).map_err(|_| invalid())?;
+    let contract = contracts.pop().ok_or_else(invalid)?;
+    if !contracts.is_empty()
+        || contract.name != record.collection
+        || contract.declared_model != crate::catalog::CollectionModel::Kv
+    {
+        return Err(invalid());
+    }
+    let tenant = record
+        .metadata
+        .as_ref()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
+    let store = db.store();
+    let _publication = store.vault_publication_lock.lock();
+    let name = &record.collection;
+    if !kv_catalog_already_installed(db, &contract, tenant)? {
+        // Install ownership and the model before exposing the collection.
+        // After a crash, either metadata write may already be durable.
+        if let Some(tenant) = tenant {
+            store
+                .try_set_config_tree(
+                    &format!("collection_tenants.{name}"),
+                    &crate::serde_json::Value::String(tenant.into()),
+                )
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
+        db.save_collection_contract(contract)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        store
+            .create_collection(name)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    }
+    db.persist_metadata()
+        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    if let Some(runtime) = db
+        .runtime
+        .get()
+        .and_then(crate::runtime::WeakRuntime::upgrade)
+    {
+        runtime.invalidate_result_cache_process_only();
+    }
+    Ok(())
+}
+
+/// Under the storage publication fence, distinguish an idempotent delivery
+/// from a conflicting name or owner. Check on the primary before outbox admission.
+pub(crate) fn kv_catalog_already_installed(
+    db: &RedDB,
+    contract: &crate::physical::CollectionContract,
+    tenant: Option<&str>,
+) -> RedDBResult<bool> {
+    use reddb_engine::catalog::codec::collection_contract_to_json;
+    let name = &contract.name;
+    let exists = db.store().get_collection(name).is_some();
+    let saved = db.collection_contract(name);
+    let owner = db
+        .store()
+        .try_get_config(&format!("collection_tenants.{name}"))
+        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    if saved.as_ref().is_some_and(|saved| {
+        collection_contract_to_json(saved) != collection_contract_to_json(contract)
+    }) || (exists && saved.is_none())
+        || ((exists || owner.is_some()) && owner != tenant.map(reddb_types::Value::text))
+    {
+        return Err(RedDBError::InvalidOperation(format!(
+            "replicated CREATE KV conflicts with {name}"
+        )));
+    }
+    Ok(exists)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyMode {
     Replica,
@@ -559,6 +646,11 @@ impl LogicalChangeApplier {
         if record.operation == ChangeOperation::Transaction {
             return Self::apply_transaction(db, record, mode, metrics);
         }
+        if record.operation == ChangeOperation::CreateKv {
+            return Err(RedDBError::InvalidOperation(
+                "CREATE KV requires a transaction envelope".into(),
+            ));
+        }
         Self::apply_member(db, record, metrics, None)
     }
 
@@ -589,7 +681,9 @@ impl LogicalChangeApplier {
                 .map(|recs| recs.iter().map(|r| r.len() as u64).sum())
                 .unwrap_or(0),
             ChangeOperation::Delete => 0,
-            ChangeOperation::Transaction => unreachable!("transaction members are validated"),
+            ChangeOperation::CreateKv | ChangeOperation::Transaction => {
+                unreachable!("transaction members are validated")
+            }
         };
         let store = db.store();
         let runtime = db
@@ -875,7 +969,9 @@ impl LogicalChangeApplier {
                 // batch and metadata have become durable.
                 replayed_xid = entity.max_transaction_id();
             }
-            ChangeOperation::Transaction => unreachable!("transaction members are validated"),
+            ChangeOperation::CreateKv | ChangeOperation::Transaction => {
+                unreachable!("transaction members are validated")
+            }
         }
         if let Some(capture) = capture {
             store
@@ -906,7 +1002,7 @@ impl LogicalChangeApplier {
                         .filter(|entity| entity.xmax == 0)
                         .collect(),
                     ChangeOperation::Delete => Vec::new(),
-                    ChangeOperation::Transaction => {
+                    ChangeOperation::CreateKv | ChangeOperation::Transaction => {
                         unreachable!("transaction members are validated")
                     }
                 };
@@ -965,6 +1061,22 @@ impl LogicalChangeApplier {
             .map(|bytes| ChangeRecord::decode(bytes))
             .collect::<Result<Vec<_>, _>>()
             .map_err(RedDBError::Internal)?;
+        if let [member] = members.as_slice() {
+            if member.operation == ChangeOperation::CreateKv {
+                apply_create_kv(db, member)?;
+                metrics.bytes_applied_total.fetch_add(
+                    member
+                        .entity_bytes
+                        .as_ref()
+                        .map_or(0, |bytes| bytes.len() as u64),
+                    Ordering::Relaxed,
+                );
+                metrics
+                    .records_applied_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
         let store = db.store();
         // Reject malformed or recursive envelopes before mutating any member.
         for member in &members {

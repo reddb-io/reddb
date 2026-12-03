@@ -172,6 +172,9 @@ impl AutocommitPool {
 
 #[derive(Default)]
 struct ManagerState {
+    /// An xmax can name only one writer. Each competing writer still hides
+    /// the physical predecessor from its own reads until its xid finishes.
+    contested_predecessors: HashMap<Xid, HashSet<(EntityId, Option<u64>)>>,
     /// xids that have started but not yet committed/rolled back.
     active: HashSet<Xid>,
     /// Active autocommit updates whose publication is fenced by the durable
@@ -531,6 +534,7 @@ impl SnapshotManager {
     /// future snapshots; earlier snapshots keep their own view.
     pub fn commit(&self, xid: Xid) {
         let mut state = self.state.write();
+        state.contested_predecessors.remove(&xid);
         let was_active = state.active.remove(&xid);
         state.cache_coherent_updates.remove(&xid);
         state.snapshot_horizons.remove(&xid);
@@ -597,6 +601,7 @@ impl SnapshotManager {
     /// before honouring a row's `xmin`.
     pub fn rollback(&self, xid: Xid) {
         let mut state = self.state.write();
+        state.contested_predecessors.remove(&xid);
         state.snapshot_horizons.remove(&xid);
         let was_active = state.active.remove(&xid);
         state.cache_coherent_updates.remove(&xid);
@@ -761,6 +766,34 @@ impl SnapshotManager {
     /// Is this xid still active?
     pub fn is_active(&self, xid: Xid) -> bool {
         self.state.read().active.contains(&xid)
+    }
+
+    pub fn record_contested_predecessor(&self, row: EntityId, epoch: Option<u64>, writer: Xid) {
+        let mut state = self.state.write();
+        if state.active.contains(&writer) {
+            state
+                .contested_predecessors
+                .entry(writer)
+                .or_default()
+                .insert((row, epoch));
+        }
+    }
+
+    pub(super) fn hides_contested_predecessor(
+        &self,
+        row: EntityId,
+        epoch: Option<u64>,
+        own: &HashSet<Xid>,
+    ) -> bool {
+        if own.is_empty() {
+            return false;
+        }
+        let state = self.state.read();
+        own.iter().any(|xid| {
+            state.contested_predecessors.get(xid).is_some_and(|rows| {
+                rows.contains(&(row, None)) || (epoch.is_some() && rows.contains(&(row, epoch)))
+            })
+        })
     }
 
     /// Unique-key admission uses current transaction outcomes, not the

@@ -179,7 +179,7 @@ fn connection_limit_blocks_login_past_quota() {
     );
 
     // Revoking the owning session releases the slot.
-    store.revoke_session(&first.token);
+    store.revoke_session(&first.token).unwrap();
     let _second = store
         .authenticate_with_attrs(None, "alice", "secret")
         .expect("second login should succeed after slot frees");
@@ -259,7 +259,7 @@ fn wire_lease_is_not_released_by_session_revocation_or_purge() {
     let (session, lease) = store
         .authenticate_connection(None, "alice", "secret")
         .expect("first wire connection");
-    store.revoke_session(&session.token);
+    store.revoke_session(&session.token).unwrap();
     store.purge_expired_sessions();
     assert!(store
         .authenticate_connection(None, "alice", "secret")

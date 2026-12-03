@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.48.1
+
+### Patch Changes
+
+- [#3133](https://github.com/reddb-io/reddb/pull/3133) [`2c9e649`](https://github.com/reddb-io/reddb/commit/2c9e649f8f98186e74af14e0773154ae8fed857e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Prevent concurrent writers from acknowledging divergent versions of a table row. Explicit commits validate through publication, and an autocommit UPDATE or DELETE reports a serialization conflict if another writer already owns the row version.
+
+  Keep superseded row versions hidden from fresh readers while a stale transaction stages an UPDATE or DELETE.
+
+## 1.48.0
+
+### Minor Changes
+
+- [#3101](https://github.com/reddb-io/reddb/pull/3101) [`24ec4af`](https://github.com/reddb-io/reddb/commit/24ec4af53b51b3230316442b8cec00c850031e43) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Serve opt-in collection resources at `/rest/v1` under the caller’s native session, collection policies and tenant. Read-only credentials can list and traverse published resources.
+
+  Add opt-in caching of authorized table reads and publish tenant-scoped Blob Cache namespaces as keyed REST resources.
+
+  Allow public lead submissions when an administrator publishes the collection and grants the visitor an INSERT policy. RedDB derives the tenant from the open form and returns the same empty receipt for new and repeated submissions.
+
+  Administrators can publish tables and manage visitor access with `red rest`. Table reads support cursor pagination and related resources through `include`. Publications also support document relationships, bounded time-series reads, keyed KV reads and tenant-scoped queue deliveries. Per-database configuration controls activation, page sizes, rate limits and read caching.
+
+  Persist row policies and browser sessions across cold starts. Revoking an active login also denies its next query on an open RedWire connection in another worker. Other logins by the same user keep their own sessions.
+
+  When upgrading from a release with memory-only SQL policy definitions, reapply the application's policy migration before publishing its collections. Sessions issued by a memory-only server require a fresh login.
+
+## 1.47.0
+
+### Minor Changes
+
+- [#3130](https://github.com/reddb-io/reddb/pull/3130) [`d08c0f5`](https://github.com/reddb-io/reddb/commit/d08c0f532998fede49fbc007ea49619d41301994) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Verify that native ASK tools, catalog counts, citations and conversation follow-ups respect the caller's tenant, collection and column permissions, and row-level policies across HTTP and RedWire.
+
+### Patch Changes
+
+- [#3125](https://github.com/reddb-io/reddb/pull/3125) [`a2edc52`](https://github.com/reddb-io/reddb/commit/a2edc52c67abe95372946ab18c33e6f037fdee35) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep WAL pulls available while synchronous writes wait for a replica ACK, including on two-vCPU deployments.
+
+- [#3119](https://github.com/reddb-io/reddb/pull/3119) [`4aa5839`](https://github.com/reddb-io/reddb/commit/4aa5839033248a5400038afc34b86f8120cf9aed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate CREATE KV and its native collection contract to connected replicas before acknowledging dependent increments.
+
 ## 1.46.4
 
 ### Patch Changes

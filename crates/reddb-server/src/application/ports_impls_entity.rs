@@ -1174,6 +1174,10 @@ impl RedDBRuntime {
         let id = entity.id;
         let epoch = self.vcs_writer_epoch(&collection)?;
         let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+        let current_xid = self.current_xid();
+        if current_xid.is_none() {
+            self.check_autocommit_predecessor(&collection, entity.logical_id(), previous_xmax)?;
+        }
         let db = self.db();
         let store = db.store();
         let Some(_) = store.get_collection(&collection) else {
@@ -1346,7 +1350,6 @@ impl RedDBRuntime {
             .unwrap_or_default()
             .as_secs();
 
-        let current_xid = self.current_xid();
         let autocommit_update = current_xid.is_none().then(|| {
             crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
         });
@@ -1379,6 +1382,27 @@ impl RedDBRuntime {
             replaced_entity_previous_xmax: previous_xmax,
             pre_mutation_fields,
         })
+    }
+
+    /// The caller holds store publication until every checked version has been installed.
+    pub(crate) fn check_autocommit_update_predecessors(
+        &self,
+        manager: &crate::storage::SegmentManager,
+        epoch: Option<u64>,
+        applied: &[AppliedEntityMutation],
+    ) -> RedDBResult<()> {
+        for item in applied
+            .iter()
+            .filter(|item| item.autocommit_update.is_some())
+        {
+            let previous = item.replaced_entity.as_ref().expect("versioned update");
+            let current = manager
+                .try_get(previous.id, usize::MAX)?
+                .ok_or_else(|| crate::RedDBError::NotFound(previous.id.to_string()))?;
+            let xmax = epoch.map_or(current.xmax, |epoch| current.branch_xmax(epoch));
+            self.check_autocommit_predecessor(&item.collection, current.logical_id(), xmax)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn persist_applied_entity_mutations(
@@ -1414,17 +1438,32 @@ impl RedDBRuntime {
             ));
         }
         let mut ordinary = Vec::with_capacity(applied.len());
+        // Check the whole chunk before installing its first version. An explicit
+        // writer may have claimed a preimage after the UPDATE selected its targets.
+        self.check_autocommit_update_predecessors(&manager, epoch, applied)?;
         for item in applied {
             if let Some(old_version) = item.replaced_entity.as_ref() {
-                let old_version = if let Some(epoch) = epoch {
-                    let mut current = manager
-                        .try_get(old_version.id, usize::MAX)?
-                        .ok_or_else(|| crate::RedDBError::NotFound(old_version.id.to_string()))?;
-                    current.set_branch_xmax(epoch, item.entity.xmin);
-                    current
-                } else {
-                    old_version.clone()
-                };
+                let mut old_version = manager
+                    .try_get(old_version.id, usize::MAX)?
+                    .ok_or_else(|| crate::RedDBError::NotFound(old_version.id.to_string()))?;
+                let previous_xmax =
+                    epoch.map_or(old_version.xmax, |epoch| old_version.branch_xmax(epoch));
+                // A stale transaction can stage its replacement for conflict detection,
+                // but changing a committed xmax would expose history to fresh readers.
+                if previous_xmax != 0 && previous_xmax != item.entity.xmin {
+                    self.snapshot_manager().record_contested_predecessor(
+                        old_version.id,
+                        epoch,
+                        previous_xmax,
+                    );
+                }
+                if !self.xid_is_committed(previous_xmax) {
+                    if let Some(epoch) = epoch {
+                        old_version.set_branch_xmax(epoch, item.entity.xmin);
+                    } else {
+                        old_version.set_xmax(item.entity.xmin);
+                    }
+                }
                 if item.autocommit_update.is_some()
                     && crate::storage::UnifiedStore::deferred_store_wal_capture_active()
                     && !crate::runtime::mvcc_lifecycle::autocommit_update_capture_available()
@@ -1468,13 +1507,20 @@ impl RedDBRuntime {
                     crate::runtime::mvcc_lifecycle::publish_autocommit_update(self, item, update);
                 }
                 if self.current_xid().is_some() {
+                    if previous_xmax != 0 && previous_xmax != item.entity.xmin {
+                        self.snapshot_manager().record_contested_predecessor(
+                            old_version.id,
+                            epoch,
+                            item.entity.xmin,
+                        );
+                    }
                     self.record_pending_versioned_update(
                         crate::runtime::impl_core::current_connection_id(),
                         collection,
                         old_version.id,
                         item.entity.id,
                         item.entity.xmin,
-                        item.replaced_entity_previous_xmax,
+                        previous_xmax,
                     );
                 }
             } else {

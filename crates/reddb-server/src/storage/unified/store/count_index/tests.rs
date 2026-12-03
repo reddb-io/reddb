@@ -804,6 +804,20 @@ fn paged_count_snapshot_active_aborted_and_own_versions_match_scan() {
     let mut own = reader.clone();
     own.own_xids.insert(active);
     compare(&store, Some(&own), 5);
+    let contender = transactions.begin();
+    let mut contested = reader.clone();
+    contested.own_xids.insert(contender);
+    transactions.record_contested_predecessor(EntityId::new(8), None, contender);
+    compare(&store, Some(&contested), 5);
+    let manager = store.get_collection("rows").expect("rows");
+    let ninth = manager
+        .try_get(EntityId::new(9), usize::MAX)
+        .expect("read ninth")
+        .expect("ninth");
+    manager.update(ninth).expect("shadow the ninth disk row");
+    transactions.record_contested_predecessor(EntityId::new(9), None, contender);
+    compare(&store, Some(&contested), 4);
+    transactions.rollback(contender);
     transactions.rollback(active);
     compare(&store, Some(&own), 6);
     compare(&store, Some(&reader), 6);

@@ -471,7 +471,7 @@ impl UnifiedStore {
                         || entity.logical_id() != update.previous.logical_id()
                 }) {
                     return Err(StoreError::Io(std::io::Error::other(
-                        "row changed before grouped update publication",
+                        "serialization conflict: row changed before grouped update publication",
                     )));
                 }
                 let metadata = self.try_get_metadata(collection, id, usize::MAX)?;

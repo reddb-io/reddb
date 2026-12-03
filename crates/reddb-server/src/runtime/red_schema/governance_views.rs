@@ -530,7 +530,7 @@ pub(super) fn iam_statement_collections(statement: &Statement) -> Vec<String> {
     out
 }
 
-pub(super) fn render_filter_for_catalog(filter: &Filter) -> String {
+pub(crate) fn render_filter_for_catalog(filter: &Filter) -> String {
     match filter {
         Filter::Compare { field, op, value } => {
             format!(

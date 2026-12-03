@@ -435,7 +435,8 @@ impl RedDBRuntime {
             if matches!(
                 query_result.statement_type,
                 "insert" | "update" | "delete" | "commit"
-            ) {
+            ) || (query_result.statement_type == "create" && commit_lsn.is_some())
+            {
                 let lsn = if self.inner.db.replication.is_some() {
                     commit_lsn
                 } else if self.current_xid().is_none() {
@@ -966,26 +967,28 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 };
-                Ok(RuntimeQueryResult {
-                    query: query.to_string(),
-                    mode,
-                    statement,
-                    engine: "runtime-table",
-                    // #885: lend the frame-owned row-buffer arena to the
-                    // streaming path so chunk buffers are reused across
-                    // this statement's chunk-fetches instead of allocated
-                    // fresh per chunk. This is the table-query dispatch
-                    // that receives a frame-owned arena; the prepared and
-                    // subquery dispatch paths keep `None` for the arena.
-                    result: self.execute_table_with_having_exists(
-                        table_with_rls,
-                        &frame,
-                        Some(frame.row_arena()),
-                    )?,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
+                super::rest_read_cache::authorized(self, table_with_rls, query, |table_with_rls| {
+                    Ok(RuntimeQueryResult {
+                        query: query.to_string(),
+                        mode,
+                        statement,
+                        engine: "runtime-table",
+                        // #885: lend the frame-owned row-buffer arena to the
+                        // streaming path so chunk buffers are reused across
+                        // this statement's chunk-fetches instead of allocated
+                        // fresh per chunk. This is the table-query dispatch
+                        // that receives a frame-owned arena; the prepared and
+                        // subquery dispatch paths keep `None` for the arena.
+                        result: self.execute_table_with_having_exists(
+                            table_with_rls,
+                            &frame,
+                            Some(frame.row_arena()),
+                        )?,
+                        affected_rows: 0,
+                        statement_type: "select",
+                        bookmark: None,
+                        notice: None,
+                    })
                 })
             }
             QueryExpr::Join(join) => {
@@ -1542,12 +1545,17 @@ impl RedDBRuntime {
                             for sub in &ctx.released_sub_xids {
                                 own_xids.insert(*sub);
                             }
+                            // Autocommit publishes under this same fence. Keep it from
+                            // conflict validation through WAL append and xid visibility.
+                            // Undo takes index topology first and must run outside it.
+                            let publication = store.vault_publication_lock.lock();
                             if let Err(err) = self.check_table_row_write_conflicts(
                                 conn_id,
                                 &ctx.snapshot,
                                 &own_xids,
                                 ctx.isolation,
                             ) {
+                                drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
                                 self.discard_pending_kv_watch_events(conn_id);
@@ -1562,6 +1570,7 @@ impl RedDBRuntime {
                                 &ctx.snapshot,
                                 &own_xids,
                             ) {
+                                drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
                                 self.discard_pending_queue_dedup(conn_id);
@@ -1573,6 +1582,7 @@ impl RedDBRuntime {
                                 return Err(err);
                             }
                             if let Err(err) = self.prepare_pending_vault_writes(conn_id, ctx) {
+                                drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
                                 self.discard_pending_queue_dedup(conn_id);
@@ -1583,11 +1593,6 @@ impl RedDBRuntime {
                                 undo?;
                                 return Err(err);
                             }
-                            // Validate before taking the publication fence:
-                            // conflict rollback can acquire index topology.
-                            // Retain the fence through WAL and visibility so a
-                            // checkpoint cannot discard a durable commit's WAL.
-                            let publication = store.vault_publication_lock.lock();
                             self.restore_pending_write_stamps(conn_id);
                             if let Err(err) = self.flush_pending_store_wal_actions(conn_id) {
                                 drop(publication);
@@ -2081,18 +2086,13 @@ impl RedDBRuntime {
                     }
                 }
             }
-            // Row Level Security (Phase 2.5 PG parity).
-            //
-            // Policies live in an in-memory registry keyed by (table, name).
-            // Enforcement (AND-ing the policy's USING clause into every
-            // query's WHERE for the table) arrives in Phase 2.5.2 via the
-            // filter compiler; this dispatch only manages the catalog.
+            // Row-level security DDL publishes the durable definition before
+            // replacing or removing the runtime predicate.
             QueryExpr::CreatePolicy(ref q) => {
-                let key = (q.table.clone(), q.name.clone());
-                self.inner
-                    .rls_policies
-                    .write()
-                    .insert(key, Arc::new(q.clone()));
+                if q.name.eq_ignore_ascii_case("__tenant_iso") {
+                    return Err(RedDBError::Query("reserved tenant policy name".into()));
+                }
+                self.store_rls_policy(q)?;
                 self.invalidate_plan_cache();
                 self.invalidate_result_cache();
                 // Issue #120 — surface policy names in the
@@ -2111,12 +2111,10 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropPolicy(ref q) => {
-                let removed = self
-                    .inner
-                    .rls_policies
-                    .write()
-                    .remove(&(q.table.clone(), q.name.clone()))
-                    .is_some();
+                if q.name.eq_ignore_ascii_case("__tenant_iso") {
+                    return Err(RedDBError::Query("reserved tenant policy name".into()));
+                }
+                let removed = self.remove_rls_policy(&q.table, &q.name)?;
                 if !removed && !q.if_exists {
                     return Err(RedDBError::Internal(format!(
                         "policy {} on {} does not exist",
@@ -3165,17 +3163,28 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 };
-                Ok(RuntimeQueryResult {
-                    query: query_str.to_string(),
-                    mode,
-                    statement,
-                    engine: "runtime-table",
-                    result: self.execute_table_with_having_exists(table_with_rls, &scope, None)?,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                super::rest_read_cache::authorized(
+                    self,
+                    table_with_rls,
+                    query_str,
+                    |table_with_rls| {
+                        Ok(RuntimeQueryResult {
+                            query: query_str.to_string(),
+                            mode,
+                            statement,
+                            engine: "runtime-table",
+                            result: self.execute_table_with_having_exists(
+                                table_with_rls,
+                                &scope,
+                                None,
+                            )?,
+                            affected_rows: 0,
+                            statement_type: "select",
+                            bookmark: None,
+                            notice: None,
+                        })
+                    },
+                )
             }
             QueryExpr::Join(join) => {
                 let scope = self.ai_scope();
@@ -3320,6 +3329,7 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>()
         };
         let mut reverted = 0usize;
+        let store = self.db().store();
         for candidate in candidates {
             let (collection, old_id, new_id, xid, previous_xmax) = &candidate;
             let topology_lock = self.index_store_ref().collection_topology_lock(collection);
@@ -3329,6 +3339,9 @@ impl RedDBRuntime {
                 super::index_store::MutationTestPhase::BeforeUndoTopology,
             );
             let topology_guard = topology_lock.read();
+            // Commit takes publication before reading this journal. Keep that
+            // order while revalidating and undoing a savepoint entry, too.
+            let _publication = store.vault_publication_lock.lock();
             let mut guard = self.inner.pending_versioned_updates.write();
             let Some(pending) = guard.get_mut(&conn_id) else {
                 continue;

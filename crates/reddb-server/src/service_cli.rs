@@ -1975,6 +1975,11 @@ fn build_runtime_with_bootstrap(
     // Native wire listeners obtain their authentication authority from the
     // runtime, including deployments without an HTTP or gRPC server object.
     runtime.set_auth_store(Arc::clone(&auth_store));
+    if let Some(secret) = crate::utils::env_with_file_fallback("REDDB_BROWSER_TOKEN_SECRET") {
+        use crate::auth::browser_token::{BrowserTokenAuthority, BrowserTokenConfig};
+        let authority = BrowserTokenAuthority::new(BrowserTokenConfig::new(secret.into_bytes()))?;
+        runtime.set_browser_token_authority(Some(Arc::new(authority)));
+    }
     Ok((runtime, auth_store, telemetry_guard))
 }
 

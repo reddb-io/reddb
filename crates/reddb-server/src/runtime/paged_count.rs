@@ -143,6 +143,46 @@ mod tests {
     }
 
     #[test]
+    fn paged_count_matches_rows_after_contested_delete_and_savepoint_rollback() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let (_directory, runtime, _options) = fixture();
+        let store = runtime.db().store();
+        assert_eq!(
+            store.try_count_from_index("count_rows", None).unwrap(),
+            Some(12)
+        );
+        set_current_connection_id(875_200);
+        runtime.execute_query("BEGIN").unwrap();
+        set_current_connection_id(875_201);
+        runtime
+            .execute_query("UPDATE count_rows SET payload = 'committed' WHERE id = 1")
+            .unwrap();
+        set_current_connection_id(875_200);
+        for sql in [
+            "SAVEPOINT outer_delete",
+            "SAVEPOINT inner_delete",
+            "DELETE FROM count_rows WHERE id = 1",
+            "RELEASE SAVEPOINT inner_delete",
+        ] {
+            runtime.execute_query(sql).unwrap();
+        }
+        for (session, expected) in [(875_200, 11), (875_201, 12)] {
+            set_current_connection_id(session);
+            assert_eq!(count(&runtime), expected);
+            let scan = runtime.execute_query("SELECT id FROM count_rows").unwrap();
+            assert_eq!(scan.result.records.len() as u64, expected);
+        }
+        set_current_connection_id(875_200);
+        runtime
+            .execute_query("ROLLBACK TO SAVEPOINT outer_delete")
+            .unwrap();
+        assert_eq!(count(&runtime), 12);
+        runtime.execute_query("COMMIT").unwrap();
+        clear_current_connection_id();
+        assert_eq!(count(&runtime), 12);
+    }
+
+    #[test]
     fn paged_count_reopen_reads_no_row_payloads() {
         let (_directory, runtime, options) = fixture();
         assert_eq!(count(&runtime), 12);

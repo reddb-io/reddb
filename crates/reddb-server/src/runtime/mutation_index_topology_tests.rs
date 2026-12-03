@@ -1490,6 +1490,15 @@ fn rollback_backfill_with_gc(savepoint: bool) {
 
 #[test]
 fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
+    assert_savepoint_journal_available(false);
+}
+
+#[test]
+fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_publication() {
+    assert_savepoint_journal_available(true);
+}
+
+fn assert_savepoint_journal_available(block_publication: bool) {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let id = seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
@@ -1501,13 +1510,28 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
     let topology_lock = runtime
         .index_store_ref()
         .collection_topology_lock(COLLECTION);
-    let topology_guard = topology_lock.write();
+    let store = runtime.db().store();
     let (completed_early, journal_available) = std::thread::scope(|scope| {
         let (started_send, started_receive) = mpsc::channel();
+        let (resume, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == COLLECTION && phase == MutationTestPhase::BeforeUndoTopology {
+                    started_send
+                        .send(())
+                        .expect("undo reached lock acquisition");
+                    waiting
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(TIMEOUT)
+                        .expect("lock probe ready");
+                }
+            })));
         let (done_send, done_receive) = mpsc::channel();
         let runtime = &runtime;
         let rollback = scope.spawn(move || {
-            started_send.send(()).expect("rollback started");
             let result = runtime.execute_query("ROLLBACK TO SAVEPOINT before_update");
             done_send.send(()).expect("rollback complete");
             result
@@ -1515,6 +1539,9 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
         started_receive
             .recv_timeout(TIMEOUT)
             .expect("rollback attempted");
+        let topology_guard = (!block_publication).then(|| topology_lock.write());
+        let publication_guard = block_publication.then(|| store.vault_publication_lock.lock());
+        resume.send(()).expect("resume undo");
         let completed_early = done_receive.recv_timeout(BLOCKING_PROBE).is_ok();
         let journal_available = runtime
             .inner
@@ -1523,6 +1550,7 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
             .is_some();
         // Release before asserting so a failing lock-order probe cannot hang the test.
         drop(topology_guard);
+        drop(publication_guard);
         rollback
             .join()
             .expect("rollback thread")
@@ -1531,11 +1559,11 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
     });
     assert!(
         !completed_early,
-        "savepoint undo must coordinate with topology"
+        "savepoint undo must wait for the held lock"
     );
     assert!(
         journal_available,
-        "savepoint undo must not hold the pending journal while waiting for topology"
+        "savepoint undo must leave the pending journal available"
     );
     assert!(runtime
         .index_store_ref()

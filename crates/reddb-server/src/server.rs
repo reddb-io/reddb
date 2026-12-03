@@ -158,6 +158,7 @@ pub mod ui_deeplink;
 
 pub(crate) mod handlers_query;
 mod handlers_replication;
+mod rest;
 mod handlers_topology;
 mod handlers_vector;
 pub mod header_escape_guard;
@@ -301,6 +302,8 @@ pub struct RedDBServer {
     /// `HttpConnectionLimiter` shares an `Arc` so every serve loop on
     /// the same `RedDBServer` shares one cap.
     http_limiter: HttpConnectionLimiter,
+    rest_publications: Arc<rest::Publications>,
+    rest_meter: Arc<std::sync::Mutex<Option<RedDBRuntime>>>,
     /// CPU-scaled execution slots for synchronous engine calls. The outer
     /// `http_limiter` bounds admitted requests; this gate keeps only a CPU-sized
     /// subset active and parks the remainder on a bounded async FIFO queue.
@@ -488,6 +491,8 @@ impl RedDBServer {
             replication: None,
             http_limiter: HttpConnectionLimiter::new(http_limits.max_handlers),
             execution_admission,
+            rest_meter: Arc::default(),
+            rest_publications: Arc::default(),
             health_limiter: HttpConnectionLimiter::new(HEALTH_HANDLER_CAP),
             handler_timeout: DEFAULT_HANDLER_TIMEOUT,
             handler_clock: Arc::new(SystemMonotonicClock::new()),

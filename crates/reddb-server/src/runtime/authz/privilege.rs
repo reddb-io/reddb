@@ -195,6 +195,14 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let collection =
             reddb_engine::storage::system_collection_names::canonical_or_self(collection);
+        if crate::runtime::execution_context::VisitorInsert::active()
+            && (action != reddb_rql::ast::PolicyAction::Insert
+                || !crate::runtime::execution_context::VisitorInsert::permits(collection))
+        {
+            return Err(RedDBError::Query(
+                "visitor operation denied by IAM policy".into(),
+            ));
+        }
         let Some((username, role)) = current_auth_identity() else {
             return Ok(());
         };
@@ -347,19 +355,26 @@ impl RedDBRuntime {
         // The bootstrap path itself goes through `execute_query` so this
         // is the only sensible default; once auth is wired, the gate
         // becomes active.
-        let auth_store = match self.inner.auth_store.read().clone() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-
+        let auth_store = self.inner.auth_store.read().clone();
+        let identity = current_auth_identity();
+        if crate::runtime::execution_context::VisitorInsert::active()
+            && (identity.is_none()
+                || !auth_store
+                    .as_ref()
+                    .is_some_and(|s| s.iam_authorization_enabled())
+                || !matches!(expr, QueryExpr::Insert(q)
+                    if crate::runtime::execution_context::VisitorInsert::permits(&q.table)
+                    && q.returning.is_none()))
+        {
+            return Err("visitor operation denied by IAM policy".into());
+        }
         // Resolve principal + role from the thread-local identity.
         // Anonymous (no identity) is allowed to read the bootstrap path
         // only when auth_store says so; we treat missing identity as
         // platform-admin-equivalent here so embedded test harnesses
         // continue to work without setting an identity.
-        let (username, role) = match current_auth_identity() {
-            Some(p) => p,
-            None => return Ok(()),
+        let (Some(auth_store), Some((username, role))) = (auth_store, identity) else {
+            return Ok(());
         };
         let tenant = current_tenant();
 
