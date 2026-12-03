@@ -485,7 +485,11 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
     }
     // Both replicas have acknowledged the old counter. This new collection
     // can only reach them through logical replay, including while empty.
-    query(ports[0], "CREATE KV late", "ack_n=2");
+    let created = query(ports[0], "CREATE KV late", "ack_n=2");
+    assert!(
+        created["bookmark"].is_string(),
+        "CREATE must acknowledge its own LSN"
+    );
     for port in [ports[0], ports[2], ports[4]] {
         let catalog = query(port, "SHOW COLLECTIONS WHERE name = 'late'", "local");
         assert_eq!(catalog["result"]["records"][0]["values"]["model"], "kv");

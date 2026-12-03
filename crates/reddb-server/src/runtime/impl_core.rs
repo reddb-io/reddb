@@ -435,7 +435,8 @@ impl RedDBRuntime {
             if matches!(
                 query_result.statement_type,
                 "insert" | "update" | "delete" | "commit"
-            ) {
+            ) || (query_result.statement_type == "create" && commit_lsn.is_some())
+            {
                 let lsn = if self.inner.db.replication.is_some() {
                     commit_lsn
                 } else if self.current_xid().is_none() {
