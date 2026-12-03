@@ -164,6 +164,31 @@ fn serializable_write_skew_aborts_one_commit() {
 }
 
 #[test]
+fn serializable_empty_integer_counts_still_track_conflicting_rows() {
+    let rt = rt();
+    set_current_connection_id(164_781);
+    exec(&rt, "CREATE TABLE claims (id INT PRIMARY KEY, claimed INT)");
+    exec(&rt, "INSERT INTO claims (id, claimed) VALUES (1,0),(2,0)");
+    for connection in [164_782, 164_783] {
+        set_current_connection_id(connection);
+        exec(&rt, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        assert_eq!(
+            int_cell(&rt, "SELECT COUNT(*) AS n FROM claims WHERE claimed=1", "n"),
+            0
+        );
+    }
+    set_current_connection_id(164_782);
+    exec(&rt, "UPDATE claims SET claimed=1 WHERE id=1");
+    set_current_connection_id(164_783);
+    exec(&rt, "UPDATE claims SET claimed=1 WHERE id=2");
+    set_current_connection_id(164_782);
+    exec(&rt, "COMMIT");
+    set_current_connection_id(164_783);
+    assert_serialization_conflict(&exec_err(&rt, "COMMIT"));
+    clear_current_connection_id();
+}
+
+#[test]
 fn serializable_three_transaction_dangerous_structure_aborts_pivot() {
     let rt = rt();
     set_current_connection_id(164_721);
