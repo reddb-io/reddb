@@ -17,7 +17,6 @@ name = "reddb_server"
 path = "src/lib.rs"
 
 [dependencies]
-tempfile = "3"
 reddb-engine = { workspace = true }
 # Neutral keystone: the logical type vocabulary (Value/DataType/...) re-homed
 # from storage::schema (#1061, ADR 0052). storage::schema keeps a re-export shim.
@@ -93,6 +92,7 @@ h3o = { version = "0.10", features = ["geo"] }
 geo = "0.33"
 regex = "1"
 fs2 = "0.4"
+tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
@@ -136,6 +136,7 @@ bytes = "1"
 strsim = "0.11"
 lru = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
+serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 # Insertion-order-preserving map used by the GROUP BY / parallel-aggregate
 # paths (#630) so partial group state never carries HashMap's
@@ -213,8 +214,6 @@ trybuild = "1"
 # OAuth-JWT end-to-end smoke uses `jsonwebtoken` to mint + decode RS256
 # tokens; it is now a normal dependency (see `[dependencies]`, used by
 # `auth::browser_token`) so it no longer needs a dev-dependency entry.
-# `serde_json` shapes the JWKS responses in tests.
-serde_json = "1"
 # Parser hardening harness (issue #87): property tests via proptest,
 # pinned error-message snapshots via insta. The `filters` feature
 # (issue #98) lets the shared secret redactor mask secret-shaped

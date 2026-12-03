@@ -24,21 +24,22 @@ ALTER TABLE collection_name DISABLE ROW LEVEL SECURITY;
 the matching entity kind — a `NODES` policy never filters a table
 SELECT on the same collection.
 
-Policies are inert until `ENABLE ROW LEVEL SECURITY` is run on the
-table. Once enabled, **every** matching action is filtered by every
-matching policy (OR-combined per action, AND-folded into the user's
-`WHERE`).
+Use `ENABLE ROW LEVEL SECURITY` to activate policies on a table.
+`TENANT BY` activates row-level security automatically.
 
 ## Gate model
 
 RedDB's RLS uses PG's permissive-default evaluation:
 
-- For a given `(table, role, action)`, collect every policy that
+- For a given `(table, role, action)`, collect every application policy that
   matches.
 - Combine predicates with `OR` — a row passes if **any** policy
   accepts it.
 - AND the combined predicate into the user's `WHERE` before execution.
-- Zero matching policies ⇒ zero rows visible (restrictive default).
+- For a table with declarative tenancy, also require the row's tenant to
+  match the session tenant.
+- With tenancy alone, the tenant check is sufficient. Once application
+  policies are required, zero matches for the action and role deny access.
 
 When RLS is disabled on a table, policies remain defined but are
 ignored.
@@ -169,8 +170,10 @@ never constant-folds them across rows.
 ## Relationship with declarative tenancy
 
 `CREATE TABLE ... TENANT BY (col)` installs a reserved policy named
-`__tenant_iso` automatically. You can add your own policies alongside
-it; RLS OR-combines them:
+`__tenant_iso` automatically. With tenancy alone, the tenant predicate
+limits reads and writes to the active tenant. Adding an application policy
+or explicitly enabling row-level security also requires a matching policy
+for the action and role. The tenant predicate is mandatory for every action.
 
 ```sql
 CREATE TABLE articles (...) TENANT BY (org);
@@ -180,25 +183,37 @@ CREATE POLICY public_reads
   ON articles
   FOR SELECT
   USING (visibility = 'public');
--- now a reader sees: own-tenant rows OR public rows
+-- Only public articles in the active tenant are visible. No writes are allowed.
 ```
+
+Dropping the last application policy keeps access closed, including after restart.
+When upgrading from a release with volatile policy definitions, reapply the
+original SQL once before accepting traffic. Older releases
+did not persist evidence that a tenant table had a custom policy unless RLS
+was also enabled explicitly. Review publications that previously used the
+automatic tenant policy to share rows across tenants.
 
 See [Multi-Tenancy](multi-tenancy.md) for the declarative form.
 
 ## Observability
 
 `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` persists the toggle to
-the `rls.enabled.{table}` key in `red.config` so it survives restart. Policy
-definitions live in memory for now — re-run `CREATE POLICY` on boot
-if you need them preserved.
+the `rls.enabled.{table}` key in `red.config`. On a persistent database,
+`CREATE POLICY` records the definition in the database and `DROP POLICY`
+records its removal. Run each as an autocommit statement.
+On open, RedDB validates and compiles the definitions
+before serving requests. An invalid stored definition stops the open.
+
+On a serverless deployment, policies travel with the database snapshot and WAL.
+A replacement worker recovers the policy version at the database's recovery
+point. [Serverless WAL archive and RPO](../deployment/serverless.md#wal-archive-and-rpo)
 
 ## Limitations
 
-- No `WITH CHECK` separate-from-`USING` clause yet. INSERT gating is
-  handled via auto-fill (for tenancy) or by policies whose `USING`
-  predicate evaluates in the insert path.
-- Policies are in-memory; persistence of `CREATE POLICY` definitions
-  across restart is on the roadmap.
+- SQL UPDATE checks its UPDATE policy against both the existing row and
+  the proposed row before publication. For a state transition such as
+  `ready` to `claimed`, authorize both states and select the source state
+  in the query. There is no separate `WITH CHECK` clause yet.
 - `BYPASSRLS` privilege for admin users is planned.
 
 ## See also

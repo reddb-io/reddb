@@ -34,7 +34,9 @@
 //! that is deliberately out of scope here.
 
 use super::*;
-use crate::auth::browser_token::{cookie_value, BrowserIdentity, BrowserTokenAuthority};
+use crate::auth::browser_token::{
+    cookie_value, BrowserIdentity, BrowserTokenAuthority, BrowserTokenError,
+};
 use crate::server::header_escape_guard::HeaderEscapeGuard;
 use std::sync::Arc;
 
@@ -107,6 +109,9 @@ impl RedDBServer {
         let session =
             match auth_store.authenticate_active(tenant_id.as_deref(), &username, &password) {
                 Ok(session) => session,
+                Err(crate::auth::AuthError::Internal(_)) => {
+                    return json_error(503, "credential service unavailable")
+                }
                 Err(err) => {
                     tracing::warn!(
                         target: "reddb::http_auth",
@@ -124,10 +129,23 @@ impl RedDBServer {
         };
         // The password session is only an admission proof for the browser
         // token pair; it is never returned to the client.
-        auth_store.revoke_session(&session.token);
-        let tokens = match authority.issue(&identity, now_unix_secs()) {
+        let now = now_unix_secs();
+        let issued = if auth_store.credential_registry.read().is_some() {
+            authority.exchange_session(&identity, now, &session.token)
+        } else {
+            if auth_store.revoke_session(&session.token).is_err() {
+                return json_error(503, "credential registry unavailable");
+            }
+            authority
+                .issue(&identity, now)
+                .map_err(|_| BrowserTokenError::Unavailable)
+        };
+        let tokens = match issued {
             Ok(t) => t,
-            Err(e) => return json_error(500, format!("failed to issue tokens: {e}")),
+            Err(BrowserTokenError::Unavailable) => {
+                return json_error(503, "credential registry unavailable")
+            }
+            Err(_) => return json_error(401, "session is no longer active"),
         };
 
         tracing::info!(
@@ -190,12 +208,13 @@ impl RedDBServer {
         let now = now_unix_secs();
         let identity = match authority.validate_refresh(refresh, now) {
             Ok(id) => id,
+            Err(BrowserTokenError::Unavailable) => {
+                return json_error(503, "credential registry unavailable")
+            }
             Err(err) => {
                 tracing::warn!(target: "reddb::http_auth", "browser refresh rejected: {err}");
-                // Clear the now-useless cookie so the browser stops
-                // replaying a token we will never accept.
-                let response = json_error(401, "invalid or expired refresh token");
-                return with_set_cookie(response, &authority.clear_cookie());
+                // A concurrent rotation may already have installed a newer cookie.
+                return json_error(401, "invalid or expired refresh token");
             }
         };
 
@@ -204,44 +223,36 @@ impl RedDBServer {
         // expired account cannot keep minting access tokens off an old
         // cookie; the role that goes into the new token comes from the
         // store, not from the token being replaced.
-        let identity = match self.runtime.auth_store() {
-            None => identity,
-            Some(auth_store) => {
-                let id =
-                    crate::auth::UserId::from_parts(identity.tenant.as_deref(), &identity.username);
-                match auth_store.active_user_role(&id) {
-                    Some(role) => BrowserIdentity { role, ..identity },
-                    None => {
-                        authority.revoke_refresh_token(refresh);
-                        tracing::warn!(
-                            target: "reddb::http_auth",
-                            principal = %id,
-                            "browser refresh refused: principal is no longer active"
-                        );
-                        let response = json_error(401, "invalid or expired refresh token");
-                        return with_set_cookie(response, &authority.clear_cookie());
-                    }
-                }
+        let Some(auth_store) = self.runtime.auth_store() else {
+            return json_error(503, "authentication is not configured");
+        };
+        let id = crate::auth::UserId::from_parts(identity.tenant.as_deref(), &identity.username);
+        let Some(role) = auth_store.active_user_role(&id) else {
+            if authority.revoke_refresh_token(refresh).is_err() {
+                return json_error(503, "credential registry unavailable");
             }
+            return with_set_cookie(
+                json_error(401, "invalid or expired refresh token"),
+                &authority.clear_cookie(),
+            );
         };
-
-        let access_token = match authority.issue_access(&identity, now) {
-            Ok(t) => t,
-            Err(e) => return json_error(500, format!("failed to issue access token: {e}")),
+        let identity = BrowserIdentity { role, ..identity };
+        let Some(account) = auth_store.credential_account_stamp(&id) else {
+            return json_error(401, "invalid or expired refresh token");
         };
-        // Rotate the refresh cookie too — limits how long a leaked cookie
-        // stays valid and re-arms the sliding refresh window. The presented
-        // token is revoked as the replacement is minted, so a cookie captured
-        // in transit stops working the moment the real browser refreshes.
-        let new_refresh = match authority.issue(&identity, now) {
-            Ok(t) => t.refresh_token,
-            Err(e) => return json_error(500, format!("failed to rotate refresh token: {e}")),
+        let tokens = match authority.rotate(&identity, now, refresh, Some(&account)) {
+            Ok(tokens) => tokens,
+            Err(BrowserTokenError::Unavailable) => {
+                return json_error(503, "credential registry unavailable")
+            }
+            Err(_) => return json_error(401, "invalid or expired refresh token"),
         };
-        authority.revoke_refresh_token(refresh);
-
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("access_token".to_string(), JsonValue::String(access_token));
+        object.insert(
+            "access_token".to_string(),
+            JsonValue::String(tokens.access_token),
+        );
         object.insert("token_type".to_string(), JsonValue::String("Bearer".into()));
         object.insert(
             "expires_in".to_string(),
@@ -260,13 +271,12 @@ impl RedDBServer {
         );
 
         let response = json_response(200, JsonValue::Object(object));
-        with_set_cookie(response, &authority.refresh_cookie(&new_refresh))
+        with_set_cookie(response, &authority.refresh_cookie(&tokens.refresh_token))
     }
 
     /// POST /auth/browser/logout
     ///
-    /// Clears the refresh cookie. Stateless: the access JWT the SPA holds
-    /// in memory simply expires on its own short TTL.
+    /// Withdraws the login used for refresh and new RedWire connections, then clears the cookie.
     pub(crate) fn handle_browser_logout(&self, headers: &BTreeMap<String, String>) -> HttpResponse {
         let authority = match self.browser_authority() {
             Ok(a) => a,
@@ -277,7 +287,9 @@ impl RedDBServer {
         // server-side so a copy taken before logout is dead too.
         if let Some(cookie_header) = headers.get("cookie") {
             if let Some(refresh) = cookie_value(cookie_header, authority.cookie_name()) {
-                authority.revoke_refresh_token(refresh);
+                if authority.revoke_refresh_token(refresh).is_err() {
+                    return json_error(503, "credential registry unavailable");
+                }
             }
         }
         let response = json_ok("logged out");

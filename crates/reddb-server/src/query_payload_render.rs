@@ -260,7 +260,10 @@ pub(crate) fn unified_record_json(record: &UnifiedRecord, columns: &[String]) ->
     JsonValue::Object(object)
 }
 
-fn projected_values_json(record: &UnifiedRecord, columns: &[String]) -> Map<String, JsonValue> {
+pub(crate) fn projected_values_json(
+    record: &UnifiedRecord,
+    columns: &[String],
+) -> Map<String, JsonValue> {
     if columns.is_empty() {
         return record
             .iter_fields()

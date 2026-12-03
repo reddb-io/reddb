@@ -198,9 +198,20 @@ impl RedDBServer {
         operation: &str,
         action: &str,
     ) -> HttpResponse {
-        let mut response = self
-            .handle_cache_result(request, operation, action)
-            .unwrap_or_else(|response| response);
+        let mut response = cache_segment(
+            request.matched.params.get("namespace").map(String::as_str),
+            NAMESPACE_BYTES_MAX,
+        )
+        .and_then(|namespace| {
+            self.cache_operation(
+                request,
+                &namespace,
+                request.matched.params.get("key").map(String::as_str),
+                operation,
+                action,
+            )
+        })
+        .unwrap_or_else(|response| response);
         response.extra_headers.push((
             "Cache-Control",
             header_escape_guard::HeaderEscapeGuard::header_value("no-store")
@@ -209,15 +220,15 @@ impl RedDBServer {
         response
     }
 
-    fn handle_cache_result(
+    pub(super) fn cache_operation(
         &self,
         request: &RouteRequest<'_>,
+        logical_namespace: &str,
+        key: Option<&str>,
         operation: &str,
         action: &str,
     ) -> Result<HttpResponse, HttpResponse> {
-        let namespace =
-            cache_segment(request.matched.params.get("namespace"), NAMESPACE_BYTES_MAX)?;
-        let namespace = self.cache_namespace(request.headers, &namespace, action)?;
+        let namespace = self.cache_namespace(request.headers, logical_namespace, action)?;
         let cache = self.runtime.result_blob_cache();
         let result = match operation {
             "put" => {
@@ -237,7 +248,7 @@ impl RedDBServer {
                     return Err(json_error(413, "cache value is too large"));
                 }
                 let policy = cache_policy(input.ttl_ms, input.policy)?;
-                let key = cache_segment(request.matched.params.get("key"), KEY_BYTES_MAX)?;
+                let key = cache_segment(key, KEY_BYTES_MAX)?;
                 cache
                     .put(
                         namespace,
@@ -250,7 +261,7 @@ impl RedDBServer {
                 crate::json!({ "ok": true })
             }
             "get" => {
-                let key = cache_segment(request.matched.params.get("key"), KEY_BYTES_MAX)?;
+                let key = cache_segment(key, KEY_BYTES_MAX)?;
                 match cache.get(&namespace, &key) {
                     Some(hit) => cache_hit_json(&key, &hit),
                     None => cache_miss_json(&key),
@@ -316,7 +327,7 @@ impl RedDBServer {
                 crate::json!({ "stored": stored })
             }
             "exists" => {
-                let key = cache_segment(request.matched.params.get("key"), KEY_BYTES_MAX)?;
+                let key = cache_segment(key, KEY_BYTES_MAX)?;
                 let presence = match cache.exists(&namespace, &key) {
                     CachePresence::Present => "present",
                     CachePresence::Absent => "absent",
@@ -325,7 +336,7 @@ impl RedDBServer {
                 crate::json!({ "status": presence })
             }
             "expiry" => {
-                let key = cache_segment(request.matched.params.get("key"), KEY_BYTES_MAX)?;
+                let key = cache_segment(key, KEY_BYTES_MAX)?;
                 let input: CacheExpiryInput = cache_json(request.body)?;
                 let choices = usize::from(input.ttl_ms.is_some())
                     + usize::from(input.expires_at_unix_ms.is_some())
@@ -347,7 +358,7 @@ impl RedDBServer {
                 crate::json!({ "updated": updated })
             }
             "invalidate" => {
-                let key = cache_segment(request.matched.params.get("key"), KEY_BYTES_MAX)?;
+                let key = cache_segment(key, KEY_BYTES_MAX)?;
                 crate::json!({ "removed": cache.invalidate_key(&namespace, &key) })
             }
             "invalidate_prefix" => {
@@ -461,7 +472,7 @@ impl RedDBServer {
     }
 }
 
-fn cache_segment(value: Option<&String>, limit: usize) -> Result<String, HttpResponse> {
+fn cache_segment(value: Option<&str>, limit: usize) -> Result<String, HttpResponse> {
     let value = value.ok_or_else(|| json_error(400, "cache path segment is required"))?;
     let value = percent_decode_path_segment(value)
         .map_err(|_| json_error(400, "invalid cache path encoding"))?;

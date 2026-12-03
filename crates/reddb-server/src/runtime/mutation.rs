@@ -185,28 +185,36 @@ impl<'rt> MutationEngine<'rt> {
         {
             return Ok(());
         }
-        let table: Arc<str> = Arc::from(collection);
         for row in rows {
-            let mut data = RowData::new(Vec::new());
-            data.named = Some(row.fields.iter().cloned().collect());
-            let entity = UnifiedEntity::new(
-                EntityId::new(0),
-                EntityKind::TableRow {
-                    table: Arc::clone(&table),
-                    row_id: 0,
-                },
-                EntityData::Row(data),
-            );
-            if !crate::runtime::rls_injection::entity_passes_rls_action(
-                self.runtime,
-                collection,
-                reddb_rql::ast::PolicyAction::Insert,
-                &entity,
-            ) {
-                return Err(RedDBError::Query(format!(
-                    "insert into collection '{collection}' denied by row-level security"
-                )));
-            }
+            self.check_insert_row_policy(collection, &row.fields)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_insert_row_policy(
+        &self,
+        collection: &str,
+        fields: &[(String, Value)],
+    ) -> RedDBResult<()> {
+        let mut data = RowData::new(Vec::new());
+        data.named = Some(fields.iter().cloned().collect());
+        let entity = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::TableRow {
+                table: Arc::from(collection),
+                row_id: 0,
+            },
+            EntityData::Row(data),
+        );
+        if !crate::runtime::rls_injection::entity_passes_rls_action(
+            self.runtime,
+            collection,
+            reddb_rql::ast::PolicyAction::Insert,
+            &entity,
+        ) {
+            return Err(RedDBError::Query(format!(
+                "insert into collection '{collection}' denied by row-level security"
+            )));
         }
         Ok(())
     }

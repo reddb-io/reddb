@@ -71,6 +71,7 @@ pub(super) struct CompiledUpdatePlan {
     pub(super) static_field_assignments: Vec<(String, Value)>,
     pub(super) static_metadata_assignments: Vec<(String, MetadataValue)>,
     dynamic_assignments: Vec<CompiledUpdateAssignment>,
+    post_image_policy: Option<Filter>,
     row_contract_plan: Option<RowUpdateContractPlan>,
     row_modified_columns: Vec<String>,
     row_touches_unique_columns: bool,
@@ -702,10 +703,12 @@ impl RedDBRuntime {
                 }
                 let (mut fields, mut metadata) =
                     split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
-                if query
-                    .on_conflict
-                    .as_ref()
-                    .is_some_and(|clause| clause.target.is_none())
+                let visitor = super::execution_context::VisitorInsert::active();
+                if visitor
+                    || query
+                        .on_conflict
+                        .as_ref()
+                        .is_some_and(|clause| clause.target.is_none())
                 {
                     fields = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                         self,
@@ -713,6 +716,16 @@ impl RedDBRuntime {
                         &query.table,
                     )
                     .normalize_insert_fields(fields)?;
+                }
+                // A duplicate also needs to pass the policy. DO NOTHING skips
+                // the mutation kernel entirely when it finds an existing key.
+                if visitor {
+                    self.check_collection_privilege(
+                        reddb_rql::ast::PolicyAction::Insert,
+                        &query.table,
+                    )?;
+                    self.mutation_engine()
+                        .check_insert_row_policy(&query.table, &fields)?;
                 }
                 if let Some(clause) = &query.on_conflict {
                     let conflict_id = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
@@ -2041,6 +2054,7 @@ impl RedDBRuntime {
         // from ever exposing rows the UPDATE policy would have
         // denied.
         let rls_gated = crate::runtime::impl_core::rls_is_enabled(self, &query.table);
+        let mut post_image_policy = None;
         let augmented_query: UpdateQuery;
         let effective_query: &UpdateQuery = if rls_gated {
             let update_filter = crate::runtime::impl_core::rls_policy_filter(
@@ -2062,6 +2076,7 @@ impl RedDBRuntime {
                 }
                 return Ok(response);
             };
+            post_image_policy = Some(policy.clone());
             if query.claim_limit.is_some() {
                 let read_filter = crate::runtime::impl_core::rls_policy_filter(
                     self,
@@ -2112,7 +2127,7 @@ impl RedDBRuntime {
             let mut inner_query = effective_query.clone();
             inner_query.returning = None;
             let (mut response, touched_ids) =
-                self.execute_update_inner_tracked(raw_query, &inner_query)?;
+                self.execute_update_inner_tracked(raw_query, &inner_query, post_image_policy)?;
 
             let mut snapshots = if matches!(
                 effective_query.target,
@@ -2137,7 +2152,8 @@ impl RedDBRuntime {
             return Ok(response);
         }
 
-        self.execute_update_inner(raw_query, effective_query)
+        self.execute_update_inner_tracked(raw_query, effective_query, post_image_policy)
+            .map(|(response, _)| response)
     }
 
     fn try_execute_point_update(
@@ -2254,16 +2270,6 @@ impl RedDBRuntime {
         Ok(Some(result))
     }
 
-    /// Back-compat shim: the older entry point ignored touched ids.
-    fn execute_update_inner(
-        &self,
-        raw_query: &str,
-        query: &UpdateQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        self.execute_update_inner_tracked(raw_query, query)
-            .map(|(res, _)| res)
-    }
-
     /// Enforce the concurrent-claim ORDER BY index-gate (ADR 0063, #1607).
     ///
     /// A `CLAIM LIMIT n` / `CLAIM EXACT n` on a logical-identity model (tables
@@ -2292,6 +2298,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: &UpdateQuery,
+        post_image_policy: Option<Filter>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         self.enforce_claim_order_by_index_gate(query)?;
         let store = self.inner.db.store();
@@ -2299,7 +2306,8 @@ impl RedDBRuntime {
             .index_store_ref()
             .collection_topology_lock(&query.table);
         let effective_filter = effective_update_filter(query);
-        let compiled_plan = self.compile_update_plan(query)?;
+        let mut compiled_plan = self.compile_update_plan(query)?;
+        compiled_plan.post_image_policy = post_image_policy;
         // Autocommit table-row UPDATE replaces an MVCC version even when its
         // assignments are constants. Resolve the current pre-image under the
         // RMW lock. Explicit transactions keep their statement snapshot and
@@ -2921,6 +2929,7 @@ impl RedDBRuntime {
         }
 
         Ok(CompiledUpdatePlan {
+            post_image_policy: None,
             static_field_assignments,
             static_metadata_assignments,
             dynamic_assignments,
@@ -3053,8 +3062,8 @@ impl RedDBRuntime {
                     .push(("key".to_string(), key));
             }
         }
-        if matches!(entity.data, EntityData::Row(_)) {
-            return self.apply_loaded_sql_update_row_core(
+        let applied = if matches!(entity.data, EntityData::Row(_)) {
+            self.apply_loaded_sql_update_row_core(
                 query.table.clone(),
                 entity,
                 &compiled_plan.static_field_assignments,
@@ -3064,22 +3073,36 @@ impl RedDBRuntime {
                 compiled_plan.row_contract_plan.as_ref(),
                 &compiled_plan.row_modified_columns,
                 compiled_plan.row_touches_unique_columns,
+            )?
+        } else {
+            ensure_graph_identity_update_allowed(&entity, compiled_plan, &assignments)?;
+
+            let operations = build_patch_operations_from_materialized_assignments(
+                &entity,
+                compiled_plan,
+                assignments,
             );
+            self.apply_loaded_patch_entity_core(
+                query.table.clone(),
+                entity,
+                crate::json::Value::Null,
+                operations,
+            )?
+        };
+        if let Some(policy) = &compiled_plan.post_image_policy {
+            if !super::query_exec::evaluate_entity_filter_result_with_db(
+                Some(&self.inner.db),
+                &applied.entity,
+                policy,
+                &query.table,
+                &query.table,
+            )? {
+                return Err(RedDBError::Query(
+                    "permission denied: updated row violates row-level security".into(),
+                ));
+            }
         }
-
-        ensure_graph_identity_update_allowed(&entity, compiled_plan, &assignments)?;
-
-        let operations = build_patch_operations_from_materialized_assignments(
-            &entity,
-            compiled_plan,
-            assignments,
-        );
-        self.apply_loaded_patch_entity_core(
-            query.table.clone(),
-            entity,
-            crate::json::Value::Null,
-            operations,
-        )
+        Ok(applied)
     }
 
     /// Execute DELETE FROM table WHERE filter
@@ -3130,11 +3153,16 @@ impl RedDBRuntime {
                     "DELETE ... RETURNING: cannot rewrite query for pre-image scan".to_string(),
                 )
             })?;
-            let captured = self.execute_query(&select_sql)?;
+            let mut captured = self.execute_query(&select_sql)?;
 
             let mut inner_query = query.clone();
             inner_query.returning = None;
-            let _ = self.execute_delete(raw_query, &inner_query)?;
+            let deleted = self.execute_delete(raw_query, &inner_query)?;
+            // SELECT and DELETE can have different row policies. A readable
+            // pre-image is not a successful deletion.
+            if deleted.affected_rows == 0 {
+                captured.result.records.clear();
+            }
 
             let snapshots: Vec<Vec<(String, Value)>> = captured
                 .result

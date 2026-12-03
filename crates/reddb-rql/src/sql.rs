@@ -3324,9 +3324,11 @@ impl<'a> Parser<'a> {
             self.expect(Token::Using)?;
             self.expect(Token::LParen)?;
             let filter = self.parse_filter()?;
+            let source_sql = Some(self.source_through_current_token().into());
             self.expect(Token::RParen)?;
 
             Ok(SqlCommand::CreatePolicy(CreatePolicyQuery {
+                source_sql,
                 name,
                 table,
                 action,

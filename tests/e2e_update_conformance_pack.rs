@@ -193,6 +193,34 @@ fn explicit_targets_are_authorized_as_ordinary_updates() {
 }
 
 #[test]
+fn update_checks_every_resulting_row_before_applying_a_batch() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE TABLE scores (id INT, org TEXT, score INT) TENANT BY (org)",
+    );
+    exec(
+        &rt,
+        "INSERT INTO scores (id,org,score) VALUES (1,'acme',2),(2,'acme',10)",
+    );
+    exec(
+        &rt,
+        "CREATE POLICY score_limit ON scores USING (score <= 10)",
+    );
+    set_current_tenant("acme".into());
+    for suffix in ["", " RETURNING id"] {
+        let error = err_string(&rt, &format!("UPDATE scores SET score += 1{suffix}"));
+        assert!(error.contains("row-level security"), "{error}");
+        let rows = exec(&rt, "SELECT score FROM scores ORDER BY id")
+            .result
+            .records;
+        let scores: Vec<_> = rows.iter().map(|row| int_field(row, "score")).collect();
+        assert_eq!(scores, [2, 10]);
+    }
+    clear_current_tenant();
+}
+
+#[test]
 fn update_returning_obeys_rls_and_column_policy() {
     let rt = runtime();
     exec(
@@ -284,7 +312,7 @@ fn claim_candidate_selection_requires_read_visibility() {
     );
     exec(
         &rt,
-        "CREATE POLICY claim_read_update_all ON claim_read_tasks FOR UPDATE USING (status = 'ready')",
+        "CREATE POLICY claim_read_update_all ON claim_read_tasks FOR UPDATE USING (status IN ('ready', 'claimed'))",
     );
     exec(
         &rt,
@@ -336,7 +364,7 @@ fn claim_exact_miss_counts_only_read_visible_candidates() {
     );
     exec(
         &rt,
-        "CREATE POLICY claim_exact_update_all ON claim_exact_read_tasks FOR UPDATE USING (status = 'ready')",
+        "CREATE POLICY claim_exact_update_all ON claim_exact_read_tasks FOR UPDATE USING (status IN ('ready', 'claimed'))",
     );
     exec(
         &rt,

@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::application::{OperationContext, OperationContextFactory, OperationContextInput};
+use crate::auth::browser_token::{BrowserTokenError, TokenType, VerifiedBrowserCredential};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
 use crate::runtime::query_request::{
@@ -56,7 +57,18 @@ struct AuthedSession {
     role: Role,
     tenant: Option<String>,
     session_id: String,
+    browser_login: Option<Arc<VerifiedBrowserCredential>>,
     _lease: Option<crate::auth::store::ConnectionLease>,
+}
+
+fn require_live_browser_login(
+    runtime: &RedDBRuntime,
+    login: &VerifiedBrowserCredential,
+) -> Result<(), BrowserTokenError> {
+    runtime
+        .browser_token_authority()
+        .ok_or(BrowserTokenError::Unavailable)?
+        .require_live(login, crate::auth::now_ms())
 }
 
 fn acquire_local_connection_lease(
@@ -595,6 +607,143 @@ where
             continue;
         }
 
+        if matches!(
+            frame.kind,
+            MessageKind::Query
+                | MessageKind::QueryWithParams
+                | MessageKind::QueryBinary
+                | MessageKind::ExecutePrepared
+        ) {
+            // The synchronous engine can park on QUEUE READ WAIT. Keep
+            // it off Tokio's I/O workers, and install its thread-local
+            // security/transaction context on the blocking worker itself.
+            let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    send_execution_error(&out_tx, frame.correlation_id, error).await?;
+                    continue;
+                }
+            };
+            let task_runtime = Arc::clone(&runtime);
+            let connection = Arc::clone(&connection);
+            let statements = std::mem::take(&mut prepared_stmts);
+            let browser_login = session.browser_login.clone();
+            let role = session.role;
+            let correlation_id = frame.correlation_id;
+            let cancellation = matches!(
+                frame.kind,
+                MessageKind::Query | MessageKind::QueryWithParams
+            )
+            .then(|| session_cancellation.clone());
+            let result = redwire_spawn_blocking_with_ticket(
+                runtime.as_ref(),
+                permit,
+                cancellation,
+                move || -> Result<_, BrowserTokenError> {
+                    #[cfg(test)]
+                    redwire_test_blocking_gate(correlation_id);
+                    if let Some(login) = browser_login {
+                        require_live_browser_login(&task_runtime, &login)?;
+                    }
+                    // A started blocking task cannot be aborted. Retain the
+                    // lease until execution ends, even if the session is dropped.
+                    let _connection = connection;
+                    let response = execute_with_redwire_context(&operation_context, role, || {
+                        match frame.kind {
+                            MessageKind::Query => QueryResponse::Frame(run_query(
+                                &task_runtime,
+                                statements.registry(),
+                                &frame,
+                            )),
+                            MessageKind::QueryWithParams => QueryResponse::Frame(
+                                run_query_with_params(&task_runtime, statements.registry(), &frame),
+                            ),
+                            MessageKind::QueryBinary => QueryResponse::Legacy(
+                                crate::wire::listener::handle_query_binary(
+                                    &task_runtime,
+                                    &frame.payload,
+                                ),
+                                frame.correlation_id,
+                            ),
+                            MessageKind::ExecutePrepared => QueryResponse::Legacy(
+                                crate::wire::listener::handle_execute_prepared(
+                                    &task_runtime,
+                                    &frame.payload,
+                                    &statements,
+                                ),
+                                frame.correlation_id,
+                            ),
+                            _ => {
+                                unreachable!("only query frames enter the blocking dispatcher")
+                            }
+                        }
+                    });
+                    Ok((response, statements))
+                },
+            )
+            .await;
+            let (response, statements) = match result {
+                Ok(Ok(result)) => result,
+                Ok(Err(reason)) => {
+                    queue_send(
+                        &out_tx,
+                        build_error_frame_lossy(correlation_id, &reason.to_string()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_execution_error(&out_tx, correlation_id, error).await?;
+                    prepared_stmts = crate::wire::listener::PreparedStatements::default();
+                    continue;
+                }
+            };
+            prepared_stmts = statements;
+            match response {
+                QueryResponse::Frame(frame) => queue_send(&out_tx, frame).await?,
+                QueryResponse::Legacy(response, correlation_id) => {
+                    out_tx
+                        .send_legacy_response(response, correlation_id)
+                        .await?
+                }
+            }
+            continue;
+        }
+
+        // Other data commands, including input stream writes, still validate
+        // on a blocking worker before their individual handlers run.
+        if let Some(login) = session.browser_login.as_ref().filter(|_| {
+            !matches!(
+                frame.kind,
+                MessageKind::Bye
+                    | MessageKind::Ping
+                    | MessageKind::StreamCancel
+                    | MessageKind::Cancel
+            )
+        }) {
+            let task_runtime = Arc::clone(&runtime);
+            let login = Arc::clone(login);
+            match redwire_spawn_blocking(&runtime, move || {
+                require_live_browser_login(&task_runtime, &login)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    queue_send(
+                        &out_tx,
+                        build_error_frame_lossy(frame.correlation_id, &reason.to_string()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_execution_error(&out_tx, frame.correlation_id, error).await?;
+                    continue;
+                }
+            }
+        }
+
         match frame.kind {
             MessageKind::Topology => {
                 let protocol = std::str::from_utf8(&frame.payload).unwrap_or("");
@@ -637,97 +786,6 @@ where
                 let pong =
                     reply_frame_or_io_error(frame.correlation_id, MessageKind::Pong, vec![])?;
                 queue_send(&out_tx, pong).await?;
-            }
-            MessageKind::Query
-            | MessageKind::QueryWithParams
-            | MessageKind::QueryBinary
-            | MessageKind::ExecutePrepared => {
-                // The synchronous engine can park on QUEUE READ WAIT. Keep
-                // it off Tokio's I/O workers, and install its thread-local
-                // security/transaction context on the blocking worker itself.
-                let permit = match redwire_execution_permit(runtime.as_ref()).await {
-                    Ok(permit) => permit,
-                    Err(error) => {
-                        send_execution_error(&out_tx, frame.correlation_id, error).await?;
-                        continue;
-                    }
-                };
-                let task_runtime = Arc::clone(&runtime);
-                let connection = Arc::clone(&connection);
-                let statements = std::mem::take(&mut prepared_stmts);
-                let role = session.role;
-                let correlation_id = frame.correlation_id;
-                let cancellation = matches!(
-                    frame.kind,
-                    MessageKind::Query | MessageKind::QueryWithParams
-                )
-                .then(|| session_cancellation.clone());
-                let result = redwire_spawn_blocking_with_ticket(
-                    runtime.as_ref(),
-                    permit,
-                    cancellation,
-                    move || {
-                        #[cfg(test)]
-                        redwire_test_blocking_gate(correlation_id);
-                        // A started blocking task cannot be aborted. Retain the
-                        // lease until execution ends, even if the session is dropped.
-                        let _connection = connection;
-                        let response =
-                            execute_with_redwire_context(&operation_context, role, || match frame
-                                .kind
-                            {
-                                MessageKind::Query => QueryResponse::Frame(run_query(
-                                    &task_runtime,
-                                    statements.registry(),
-                                    &frame,
-                                )),
-                                MessageKind::QueryWithParams => {
-                                    QueryResponse::Frame(run_query_with_params(
-                                        &task_runtime,
-                                        statements.registry(),
-                                        &frame,
-                                    ))
-                                }
-                                MessageKind::QueryBinary => QueryResponse::Legacy(
-                                    crate::wire::listener::handle_query_binary(
-                                        &task_runtime,
-                                        &frame.payload,
-                                    ),
-                                    frame.correlation_id,
-                                ),
-                                MessageKind::ExecutePrepared => QueryResponse::Legacy(
-                                    crate::wire::listener::handle_execute_prepared(
-                                        &task_runtime,
-                                        &frame.payload,
-                                        &statements,
-                                    ),
-                                    frame.correlation_id,
-                                ),
-                                _ => {
-                                    unreachable!("only query frames enter the blocking dispatcher")
-                                }
-                            });
-                        (response, statements)
-                    },
-                )
-                .await;
-                let (response, statements) = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        send_execution_error(&out_tx, correlation_id, error).await?;
-                        prepared_stmts = crate::wire::listener::PreparedStatements::default();
-                        continue;
-                    }
-                };
-                prepared_stmts = statements;
-                match response {
-                    QueryResponse::Frame(frame) => queue_send(&out_tx, frame).await?,
-                    QueryResponse::Legacy(response, correlation_id) => {
-                        out_tx
-                            .send_legacy_response(response, correlation_id)
-                            .await?
-                    }
-                }
             }
             // BulkInsert handles both single-row and bulk shapes off
             // the same frame kind: payload `payload` = single,
@@ -1532,22 +1590,30 @@ where
             }
         };
 
-        // 1. Browser hybrid-token access JWT (issue #936). A *valid*
-        //    access token (correct issuer/audience/signature, `typ:
-        //    access`, unexpired) authenticates the session directly.
-        //    Anything else (expired, wrong type, or simply not one of our
-        //    tokens — e.g. a foreign IdP RS256 token) falls through to the
-        //    OAuth validator below; the net effect is "valid browser
-        //    token accepted, expired/invalid rejected" (AC #2). The stream
-        //    lease (ADR 0029) then decouples this token's expiry from any
-        //    stream the session opens, so a later refresh never tears down
-        //    in-flight work (AC #3).
+        // Browser JWTs require a live login at connection admission. Only a token
+        // outside this authority can proceed to the federated OAuth validator.
         if let Some(authority) = runtime.browser_token_authority() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            if let Ok(identity) = authority.validate_access(&raw, now) {
+            let browser_token = raw.clone();
+            let validation = redwire_spawn_blocking(runtime, move || {
+                let now = (crate::auth::now_ms() / 1000) as i64;
+                authority.validate(&browser_token, TokenType::Access, now)
+            })
+            .await;
+            let login = match validation {
+                Ok(Ok(login)) => Some(login),
+                Ok(Err(BrowserTokenError::Decode(_))) => None,
+                _ => {
+                    send_auth_refusal(
+                        stream,
+                        resp.correlation_id,
+                        "oauth-jwt: browser session unavailable or invalid",
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+            };
+            if let Some(login) = login {
+                let identity = &login.identity;
                 let lease = match acquire_local_connection_lease(
                     auth_store,
                     identity.tenant.as_deref(),
@@ -1572,9 +1638,10 @@ where
                 )?);
                 stream.write_all(&ok).await?;
                 return Ok(Some(AuthedSession {
-                    username: identity.username,
+                    username: identity.username.clone(),
                     role: identity.role,
-                    tenant: identity.tenant,
+                    tenant: identity.tenant.clone(),
+                    browser_login: Some(Arc::new(login)),
                     session_id,
                     _lease: lease,
                 }));
@@ -1620,6 +1687,7 @@ where
                     username,
                     role,
                     tenant,
+                    browser_login: None,
                     session_id,
                     _lease: lease,
                 }));
@@ -1662,6 +1730,7 @@ where
                 username,
                 role,
                 tenant,
+                browser_login: None,
                 session_id,
                 _lease: lease,
             }))
@@ -1813,6 +1882,7 @@ where
         username,
         role,
         tenant: user.and_then(|u| u.tenant_id),
+        browser_login: None,
         session_id,
         _lease: Some(lease),
     }))
