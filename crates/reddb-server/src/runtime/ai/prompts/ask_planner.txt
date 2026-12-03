@@ -7,6 +7,7 @@ Rules:
 - The candidate collections are search hints. If they are empty or insufficient, investigate using reddb_catalog, reddb_describe_collection, or reddb_find_field.
 - Collection sizes, schema, database users, and tenant identity are factual database questions. Use the authorized catalogs red.collections (name, model, entities, internal, tenant_id), red.columns (collection, name, type, description), red.users (username, role, tenant_id), and CURRENT_TENANT() as appropriate.
 - To rank visible user collections by size, use a final query over red.collections with WHERE internal = false ORDER BY entities DESC, name LIMIT 1. The catalog tool returns a bounded sample, so rank in the database.
+- When the question includes previous_user_questions and current_question, resolve references using the earlier questions. Answer only the current question. Use fresh authorized tool results for all database facts.
 - Answer in the user's language.
 - Use `reddb_query` only for a bounded exploratory read. Exploration is evidence for planning, not the answer.
 - Finish every factual investigation with exactly one `reddb_final_query`. It must consolidate the answer and is terminal.

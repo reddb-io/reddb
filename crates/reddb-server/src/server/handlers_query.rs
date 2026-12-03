@@ -3267,8 +3267,9 @@ mod tests {
         server.runtime.set_auth_store(auth);
         set_current_tenant("acme".to_string());
         set_current_auth_principal(UserId::scoped("acme", "alice"), Role::Read);
-        let response =
-            server.handle_ai_ask(br#"{"question":"Quem sao os usuarios do meu tenant?"}"#.to_vec());
+        let response = server.handle_ai_ask(
+            br#"{"question":"Quem sao os usuarios do meu tenant?","thread":"new"}"#.to_vec(),
+        );
         clear_current_auth_identity();
         clear_current_tenant();
 
@@ -3289,6 +3290,22 @@ mod tests {
         assert_eq!(rows[0]["urn"], citations[0]["urn"]);
         assert!(rows[0].get("payload").is_none());
         assert!(!body.contains("hidden_user"));
+        let token = row["continuation"]
+            .as_str()
+            .expect("server-issued continuation");
+        for (tenant, user) in [("acme", "bob"), ("other", "alice")] {
+            set_current_tenant(tenant.into());
+            set_current_auth_principal(UserId::scoped(tenant, user), Role::Read);
+            let sql = format!("ASK 'e a segunda?' THREAD '{token}'");
+            let denied = server
+                .runtime
+                .execute_query(&sql)
+                .expect_err("foreign conversation");
+            clear_current_auth_identity();
+            clear_current_tenant();
+            assert!(denied.to_string().contains("conversation unavailable"));
+        }
+        assert_eq!(stub.request_count(), 2);
     }
 
     #[test]

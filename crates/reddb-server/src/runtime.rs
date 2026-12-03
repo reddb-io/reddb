@@ -1183,6 +1183,7 @@ struct RuntimeInner {
         // Last data epoch whose table invalidation has been processed.
         u64,
     )>,
+    ask_threads: ask_threads::AskThreads,
     ask_answer_cache_entries:
         parking_lot::RwLock<(HashSet<String>, std::collections::VecDeque<String>)>,
     /// Result-cache observability counters (issue #802). Process-cumulative
@@ -1622,6 +1623,7 @@ mod allocator_pressure;
 pub mod analytics_schema_registry;
 pub(crate) mod analytics_source_catalog;
 pub mod ask_pipeline;
+mod ask_threads;
 pub mod audit_log;
 pub mod audit_query;
 pub mod authorized_search;

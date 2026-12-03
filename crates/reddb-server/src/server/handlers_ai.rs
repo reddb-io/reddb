@@ -411,15 +411,30 @@ impl RedDBServer {
         };
 
         let credential = json_string_field(&payload, "credential");
-        let use_planner = self.runtime.ask_planner_enabled()
+        let thread = match payload.get("thread") {
+            None => None,
+            Some(JsonValue::String(token)) => Some(token.clone()),
+            Some(_) => return json_error(400, "ASK thread must be a string"),
+        };
+        if thread.is_some()
+            && (context_input.field.is_some() || context_input.collections.is_some())
+        {
+            return json_error(
+                400,
+                "Threaded ASK does not support field or collection filters",
+            );
+        }
+        let use_planner = (thread.is_some() || self.runtime.ask_planner_enabled())
             && context_input.field.is_none()
             && context_input.collections.is_none();
         let scope = self.runtime.ask_retrieval_scope();
-        let context_result = match if use_planner
-            && scope
-                .visible_collections
-                .as_ref()
-                .is_some_and(|visible| visible.is_empty())
+        // Threaded turns retrieve their own grounded sources after checking the continuation.
+        let context_result = match if thread.is_some()
+            || use_planner
+                && scope
+                    .visible_collections
+                    .as_ref()
+                    .is_some_and(|visible| visible.is_empty())
         {
             Ok(crate::runtime::ContextSearchResult {
                 query: question.clone(),
@@ -455,6 +470,7 @@ impl RedDBServer {
                 limit: json_usize_field(&payload, "limit"),
                 depth: json_usize_field(&payload, "depth"),
                 question_param: None,
+                thread,
                 explain: false,
                 min_score: None,
                 collection: None,

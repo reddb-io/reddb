@@ -901,6 +901,7 @@ fn ask_query(question: String) -> reddb_rql::ast::AskQuery {
         explain: false,
         question,
         question_param: None,
+        thread: None,
         provider: None,
         model: None,
         depth: None,

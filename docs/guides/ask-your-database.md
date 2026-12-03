@@ -683,6 +683,21 @@ silently hand calculations off to the LLM.
 
 ---
 
+## Follow up on a previous answer
+
+In RedUI, ask which collection has the most rows, then ask “And the second largest?” in the same conversation. Expand **Executed steps** on an answer to inspect the ordered tool calls, their arguments, the observed row counts, and the final SQL. **New conversation** starts another thread.
+
+The human-readable CLI prints the answer by default. Pass `--verbose` to display the executed steps with the answer. Use the structured result to obtain a continuation when driving a conversation programmatically.
+
+```sql
+ASK 'Which collection has the most rows?' THREAD 'new';
+ASK 'And the second largest?' THREAD '<continuation from the previous result>';
+```
+
+On `POST /ai/ask`, send `{"question":"Which collection has the most rows?","thread":"new"}`, then pass the returned `continuation` as the next request's `thread`. Both entry points use the same database runtime. Each continuation refers to a completed turn and can be reused to branch from that point.
+
+The server keeps the last eight user questions in memory for each continuation. The next turn reads evidence using the current permissions. Continuations belong to the caller and effective tenant, and expire on server restart or eviction from the 256-entry cache. With authentication disabled, possession of a continuation grants access to that conversation's question history.
+
 ## Next Steps
 
 - **[AI Providers](/api/http.md#ai)** &mdash; Configure multiple providers, set aliases, rotate keys

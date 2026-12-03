@@ -873,7 +873,7 @@ impl RedDBRuntime {
         use crate::storage::unified::entity::EntityKind;
         use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
 
-        // RLS gate — only evaluate when the table has it enabled.
+        // RLS gate â€” only evaluate when the table has it enabled.
         if !self.is_rls_enabled(collection) {
             return true;
         }
@@ -886,7 +886,7 @@ impl RedDBRuntime {
             rls_policy_filter_for_kind(self, collection, PolicyAction::Select, kind)
         });
         let Some(filter) = filter else {
-            // RLS on but no policy matches this role/action ⇒ deny.
+            // RLS on but no policy matches this role/action â‡’ deny.
             return false;
         };
         if matches!(entity.kind, EntityKind::Vector { .. }) {
@@ -956,7 +956,7 @@ impl RedDBRuntime {
 
         // Phase 3 PG parity: RLS + tenancy gate the search corpus.
         // `gate_entity(collection, entity)` applies:
-        //   1. MVCC visibility — hides tuples the current snapshot
+        //   1. MVCC visibility â€” hides tuples the current snapshot
         //      shouldn't see (uncommitted writes, rolled-back xids).
         //   2. RLS policy filter when the collection has RLS enabled.
         //      Zero matching policies = deny (restrictive default),
@@ -984,7 +984,7 @@ impl RedDBRuntime {
         let mut entities_reindexed = 0usize;
         let mut collections_searched = 0usize;
 
-        // ── Tier 1: Field-value index lookup ────────────────────────────
+        // â”€â”€ Tier 1: Field-value index lookup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if let Some(ref field) = input.field {
             let hits = store.context_index().search_field(
                 field,
@@ -1020,7 +1020,7 @@ impl RedDBRuntime {
             }
         }
 
-        // ── Tier 2: Token index ─────────────────────────────────────────
+        // â”€â”€ Tier 2: Token index â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         {
             let hits = store.context_index().search(
                 &query,
@@ -1054,7 +1054,7 @@ impl RedDBRuntime {
             }
         }
 
-        // ── Tier 3: Global scan (fallback) ──────────────────────────────
+        // â”€â”€ Tier 3: Global scan (fallback) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if do_global_scan && scored.len() < result_limit {
             let all_collections = match &collection_scope {
                 Some(cols) => cols.clone(),
@@ -1119,7 +1119,7 @@ impl RedDBRuntime {
 
         let direct_matches = scored.len();
 
-        // ── Expansion: Cross-references ─────────────────────────────────
+        // â”€â”€ Expansion: Cross-references â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         let mut expanded_cross_refs = 0usize;
         if follow_cross_refs {
             let seed: Vec<(u64, f32, Vec<crate::storage::CrossRef>)> = scored
@@ -1171,7 +1171,7 @@ impl RedDBRuntime {
             }
         }
 
-        // ── Expansion: Graph traversal ──────────────────────────────────
+        // â”€â”€ Expansion: Graph traversal â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         let mut graph_memory = super::search_graph::memory::GraphMemory::new(self);
         let expanded_graph = if expand_graph && graph_depth > 0 && graph_max_edges > 0 {
             self.search_context_expand_graph(
@@ -1187,7 +1187,7 @@ impl RedDBRuntime {
             0
         };
 
-        // ── Expansion: Vectors ──────────────────────────────────────────
+        // â”€â”€ Expansion: Vectors â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         let mut expanded_vectors = 0usize;
         if let Some(ref vector) = input.vector {
             let vec_collections = collection_scope.unwrap_or_else(|| store.list_collections());
@@ -1219,7 +1219,7 @@ impl RedDBRuntime {
             }
         }
 
-        // ── Build connections map ───────────────────────────────────────
+        // â”€â”€ Build connections map â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         let mut connections: Vec<ContextConnection> = Vec::new();
         let found_ids: HashSet<u64> = scored.keys().copied().collect();
         for (entity, _, _, _) in scored.values() {
@@ -1257,7 +1257,7 @@ impl RedDBRuntime {
             }
         }
 
-        // ── Group by entity kind ────────────────────────────────────────
+        // â”€â”€ Group by entity kind â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         let mut tables = Vec::new();
         let mut graph_nodes = Vec::new();
         let mut graph_edges = Vec::new();
@@ -1337,7 +1337,7 @@ impl RedDBRuntime {
     ///
     /// Issue #121: replaces the single broad `search_context` call with
     /// the four-stage `AskPipeline::execute` funnel
-    /// (`extract_tokens` → `match_schema` → `vector_search_scoped` →
+    /// (`extract_tokens` â†’ `match_schema` â†’ `vector_search_scoped` â†’
     /// `filter_values`). Prompt rendering goes through
     /// [`crate::runtime::ai::prompt_template::PromptTemplate`] so the
     /// caller question, schema-vocabulary candidates, and Stage 4 rows
@@ -1367,6 +1367,42 @@ impl RedDBRuntime {
         raw_query: &str,
         ask: &reddb_rql::ast::AskQuery,
         credential: Option<&str>,
+        stream_emit: Option<
+            &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
+        >,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let Some(token) = &ask.thread else {
+            return self.execute_ask_turn(raw_query, ask, &ask.question, credential, stream_emit);
+        };
+        if ask.plan_only || ask.explain || ask.stream {
+            return Err(RedDBError::Query(
+                "ASK THREAD requires a completed non-streaming turn".into(),
+            ));
+        }
+        let scope = self.ai_scope();
+        if self.inner.auth_store.read().is_some() && scope.auth_principal.is_none() {
+            return Err(RedDBError::Query(
+                "permission denied: ASK conversation requires an authenticated principal".into(),
+            ));
+        }
+        let history = self.inner.ask_threads.open(token, &scope, &ask.question)?;
+        let question = history.prompt(&ask.question);
+        let mut result =
+            self.execute_ask_turn(raw_query, ask, &question, credential, stream_emit)?;
+        if let Some(row) = result.result.records.first_mut() {
+            let next = self.inner.ask_threads.finish(history, &ask.question);
+            row.set("continuation", Value::text(next));
+            result.result.columns.push("continuation".into());
+        }
+        Ok(result)
+    }
+
+    fn execute_ask_turn(
+        &self,
+        raw_query: &str,
+        ask: &reddb_rql::ast::AskQuery,
+        question: &str,
+        credential: Option<&str>,
         mut stream_emit: Option<
             &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
         >,
@@ -1375,11 +1411,11 @@ impl RedDBRuntime {
 
         // ADR 0068 / #1751: `ASK ... PLAN` returns the typed plan (routed
         // intent + candidate query) without executing the candidate and
-        // without the synthesis call. It always runs the planner — even when
-        // the `ai.ask.planner` gate is off — because it is an
+        // without the synthesis call. It always runs the planner â€” even when
+        // the `ai.ask.planner` gate is off â€” because it is an
         // explicit request to inspect the plan. Zero execution, zero synthesis.
         if ask.plan_only {
-            match self.execute_ask_planner_prepass(raw_query, ask, credential, true)? {
+            match self.execute_ask_planner_prepass(raw_query, ask, question, credential, true)? {
                 PlannerPrepass::Handled(result) => return Ok(*result),
                 PlannerPrepass::FallThrough { .. } => {
                     unreachable!("plan_only prepass builds the plan before routing")
@@ -1388,14 +1424,14 @@ impl RedDBRuntime {
         }
 
         // ADR 0068 / #1747 / #1749: planner-first path. When enabled, ASK runs
-        // the funnel → planner-LLM → typed plan → routing. A factual plan (or a
+        // the funnel â†’ planner-LLM â†’ typed plan â†’ routing. A factual plan (or a
         // structured mutating refusal) is fully handled and returns here. A
         // synthesis/how-to intent falls through to the ADR 0013 RAG synthesis
         // path below **unchanged**, carrying only the routed intent so the
         // downstream audit row records the routing decision (#1749).
         let mut routed_intent: Option<&'static str> = None;
         if !ask.explain && self.ask_planner_enabled() {
-            match self.execute_ask_planner_prepass(raw_query, ask, credential, false)? {
+            match self.execute_ask_planner_prepass(raw_query, ask, question, credential, false)? {
                 PlannerPrepass::Handled(result) => {
                     if let Some(emit) = stream_emit.as_deref_mut() {
                         let sources = result
@@ -1423,8 +1459,8 @@ impl RedDBRuntime {
         }
 
         // S3 / #711: planner-level provider gate. Runs as the first
-        // step — before the AskPipeline and before the credential
-        // resolver — so a policy-denied query never spends cycles on
+        // step â€” before the AskPipeline and before the credential
+        // resolver â€” so a policy-denied query never spends cycles on
         // retrieval and the resolver-side `ai.credential.resolve`
         // audit event is not emitted. Failover providers are gated
         // again inside the `attempt_provider` closure below.
@@ -1451,13 +1487,13 @@ impl RedDBRuntime {
             crate::runtime::ask_pipeline::AskPipeline::execute_with_limit_and_min_score(
                 self,
                 &scope,
-                &ask.question,
+                question,
                 row_cap,
                 ask.min_score,
                 ask.depth,
             )?;
 
-        let full_prompt = render_prompt(&ask_context, &ask.question);
+        let full_prompt = render_prompt(&ask_context, question);
         // Issue #394: sources_flat ordering mirrors the prompt render
         // order (filtered_rows first, then vector_hits) so `[^N]` markers
         // the LLM emits index correctly into this flat array.
@@ -1502,7 +1538,7 @@ impl RedDBRuntime {
             })?;
         }
 
-        // Step 3: Call LLM — use configured defaults if no provider/model specified
+        // Step 3: Call LLM â€” use configured defaults if no provider/model specified
         let (default_provider, default_model) = crate::ai::resolve_defaults_from_runtime(self)?;
         let provider_names =
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
@@ -1537,7 +1573,7 @@ impl RedDBRuntime {
                 .capabilities(&provider_token);
             let determinism = crate::runtime::ai::determinism_decider::decide(
                 crate::runtime::ai::determinism_decider::Inputs {
-                    question: &ask.question,
+                    question,
                     sources_fingerprint: &sources_fingerprint,
                 },
                 capabilities,
@@ -1563,7 +1599,7 @@ impl RedDBRuntime {
                                     .unwrap_or(""),
                             },
                             crate::runtime::ai::answer_cache_key::Inputs {
-                                question: &ask.question,
+                                question,
                                 provider: &provider_token,
                                 model: &model,
                                 temperature: determinism.temperature,
@@ -1693,7 +1729,7 @@ impl RedDBRuntime {
                         let citation_markers = citation_markers(&citation_result.citations);
                         self.record_ask_audit(AskAuditInput {
                             scope: &scope,
-                            question: &ask.question,
+                            question,
                             source_urns: &source_urns,
                             provider: &provider_token,
                             model: &model,
@@ -1919,18 +1955,18 @@ impl RedDBRuntime {
         self.config_bool("ai.ask.planner", true)
     }
 
-    /// ADR 0068 / #1747 / #1749 — the planner-first pre-pass, end-to-end.
+    /// ADR 0068 / #1747 / #1749 â€” the planner-first pre-pass, end-to-end.
     ///
-    /// Funnel narrows the schema slice → planner LLM (its own model) emits a
-    /// typed plan over *only* that slice → routing:
+    /// Funnel narrows the schema slice â†’ planner LLM (its own model) emits a
+    /// typed plan over *only* that slice â†’ routing:
     ///   - **factual**: the `query` step's read-only RQL candidate is validated
-    ///     by the production parser + read-only classifier → auto-executed under
-    ///     the caller's EffectiveScope → the executed rows become `sources_flat`
+    ///     by the production parser + read-only classifier â†’ auto-executed under
+    ///     the caller's EffectiveScope â†’ the executed rows become `sources_flat`
     ///     for a cited synthesis call. A mutating candidate is a structured
     ///     refusal. Both are `PlannerPrepass::Handled`.
     ///   - **synthesis / how-to**: `PlannerPrepass::FallThrough { intent }` so
     ///     the caller runs the ADR 0013 RAG path unchanged (#1749). The routed
-    ///     intent rides along only for the downstream audit row — a
+    ///     intent rides along only for the downstream audit row â€” a
     ///     calculation-shaped question never lands here, it classifies factual
     ///     (the LLM never invents numbers, ADR 0013 conformance boundary).
     ///
@@ -1939,6 +1975,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         ask: &reddb_rql::ast::AskQuery,
+        question: &str,
         credential: Option<&str>,
         plan_only: bool,
     ) -> RedDBResult<PlannerPrepass> {
@@ -1957,7 +1994,7 @@ impl RedDBRuntime {
         crate::runtime::ai::provider_gate::enforce(self, &planner_provider)?;
 
         // Plan budget: a per-query `STEPS N` request clamped to the config
-        // cap; total executed plan steps can never exceed it (ADR 0068 §4).
+        // cap; total executed plan steps can never exceed it (ADR 0068 Â§4).
         let max_plan_steps = self.config_u64(
             "ai.ask.max_plan_steps",
             ask_planner::DEFAULT_MAX_PLAN_STEPS as u64,
@@ -1984,12 +2021,7 @@ impl RedDBRuntime {
                 (base_row_cap, ask.min_score)
             };
             let ctx = crate::runtime::ask_pipeline::AskPipeline::execute_with_limit_and_min_score(
-                self,
-                &scope,
-                &ask.question,
-                row_cap,
-                min_score,
-                ask.depth,
+                self, &scope, question, row_cap, min_score, ask.depth,
             )?;
             Ok(narrowed_slice_from_context(&ctx))
         };
@@ -2014,7 +2046,7 @@ impl RedDBRuntime {
         };
 
         // Resolve the planner model independently of the synthesis model
-        // (ADR 0068 §3). Planner falls back to the general/ASK default.
+        // (ADR 0068 Â§3). Planner falls back to the general/ASK default.
         let synth_model = ask.model.clone().unwrap_or_else(|| default_model.clone());
         let planner_model = crate::ai::resolve_ask_planner_model_from_runtime(self, &synth_model);
 
@@ -2102,7 +2134,7 @@ impl RedDBRuntime {
                 )));
             }
             let route = ask_planner::plan_and_route_chat(
-                &ask.question,
+                question,
                 &slice,
                 budget.remaining(),
                 &planner_chat,
@@ -2118,7 +2150,7 @@ impl RedDBRuntime {
         let tool_executor =
             |call: &ask_planner::PlannerToolCall| self.execute_ask_planner_tool(&scope, call);
         let (route, observations) = match ask_planner::run_bounded_chat_agent_loop(
-            &ask.question,
+            question,
             &slice,
             &mut budget,
             &planner_chat,
@@ -2182,6 +2214,7 @@ impl RedDBRuntime {
                 let executed = self.execute_planner_candidate_and_synthesize(
                     raw_query,
                     ask,
+                    question,
                     credential,
                     &scope,
                     &route.plan,
@@ -2207,6 +2240,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         ask: &reddb_rql::ast::AskQuery,
+        question: &str,
         credential: Option<&str>,
         scope: &crate::runtime::statement_frame::EffectiveScope,
         plan: &crate::runtime::ai::ask_planner::AskPlan,
@@ -2228,10 +2262,10 @@ impl RedDBRuntime {
         let sources_count = source_urns.len();
 
         let synthesis_prompt =
-            build_planner_synthesis_prompt(&ask.question, candidate_rql, &source_payloads);
+            build_planner_synthesis_prompt(question, candidate_rql, &source_payloads);
         let sources_fingerprint = format!("{}\n{}", candidate_rql, source_urns.join(","));
 
-        // Cost guard (pre-call) — unchanged machinery.
+        // Cost guard (pre-call) â€” unchanged machinery.
         let now = ask_cost_guard_now();
         let tenant_key = ask_cost_guard_tenant_key(scope.tenant.as_deref());
         let prompt_tokens = estimate_prompt_tokens(&synthesis_prompt);
@@ -2250,7 +2284,7 @@ impl RedDBRuntime {
         }
 
         // Synthesis with provider failover + strict citation validation
-        // (one retry) — the same pure modules as the RAG path (criterion 6).
+        // (one retry) â€” the same pure modules as the RAG path (criterion 6).
         let requested_mode = if ask.strict {
             crate::runtime::ai::strict_validator::Mode::Strict
         } else {
@@ -2603,8 +2637,8 @@ impl RedDBRuntime {
         }
     }
 
-    /// `ASK ... PLAN` (ADR 0068 §4, #1751): return the typed plan — routed
-    /// intent, candidate query, and its read-only/mutating disposition —
+    /// `ASK ... PLAN` (ADR 0068 Â§4, #1751): return the typed plan â€” routed
+    /// intent, candidate query, and its read-only/mutating disposition â€”
     /// without executing the candidate and without the synthesis call. The
     /// planner LLM has already run (routing decided); nothing downstream runs.
     /// The inspection is audited like any other ASK, with no executed query.
@@ -2638,7 +2672,7 @@ impl RedDBRuntime {
             PlanRouting::UseTool { call } => (None, None, None, Some(call)),
             PlanRouting::Unsupported { .. } => (None, None, None, None),
             // A how-to suggestion envelope carries no single executable
-            // candidate — plan-only reports no candidate columns for it.
+            // candidate â€” plan-only reports no candidate columns for it.
             PlanRouting::Suggest { .. } => (None, None, None, None),
         };
 
@@ -2794,7 +2828,7 @@ impl RedDBRuntime {
     /// queue?"); the planner routed to the how-to intent. The envelope carries
     /// a natural-language `answer` plus a `suggestion` of parser-validated
     /// statements, each flagged `mutating` with its rationale. Suggested
-    /// statements — including mutating/DDL ones — are returned but NEVER
+    /// statements â€” including mutating/DDL ones â€” are returned but NEVER
     /// executed: ASK stays free of write side-effects, so no query runs here
     /// (a future apply-command consumes this envelope). The audit row records
     /// the how-to intent and the suggested statement kinds.
@@ -2839,7 +2873,7 @@ impl RedDBRuntime {
             crate::json::to_vec(&suggestion_json).unwrap_or_else(|_| b"[]".to_vec());
 
         // The audit row records the how-to intent and the suggested statement
-        // kinds (never the raw statements — only their canonical kinds).
+        // kinds (never the raw statements â€” only their canonical kinds).
         let kinds: Vec<&str> = suggestion.iter().map(|s| s.statement_type).collect();
         let mutating_count = suggestion.iter().filter(|s| s.mutating).count();
         let plan_summary = format!(
@@ -2886,7 +2920,7 @@ impl RedDBRuntime {
         record.set("suggestion", Value::Json(suggestion_bytes));
         record.set("suggestion_count", Value::Integer(suggestion.len() as i64));
         record.set("mutating_count", Value::Integer(mutating_count as i64));
-        // The suggestion is advisory and nothing was executed — ASK never
+        // The suggestion is advisory and nothing was executed â€” ASK never
         // writes on a how-to question.
         record.set("advisory", Value::Boolean(true));
         record.set("executed", Value::Boolean(false));
@@ -2905,7 +2939,7 @@ impl RedDBRuntime {
         })
     }
 
-    /// Honest "no matching sources" outcome (ADR 0068 §4, #1748). Reached only
+    /// Honest "no matching sources" outcome (ADR 0068 Â§4, #1748). Reached only
     /// when the planner routes to retrieval-based synthesis and both retrieval
     /// passes returned no sources.
     fn build_no_matching_sources_result(
@@ -2971,7 +3005,7 @@ impl RedDBRuntime {
     }
 
     /// Structured partial-with-warning when the plan budget is exhausted
-    /// mid-plan (ADR 0068 §4, #1748). The plan stops when the cap is reached
+    /// mid-plan (ADR 0068 Â§4, #1748). The plan stops when the cap is reached
     /// or when an exploratory action would consume the final reserved step.
     fn build_budget_exhausted_result(
         &self,
@@ -3065,11 +3099,11 @@ impl RedDBRuntime {
         })
     }
 
-    /// Run the planner LLM over an already-grounded slice and route the plan —
+    /// Run the planner LLM over an already-grounded slice and route the plan â€”
     /// WITHOUT executing the candidate or synthesizing. Shared by `EXPLAIN ASK`
     /// (which reuses the funnel it already ran) and any other plan-inspection
     /// caller. The planner model is resolved independently of the synthesis
-    /// model (ADR 0068 §3) and always runs deterministic (temperature 0).
+    /// model (ADR 0068 Â§3) and always runs deterministic (temperature 0).
     fn plan_route_over_slice(
         &self,
         ask: &reddb_rql::ast::AskQuery,
@@ -3199,7 +3233,7 @@ impl RedDBRuntime {
         );
 
         // #1751: EXPLAIN ASK also surfaces the routed intent and candidate
-        // query — running at most the planner call, never execution or
+        // query â€” running at most the planner call, never execution or
         // synthesis. When the planner is disabled or the funnel grounded
         // nothing, the intent is reported as `unknown` with no candidate.
         let (intent_label, candidate_query) = if self.ask_planner_enabled() {
@@ -4727,7 +4761,7 @@ fn sse_source_rows_from_sources_json(
 /// - The Stage-2 candidate-collection list and Stage-4 filtered rows
 ///   become [`ContextBlock`]s tagged `AskPipelineRow` so the redactor
 ///   applies the strictest tenant policy.
-/// - The user question lands in `user_question` — the injection
+/// - The user question lands in `user_question` â€” the injection
 ///   detector runs over it before render.
 /// - A small operator system prompt is pinned inline; it can move to
 ///   config (`ai.prompt.system`) once a follow-up issue lands.
@@ -4746,7 +4780,7 @@ fn sse_source_rows_from_sources_json(
 /// can capture it without breaking the user's flow.
 ///
 /// FOLLOW-UP: a production `SecretRedactor` location was not
-/// identified during Lane 4/5 wiring — the runtime currently uses the
+/// identified during Lane 4/5 wiring â€” the runtime currently uses the
 /// `prompt_template::SecretRedactor::new()` defaults, which are the
 /// canonical pattern set. If the audit pipeline grows a separate
 /// redactor with operator-tunable patterns, swap the constructor here.
@@ -4755,7 +4789,7 @@ fn sse_source_rows_from_sources_json(
 ///
 /// Either the planner fully handled the ASK (a cited factual answer or a
 /// structured mutating refusal), or it classified a non-factual intent and
-/// the caller must run the ADR 0013 RAG path unchanged — carrying the routed
+/// the caller must run the ADR 0013 RAG path unchanged â€” carrying the routed
 /// intent so the downstream audit row records the routing decision.
 enum PlannerPrepass {
     Handled(Box<RuntimeQueryResult>),
@@ -4780,7 +4814,7 @@ struct PlannerSynthesis {
 
 /// Build the planner's narrowed slice from the funnel context: candidate
 /// collections with per-collection retrieval scores and columns. Only this
-/// slice reaches the planner LLM — the raw catalog never does.
+/// slice reaches the planner LLM â€” the raw catalog never does.
 fn narrowed_slice_from_context(
     ctx: &crate::runtime::ask_pipeline::AskContext,
 ) -> crate::runtime::ai::ask_planner::NarrowedSlice {
@@ -5098,7 +5132,7 @@ fn render_prompt(ctx: &crate::runtime::ask_pipeline::AskContext, question: &str)
     // citation markers to every factual claim it makes. `N` is the
     // 1-indexed position into the flat sources list (in the order the
     // pipeline rendered them). Markers must be inline and immediately
-    // after the supported claim — never on their own line, never as a
+    // after the supported claim â€” never on their own line, never as a
     // footnote definition. The server post-parses these via
     // `CitationParser` and exposes a structured `citations` array.
     const SYSTEM_PROMPT: &str = "You are an AI assistant answering questions about data in RedDB. \
@@ -5812,7 +5846,7 @@ mod planner_scope_tests {
 
 #[cfg(test)]
 mod render_prompt_tests {
-    //! Lane 4/5 wiring: stage-4 output → `PromptTemplate::render` →
+    //! Lane 4/5 wiring: stage-4 output â†’ `PromptTemplate::render` â†’
     //! flat-string consumed by the legacy provider drivers. Pins the
     //! contract that AskContext rows actually reach the rendered
     //! prompt and that the inline `SecretRedactor` zaps planted
@@ -5922,7 +5956,7 @@ mod render_prompt_tests {
         );
     }
 
-    /// Empty AskContext still produces a non-empty prompt — system
+    /// Empty AskContext still produces a non-empty prompt â€” system
     /// preamble + question survive even with no candidate rows.
     #[test]
     fn render_prompt_handles_empty_context() {
@@ -5977,7 +6011,7 @@ mod h3_cover_agreement_tests {
 
 /// Issue #393: integration-style coverage for the citation wedge.
 ///
-/// We don't have a stubbable LLM transport on the SQL ASK path yet —
+/// We don't have a stubbable LLM transport on the SQL ASK path yet â€”
 /// the real provider call goes through `block_on_ai` and an HTTPS
 /// client. To still cover the contract end-to-end, these tests
 /// substitute the LLM's role: take canned answer strings (as if a
@@ -5987,7 +6021,7 @@ mod h3_cover_agreement_tests {
 /// `validation` columns.
 ///
 /// A real fake-provider harness is tracked in the issue follow-up
-/// (#395 — strict validator + retry) which will need to inject
+/// (#395 â€” strict validator + retry) which will need to inject
 /// transports anyway.
 #[cfg(test)]
 mod citation_wedge_tests {
@@ -6020,7 +6054,7 @@ mod citation_wedge_tests {
 
         let arr = cit.as_array().expect("citations is array");
         assert_eq!(arr.len(), 2);
-        // First marker: `[^1]` at end of `…Q3` slice.
+        // First marker: `[^1]` at end of `â€¦Q3` slice.
         let first = arr[0].as_object().expect("obj");
         assert_eq!(first.get("marker").and_then(|v| v.as_u64()), Some(1));
         assert_eq!(first.get("source_index").and_then(|v| v.as_u64()), Some(0));
@@ -6257,14 +6291,14 @@ mod citation_wedge_tests {
     }
 
     /// Issue #394: out-of-range source_index gets a JSON `null` urn
-    /// rather than panicking or dropping the citation entry — the
+    /// rather than panicking or dropping the citation entry â€” the
     /// validation column already flags the marker.
     #[test]
     fn citation_urn_is_null_when_source_index_out_of_range() {
         let answer = "X[^5].";
         let r = parse_citations(answer, 1);
         // parser produces a warning, not a citation, for out-of-range
-        // markers — so synthesize a citation with an unsafe index to
+        // markers â€” so synthesize a citation with an unsafe index to
         // pin the serializer's bounds check directly.
         use crate::runtime::ai::citation_parser::Citation;
         let cit = vec![Citation {

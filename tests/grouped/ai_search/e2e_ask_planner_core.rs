@@ -354,6 +354,53 @@ fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
 }
 
 #[test]
+fn thread_followup_uses_prior_question_and_fresh_ranking() {
+    let _env = env_lock().lock().expect("env lock");
+    let ranking = "SELECT name, entities FROM red.collections WHERE internal = false ORDER BY entities DESC, name LIMIT 1";
+    let stub = ScriptedStub::start(vec![
+        format!(r#"{{"intent":"factual","query":"{ranking}"}}"#),
+        "Caixas [^1]".into(),
+        r#"{"intent":"factual","tool":{"name":"reddb_catalog","arguments":{}}}"#.into(),
+        format!(r#"{{"intent":"factual","query":"{ranking} OFFSET 1"}}"#),
+        "Lotes [^1]".into(),
+    ]);
+    let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
+    let _url = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
+    let _key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
+    let rt = open_rt();
+    exec(&rt, "CREATE TABLE caixas (id INT)");
+    exec(&rt, "CREATE TABLE lotes (id INT)");
+    exec(&rt, "INSERT INTO caixas (id) VALUES (1),(2)");
+    exec(&rt, "INSERT INTO lotes (id) VALUES (1)");
+    let first = rt
+        .execute_query("ASK 'Qual collection tem mais linhas?' THREAD 'new'")
+        .unwrap();
+    let token = text(&first.result.records[0], "continuation").unwrap();
+    let second = rt
+        .execute_query(&format!("ASK 'E a segunda maior?' THREAD '{token}'"))
+        .unwrap();
+    let row = &second.result.records[0];
+    assert_ne!(text(row, "continuation").unwrap(), token);
+    assert_eq!(
+        text(row, "final_query").unwrap(),
+        format!("{ranking} OFFSET 1")
+    );
+    let trace = json(row, "reasoning");
+    let steps = trace["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["tool"].as_str(), Some("reddb_catalog"));
+    assert_eq!(steps[1]["tool"].as_str(), Some("reddb_final_query"));
+    let sources = json(row, "sources_flat");
+    assert_eq!(
+        sources.as_array().unwrap()[0]["payload"]["name"].as_str(),
+        Some("lotes")
+    );
+    let calls = stub.chat_bodies();
+    assert!(calls[2].contains("Qual collection tem mais linhas?"));
+    assert!(calls[2].contains("E a segunda maior?"));
+    assert!(!calls[2].contains("Caixas [^1]"));
+}
+
+#[test]
 fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     let _env = env_lock().lock().expect("env lock");
 
