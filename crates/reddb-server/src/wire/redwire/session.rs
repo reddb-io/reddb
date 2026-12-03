@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::application::{OperationContext, OperationContextFactory, OperationContextInput};
+use crate::auth::browser_token::{BrowserTokenError, TokenType, VerifiedBrowserCredential};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
 use crate::runtime::query_request::{
@@ -56,6 +57,7 @@ struct AuthedSession {
     role: Role,
     tenant: Option<String>,
     session_id: String,
+    browser_login: Option<Arc<VerifiedBrowserCredential>>,
     _lease: Option<crate::auth::store::ConnectionLease>,
 }
 
@@ -593,6 +595,42 @@ where
             );
             queue_send(&out_tx, err_frame).await?;
             continue;
+        }
+
+        // Closing or cancelling work needs no grant. Every new data operation,
+        // including prepared execution and input-stream writes, passes here.
+        if let Some(login) = session.browser_login.as_ref().filter(|_| {
+            !matches!(
+                frame.kind,
+                MessageKind::Bye
+                    | MessageKind::Ping
+                    | MessageKind::StreamCancel
+                    | MessageKind::Cancel
+            )
+        }) {
+            let authority = runtime.browser_token_authority();
+            let login = Arc::clone(login);
+            match redwire_spawn_blocking(&runtime, move || {
+                authority
+                    .ok_or(BrowserTokenError::Unavailable)?
+                    .require_live(&login, crate::auth::now_ms())
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    queue_send(
+                        &out_tx,
+                        build_error_frame_lossy(frame.correlation_id, &reason.to_string()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_execution_error(&out_tx, frame.correlation_id, error).await?;
+                    continue;
+                }
+            }
         }
 
         match frame.kind {
@@ -1538,12 +1576,12 @@ where
             let browser_token = raw.clone();
             let validation = redwire_spawn_blocking(runtime, move || {
                 let now = (crate::auth::now_ms() / 1000) as i64;
-                authority.validate_access(&browser_token, now)
+                authority.validate(&browser_token, TokenType::Access, now)
             })
             .await;
-            let identity = match validation {
-                Ok(Ok(identity)) => Some(identity),
-                Ok(Err(crate::auth::browser_token::BrowserTokenError::Decode(_))) => None,
+            let login = match validation {
+                Ok(Ok(login)) => Some(login),
+                Ok(Err(BrowserTokenError::Decode(_))) => None,
                 _ => {
                     send_auth_refusal(
                         stream,
@@ -1554,7 +1592,8 @@ where
                     return Ok(None);
                 }
             };
-            if let Some(identity) = identity {
+            if let Some(login) = login {
+                let identity = &login.identity;
                 let lease = match acquire_local_connection_lease(
                     auth_store,
                     identity.tenant.as_deref(),
@@ -1579,9 +1618,10 @@ where
                 )?);
                 stream.write_all(&ok).await?;
                 return Ok(Some(AuthedSession {
-                    username: identity.username,
+                    username: identity.username.clone(),
                     role: identity.role,
-                    tenant: identity.tenant,
+                    tenant: identity.tenant.clone(),
+                    browser_login: Some(Arc::new(login)),
                     session_id,
                     _lease: lease,
                 }));
@@ -1627,6 +1667,7 @@ where
                     username,
                     role,
                     tenant,
+                    browser_login: None,
                     session_id,
                     _lease: lease,
                 }));
@@ -1669,6 +1710,7 @@ where
                 username,
                 role,
                 tenant,
+                browser_login: None,
                 session_id,
                 _lease: lease,
             }))
@@ -1820,6 +1862,7 @@ where
         username,
         role,
         tenant: user.and_then(|u| u.tenant_id),
+        browser_login: None,
         session_id,
         _lease: Some(lease),
     }))

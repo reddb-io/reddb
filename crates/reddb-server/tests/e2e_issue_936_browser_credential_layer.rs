@@ -38,7 +38,7 @@ use reddb_wire::redwire::{
     build_open_stream_frame, build_query_frame, read_frame_async, write_frame_async, Frame,
     MessageKind, OpenStreamRequest, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -482,8 +482,7 @@ async fn established_session_survives_access_token_expiry() {
         "precondition: the access token is now expired"
     );
 
-    // The established session still serves a query — auth was the
-    // handshake, not each frame.
+    // The access JWT expired, but its login is still active.
     write_frame(
         &mut stream,
         &build_query_frame(11, "SELECT id, name FROM widgets").expect("query frame"),
@@ -748,12 +747,19 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
         .find(|p| std::fs::read_to_string(p).unwrap().contains("\"east\""))
         .unwrap();
     let saved = std::fs::read(east_record).unwrap();
-    std::fs::write(east_record, "incomplete record").unwrap();
     let wire = std::fs::read_to_string(tmp.path().join("first/redwire"))
         .unwrap()
         .parse()
         .unwrap();
     let access = json_field(&replies[0].body, "access_token").unwrap();
+    let (mut open, handshake) = oauth_jwt_handshake(wire, access).await;
+    assert_eq!(handshake.kind, MessageKind::AuthOk);
+    std::fs::write(east_record, "incomplete record").unwrap();
+    write_frame(&mut open, &build_query_frame(12, "SELECT 1").unwrap()).await;
+    let refused = read_frame(&mut open).await;
+    assert_eq!(refused.kind, MessageKind::Error);
+    assert_eq!(refused.correlation_id, 12);
+    assert_eq!(&refused.payload[..], b"credential registry unavailable");
     assert_eq!(
         oauth_jwt_handshake(wire, access).await.1.kind,
         MessageKind::AuthFail
@@ -790,7 +796,7 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
 }
 
 #[tokio::test]
-async fn redwire_logout_refuses_new_connections_on_warm_and_cold_workers() {
+async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let wire_addr = |worker: &str| -> SocketAddr {
@@ -834,6 +840,8 @@ async fn redwire_logout_refuses_new_connections_on_warm_and_cold_workers() {
     );
     let (mut admitted, handshake) = oauth_jwt_handshake(wire, &access).await;
     assert_eq!(handshake.kind, MessageKind::AuthOk);
+    let (mut other, handshake) = oauth_jwt_handshake(wire, &other_access).await;
+    assert_eq!(handshake.kind, MessageKind::AuthOk);
 
     // JWT timestamps have second precision. Exercise two distinct signed access tokens.
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -847,12 +855,35 @@ async fn redwire_logout_refuses_new_connections_on_warm_and_cold_workers() {
             MessageKind::AuthOk
         );
     }
+    for socket in [&mut admitted, &mut other] {
+        write_frame(socket, &build_query_frame(10, "SELECT 1").unwrap()).await;
+        assert_eq!(read_frame(socket).await.kind, MessageKind::Result);
+    }
 
     // A tab can log out with the cookie from immediately before rotation.
     assert_eq!(
         http_post(issuer.1, "/auth/browser/logout", "", Some(&cookie)).status,
         200
     );
+    // These are the same two sockets on the second worker, with no reconnect.
+    let query = build_query_frame(11, "SELECT 1").unwrap();
+    write_frame(&mut admitted, &query).await;
+    let refused = read_frame(&mut admitted).await;
+    assert_eq!(refused.kind, MessageKind::Error);
+    assert_eq!(refused.correlation_id, query.correlation_id);
+    assert_eq!(&refused.payload[..], b"browser credential has been revoked");
+    assert_eq!(
+        timeout(EXCHANGE_TIMEOUT, admitted.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    write_frame(&mut other, &query).await;
+    let result = read_frame(&mut other).await;
+    assert_eq!(result.kind, MessageKind::Result);
+    assert_eq!(result.correlation_id, query.correlation_id);
     for token in [&access[..], new_access] {
         assert_eq!(
             oauth_jwt_handshake(wire, token).await.1.kind,
@@ -863,9 +894,7 @@ async fn redwire_logout_refuses_new_connections_on_warm_and_cold_workers() {
         oauth_jwt_handshake(wire, &other_access).await.1.kind,
         MessageKind::AuthOk
     );
-    write_frame(&mut admitted, &build_query_frame(11, "SELECT 1").unwrap()).await;
-    assert_eq!(read_frame(&mut admitted).await.kind, MessageKind::Result);
-    drop((admitted, issuer, verifier));
+    drop((admitted, other, issuer, verifier));
 
     let _cold = worker(root, "cold", false);
     let wire = wire_addr("cold");

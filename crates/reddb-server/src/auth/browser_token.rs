@@ -44,7 +44,8 @@
 //! and the refresh token carries it in the family portion of its `jti`.
 //! Rotation atomically replaces the live member of the family. A new RedWire
 //! connection checks the signed access JWT and reads the current family from
-//! the database credential registry. Logout removes that family.
+//! the database credential registry. The connection rechecks that family before
+//! admitting each new data command. Logout removes the family for this login.
 
 use super::credential_registry::{owner_key, session_keys, CredentialRegistry, Grant};
 use super::UserId;
@@ -164,6 +165,15 @@ pub struct BrowserIdentity {
     pub username: String,
     pub tenant: Option<String>,
     pub role: Role,
+}
+
+/// Claims verified at admission. The owner key and login ID suffice for later
+/// registry checks without retaining the bearer JWT or renewing its lifetime.
+pub(crate) struct VerifiedBrowserCredential {
+    pub(crate) identity: BrowserIdentity,
+    owner: String,
+    kind: TokenType,
+    id: String,
 }
 
 /// Reasons a token is refused. Kept distinct so the WS handshake and the
@@ -443,13 +453,19 @@ impl BrowserTokenAuthority {
 
     /// Mint access for the same login from a live refresh token.
     pub fn issue_access(&self, refresh: &str, now: i64) -> Result<String, String> {
-        let (identity, jti) = self
+        let credential = self
             .validate(refresh, TokenType::Refresh, now)
             .map_err(|e| e.to_string())?;
-        let (family, _) = jti
+        let (family, _) = credential
+            .id
             .split_once('.')
             .ok_or("refresh token has no session ID")?;
-        self.encode(&identity, TokenType::Access, now, family.to_owned())
+        self.encode(
+            &credential.identity,
+            TokenType::Access,
+            now,
+            family.to_owned(),
+        )
     }
 
     fn encode(
@@ -545,7 +561,7 @@ impl BrowserTokenAuthority {
         now: i64,
     ) -> Result<BrowserIdentity, BrowserTokenError> {
         self.validate(token, TokenType::Access, now)
-            .map(|(identity, _)| identity)
+            .map(|credential| credential.identity)
     }
 
     /// Verify a refresh token presented (as a cookie) at the refresh
@@ -556,19 +572,19 @@ impl BrowserTokenAuthority {
         now: i64,
     ) -> Result<BrowserIdentity, BrowserTokenError> {
         self.validate(token, TokenType::Refresh, now)
-            .map(|(identity, _)| identity)
+            .map(|credential| credential.identity)
     }
 
     /// Signature + issuer + audience are verified by the vetted
     /// `jsonwebtoken` decode; the temporal checks (`exp`/`nbf`) run here
     /// against the injected `now` so the clock is testable — mirroring
     /// the injected-clock pattern of [`super::oauth::OAuthValidator`].
-    fn validate(
+    pub(crate) fn validate(
         &self,
         token: &str,
         expected: TokenType,
         now: i64,
-    ) -> Result<(BrowserIdentity, String), BrowserTokenError> {
+    ) -> Result<VerifiedBrowserCredential, BrowserTokenError> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.set_audience(&[self.config.audience.as_str()]);
@@ -600,33 +616,46 @@ impl BrowserTokenAuthority {
         }
         let role = Role::from_str(&claims.role).ok_or(BrowserTokenError::BadRole(claims.role))?;
         let owner = owner_key(&UserId::from_parts(claims.tenant.as_deref(), &claims.sub));
-        let registry = self.registry.read();
         let id = match expected {
             TokenType::Access => claims.sid,
             TokenType::Refresh => claims.jti,
         }
         .ok_or(BrowserTokenError::Revoked)?;
-        let grant = match expected {
-            TokenType::Access => registry.refresh_family(&owner, &id),
-            TokenType::Refresh => registry.get(&owner, &format!("r:{id}")),
-        }
-        .map_err(|_| BrowserTokenError::Unavailable)?
-        .ok_or(BrowserTokenError::Revoked)?;
-        if grant.expires_ms <= epoch_ms(now)
-            || grant.username != claims.sub
-            || grant.tenant != claims.tenant
-            || grant.role != role.as_str()
-        {
-            return Err(BrowserTokenError::Revoked);
-        }
-        Ok((
-            BrowserIdentity {
+        let credential = VerifiedBrowserCredential {
+            identity: BrowserIdentity {
                 username: claims.sub,
                 tenant: claims.tenant,
                 role,
             },
+            owner,
+            kind: expected,
             id,
-        ))
+        };
+        self.require_live(&credential, epoch_ms(now))?;
+        Ok(credential)
+    }
+
+    pub(crate) fn require_live(
+        &self,
+        credential: &VerifiedBrowserCredential,
+        now_ms: u128,
+    ) -> Result<(), BrowserTokenError> {
+        let registry = self.registry.read();
+        let grant = match credential.kind {
+            TokenType::Access => registry.refresh_family(&credential.owner, &credential.id),
+            TokenType::Refresh => registry.get(&credential.owner, &format!("r:{}", credential.id)),
+        }
+        .map_err(|_| BrowserTokenError::Unavailable)?
+        .ok_or(BrowserTokenError::Revoked)?;
+        let identity = &credential.identity;
+        if grant.expires_ms <= now_ms
+            || grant.username != identity.username
+            || grant.tenant != identity.tenant
+            || grant.role != identity.role.as_str()
+        {
+            return Err(BrowserTokenError::Revoked);
+        }
+        Ok(())
     }
 
     /// `Set-Cookie` value that installs the refresh token. `HttpOnly`
