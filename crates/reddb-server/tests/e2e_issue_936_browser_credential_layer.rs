@@ -797,6 +797,10 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
 
 #[tokio::test]
 async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
+    use reddb_wire::query_with_params::encode_query_with_params;
+    use reddb_wire::redwire::{
+        build_request_frame, encode_execute_prepared_payload, encode_prepare_payload,
+    };
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let wire_addr = |worker: &str| -> SocketAddr {
@@ -807,6 +811,8 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
     };
     let issuer = worker(root, "first", false);
     let verifier = worker(root, "second", false);
+    let third = worker(root, "third", false);
+    let fourth = worker(root, "fourth", false);
     let wire = wire_addr("second");
     let login = || {
         let response = http_post(
@@ -859,6 +865,34 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         write_frame(socket, &build_query_frame(10, "SELECT 1").unwrap()).await;
         assert_eq!(read_frame(socket).await.kind, MessageKind::Result);
     }
+    // Exercise each query format on a separate worker with the same login.
+    let mut additional = Vec::new();
+    for (name, kind, payload) in [
+        (
+            "first",
+            MessageKind::QueryWithParams,
+            encode_query_with_params("SELECT 1", &[]).unwrap(),
+        ),
+        ("third", MessageKind::QueryBinary, b"SELECT 1".to_vec()),
+        (
+            "fourth",
+            MessageKind::ExecutePrepared,
+            encode_execute_prepared_payload(1, &[]).unwrap(),
+        ),
+    ] {
+        let (mut socket, ok) = oauth_jwt_handshake(wire_addr(name), new_access).await;
+        assert_eq!(ok.kind, MessageKind::AuthOk);
+        if kind == MessageKind::ExecutePrepared {
+            let payload = encode_prepare_payload(1, "SELECT 1").unwrap();
+            write_frame(
+                &mut socket,
+                &build_request_frame(10, MessageKind::Prepare, payload).unwrap(),
+            )
+            .await;
+            assert_eq!(read_frame(&mut socket).await.kind, MessageKind::PreparedOk);
+        }
+        additional.push((socket, build_request_frame(11, kind, payload).unwrap()));
+    }
 
     // A tab can log out with the cookie from immediately before rotation.
     assert_eq!(
@@ -884,6 +918,13 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
     let result = read_frame(&mut other).await;
     assert_eq!(result.kind, MessageKind::Result);
     assert_eq!(result.correlation_id, query.correlation_id);
+    for (mut socket, request) in additional {
+        write_frame(&mut socket, &request).await;
+        let refused = read_frame(&mut socket).await;
+        assert_eq!(refused.correlation_id, request.correlation_id);
+        assert_eq!(refused.kind, MessageKind::Error);
+        assert_eq!(&refused.payload[..], b"browser credential has been revoked");
+    }
     for token in [&access[..], new_access] {
         assert_eq!(
             oauth_jwt_handshake(wire, token).await.1.kind,
@@ -894,7 +935,7 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         oauth_jwt_handshake(wire, &other_access).await.1.kind,
         MessageKind::AuthOk
     );
-    drop((admitted, other, issuer, verifier));
+    drop((admitted, other, issuer, verifier, third, fourth));
 
     let _cold = worker(root, "cold", false);
     let wire = wire_addr("cold");

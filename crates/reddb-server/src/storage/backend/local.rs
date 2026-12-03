@@ -184,11 +184,17 @@ impl RemoteBackend for LocalBackend {
 
 impl AtomicRemoteBackend for LocalBackend {
     fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        match fs::read(confined_path(key)?) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(BackendError::Transport(e.to_string())),
-        }
+        let file = match fs::File::open(confined_path(key)?) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(BackendError::Transport(e.to_string())),
+        };
+        // Control records are usually small. Stream the freshly opened file
+        // through EOF without querying its length first.
+        let mut bytes = Vec::new();
+        std::io::copy(&mut std::io::BufReader::new(file), &mut bytes)
+            .map_err(|e| BackendError::Transport(e.to_string()))?;
+        Ok(Some(bytes))
     }
 
     fn object_version(
