@@ -1380,7 +1380,15 @@ impl RedDBRuntime {
             ));
         }
         let scope = self.ai_scope();
-        if self.inner.auth_store.read().is_some() && scope.auth_principal.is_none() {
+        if scope.auth_principal.is_none()
+            && (self
+                .inner
+                .auth_store
+                .read()
+                .as_ref()
+                .is_some_and(|store| store.is_enabled())
+                || self.oauth_validator().is_some())
+        {
             return Err(RedDBError::Query(
                 "permission denied: ASK conversation requires an authenticated principal".into(),
             ));

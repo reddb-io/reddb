@@ -372,10 +372,15 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
     exec(&rt, "CREATE TABLE lotes (id INT)");
     exec(&rt, "INSERT INTO caixas (id) VALUES (1),(2)");
     exec(&rt, "INSERT INTO lotes (id) VALUES (1)");
+    exec(&rt, "CREATE TABLE arquivos (id INT)");
+    exec(&rt, "INSERT INTO arquivos (id) VALUES (1)");
     let first = rt
         .execute_query("ASK 'Qual collection tem mais linhas?' THREAD 'new'")
         .unwrap();
     let token = text(&first.result.records[0], "continuation").unwrap();
+    // Change the ranking between turns. The new second-place row must be read on turn two.
+    exec(&rt, "INSERT INTO caixas (id) VALUES (3)");
+    exec(&rt, "INSERT INTO lotes (id) VALUES (2)");
     let second = rt
         .execute_query(&format!("ASK 'E a segunda maior?' THREAD '{token}'"))
         .unwrap();
