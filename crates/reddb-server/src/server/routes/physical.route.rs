@@ -515,11 +515,52 @@ fn physical_stats(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpR
     ))
 }
 
-fn physical_checkpoint(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().checkpoint() {
-        Ok(()) => json_ok("checkpoint completed"),
-        Err(err) => json_error(500, err.to_string()),
-    })
+/// `POST /checkpoint`. A scheduler's periodic checkpoint sends
+/// `{"defer_read_collections": true}`: a large table a scan holds may then be
+/// left for a later checkpoint instead of being copied with every writer
+/// waiting (`RedDBRuntime::checkpoint_deferring_read_collections`). Without
+/// it, as an operator, a backup or a snapshot asks, every change is published.
+fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let body = match crate::server::request_body::parse_json_body_allow_empty(req.body) {
+        Ok(body) => body,
+        Err(response) => return Some(response),
+    };
+    let defer = match body.get("defer_read_collections") {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(defer) => defer,
+            None => {
+                return Some(json_error(
+                    400,
+                    "'defer_read_collections' must be a boolean",
+                ))
+            }
+        },
+    };
+    if !defer {
+        return Some(match server.native_use_cases().checkpoint() {
+            Ok(()) => json_ok("checkpoint completed"),
+            Err(err) => json_error(500, err.to_string()),
+        });
+    }
+    Some(
+        match server.runtime.checkpoint_deferring_read_collections() {
+            Ok(deferred) => {
+                let mut object = crate::json::Map::new();
+                object.insert("ok".to_string(), JsonValue::Bool(true));
+                object.insert(
+                    "message".to_string(),
+                    JsonValue::String("checkpoint completed".to_string()),
+                );
+                object.insert(
+                    "deferred_collections".to_string(),
+                    JsonValue::Array(deferred.into_iter().map(JsonValue::String).collect()),
+                );
+                json_response(200, JsonValue::Object(object))
+            }
+            Err(err) => json_error(500, err.to_string()),
+        },
+    )
 }
 
 fn physical_snapshot_create(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {

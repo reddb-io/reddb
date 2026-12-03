@@ -15,7 +15,7 @@
 #![allow(clippy::too_many_arguments)] // Relocated native host entrypoints.
 
 mod backing;
-pub use backing::{CleanBackingCut, PagedEntityCursor};
+pub use backing::{BackingRefusal, CleanBackingCut, PagedEntityCursor};
 mod graph_index_merge;
 
 use parking_lot::RwLock;
@@ -3554,7 +3554,7 @@ mod tests {
             seen,
             Some(true),
             "the confirmation was lost: {}",
-            manager.backing_delta_refusal(7, 8)
+            manager.backing_delta_refusal(7, 8).reason()
         );
 
         // A removal nobody confirmed still needs the collection published again.
@@ -3563,7 +3563,7 @@ mod tests {
             .try_with_unshared_backing_delta(7, 8, |_| ((), None))
             .is_none());
         assert_eq!(
-            manager.backing_delta_refusal(7, 8),
+            manager.backing_delta_refusal(7, 8).reason(),
             "rows were removed without a WAL record"
         );
     }
@@ -3614,7 +3614,7 @@ mod tests {
                 applied.is_some(),
                 outwaits,
                 "{rows} rows: {}",
-                manager.backing_delta_refusal(7, 8)
+                manager.backing_delta_refusal(7, 8).reason()
             );
             reader.join().expect("reader");
         }

@@ -365,7 +365,17 @@ impl crate::RedDBRuntime {
             }
             (None, None) => return Ok(()),
         }
-        self.checkpoint_local()
+        // A checkpoint by volume may leave a table a scan holds for later,
+        // as a periodic one may: copying it would hold this statement and
+        // every other writer for the whole table. One by memory pressure may
+        // not: it is taken to make resident rows evictable, and a deferred
+        // table keeps every changed row resident and its WAL uncut.
+        let deferral = if outgrowing.is_some() && self.reader_deferral_available() {
+            crate::storage::unified::store::ReaderDeferral::Allowed
+        } else {
+            crate::storage::unified::store::ReaderDeferral::Never
+        };
+        self.checkpoint_local_with(deferral)
     }
 
     pub(super) fn try_reserve_memory_growth(

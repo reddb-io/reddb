@@ -259,8 +259,8 @@ Exit codes:
 | `reddb_writer_lease_state{state="not_held"}` | == 1 | Split-brain risk if role is primary. |
 | `reddb_backup_age_seconds` | `> 3600` | DR posture degraded. |
 | `reddb_wal_archive_lag_records` | `> 10000` | Archive stuck (S3 down? credentials wrong?). |
-| `reddb_checkpoint_deferred_wal_bytes` | above zero for more than three checkpoint periods | A table has been read by the same long scan through several checkpoints; its changes are only in the WAL, which is not cut. See [WAL & Recovery](../engine/wal.md#a-table-a-reader-holds). |
-| `reddb_checkpoint_forced_publications_total` | rising | A table stayed held by a reader until the WAL reached its 256 MiB bound and was copied whole with writers waiting. Find the scan that never ends. |
+| `reddb_checkpoint_deferred_wal_bytes` | above zero for more than three checkpoint periods | Periodic checkpoints keep leaving a table a long scan holds unpublished; its changes are only in the WAL, which is not cut. See [WAL & Recovery](../engine/wal.md#a-table-a-reader-holds). |
+| `reddb_checkpoint_forced_publications_total` | rising | A periodic checkpoint found a table held by a reader with the WAL at its bound (256 MiB or a quarter of resident memory) and copied the table with writers waiting. Find the scan that does not end. |
 | `reddb_replica_apply_errors_total{kind="divergence"}` | `> 0` | Corruption / split-brain — page operator now. |
 | `reddb_replica_apply_errors_total{kind="gap"}` | rising | Replica is unhealthy; consider rebootstrap. |
 | `reddb_replica_lag_records` | `> 100000` | Replica too far behind to be promoted safely. |

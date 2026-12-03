@@ -59,35 +59,50 @@ A checkpoint writes the changes of a large table as a delta, in place, on
 the pages the previous checkpoint published. It can do that only while no
 reader is on those pages: a scan of the table holds them for as long as it
 runs. A checkpoint used to wait three seconds for such a scan with every
-writer held, and then copy the whole table and rebuild its indexes, still
-with writers held, and wait for the scan to end before installing the copy.
-A 3.6-second scan of a 308,000-row table held writers for 75 seconds that way.
+writer held, then copy the whole table and rebuild its indexes, still with
+writers held, and wait for the scan to end before installing the copy. A
+3.6-second scan of a 308,000-row table held writers for 75 seconds that way.
 
-The periodic checkpoint now leaves such a table where the previous
-checkpoint published it:
+A periodic checkpoint may instead leave such a table where the previous
+checkpoint published it. A scheduler asks for one with
 
-- It waits 50 ms for the reader, publishes every other collection, and keeps
-  the table's previous checkpoint state. The log says
-  `checkpoint defers a collection a reader holds`.
-- It does not cut the WAL, which holds the table's changes since its last
-  publication. Recovery replays the whole WAL over the new catalog, as after
-  a crash between a publication and its cut: a row's last WAL image wins.
-- The next checkpoint writes the table's changes, all of them since its last
-  publication, as one delta, and cuts the WAL.
-- Three checkpoints in a row (or 15 minutes) may defer a table as soon as
-  they find a reader. Later ones first wait for its readers without holding
-  writers (the reader patience, 10 to 60 seconds), then for one second with
-  them held and new readers queued, before deferring it again, with a
-  warning.
-- Once the WAL reaches 256 MiB nothing is deferred: the table is copied as
-  before and the checkpoint waits for its reader. Only a reader that outlasts
-  every wait for a quarter of an hour gets there
-  (`reddb_checkpoint_forced_publications_total`).
+```bash
+curl -X POST http://127.0.0.1:5000/checkpoint \
+  -H 'content-type: application/json' -d '{"defer_read_collections": true}'
+# {"ok":true,"message":"checkpoint completed","deferred_collections":["usage_ratings"]}
+```
 
-An explicit checkpoint (`POST /checkpoint`, gRPC, shutdown) and the ones a
-backup, snapshot or fork takes never defer: they copy the data file and need
-every change in it. A store with a remote backend or a serverless WAL archive
-does not defer either.
+and a checkpoint by write volume does it on its own. Then:
+
+- Before it holds writers it waits up to 5 seconds for scans of the large
+  tables it is about to write, as every checkpoint does (10 to 60 seconds
+  for the others). A scan that is still running after that, or that starts
+  later, is waited for 50 ms with writers held; if a reader is all that keeps
+  the delta out, the table is left as it was published and the log says
+  `checkpoint defers a collection a reader holds`. Every other collection is
+  published.
+- That checkpoint does not cut the WAL, which holds the table's changes
+  since its last publication. Recovery replays the whole WAL over the new
+  catalog, as after a crash between a publication and its cut: a row's last
+  WAL image wins.
+- The next checkpoint writes all of the table's changes since its last
+  publication as one delta and cuts the WAL.
+- After three checkpoints in a row (or 15 minutes) that left the WAL uncut,
+  whatever tables they deferred, the next ones wait for the readers first:
+  up to the full patience without writers held, then one second with them
+  held and new readers queued, before deferring again, with a warning.
+- Nothing is deferred once the WAL reaches 256 MiB or a quarter of the
+  store's resident memory, whichever is less: recovery replays that WAL into
+  memory. The table is then copied as before and the checkpoint waits for its
+  reader (`reddb_checkpoint_forced_publications_total`).
+
+A checkpoint without the flag never defers: an operator's (`POST
+/checkpoint`, gRPC, CLI, shutdown), and the ones a backup, a snapshot or a
+fork takes, because they copy the data file and need every change in it. A
+checkpoint by memory pressure never defers either: it must make resident
+rows evictable. A store with a remote backend, a serverless WAL archive or a
+writer lease never defers, since a snapshot of its data file follows every
+checkpoint.
 
 Metrics: `reddb_checkpoint_reader_deferrals_total`,
 `reddb_checkpoint_deferred_collections`, `reddb_checkpoint_deferred_wal_bytes`,

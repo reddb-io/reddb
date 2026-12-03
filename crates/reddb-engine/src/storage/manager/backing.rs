@@ -17,6 +17,43 @@ const UNSHARED_BACKING_WAIT: std::time::Duration = std::time::Duration::from_mil
 const UNSHARED_BACKING_WAIT_PER_ROW: std::time::Duration = std::time::Duration::from_micros(25);
 const UNSHARED_BACKING_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Why a delta could not have a collection's base to itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackingRefusal {
+    /// A reader holds the base's lock: a scan in progress.
+    ReaderHoldsLock,
+    /// A reader holds the base's source: a cursor that outlives its scan.
+    ReaderHoldsSource,
+    /// A reader held the base and had left by the time this was asked.
+    ReaderLeft,
+    NoBacking,
+    OtherRoot,
+    TooManyRemovals,
+    UnloggedRemovals,
+}
+
+impl BackingRefusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::ReaderHoldsLock => "a reader holds the backing lock",
+            Self::ReaderHoldsSource => "a reader holds the backing source",
+            Self::ReaderLeft => "a reader held the backing and has left",
+            Self::NoBacking => "the collection has no backing",
+            Self::OtherRoot => "the backing was published from another root",
+            Self::TooManyRemovals => "more rows were removed than one delta takes",
+            Self::UnloggedRemovals => "rows were removed without a WAL record",
+        }
+    }
+
+    /// Whether a reader, and nothing else, kept the delta from the base.
+    pub fn is_reader(self) -> bool {
+        matches!(
+            self,
+            Self::ReaderHoldsLock | Self::ReaderHoldsSource | Self::ReaderLeft
+        )
+    }
+}
+
 pub(super) struct BackingRead {
     pub source: Arc<dyn CollectionRead + Send + Sync>,
     pub root_page: u32,
@@ -486,27 +523,27 @@ impl SegmentManager {
         }
     }
 
-    /// Why `try_with_unshared_backing_source_delta` declined, for the host's
-    /// log. The host still holds its publication fence, so the answer is the
-    /// one that call saw unless a reader left in between.
+    /// Why `try_with_unshared_backing_source_delta` declined. The host still
+    /// holds its publication fence, so the answer is the one that call saw
+    /// unless a reader left in between.
     #[doc(hidden)]
-    pub fn backing_delta_refusal(&self, root_page: u32, max_removals: usize) -> &'static str {
+    pub fn backing_delta_refusal(&self, root_page: u32, max_removals: usize) -> BackingRefusal {
         let Some(mut backing) = self.backing.try_write_for(UNSHARED_BACKING_WAIT) else {
-            return "a reader holds the backing lock";
+            return BackingRefusal::ReaderHoldsLock;
         };
         let Some(backing) = backing.as_mut() else {
-            return "the collection has no backing";
+            return BackingRefusal::NoBacking;
         };
         if backing.root_page != root_page {
-            "the backing was published from another root"
+            BackingRefusal::OtherRoot
         } else if backing.removed.len() > max_removals {
-            "more rows were removed than one delta takes"
+            BackingRefusal::TooManyRemovals
         } else if backing.removed.len() != backing.logged_removals.len() {
-            "rows were removed without a WAL record"
+            BackingRefusal::UnloggedRemovals
         } else if Arc::get_mut(&mut backing.source).is_none() {
-            "a reader holds the backing source"
+            BackingRefusal::ReaderHoldsSource
         } else {
-            "a reader held the backing and has left"
+            BackingRefusal::ReaderLeft
         }
     }
 

@@ -198,7 +198,7 @@ impl RedDBServer {
             (
                 "reddb_checkpoint_forced_publications_total",
                 "counter",
-                "Collections copied whole by a checkpoint after their reader deferrals ran out.",
+                "Collections a deferring checkpoint copied whole because the WAL kept for deferrals was at its bound.",
                 deferrals.forced_publications_total,
             ),
             (

@@ -421,6 +421,13 @@ pub(crate) struct StoreCommitCoordinator {
     ownership_last_epoch: AtomicU64,
     // 0: existing WAL not scanned; 1: no ownership records; 2: protected.
     ownership_wal_state: AtomicU8,
+    /// How far the ownership journal in the WAL of a generation has been
+    /// found complete, and the last epoch it finished: (generation, offset,
+    /// epoch). The next validation reads only what was appended since. Each
+    /// checkpoint validates before it cuts the WAL, and while a deferral
+    /// keeps the WAL uncut, reading all of it every time held the writers
+    /// for as long as reading the whole retained WAL takes.
+    ownership_validated: parking_lot::Mutex<Option<(u64, u64, u64)>>,
     // 0: existing WAL not scanned; 1: no runtime records; 2: retained.
     runtime_wal_state: AtomicU8,
     /// Serverless remote WAL archive. Captures frames before a checkpoint
@@ -653,6 +660,7 @@ impl StoreCommitCoordinator {
             ownership_bytes: AtomicU64::new(0),
             ownership_last_epoch: AtomicU64::new(0),
             ownership_wal_state: AtomicU8::new(0),
+            ownership_validated: parking_lot::Mutex::new(None),
             runtime_wal_state: AtomicU8::new(0),
             archive_tap: parking_lot::Mutex::new(None),
         })
@@ -1115,6 +1123,13 @@ impl StoreCommitCoordinator {
         self.sync_wal(None)
     }
 
+    /// Make the next checkpoint read the whole WAL to validate its ownership
+    /// journal, as every checkpoint did before validation became incremental.
+    #[cfg(test)]
+    pub(crate) fn forget_ownership_validation_for_test(&self) {
+        *self.ownership_validated.lock() = None;
+    }
+
     /// Bytes written to the WAL file since it was last cut, header included.
     pub(super) fn wal_len(&self) -> u64 {
         self.wal.lock().current_lsn()
@@ -1461,9 +1476,23 @@ impl StoreCommitCoordinator {
     fn release_completed_ownership_wal(&self) -> io::Result<()> {
         use reddb_file::page_ownership_journal::{encode, pending_epoch, PageOwnershipRecord};
         let _epoch = self.queue.epoch.write();
+        let generation = self.wal_generation.load(Ordering::Acquire);
+        // Resume after the part of this generation's WAL already found
+        // complete. Its last finished epoch stands in for it, so that the
+        // journal read now must still begin a later one.
+        let (start, finished) = match *self.ownership_validated.lock() {
+            Some((validated, offset, epoch)) if validated == generation => (offset, epoch),
+            _ => (0, 0),
+        };
         let mut journal = Vec::new();
         let mut last = None;
-        for item in WalReader::open(&self.wal_path)?.iter() {
+        if finished != 0 {
+            journal.extend_from_slice(&encode(PageOwnershipRecord::Begin { epoch: finished })?);
+            journal.extend_from_slice(&encode(PageOwnershipRecord::Finish { epoch: finished })?);
+            last = Some(PageOwnershipRecord::Finish { epoch: finished });
+        }
+        let mut records = WalReader::open_at(&self.wal_path, start)?.iter();
+        for item in records.by_ref() {
             match item {
                 Ok((_, WalRecord::PageOwnership { record })) => {
                     journal.extend_from_slice(&encode(record)?);
@@ -1479,11 +1508,13 @@ impl StoreCommitCoordinator {
                 Err(error) => return Err(error),
             }
         }
-        if pending_epoch(&journal)?.is_some()
-            || !matches!(last, Some(PageOwnershipRecord::Finish { .. }))
-        {
+        let Some(PageOwnershipRecord::Finish { epoch: finished }) = last else {
+            return Err(io::Error::other("page ownership WAL is not complete"));
+        };
+        if pending_epoch(&journal)?.is_some() {
             return Err(io::Error::other("page ownership WAL is not complete"));
         }
+        *self.ownership_validated.lock() = Some((generation, records.next_record_lsn(), finished));
         self.ownership_wal_state.store(1, Ordering::Release);
         Ok(())
     }
@@ -2248,10 +2279,13 @@ impl UnifiedStore {
         &self,
         actions: impl IntoIterator<Item = StoreWalAction>,
     ) -> Result<(), StoreError> {
-        self.finish_paged_write_for_projection(
-            actions,
-            self.config.resident_memory_bytes_max.is_some(),
-        )
+        // A store whose published trees are immutable between checkpoints
+        // (bounded residency, or a file with tree proofs) applies a row to
+        // its tree only at a checkpoint, from the WAL image kept here. Without
+        // it every checkpoint after a single insert copied the collection.
+        let track =
+            self.config.resident_memory_bytes_max.is_some() || self.immutable_paged_base()?;
+        self.finish_paged_write_for_projection(actions, track)
     }
 
     pub(crate) fn finish_paged_write_for_projection(
@@ -3590,23 +3624,42 @@ mod tests {
                         PageOwnershipRecord::Reserve { epoch: 2, page_id }
                     }
                 };
-                coordinator
-                    .append_durable_page_ownership_batch(&[
-                        PageOwnershipRecord::Begin { epoch: 2 },
-                        intent(first),
-                        intent(first + 1),
-                    ])
-                    .expect("reserve");
-                ids = [
+                // The pages the allocator hands out: the file's next two,
+                // unless publishing the epoch left a free page it reuses
+                // first. Intents naming pages past the end of the file are
+                // rejected by recovery, as they should be.
+                let allocate = || {
                     pager
                         .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
                         .expect("allocate")
-                        .page_id(),
-                    pager
-                        .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                        .expect("allocate")
-                        .page_id(),
-                ];
+                        .page_id()
+                };
+                if published {
+                    // A retirement is recorded for pages the epoch owns.
+                    ids = [allocate(), allocate()];
+                    coordinator
+                        .append_durable_page_ownership_batch(&[
+                            PageOwnershipRecord::Begin { epoch: 2 },
+                            intent(ids[0]),
+                            intent(ids[1]),
+                        ])
+                        .expect("retire");
+                } else {
+                    // A reservation is durable before its page is allocated.
+                    coordinator
+                        .append_durable_page_ownership_batch(&[
+                            PageOwnershipRecord::Begin { epoch: 2 },
+                            intent(first),
+                            intent(first + 1),
+                        ])
+                        .expect("reserve");
+                    ids = [allocate(), allocate()];
+                    assert_eq!(
+                        ids,
+                        [first, first + 1],
+                        "reserved pages were not the next ones"
+                    );
+                }
                 pager.sync().expect("persist abandoned pages");
             }
             for _ in 0..if exit_code == 189 { 1 } else { 2 } {
