@@ -1662,6 +1662,7 @@ pub(crate) mod impl_core;
 mod impl_core_outer_scope;
 mod impl_core_result_cache_scopes;
 mod impl_ddl;
+pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;

@@ -314,6 +314,49 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    pub(super) fn create_replicated_kv(
+        &self,
+        contract: crate::physical::CollectionContract,
+        tenant: Option<String>,
+    ) -> RedDBResult<()> {
+        use crate::replication::cdc::ChangeOperation;
+        let record = ChangeRecord {
+            term: self.current_replication_term(),
+            lsn: 0,
+            timestamp: crate::utils::now_unix_millis(),
+            operation: ChangeOperation::CreateKv,
+            collection: contract.name.clone(),
+            entity_kind: "kv".into(),
+            entity_id: 0,
+            entity_bytes: Some(crate::physical::serialize_collection_contracts(&[contract])),
+            metadata: tenant.map(Into::into),
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        // Use the same admission ceiling as an ordinary transaction member.
+        if record.encode().len() > MAX_PENDING_BYTES {
+            return Err(RedDBError::InvalidOperation(
+                "CREATE KV exceeds replication size limit".into(),
+            ));
+        }
+        // DDL takes effect immediately. Persist its intent under the caller's
+        // storage fence before changing the catalog or exposing the logical LSN.
+        self.persist_logical_outbox(vec![record.clone()], 0, DeferredStoreWalActions::default())?;
+        self.recover_transactional_replication()?;
+        if self
+            .inner
+            .db
+            .store()
+            .get_collection(&record.collection)
+            .is_none()
+        {
+            // An earlier open transaction can temporarily block publication.
+            crate::replication::logical::apply_create_kv(&self.inner.db, &record)?;
+        }
+        Ok(())
+    }
+
     fn publish_transaction_outbox(&self, records: &[ChangeRecord]) -> RedDBResult<()> {
         let Some(primary) = &self.inner.db.replication else {
             return Ok(());
@@ -322,8 +365,20 @@ impl RedDBRuntime {
             .last()
             .is_some_and(|record| record.lsn > primary.current_logical_lsn());
         for record in records {
+            let bytes = if record.operation == crate::replication::cdc::ChangeOperation::CreateKv {
+                if record.lsn > primary.current_logical_lsn() {
+                    crate::replication::logical::apply_create_kv(&self.inner.db, record)?;
+                }
+                // A peer without catalog replay rejects the transaction member
+                // before it can acknowledge subsequent KV writes.
+                ChangeRecord::for_transaction(record.lsn, record.timestamp, vec![record.clone()])
+                    .with_term(record.term)
+                    .encode()
+            } else {
+                record.encode()
+            };
             primary
-                .try_append_logical_record(record.lsn, record.encode())
+                .try_append_logical_record(record.lsn, bytes)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
         }
         if publishes_new {
