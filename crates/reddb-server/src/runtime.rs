@@ -1267,6 +1267,8 @@ struct RuntimeInner {
     rls_policies:
         parking_lot::RwLock<HashMap<(String, String), Arc<reddb_rql::ast::CreatePolicyQuery>>>,
     rls_enabled_tables: parking_lot::RwLock<HashSet<String>>,
+    // A dropped or not-yet-restored application policy must not grant tenant-wide access.
+    rls_requires_policy: parking_lot::RwLock<HashSet<String>>,
     /// Foreign Data Wrapper registry (Phase 3.2 PG parity).
     ///
     /// Maps server names → wrapper instances and foreign-table names →
@@ -1781,10 +1783,13 @@ pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
+pub(crate) use red_schema::render_filter_for_catalog;
 pub mod resource_limits;
+pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
 pub(crate) mod retention_filter;
 pub(crate) mod retention_sweeper;
+mod rls_catalog;
 pub(crate) mod rls_injection;
 pub mod schema_diff;
 pub mod schema_vocabulary;

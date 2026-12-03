@@ -967,26 +967,28 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 };
-                Ok(RuntimeQueryResult {
-                    query: query.to_string(),
-                    mode,
-                    statement,
-                    engine: "runtime-table",
-                    // #885: lend the frame-owned row-buffer arena to the
-                    // streaming path so chunk buffers are reused across
-                    // this statement's chunk-fetches instead of allocated
-                    // fresh per chunk. This is the table-query dispatch
-                    // that receives a frame-owned arena; the prepared and
-                    // subquery dispatch paths keep `None` for the arena.
-                    result: self.execute_table_with_having_exists(
-                        table_with_rls,
-                        &frame,
-                        Some(frame.row_arena()),
-                    )?,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
+                super::rest_read_cache::authorized(self, table_with_rls, query, |table_with_rls| {
+                    Ok(RuntimeQueryResult {
+                        query: query.to_string(),
+                        mode,
+                        statement,
+                        engine: "runtime-table",
+                        // #885: lend the frame-owned row-buffer arena to the
+                        // streaming path so chunk buffers are reused across
+                        // this statement's chunk-fetches instead of allocated
+                        // fresh per chunk. This is the table-query dispatch
+                        // that receives a frame-owned arena; the prepared and
+                        // subquery dispatch paths keep `None` for the arena.
+                        result: self.execute_table_with_having_exists(
+                            table_with_rls,
+                            &frame,
+                            Some(frame.row_arena()),
+                        )?,
+                        affected_rows: 0,
+                        statement_type: "select",
+                        bookmark: None,
+                        notice: None,
+                    })
                 })
             }
             QueryExpr::Join(join) => {
@@ -2082,18 +2084,13 @@ impl RedDBRuntime {
                     }
                 }
             }
-            // Row Level Security (Phase 2.5 PG parity).
-            //
-            // Policies live in an in-memory registry keyed by (table, name).
-            // Enforcement (AND-ing the policy's USING clause into every
-            // query's WHERE for the table) arrives in Phase 2.5.2 via the
-            // filter compiler; this dispatch only manages the catalog.
+            // Row-level security DDL publishes the durable definition before
+            // replacing or removing the runtime predicate.
             QueryExpr::CreatePolicy(ref q) => {
-                let key = (q.table.clone(), q.name.clone());
-                self.inner
-                    .rls_policies
-                    .write()
-                    .insert(key, Arc::new(q.clone()));
+                if q.name.eq_ignore_ascii_case("__tenant_iso") {
+                    return Err(RedDBError::Query("reserved tenant policy name".into()));
+                }
+                self.store_rls_policy(q)?;
                 self.invalidate_plan_cache();
                 self.invalidate_result_cache();
                 // Issue #120 — surface policy names in the
@@ -2112,12 +2109,10 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropPolicy(ref q) => {
-                let removed = self
-                    .inner
-                    .rls_policies
-                    .write()
-                    .remove(&(q.table.clone(), q.name.clone()))
-                    .is_some();
+                if q.name.eq_ignore_ascii_case("__tenant_iso") {
+                    return Err(RedDBError::Query("reserved tenant policy name".into()));
+                }
+                let removed = self.remove_rls_policy(&q.table, &q.name)?;
                 if !removed && !q.if_exists {
                     return Err(RedDBError::Internal(format!(
                         "policy {} on {} does not exist",
@@ -3166,17 +3161,28 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 };
-                Ok(RuntimeQueryResult {
-                    query: query_str.to_string(),
-                    mode,
-                    statement,
-                    engine: "runtime-table",
-                    result: self.execute_table_with_having_exists(table_with_rls, &scope, None)?,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                super::rest_read_cache::authorized(
+                    self,
+                    table_with_rls,
+                    query_str,
+                    |table_with_rls| {
+                        Ok(RuntimeQueryResult {
+                            query: query_str.to_string(),
+                            mode,
+                            statement,
+                            engine: "runtime-table",
+                            result: self.execute_table_with_having_exists(
+                                table_with_rls,
+                                &scope,
+                                None,
+                            )?,
+                            affected_rows: 0,
+                            statement_type: "select",
+                            bookmark: None,
+                            notice: None,
+                        })
+                    },
+                )
             }
             QueryExpr::Join(join) => {
                 let scope = self.ai_scope();

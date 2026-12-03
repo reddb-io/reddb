@@ -369,7 +369,9 @@ fn is_iam_policy_denial(message: &str) -> bool {
 /// - `:payload:*` → 413
 pub(crate) fn map_runtime_error(err: &crate::api::RedDBError) -> (u16, String) {
     use crate::api::RedDBError::*;
-    if matches!(err, Query(message) if is_iam_policy_denial(message)) {
+    if matches!(err, Query(message) if is_iam_policy_denial(message)
+        || message == "permission denied: updated row violates row-level security")
+    {
         return (403, "forbidden".to_string());
     }
     let msg = err.to_string();
@@ -668,9 +670,16 @@ mod transport_tests {
 }
 pub(crate) fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
     match target.split_once('?') {
-        Some((path, raw_query)) => (path.to_string(), parse_query_string(raw_query)),
+        Some((path, raw_query)) => (path.to_string(), query_for_path(path, raw_query)),
         None => (target.to_string(), BTreeMap::new()),
     }
+}
+
+pub(crate) fn query_for_path(path: &str, raw: &str) -> BTreeMap<String, String> {
+    if super::rest::is_collection_path(path) || super::rest::is_publication_path(path) {
+        return BTreeMap::from([(String::new(), raw.to_owned())]);
+    }
+    parse_query_string(raw)
 }
 
 pub(crate) fn parse_query_string(input: &str) -> BTreeMap<String, String> {

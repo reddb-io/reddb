@@ -879,6 +879,11 @@ impl RedDBServer {
 
         let auth_store = self.auth_store.as_deref();
         let oauth_enabled = self.runtime.oauth_validator().is_some();
+        // Only the collection POST handler may resolve an unauthenticated
+        // publication. A supplied credential always takes the normal auth path.
+        if super::rest::visitor_insert_candidate(method, path, headers) {
+            return true;
+        }
         let local_auth_enabled = auth_store.is_some_and(|store| store.is_enabled());
         if !local_auth_enabled && !oauth_enabled {
             return true;
@@ -899,14 +904,15 @@ impl RedDBServer {
                     BearerOutcome::Invalid => return false,
                     BearerOutcome::NoMatch => return false,
                 };
-                // POST /auth/can is a self-introspection probe — any
-                // authenticated principal (including read-only) can ask
-                // what they themselves are permitted to do.
-                let is_self_probe = matches!((method, path), ("POST", "/auth/can"));
+                // Read-only principals can inspect permissions and end their own session.
+                let is_self_probe =
+                    matches!((method, path), ("POST", "/auth/can" | "/auth/logout"));
                 let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
                 if admin_role_required {
                     role.can_admin()
-                } else if is_self_probe {
+                } else if is_self_probe || path.starts_with("/rest/v1/") {
+                    // REST checks mutation capability after resolving a session, so a
+                    // valid read-only caller receives 403 on writes and can use GET.
                     role.can_read()
                 } else if is_write {
                     role.can_write()

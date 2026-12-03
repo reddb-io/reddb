@@ -494,7 +494,8 @@ impl StatementExecutionFrame {
         };
         // Branch and tag references can move without changing the query text.
         // The result cache key does not include the resolved snapshot.
-        let cache_safe = as_of_floor.is_none()
+        let cache_safe = !super::execution_context::UncachedResults::active()
+            && as_of_floor.is_none()
             && branch.is_none()
             && graph_insert_xid.is_none()
             && runtime.result_cache_safe(conn_id);
@@ -1279,7 +1280,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn result_cache_safe(&self, conn_id: u64) -> bool {
+    pub(super) fn result_cache_safe(&self, conn_id: u64) -> bool {
         let has_unsafe_xids = self
             .inner
             .transaction_state

@@ -253,6 +253,9 @@ impl RedDBServer {
                 );
                 json_response(200, JsonValue::Object(object))
             }
+            Err(crate::auth::AuthError::Internal(_)) => {
+                json_error(503, "credential service unavailable")
+            }
             Err(err) => {
                 tracing::warn!(
                     target: "reddb::http_auth",

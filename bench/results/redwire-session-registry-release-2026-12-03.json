@@ -1,0 +1,358 @@
+{
+  "started_utc": "2026-12-03T04:05:25.993092+00:00",
+  "os": "Windows-10-10.0.22621-SP0",
+  "logical_cpus": 12,
+  "arch": "AMD64",
+  "revisions": {
+    "before": "9cd5ca80c85170169b53bd3c3428c15904c8a275",
+    "after": "730db91d1c8ebc31f71143912da648339f3e2fda"
+  },
+  "binary_sha256": {
+    "before": "02e375d82d19f0e1d3d4f9497ab431816b040f38c983bf8bed77c6807313f126",
+    "after": "ac57a97d5d72929f69d7c691a089f08b3820c3599f774fb60358ad94d187b3db"
+  },
+  "client_binary": "after",
+  "cargo_profile": "release",
+  "query": "SELECT 1",
+  "wire": "TCP loopback, one outstanding query per connection",
+  "storage": "Serverless + shared LocalBackend, one active browser login per tenant",
+  "workers": 4,
+  "tenants": 4,
+  "connections": [
+    4,
+    32
+  ],
+  "rounds": 4,
+  "warmup_s": 3,
+  "measure_s": 10,
+  "runs": [
+    {
+      "connections": 4,
+      "p95_ms": 0.2606,
+      "per_worker": [
+        51530,
+        51456,
+        51480,
+        50996
+      ],
+      "qps": 20545.89859166766,
+      "queries": 205462,
+      "seconds": 10.0001467,
+      "client_started_unix_s": 1796270735.7853346,
+      "client_finished_unix_s": 1796270749.7966151,
+      "round": 1,
+      "version": "before",
+      "estimated_competing_compiler_cores": 0.3
+    },
+    {
+      "connections": 32,
+      "p95_ms": 1.5145,
+      "per_worker": [
+        113365,
+        111475,
+        113091,
+        113017
+      ],
+      "qps": 45085.26401580802,
+      "queries": 450948,
+      "seconds": 10.0021151,
+      "client_started_unix_s": 1796270749.7966151,
+      "client_finished_unix_s": 1796270762.845377,
+      "round": 1,
+      "version": "before",
+      "estimated_competing_compiler_cores": 0.71
+    },
+    {
+      "connections": 4,
+      "p95_ms": 0.4985,
+      "per_worker": [
+        27578,
+        28344,
+        26927,
+        26896
+      ],
+      "qps": 10974.145096147591,
+      "queries": 109745,
+      "seconds": 10.0003234,
+      "client_started_unix_s": 1796270768.9103703,
+      "client_finished_unix_s": 1796270781.9321115,
+      "round": 1,
+      "version": "after",
+      "estimated_competing_compiler_cores": 0.39
+    },
+    {
+      "connections": 32,
+      "p95_ms": 6.3096,
+      "per_worker": [
+        51559,
+        52226,
+        53388,
+        54258
+      ],
+      "qps": 21138.021801642375,
+      "queries": 211431,
+      "seconds": 10.0024024,
+      "client_started_unix_s": 1796270781.9321115,
+      "client_finished_unix_s": 1796270794.9954464,
+      "round": 1,
+      "version": "after",
+      "estimated_competing_compiler_cores": 0.63
+    },
+    {
+      "connections": 32,
+      "p95_ms": 5.6084,
+      "per_worker": [
+        56588,
+        58942,
+        58188,
+        57910
+      ],
+      "qps": 23156.929255295196,
+      "queries": 231628,
+      "seconds": 10.0025352,
+      "client_started_unix_s": 1796270801.0710382,
+      "client_finished_unix_s": 1796270814.1154492,
+      "round": 2,
+      "version": "after",
+      "estimated_competing_compiler_cores": 0.64
+    },
+    {
+      "connections": 4,
+      "p95_ms": 0.5345,
+      "per_worker": [
+        25902,
+        25718,
+        25797,
+        26030
+      ],
+      "qps": 10344.303192529534,
+      "queries": 103447,
+      "seconds": 10.0003836,
+      "client_started_unix_s": 1796270814.1154492,
+      "client_finished_unix_s": 1796270827.1414566,
+      "round": 2,
+      "version": "after",
+      "estimated_competing_compiler_cores": 0.52
+    },
+    {
+      "connections": 32,
+      "p95_ms": 1.1071,
+      "per_worker": [
+        124322,
+        121263,
+        121858,
+        121811
+      ],
+      "qps": 48918.32005153894,
+      "queries": 489254,
+      "seconds": 10.0014473,
+      "client_started_unix_s": 1796270833.2906804,
+      "client_finished_unix_s": 1796270846.335915,
+      "round": 2,
+      "version": "before",
+      "estimated_competing_compiler_cores": 0.68
+    },
+    {
+      "connections": 4,
+      "p95_ms": 0.2749,
+      "per_worker": [
+        47438,
+        48535,
+        47789,
+        48213
+      ],
+      "qps": 19197.182478601804,
+      "queries": 191975,
+      "seconds": 10.0001654,
+      "client_started_unix_s": 1796270846.335915,
+      "client_finished_unix_s": 1796270859.3526227,
+      "round": 2,
+      "version": "before",
+      "estimated_competing_compiler_cores": 0.33
+    },
+    {
+      "connections": 4,
+      "p95_ms": 0.3315,
+      "per_worker": [
+        44757,
+        46419,
+        40871,
+        49489
+      ],
+      "qps": 18153.334416717484,
+      "queries": 181536,
+      "seconds": 10.0001463,
+      "client_started_unix_s": 1796270865.5832143,
+      "client_finished_unix_s": 1796270878.605579,
+      "round": 3,
+      "version": "before",
+      "estimated_competing_compiler_cores": 4.76
+    },
+    {
+      "connections": 32,
+      "p95_ms": 3.1201,
+      "per_worker": [
+        66993,
+        77820,
+        66446,
+        75884
+      ],
+      "qps": 28693.364173764257,
+      "queries": 287143,
+      "seconds": 10.0072964,
+      "client_started_unix_s": 1796270878.605579,
+      "client_finished_unix_s": 1796270891.6685934,
+      "round": 3,
+      "version": "before",
+      "estimated_competing_compiler_cores": 3.52
+    },
+    {
+      "connections": 4,
+      "p95_ms": 0.484,
+      "per_worker": [
+        28378,
+        27929,
+        28526,
+        28546
+      ],
+      "qps": 11337.686397988262,
+      "queries": 113379,
+      "seconds": 10.0001884,
+      "client_started_unix_s": 1796270897.4336786,
+      "client_finished_unix_s": 1796270910.4502897,
+      "round": 3,
+      "version": "after",
+      "estimated_competing_compiler_cores": 0.43
+    },
+    {
+      "connections": 32,
+      "p95_ms": 6.3273,
+      "per_worker": [
+        50053,
+        49774,
+        50877,
+        50843
+      ],
+      "qps": 20149.84529777241,
+      "queries": 201547,
+      "seconds": 10.0024093,
+      "client_started_unix_s": 1796270910.4502897,
+      "client_finished_unix_s": 1796270923.48834,
+      "round": 3,
+      "version": "after",
+      "estimated_competing_compiler_cores": 0.72
+    },
+    {
+      "connections": 32,
+      "p95_ms": 6.244,
+      "per_worker": [
+        54596,
+        53949,
+        53461,
+        54065
+      ],
+      "qps": 21601.288173416942,
+      "queries": 216071,
+      "seconds": 10.0026905,
+      "client_started_unix_s": 1796270940.6408021,
+      "client_finished_unix_s": 1796270953.6812522,
+      "round": 4,
+      "version": "after",
+      "estimated_competing_compiler_cores": 0.4
+    },
+    {
+      "connections": 4,
+      "p95_ms": 0.4601,
+      "per_worker": [
+        28100,
+        28275,
+        27962,
+        27946
+      ],
+      "qps": 11227.70852431494,
+      "queries": 112283,
+      "seconds": 10.0005268,
+      "client_started_unix_s": 1796270953.6812522,
+      "client_finished_unix_s": 1796270966.6995568,
+      "round": 4,
+      "version": "after",
+      "estimated_competing_compiler_cores": 0.44
+    },
+    {
+      "connections": 32,
+      "p95_ms": 2.6978,
+      "per_worker": [
+        95920,
+        130832,
+        127965,
+        103862
+      ],
+      "qps": 45842.799381883604,
+      "queries": 458579,
+      "seconds": 10.003294,
+      "client_started_unix_s": 1796270975.5708709,
+      "client_finished_unix_s": 1796270988.6241746,
+      "round": 4,
+      "version": "before",
+      "estimated_competing_compiler_cores": 0.57
+    },
+    {
+      "connections": 4,
+      "p95_ms": 0.2811,
+      "per_worker": [
+        49273,
+        47890,
+        48156,
+        49827
+      ],
+      "qps": 19514.222594935014,
+      "queries": 195146,
+      "seconds": 10.0001934,
+      "client_started_unix_s": 1796270988.6241746,
+      "client_finished_unix_s": 1796271001.6496267,
+      "round": 4,
+      "version": "before",
+      "estimated_competing_compiler_cores": 0.38
+    }
+  ],
+  "median_across_rounds": {
+    "4": {
+      "before": {
+        "p95_ms": 0.278,
+        "qps": 19355.70253676841
+      },
+      "after": {
+        "p95_ms": 0.49124999999999996,
+        "qps": 11100.926810231265
+      },
+      "p95_delta_ms": 0.21324999999999994,
+      "p95_ms_delta_pct": 76.70863309352515,
+      "qps_delta_pct": -42.64777117160299
+    },
+    "32": {
+      "before": {
+        "p95_ms": 2.10615,
+        "qps": 45464.03169884581
+      },
+      "after": {
+        "p95_ms": 6.2768,
+        "qps": 21369.65498752966
+      },
+      "p95_delta_ms": 4.17065,
+      "p95_ms_delta_pct": 198.02245803955083,
+      "qps_delta_pct": -52.99656852018215
+    }
+  },
+  "p95_method": "Nearest rank of client round trips pooled across all sockets within a run",
+  "qps_method": "Validated Result frames / wall seconds, including the final in-flight replies",
+  "on_query_error": "Abort the run on any I/O, correlation or result error",
+  "host": {
+    "cpu": "AMD Ryzen 5 3600",
+    "physical_cores": 6,
+    "logical_cpus": 12,
+    "os": "Windows 11 Home build 22621",
+    "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09), x86_64-pc-windows-msvc",
+    "note": "Other compiler processes ran on this host. The estimated CPU cores per run include client setup and warmup, from sampled process CPU times."
+  },
+  "validated_queries": 3759574
+}

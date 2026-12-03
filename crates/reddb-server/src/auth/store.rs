@@ -1,4 +1,4 @@
-//! AuthStore -- manages users, sessions, and API keys in memory.
+//! AuthStore manages users, sessions, and API keys for the database.
 //!
 //! Password hashing delegates to the existing Argon2id implementation in
 //! `crate::storage::encryption::argon2id`.  Token generation uses the
@@ -16,6 +16,9 @@ use crate::storage::encryption::argon2id::{derive_key, Argon2Params};
 use crate::storage::engine::pager::Pager;
 
 use super::column_policy_gate::{ColumnAccessRequest, ColumnPolicyGate, ColumnPolicyOutcome};
+use super::credential_registry::{
+    owner_key, session_keys, CredentialRegistry, Grant as SessionGrant,
+};
 use super::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
 use super::managed_policy::{ManagedPolicyDecision, ManagedPolicyGate, PolicyOp};
 use super::policies::{self as iam_policies, EvalContext, Policy, ResourceRef, SimulationOutcome};
@@ -124,6 +127,7 @@ pub struct AuthStore {
     /// key so `alice@acme` and `alice@globex` are distinct identities.
     users: RwLock<HashMap<UserId, User>>,
     sessions: RwLock<HashMap<String, Session>>,
+    pub(crate) credential_registry: parking_lot::RwLock<Option<Arc<CredentialRegistry>>>,
     counted_session_tokens: RwLock<HashSet<String>>,
     /// key-string -> (owner UserId, role)
     api_key_index: RwLock<HashMap<String, (UserId, Role)>>,
@@ -376,6 +380,17 @@ pub(crate) fn api_key_credential_id(token: &str) -> String {
     format!("rkh_{}", api_key_id(token))
 }
 
+// The SCRAM salt changes on reset or re-creation and survives transparent KDF upgrades.
+fn account_stamp(user: &User) -> String {
+    let salt = user
+        .scram_verifier
+        .as_ref()
+        .map_or(&[][..], |v| v.salt.as_slice());
+    let mut bytes = user.created_at.to_le_bytes().to_vec();
+    bytes.extend_from_slice(salt);
+    hex::encode(sha256(&bytes))
+}
+
 fn password_evidence() -> Sensitivity {
     Sensitivity::redacted()
 }
@@ -431,6 +446,7 @@ impl AuthStore {
         Self {
             users: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
+            credential_registry: parking_lot::RwLock::new(None),
             counted_session_tokens: RwLock::new(HashSet::new()),
             api_key_index: RwLock::new(HashMap::new()),
             bootstrapped: AtomicBool::new(false),
@@ -519,6 +535,8 @@ impl AuthStore {
             store.restore_from_vault(state);
         }
         *store.vault.write().map_err(lock_err)? = Some(vault);
+        *store.credential_registry.get_mut() =
+            Some(Arc::new(CredentialRegistry::local(pager.path())));
         store.pager = Some(pager);
         Ok(store)
     }
@@ -547,6 +565,8 @@ impl AuthStore {
             *store.vault.write().unwrap_or_else(|e| e.into_inner()) = Some(vault);
         }
 
+        *store.credential_registry.get_mut() =
+            Some(Arc::new(CredentialRegistry::local(pager.path())));
         store.pager = Some(pager);
         store.provided_certificate =
             certificate_hex.map(|certificate| certificate.trim().to_ascii_lowercase());
@@ -1750,6 +1770,7 @@ impl AuthStore {
     ) -> Result<(), AuthError> {
         let id = UserId::from_parts(tenant_id, username);
         let mut users = self.users.write().map_err(lock_err)?;
+        self.revoke_durable_grants(&id)?;
         let user = users
             .remove(&id)
             .ok_or_else(|| AuthError::UserNotFound(id.to_string()))?;
@@ -1762,6 +1783,7 @@ impl AuthStore {
         }
 
         self.purge_sessions_for(&id);
+        drop(users);
 
         self.persist_to_vault();
         Ok(())
@@ -1916,6 +1938,7 @@ impl AuthStore {
             return Err(AuthError::InvalidCredentials);
         }
 
+        self.revoke_durable_grants(&id)?;
         user.password_hash = hash_password(new_password);
         user.scram_verifier = Some(make_scram_verifier(new_password));
         user.updated_at = now_ms();
@@ -1937,6 +1960,7 @@ impl AuthStore {
             let user = users
                 .get_mut(id)
                 .ok_or_else(|| AuthError::UserNotFound(id.to_string()))?;
+            self.revoke_durable_grants(id)?;
             user.password_hash = hash_password(new_password);
             user.scram_verifier = Some(make_scram_verifier(new_password));
             user.updated_at = now_ms();
@@ -2059,6 +2083,9 @@ impl AuthStore {
             .ok_or_else(|| AuthError::UserNotFound(id.to_string()))?;
 
         let prior_role = user.role;
+        if prior_role != new_role {
+            self.revoke_durable_grants(&id)?;
+        }
         user.role = new_role;
         user.updated_at = now_ms();
 
@@ -2097,6 +2124,7 @@ impl AuthStore {
         if prior_role != new_role {
             self.purge_sessions_for(&id);
         }
+        drop(users);
 
         self.persist_to_vault();
         Ok(())
@@ -2184,8 +2212,18 @@ impl AuthStore {
         username: &str,
         password: &str,
     ) -> Result<Session, AuthError> {
+        self.password_login(tenant_id, username, password, true)
+    }
+
+    fn password_login(
+        &self,
+        tenant_id: Option<&str>,
+        username: &str,
+        password: &str,
+        issue_bearer: bool,
+    ) -> Result<Session, AuthError> {
         let id = UserId::from_parts(tenant_id, username);
-        match self.authenticate_in_tenant_unaudited(tenant_id, username, password) {
+        match self.authenticate_in_tenant_unaudited(tenant_id, username, password, issue_bearer) {
             Ok(session) => {
                 if let Err(err) = self.emit_auth_event(
                     EventKind::AuthLogin,
@@ -2194,8 +2232,8 @@ impl AuthStore {
                     Some(session.role),
                     None,
                 ) {
-                    if let Ok(mut sessions) = self.sessions.write() {
-                        sessions.remove(&session.token);
+                    if issue_bearer {
+                        self.revoke_session(&session.token)?;
                     }
                     return Err(err);
                 }
@@ -2275,6 +2313,7 @@ impl AuthStore {
         tenant_id: Option<&str>,
         username: &str,
         password: &str,
+        issue_bearer: bool,
     ) -> Result<Session, AuthError> {
         // Initialize once on the first login, regardless of whether the
         // principal exists. Subsequent missing/disabled-account attempts use
@@ -2315,6 +2354,16 @@ impl AuthStore {
             None => generate_session_token(),
         };
 
+        let registry = if issue_bearer {
+            self.credential_registry.read().clone()
+        } else {
+            None
+        };
+        let token = if registry.is_some() {
+            format!("{token}.{}", owner_key(&id))
+        } else {
+            token
+        };
         let now = now_ms();
         let session = Session {
             token,
@@ -2325,11 +2374,29 @@ impl AuthStore {
             expires_at: now + (self.config.session_ttl_secs as u128 * 1000),
         };
 
-        drop(users); // release read lock before acquiring write
-
-        let mut sessions = self.sessions.write().map_err(lock_err)?;
-        sessions.insert(session.token.clone(), session.clone());
-        drop(sessions);
+        if let Some(registry) = registry {
+            let (owner, key) = session_keys(&session.token).expect("new durable session token");
+            let grant = SessionGrant {
+                account: Some(account_stamp(user)),
+                username: session.username.clone(),
+                tenant: session.tenant_id.clone(),
+                role: session.role.as_str().into(),
+                expires_ms: session.expires_at,
+            };
+            registry
+                .update(owner, |grants| {
+                    grants.retain(|_, grant| grant.expires_ms > now);
+                    grants.insert(key.clone(), grant.clone());
+                    true
+                })
+                .map_err(AuthError::Internal)?;
+        } else if issue_bearer {
+            self.sessions
+                .write()
+                .map_err(lock_err)?
+                .insert(session.token.clone(), session.clone());
+        }
+        drop(users);
 
         // Transparently upgrade a hash produced by the retired in-tree KDF.
         // This is the only point where the verified plaintext is in hand.
@@ -2386,6 +2453,20 @@ impl AuthStore {
     fn resolve_token_unchecked(&self, token: &str) -> Option<(UserId, Role)> {
         // Try session tokens first.
         if token.starts_with("rs_") {
+            if let Some(registry) = self.credential_registry.read().as_ref() {
+                let (owner, key) = session_keys(token)?;
+                let grant = registry.get(owner, &key).ok()??;
+                if grant.expires_ms <= now_ms() {
+                    return None;
+                }
+                let id = UserId::from_parts(grant.tenant.as_deref(), &grant.username);
+                let role = Role::from_str(&grant.role)?;
+                let users = self.users.read().ok()?;
+                let user = users.get(&id)?;
+                return (user.role == role
+                    && grant.account.as_deref() == Some(account_stamp(user).as_str()))
+                .then_some((id, role));
+            }
             if let Ok(sessions) = self.sessions.read() {
                 if let Some(session) = sessions.get(token) {
                     let now = now_ms();
@@ -2429,6 +2510,10 @@ impl AuthStore {
             .and_then(|user| user.api_keys.iter().find(|key| key.key == id))
             .map(|key| key.expires_at.is_some_and(|deadline| now_ms() >= deadline))
             .unwrap_or(true)
+    }
+
+    pub(crate) fn credential_account_stamp(&self, id: &UserId) -> Option<String> {
+        self.users.read().ok()?.get(id).map(account_stamp)
     }
 
     /// The current role of `id` when the account is active, else `None`.
@@ -2766,18 +2851,23 @@ impl AuthStore {
     // Session management
     // -----------------------------------------------------------------
 
-    /// Revoke a session token.
-    pub fn revoke_session(&self, token: &str) {
-        if let Some(session) = self.remove_session_without_count(token) {
+    /// Success means the presented session has been removed from the authoritative registry.
+    pub fn revoke_session(&self, token: &str) -> Result<(), AuthError> {
+        if let (Some(registry), Some((owner, key))) = (
+            self.credential_registry.read().as_ref(),
+            session_keys(token),
+        ) {
+            registry
+                .update(owner, |grants| grants.remove(&key).is_some())
+                .map_err(AuthError::Internal)?;
+        }
+        if let Some(session) = self.sessions.write().map_err(lock_err)?.remove(token) {
             if self.take_counted_session(token) {
                 let uid = UserId::from_parts(session.tenant_id.as_deref(), &session.username);
                 self.decrement_session_count(&uid);
             }
         }
-    }
-
-    fn remove_session_without_count(&self, token: &str) -> Option<Session> {
-        self.sessions.write().ok()?.remove(token)
+        Ok(())
     }
 
     fn take_counted_session(&self, token: &str) -> bool {
@@ -3230,6 +3320,9 @@ impl AuthStore {
         let user = users
             .get_mut(uid)
             .ok_or_else(|| AuthError::UserNotFound(uid.to_string()))?;
+        if !enabled {
+            self.revoke_durable_grants(uid)?;
+        }
         user.enabled = enabled;
         user.updated_at = now_ms();
         drop(users);
@@ -3237,6 +3330,19 @@ impl AuthStore {
             self.purge_sessions_for(uid);
         }
         self.persist_to_vault();
+        Ok(())
+    }
+
+    fn revoke_durable_grants(&self, id: &UserId) -> Result<(), AuthError> {
+        if let Some(registry) = self.credential_registry.read().as_ref() {
+            registry
+                .update(&owner_key(id), |grants| {
+                    let changed = !grants.is_empty();
+                    grants.clear();
+                    changed
+                })
+                .map_err(AuthError::Internal)?;
+        }
         Ok(())
     }
 
@@ -3570,15 +3676,19 @@ impl AuthStore {
         let uid = UserId::from_parts(tenant_id, username);
         let session = self.authenticate_active(tenant_id, username, password)?;
         if let Err(error) = self.reserve_connection_slot(&uid) {
-            self.remove_session_without_count(&session.token);
+            self.revoke_session(&session.token)?;
             return Err(error);
         }
-        let mut tokens = self.counted_session_tokens.write().map_err(|_| {
-            self.remove_session_without_count(&session.token);
-            self.decrement_session_count(&uid);
-            AuthError::Internal("session admission lock poisoned".to_string())
-        })?;
-        tokens.insert(session.token.clone());
+        if self.credential_registry.read().is_some() {
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session.token.clone(), session.clone());
+        }
+        self.counted_session_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.token.clone());
         Ok(session)
     }
 
@@ -3610,16 +3720,10 @@ impl AuthStore {
         username: &str,
         password: &str,
     ) -> Result<(Session, ConnectionLease), AuthError> {
-        let session = self.authenticate_active(tenant_id, username, password)?;
+        // A socket owns its connection lease and never exposes a reusable bearer.
         let principal = UserId::from_parts(tenant_id, username);
-        if let Err(error) = self.reserve_connection_slot(&principal) {
-            self.remove_session_without_count(&session.token);
-            return Err(error);
-        }
-        // PG password authentication needs the verified identity but does not
-        // expose a bearer token. Remove the transient login session so its TTL
-        // and revocation lifecycle cannot release the socket-owned lease.
-        self.remove_session_without_count(&session.token);
+        let session = self.password_login(tenant_id, username, password, false)?;
+        self.reserve_connection_slot(&principal)?;
         let lease = ConnectionLease {
             store: Arc::clone(self),
             principal,
@@ -4335,13 +4439,33 @@ impl AuthStore {
     /// tests can register synthetic `_grant_*` policies without going
     /// through the SQL frontend.
     pub fn put_policy_internal(&self, p: Policy) -> Result<(), AuthError> {
+        self.store_policy(p, true)
+    }
+
+    /// Keep an existing operator-authored definition intact on a name collision.
+    pub(crate) fn ensure_rest_insert_policy(&self, p: Policy) -> Result<(), AuthError> {
+        self.store_policy(p, false)
+    }
+
+    fn store_policy(&self, p: Policy, replace: bool) -> Result<(), AuthError> {
         p.validate()
             .map_err(|e| AuthError::Forbidden(format!("invalid policy `{}`: {e}", p.id)))?;
         let id = p.id.clone();
-        self.policies
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::new(p));
+        {
+            let mut policies = self.policies.write().unwrap_or_else(|e| e.into_inner());
+            if !replace {
+                if let Some(existing) = policies.get(&id) {
+                    return if existing.to_json_string() == p.to_json_string() {
+                        Ok(())
+                    } else {
+                        Err(AuthError::Forbidden(format!(
+                            "policy {id} already has a different definition"
+                        )))
+                    };
+                }
+            }
+            policies.insert(id, Arc::new(p));
+        }
         self.iam_authorization_enabled
             .store(true, Ordering::Release);
         self.iam_effective_cache
@@ -4654,6 +4778,14 @@ impl AuthStore {
     /// group attachments first (least specific), then user
     /// attachments (most specific). Cached per user.
     pub fn effective_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
+        use crate::runtime::execution_context::{VisitorInsert, VISITOR_GROUP};
+        if VisitorInsert::active() {
+            return if user.username == VISITOR_GROUP && user.tenant.is_some() {
+                self.group_policies(VISITOR_GROUP)
+            } else {
+                Vec::new()
+            };
+        }
         if let Ok(cache) = self.iam_effective_cache.read() {
             if let Some(hit) = cache.get(user) {
                 return hit.clone();
@@ -4774,6 +4906,13 @@ impl AuthStore {
         ctx: &EvalContext,
         role: Role,
     ) -> bool {
+        use crate::runtime::execution_context::VisitorInsert;
+        if VisitorInsert::active() {
+            return action == "insert"
+                && matches!(resource.kind.as_str(), "collection" | "table")
+                && VisitorInsert::permits(&resource.name)
+                && self.check_policy_authz(principal, action, resource, ctx);
+        }
         let pols = self.effective_policies(principal);
         let refs: Vec<&Policy> = pols.iter().map(|p| p.as_ref()).collect();
         let decision = iam_policies::evaluate(&refs, action, resource, ctx);
@@ -5892,7 +6031,7 @@ mod tests {
         store.create_user("alice", "pass", Role::Read).unwrap();
         let session = store.authenticate("alice", "pass").unwrap();
 
-        store.revoke_session(&session.token);
+        store.revoke_session(&session.token).unwrap();
         assert!(store.validate_token(&session.token).is_none());
     }
 

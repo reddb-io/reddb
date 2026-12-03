@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RedDB · REST playground</title>
+<style>
+:root{color-scheme:dark;font-family:"Inter",system-ui,sans-serif;background:#131518;color:#edeef0}
+*{box-sizing:border-box}body{max-width:1020px;margin:auto;padding:6vh 5vw}
+header{border-bottom:1px solid #44474c;padding-bottom:1rem;margin-bottom:2rem;display:flex;align-items:baseline;gap:1rem}
+h1{font-size:clamp(1.7rem,4vw,2.8rem);letter-spacing:-.045em;margin:0}header b{color:#fe7260}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:2rem}
+label{display:block;font-size:.86rem;margin-bottom:.5rem;color:#d4d6d9}
+select,input,textarea,button{font:inherit;color:inherit;border:1px solid #52565c;border-radius:.35rem;padding:.7rem;background:#22252a;width:100%;margin-bottom:1rem}
+textarea,input,pre,output{font-family:"IBM Plex Mono",Consolas,monospace}
+textarea{resize:vertical}button{background:#ff7968;color:#171819;font-weight:700;border:0;cursor:pointer}
+select:focus,input:focus,textarea:focus,button:focus{outline:2px solid #ff9487;outline-offset:2px}
+h2{font-size:1rem;margin:0}aside{padding:1rem 1.1rem;background:#1c1f23;border:1px solid #3b3e45;border-radius:.35rem;align-self:start}
+output{display:block;color:#ffa090;margin:.7rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.84rem;line-height:1.55;max-height:60vh;overflow:auto;margin:0}
+@media(max-width:720px){main{grid-template-columns:1fr;gap:.7rem}}
+</style>
+<header><b>RedDB</b><h1>Collections REST</h1></header>
+<main><form id="console">
+<label for="actor">Sessão</label><select id="actor"></select>
+<label for="example">Operação de exemplo</label><select id="example"></select>
+<label for="method">Método</label><select id="method"><option>GET</option><option>PUT</option><option>POST</option><option>PATCH</option><option>DELETE</option></select>
+<label for="route">Recurso</label><input id="route" required>
+<div id="delete-options" hidden><label for="preference">Resposta da exclusão</label><select id="preference"><option value="">Padrão · 204 sem corpo</option><option value="return=representation">Última versão · 200 com JSON</option></select></div>
+<div id="payload"><label for="body">Corpo JSON</label><textarea id="body" rows="4"></textarea></div>
+<button>Executar requisição</button></form>
+<aside aria-live="polite"><h2>Resposta HTTP</h2><output id="status">Aguardando requisição</output><pre id="result"></pre><button type="button" id="next" hidden>Próxima página</button></aside></main>
+<script>
+const el = id => document.getElementById(id);
+const tokens = new URLSearchParams(location.hash.slice(1));
+history.replaceState(null, "", "/");
+const choices = [
+ ["Leads com formulário e tags · paginado","GET","leads?limit=1&include=form,tags"],
+ ["Formulários com seus leads","GET","forms?include=leads"],
+ ["Leads do formulário","GET","forms/site/leads?status=eq.new"],
+ ["Formulário do lead","GET","leads/L42/form"],
+ ["Notas do lead · documentos","GET","leads/L42/notes"],
+ ["Visitas do formulário · série temporal","GET","forms/site/visits?from_ns=100&until_ns=200"],
+ ["Tags do lead · muitos para muitos","GET","leads/L42/tags"],
+ ["Idioma do projeto · KV","GET","settings/language"],
+ ["Gravar valor no cache por 30 segundos","PUT","reports/hoje",{value:"UmVkREI=",ttl_ms:30000}],
+ ["Ler valor do cache","GET","reports/hoje"],
+ ["Remover valor do cache","DELETE","reports/hoje"],
+ ["Cadastrar lead","POST","leads",{form_id:"site",email:"ana@example.test"}],
+ ["Validar e-mail inválido","POST","leads",{form_id:"site",email:"invalido"}],
+ ["Editar status","PATCH","leads/L42",{status:"contacted"}],
+ ["Excluir lead por ID","DELETE","leads/{id}"],
+ ["Reservar evento · fila","POST","crm/deliveries"],
+ ["Confirmar evento · fila","POST","crm/deliveries/{message_id}/ack"]
+];
+for(const [key,label] of [["acme.sales","Acme · vendas"],["acme.capture","Acme · captação"],["orbit.sales","Orbit · vendas"],["acme.worker","Acme · worker"]]){
+ el("actor").add(new Option(label,key));
+}
+choices.forEach(([label],index)=>el("example").add(new Option(label,index)));
+let lastMessage, nextPath;
+let revision=0;
+function clearNext(){
+ revision++;
+ nextPath=undefined;
+ el("next").hidden=true;
+}
+function showMethod(){
+ const method=el("method").value;
+ el("payload").hidden=method==="GET" || method==="DELETE";
+ el("delete-options").hidden=method!=="DELETE";
+}
+function preset(){
+ clearNext();
+ const [,method,path,body]=choices[el("example").value];
+ el("method").value=method;
+ el("route").value="/rest/v1/"+path.replace("{message_id}",lastMessage || "{message_id}");
+ el("body").value=body ? JSON.stringify(body,null,2):"";
+ showMethod();
+}
+el("example").onchange=preset; el("method").onchange=()=>{clearNext();showMethod()};preset();
+el("actor").onchange=clearNext;
+el("route").oninput=clearNext;
+el("next").onclick=()=>{
+ if(!nextPath)return;
+ el("route").value=nextPath;
+ el("console").requestSubmit();
+};
+el("console").onsubmit=async event=>{
+ event.preventDefault();
+ clearNext();
+ const current=revision;
+ try{
+  const token=tokens.get(el("actor").value);
+  if(!token)throw Error("Abra o link gerado pelo demo.py para usar as sessões locais.");
+  const url=new URL(el("route").value,location.origin);
+  if(url.origin!==location.origin || !url.pathname.startsWith("/rest/v1/"))throw Error("Use um recurso local em /rest/v1/.");
+  const method=el("method").value;
+  const data=!el("payload").hidden && el("body").value.trim() ? el("body").value:undefined;
+  const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
+  if(method==="DELETE" && el("preference").value)headers.Prefer=el("preference").value;
+  const res=await fetch(url,{method,headers,body:data,redirect:"error"});
+  const text=await res.text();
+  if(current!==revision)return;
+  const json=text?JSON.parse(text):null;
+  const more=/^<(\/rest\/v1\/[^>]+)>; rel="next"$/.exec(res.headers.get("Link") || "");
+  if(res.ok && more){nextPath=more[1];el("next").hidden=false}
+  if(Array.isArray(json) && json[0]?.message_id)lastMessage=json[0].message_id;
+  const retry=res.status===429 && res.headers.get("Retry-After");
+  const cache=res.headers.get("X-RedDB-Cache");
+  el("status").value=method+" · HTTP "+res.status+(cache?" · cache "+cache:"")+(retry?" · tente novamente em "+retry+" s":"");
+  el("result").textContent=text?JSON.stringify(json,null,2):"Sem corpo de resposta";
+ } catch(error){if(current===revision){el("status").value="Requisição indisponível";el("result").textContent=error.message}}
+};
+</script></html>
