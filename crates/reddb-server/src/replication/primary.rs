@@ -855,7 +855,7 @@ impl PrimaryReplication {
     }
 
     pub fn append_logical_record(&self, lsn: u64, encoded: Vec<u8>) {
-        if let Err(error) = self.try_append_logical_record(lsn, encoded) {
+        if let Err(error) = self.try_append_logical_records(&mut [(lsn, encoded)]) {
             warn!(%error, lsn, "failed to publish logical replication record");
         }
     }
@@ -863,7 +863,13 @@ impl PrimaryReplication {
     /// Publish durable projections before making a record available to readers.
     /// Replaying a committed outbox is idempotent, including a crash between the
     /// segment append and the spool append.
-    pub(crate) fn try_append_logical_record(&self, lsn: u64, encoded: Vec<u8>) -> io::Result<()> {
+    pub(crate) fn try_append_logical_records(
+        &self,
+        records: &mut [(u64, Vec<u8>)],
+    ) -> io::Result<()> {
+        let Some(&(last_lsn, _)) = records.last() else {
+            return Ok(());
+        };
         let _guard = self
             .primary_replica_wal_lock
             .lock()
@@ -873,21 +879,27 @@ impl PrimaryReplication {
                 .current_timeline(&plan.root)
                 .map_err(io::Error::other)?;
             let plan = reddb_file::PrimaryReplicaFilePlan::new(plan.root.clone(), timeline);
-            plan.append_wal_record(lsn, &encoded)
+            let entries: Vec<_> = records
+                .iter()
+                .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
+                .collect();
+            plan.append_wal_records(&entries)
                 .map_err(io::Error::other)?;
         }
-        if let Some(spool) = &self.logical_wal_spool {
-            if spool.current_lsn() < lsn {
-                spool.append(lsn, &encoded)?;
+        for (lsn, encoded) in records {
+            if let Some(spool) = &self.logical_wal_spool {
+                if spool.current_lsn() < *lsn {
+                    spool.append(*lsn, encoded)?;
+                }
             }
-        }
-        if self.wal_buffer.current_lsn() < lsn {
-            self.wal_buffer.append(lsn, encoded);
+            if self.wal_buffer.current_lsn() < *lsn {
+                self.wal_buffer.append(*lsn, std::mem::take(encoded));
+            }
         }
         let (lock, cvar) = &self.wal_appended;
         let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
-        if lsn > *latest {
-            *latest = lsn;
+        if last_lsn > *latest {
+            *latest = last_lsn;
             cvar.notify_all();
             self.wal_published.notify_waiters();
         }

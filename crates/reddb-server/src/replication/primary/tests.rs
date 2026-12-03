@@ -49,6 +49,40 @@ fn temp_data_path(name: &str) -> PathBuf {
 }
 
 #[test]
+fn wal_batch_replays_segment_ahead_of_spool_without_duplicate_lsns() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let path = directory.path().join("data.rdb");
+    let primary = PrimaryReplication::new(Some(&path));
+    let entries: Vec<_> = (1u64..=8)
+        .map(|lsn| (lsn, lsn.to_le_bytes().to_vec()))
+        .collect();
+    let plan = primary
+        .primary_replica_file_plan
+        .as_ref()
+        .expect("segment plan");
+    let borrowed: Vec<_> = entries
+        .iter()
+        .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
+        .collect();
+    plan.append_wal_records(&borrowed)
+        .expect("persist segment before failure");
+    drop(primary);
+    let recovered = PrimaryReplication::new(Some(&path));
+    recovered
+        .try_append_logical_records(&mut entries.clone())
+        .expect("project outbox after restart");
+    recovered
+        .try_append_logical_records(&mut entries.clone())
+        .expect("idempotent retry");
+    assert_eq!(recovered.current_logical_lsn(), 8);
+    let spool = recovered.logical_wal_spool.as_ref().expect("spool");
+    assert_eq!(
+        spool.read_since(0, 16).expect("read replayed records"),
+        entries
+    );
+}
+
+#[test]
 fn logical_wal_spool_roundtrip_and_prune() {
     let data_path = temp_data_path("logical_spool");
     let spool_path = LogicalWalSpool::path_for(&data_path);
