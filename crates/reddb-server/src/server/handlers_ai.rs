@@ -488,6 +488,24 @@ impl RedDBServer {
                     crate::presentation::entity_json::storage_value_to_json(value),
                 );
             }
+            // The HTTP Ask client renders each cited source as text. Factual
+            // rows carry structured payloads, while retrieval hits carry metadata.
+            if let Some(JsonValue::Array(sources)) = response.get_mut("sources_flat") {
+                for source in sources {
+                    let evidence = source
+                        .get("payload")
+                        .or_else(|| source.get("content"))
+                        .unwrap_or(source);
+                    let content = match evidence {
+                        JsonValue::String(text) => text.clone(),
+                        value => value.to_string_compact(),
+                    };
+                    if let JsonValue::Object(fields) = source {
+                        fields.remove("payload");
+                        fields.insert("content".into(), JsonValue::String(content));
+                    }
+                }
+            }
             response.insert("ok".into(), JsonValue::Bool(true));
             response.insert("sources".into(), context_json);
             response

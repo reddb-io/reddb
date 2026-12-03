@@ -3282,7 +3282,11 @@ mod tests {
         assert!(row["sources"].as_object().is_some());
         let rows = row["sources_flat"].as_array().expect("grounding rows");
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["payload"]["username"].as_str(), Some("alice"));
+        let content = rows[0]["content"].as_str().expect("text for RedUI");
+        let evidence: crate::json::Value = crate::json::from_str(content).expect("cited row");
+        assert_eq!(evidence["username"].as_str(), Some("alice"));
+        assert_eq!(rows[0]["urn"], row["citations"][0]["urn"]);
+        assert!(rows[0].get("payload").is_none());
         assert!(!body.contains("hidden_user"));
     }
 
