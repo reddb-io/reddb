@@ -2155,7 +2155,16 @@ mod tests {
                 .get_collection("events")
                 .expect("table")
                 .column_schema();
+            let fields = row
+                .iter_fields()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect::<Vec<_>>();
+            let entity_id = entity.id;
             store.insert("events", entity).expect("legacy row");
+            // A normal insert also maintains the automatically registered id index.
+            rt.index_store_ref()
+                .index_entity_insert("events", entity_id, &fields)
+                .expect("legacy id posting");
             drop(store);
             rt.execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
                 .expect("build");
