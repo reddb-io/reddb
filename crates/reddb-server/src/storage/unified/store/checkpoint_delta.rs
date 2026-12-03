@@ -47,6 +47,175 @@ pub(super) fn take_declined() -> Option<&'static str> {
     DECLINED.with(std::cell::Cell::take)
 }
 
+/// Why a delta gave up that names a reader of the collection: a scan holding
+/// its base, a cursor or a lookup holding one of its trees. Nothing else stood
+/// in the way, so the delta can be written once the reader has gone.
+pub(super) fn reader_pinned(reason: &str) -> bool {
+    matches!(
+        reason,
+        "a reader holds the backing lock"
+            | "a reader holds the backing source"
+            | "a reader held the backing and has left"
+            | "a reader holds the data tree"
+            | "a reader holds an index tree"
+            | "the key index is shared with a reader"
+    )
+}
+
+/// Checkpoints in a row that leave a collection unpublished as soon as a
+/// reader is found holding it. Five minutes apart, the periodic schedule,
+/// that is a quarter of an hour. From then on a checkpoint waits for the
+/// readers of the collection before it gives up on it again: up to the
+/// reader patience before it holds the writers, and up to
+/// `DUE_READER_WAIT` with them held, during which new readers of the
+/// collection queue behind it.
+const READER_DEFERRALS_MAX: u32 = 3;
+/// However often checkpoints come, a collection is waited for this long
+/// after it was first deferred.
+const READER_DEFERRAL_AGE_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// A deferral keeps the whole WAL, every collection's records, until the
+/// collection is published, and recovery replays all of it. Past this size
+/// nothing is deferred and the WAL is cut, as before deferral existed: the
+/// collection is copied and the checkpoint waits for its reader to install
+/// the copy. Only a reader that outlasted every checkpoint's wait since the
+/// collection was first deferred can get it there.
+const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+/// What a delta waits with the writers held for the readers of a collection
+/// deferred `READER_DEFERRALS_MAX` times, before deferring it once more.
+const DUE_READER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(test)]
+thread_local! {
+    static READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+/// What a delta that may be deferred waits, with the writers held, for a
+/// reader of its collection to let go: what a lookup takes, not a scan.
+const DEFERRABLE_READER_WAIT: std::time::Duration = READER_PIN_WAIT;
+
+/// For the checkpoints of this thread; zero restores the default.
+#[cfg(test)]
+pub(crate) fn set_reader_deferral_wal_bytes_max_for_test(bytes: u64) {
+    READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(|max| max.set(bytes));
+}
+
+fn reader_deferral_wal_bytes_max() -> u64 {
+    #[cfg(test)]
+    {
+        let bytes = READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(std::cell::Cell::get);
+        if bytes != 0 {
+            return bytes;
+        }
+    }
+    READER_DEFERRAL_WAL_BYTES_MAX
+}
+
+/// How long a collection has been left where an earlier checkpoint published it.
+#[derive(Clone, Debug)]
+pub(in crate::storage::unified) struct PublicationDeferral {
+    pub(super) checkpoints: u32,
+    pub(super) since: std::time::Instant,
+}
+
+impl PublicationDeferral {
+    pub(super) fn first() -> Self {
+        Self {
+            checkpoints: 1,
+            since: std::time::Instant::now(),
+        }
+    }
+
+    pub(super) fn again(&self) -> Self {
+        Self {
+            checkpoints: self.checkpoints.saturating_add(1),
+            since: self.since,
+        }
+    }
+
+    /// Whether the next checkpoint may still defer the collection without
+    /// waiting for its readers first.
+    fn has_room(&self) -> bool {
+        self.checkpoints < READER_DEFERRALS_MAX && self.since.elapsed() < READER_DEFERRAL_AGE_MAX
+    }
+}
+
+/// What checkpoints deferred for readers, for the metrics endpoint.
+#[derive(Default)]
+pub(in crate::storage::unified) struct ReaderDeferrals {
+    /// Collections a checkpoint left unpublished because a reader held them.
+    deferrals_total: std::sync::atomic::AtomicU64,
+    /// Collections published by a full copy because their deferrals ran out.
+    forced_total: std::sync::atomic::AtomicU64,
+    /// Collections the last checkpoint left unpublished.
+    collections: std::sync::atomic::AtomicU64,
+    /// Bytes of WAL the last checkpoint kept instead of cutting.
+    wal_bytes: std::sync::atomic::AtomicU64,
+}
+
+/// A copy of `ReaderDeferrals`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointDeferralStats {
+    pub deferrals_total: u64,
+    pub forced_publications_total: u64,
+    pub deferred_collections: u64,
+    pub retained_wal_bytes: u64,
+}
+
+thread_local! {
+    /// Whether the checkpoint this thread runs may leave a collection a reader
+    /// holds unpublished. Only a checkpoint nobody copies the data file after
+    /// may: a snapshot, a backup or a fork needs every change in that file.
+    static READER_DEFERRAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets the checkpoints this thread runs while it lives defer collections
+/// held by readers. See `READER_DEFERRAL`.
+pub(crate) struct ReaderDeferralScope {
+    previous: bool,
+}
+
+impl Drop for ReaderDeferralScope {
+    fn drop(&mut self) {
+        READER_DEFERRAL.with(|allowed| allowed.set(self.previous));
+    }
+}
+
+pub(crate) fn allow_reader_deferral(allowed: bool) -> ReaderDeferralScope {
+    ReaderDeferralScope {
+        previous: READER_DEFERRAL.with(|current| current.replace(allowed)),
+    }
+}
+
+thread_local! {
+    /// The longest a delta in progress waits for the readers of its base.
+    static BACKING_WAIT: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) struct BackingWaitScope;
+
+impl Drop for BackingWaitScope {
+    fn drop(&mut self) {
+        BACKING_WAIT.with(|wait| wait.set(None));
+    }
+}
+
+/// While the scope lives, a delta waits for readers of its base no longer than
+/// a lookup takes, or, for a collection already deferred as often as it may
+/// be (`due`), no longer than `DUE_READER_WAIT`.
+pub(super) fn deferrable_backing_wait(due: bool) -> BackingWaitScope {
+    let wait = if due {
+        DUE_READER_WAIT
+    } else {
+        DEFERRABLE_READER_WAIT
+    };
+    BACKING_WAIT.with(|slot| slot.set(Some(wait)));
+    BackingWaitScope
+}
+
+pub(super) fn backing_wait() -> Option<std::time::Duration> {
+    BACKING_WAIT.with(std::cell::Cell::get)
+}
+
 /// Index entries one incremental checkpoint may change across a collection.
 pub(super) const POSTING_CHANGES_MAX: usize =
     8 * crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
@@ -258,13 +427,28 @@ impl UnifiedStore {
     /// one held writers twice as long as the others. The same wait costs
     /// nobody anything here, and a scan that ends in time is not followed by
     /// a copy of its table. Returns the collection still being read, if any.
+    ///
+    /// With `defer`, a checkpoint that may leave a collection a reader holds
+    /// unpublished, the collections it may still defer are not waited for:
+    /// the wait is for those whose deferrals have run out.
     pub(crate) fn await_readers_of_changed_collections(
         &self,
         patience: std::time::Duration,
+        defer: bool,
     ) -> Option<String> {
         if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
             return None;
         }
+        let deferrable: std::collections::HashSet<String> = if defer && self.reader_wal_has_room() {
+            self.checkpoint_versions
+                .read()
+                .iter()
+                .filter(|(_, version)| !Self::deferral_due(version))
+                .map(|(name, _)| name.clone())
+                .collect()
+        } else {
+            Default::default()
+        };
         let changed: Vec<(String, Arc<SegmentManager>)> = self
             .resident
             .collections
@@ -272,6 +456,7 @@ impl UnifiedStore {
             .iter()
             .filter(|(name, manager)| {
                 manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS
+                    && !deferrable.contains(name.as_str())
                     && self.checkpoint_mutations(name, manager) > 0
             })
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
@@ -674,17 +859,100 @@ impl UnifiedStore {
         self.checkpoint_versions
             .read()
             .iter()
-            .filter(|(_, version)| version.has_unprojected_rows)
+            .filter(|(_, version)| {
+                version.has_unprojected_rows || version.publication_deferral.is_some()
+            })
             .map(|(name, version)| {
-                (
-                    name.clone(),
+                // A collection left unpublished for a reader published none
+                // of its changed rows: every index entry stays resident.
+                let rows = if version.publication_deferral.is_some() {
+                    None
+                } else {
                     version
                         .deferred_rows
                         .as_ref()
-                        .map(|rows| rows.iter().copied().collect()),
-                )
+                        .map(|rows| rows.iter().copied().collect())
+                };
+                (name.clone(), rows)
             })
             .collect()
+    }
+
+    /// Bytes in the WAL file now, the records not yet cut by a checkpoint.
+    pub(super) fn wal_bytes(&self) -> u64 {
+        self.commit.as_ref().map_or(0, |commit| commit.wal_len())
+    }
+
+    /// Whether the WAL may be kept for one more checkpoint for a collection
+    /// a reader holds.
+    fn reader_wal_has_room(&self) -> bool {
+        self.commit.is_some() && self.wal_bytes() < reader_deferral_wal_bytes_max()
+    }
+
+    /// Whether the collection of `previous` has been deferred as often, or
+    /// for as long, as it may be without waiting for its readers first.
+    pub(super) fn deferral_due(previous: &CheckpointVersion) -> bool {
+        previous
+            .publication_deferral
+            .as_ref()
+            .is_some_and(|deferral| !deferral.has_room())
+    }
+
+    /// Whether the checkpoint running on this thread may leave a collection
+    /// unpublished because a reader holds it.
+    pub(super) fn may_defer_for_reader(&self) -> bool {
+        READER_DEFERRAL.with(std::cell::Cell::get) && self.reader_wal_has_room()
+    }
+
+    pub(super) fn note_reader_deferral(&self) {
+        self.reader_deferrals
+            .deferrals_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_forced_publication(&self) {
+        self.reader_deferrals
+            .forced_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What the checkpoint just published left behind: `collections` left
+    /// unpublished, and the WAL bytes kept for them.
+    pub(super) fn note_deferral_state(&self, collections: usize, wal_bytes: u64) {
+        self.reader_deferrals
+            .collections
+            .store(collections as u64, Ordering::Relaxed);
+        self.reader_deferrals
+            .wal_bytes
+            .store(wal_bytes, Ordering::Relaxed);
+    }
+
+    /// Checkpoint deferrals for readers, for the metrics endpoint.
+    pub(crate) fn checkpoint_deferral_stats(&self) -> CheckpointDeferralStats {
+        let deferrals = &self.reader_deferrals;
+        CheckpointDeferralStats {
+            deferrals_total: deferrals.deferrals_total.load(Ordering::Relaxed),
+            forced_publications_total: deferrals.forced_total.load(Ordering::Relaxed),
+            deferred_collections: deferrals.collections.load(Ordering::Relaxed),
+            retained_wal_bytes: deferrals.wal_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drop the WAL proofs of every collection but `kept`: the others were
+    /// published, and the proofs the deferred ones need must not be evicted
+    /// by them from the shared budget while the WAL is kept.
+    pub(super) fn keep_checkpoint_rows_of(&self, kept: &std::collections::HashSet<&str>) {
+        let mut retained = self.checkpoint_durable_rows.write();
+        let published: Vec<String> = retained
+            .collection_rows
+            .keys()
+            .filter(|name| !kept.contains(name.as_str()))
+            .cloned()
+            .collect();
+        for name in published {
+            retained.forget_collection(&name);
+        }
+        retained.references.retain_collections(kept);
     }
 
     /// Every changed ID must be accounted for by the bounded segment journal.
@@ -945,6 +1213,10 @@ impl UnifiedStore {
         Ok(Some(tree))
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_reader_deferral_test.rs"]
+mod reader_deferral_tests;
 
 #[cfg(test)]
 mod tests {

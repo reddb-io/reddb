@@ -1532,6 +1532,13 @@ impl WeakRuntime {
 }
 
 impl RedDBRuntime {
+    /// Stop the periodic workers, for a test outside this module that takes
+    /// its checkpoints itself.
+    #[cfg(test)]
+    pub(crate) fn stop_background_tasks_for_test(&mut self) {
+        drop(self.background_tasks.take());
+    }
+
     pub(crate) fn execution_admission(
         &self,
     ) -> crate::transport::execution_admission::ExecutionAdmission {

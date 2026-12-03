@@ -153,6 +153,13 @@ pub(crate) fn take_republished_collections() -> Vec<String> {
     CHECKPOINT_REPUBLISHED_COLLECTIONS.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
+/// The collections this thread's checkpoints left unpublished for a reader
+/// since the last call, each with the reason.
+#[cfg(test)]
+pub(crate) fn take_deferred_collections() -> Vec<String> {
+    CHECKPOINT_DEFERRED_COLLECTIONS.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
 /// A copy of a whole collection staged ahead of the checkpoint counts as a
 /// copy too.
 #[cfg(test)]
@@ -168,6 +175,7 @@ thread_local! {
     static CHECKPOINT_SERIALIZED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHECKPOINT_REPUBLISHED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     static CHECKPOINT_REPUBLISHED_COLLECTIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CHECKPOINT_DEFERRED_COLLECTIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static REPLAY_SERIALIZED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHECKPOINT_BUFFERED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1464,6 +1472,7 @@ impl UnifiedStore {
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
             first_publications: parking_lot::Mutex::new(HashMap::new()),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             versioned_reads: parking_lot::RwLock::default(),
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
@@ -1644,6 +1653,7 @@ impl UnifiedStore {
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
             first_publications: parking_lot::Mutex::new(HashMap::new()),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             versioned_reads: parking_lot::RwLock::default(),
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
@@ -1761,6 +1771,7 @@ impl UnifiedStore {
                         format_version: self.format_version(),
                         deferred_rows: Some(Arc::default()),
                         has_unprojected_rows: false,
+                        publication_deferral: None,
                     };
                     if previous.manager.ptr_eq(&current.manager)
                         && previous.format_version == current.format_version
@@ -1849,6 +1860,7 @@ impl UnifiedStore {
                         format_version: self.format_version(),
                         deferred_rows: Some(Arc::default()),
                         has_unprojected_rows: false,
+                        publication_deferral: None,
                     },
                 );
             }
@@ -2550,6 +2562,7 @@ impl UnifiedStore {
                                         format_version,
                                         deferred_rows: Some(Arc::default()),
                                         has_unprojected_rows: false,
+                                        publication_deferral: None,
                                     },
                                 );
                             }
@@ -2914,6 +2927,9 @@ impl UnifiedStore {
         let previous_versions = self.checkpoint_versions.read();
         let mut checkpoint_versions = HashMap::with_capacity(collections.len());
         let mut unchanged_bases = HashMap::new();
+        // Collections left where the previous checkpoint published them
+        // because a reader holds them; the WAL is kept for their changes.
+        let mut deferred_for_readers: Vec<String> = Vec::new();
         let pending_vault = Arc::new(pending_vault_versions.clone());
         let excluded = Arc::new(excluded);
         for (name, manager) in collections.iter() {
@@ -2928,6 +2944,7 @@ impl UnifiedStore {
                 format_version: self.format_version(),
                 deferred_rows: Some(Arc::default()),
                 has_unprojected_rows: false,
+                publication_deferral: None,
             };
             if let (Some(previous), Some(tree)) = (
                 previous_versions.get(name),
@@ -2974,19 +2991,95 @@ impl UnifiedStore {
                     && previous.manager.ptr_eq(&version.manager)
                     && previous.format_version == version.format_version
                 {
-                    if let Some(tree) =
+                    let may_defer = self.may_defer_for_reader();
+                    let due = Self::deferral_due(previous);
+                    let sparse = {
+                        let _wait = may_defer
+                            .then(|| super::checkpoint_delta::deferrable_backing_wait(due));
                         self.sparse_checkpoint_tree(name, manager, tree, previous, &mut version)?
-                    {
+                    };
+                    if let Some(tree) = sparse {
+                        if let Some(deferral) = &previous.publication_deferral {
+                            tracing::info!(
+                                collection = %name,
+                                deferred_checkpoints = deferral.checkpoints,
+                                deferred_for_ms = deferral.since.elapsed().as_millis() as u64,
+                                "checkpoint publishes the delta of a collection it had deferred"
+                            );
+                        }
                         collection_roots.push((name.clone(), tree.root_page_id()));
                         rebuilt_indices.insert(name.clone(), tree);
                         checkpoint_versions.insert(name.clone(), version);
                         continue;
+                    }
+                    // The delta found a reader of the collection in its way
+                    // and nothing else. Copying the collection instead costs
+                    // every row with the writers held (a 3.6-second scan of a
+                    // 308,000-row table held them for 75 seconds that way).
+                    // Leave it where the previous checkpoint published it: its
+                    // changes stay in the WAL, which is not cut, and the next
+                    // checkpoint writes them as one delta.
+                    let declined = super::checkpoint_delta::take_declined();
+                    if may_defer && declined.is_some_and(super::checkpoint_delta::reader_pinned) {
+                        let kept = previous.deferred_again();
+                        let deferral = kept
+                            .publication_deferral
+                            .as_ref()
+                            .expect("a deferred version records its deferral");
+                        if due {
+                            tracing::warn!(
+                                collection = %name,
+                                rows = manager.count(),
+                                reason = declined.unwrap_or_default(),
+                                deferred_checkpoints = deferral.checkpoints,
+                                deferred_for_ms = deferral.since.elapsed().as_millis() as u64,
+                                wal_bytes = self.wal_bytes(),
+                                "checkpoint defers a collection whose reader outlasted its wait"
+                            );
+                        } else {
+                            tracing::info!(
+                                collection = %name,
+                                rows = manager.count(),
+                                reason = declined.unwrap_or_default(),
+                                deferred_checkpoints = deferral.checkpoints,
+                                wal_bytes = self.wal_bytes(),
+                                "checkpoint defers a collection a reader holds"
+                            );
+                        }
+                        #[cfg(test)]
+                        CHECKPOINT_DEFERRED_COLLECTIONS.with(|log| {
+                            log.borrow_mut()
+                                .push(format!("{name}: {}", declined.unwrap_or_default()))
+                        });
+                        self.note_reader_deferral();
+                        deferred_for_readers.push(name.clone());
+                        collection_roots.push((name.clone(), tree.root_page_id()));
+                        rebuilt_indices.insert(name.clone(), Arc::clone(tree));
+                        checkpoint_versions.insert(name.clone(), kept);
+                        continue;
+                    }
+                    if let Some(reason) = declined {
+                        super::checkpoint_delta::refused(reason);
                     }
                 }
             }
             if previous_versions.contains_key(name) {
                 let reason = super::checkpoint_delta::take_declined()
                     .unwrap_or("the incremental path was not attempted");
+                if let Some(deferral) = previous_versions
+                    .get(name)
+                    .and_then(|previous| previous.publication_deferral.as_ref())
+                {
+                    self.note_forced_publication();
+                    tracing::warn!(
+                        collection = %name,
+                        rows = manager.count(),
+                        reason,
+                        deferred_checkpoints = deferral.checkpoints,
+                        deferred_for_ms = deferral.since.elapsed().as_millis() as u64,
+                        "checkpoint republishes a collection it can defer no longer"
+                    );
+                }
                 #[cfg(test)]
                 CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().push(reason));
                 #[cfg(test)]
@@ -3146,19 +3239,44 @@ impl UnifiedStore {
         *self.key_indices.write() = rebuilt_keys;
         drop(previous_versions);
         *self.checkpoint_versions.write() = checkpoint_versions;
-        // Every collection starts a new delta here.
-        self.maintenance_spent.lock().clear();
+        // Every collection starts a new delta here, except those left
+        // unpublished: their delta goes on.
+        self.maintenance_spent
+            .lock()
+            .retain(|name, _| deferred_for_readers.contains(name));
 
         if let Some((commit, epoch, boundary)) = checkpoint {
             commit
                 .finish_page_ownership_epoch(self, epoch)
                 .map_err(StoreError::Io)?;
             ownership.active = false;
-            commit
-                .truncate_through(boundary, runtime_snapshots_durable)
-                .map_err(StoreError::Io)?;
+            // A deferred collection's changes since its last publication are
+            // in the WAL only. Cutting nothing keeps them there, and keeps
+            // the WAL references of its delta valid: recovery replays the
+            // whole WAL over the catalog published here, as it does after a
+            // crash between that publication and the cut. The next
+            // checkpoint that publishes every collection cuts it.
+            if deferred_for_readers.is_empty() {
+                commit
+                    .truncate_through(boundary, runtime_snapshots_durable)
+                    .map_err(StoreError::Io)?;
+            }
         }
-        *self.checkpoint_durable_rows.write() = Default::default();
+        if deferred_for_readers.is_empty() {
+            *self.checkpoint_durable_rows.write() = Default::default();
+            self.note_deferral_state(0, 0);
+        } else {
+            let kept: std::collections::HashSet<&str> =
+                deferred_for_readers.iter().map(String::as_str).collect();
+            self.keep_checkpoint_rows_of(&kept);
+            let wal_bytes = self.wal_bytes();
+            self.note_deferral_state(deferred_for_readers.len(), wal_bytes);
+            tracing::info!(
+                collections = ?deferred_for_readers,
+                wal_bytes,
+                "checkpoint keeps the WAL for collections it deferred"
+            );
+        }
         let wal_truncation_ms = phase();
 
         // The epoch is finished and nothing below allocates. Installing a base
@@ -3168,10 +3286,9 @@ impl UnifiedStore {
         if let Some(limit) = self.config.resident_memory_bytes_max {
             let mut versions = self.checkpoint_versions.write();
             for (name, manager) in collections.iter() {
-                if versions
-                    .get(name)
-                    .is_some_and(|version| !version.has_unprojected_rows)
-                {
+                if versions.get(name).is_some_and(|version| {
+                    !version.has_unprojected_rows && version.publication_deferral.is_none()
+                }) {
                     if let Some(tree) = btree_indices.get(name) {
                         let source = {
                             use reddb_engine::storage::collection_read::PagedCollection;
@@ -3215,6 +3332,7 @@ impl UnifiedStore {
                 wal_truncation_ms,
                 bases_ms,
                 collections = collections.len(),
+                deferred = deferred_for_readers.len(),
                 "checkpoint held writers"
             );
         }

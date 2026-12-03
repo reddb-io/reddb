@@ -189,6 +189,14 @@ impl WalRowReferences {
         }
     }
 
+    /// Keep the references of `kept` collections only.
+    pub(super) fn retain_collections(&mut self, kept: &std::collections::HashSet<&str>) {
+        self.rows
+            .retain(|(name, _), _| kept.contains(name.as_str()));
+        self.rows.shrink_to_fit();
+        self.recount();
+    }
+
     fn recount(&mut self) {
         self.bytes = self
             .rows

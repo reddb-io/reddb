@@ -265,10 +265,15 @@ impl UnifiedStore {
             );
         };
         let root_before = tree.root_page_id();
+        // A checkpoint that can defer this collection waits for a reader of
+        // its base no longer than a lookup takes; one that cannot waits as
+        // long as a copy of the collection would be worth.
+        let wait = super::checkpoint_delta::backing_wait().unwrap_or(std::time::Duration::MAX);
         let outcome = manager
-            .try_with_unshared_backing_source_delta(
+            .try_with_unshared_backing_source_delta_within(
                 root_before,
                 crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                wait,
                 |source, removed| {
                     let mut changed_xid_high_water_mark = 0;
                     let result = (|| {

@@ -786,7 +786,7 @@ fn spawn_backup_tasks_if_configured(
             .name("red-checkpointer".into())
             .spawn(move || {
                 periodic_loop(stop, interval, move || {
-                    if let Err(err) = runtime.checkpoint() {
+                    if let Err(err) = runtime.scheduled_checkpoint() {
                         tracing::warn!(error = %err, "periodic checkpoint failed");
                     }
                 })

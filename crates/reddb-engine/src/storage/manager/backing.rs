@@ -428,10 +428,30 @@ impl SegmentManager {
         max_removals: usize,
         update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
     ) -> Option<T> {
+        self.try_with_unshared_backing_source_delta_within(
+            root_page,
+            max_removals,
+            UNSHARED_BACKING_WAIT_MAX,
+            update,
+        )
+    }
+
+    /// As `try_with_unshared_backing_source_delta`, waiting for base readers
+    /// for at most `wait_max`. A host that can defer the delta to a later
+    /// checkpoint has no reason to hold its writers while a scan finishes.
+    #[doc(hidden)]
+    pub fn try_with_unshared_backing_source_delta_within<T>(
+        &self,
+        root_page: u32,
+        max_removals: usize,
+        wait_max: std::time::Duration,
+        update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
+    ) -> Option<T> {
         let rows = u32::try_from(self.count()).unwrap_or(u32::MAX);
         let wait = UNSHARED_BACKING_WAIT_PER_ROW
             .saturating_mul(rows)
-            .clamp(UNSHARED_BACKING_WAIT, UNSHARED_BACKING_WAIT_MAX);
+            .clamp(UNSHARED_BACKING_WAIT, UNSHARED_BACKING_WAIT_MAX)
+            .min(wait_max);
         let mut backing = self.backing.try_write_for(wait)?;
         let backing = backing.as_mut()?;
         self.fold_unconfirmed_removals(backing);

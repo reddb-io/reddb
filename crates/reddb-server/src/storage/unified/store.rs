@@ -263,9 +263,35 @@ struct CheckpointVersion {
     deferred_rows: Option<Arc<Vec<EntityId>>>,
     /// The resident image includes rows omitted or normalized in the checkpoint.
     has_unprojected_rows: bool,
+    /// Set when a checkpoint left this collection where the previous one
+    /// published it because a reader held it: this version is that previous
+    /// one, and the next delta covers every change since.
+    publication_deferral: Option<checkpoint_delta::PublicationDeferral>,
 }
 
 impl CheckpointVersion {
+    /// This version, kept by a checkpoint that defers the collection again.
+    fn deferred_again(&self) -> Self {
+        Self {
+            manager: self.manager.clone(),
+            segments: self.segments.clone(),
+            visibility_revision: self.visibility_revision,
+            untracked_visibility_revision: self.untracked_visibility_revision,
+            excluded_xids: Arc::clone(&self.excluded_xids),
+            pending_vault: Arc::clone(&self.pending_vault),
+            format_version: self.format_version,
+            deferred_rows: self.deferred_rows.clone(),
+            has_unprojected_rows: self.has_unprojected_rows,
+            publication_deferral: Some(
+                self.publication_deferral
+                    .as_ref()
+                    .map_or_else(checkpoint_delta::PublicationDeferral::first, |deferral| {
+                        deferral.again()
+                    }),
+            ),
+        }
+    }
+
     fn remember_deferred_row(&mut self, id: EntityId) {
         self.has_unprojected_rows = true;
         let Some(rows) = self.deferred_rows.as_mut() else {
@@ -355,6 +381,9 @@ pub struct UnifiedStore {
     /// asked for by volume: how many times, and when last.
     first_publications: parking_lot::Mutex<HashMap<String, (u8, u64)>>,
     checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
+    /// Collections checkpoints left unpublished because a reader held them,
+    /// and the WAL kept for them: see `checkpoint_delta::ReaderDeferrals`.
+    reader_deferrals: checkpoint_delta::ReaderDeferrals,
     /// `red.config` values already read, valid for one state of that
     /// collection. Statements consult configuration on every execution and
     /// must not queue behind the publication fence to do it.
@@ -439,12 +468,15 @@ mod impl_native_b;
 mod impl_native_c;
 mod impl_pages;
 #[cfg(test)]
+pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
+pub(crate) use checkpoint_delta::{allow_reader_deferral, CheckpointDeferralStats};
+#[cfg(test)]
 pub(crate) use checkpoint_delta::{
     DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
 };
 pub(crate) use impl_pages::paced_primary::PreparedPrimary;
 #[cfg(test)]
-pub(crate) use impl_pages::take_republished_collections;
+pub(crate) use impl_pages::{take_deferred_collections, take_republished_collections};
 
 /// Identity of the `red.config` contents a cached read was taken from: the
 /// collection itself, its published base and that base's read allowance, its

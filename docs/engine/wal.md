@@ -53,6 +53,46 @@ curl -X POST http://127.0.0.1:5000/checkpoint
 grpcurl -plaintext 127.0.0.1:55055 reddb.v1.RedDb/Checkpoint
 ```
 
+### A table a reader holds
+
+A checkpoint writes the changes of a large table as a delta, in place, on
+the pages the previous checkpoint published. It can do that only while no
+reader is on those pages: a scan of the table holds them for as long as it
+runs. A checkpoint used to wait three seconds for such a scan with every
+writer held, and then copy the whole table and rebuild its indexes, still
+with writers held, and wait for the scan to end before installing the copy.
+A 3.6-second scan of a 308,000-row table held writers for 75 seconds that way.
+
+The periodic checkpoint now leaves such a table where the previous
+checkpoint published it:
+
+- It waits 50 ms for the reader, publishes every other collection, and keeps
+  the table's previous checkpoint state. The log says
+  `checkpoint defers a collection a reader holds`.
+- It does not cut the WAL, which holds the table's changes since its last
+  publication. Recovery replays the whole WAL over the new catalog, as after
+  a crash between a publication and its cut: a row's last WAL image wins.
+- The next checkpoint writes the table's changes, all of them since its last
+  publication, as one delta, and cuts the WAL.
+- Three checkpoints in a row (or 15 minutes) may defer a table as soon as
+  they find a reader. Later ones first wait for its readers without holding
+  writers (the reader patience, 10 to 60 seconds), then for one second with
+  them held and new readers queued, before deferring it again, with a
+  warning.
+- Once the WAL reaches 256 MiB nothing is deferred: the table is copied as
+  before and the checkpoint waits for its reader. Only a reader that outlasts
+  every wait for a quarter of an hour gets there
+  (`reddb_checkpoint_forced_publications_total`).
+
+An explicit checkpoint (`POST /checkpoint`, gRPC, shutdown) and the ones a
+backup, snapshot or fork takes never defer: they copy the data file and need
+every change in it. A store with a remote backend or a serverless WAL archive
+does not defer either.
+
+Metrics: `reddb_checkpoint_reader_deferrals_total`,
+`reddb_checkpoint_deferred_collections`, `reddb_checkpoint_deferred_wal_bytes`,
+`reddb_checkpoint_forced_publications_total`.
+
 ## WAL File
 
 The WAL is stored alongside the main database file:
@@ -147,7 +187,8 @@ inner records under the same transaction id.
 ### Truncate invariant
 
 After a checkpoint completes, the WAL truncates back to its header
-offset. The durability state **and** the append queue's LSN cursor
+offset, unless it deferred a table a reader holds (see above): then
+nothing is cut until a later checkpoint publishes that table. The durability state **and** the append queue's LSN cursor
 reset together to the post-truncate position. Both live in the same
 byte-offset space — resetting only the WAL leaves the queue
 handing out LSNs in the old range, and every subsequent writer

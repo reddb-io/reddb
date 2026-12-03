@@ -1115,6 +1115,11 @@ impl StoreCommitCoordinator {
         self.sync_wal(None)
     }
 
+    /// Bytes written to the WAL file since it was last cut, header included.
+    pub(super) fn wal_len(&self) -> u64 {
+        self.wal.lock().current_lsn()
+    }
+
     // A target belongs to an append whose caller still holds its epoch lease.
     // A forced barrier also covers file metadata and must always reach the OS.
     fn sync_wal(&self, end_lsn: Option<u64>) -> io::Result<()> {
