@@ -259,6 +259,7 @@ mod tests {
         let path = directory.path().join("impact.rdb");
         let runtime = reddb::RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&path))
             .expect("open fixture");
+        reddb::runtime::mvcc::set_current_connection_id(1);
         let vcs = VcsUseCases::new(&runtime);
         let commit = |message: &str| {
             vcs.commit(CreateCommitInput {
@@ -299,6 +300,7 @@ mod tests {
             .expect("change in proposed branch");
         commit("block one additional order");
         runtime.checkpoint().expect("persist fixture");
+        reddb::runtime::mvcc::clear_current_connection_id();
         drop(runtime);
 
         let flags = std::collections::HashMap::from([
