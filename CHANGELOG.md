@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.46.3
+
+### Patch Changes
+
+- [#3117](https://github.com/reddb-io/reddb/pull/3117) [`95d7e57`](https://github.com/reddb-io/reddb/commit/95d7e570d92f1ed76cecd8c29cbff268775ba028) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept an optional trailing semicolon in an ASK tool query and keep validating the entire statement before execution.
+
+- [#3116](https://github.com/reddb-io/reddb/pull/3116) [`cec7b66`](https://github.com/reddb-io/reddb/commit/cec7b66d82f29aec3f3739121270857875409b90) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `--no-create-if-missing` (and the new `REDDB_NO_CREATE_IF_MISSING=true`) now holds on the vault and bootstrap-preset boot path: a server that must reopen existing data refuses an empty or missing data path, or one holding only leftovers, with exit status 66 and a `RED_DATA_MISSING` message instead of creating a new empty database.
+
 ## 1.46.2
 
 ### Patch Changes
