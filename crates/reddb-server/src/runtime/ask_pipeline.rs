@@ -1355,6 +1355,39 @@ mod tests {
         RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
     }
 
+    #[test]
+    fn ask_tool_scope_installs_and_restores_the_full_caller_identity() {
+        use crate::auth::UserId;
+
+        let rt = fresh_runtime();
+        let initial = rt.ai_scope();
+        let worker = EffectiveScope {
+            tenant: Some("other".into()),
+            identity: Some(("alice".into(), Role::Admin)),
+            auth_principal: Some(UserId::scoped("other", "alice")),
+            ..make_scope(&rt, HashSet::new())
+        };
+        let caller = EffectiveScope {
+            auth_principal: Some(UserId::scoped("acme", "alice")),
+            ..make_scope(&rt, HashSet::new())
+        };
+        let assert_identity = |expected: &EffectiveScope| {
+            let actual = rt.ai_scope();
+            assert_eq!(actual.auth_principal, expected.auth_principal);
+            assert_eq!(actual.identity, expected.identity);
+            assert_eq!(actual.tenant, expected.tenant);
+        };
+        {
+            let _worker = AskScopeGuard::install(&rt, &worker);
+            {
+                let _tool = AskScopeGuard::install(&rt, &caller);
+                assert_identity(&caller);
+            }
+            assert_identity(&worker);
+        }
+        assert_identity(&initial);
+    }
+
     fn test_row(collection: &str, id: u64) -> FilteredRow {
         FilteredRow {
             collection: collection.to_string(),

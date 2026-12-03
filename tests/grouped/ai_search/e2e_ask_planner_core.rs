@@ -34,6 +34,9 @@ use reddb::storage::query::unified::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
+#[path = "ask_effective_permissions.rs"]
+mod effective_permissions;
+
 fn open_rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ask-planner-core")
 }
