@@ -2531,10 +2531,11 @@ mod tests {
             envelope.get("cache_hit").and_then(JsonValue::as_bool),
             Some(false)
         );
-        assert!(envelope
-            .get("sources_flat")
-            .and_then(JsonValue::as_array)
-            .is_some());
+        let source = parse_json(envelope["sources_flat"][0]["payload"].as_str().unwrap());
+        assert_eq!(
+            source["payload"]["notes"].as_str(),
+            Some("incident FDD-12313 escalated")
+        );
         assert!(envelope
             .get("citations")
             .and_then(JsonValue::as_array)
@@ -2887,6 +2888,7 @@ mod tests {
             let shutdown = Arc::new(AtomicBool::new(false));
             let server_shutdown = Arc::clone(&shutdown);
             let handle = thread::spawn(move || {
+                let mut planned = false;
                 while !server_shutdown.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
@@ -2895,6 +2897,12 @@ mod tests {
                                 write_json_response(
                                     &mut stream,
                                     r#"{"model":"mock-embedding","data":[{"index":0,"embedding":[1,0,0]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+                                );
+                            } else if !planned {
+                                planned = true;
+                                write_json_response(
+                                    &mut stream,
+                                    r#"{"model":"mock-ask","choices":[{"message":{"role":"assistant","content":"{\"intent\":\"factual\",\"query\":\"SELECT notes FROM travel WHERE id = 1\"}"},"finish_reason":"stop"}]}"#,
                                 );
                             } else {
                                 write_json_response(

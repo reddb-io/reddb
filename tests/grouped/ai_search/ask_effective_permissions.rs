@@ -113,7 +113,9 @@ fn assert_read_only_redwire(rt: RedDBRuntime, token: String) {
             assert_eq!(field("final_query"), SQL);
             let sources: Value = serde_json::from_str(&field("sources_flat")).unwrap();
             assert_eq!(sources.as_array().unwrap().len(), 1);
-            assert_eq!(sources[0]["payload"]["marker"], "A_CURRENT");
+            let payload: Value =
+                serde_json::from_str(sources[0]["payload"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["payload"]["marker"], "A_CURRENT", "{payload}");
             for (_, value) in &ask.rows[0] {
                 let value = value.to_string();
                 assert!(["A_PREVIOUS", "B_CURRENT", "C_CURRENT", "audit_archive"]
@@ -229,6 +231,10 @@ fn assert_turn(
     );
     let columns = observed_rows(&calls[2], "reddb_describe_collection");
     assert!(columns.iter().any(|r| r["name"] == "marker"));
+    assert_eq!(
+        columns.iter().any(|r| r["name"] == "review_note"),
+        archive_visible
+    );
     let explored = observed_rows(&calls[4], "reddb_query");
     let markers: Vec<_> = explored
         .iter()
@@ -253,8 +259,16 @@ fn assert_turn(
         }
     }
     if !archive_visible {
-        assert!(calls.iter().all(|body| !body.contains("audit_archive")));
-        assert!(!ask.to_string().contains("audit_archive"));
+        for hidden in ["audit_archive", "review_note", "REVIEW_FIXTURE_ONLY"] {
+            assert!(
+                calls.iter().all(|body| !body.contains(hidden)),
+                "unauthorized model input: {hidden}"
+            );
+            assert!(
+                !ask.to_string().contains(hidden),
+                "unauthorized HTTP evidence: {hidden}"
+            );
+        }
     }
     ask["continuation"].as_str().unwrap().to_owned()
 }
@@ -281,9 +295,9 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
     configure_planner(&rt);
     for statement in [
         "SET CONFIG ai.ask.max_plan_steps = 5",
-        "CREATE TABLE reports (id INT PRIMARY KEY, org TEXT, owner TEXT, marker TEXT)",
+        "CREATE TABLE reports (id INT PRIMARY KEY, org TEXT, owner TEXT, marker TEXT, review_note TEXT)",
         "CREATE TABLE audit_archive (id INT, marker TEXT)",
-        "INSERT INTO reports (id, org, owner, marker) VALUES (1,'acme','alice','A_CURRENT'),(2,'acme','alice','A_PREVIOUS'),(3,'acme','bob','B_CURRENT'),(4,'other','alice','C_CURRENT')",
+        "INSERT INTO reports (id, org, owner, marker, review_note) VALUES (1,'acme','alice','A_CURRENT','REVIEW_FIXTURE_ONLY'),(2,'acme','alice','A_PREVIOUS','REVIEW_FIXTURE_ONLY'),(3,'acme','bob','B_CURRENT','REVIEW_FIXTURE_ONLY'),(4,'other','alice','C_CURRENT','REVIEW_FIXTURE_ONLY')",
         "CREATE POLICY own_reports ON reports USING (org=CURRENT_TENANT() AND owner=CURRENT_USER() AND id != 2)",
         "CREATE POLICY previous_report ON reports USING (org=CURRENT_TENANT() AND owner=CURRENT_USER() AND id = 2)",
         "ALTER TABLE reports ENABLE ROW LEVEL SECURITY",
@@ -301,8 +315,8 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
             json!([{"effect":"allow","actions":["select"],"resources":["collection:*","table:*"]}]),
         ),
         (
-            "hide_archive",
-            json!([{"effect":"deny","actions":["select"],"resources":["collection:audit_archive","table:audit_archive"]}]),
+            "limited_reports",
+            json!([{"effect":"deny","actions":["select"],"resources":["collection:audit_archive","table:audit_archive","column:reports.review_note"]}]),
         ),
     ] {
         let policy = Policy::from_json_str(
@@ -322,7 +336,7 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
     store
         .attach_policy(
             PrincipalRef::User(UserId::scoped("acme", "alice")),
-            "hide_archive",
+            "limited_reports",
         )
         .unwrap();
     let read_key = store
@@ -333,6 +347,16 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
     let alice = login(&server, "acme", "alice");
     let bob = login(&server, "acme", "bob");
     let other = login(&server, "other", "alice");
+    let review_query = json!({"query": "SELECT review_note FROM reports"});
+    let (status, denied) = post(&server, "/query", Some(&alice), review_query.clone());
+    assert!((400..500).contains(&status), "{denied}");
+    assert!(!denied.to_string().contains("REVIEW_FIXTURE_ONLY"));
+    let (status, allowed) = post(&server, "/query", Some(&bob), review_query);
+    assert_eq!(status, 200, "{allowed}");
+    assert_eq!(
+        allowed["result"]["records"][0]["values"]["review_note"],
+        "REVIEW_FIXTURE_ONLY"
+    );
     let continuation = assert_turn(&server, &stub, &alice, "new", &MARKERS[..2], false);
 
     let before = stub.request_count();
@@ -379,7 +403,7 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
         json!({"query": "ASK 'Which reports can I see?' STRICT OFF"}),
     );
     assert_eq!(status, 200, "{empty}");
-    let row = &empty["result"]["records"][0]["values"];
+    let row = &empty["result"]["records"][0];
     assert_eq!(row["final_query"], SQL, "{row}");
     assert_eq!(row["sources_flat"], json!([]));
     assert_eq!(row["citations"], json!([]));
