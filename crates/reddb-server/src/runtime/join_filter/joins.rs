@@ -334,22 +334,37 @@ pub(crate) fn execute_runtime_indexed_join(
             right_table_alias.or(right_table_name),
         );
     }
-    let mut right_index: HashMap<RuntimeJoinKey, Vec<usize>> =
-        HashMap::with_capacity(right_records.len());
-    for (index, right_record) in right_records.iter().enumerate() {
+    let right_column = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
+    let left_column = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
+    let mut index = if right_records
+        .first()
+        .and_then(|r| right_column.rowref(r))
+        .is_some()
+    {
+        IndexedBuckets::RowRefs(HashMap::with_capacity(right_records.len()))
+    } else {
+        IndexedBuckets::General(HashMap::with_capacity(right_records.len()))
+    };
+    for (position, record) in right_records.iter().enumerate() {
         crate::runtime::function_budget::charge(1)?;
-        let Some(value) = resolve_runtime_field(
-            right_record,
+        if let IndexedBuckets::RowRefs(refs) = &mut index {
+            if let Some(key) = right_column.rowref(record) {
+                refs.entry(key).or_default().push(position);
+                continue;
+            }
+        }
+        let buckets = index.general();
+        if let Some(key) = resolve_runtime_field(
+            record,
             right_join_field,
             right_table_name,
             right_table_alias,
-        ) else {
-            continue;
-        };
-        let Some(key) = runtime_join_lookup_key(&value) else {
-            continue;
-        };
-        right_index.entry(key).or_default().push(index);
+        )
+        .as_ref()
+        .and_then(runtime_join_lookup_key)
+        {
+            buckets.entry(key).or_default().push(position);
+        }
     }
 
     let mut matched_right = vec![false; right_records.len()];
@@ -357,21 +372,24 @@ pub(crate) fn execute_runtime_indexed_join(
 
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
-        let left_value = resolve_runtime_field(
-            left_record,
-            left_join_field,
-            left_table_name,
-            left_table_alias,
-        );
-        // Borrow the candidate list out of `right_index` instead of cloning
-        // it: the probe loop never mutates `right_index`, so the indexed
-        // hash bucket can be iterated in place with zero temporary allocation.
-        let lookup_key = left_value.as_ref().and_then(runtime_join_lookup_key);
-        let candidate_indexes: &[usize] = lookup_key
-            .as_ref()
-            .and_then(|key| right_index.get(key))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let candidates = match &index {
+            IndexedBuckets::RowRefs(refs) if let Some(key) = left_column.rowref(left_record) => {
+                refs.get(&key)
+            }
+            _ => {
+                let buckets = index.general();
+                resolve_runtime_field(
+                    left_record,
+                    left_join_field,
+                    left_table_name,
+                    left_table_alias,
+                )
+                .as_ref()
+                .and_then(runtime_join_lookup_key)
+                .and_then(|key| buckets.get(&key))
+            }
+        };
+        let candidate_indexes = candidates.map(Vec::as_slice).unwrap_or_default();
         let mut matched = false;
 
         for &index in candidate_indexes {
@@ -423,6 +441,69 @@ pub(crate) fn execute_runtime_indexed_join(
     }
 
     Ok(records)
+}
+
+/// Direct column hits follow the same qualified-before-bare precedence as field resolution.
+struct DirectColumn<'a> {
+    qualified: Option<String>,
+    bare: Option<&'a str>,
+}
+
+impl<'a> DirectColumn<'a> {
+    fn new(field: &'a FieldRef, name: Option<&str>, alias: Option<&str>) -> Self {
+        let FieldRef::TableColumn { table, column } = field else {
+            return Self {
+                qualified: None,
+                bare: None,
+            };
+        };
+        let use_bare = table.is_empty()
+            || (name.is_none() && alias.is_none())
+            || reddb_engine::query::runtime::field_resolution::runtime_table_context_matches(
+                table, name, alias,
+            );
+        Self {
+            qualified: (!table.is_empty()).then(|| format!("{table}.{column}")),
+            bare: use_bare.then_some(column),
+        }
+    }
+
+    fn rowref<'r>(&self, record: &'r UnifiedRecord) -> Option<(&'r str, u64)> {
+        let value = self
+            .qualified
+            .as_deref()
+            .and_then(|key| record.get(key))
+            .or_else(|| self.bare.and_then(|key| record.get(key)))?;
+        match value {
+            Value::RowRef(name, id) => Some((name.as_str(), *id)),
+            _ => None,
+        }
+    }
+}
+
+enum IndexedBuckets<'r> {
+    RowRefs(HashMap<(&'r str, u64), Vec<usize>>),
+    General(HashMap<RuntimeJoinKey, Vec<usize>>),
+}
+
+impl IndexedBuckets<'_> {
+    /// Switch once on a mixed or unresolved operand. Keep duplicate positions in
+    /// insertion order and preserve the original textual candidate namespace.
+    fn general(&mut self) -> &mut HashMap<RuntimeJoinKey, Vec<usize>> {
+        if let Self::RowRefs(refs) = self {
+            *self = Self::General(
+                refs.drain()
+                    .map(|((name, id), positions)| {
+                        (RuntimeJoinKey::Text(format!("{name}:{id}")), positions)
+                    })
+                    .collect(),
+            );
+        }
+        let Self::General(buckets) = self else {
+            unreachable!()
+        };
+        buckets
+    }
 }
 
 /// Typed internal join key. Replaces the formatted, prefix-namespaced
