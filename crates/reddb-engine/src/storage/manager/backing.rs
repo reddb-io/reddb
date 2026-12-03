@@ -702,6 +702,33 @@ impl SegmentManager {
         self.try_for_each_backed_entity(backing, limit_bytes, 0, |entity| callback(&entity))
     }
 
+    /// Count the physical sources at the visitor boundary, after base/overlay reconciliation.
+    pub fn try_for_each_entity_observed(
+        &self,
+        limit_bytes: usize,
+        counters: Option<&mut crate::storage::scan_metrics::CountScan>,
+        mut visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        let Some(counters) = counters else {
+            return self.try_for_each_entity(limit_bytes, visit);
+        };
+        let guard = self.backing.read();
+        let Some(backing) = guard.as_ref() else {
+            self.for_each_entity(|entity| {
+                counters.resident += 1;
+                visit(entity)
+            });
+            return Ok(());
+        };
+        self.try_for_each_backed_entity(backing, limit_bytes, 0, |row| {
+            match &row {
+                std::borrow::Cow::Borrowed(_) => counters.resident += 1,
+                std::borrow::Cow::Owned(_) => counters.decoded += 1,
+            }
+            visit(&row)
+        })
+    }
+
     fn try_for_each_backed_entity(
         &self,
         backing: &BackingRead,

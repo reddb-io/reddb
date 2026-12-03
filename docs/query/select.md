@@ -258,6 +258,24 @@ executes the statement inside a transaction that always aborts and returns real
 counters such as `actual_rows` and `actual_ms`. RedDB never commits under
 `EXPLAIN`, including over the PostgreSQL wire protocol.
 
+To measure a scalar count on a table, run the query with its actual filter:
+
+```sql
+EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE bucket = 0;
+```
+
+`actual_rows` counts output rows. An unindexed scan also reports `rows_examined`,
+`rows_matched`, `resident_rows` and `decoded_rows`. A plan that bypasses that
+scan returns NULL for these four fields. `logical_page_reads` includes repeated
+requests for the same page. `page_cache_hits` counts reads served by the RedDB
+pager cache, and `file_page_reads` counts page reads issued to the file, which
+the operating system can serve from memory. All counters cover the synchronous
+statement thread. Opening an embedded database can load rows before the statement
+starts, so a count can examine resident rows with zero pager reads.
+
+Tenant-scoped sessions, authenticated non-admin users and tables with row-level
+security receive NULL for physical storage counters.
+
 > [!NOTE]
 > Row results include the public RedDB ID envelope fields `rid`, `collection`,
 > `kind`, `tenant`, `created_at`, and `updated_at`. For ordinary table rows,

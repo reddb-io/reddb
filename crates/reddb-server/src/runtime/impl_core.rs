@@ -3533,11 +3533,97 @@ impl RedDBRuntime {
         })
     }
 
+    fn explain_analyze_count_as_rows(
+        &self,
+        raw_query: &str,
+        table: reddb_rql::ast::TableQuery,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        if !super::query_exec::is_scalar_count_query(&table) {
+            return Err(RedDBError::Query(
+                "EXPLAIN ANALYZE SELECT currently supports scalar COUNT(*)".into(),
+            ));
+        }
+        let source = table.table.clone();
+        // Physical work can include rows hidden from a scoped caller.
+        let show_storage = current_tenant().is_none()
+            && !self.is_rls_enabled(&source)
+            && current_auth_identity().is_none_or(|(_, role)| role == crate::auth::Role::Admin);
+        let started = std::time::Instant::now();
+        let (execution, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+            self.execute_query_expr(QueryExpr::Table(table))
+        });
+        let mut execution = execution?;
+        let rows = execution.result.records.len() as u64;
+        let scan = metrics.count_scan.filter(|_| show_storage);
+        let page_count = |count| {
+            if show_storage {
+                Value::UnsignedInteger(count)
+            } else {
+                Value::Null
+            }
+        };
+        let fields = [
+            ("source", Value::text(source)),
+            ("metrics_scope", Value::text("statement_thread")),
+            (
+                "page_size_bytes",
+                if self.db().is_paged() {
+                    Value::UnsignedInteger(reddb_file::PAGED_PAGE_SIZE as u64)
+                } else {
+                    Value::Null
+                },
+            ),
+            ("actual_rows", Value::UnsignedInteger(rows)),
+            (
+                "actual_ms",
+                Value::Float(started.elapsed().as_secs_f64() * 1000.0),
+            ),
+            (
+                "rows_examined",
+                scan.map_or(Value::Null, |s| {
+                    Value::UnsignedInteger(s.resident + s.decoded)
+                }),
+            ),
+            (
+                "rows_matched",
+                scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.matched)),
+            ),
+            (
+                "resident_rows",
+                scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.resident)),
+            ),
+            (
+                "decoded_rows",
+                scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.decoded)),
+            ),
+            ("logical_page_reads", page_count(metrics.logical_page_reads)),
+            ("page_cache_hits", page_count(metrics.page_cache_hits)),
+            ("file_page_reads", page_count(metrics.file_page_reads)),
+        ];
+        let mut record = crate::storage::query::unified::UnifiedRecord::default();
+        execution.result.columns = fields.iter().map(|(name, _)| name.to_string()).collect();
+        for (name, value) in fields {
+            record.set_owned(name.to_string(), value);
+        }
+        execution.result.records = vec![record];
+        execution.result.pre_serialized_json = None;
+        execution.query = raw_query.to_string();
+        execution.statement = "explain_analyze";
+        execution.engine = "runtime-explain-analyze";
+        Ok(execution)
+    }
+
     fn explain_analyze_as_rows(
         &self,
         raw_query: &str,
         inner_sql: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
+        if strip_keyword_ci(inner_sql.trim_start(), "SELECT").is_some() {
+            let expr = parse_multi(inner_sql).map_err(|err| RedDBError::Query(err.to_string()))?;
+            if let QueryExpr::Table(table) = expr {
+                return self.explain_analyze_count_as_rows(raw_query, table);
+            }
+        }
         if strip_keyword_ci(inner_sql.trim_start(), "VECTOR").is_some() {
             let expr = parse_multi(inner_sql).map_err(|err| RedDBError::Query(err.to_string()))?;
             if matches!(&expr, QueryExpr::Vector(_)) {
@@ -3546,7 +3632,7 @@ impl RedDBRuntime {
         }
         if !starts_with_dml_keyword(inner_sql) {
             return Err(RedDBError::Query(
-                "EXPLAIN ANALYZE currently supports INSERT, UPDATE, DELETE, and VECTOR SEARCH"
+                "EXPLAIN ANALYZE currently supports scalar SELECT COUNT(*), INSERT, UPDATE, DELETE, and VECTOR SEARCH"
                     .to_string(),
             ));
         }

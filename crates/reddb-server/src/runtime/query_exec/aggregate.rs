@@ -684,6 +684,9 @@ fn aggregate_rows(
     };
     // The storage visitor is synchronous. A proof applies only to the row passed to visit.
     let filter_proven = std::cell::Cell::new(false);
+    let mut observed =
+        (scalar_count && indexed.is_none() && reddb_engine::storage::scan_metrics::active())
+            .then(reddb_engine::storage::scan_metrics::CountScan::default);
     let mut matched_count = 0u64;
     let consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         if !db.entity_visible_at_read(table_name, entity) {
@@ -915,25 +918,30 @@ fn aggregate_rows(
 
         Ok(true)
     };
+    let visible = |entity: &crate::storage::UnifiedEntity| {
+        crate::storage::unified::SegmentManager::scan_entity_visible(snapshot.as_ref(), entity)
+    };
     match &indexed {
         None => crate::runtime::function_budget::try_scan_result(
             |visit| {
                 if let Some(mut compare) = integer_equality {
-                    return manager.try_for_each_entity(usize::MAX, |entity| {
+                    let mut check = |entity: &crate::storage::UnifiedEntity| {
                         let matched = compare(entity);
-                        if matched == Some(false)
-                            || !crate::storage::unified::SegmentManager::scan_entity_visible(
-                                snapshot.as_ref(),
-                                entity,
-                            )
-                        {
+                        if matched == Some(false) || !visible(entity) {
                             return true;
                         }
                         filter_proven.set(matched == Some(true));
                         visit(entity)
-                    });
+                    };
+                    return manager.try_for_each_entity_observed(
+                        usize::MAX,
+                        observed.as_mut(),
+                        &mut check,
+                    );
                 }
-                manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
+                manager.try_for_each_entity_observed(usize::MAX, observed.as_mut(), |entity| {
+                    !visible(entity) || visit(entity)
+                })
             },
             consume,
         )?,
@@ -971,6 +979,10 @@ fn aggregate_rows(
     }
 
     if scalar_count {
+        if let Some(mut counters) = observed.filter(|_| !sensitive_query) {
+            counters.matched = matched_count;
+            reddb_engine::storage::scan_metrics::record_count(counters);
+        }
         return finish_count(
             (matched_count != 0).then_some(matched_count),
             sensitive_query.then_some(&sensitivity_source),
@@ -2583,6 +2595,12 @@ fn build_fast_numeric_agg_output(
         }),
         _ => None,
     }
+}
+
+pub(crate) fn is_scalar_count_query(query: &TableQuery) -> bool {
+    effective_table_group_by_exprs(query).is_empty()
+        && matches!(effective_table_projections(query).as_slice(),
+        [Projection::Function(name, args)] if base_function_name(name) == "COUNT" && projection_is_count_star(args))
 }
 
 fn projection_is_count_star(args: &[Projection]) -> bool {
