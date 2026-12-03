@@ -183,7 +183,10 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
         .expect("persistent runtime")
     };
     let rt = open();
-    exec(&rt, "CREATE TABLE fcw_mixed_writers (id INT PRIMARY KEY, rev INT)");
+    exec(
+        &rt,
+        "CREATE TABLE fcw_mixed_writers (id INT PRIMARY KEY, rev INT)",
+    );
     exec(&rt, "INSERT INTO fcw_mixed_writers (id, rev) VALUES (1, 0)");
     let original = rid(&rt, "fcw_mixed_writers", 1);
     let update = "UPDATE fcw_mixed_writers SET rev = rev + 1 WHERE id = 1";
@@ -222,12 +225,7 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
             "SELECT id, rev, rid FROM fcw_mixed_writers WHERE id = 1",
         ] {
             let result = rt.execute_query(query).expect("read committed row");
-            assert_eq!(
-                result.result.records.len(),
-                1,
-                "{query}: {:?}",
-                result.result.records.iter().take(3).collect::<Vec<_>>()
-            );
+            assert_eq!(result.result.records.len(), 1, "{query}");
             assert_eq!(uint(&result.result.records[0], "rev"), 2);
             assert_eq!(uint(&result.result.records[0], "rid"), original);
         }
@@ -261,6 +259,14 @@ fn concurrent_updates_same_logical_row_conflict_on_second_commit() {
         &rt,
         &format!("UPDATE fcw_update SET label = 'second' WHERE rid = {eid}"),
     );
+    for (session, expected) in [(43902, "first"), (43903, "second"), (43904, "base")] {
+        set_current_connection_id(session);
+        let visible = rt
+            .execute_query("SELECT label FROM fcw_update")
+            .expect("staged views");
+        assert_eq!(visible.result.records.len(), 1);
+        assert_eq!(text(&visible.result.records[0], "label"), expected);
+    }
 
     set_current_connection_id(43902);
     exec(&rt, "COMMIT");
