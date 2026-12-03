@@ -1,6 +1,6 @@
 # Publish a collection through the REST API
 
-A static page can send a lead directly to `POST /rest/v1/leads`. A signed-in salesperson can read it with `GET /rest/v1/leads`. RedDB serves both requests and applies the database's policies. This guide uses the v1.47.0 candidate.
+A static page can send a lead directly to `POST /rest/v1/leads`. A signed-in salesperson can read it with `GET /rest/v1/leads`. RedDB serves both requests and applies the database's policies. This guide uses the v1.48.0 candidate.
 
 ## Try it locally
 
