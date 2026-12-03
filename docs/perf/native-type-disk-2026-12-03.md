@@ -123,6 +123,6 @@ To isolate repetition across rows from repetition inside each vector, the cardin
 
 ## Reproduction
 
-Build the example with `cargo build --release --locked -p reddb-io-server --example native_type_disk_audit`. Run `python bench/query/native_type_disk_audit.py WORKER results.jsonl` with the resulting binary. Use `--case "TYPE|sample"` to override the specimen and `--rows N` to repeat at a different row count. The paged profile is PrimaryReplicaDev and the embedded profile uses the default persistent options. The Windows allocation measurement uses GetFileInformationByHandleEx(FileStandardInfo).
+Build the example with `cargo build --release --locked -p reddb-io-server --example native_type_disk_audit`. Run `python bench/query/native_type_disk_audit.py WORKER results.jsonl` with the resulting binary. Use `--case "TYPE|sample"` to override the specimen and `--rows N` to repeat at a different row count. For the cardinality run, pass the recorded VECTOR sample and add `--vector-cardinality 32` or `--vector-cardinality 4096`. The paged profile is PrimaryReplicaDev and the embedded profile uses the default persistent options. The Windows allocation measurement uses GetFileInformationByHandleEx(FileStandardInfo).
 
-[All 54 types](../../bench/results/native-type-disk-2026-12-03/all-types.jsonl) Â· [Range and dimensionality checks](../../bench/results/native-type-disk-2026-12-03/ranges.jsonl)
+[All 54 types](../../bench/results/native-type-disk-2026-12-03/all-types.jsonl) · [Range and dimensionality checks](../../bench/results/native-type-disk-2026-12-03/ranges.jsonl)
