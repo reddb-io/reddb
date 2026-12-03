@@ -1,5 +1,7 @@
 # Indexed joins on native VECTORREF and DOCREF keys
 
+The [three-reader follow-up](rowref-split-join-keys-2026-12-03.md) evaluates the revision that restores the original tuple index for ROWREF.
+
 DOCREF joins took 7.9% less time on small IDs and 10.3% less on large IDs in the paired comparison. VECTORREF joins took 10.7% and 7.6% less time, respectively, with wider sampling uncertainty. Both readers retained the existing compact file sizes.
 
 The baseline is `9a8c50af1`, which already had native ROWREF joins and optimized reference filters. For VECTORREF and DOCREF it still constructed textual lookup keys. The candidate builds and probes its right-hand index with a borrowed collection name and a full-width unsigned ID. ROWREF and VECTORREF share a key class because both previously used the same colon spelling. DOCREF has a distinct class corresponding to its hash-sign spelling. If a general operand is encountered, converting the native buckets back to the appropriate textual keys preserves duplicates and mixed-type comparisons.
