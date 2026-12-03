@@ -39,13 +39,13 @@ def stop_worker(child):
         child.wait()
 
 
-def start_worker(stack, root, number, binary, secret):
+def start_worker(stack, root, number, binary, secret, stderr=None):
     directory = root / str(number)
     directory.mkdir()
     child = subprocess.Popen(
         [binary, "worker", directory, str(number)],
         env={**os.environ, "REDDB_BENCH_SECRET": secret},
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
     )
     stack.callback(stop_worker, child)
     ready = directory / "ready"
@@ -71,11 +71,15 @@ def login(endpoint, tenant, secret):
         conn.close()
 
 
-def measure_cluster(server, client, counts, warmup, duration):
+def measure_cluster(server, client, counts, warmup, duration, worker_log_dir=None):
     secret = secrets.token_hex(32)
     with tempfile.TemporaryDirectory(prefix="redwire-session-") as directory, ExitStack() as stack:
         root = Path(directory)
-        workers = [start_worker(stack, root, i, server, secret) for i in range(4)]
+        workers = []
+        for i in range(4):
+            log = (stack.enter_context((worker_log_dir / f"{i}.log").open("wb"))
+                   if worker_log_dir is not None else None)
+            workers.append(start_worker(stack, root, i, server, secret, log))
         tokens = [login(workers[0]["http"], i, secret) for i in range(4)]
         records = list((root / "shared/db.rdb.credentials.v1").glob("?" * 64))
         if len(records) != len(tokens):
