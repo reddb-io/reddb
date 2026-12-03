@@ -336,22 +336,31 @@ pub(crate) fn execute_runtime_indexed_join(
     }
     let right_column = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
     let left_column = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
-    let mut index = if right_records
-        .first()
-        .and_then(|r| right_column.reference_key(r))
-        .is_some()
-    {
-        IndexedBuckets::References(HashMap::with_capacity(right_records.len()))
-    } else {
-        IndexedBuckets::General(HashMap::with_capacity(right_records.len()))
+    let mut index = match right_records.first().and_then(|r| right_column.value(r)) {
+        Some(Value::RowRef(..)) => {
+            IndexedBuckets::RowRefs(HashMap::with_capacity(right_records.len()))
+        }
+        Some(Value::VectorRef(..) | Value::DocRef(..)) => {
+            IndexedBuckets::References(HashMap::with_capacity(right_records.len()))
+        }
+        _ => IndexedBuckets::General(HashMap::with_capacity(right_records.len())),
     };
     for (position, record) in right_records.iter().enumerate() {
         crate::runtime::function_budget::charge(1)?;
-        if let IndexedBuckets::References(refs) = &mut index {
-            if let Some(key) = right_column.reference_key(record) {
+        match &mut index {
+            IndexedBuckets::RowRefs(refs)
+                if let Some(Value::RowRef(name, id)) = right_column.value(record) =>
+            {
+                refs.entry((name.as_str(), *id)).or_default().push(position);
+                continue;
+            }
+            IndexedBuckets::References(refs)
+                if let Some(key) = right_column.reference_key(record) =>
+            {
                 refs.entry(key).or_default().push(position);
                 continue;
             }
+            _ => {}
         }
         let buckets = index.general();
         if let Some(key) = resolve_runtime_field(
@@ -373,6 +382,11 @@ pub(crate) fn execute_runtime_indexed_join(
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let candidates = match &index {
+            IndexedBuckets::RowRefs(refs)
+                if let Some(Value::RowRef(name, id)) = left_column.value(left_record) =>
+            {
+                refs.get(&(name.as_str(), *id))
+            }
             IndexedBuckets::References(refs)
                 if let Some(key) = left_column.reference_key(left_record) =>
             {
@@ -470,13 +484,15 @@ impl<'a> DirectColumn<'a> {
         }
     }
 
-    fn reference_key<'r>(&self, record: &'r UnifiedRecord) -> Option<ReferenceKey<'r>> {
-        let value = self
-            .qualified
+    fn value<'r>(&self, record: &'r UnifiedRecord) -> Option<&'r Value> {
+        self.qualified
             .as_deref()
             .and_then(|key| record.get(key))
-            .or_else(|| self.bare.and_then(|key| record.get(key)))?;
-        match value {
+            .or_else(|| self.bare.and_then(|key| record.get(key)))
+    }
+
+    fn reference_key<'r>(&self, record: &'r UnifiedRecord) -> Option<ReferenceKey<'r>> {
+        match self.value(record)? {
             Value::RowRef(name, id) | Value::VectorRef(name, id) => {
                 Some(ReferenceKey::RowOrVector(name, *id))
             }
@@ -494,6 +510,8 @@ enum ReferenceKey<'r> {
 }
 
 enum IndexedBuckets<'r> {
+    // A ROWREF-only join can hash the original tuple without a namespace tag.
+    RowRefs(HashMap<(&'r str, u64), Vec<usize>>),
     References(HashMap<ReferenceKey<'r>, Vec<usize>>),
     General(HashMap<RuntimeJoinKey, Vec<usize>>),
 }
@@ -502,7 +520,15 @@ impl IndexedBuckets<'_> {
     /// Switch once on a mixed or unresolved operand. Keep duplicate positions in
     /// insertion order and preserve the original textual candidate namespace.
     fn general(&mut self) -> &mut HashMap<RuntimeJoinKey, Vec<usize>> {
-        if let Self::References(refs) = self {
+        if let Self::RowRefs(refs) = self {
+            *self = Self::General(
+                refs.drain()
+                    .map(|((name, id), positions)| {
+                        (RuntimeJoinKey::Text(format!("{name}:{id}")), positions)
+                    })
+                    .collect(),
+            );
+        } else if let Self::References(refs) = self {
             *self = Self::General(
                 refs.drain()
                     .map(|(key, positions)| {
