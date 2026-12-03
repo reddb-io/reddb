@@ -1532,22 +1532,29 @@ where
             }
         };
 
-        // 1. Browser hybrid-token access JWT (issue #936). A *valid*
-        //    access token (correct issuer/audience/signature, `typ:
-        //    access`, unexpired) authenticates the session directly.
-        //    Anything else (expired, wrong type, or simply not one of our
-        //    tokens — e.g. a foreign IdP RS256 token) falls through to the
-        //    OAuth validator below; the net effect is "valid browser
-        //    token accepted, expired/invalid rejected" (AC #2). The stream
-        //    lease (ADR 0029) then decouples this token's expiry from any
-        //    stream the session opens, so a later refresh never tears down
-        //    in-flight work (AC #3).
+        // Browser JWTs require a live login at connection admission. Only a token
+        // outside this authority can proceed to the federated OAuth validator.
         if let Some(authority) = runtime.browser_token_authority() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            if let Ok(identity) = authority.validate_access(&raw, now) {
+            let browser_token = raw.clone();
+            let validation = redwire_spawn_blocking(runtime, move || {
+                let now = (crate::auth::now_ms() / 1000) as i64;
+                authority.validate_access(&browser_token, now)
+            })
+            .await;
+            let identity = match validation {
+                Ok(Ok(identity)) => Some(identity),
+                Ok(Err(crate::auth::browser_token::BrowserTokenError::Decode(_))) => None,
+                _ => {
+                    send_auth_refusal(
+                        stream,
+                        resp.correlation_id,
+                        "oauth-jwt: browser session unavailable or invalid",
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+            };
+            if let Some(identity) = identity {
                 let lease = match acquire_local_connection_lease(
                     auth_store,
                     identity.tenant.as_deref(),

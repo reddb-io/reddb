@@ -112,17 +112,32 @@ impl CredentialRegistry {
         }
     }
 
-    pub(super) fn get(&self, owner: &str, id: &str) -> Result<Option<Grant>, String> {
-        let mut grants = match self {
-            Self::Memory(all) => return Ok(all.lock().get(owner).and_then(|g| g.get(id)).cloned()),
+    fn read_grant(
+        &self,
+        owner: &str,
+        select: impl FnOnce(&Grants) -> Option<Grant>,
+    ) -> Result<Option<Grant>, String> {
+        match self {
+            Self::Memory(all) => Ok(all.lock().get(owner).and_then(select)),
             Self::Shared(backend, root) => {
-                Self::remote_read(&**backend, &format!("{root}/{owner}"))?.grants
+                let record = Self::remote_read(&**backend, &format!("{root}/{owner}"))?;
+                Ok(select(&record.grants))
             }
-            Self::Unsupported => {
-                return Err("shared credentials require a CAS-capable backend".into())
-            }
-        };
-        Ok(grants.remove(id))
+            Self::Unsupported => Err("shared credentials require a CAS-capable backend".into()),
+        }
+    }
+
+    pub(super) fn get(&self, owner: &str, id: &str) -> Result<Option<Grant>, String> {
+        self.read_grant(owner, |grants| grants.get(id).cloned())
+    }
+
+    /// Exactly one refresh grant per live family, including during rotation.
+    pub(super) fn refresh_family(&self, owner: &str, sid: &str) -> Result<Option<Grant>, String> {
+        let prefix = format!("r:{sid}.");
+        self.read_grant(owner, |grants| {
+            let (key, grant) = grants.range(prefix.clone()..).next()?;
+            key.starts_with(&prefix).then(|| grant.clone())
+        })
     }
 
     /// Retry only on CAS contention. The closure is pure and may run again.

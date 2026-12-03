@@ -628,6 +628,13 @@ fn credential_worker_process() {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = server.serve_in_background_on(listener);
+    let io = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let wire = io.block_on(start_redwire(Arc::new(server.runtime().clone())));
+    std::fs::write(dir.join("redwire"), wire.to_string()).unwrap();
     std::fs::write(dir.join("ready"), addr.to_string()).unwrap();
     handle.join().unwrap().unwrap();
 }
@@ -703,8 +710,8 @@ fn rotate(addr: SocketAddr, cookie: &str) -> HttpReply {
     http_post(addr, "/auth/browser/refresh", "", Some(cookie))
 }
 
-#[test]
-fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
+#[tokio::test]
+async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     let tmp = tempfile::tempdir().unwrap();
     let first = worker(tmp.path(), "first", false);
     let (session, cookie) = login_pair(first.1, "east");
@@ -742,6 +749,15 @@ fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
         .unwrap();
     let saved = std::fs::read(east_record).unwrap();
     std::fs::write(east_record, "incomplete record").unwrap();
+    let wire = std::fs::read_to_string(tmp.path().join("first/redwire"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let access = json_field(&replies[0].body, "access_token").unwrap();
+    assert_eq!(
+        oauth_jwt_handshake(wire, access).await.1.kind,
+        MessageKind::AuthFail
+    );
     let unavailable = http_post(second.1, "/auth/browser/logout", "", Some(&rotated));
     assert_eq!(unavailable.status, 503);
     assert!(unavailable.header("Set-Cookie").is_none());
@@ -771,6 +787,98 @@ fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     let last = worker(tmp.path(), "last", false);
     assert_eq!(whoami(last.1, &short_session).status, 401);
     assert_eq!(rotate(last.1, &short_cookie).status, 401);
+}
+
+#[tokio::test]
+async fn redwire_logout_refuses_new_connections_on_warm_and_cold_workers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let wire_addr = |worker: &str| -> SocketAddr {
+        std::fs::read_to_string(root.join(worker).join("redwire"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let issuer = worker(root, "first", false);
+    let verifier = worker(root, "second", false);
+    let wire = wire_addr("second");
+    let login = || {
+        let response = http_post(
+            issuer.1,
+            "/auth/browser/login",
+            r#"{"tenant_id":"east","username":"alice","password":"worker-test-password"}"#,
+            None,
+        );
+        assert_eq!(response.status, 200);
+        (
+            json_field(&response.body, "access_token")
+                .unwrap()
+                .to_owned(),
+            refreshed_cookie(&response),
+        )
+    };
+    let (access, cookie) = login();
+    let (other_access, _) = login();
+    let now = now_unix_secs();
+    let cfg = BrowserTokenConfig::new(SECRET);
+    let legacy = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &::serde_json::json!({"iss": cfg.issuer, "aud": cfg.audience, "sub": "alice",
+            "tenant": "east", "role": "read", "typ": "access", "iat": now, "exp": now + 900}),
+        &jsonwebtoken::EncodingKey::from_secret(SECRET),
+    )
+    .unwrap();
+    assert_eq!(
+        oauth_jwt_handshake(wire, &legacy).await.1.kind,
+        MessageKind::AuthFail
+    );
+    let (mut admitted, handshake) = oauth_jwt_handshake(wire, &access).await;
+    assert_eq!(handshake.kind, MessageKind::AuthOk);
+
+    // JWT timestamps have second precision. Exercise two distinct signed access tokens.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rotated = rotate(issuer.1, &cookie);
+    assert_eq!(rotated.status, 200);
+    let new_access = json_field(&rotated.body, "access_token").unwrap();
+    assert!(new_access != access);
+    for token in [&access[..], new_access] {
+        assert_eq!(
+            oauth_jwt_handshake(wire, token).await.1.kind,
+            MessageKind::AuthOk
+        );
+    }
+
+    // A tab can log out with the cookie from immediately before rotation.
+    assert_eq!(
+        http_post(issuer.1, "/auth/browser/logout", "", Some(&cookie)).status,
+        200
+    );
+    for token in [&access[..], new_access] {
+        assert_eq!(
+            oauth_jwt_handshake(wire, token).await.1.kind,
+            MessageKind::AuthFail
+        );
+    }
+    assert_eq!(
+        oauth_jwt_handshake(wire, &other_access).await.1.kind,
+        MessageKind::AuthOk
+    );
+    write_frame(&mut admitted, &build_query_frame(11, "SELECT 1").unwrap()).await;
+    assert_eq!(read_frame(&mut admitted).await.kind, MessageKind::Result);
+    drop((admitted, issuer, verifier));
+
+    let _cold = worker(root, "cold", false);
+    let wire = wire_addr("cold");
+    for token in [&access[..], new_access] {
+        assert_eq!(
+            oauth_jwt_handshake(wire, token).await.1.kind,
+            MessageKind::AuthFail
+        );
+    }
+    assert_eq!(
+        oauth_jwt_handshake(wire, &other_access).await.1.kind,
+        MessageKind::AuthOk
+    );
 }
 
 #[test]

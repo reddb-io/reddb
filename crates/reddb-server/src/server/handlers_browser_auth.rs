@@ -276,8 +276,7 @@ impl RedDBServer {
 
     /// POST /auth/browser/logout
     ///
-    /// Clears the refresh cookie. Stateless: the access JWT the SPA holds
-    /// in memory simply expires on its own short TTL.
+    /// Withdraws the login used for refresh and new RedWire connections, then clears the cookie.
     pub(crate) fn handle_browser_logout(&self, headers: &BTreeMap<String, String>) -> HttpResponse {
         let authority = match self.browser_authority() {
             Ok(a) => a,

@@ -40,20 +40,11 @@
 //! hostile UX, so there is no browser mTLS path here. The access JWT /
 //! refresh cookie pair is the browser's sole credential.
 //!
-//! ## Refresh tokens are revocable
-//!
-//! Access tokens are deliberately stateless: they live 15 minutes and the
-//! cost of validating one must stay a signature check. Refresh tokens are
-//! not — they live 30 days, and a purely stateless one cannot be taken
-//! back. Logging out, rotating, disabling the account or changing its role
-//! would all leave a valid credential in the wild until natural expiry.
-//!
-//! Every refresh token therefore carries a `jti` recorded in a server-side
-//! live-token registry, and [`BrowserTokenAuthority::validate_refresh`]
-//! refuses a `jti` the registry does not hold. Rotation removes the old
-//! entry as it adds the new one, so a captured cookie stops working the
-//! moment the legitimate browser refreshes. Persistent runtimes consult the
-//! database credential registry on every refresh and logout.
+//! Each login has a stable session ID. The access JWT carries it in `sid`
+//! and the refresh token carries it in the family portion of its `jti`.
+//! Rotation atomically replaces the live member of the family. A new RedWire
+//! connection checks the signed access JWT and reads the current family from
+//! the database credential registry. Logout removes that family.
 
 use super::credential_registry::{owner_key, session_keys, CredentialRegistry, Grant};
 use super::UserId;
@@ -195,10 +186,7 @@ pub enum BrowserTokenError {
     NotYetValid,
     /// The embedded `role` claim is not a known [`Role`].
     BadRole(String),
-    /// A structurally valid refresh token whose `jti` is no longer live:
-    /// the browser logged out, the token was rotated, or every token for
-    /// the principal was revoked. Distinct from [`Self::Expired`] so logs
-    /// tell "credential withdrawn" apart from "credential aged out".
+    /// The token no longer identifies an active login or refresh grant.
     Revoked,
     Unavailable,
 }
@@ -218,7 +206,7 @@ impl std::fmt::Display for BrowserTokenError {
             BrowserTokenError::NotYetValid => write!(f, "token not yet valid"),
             BrowserTokenError::BadRole(r) => write!(f, "token carries unknown role {r:?}"),
             BrowserTokenError::Unavailable => write!(f, "credential registry unavailable"),
-            BrowserTokenError::Revoked => write!(f, "refresh token has been revoked"),
+            BrowserTokenError::Revoked => write!(f, "browser credential has been revoked"),
         }
     }
 }
@@ -260,8 +248,10 @@ struct Claims {
     role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tenant: Option<String>,
-    /// Unique token id. Present on refresh tokens, which are tracked in the
-    /// live-token registry; absent on access tokens, which are stateless.
+    /// Access tokens name the login that issued them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sid: Option<String>,
+    /// Refresh tokens identify the current member of a login's family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jti: Option<String>,
 }
@@ -391,9 +381,6 @@ impl BrowserTokenAuthority {
         previous: Option<&str>,
         account: Option<&str>,
     ) -> Result<IssuedTokens, BrowserTokenError> {
-        let access_token = self
-            .issue_access(identity, now)
-            .map_err(|_| BrowserTokenError::Unavailable)?;
         // Each login owns one refresh family. Only its current member can
         // rotate, but an in-flight logout can still withdraw its successor.
         let family = previous
@@ -402,14 +389,11 @@ impl BrowserTokenAuthority {
             .map(|(family, _)| family.to_owned())
             .unwrap_or_else(new_token_id);
         let jti = format!("{family}.{}", new_token_id());
+        let access_token = self
+            .encode(identity, TokenType::Access, now, family)
+            .map_err(|_| BrowserTokenError::Unavailable)?;
         let refresh_token = self
-            .encode(
-                identity,
-                TokenType::Refresh,
-                now,
-                self.config.refresh_ttl_secs,
-                Some(jti.clone()),
-            )
+            .encode(identity, TokenType::Refresh, now, jti.clone())
             .map_err(|_| BrowserTokenError::Unavailable)?;
         let key = format!("r:{jti}");
         let owner = owner_key(&UserId::from_parts(
@@ -457,16 +441,15 @@ impl BrowserTokenAuthority {
         })
     }
 
-    /// Mint a fresh access token (only) for an identity recovered from a
-    /// valid refresh token at `now`. Used by `/auth/browser/refresh`.
-    pub fn issue_access(&self, identity: &BrowserIdentity, now: i64) -> Result<String, String> {
-        self.encode(
-            identity,
-            TokenType::Access,
-            now,
-            self.config.access_ttl_secs,
-            None,
-        )
+    /// Mint access for the same login from a live refresh token.
+    pub fn issue_access(&self, refresh: &str, now: i64) -> Result<String, String> {
+        let (identity, jti) = self
+            .validate(refresh, TokenType::Refresh, now)
+            .map_err(|e| e.to_string())?;
+        let (family, _) = jti
+            .split_once('.')
+            .ok_or("refresh token has no session ID")?;
+        self.encode(&identity, TokenType::Access, now, family.to_owned())
     }
 
     fn encode(
@@ -474,9 +457,12 @@ impl BrowserTokenAuthority {
         identity: &BrowserIdentity,
         typ: TokenType,
         now: i64,
-        ttl: i64,
-        jti: Option<String>,
+        id: String,
     ) -> Result<String, String> {
+        let (sid, jti, ttl) = match typ {
+            TokenType::Access => (Some(id), None, self.config.access_ttl_secs),
+            TokenType::Refresh => (None, Some(id), self.config.refresh_ttl_secs),
+        };
         let claims = Claims {
             iss: self.config.issuer.clone(),
             aud: self.config.audience.clone(),
@@ -487,6 +473,7 @@ impl BrowserTokenAuthority {
             typ: typ.as_str().to_string(),
             role: identity.role.as_str().to_string(),
             tenant: identity.tenant.clone(),
+            sid,
             jti,
         };
         encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
@@ -558,6 +545,7 @@ impl BrowserTokenAuthority {
         now: i64,
     ) -> Result<BrowserIdentity, BrowserTokenError> {
         self.validate(token, TokenType::Access, now)
+            .map(|(identity, _)| identity)
     }
 
     /// Verify a refresh token presented (as a cookie) at the refresh
@@ -568,6 +556,7 @@ impl BrowserTokenAuthority {
         now: i64,
     ) -> Result<BrowserIdentity, BrowserTokenError> {
         self.validate(token, TokenType::Refresh, now)
+            .map(|(identity, _)| identity)
     }
 
     /// Signature + issuer + audience are verified by the vetted
@@ -579,7 +568,7 @@ impl BrowserTokenAuthority {
         token: &str,
         expected: TokenType,
         now: i64,
-    ) -> Result<BrowserIdentity, BrowserTokenError> {
+    ) -> Result<(BrowserIdentity, String), BrowserTokenError> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.set_audience(&[self.config.audience.as_str()]);
@@ -610,27 +599,34 @@ impl BrowserTokenAuthority {
             }
         }
         let role = Role::from_str(&claims.role).ok_or(BrowserTokenError::BadRole(claims.role))?;
-        if expected == TokenType::Refresh {
-            // A signature-valid refresh token is not enough: it must still be
-            // one this server considers live. Logout, rotation and account
-            // changes drop the entry, which is what makes those actions
-            // actually revoke the 30-day credential.
-            let owner = owner_key(&UserId::from_parts(claims.tenant.as_deref(), &claims.sub));
-            let jti = claims.jti.as_ref().ok_or(BrowserTokenError::Revoked)?;
-            let live = self
-                .registry
-                .read()
-                .get(&owner, &format!("r:{jti}"))
-                .map_err(|_| BrowserTokenError::Unavailable)?;
-            if !live.is_some_and(|g| g.expires_ms > epoch_ms(now)) {
-                return Err(BrowserTokenError::Revoked);
-            }
+        let owner = owner_key(&UserId::from_parts(claims.tenant.as_deref(), &claims.sub));
+        let registry = self.registry.read();
+        let id = match expected {
+            TokenType::Access => claims.sid,
+            TokenType::Refresh => claims.jti,
         }
-        Ok(BrowserIdentity {
-            username: claims.sub,
-            tenant: claims.tenant,
-            role,
-        })
+        .ok_or(BrowserTokenError::Revoked)?;
+        let grant = match expected {
+            TokenType::Access => registry.refresh_family(&owner, &id),
+            TokenType::Refresh => registry.get(&owner, &format!("r:{id}")),
+        }
+        .map_err(|_| BrowserTokenError::Unavailable)?
+        .ok_or(BrowserTokenError::Revoked)?;
+        if grant.expires_ms <= epoch_ms(now)
+            || grant.username != claims.sub
+            || grant.tenant != claims.tenant
+            || grant.role != role.as_str()
+        {
+            return Err(BrowserTokenError::Revoked);
+        }
+        Ok((
+            BrowserIdentity {
+                username: claims.sub,
+                tenant: claims.tenant,
+                role,
+            },
+            id,
+        ))
     }
 
     /// `Set-Cookie` value that installs the refresh token. `HttpOnly`
@@ -779,8 +775,7 @@ mod tests {
         let tokens = auth.issue(&identity(), NOW).unwrap();
         // Later, the cookie is replayed to mint a new access token.
         let later = NOW + 10 * 60;
-        let id = auth.validate_refresh(&tokens.refresh_token, later).unwrap();
-        let new_access = auth.issue_access(&id, later).unwrap();
+        let new_access = auth.issue_access(&tokens.refresh_token, later).unwrap();
         // The freshly-minted access token is valid well past the
         // original access token's expiry — refresh genuinely extends.
         let got = auth.validate_access(&new_access, NOW + 20 * 60).unwrap();
