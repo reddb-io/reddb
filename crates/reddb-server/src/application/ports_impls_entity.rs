@@ -1174,6 +1174,10 @@ impl RedDBRuntime {
         let id = entity.id;
         let epoch = self.vcs_writer_epoch(&collection)?;
         let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+        let current_xid = self.current_xid();
+        if current_xid.is_none() {
+            self.check_autocommit_predecessor(&collection, entity.logical_id(), previous_xmax)?;
+        }
         let db = self.db();
         let store = db.store();
         let Some(_) = store.get_collection(&collection) else {
@@ -1346,7 +1350,6 @@ impl RedDBRuntime {
             .unwrap_or_default()
             .as_secs();
 
-        let current_xid = self.current_xid();
         let autocommit_update = current_xid.is_none().then(|| {
             crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
         });
@@ -1414,6 +1417,19 @@ impl RedDBRuntime {
             ));
         }
         let mut ordinary = Vec::with_capacity(applied.len());
+        // Check the whole chunk before installing its first version. An explicit
+        // writer may have claimed a preimage after the UPDATE selected its targets.
+        for item in applied
+            .iter()
+            .filter(|item| item.autocommit_update.is_some())
+        {
+            let previous = item.replaced_entity.as_ref().expect("versioned update");
+            let current = manager
+                .try_get(previous.id, usize::MAX)?
+                .ok_or_else(|| crate::RedDBError::NotFound(previous.id.to_string()))?;
+            let xmax = epoch.map_or(current.xmax, |epoch| current.branch_xmax(epoch));
+            self.check_autocommit_predecessor(collection, current.logical_id(), xmax)?;
+        }
         for item in applied {
             if let Some(old_version) = item.replaced_entity.as_ref() {
                 let old_version = if let Some(epoch) = epoch {

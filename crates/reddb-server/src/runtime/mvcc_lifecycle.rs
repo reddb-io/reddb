@@ -740,6 +740,18 @@ impl RedDBRuntime {
             && (xid > snapshot.xid || snapshot.in_progress.contains(&xid))
     }
 
+    pub(crate) fn check_autocommit_predecessor(
+        &self,
+        collection: &str,
+        logical_id: crate::storage::EntityId,
+        xmax: u64,
+    ) -> RedDBResult<()> {
+        if xmax != 0 && !self.snapshot_manager().is_aborted(xmax) {
+            return Err(Self::conflict_error(collection, logical_id, xmax));
+        }
+        Ok(())
+    }
+
     pub(super) fn conflict_error(
         collection: &str,
         logical_id: crate::storage::unified::entity::EntityId,

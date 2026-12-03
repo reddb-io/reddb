@@ -209,6 +209,16 @@ impl DeletePublication {
                 .manager
                 .try_get(original.id, usize::MAX)?
                 .ok_or_else(|| RedDBError::NotFound(original.id.to_string()))?;
+            if self.autocommit_xid.is_some() {
+                let xmax = self
+                    .branch_epoch
+                    .map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+                self.runtime.check_autocommit_predecessor(
+                    &self.collection,
+                    entity.logical_id(),
+                    xmax,
+                )?;
+            }
             if let Some(epoch) = self.branch_epoch {
                 entity.set_branch_xmax(epoch, self.stamp);
             } else {

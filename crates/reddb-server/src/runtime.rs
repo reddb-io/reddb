@@ -1245,9 +1245,6 @@ struct RuntimeInner {
     /// Per-connection transaction contexts, local tenant overrides, and the
     /// shared MVCC snapshot manager behind the Transaction State interface.
     transaction_state: crate::runtime::transaction_state::TransactionState,
-    /// Keep commit conflict checks exclusive until their xid becomes visible.
-    /// The store publication lock is acquired later to preserve the DML lock order.
-    commit_validation_lock: parking_lot::Mutex<()>,
     /// Intent-lock hierarchy (IS/IX/S/X) used to break the implicit
     /// global-write serialisation in write paths. Populated at boot
     /// with `concurrency.locking.deadlock_timeout_ms` from the matrix

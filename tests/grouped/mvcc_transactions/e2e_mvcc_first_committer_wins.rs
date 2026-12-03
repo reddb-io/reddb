@@ -173,6 +173,67 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
 }
 
 #[test]
+fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("mixed.rdb");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_durability_mode(DurabilityMode::WalDurableGrouped),
+        )
+        .expect("persistent runtime")
+    };
+    let rt = open();
+    exec(&rt, "CREATE TABLE mixed (id INT PRIMARY KEY, rev INT)");
+    exec(&rt, "INSERT INTO mixed (id, rev) VALUES (1, 0)");
+    let original = rid(&rt, "mixed", 1);
+    let update = "UPDATE mixed SET rev = rev + 1 WHERE id = 1";
+
+    set_current_connection_id(43971);
+    exec(&rt, "BEGIN");
+    assert_eq!(
+        rt.execute_query(update)
+            .expect("stage increment")
+            .affected_rows,
+        1
+    );
+    set_current_connection_id(43972);
+    assert_conflict(&exec_err(&rt, update));
+    assert_conflict(&exec_err(&rt, "DELETE FROM mixed WHERE id = 1"));
+    set_current_connection_id(43971);
+    exec(&rt, "COMMIT");
+    set_current_connection_id(43972);
+    exec(&rt, "BEGIN");
+    exec(&rt, update);
+    set_current_connection_id(43971);
+    assert_conflict(&exec_err(&rt, update));
+    set_current_connection_id(43972);
+    exec(&rt, "ROLLBACK");
+    assert_eq!(
+        rt.execute_query(update)
+            .expect("retry increment")
+            .affected_rows,
+        1
+    );
+    clear_current_connection_id();
+
+    let verify = |rt: &RedDBRuntime| {
+        for query in [
+            "SELECT rev, rid FROM mixed",
+            "SELECT rev, rid FROM mixed WHERE id = 1",
+        ] {
+            let result = rt.execute_query(query).expect("read committed row");
+            assert_eq!(result.result.records.len(), 1, "{query}");
+            assert_eq!(uint(&result.result.records[0], "rev"), 2);
+            assert_eq!(uint(&result.result.records[0], "rid"), original);
+        }
+    };
+    verify(&rt);
+    rt.checkpoint().expect("checkpoint");
+    drop(rt);
+    verify(&open());
+}
+
+#[test]
 fn concurrent_updates_same_logical_row_conflict_on_second_commit() {
     let rt = rt();
     set_current_connection_id(43901);
