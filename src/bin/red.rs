@@ -1903,7 +1903,7 @@ fn run_cli() {
                     json_error("server", &err.to_string());
                 }
                 eprintln!("red server: {err}");
-                std::process::exit(1);
+                std::process::exit(server_failure_exit_code(&err));
             }
         }
 
@@ -1993,7 +1993,7 @@ fn run_cli() {
                     json_error("replica", &err.to_string());
                 }
                 eprintln!("red replica: {err}");
-                std::process::exit(1);
+                std::process::exit(server_failure_exit_code(&err));
             }
         }
 
@@ -4896,6 +4896,17 @@ fn build_server_config(
             .map(PathBuf::from),
         bootstrap,
     })
+}
+
+/// `RED_DATA_MISSING` (a must-exist boot found no store) exits with its own
+/// status so an orchestrator can tell it apart from every other failure.
+fn server_failure_exit_code(err: &str) -> i32 {
+    use reddb::storage::existing_store::{MISSING_STORE_ERROR_CODE, MISSING_STORE_EXIT_CODE};
+    if err.contains(MISSING_STORE_ERROR_CODE) {
+        MISSING_STORE_EXIT_CODE
+    } else {
+        1
+    }
 }
 
 fn validate_auth_bootstrap_env_for_cluster_shape(

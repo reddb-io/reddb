@@ -1070,3 +1070,298 @@ fn http_only_reports_wire_transport_ready_on_health() {
         "an explicit --wire-bind must be recorded as explicit.\n/health: {body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `--no-create-if-missing` on the cloud boot line: a database that must
+// already exist refuses to start instead of being recreated empty.
+// ---------------------------------------------------------------------------
+
+const MISSING_DATA_EXIT: i32 = 66;
+const CUSTOMER_PASSWORD: &str = "customer-secret";
+
+/// Secrets live outside the data directory so "nothing was created" can be
+/// checked on the data directory as a whole.
+struct CloudBoot {
+    root: support::TempDataDir,
+    head_pw: PathBuf,
+    customer_pw: PathBuf,
+}
+
+impl CloudBoot {
+    fn new(tag: &str) -> Self {
+        let root = support::temp_data_dir(tag);
+        let secrets = root.join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        let head_pw = secrets.join("head.pw");
+        let customer_pw = secrets.join("customer.pw");
+        std::fs::write(&head_pw, "head-secret\n").unwrap();
+        std::fs::write(&customer_pw, format!("{CUSTOMER_PASSWORD}\n")).unwrap();
+        Self {
+            root,
+            head_pw,
+            customer_pw,
+        }
+    }
+
+    /// Boot `red server` with the exact flags the cloud pods use, plus
+    /// `extra` flags and `envs`.
+    fn spawn(
+        &self,
+        data_dir: &Path,
+        http_addr: &str,
+        extra: &[&str],
+        envs: &[(&str, &str)],
+        stderr_name: &str,
+    ) -> ServerChild {
+        let db_path = data_dir.join("data.rdb");
+        let cert = data_dir.join("cert.pem");
+        let db_path = db_path.to_str().unwrap();
+        let cert_s = cert.to_str().unwrap();
+        let mut args = cloud_server_args(
+            db_path,
+            http_addr,
+            self.head_pw.to_str().unwrap(),
+            self.customer_pw.to_str().unwrap(),
+        );
+        args.extend(["--bootstrap-cert-out", cert_s, "--no-log-file"]);
+        args.extend_from_slice(extra);
+        let mut all_envs = vec![("REDDB_CERTIFICATE_FILE", cert_s)];
+        all_envs.extend_from_slice(envs);
+        spawn_server_with_envs(&args, &self.root.join(stderr_name), &all_envs)
+    }
+}
+
+/// Every entry under `dir`, relative and sorted, with file sizes.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap().display().to_string();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                out.push(format!("{rel}/"));
+                walk(base, &path, out);
+            } else {
+                out.push(format!("{rel} ({} bytes)", meta.len()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+fn assert_refused(server: &mut ServerChild, what: &str) {
+    let code = wait_for_exit(server, Duration::from_secs(30));
+    let stderr = server.stderr();
+    assert_eq!(
+        code,
+        Some(MISSING_DATA_EXIT),
+        "{what}: must exit {MISSING_DATA_EXIT}; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("RED_DATA_MISSING: refusing to create a new database at "),
+        "{what}: expected the stable refusal message; stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("bootstrap preset applied"),
+        "{what}: no bootstrap may run; stderr:\n{stderr}"
+    );
+}
+
+fn http_post(addr: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
+    let mut request = ureq::post(&format!("http://{addr}{path}"))
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", &format!("Bearer {token}"));
+    }
+    let mut response = request.send(body).expect("HTTP request");
+    let status = response.status().as_u16();
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    (status, text)
+}
+
+fn customer_login(addr: &str) -> String {
+    let body = format!(r#"{{"username":"admin","password":"{CUSTOMER_PASSWORD}"}}"#);
+    let (status, text) = http_post(addr, "/auth/login", None, &body);
+    assert_eq!(status, 200, "login: {text}");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("login json");
+    value["token"].as_str().expect("token").to_string()
+}
+
+fn query(addr: &str, token: &str, sql: &str) -> String {
+    let body = serde_json::json!({ "query": sql }).to_string();
+    let (status, text) = http_post(addr, "/query", Some(token), &body);
+    assert_eq!(status, 200, "{sql}: {text}");
+    text
+}
+
+/// An empty data directory (the cloud volume after the cold tier deleted it)
+/// is refused, by the flag and by its environment variable, and the refused
+/// boot creates nothing: no data file, vault, certificate or support dir.
+#[test]
+fn no_create_if_missing_refuses_empty_data_dir_and_creates_nothing() {
+    let boot = CloudBoot::new("must-exist-empty");
+    let data_dir = boot.root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let http_addr = format!("127.0.0.1:{}", free_port());
+
+    let mut server = boot.spawn(
+        &data_dir,
+        &http_addr,
+        &["--no-create-if-missing"],
+        &[],
+        "flag.stderr",
+    );
+    assert_refused(&mut server, "empty dir + --no-create-if-missing");
+    assert!(
+        server.stderr().contains("the data file does not exist"),
+        "{}",
+        server.stderr()
+    );
+    assert_eq!(
+        tree(&data_dir),
+        Vec::<String>::new(),
+        "refused boot must create nothing"
+    );
+
+    let mut server = boot.spawn(
+        &data_dir,
+        &http_addr,
+        &[],
+        &[("REDDB_NO_CREATE_IF_MISSING", "true")],
+        "env.stderr",
+    );
+    assert_refused(&mut server, "empty dir + REDDB_NO_CREATE_IF_MISSING=true");
+    assert_eq!(
+        tree(&data_dir),
+        Vec::<String>::new(),
+        "refused boot must create nothing"
+    );
+}
+
+/// A missing data directory is refused and is not created.
+#[test]
+fn no_create_if_missing_refuses_missing_data_dir() {
+    let boot = CloudBoot::new("must-exist-missing");
+    let data_dir = boot.root.join("absent").join("data");
+    let http_addr = format!("127.0.0.1:{}", free_port());
+
+    let mut server = boot.spawn(
+        &data_dir,
+        &http_addr,
+        &["--no-create-if-missing"],
+        &[],
+        "server.stderr",
+    );
+    assert_refused(&mut server, "missing dir + --no-create-if-missing");
+    assert!(
+        !boot.root.join("absent").exists(),
+        "refused boot must not create the data directory"
+    );
+}
+
+/// Leftovers that are not a store (a lone certificate, an empty WAL, an
+/// empty support directory, a zero-length data file left by a lock) are
+/// refused and left exactly as they were.
+#[test]
+fn no_create_if_missing_refuses_leftover_only_data_dir() {
+    let boot = CloudBoot::new("must-exist-leftovers");
+    let data_dir = boot.root.join("data");
+    std::fs::create_dir_all(data_dir.join("data.rdb.red").join("snapshots")).unwrap();
+    std::fs::write(data_dir.join("cert.pem"), "a1b2c3d4e5f6\n").unwrap();
+    std::fs::write(data_dir.join("data.rdb-uwal"), b"").unwrap();
+    std::fs::write(data_dir.join(".audit.log"), b"").unwrap();
+    let http_addr = format!("127.0.0.1:{}", free_port());
+
+    let before = tree(&data_dir);
+    let mut server = boot.spawn(
+        &data_dir,
+        &http_addr,
+        &["--no-create-if-missing"],
+        &[],
+        "no-data-file.stderr",
+    );
+    assert_refused(&mut server, "leftovers without data file");
+    assert_eq!(tree(&data_dir), before, "leftovers must stay untouched");
+
+    std::fs::write(data_dir.join("data.rdb"), b"").unwrap();
+    let before = tree(&data_dir);
+    let mut server = boot.spawn(
+        &data_dir,
+        &http_addr,
+        &["--no-create-if-missing"],
+        &[],
+        "empty-data-file.stderr",
+    );
+    assert_refused(&mut server, "leftovers with a zero-length data file");
+    assert!(
+        server.stderr().contains("the data file is empty"),
+        "{}",
+        server.stderr()
+    );
+    assert_eq!(tree(&data_dir), before, "leftovers must stay untouched");
+}
+
+/// Without the flag the cloud first boot still creates and bootstraps the
+/// database; every later boot with the flag reopens it with its data.
+#[test]
+fn no_create_if_missing_reopens_existing_store_with_its_data() {
+    let boot = CloudBoot::new("must-exist-reopen");
+    let data_dir = boot.root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let http_addr = format!("127.0.0.1:{}", free_port());
+
+    // First provisioning: no flag.
+    let mut server = boot.spawn(&data_dir, &http_addr, &[], &[], "first.stderr");
+    assert!(
+        wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+        "first boot without the flag must bootstrap and serve; stderr:\n{}",
+        server.stderr()
+    );
+    assert!(
+        server.stderr().contains("bootstrap preset applied"),
+        "first boot must apply the cloud preset; stderr:\n{}",
+        server.stderr()
+    );
+    let token = customer_login(&http_addr);
+    query(&http_addr, &token, "CREATE TABLE notes (body TEXT)");
+    query(
+        &http_addr,
+        &token,
+        "INSERT INTO notes (body) VALUES ('kept-across-restart')",
+    );
+    drop(server);
+
+    // Later start: the store must exist, and does.
+    let mut server = boot.spawn(
+        &data_dir,
+        &http_addr,
+        &["--no-create-if-missing"],
+        &[],
+        "second.stderr",
+    );
+    assert!(
+        wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+        "an existing store must reopen with the flag; stderr:\n{}",
+        server.stderr()
+    );
+    assert!(
+        !server.stderr().contains("RED_DATA_MISSING"),
+        "{}",
+        server.stderr()
+    );
+    let token = customer_login(&http_addr);
+    let rows = query(&http_addr, &token, "SELECT body FROM notes");
+    assert!(
+        rows.contains("kept-across-restart"),
+        "reopened store must keep its data; got {rows}"
+    );
+}
