@@ -361,7 +361,7 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
         format!(r#"{{"intent":"factual","query":"{ranking}"}}"#),
         "Caixas [^1]".into(),
         r#"{"intent":"factual","tool":{"name":"reddb_catalog","arguments":{}}}"#.into(),
-        format!(r#"{{"intent":"factual","query":"{ranking} OFFSET 1"}}"#),
+        format!(r#"{{"intent":"factual","query":"{ranking} OFFSET 1;"}}"#),
         "Lotes [^1]".into(),
     ]);
     let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
