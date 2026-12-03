@@ -86,6 +86,17 @@ fn main() {
     let start = Instant::now();
     let db = RedDBRuntime::with_options(options).unwrap();
     let open_us = start.elapsed().as_micros();
+    if env::var_os("RUST_LOG").is_some() {
+        let phases = db.lifecycle().cold_start_phases();
+        let manager = db.db().store().get_collection("items").unwrap();
+        eprintln!(
+            "storage_ready_ms={} items_has_backing={}",
+            phases
+                .restore_ready_at_ms
+                .saturating_sub(phases.restore_started_at_ms),
+            manager.has_backing()
+        );
+    }
     let start = Instant::now();
     let all = db
         .execute_query("SELECT v FROM items")

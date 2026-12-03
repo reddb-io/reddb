@@ -17,13 +17,16 @@ def run(binary, action, case, directory, trace=False):
         env["RUST_LOG"] = "reddb::storage::startup=debug,reddb::runtime::join=trace"
     output = subprocess.run(
         [binary, action, *case, directory / "data.rdb"],
-        env=env, capture_output=True, text=True,
+        env=env, capture_output=True, text=True, encoding="utf-8",
     )
     if output.returncode:
         raise RuntimeError(output.stderr or output.stdout)
     if action == "measure":
         result = json.loads(output.stdout)
         if trace:
+            result["storage"] = next(
+                (line for line in output.stderr.splitlines() if line.startswith("storage_ready_ms=")), None
+            )
             result["phases"] = [
                 line.split("phase=", 1)[1] if " phase=" in line else line.split("join inputs ready", 1)[1].strip()
                 for line in output.stderr.splitlines()
