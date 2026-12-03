@@ -338,17 +338,17 @@ pub(crate) fn execute_runtime_indexed_join(
     let left_column = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
     let mut index = if right_records
         .first()
-        .and_then(|r| right_column.rowref(r))
+        .and_then(|r| right_column.reference_key(r))
         .is_some()
     {
-        IndexedBuckets::RowRefs(HashMap::with_capacity(right_records.len()))
+        IndexedBuckets::References(HashMap::with_capacity(right_records.len()))
     } else {
         IndexedBuckets::General(HashMap::with_capacity(right_records.len()))
     };
     for (position, record) in right_records.iter().enumerate() {
         crate::runtime::function_budget::charge(1)?;
-        if let IndexedBuckets::RowRefs(refs) = &mut index {
-            if let Some(key) = right_column.rowref(record) {
+        if let IndexedBuckets::References(refs) = &mut index {
+            if let Some(key) = right_column.reference_key(record) {
                 refs.entry(key).or_default().push(position);
                 continue;
             }
@@ -373,7 +373,9 @@ pub(crate) fn execute_runtime_indexed_join(
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let candidates = match &index {
-            IndexedBuckets::RowRefs(refs) if let Some(key) = left_column.rowref(left_record) => {
+            IndexedBuckets::References(refs)
+                if let Some(key) = left_column.reference_key(left_record) =>
+            {
                 refs.get(&key)
             }
             _ => {
@@ -468,21 +470,31 @@ impl<'a> DirectColumn<'a> {
         }
     }
 
-    fn rowref<'r>(&self, record: &'r UnifiedRecord) -> Option<(&'r str, u64)> {
+    fn reference_key<'r>(&self, record: &'r UnifiedRecord) -> Option<ReferenceKey<'r>> {
         let value = self
             .qualified
             .as_deref()
             .and_then(|key| record.get(key))
             .or_else(|| self.bare.and_then(|key| record.get(key)))?;
         match value {
-            Value::RowRef(name, id) => Some((name.as_str(), *id)),
+            Value::RowRef(name, id) | Value::VectorRef(name, id) => {
+                Some(ReferenceKey::RowOrVector(name, *id))
+            }
+            Value::DocRef(name, id) => Some(ReferenceKey::Document(name, *id)),
             _ => None,
         }
     }
 }
 
+// ROWREF and VECTORREF share the general index's `name:id` spelling; DOCREF uses `name#id`.
+#[derive(Eq, Hash, PartialEq)]
+enum ReferenceKey<'r> {
+    RowOrVector(&'r str, u64),
+    Document(&'r str, u64),
+}
+
 enum IndexedBuckets<'r> {
-    RowRefs(HashMap<(&'r str, u64), Vec<usize>>),
+    References(HashMap<ReferenceKey<'r>, Vec<usize>>),
     General(HashMap<RuntimeJoinKey, Vec<usize>>),
 }
 
@@ -490,11 +502,15 @@ impl IndexedBuckets<'_> {
     /// Switch once on a mixed or unresolved operand. Keep duplicate positions in
     /// insertion order and preserve the original textual candidate namespace.
     fn general(&mut self) -> &mut HashMap<RuntimeJoinKey, Vec<usize>> {
-        if let Self::RowRefs(refs) = self {
+        if let Self::References(refs) = self {
             *self = Self::General(
                 refs.drain()
-                    .map(|((name, id), positions)| {
-                        (RuntimeJoinKey::Text(format!("{name}:{id}")), positions)
+                    .map(|(key, positions)| {
+                        let text = match key {
+                            ReferenceKey::RowOrVector(name, id) => format!("{name}:{id}"),
+                            ReferenceKey::Document(name, id) => format!("{name}#{id}"),
+                        };
+                        (RuntimeJoinKey::Text(text), positions)
                     })
                     .collect(),
             );

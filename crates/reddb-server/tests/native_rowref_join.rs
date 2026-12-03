@@ -4,25 +4,58 @@ use reddb_types::Value;
 
 #[test]
 fn indexed_rowref_join_preserves_duplicates_and_mixed_operands() {
-    let rowref = |name: &str, id| Value::RowRef(name.to_owned(), id);
+    check_reference_join(
+        "ROWREF",
+        Value::RowRef,
+        Value::VectorRef("tenant:items".into(), u64::MAX),
+    );
+}
+
+#[test]
+fn indexed_vectorref_join_preserves_duplicates_and_mixed_operands() {
+    check_reference_join(
+        "VECTORREF",
+        Value::VectorRef,
+        Value::NodeRef(format!("tenant:items:{}", u64::MAX)),
+    );
+}
+
+#[test]
+fn indexed_docref_join_preserves_duplicates_and_mixed_operands() {
+    check_reference_join(
+        "DOCREF",
+        Value::DocRef,
+        Value::text(format!("tenant:items#{}", u64::MAX)),
+    );
+}
+
+fn check_reference_join(kind: &str, reference: fn(String, u64) -> Value, equivalent: Value) {
     let max = u64::MAX;
     for mixed_side in [None, Some("lhs"), Some("rhs")] {
         let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         for table in ["lhs", "rhs"] {
             db.execute_query(&format!(
-                "CREATE TABLE {table} (v ROWREF, {table}_marker INTEGER)"
+                "CREATE TABLE {table} (v {kind}, {table}_marker INTEGER)"
             ))
             .unwrap();
             let manager = db.db().store().get_collection(table).unwrap();
             let mut keys = vec![
-                rowref("tenant:items", max),
-                rowref("tenant:items", max),
-                rowref("tenant:items", max - 1),
-                rowref(table, max),
+                reference("tenant:items".into(), max),
+                reference("tenant:items".into(), max),
+                reference("tenant:items".into(), max - 1),
+                reference(table.into(), max),
             ];
+            // Same name and ID across the colon and document namespaces must never match.
+            if table == "lhs" {
+                keys[3] = if kind == "DOCREF" {
+                    Value::VectorRef("tenant:items".into(), max)
+                } else {
+                    Value::DocRef("tenant:items".into(), max)
+                };
+            }
             // Mixed persisted rows exercise the transition after a native bucket already exists.
             if mixed_side == Some(table) {
-                keys[1] = Value::VectorRef("tenant:items".into(), max);
+                keys[1] = equivalent.clone();
             }
             for (i, key) in keys.into_iter().enumerate() {
                 let id = i as u64 + 1;
