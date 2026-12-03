@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.47.0
+
+### Minor Changes
+
+- [#3130](https://github.com/reddb-io/reddb/pull/3130) [`d08c0f5`](https://github.com/reddb-io/reddb/commit/d08c0f532998fede49fbc007ea49619d41301994) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Verify that native ASK tools, catalog counts, citations and conversation follow-ups respect the caller's tenant, collection and column permissions, and row-level policies across HTTP and RedWire.
+
+### Patch Changes
+
+- [#3125](https://github.com/reddb-io/reddb/pull/3125) [`a2edc52`](https://github.com/reddb-io/reddb/commit/a2edc52c67abe95372946ab18c33e6f037fdee35) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep WAL pulls available while synchronous writes wait for a replica ACK, including on two-vCPU deployments.
+
+- [#3119](https://github.com/reddb-io/reddb/pull/3119) [`4aa5839`](https://github.com/reddb-io/reddb/commit/4aa5839033248a5400038afc34b86f8120cf9aed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate CREATE KV and its native collection contract to connected replicas before acknowledging dependent increments.
+
 ## 1.46.4
 
 ### Patch Changes
