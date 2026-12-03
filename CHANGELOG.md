@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.46.4
+
+### Patch Changes
+
+- [#3121](https://github.com/reddb-io/reddb/pull/3121) [`73162c2`](https://github.com/reddb-io/reddb/commit/73162c2a57fe9653fc0ada1a828140e2902f4c98) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK can correct a malformed final SQL proposal once within the planning budget. Relative rankings select the requested row in one read-only query.
+
+- [#3115](https://github.com/reddb-io/reddb/pull/3115) [`6a061ed`](https://github.com/reddb-io/reddb/commit/6a061ede73e358777288661ae509dc1a716a650f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use native collection names and 64-bit IDs as indexed SQL join keys for VECTORREF and DOCREF columns.
+
+- [#3113](https://github.com/reddb-io/reddb/pull/3113) [`f4e0f53`](https://github.com/reddb-io/reddb/commit/f4e0f53276018603c68f711b566c21b914dd0699) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read back each new replica relay segment before acknowledging it. Replicas check retained relay segments on recovery and before promotion, and retry a failed relay write before advancing their replication cursor.
+
 ## 1.46.3
 
 ### Patch Changes
