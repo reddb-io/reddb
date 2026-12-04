@@ -1129,6 +1129,7 @@ impl ScrubRuntimeState {
 }
 
 struct RuntimeInner {
+    legacy_uuid_conflicts: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
     functions: parking_lot::RwLock<function_catalog::FunctionCatalog>,
     db: Arc<RedDB>,
     layout: PhysicalLayout,
@@ -1814,6 +1815,7 @@ pub(crate) mod kv_write;
 pub mod lease_lifecycle;
 pub mod lease_loop;
 pub mod lease_timer_wheel;
+mod legacy_uuid_unique;
 pub mod lifecycle;
 pub mod lock_manager;
 pub mod locking;

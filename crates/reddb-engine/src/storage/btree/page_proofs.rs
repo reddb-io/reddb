@@ -291,6 +291,12 @@ impl ProofState {
 }
 
 impl<P: PageStore> TreePageStore<P> {
+    pub(super) fn sealed_digest(&self) -> Option<[u8; 32]> {
+        let proof = self.proof.as_ref()?.read();
+        (proof.sealed && !self.failed.load(AtomicOrdering::Acquire))
+            .then_some(proof.root.reference.digest)
+    }
+
     pub(super) fn has_page_proofs(&self) -> bool {
         self.proof.is_some()
     }

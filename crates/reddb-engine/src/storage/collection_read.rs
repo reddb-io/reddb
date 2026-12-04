@@ -71,6 +71,11 @@ pub type SortedRecordProbe<'a> =
     Box<dyn FnMut(EntityId, usize) -> Result<Option<EncodedRecord>, StoreError> + 'a>;
 
 pub trait CollectionRead {
+    /// Exact sealed primary generation, when the source can prove one.
+    fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
+        None
+    }
+
     /// Native page-backed sources can be compared by their actual tree handles.
     /// Borrowed overlays and other read implementations have no such identity.
     fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
@@ -160,6 +165,10 @@ impl<P: PageStore> PagedCollection<P> {
 }
 
 impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
+    fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
+        self.tree.sealed_primary_image()
+    }
+
     fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

@@ -44,6 +44,7 @@ pub struct CollectionResume {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogResume {
+    pub verified_uuid_tables: BTreeMap<String, [u8; 32]>,
     pub entity_id_next: u64,
     pub xid_high_water_mark: Option<u64>,
     /// Version 6 proves that every collection's persisted TTL projection is
@@ -151,7 +152,48 @@ pub fn encode_catalog_resume(out: &mut Vec<u8>, resume: &CatalogResume) -> RdbFi
             }
         }
     }
+    encode_verified_uuid_tables(out, &resume.verified_uuid_tables);
     Ok(())
+}
+
+/// Optional, checksummed checkpoint extension. Older writers omit it, and
+/// older readers stop at the end of their known fields.
+pub fn encode_verified_uuid_tables(out: &mut Vec<u8>, tables: &BTreeMap<String, [u8; 32]>) {
+    if tables.is_empty() {
+        return;
+    }
+    out.extend_from_slice(b"RDU2");
+    encode_native_dump_count(out, tables.len() as u32);
+    for (name, signature) in tables {
+        encode_native_dump_entity_record(out, name.as_bytes());
+        out.extend_from_slice(signature);
+    }
+}
+
+pub fn decode_verified_uuid_tables(
+    mut tail: &[u8],
+    table_limit: u32,
+) -> Option<BTreeMap<String, [u8; 32]>> {
+    tail = tail.strip_prefix(b"RDU2")?;
+    // A small catalog occupies a fixed-size, zero-padded manifest page.
+    let mut header = 0;
+    let count = decode_native_dump_count(tail, &mut header).ok()?;
+    tail = tail.get(header..)?;
+    if count > table_limit || u64::from(count) > (tail.len() / 37) as u64 {
+        return None;
+    }
+    let mut tables = BTreeMap::new();
+    for _ in 0..count {
+        let mut pos = 0;
+        let name = decode_native_dump_entity_record(tail, &mut pos).ok()?;
+        let name = std::str::from_utf8(name).ok()?;
+        let (signature, rest) = tail.get(pos..)?.split_first_chunk::<32>()?;
+        if name.is_empty() || tables.insert(name.to_owned(), *signature).is_some() {
+            return None;
+        }
+        tail = rest;
+    }
+    Some(tables)
 }
 
 /// Locate the optional resume trailer without reading collection pages. Missing
@@ -255,6 +297,8 @@ pub fn decode_catalog_resume(data: &[u8]) -> RdbFileResult<Option<CatalogResume>
     }
     validate_key_roots(&collections)?;
     Ok(Some(CatalogResume {
+        verified_uuid_tables: decode_verified_uuid_tables(&data[position..], count)
+            .unwrap_or_default(),
         entity_id_next,
         xid_high_water_mark,
         metadata_expiry_prepared: version >= METADATA_EXPIRY_VERSION,
@@ -400,6 +444,7 @@ mod tests {
 
     fn resume() -> CatalogResume {
         CatalogResume {
+            verified_uuid_tables: BTreeMap::new(),
             entity_id_next: 999,
             xid_high_water_mark: Some(4000),
             metadata_expiry_prepared: false,
@@ -426,6 +471,27 @@ mod tests {
         let state = resume();
         encode_catalog_resume(&mut data, &state).expect("encode");
         assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+    }
+
+    #[test]
+    fn uuid_checks_round_trip_and_incomplete_hints_fall_back() {
+        let mut state = resume();
+        state.verified_uuid_tables.insert("rows".into(), [5; 32]);
+        let mut data = catalog();
+        encode_catalog_resume(&mut data, &state).expect("encode");
+        assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+        let mut padded = data.clone();
+        padded.resize(padded.len() + 4096, 0);
+        assert_eq!(
+            decode_catalog_resume(&padded).expect("inline catalog"),
+            decode_catalog_resume(&data).expect("catalog")
+        );
+        data.pop();
+        assert!(decode_catalog_resume(&data)
+            .expect("valid resume")
+            .expect("catalog")
+            .verified_uuid_tables
+            .is_empty());
     }
 
     fn secondary_resume() -> CatalogResume {

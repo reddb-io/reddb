@@ -445,6 +445,7 @@ mod tests {
             retired_roots: Vec::new(),
             deferred_pages: Vec::new(),
             resume: Some(f::native_resume::CatalogResume {
+                verified_uuid_tables: Default::default(),
                 entity_id_next: 100,
                 xid_high_water_mark: Some(8),
                 metadata_expiry_prepared: false,
