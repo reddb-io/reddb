@@ -950,7 +950,13 @@ impl RedDBRuntime {
                     Ok((chunk, endpoints)) => {
                         await_data = true;
                         self.cache_routing_primary_endpoints(endpoints);
-                        let current_lsn = Some(chunk.current_lsn);
+                        // The primary can append WAL between sampling its head and
+                        // reading the ordered chunk. Its records also prove the head.
+                        let primary_lsn = chunk
+                            .records
+                            .last()
+                            .map_or(chunk.current_lsn, |record| chunk.current_lsn.max(record.lsn));
+                        let current_lsn = Some(primary_lsn);
                         let oldest_available_lsn = chunk.oldest_available_lsn;
                         if !chunk.needs_rebootstrap && installed_snapshot_token.is_some() {
                             if let Err(error) = self.inner.db.store().try_set_config_tree(
@@ -1093,12 +1099,11 @@ impl RedDBRuntime {
                             continue;
                         }
                         if let Some(applied_lsn) = pending_ack_lsn {
-                            if applied_lsn > chunk.current_lsn {
+                            if applied_lsn > primary_lsn {
                                 persist_health(
                                     "rejoin_primary_behind",
                                     &format!(
-                                        "local durable cursor {applied_lsn} is ahead of primary head {}",
-                                        chunk.current_lsn
+                                        "local durable cursor {applied_lsn} is ahead of primary head {primary_lsn}"
                                     ),
                                     current_lsn,
                                     oldest_available_lsn,
@@ -1253,7 +1258,7 @@ impl RedDBRuntime {
                                         Self::replica_cursor_config(
                                             applied_lsn,
                                             replayed,
-                                            chunk.current_lsn,
+                                            primary_lsn,
                                             oldest_available_lsn,
                                         )
                                     })
