@@ -313,7 +313,7 @@ pub struct SegmentManager {
     /// Replaces stats.total_entities on the write path to eliminate a lock
     /// acquisition per row (from 4 lock ops per insert → 2).
     total_entities_atomic: AtomicU64,
-    row_count: Arc<parking_lot::Mutex<super::segment::CollectionRowCount>>,
+    sealed_row_count: Arc<parking_lot::Mutex<super::segment::SealedRowCount>>,
     /// Currently active growing segment
     growing: RwLock<Option<Arc<RwLock<GrowingSegment>>>>,
     /// Sealed segments (immutable, queryable)
@@ -386,7 +386,7 @@ impl SegmentManager {
             next_sequence_id: AtomicU64::new(0),
             next_row_id: AtomicU64::new(1),
             total_entities_atomic: AtomicU64::new(0),
-            row_count: Default::default(),
+            sealed_row_count: Default::default(),
             growing: RwLock::new(None),
             sealed: RwLock::new(Vec::new()),
             retired: RwLock::new(Vec::new()),
@@ -714,8 +714,7 @@ impl SegmentManager {
         }
 
         let id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
-        let mut segment = GrowingSegment::new(id, &self.collection);
-        segment.attach_count(&self.row_count);
+        let segment = GrowingSegment::new(id, &self.collection);
         segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
         let segment_arc = Arc::new(RwLock::new(segment));
         *growing = Some(Arc::clone(&segment_arc));
@@ -1960,6 +1959,7 @@ impl SegmentManager {
 
             // Seal it
             growing.seal()?;
+            growing.attach_count(&self.sealed_row_count);
 
             // Move to sealed list (we need to extract it from the Arc)
             drop(growing); // Release write lock
@@ -2091,9 +2091,13 @@ impl SegmentManager {
         self.for_each_entity_in_segments(|_| true, || true, callback);
     }
 
-    /// Read the write-maintained collection count for a snapshot that sees all its
-    /// contributing transactions. Historical and scoped readers use the ordinary scan.
-    pub fn resident_row_count(&self, snapshot: Option<&SnapshotContext>) -> Option<u64> {
+    /// Read the sealed subtotal and the writable segment under the same topology
+    /// fence as sealing. Only segments whose writer range overlaps a hidden
+    /// transaction need to visit rows.
+    pub fn resident_row_count(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+    ) -> Option<super::scan_metrics::CountScan> {
         let backing = self.backing.read();
         if snapshot.is_some_and(|ctx| {
             ctx.serializable_reader.is_some() || ctx.branch.is_some() || !ctx.own_xids.is_empty()
@@ -2107,18 +2111,35 @@ impl SegmentManager {
         {
             return None;
         }
-        // Hold membership steady across the consolidation swap.
-        let _sealed = self.sealed.read();
-        let count = self.row_count.lock();
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        let count = self.sealed_row_count.lock();
         if count.blocked_segments != 0 {
             return None;
         }
-        if let (Some(ctx), Some((min, max))) = (snapshot, count.xid_range) {
-            if !ctx.manager.snapshot_covers_count(&ctx.snapshot, min, max) {
-                return None;
+        let mut scan = super::scan_metrics::CountScan::default();
+        if snapshot
+            .zip(count.xid_range)
+            .is_none_or(|(ctx, (min, max))| {
+                ctx.manager.snapshot_covers_count(&ctx.snapshot, min, max)
+            })
+        {
+            scan.matched = count.rows;
+            drop(count);
+        } else {
+            drop(count);
+            for segment in sealed.iter() {
+                segment
+                    .read()
+                    .count_rows_for_snapshot(snapshot, &mut scan)?;
             }
         }
-        Some(count.rows)
+        if let Some(segment) = growing.as_ref() {
+            segment
+                .read()
+                .count_rows_for_snapshot(snapshot, &mut scan)?;
+        }
+        Some(scan)
     }
 
     /// Segment identities and mutation counters, sampled without scanning rows.
@@ -3559,7 +3580,7 @@ impl SegmentManager {
             return;
         }
         let merged_bytes = run.merged.resident_bytes();
-        run.merged.attach_count(&self.row_count);
+        run.merged.attach_count(&self.sealed_row_count);
         let merged_arc = Arc::new(RwLock::new(run.merged));
 
         {
@@ -3628,22 +3649,75 @@ mod tests {
     use reddb_types::Value;
 
     #[test]
+    fn resident_count_visits_only_the_segment_with_an_aborted_writer() {
+        let manager = SegmentManager::new("events");
+        let txns = Arc::new(SnapshotManager::new());
+        let insert = |id, xid| {
+            let mut row = UnifiedEntity::table_row(EntityId::new(id), "events", id, vec![]);
+            row.set_xmin(xid);
+            manager.insert(row).unwrap();
+        };
+        let committed = txns.allocate_committed_xid();
+        for id in 1..=4 {
+            insert(id, committed);
+        }
+        manager.seal_current().unwrap();
+        let aborted = txns.begin();
+        insert(5, aborted);
+        txns.rollback(aborted);
+        for seal in [false, true] {
+            if seal {
+                manager.seal_current().unwrap();
+                insert(6, txns.allocate_committed_xid());
+            }
+            let ctx = SnapshotContext {
+                snapshot: txns.fresh_read_snapshot(),
+                manager: txns.clone(),
+                branch: None,
+                own_xids: Default::default(),
+                requires_index_fallback: false,
+                hidden_writers_only: false,
+                serializable_reader: None,
+            };
+            let scan = manager.resident_row_count(Some(&ctx)).unwrap();
+            assert_eq!(scan.matched, if seal { 5 } else { 4 });
+            assert_eq!(scan.resident, 1);
+            assert_eq!(
+                scan.matched,
+                manager.scan(Some(&ctx), |_| true).len() as u64
+            );
+        }
+    }
+
+    #[test]
     fn resident_count_tracks_replacements_deletes_and_consolidation() {
         let manager = growing_tombstones_fixture();
         let expected = || manager.scan(None, |_| true).len() as u64;
-        assert_eq!(manager.resident_row_count(None), Some(expected()));
+        assert_eq!(
+            manager.resident_row_count(None).map(|c| c.matched),
+            Some(expected())
+        );
         manager.force_seal().unwrap();
         for _ in 0..8 {
             manager.run_maintenance().unwrap();
-            assert_eq!(manager.resident_row_count(None), Some(expected()));
+            assert_eq!(
+                manager.resident_row_count(None).map(|c| c.matched),
+                Some(expected())
+            );
         }
         let mut row = manager.scan(None, |_| true).pop().unwrap();
         row.set_xmax(12);
         manager.update(row.clone()).unwrap();
-        assert_eq!(manager.resident_row_count(None), Some(expected()));
+        assert_eq!(
+            manager.resident_row_count(None).map(|c| c.matched),
+            Some(expected())
+        );
         row.set_xmax(0);
         manager.update(row).unwrap();
-        assert_eq!(manager.resident_row_count(None), Some(expected()));
+        assert_eq!(
+            manager.resident_row_count(None).map(|c| c.matched),
+            Some(expected())
+        );
     }
 
     #[test]

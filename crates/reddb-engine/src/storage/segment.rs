@@ -543,10 +543,10 @@ impl RowCount {
     }
 }
 
-/// One scalar per collection. Private consolidation targets accumulate locally
-/// and join this total only when the manager publishes their membership.
+/// The sealed part of a collection's count. The writable segment maintains its
+/// contribution under its existing writer lock. Sealing transfers it once.
 #[derive(Default)]
-pub(super) struct CollectionRowCount {
+pub(super) struct SealedRowCount {
     pub(super) rows: u64,
     pub(super) blocked_segments: usize,
     pub(super) xid_range: Option<(u64, u64)>,
@@ -614,7 +614,7 @@ pub struct GrowingSegment {
     sequence: AtomicU64,
     /// Volatile checkpoint invalidation; never part of the storage format.
     row_count: RowCount,
-    count_owner: Option<std::sync::Arc<parking_lot::Mutex<CollectionRowCount>>>,
+    count_owner: Option<std::sync::Arc<parking_lot::Mutex<SealedRowCount>>>,
     published_count: (u64, bool),
     checkpoint_revision: u64,
     checkpoint_mutations: std::collections::VecDeque<(u64, EntityId)>,
@@ -643,9 +643,37 @@ pub struct GrowingSegment {
 }
 
 impl GrowingSegment {
+    pub(super) fn count_rows_for_snapshot(
+        &self,
+        snapshot: Option<&crate::transaction::read::SnapshotContext>,
+        scan: &mut super::scan_metrics::CountScan,
+    ) -> Option<()> {
+        if self.row_count.unavailable || self.has_entity_metadata() {
+            return None;
+        }
+        if let (Some(ctx), Some(min)) = (snapshot, self.row_count.min_xid) {
+            if !ctx
+                .manager
+                .snapshot_covers_count(&ctx.snapshot, min, self.row_count.max_xid)
+            {
+                self.for_each_fast(|entity| {
+                    scan.resident += 1;
+                    scan.matched += u64::from(super::visibility::entity_visible_with_context(
+                        Some(ctx),
+                        entity,
+                    ));
+                    true
+                });
+                return Some(());
+            }
+        }
+        scan.matched += self.row_count.rows;
+        Some(())
+    }
+
     pub(super) fn attach_count(
         &mut self,
-        owner: &std::sync::Arc<parking_lot::Mutex<CollectionRowCount>>,
+        owner: &std::sync::Arc<parking_lot::Mutex<SealedRowCount>>,
     ) {
         self.count_owner = Some(owner.clone());
         self.publish_count();

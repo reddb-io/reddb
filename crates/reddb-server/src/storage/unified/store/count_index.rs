@@ -629,7 +629,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         snapshot: Option<&SnapshotContext>,
-    ) -> Option<u64> {
+    ) -> Option<reddb_engine::storage::scan_metrics::CountScan> {
         let _publication = self.vault_publication_lock.lock();
         self.get_collection(collection)?
             .resident_row_count(snapshot)
