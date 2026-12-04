@@ -814,7 +814,6 @@ impl LogicalChangeApplier {
         let publish_progress = publish_progress.filter(|_| {
             record.entity_id != 0
                 && previous.is_empty()
-                && metadata.is_none()
                 && store.get_collection(&record.collection).is_some()
         });
         let discard_prepared_insert = || {
@@ -1040,9 +1039,14 @@ impl LogicalChangeApplier {
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 }
                 if let Some(metadata) = metadata {
-                    store
-                        .set_metadata(&record.collection, entity.id, metadata)
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    if let Err(error) = store.set_metadata(&record.collection, entity.id, metadata)
+                    {
+                        if publish_progress.is_some() {
+                            drop(capture.take());
+                            discard_prepared_insert()?;
+                        }
+                        return Err(RedDBError::Internal(error.to_string()));
+                    }
                 }
                 store
                     .context_index()
@@ -1770,7 +1774,10 @@ mod tests {
             .create_collection("users")
             .expect("create target table");
         let applier = LogicalChangeApplier::new(0);
-        let change = record(1, b"row for retry");
+        let mut change = record(1, b"row for retry");
+        change.metadata = Some(crate::replication::cdc::server_json_to_wire_json(
+            crate::json!({"source": "primary"}),
+        ));
         let id = EntityId::new(change.entity_id);
         let mut fail = |actions: DeferredStoreWalActions| {
             assert!(!actions.is_empty());
@@ -1805,6 +1812,11 @@ mod tests {
         );
         assert_eq!(applier.last_applied_lsn(), 1);
         assert!(store.try_get("users", id, usize::MAX).unwrap().is_some());
+        let metadata = store.get_metadata("users", id).expect("replayed metadata");
+        assert_eq!(
+            crate::application::entity::metadata_to_json(&metadata),
+            crate::json!({"source": "primary"})
+        );
     }
 
     #[test]
