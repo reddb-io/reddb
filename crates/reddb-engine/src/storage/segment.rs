@@ -589,6 +589,7 @@ pub struct GrowingSegment {
 }
 
 impl GrowingSegment {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_entity_metadata(&self) -> bool {
         self.metadata.entity_count() != 0
     }
