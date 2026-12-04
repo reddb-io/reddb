@@ -378,17 +378,18 @@ impl UnifiedStore {
         self.try_get_key_value("red.storage.forks", key)
     }
 
-    pub(crate) fn publish_replica_progress(
+    /// Publish replica config keys and an optional relay manifest in one durable write.
+    pub(crate) fn publish_replica_control(
         &self,
         manifest: Option<(&str, &crate::serde_json::Value)>,
-        cursor: &crate::serde_json::Value,
+        config: &crate::serde_json::Value,
     ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let mut rows = RowPublication::default();
         if let Some((key, value)) = manifest {
             self.try_set_key_value_tree("red.storage.metadata", key, value, Some(&mut rows))?;
         }
-        self.try_set_key_value_tree("red.config", "replication", cursor, Some(&mut rows))?;
+        self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
         self.publish_control_rows(rows)
     }
 

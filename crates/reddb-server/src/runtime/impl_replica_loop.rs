@@ -263,7 +263,7 @@ mod tests {
                 .inner
                 .db
                 .store()
-                .publish_replica_progress(None, &crate::json!({ "last_applied_lsn": 10 }))
+                .publish_replica_control(None, &crate::json!({ "last_applied_lsn": 10 }))
                 .expect("replay cursor can publish while the health worker is blocked");
             assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 10);
             assert_eq!(
@@ -639,20 +639,25 @@ impl RedDBRuntime {
         {
             return;
         }
-        self.inner.db.store().set_config_tree(
-            "replication",
-            &crate::json!({
-                "state": state,
-                "last_error": last_error,
-                "catchup_mode": catchup_mode,
-                "last_seen_primary_lsn": primary_lsn,
-                "last_seen_oldest_lsn": oldest_available_lsn,
-                "updated_at_unix_ms": SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64
-            }),
-        );
+        let health = crate::json!({
+            "state": state,
+            "last_error": last_error,
+            "catchup_mode": catchup_mode,
+            "last_seen_primary_lsn": primary_lsn,
+            "last_seen_oldest_lsn": oldest_available_lsn,
+            "updated_at_unix_ms": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        });
+        let store = self.inner.db.store();
+        if state == "healthy" {
+            if let Err(error) = store.publish_replica_control(None, &health) {
+                tracing::warn!(%error, "failed to persist replica health");
+            }
+        } else {
+            store.set_config_tree("replication", &health);
+        }
     }
 
     pub(crate) fn mark_replica_rejoin_rewind_confirmed(
