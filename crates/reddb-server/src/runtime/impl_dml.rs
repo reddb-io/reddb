@@ -1920,7 +1920,7 @@ impl RedDBRuntime {
         let read_limit = read_workspace
             .as_ref()
             .map_or(usize::MAX, |(_, limit)| *limit);
-        let mut entity = manager
+        let entity = manager
             .try_get(conflict_id, read_limit)?
             .ok_or_else(serialization_error)?;
         let (snapshot, _retention) = self.native_read_snapshot()?;
@@ -1931,7 +1931,14 @@ impl RedDBRuntime {
         {
             return Err(serialization_error());
         }
-        manager.restore_owned_row_schemas(std::iter::once(&mut entity));
+
+        let now_ms = u64::try_from(crate::auth::now_ms()).unwrap_or(u64::MAX);
+        if self
+            .db()
+            .try_entity_expired_at(&query.table, &entity, now_ms)?
+        {
+            return Err(serialization_error());
+        }
 
         let rid = entity.logical_id();
         if !super::rls_injection::entity_passes_rls_action(

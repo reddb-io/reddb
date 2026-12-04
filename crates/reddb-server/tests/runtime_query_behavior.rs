@@ -2547,13 +2547,13 @@ fn insert_on_conflict_do_nothing_skips_later_duplicates_in_the_same_batch() {
 fn insert_on_conflict_do_select_returns_existing_row_without_cdc() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     runtime
-        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT UNIQUE, name TEXT)")
+        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT UNIQUE, name TEXT) WITH timestamps = true")
         .expect("create accounts");
     let before_insert = runtime.cdc_current_lsn();
     let created = runtime
         .execute_query(
             "INSERT INTO accounts (id, email, name) VALUES (1, 'ada@example.com', 'Ada') \
-         ON CONFLICT (email) DO SELECT RETURNING rid, id, name",
+         ON CONFLICT (email) DO SELECT RETURNING rid, id, name, created_at",
         )
         .expect("create account");
     let after_insert = runtime.cdc_current_lsn();
@@ -2561,7 +2561,7 @@ fn insert_on_conflict_do_select_returns_existing_row_without_cdc() {
     let selected = runtime
         .execute_query(
             "INSERT INTO accounts (id, email, name) VALUES (2, 'ada@example.com', 'Grace') \
-         ON CONFLICT (email) DO SELECT RETURNING rid, id, name",
+         ON CONFLICT (email) DO SELECT RETURNING rid, id, name, created_at",
         )
         .expect("return existing account");
     assert_eq!(created.affected_rows, 1);
@@ -2570,6 +2570,10 @@ fn insert_on_conflict_do_select_returns_existing_row_without_cdc() {
     assert_eq!(uint_at(&selected, 0, "rid"), uint_at(&created, 0, "rid"));
     assert_eq!(int_at(&selected, 0, "id"), 1);
     assert_eq!(text_at(&selected, 0, "name"), "Ada");
+    assert_eq!(
+        selected.result.records[0].get("created_at"),
+        created.result.records[0].get("created_at"),
+    );
     assert_eq!(runtime.cdc_current_lsn(), after_insert);
 
     let other_key = runtime
