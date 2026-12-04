@@ -1101,11 +1101,16 @@ fn open_profile(path: &Path, profile: Profile) -> RedDBRuntime {
 }
 
 fn kill_now() -> ! {
-    // SAFETY: sends a signal to this process; touches no memory.
-    unsafe {
-        libc::kill(libc::getpid(), libc::SIGKILL);
+    #[cfg(unix)]
+    {
+        // SAFETY: sends a signal to this process; touches no memory.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+        unreachable!("SIGKILL returned");
     }
-    unreachable!("SIGKILL returned");
+    #[cfg(not(unix))]
+    std::process::abort()
 }
 
 /// Inserts one row at a time into `concurrent` while a checkpoint runs, and
