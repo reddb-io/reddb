@@ -6,10 +6,10 @@ use tonic::Request;
 
 use crate::red_db_client::RedDbClient;
 use crate::{
-    BulkEntityReply, DeleteEntityRequest, Empty, EntityReply, HealthReply, JsonBulkCreateRequest,
-    JsonCreateRequest, JsonPayloadRequest, MutationField, OperationReply, PayloadReply, QueryReply,
-    QueryRequest, QueryValue, ScanReply, ScanRequest, StatsReply, TopologyRequest,
-    TypedCreateRowRequest,
+    BulkEntityReply, CausalQueryReply, CausalQueryRequest, DeleteEntityRequest, Empty, EntityReply,
+    HealthReply, JsonBulkCreateRequest, JsonCreateRequest, JsonPayloadRequest, MutationField,
+    OperationReply, PayloadReply, QueryReply, QueryRequest, QueryValue, ScanReply, ScanRequest,
+    StatsReply, TopologyRequest, TypedCreateRowRequest,
 };
 
 /// Thin authenticated client over the generated tonic stub.
@@ -81,6 +81,26 @@ impl RedDBClient {
             params,
         });
         Ok(self.inner.query(request).await?.into_inner())
+    }
+
+    pub async fn query_causal_reply(
+        &mut self,
+        sql: &str,
+        params: Vec<QueryValue>,
+        bookmark: reddb_wire::replication::CausalBookmark,
+        wait_timeout: std::time::Duration,
+    ) -> Result<CausalQueryReply, tonic::Status> {
+        let request = self.auth_request(CausalQueryRequest {
+            query: Some(QueryRequest {
+                query: sql.to_string(),
+                entity_types: vec![],
+                capabilities: vec![],
+                params,
+            }),
+            bookmark: bookmark.encode(),
+            wait_timeout_ms: u64::try_from(wait_timeout.as_millis()).unwrap_or(u64::MAX),
+        });
+        Ok(self.inner.query_causal(request).await?.into_inner())
     }
 
     pub async fn query(&mut self, sql: &str) -> Result<String, Box<dyn Error>> {

@@ -75,6 +75,7 @@ service RedDb {
   rpc Scan(ScanRequest) returns (ScanReply);
   rpc ExplainQuery(QueryRequest) returns (PayloadReply);
   rpc Query(QueryRequest) returns (QueryReply);
+  rpc QueryCausal(CausalQueryRequest) returns (CausalQueryReply);
   rpc BatchQuery(BatchQueryRequest) returns (BatchQueryReply);
   rpc PrepareQuery(PrepareQueryRequest) returns (PrepareQueryReply);
   rpc ExecutePrepared(ExecutePreparedRequest) returns (QueryReply);
@@ -369,6 +370,19 @@ message QueryReply {
   // honour the spec's DeleteResult/QueryResult `affected` field over the
   // wire. Field 8, default 0 — backward compatible with pre-1.2 clients.
   uint64 affected_rows = 8;
+}
+
+// Server-side bookmark validation and the read execute in the same call.
+message CausalQueryRequest {
+  QueryRequest query = 1;
+  string bookmark = 2;
+  uint64 wait_timeout_ms = 3;
+}
+
+message CausalQueryReply {
+  QueryReply query = 1;
+  uint64 bookmark_wait_us = 2;
+  uint64 execution_us = 3;
 }
 
 message AskRequest {

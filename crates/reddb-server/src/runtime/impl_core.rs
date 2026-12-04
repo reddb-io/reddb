@@ -552,6 +552,15 @@ impl RedDBRuntime {
         bookmark: &crate::replication::CausalBookmark,
         timeout: std::time::Duration,
     ) -> RedDBResult<()> {
+        self.wait_for_causal_replay(bookmark, timeout)?
+            .map_err(|error| RedDBError::InvalidOperation(error.to_string()))
+    }
+
+    pub(crate) fn wait_for_causal_replay(
+        &self,
+        bookmark: &crate::replication::CausalBookmark,
+        timeout: std::time::Duration,
+    ) -> RedDBResult<Result<(), crate::replication::logical::BookmarkWaitError>> {
         use super::impl_replica_loop::ReplicaReplayWatermark;
         use crate::replication::{logical::BookmarkWaitError, ReplicationRole};
 
@@ -573,36 +582,31 @@ impl RedDBRuntime {
             if let Some(applied) = applied {
                 if applied.term == bookmark.term() {
                     if bookmark.commit_lsn() < applied.first_lsn {
-                        return Err(RedDBError::InvalidOperation(format!(
-                            "causal bookmark LSN {} precedes verified WAL replay starting at {} in term {}",
-                            bookmark.commit_lsn(), applied.first_lsn, applied.term,
-                        )));
+                        return Ok(Err(BookmarkWaitError::BeforeVerifiedReplay {
+                            target_lsn: bookmark.commit_lsn(),
+                            first_lsn: applied.first_lsn,
+                            term: applied.term,
+                        }));
                     }
                     if applied.last_lsn >= bookmark.commit_lsn() {
-                        return Ok(());
+                        return Ok(Ok(()));
                     }
                 }
                 // A primary cannot change term without restarting. A replica
                 // can still catch up to a newer term while this call waits.
                 if applied.term > bookmark.term() || (!replica && applied.term != bookmark.term()) {
-                    return Err(RedDBError::InvalidOperation(
-                        BookmarkWaitError::TermMismatch {
-                            target_term: bookmark.term(),
-                            applied_term: applied.term,
-                        }
-                        .to_string(),
-                    ));
+                    return Ok(Err(BookmarkWaitError::TermMismatch {
+                        target_term: bookmark.term(),
+                        applied_term: applied.term,
+                    }));
                 }
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(RedDBError::InvalidOperation(
-                    BookmarkWaitError::Timeout {
-                        target_lsn: bookmark.commit_lsn(),
-                        applied_lsn: applied.map_or(0, |applied| applied.last_lsn),
-                    }
-                    .to_string(),
-                ));
+                return Ok(Err(BookmarkWaitError::Timeout {
+                    target_lsn: bookmark.commit_lsn(),
+                    applied_lsn: applied.map_or(0, |applied| applied.last_lsn),
+                }));
             }
             let remaining = deadline.saturating_duration_since(now);
             std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));

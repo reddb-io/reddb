@@ -88,6 +88,19 @@ impl RedDb for SlowMock {
         Box<dyn tokio_stream::Stream<Item = Result<AskStreamEvent, Status>> + Send + 'static>,
     >;
 
+    type StreamWalRecordsStream = ::core::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
+    >;
+
+    async fn stream_wal_records(
+        &self,
+        _request: Request<WalStreamRequest>,
+    ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
+        Err(Status::unimplemented(
+            "topology mock does not serve WAL records",
+        ))
+    }
+
     async fn kv_watch(
         &self,
         _request: Request<KvWatchRequest>,
@@ -123,6 +136,25 @@ impl RedDb for SlowMock {
                 self.endpoint_label
             ),
             affected_rows: 0,
+        }))
+    }
+
+    async fn query_causal(
+        &self,
+        request: Request<CausalQueryRequest>,
+    ) -> Result<Response<CausalQueryReply>, Status> {
+        let request = request.into_inner();
+        assert!(BookmarkTarget::decode(&request.bookmark).is_ok());
+        if matches!(self.endpoint_label, "replica" | "stale") {
+            return Err(Status::deadline_exceeded(
+                "mock replica has not replayed the bookmark",
+            ));
+        }
+        let query = request.query.expect("causal RPC carries SQL");
+        let reply = self.query(Request::new(query)).await?.into_inner();
+        Ok(Response::new(CausalQueryReply {
+            query: Some(reply),
+            ..Default::default()
         }))
     }
 

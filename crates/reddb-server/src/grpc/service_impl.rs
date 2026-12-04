@@ -1967,6 +1967,68 @@ impl RedDb for GrpcRuntime {
         )))
     }
 
+    async fn query_causal(
+        &self,
+        request: Request<CausalQueryRequest>,
+    ) -> Result<Response<CausalQueryReply>, Status> {
+        let identity = grpc_request_identity(&request);
+        let CausalQueryRequest {
+            query,
+            bookmark,
+            wait_timeout_ms,
+        } = request.into_inner();
+        let query = query.ok_or_else(|| Status::invalid_argument("query field is required"))?;
+        let bookmark = crate::replication::CausalBookmark::decode(&bookmark)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let (entity_types, capabilities) = grpc_parse_query_filters(&query)?;
+        // Bound how long a remote caller can hold an engine execution slot.
+        let timeout = std::time::Duration::from_millis(wait_timeout_ms.min(30_000));
+        let runtime = self.runtime.clone();
+        let prepared_registry = Arc::clone(&self.prepared_registry);
+        let (result, bookmark_wait_us, execution_us) =
+            grpc_spawn_blocking(&self.runtime, move || {
+                let read = crate::runtime::causal_select_text(&query.query)
+                    .map_err(grpc_query_request_error)?
+                    .ok_or_else(|| Status::invalid_argument("causal queries require SELECT"))?;
+                runtime
+                    .require_fresh_causal_snapshot(read)
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
+
+                let started = std::time::Instant::now();
+                runtime
+                    .wait_for_causal_replay(&bookmark, timeout)
+                    .map_err(to_status)?
+                    .map_err(|error| {
+                        if error.is_timeout() {
+                            Status::deadline_exceeded(error.to_string())
+                        } else {
+                            Status::failed_precondition(error.to_string())
+                        }
+                    })?;
+                let bookmark_wait_us = started.elapsed().as_micros() as u64;
+                let started = std::time::Instant::now();
+                let result = execute_grpc_query_request(
+                    &runtime,
+                    &prepared_registry,
+                    identity,
+                    query.query,
+                    query.params,
+                    None,
+                )?;
+                Ok::<_, Status>((
+                    result,
+                    bookmark_wait_us,
+                    started.elapsed().as_micros() as u64,
+                ))
+            })
+            .await??;
+        Ok(Response::new(CausalQueryReply {
+            query: Some(owned_query_reply(result, &entity_types, &capabilities)),
+            bookmark_wait_us,
+            execution_us,
+        }))
+    }
+
     async fn batch_query(
         &self,
         request: Request<BatchQueryRequest>,

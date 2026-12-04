@@ -1617,22 +1617,7 @@ impl CausalSession {
     pub fn execute_query(&mut self, query: &str) -> RedDBResult<RuntimeQueryResult> {
         if let Some(bookmark) = self.bookmark {
             if let Some(read) = causal_select_text(query)? {
-                let connection = crate::runtime::execution_context::current_connection_id();
-                if self
-                    .runtime
-                    .inner
-                    .transaction_state
-                    .context(connection)
-                    .is_some_and(|context| {
-                        context.isolation
-                            != crate::storage::transaction::IsolationLevel::ReadCommitted
-                    })
-                    || impl_core::peek_top_level_as_of_with_table(read).is_some()
-                {
-                    return Err(RedDBError::InvalidOperation(
-                        "causal reads require a fresh snapshot".to_string(),
-                    ));
-                }
+                self.runtime.require_fresh_causal_snapshot(read)?;
                 self.runtime
                     .wait_for_bookmark(&bookmark, self.wait_timeout)?;
             }
@@ -1645,7 +1630,51 @@ impl CausalSession {
     }
 }
 
-fn causal_select_text(mut query: &str) -> RedDBResult<Option<&str>> {
+impl RedDBRuntime {
+    pub(crate) fn require_fresh_causal_snapshot(&self, read: &str) -> RedDBResult<()> {
+        let connection = execution_context::current_connection_id();
+        if self
+            .inner
+            .transaction_state
+            .context(connection)
+            .is_some_and(|context| {
+                context.isolation != crate::storage::transaction::IsolationLevel::ReadCommitted
+            })
+            || has_causal_historical_source(read)
+        {
+            return Err(RedDBError::InvalidOperation(
+                "causal reads require a fresh snapshot".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn has_causal_historical_source(query: &str) -> bool {
+    use reddb_rql::lexer::{Lexer, Spanned, Token};
+
+    // Skip tokenizing simple SELECTs twice. Check the tokens for nested AS OF
+    // clauses and for clauses split with whitespace or SQL comments.
+    if !query
+        .as_bytes()
+        .windows(2)
+        .any(|word| word.eq_ignore_ascii_case(b"as"))
+    {
+        return false;
+    }
+    let mut lexer = Lexer::new(query);
+    let mut previous_as = false;
+    while let Ok(Spanned { token, .. }) = lexer.next_token() {
+        match token {
+            Token::Of if previous_as => return true,
+            Token::Eof => break,
+            _ => previous_as = token == Token::As,
+        }
+    }
+    false
+}
+
+pub(crate) fn causal_select_text(mut query: &str) -> RedDBResult<Option<&str>> {
     use reddb_rql::lexer::{Lexer, Spanned, Token};
 
     while let Some((_, inner)) =
