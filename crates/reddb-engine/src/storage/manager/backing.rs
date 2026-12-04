@@ -340,31 +340,14 @@ impl SegmentManager {
         format_version: u32,
         read_bytes_max: usize,
     ) -> Option<Vec<(u64, u64)>> {
-        {
-            // What needs no change of the base is answered without its write
-            // lock, which waits for every reader of it.
-            let backing = self.backing.read();
-            let cut_matches = cut.is_some_and(|cut| {
-                backing.as_ref().is_some_and(|base| {
-                    cut.matches(base, root_page, format_version, read_bytes_max)
-                }) && source.shares_primary_with(cut.source.as_ref())
-            });
-            if cut_matches {
-                if cut.is_some_and(|cut| source.shares_trees_with(cut.source.as_ref())) {
-                    return None;
-                }
-            } else if backing.as_ref().is_some_and(|base| {
-                self.installed_base_matches(
-                    base,
-                    &source,
-                    root_page,
-                    format_version,
-                    read_bytes_max,
-                    self.count() as u64,
-                )
-            }) {
-                return Some(self.checkpoint_revisions());
-            }
+        if let Some(unchanged) = self.checkpoint_backing_unchanged(
+            cut,
+            &source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        ) {
+            return unchanged;
         }
         let mut backing = self.backing.write();
         self.publish_checkpoint_backing_in(
@@ -375,6 +358,79 @@ impl SegmentManager {
             format_version,
             read_bytes_max,
         )
+    }
+
+    /// As `publish_checkpoint_backing`, waiting for the readers of the base at
+    /// most `wait`: `None` when one still held it, and nothing was installed.
+    pub fn publish_checkpoint_backing_within<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        wait: std::time::Duration,
+        cut: Option<&CleanBackingCut>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+    ) -> Option<Option<Vec<(u64, u64)>>> {
+        if let Some(unchanged) = self.checkpoint_backing_unchanged(
+            cut,
+            &source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        ) {
+            return Some(unchanged);
+        }
+        let mut backing = self.backing.try_write_for(wait)?;
+        Some(self.publish_checkpoint_backing_in(
+            &mut backing,
+            cut,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        ))
+    }
+
+    /// What `publish_checkpoint_backing` answers when it has nothing to
+    /// change, found without the base's write lock, which waits for every
+    /// reader of it: `None` when the base must change.
+    fn checkpoint_backing_unchanged<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        cut: Option<&CleanBackingCut>,
+        source: &crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+    ) -> Option<Option<Vec<(u64, u64)>>> {
+        let backing = self.backing.read();
+        let cut_matches = cut.is_some_and(|cut| {
+            backing
+                .as_ref()
+                .is_some_and(|base| cut.matches(base, root_page, format_version, read_bytes_max))
+                && source.shares_primary_with(cut.source.as_ref())
+        });
+        if cut_matches {
+            return cut
+                .is_some_and(|cut| source.shares_trees_with(cut.source.as_ref()))
+                .then_some(None);
+        }
+        backing
+            .as_ref()
+            .is_some_and(|base| {
+                self.installed_base_matches(
+                    base,
+                    source,
+                    root_page,
+                    format_version,
+                    read_bytes_max,
+                    self.count() as u64,
+                )
+            })
+            .then(|| Some(self.checkpoint_revisions()))
     }
 
     /// As `publish_checkpoint_backing`, under a lock the host reserved
@@ -1455,25 +1511,6 @@ impl SegmentManager {
     ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
         let backing = self.backing.read();
         let backing = backing.as_ref()?;
-        let mut overlay: FrozenOverlay = backing.removed.iter().map(|id| (*id, None)).collect();
-        self.for_each_entity_with_metadata(|entity, metadata| {
-            if let Some(bytes) = encode(entity, metadata) {
-                overlay.insert(entity.id, Some(Arc::from(bytes)));
-            }
-            true
-        });
-        Some((Arc::clone(&backing.source), Arc::new(overlay)))
-    }
-
-    /// `backing_overlay`, reading the base through a reservation the caller
-    /// holds: the copy it feeds is installed under the same reservation.
-    pub fn backing_overlay_reserved(
-        &self,
-        reservation: &BackingReservation<'_>,
-        mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
-    ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
-        debug_assert!(std::ptr::eq(reservation.manager, self));
-        let backing = reservation.guard.as_ref()?;
         let mut overlay: FrozenOverlay = backing.removed.iter().map(|id| (*id, None)).collect();
         self.for_each_entity_with_metadata(|entity, metadata| {
             if let Some(bytes) = encode(entity, metadata) {

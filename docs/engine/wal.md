@@ -72,8 +72,8 @@ curl -X POST http://127.0.0.1:5000/checkpoint \
 # {"ok":true,"message":"checkpoint completed","deferral_available":true,"deferred_collections":["usage_ratings"]}
 ```
 
-and a checkpoint by write volume does it on its own (turn that off with
-`RED_CHECKPOINT_DEFER_BY_VOLUME=false`). Then:
+A checkpoint by write volume does it too only with
+`RED_CHECKPOINT_DEFER_BY_VOLUME=true` (off by default). Then:
 
 - Before it holds writers it waits up to 5 seconds for scans of the large
   tables it is about to write (10 to 60 seconds for other checkpoints, 20 for
@@ -83,14 +83,16 @@ and a checkpoint by write volume does it on its own (turn that off with
   would have to wait for a reader of its base to be installed, the table is
   left as it was published: `checkpoint defers a collection a reader holds`.
   Every other collection is published.
-- A table it copies has its base locked from the copy to the installation
-  of the copy, so a reader arriving in between waits for the checkpoint
-  instead of the checkpoint waiting for it. If the lock is not free within
-  the same bounded wait, the copy is dropped and the table deferred. A base
-  that would only change because of a delta applied in place, or that the
-  table never had, is left installed when a reader holds it: the old base and
-  the resident rows read the same, and a later checkpoint installs the new
-  one.
+- A table it copies is copied without holding its base. Once every copy is
+  made, the base of each copied table is locked, within the same bounded
+  wait, until the copy is installed: scans and cursors of that table wait for
+  the index rebuild and the publication, not for the copy; a reader then
+  holding the lock gets the copy dropped and the table deferred. A base that
+  only a delta applied in place changed, or a first base of a table that
+  never had one, is left as it is when a reader holds it: the old base (or
+  none) and the resident rows read the same. A table without a base whose
+  indexes are published is copied by the next checkpoint, never given a
+  delta, so its data tree and indexes stay in step.
 - That checkpoint does not cut the WAL, which holds the table's changes
   since its last publication. Recovery replays the whole WAL over the new
   catalog, as after a crash between a publication and its cut: a row's last
@@ -102,8 +104,8 @@ and a checkpoint by write volume does it on its own (turn that off with
   then one second with writers held and new readers queued, before deferring
   again, with a warning.
 - A table a checkpoint deferred is not the reason for a checkpoint by volume
-  for 30 seconds: a cursor left open would otherwise make every statement
-  take one.
+  for 30 seconds (when those defer): a cursor left open would otherwise make
+  every statement take one.
 - Nothing is deferred once the WAL reaches 256 MiB or a quarter of the
   store's resident memory, whichever is less: recovery replays that WAL into
   memory. The table is then copied as before and the checkpoint waits for its

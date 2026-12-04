@@ -469,6 +469,8 @@ mod impl_native_c;
 mod impl_pages;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
+#[cfg(test)]
+pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
 pub(crate) use checkpoint_delta::{
     volume_checkpoint_deferral_enabled, CheckpointDeferralStats, ReaderDeferral,
     DEFERRING_READER_PATIENCE,
@@ -480,7 +482,8 @@ pub(crate) use checkpoint_delta::{
 pub(crate) use impl_pages::paced_primary::PreparedPrimary;
 #[cfg(test)]
 pub(crate) use impl_pages::{
-    arm_checkpoint_kill, take_deferred_collections, take_republished_collections,
+    arm_checkpoint_kill, set_checkpoint_hook, take_deferred_collections,
+    take_republished_collections,
 };
 
 /// Identity of the `red.config` contents a cached read was taken from: the

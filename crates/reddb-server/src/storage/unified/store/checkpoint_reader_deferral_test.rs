@@ -8,8 +8,8 @@
 //! of before it holds writers, which stands for a scan that begins after that
 //! wait, as that one did.
 use crate::storage::unified::store::{
-    arm_checkpoint_kill, set_reader_deferral_wal_bytes_max_for_test, take_deferred_collections,
-    take_republished_collections,
+    arm_checkpoint_kill, set_checkpoint_hook, set_reader_deferral_wal_bytes_max_for_test,
+    take_deferred_collections, take_republished_collections,
 };
 use crate::{RedDBOptions, RedDBRuntime};
 use std::path::Path;
@@ -147,9 +147,188 @@ impl HeldScan {
         Self { release, thread }
     }
 
+    /// A scan that stops on the first row it visits, resident or not, holding
+    /// the collection's base lock (and, on a resident row, a segment lock).
+    fn start_any(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection(table)
+            .expect("scanned table");
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            manager
+                .try_for_each_entity(usize::MAX, |_| {
+                    let _ = entered.send(());
+                    let _ = release_rx.recv_timeout(hold);
+                    false
+                })
+                .expect("scan");
+        });
+        entered_rx.recv().expect("the scan began");
+        Self { release, thread }
+    }
+
+    /// A scan of a table that has no base yet: all its rows are resident, and
+    /// the scan holds the collection's base lock (empty) and a segment lock
+    /// while it is stopped, so no insert into that table can run meanwhile.
+    fn start_resident(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection(table)
+            .expect("scanned table");
+        assert!(!manager.has_backing(), "the table must have no base yet");
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            manager
+                .try_for_each_entity(usize::MAX, |_| {
+                    let _ = entered.send(());
+                    let _ = release_rx.recv_timeout(hold);
+                    false
+                })
+                .expect("scan");
+        });
+        entered_rx.recv().expect("the scan began");
+        Self { release, thread }
+    }
+
     fn release(self) {
         drop(self.release);
         self.thread.join().expect("scan thread");
+    }
+
+    /// Let the scan run until its hold ends on its own, without waiting.
+    fn abandon(self) {
+        std::mem::forget(self);
+    }
+}
+
+/// The data tree, the key index and the secondary indexes of each table agree,
+/// and its primary key is enforced:
+/// - every row of a full scan is found by its key, and only it: every key of
+///   a table of up to 3,000 rows; beyond that the first and last 50 and every
+///   127th key;
+/// - for up to 12 score values, `WHERE score = v` (the index on `score` where
+///   there is one) finds exactly the rows the scan has with that score;
+/// - inserting a row with an existing key fails, and the row is unchanged.
+fn check_invariants(runtime: &RedDBRuntime, tables: &[String], context: &str) {
+    check_invariants_on(runtime, tables, "score", true, context);
+}
+
+/// `check_invariants` for tables whose indexed column is `column`, with or
+/// without a `payload` column.
+fn check_invariants_on(
+    runtime: &RedDBRuntime,
+    tables: &[String],
+    column: &str,
+    with_payload: bool,
+    context: &str,
+) {
+    for table in tables {
+        let payload_column = if with_payload { ", payload" } else { "" };
+        let rows: Vec<(i64, i64, String)> = runtime
+            .execute_query(&format!(
+                "SELECT id, {column}{payload_column} FROM {table} ORDER BY id"
+            ))
+            .unwrap_or_else(|error| panic!("{context}: scan {table}: {error}"))
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                let payload = match row.get("payload") {
+                    Some(reddb_types::Value::Text(text)) => text.to_string(),
+                    None if !with_payload => String::new(),
+                    other => panic!("{context}: {table} payload {other:?}"),
+                };
+                (integer(row.get("id")), integer(row.get(column)), payload)
+            })
+            .collect();
+        let mut ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            rows.len(),
+            "{context}: {table} scan repeats a key"
+        );
+        let sampled: Vec<&(i64, i64, String)> = if rows.len() <= 3_000 {
+            rows.iter().collect()
+        } else {
+            rows.iter()
+                .enumerate()
+                .filter(|(index, _)| *index < 50 || *index >= rows.len() - 50 || index % 127 == 0)
+                .map(|(_, row)| row)
+                .collect()
+        };
+        for (id, score, payload) in sampled {
+            // The key is not projected: with it the statement is planned as
+            // a scan, not as the lookup this checks.
+            let found: Vec<i64> = runtime
+                .execute_query(&format!("SELECT {column} FROM {table} WHERE id = {id}"))
+                .unwrap_or_else(|error| panic!("{context}: {table} id {id}: {error}"))
+                .result
+                .records
+                .iter()
+                .map(|row| integer(row.get(column)))
+                .collect();
+            assert_eq!(
+                found,
+                vec![*score],
+                "{context}: {table} by key {id} ({payload})"
+            );
+        }
+        let mut scores: Vec<i64> = rows.iter().map(|row| row.1).collect();
+        scores.sort_unstable();
+        scores.dedup();
+        for score in scores.iter().take(12) {
+            let mut found: Vec<i64> = runtime
+                .execute_query(&format!("SELECT id FROM {table} WHERE {column} = {score}"))
+                .unwrap_or_else(|error| panic!("{context}: {table} score {score}: {error}"))
+                .result
+                .records
+                .iter()
+                .map(|row| integer(row.get("id")))
+                .collect();
+            found.sort_unstable();
+            let expected: Vec<i64> = rows
+                .iter()
+                .filter(|row| row.1 == *score)
+                .map(|row| row.0)
+                .collect();
+            assert_eq!(found, expected, "{context}: {table} by score {score}");
+        }
+        if let Some((id, score, _)) = rows.first() {
+            let duplicate = runtime.execute_query(&if with_payload {
+                format!(
+                    "INSERT INTO {table} (id, {column}, payload) VALUES ({id}, -7, 'duplicate')"
+                )
+            } else {
+                format!("INSERT INTO {table} (id, {column}) VALUES ({id}, -7)")
+            });
+            assert!(
+                duplicate
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("primary key")),
+                "{context}: {table} took a second row with key {id}: {:?}",
+                duplicate.map(|result| result.affected_rows)
+            );
+            let still: Vec<i64> = runtime
+                .execute_query(&format!("SELECT {column} FROM {table} WHERE id = {id}"))
+                .expect("lookup after the duplicate")
+                .result
+                .records
+                .iter()
+                .map(|row| integer(row.get(column)))
+                .collect();
+            assert_eq!(
+                still,
+                vec![*score],
+                "{context}: {table} key {id} after the duplicate"
+            );
+        }
     }
 }
 
@@ -800,8 +979,8 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
         }
         // Lookups by key: present rows, and removed or never-written ones.
         let mut keys: Vec<i64> = rows.keys().copied().step_by(97).collect();
-        // Not -1: on a published base `WHERE id = -1` finds the row with
-        // id 1, with or without any deferral (reddb#3145).
+        // Not -1: a cached plan answers `WHERE id = -1` with the row of id 1,
+        // with or without any deferral (reddb#3145).
         keys.push(1_000_000);
         keys.extend(1_000..1_003);
         for key in keys {
@@ -1040,6 +1219,13 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
             point.is_none(),
             "the kill at {name}:{point:?} was not reached"
         );
+        if stage.is_none() {
+            check_invariants(
+                scenario.runtime,
+                &scenario.tables(),
+                &format!("{profile:?} after checkpoint {name}"),
+            );
+        }
         deferred
     };
     let stop_after = |scenario: &Scenario, name: &str| {
@@ -1066,6 +1252,10 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("side", 0..2_000, |id| id % 5);
     scenario.create("doomed");
     scenario.insert("doomed", 0..100, |id| id);
+    // Large enough that changing every row overflows a delta: copied.
+    scenario.create("copied");
+    scenario.insert("copied", 0..9_000, |id| id % 5);
+    scenario.sql("CREATE INDEX copied_score ON copied (score)");
     scenario.sql("CREATE TABLE concurrent (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
     checkpoint(&scenario, "baseline", false);
 
@@ -1129,6 +1319,13 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("transient", 0..10, |id| id);
     scenario.drop_table("transient");
     scenario.drop_table("doomed");
+    // Every row of `copied` changes: the next checkpoint copies it.
+    scenario.add_score("copied", 0..9_000, 1);
+    // A table created and indexed between the deferrals, first published by
+    // the second one while a scan holds it.
+    scenario.create("late");
+    scenario.insert("late", 0..300, |id| id % 4);
+    scenario.sql("CREATE INDEX late_score ON late (score)");
 
     // Two tables held: the first deferred again, the second for the first time.
     deadline.step("hold scans of ratings and side");
@@ -1138,8 +1335,24 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
             HeldScan::start_on(&runtime, "side", None),
         )
     });
+    // `late` has no base yet; a scan of it keeps its first base from being
+    // installed. A reader of `copied` arrives once the copy is made, before
+    // its base is locked for installation.
+    let late_scan =
+        scans_held.then(|| HeldScan::start_resident(&runtime, "late", Duration::from_secs(2)));
+    if scans_held {
+        let reader = runtime.clone();
+        set_checkpoint_hook(move || {
+            // Every row of `copied` changed and is resident: the scan stops
+            // on the first one, holding the base's lock all the same.
+            HeldScan::start_any(&reader, "copied", Duration::from_secs(3)).abandon();
+        });
+    }
     let deferred = checkpoint(&scenario, "second-deferral", true);
-    expect_deferred(deferred, &["ratings", "side"], "second deferral");
+    if let Some(scan) = late_scan {
+        scan.release();
+    }
+    expect_deferred(deferred, &["copied", "ratings", "side"], "second deferral");
     stop_after(&scenario, "after-second-deferral");
 
     // More changes, then an operator's checkpoint while both scans still run.
@@ -1170,6 +1383,13 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
 }
 
 impl Scenario<'_> {
+    /// Every table the scenario keeps, `concurrent` included.
+    fn tables(&self) -> Vec<String> {
+        let mut tables: Vec<String> = self.model.keys().cloned().collect();
+        tables.push("concurrent".into());
+        tables
+    }
+
     fn add_score_model_only(&mut self, table: &str, ids: std::ops::Range<i64>, delta: i64) {
         for (_, row) in self.model.get_mut(table).expect("table").range_mut(ids) {
             row.0 += delta;
@@ -1235,8 +1455,14 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
     let path = directory.path().join("store.rdb");
     let context = format!("{profile:?} stage {stage:?}");
     deadline.step("recover");
+    let tables: Vec<String> = model
+        .keys()
+        .cloned()
+        .chain(std::iter::once("concurrent".to_string()))
+        .collect();
     let recovered = open_profile(&path, profile);
     verify(&recovered, &model, &format!("{context}, recovered"));
+    check_invariants(&recovered, &tables, &format!("{context}, recovered"));
     verify_concurrent(
         &recovered,
         directory.path(),
@@ -1258,16 +1484,27 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
         &model,
         &format!("{context}, deferring checkpoint after recovery"),
     );
+    check_invariants(
+        &recovered,
+        &tables,
+        &format!("{context}, deferring checkpoint after recovery"),
+    );
     drop(recovered);
     deadline.step("reopen");
     let reopened = open_profile(&path, profile);
     verify(&reopened, &model, &format!("{context}, reopened after it"));
+    check_invariants(&reopened, &tables, &format!("{context}, reopened after it"));
     reopened.checkpoint().expect("explicit checkpoint");
     drop(reopened);
     let reopened = open_profile(&path, profile);
     verify(
         &reopened,
         &model,
+        &format!("{context}, explicit checkpoint and reopen"),
+    );
+    check_invariants(
+        &reopened,
+        &tables,
         &format!("{context}, explicit checkpoint and reopen"),
     );
     verify_concurrent(
@@ -1559,6 +1796,8 @@ fn wide_store(directory: &Path) -> RedDBRuntime {
 #[test]
 fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
     let _deadline = Deadline::new("volume backoff", Duration::from_secs(300));
+    // Off by default; this test is about what it does when turned on.
+    crate::storage::unified::store::set_volume_deferral_for_test(Some(true));
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = wide_store(directory.path());
     let checkpoints = || runtime.checkpoints_completed_for_test();
@@ -1738,10 +1977,12 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
         "checkpoint {took:?} with {scans} scans, deferred {deferred:?}, longest write {longest:?}"
     );
     // The checkpoint waits for scans and may stage a copy without holding
-    // writers; with them held it waits for a reader no longer than its bound.
+    // writers. With them held it copies the table (a delta cannot take this
+    // many changes, reader or not) and waits for a reader no longer than its
+    // bound: a write never waits longer than the checkpoint.
     assert!(
-        longest < Duration::from_secs(3),
-        "a write waited {longest:?} while scans kept arriving"
+        longest < took + Duration::from_secs(1),
+        "a write waited {longest:?}, longer than the {took:?} checkpoint"
     );
     // Published or deferred, the store holds every row.
     assert_eq!(
@@ -1757,16 +1998,198 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
 }
 
 #[test]
-fn volume_checkpoint_deferral_can_be_turned_off() {
-    // Read once per checkpoint by volume; the default is on.
-    let key = "RED_CHECKPOINT_DEFER_BY_VOLUME";
-    let before = std::env::var_os(key);
-    std::env::set_var(key, "false");
-    assert!(!crate::storage::unified::store::volume_checkpoint_deferral_enabled());
-    std::env::set_var(key, "on");
-    assert!(crate::storage::unified::store::volume_checkpoint_deferral_enabled());
-    match before {
-        Some(value) => std::env::set_var(key, value),
-        None => std::env::remove_var(key),
+fn volume_checkpoint_deferral_is_off_unless_turned_on() {
+    use crate::storage::unified::store::volume_deferral_setting;
+    assert!(!volume_deferral_setting(None));
+    assert!(!volume_deferral_setting(Some("false")));
+    assert!(!volume_deferral_setting(Some("")));
+    assert!(volume_deferral_setting(Some("true")));
+    assert!(volume_deferral_setting(Some(" ON ")));
+}
+
+/// A table published for the first time while a scan held it: its base could
+/// not be installed, and the checkpoint left it without one, its key and
+/// secondary indexes published. The next checkpoint applied a delta to the
+/// data tree alone and installed the base with the old indexes: rows found by
+/// a scan were not found by key or by score, even after a reopen.
+#[test]
+fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
+    let _deadline = Deadline::new("first base left uninstalled", Duration::from_secs(300));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let path = directory.path().join("fresh.rdb");
+    let runtime = open(&path);
+    runtime
+        .execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)")
+        .expect("create");
+    runtime
+        .execute_query("CREATE INDEX fresh_score ON fresh (score)")
+        .expect("index");
+    let insert = |runtime: &RedDBRuntime, ids: std::ops::Range<u64>, score: Option<u64>| {
+        let values = ids
+            .map(|id| format!("({id}, {}, 'p-{id}')", score.unwrap_or(id % 7)))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO fresh (id, score, payload) VALUES {values}"
+            ))
+            .expect("insert");
+    };
+    for start in (0..2_000).step_by(500) {
+        insert(&runtime, start..start + 500, None);
     }
+    let tables = vec!["fresh".to_string()];
+    let scan = HeldScan::start_resident(&runtime, "fresh", Duration::from_secs(120));
+    let deferred = runtime
+        .checkpoint_deferring_read_collections()
+        .expect("checkpoint")
+        .expect("deferral available");
+    scan.release();
+    assert!(
+        deferred.is_empty(),
+        "a table never published was deferred: {deferred:?}"
+    );
+    check_invariants(
+        &runtime,
+        &tables,
+        "after the first publication under a scan",
+    );
+    // The delta of the reproduction: ten new rows of score 9, one row moved.
+    insert(&runtime, 2_000..2_010, Some(9));
+    runtime
+        .execute_query("UPDATE fresh SET score = 100 WHERE id = 5")
+        .expect("update");
+    runtime.checkpoint().expect("plain checkpoint");
+    check_invariants(&runtime, &tables, "after the next checkpoint");
+    for (sql, rows) in [
+        ("SELECT id FROM fresh WHERE id = 5", 1),
+        ("SELECT id FROM fresh WHERE id = 2005", 1),
+        ("SELECT id FROM fresh WHERE id = 2009", 1),
+        ("SELECT id FROM fresh WHERE score = 100", 1),
+        ("SELECT id FROM fresh WHERE score = 9", 10),
+    ] {
+        assert_eq!(
+            runtime.execute_query(sql).expect(sql).result.records.len(),
+            rows,
+            "{sql}"
+        );
+    }
+    drop(runtime);
+    let reopened = open(&path);
+    check_invariants(&reopened, &tables, "after a reopen");
+    assert_eq!(scalar(&reopened, "SELECT COUNT(*) AS n FROM fresh"), 2_010);
+}
+
+/// Readers of a table while a checkpoint that may defer copies it: the base
+/// is locked from the end of the copies to the installation (index rebuild
+/// and publication included), so scans and cursors of that table wait for
+/// that stretch; lookups by key wait for the whole checkpoint, as they always
+/// did (the published trees are locked for writing throughout). Nothing may
+/// deadlock, every read returns the right answer, and the indexes agree after.
+#[test]
+fn readers_of_a_table_while_it_is_copied_and_installed() {
+    let _deadline = Deadline::new("readers during a reserved copy", Duration::from_secs(600));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let runtime = Arc::new(wide_store(directory.path()));
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
+            .expect("update")
+            .affected_rows,
+        6_000
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawn = |work: Box<dyn Fn(&RedDBRuntime) + Send>, pause: Duration| {
+        let runtime = Arc::clone(&runtime);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let (mut longest, mut done) = (Duration::ZERO, 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                work(&runtime);
+                longest = longest.max(started.elapsed());
+                done += 1;
+                std::thread::sleep(pause);
+            }
+            (longest, done)
+        })
+    };
+    let scans = spawn(
+        Box::new(|runtime| {
+            assert_eq!(
+                scalar(runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+                6_000
+            );
+        }),
+        Duration::from_millis(20),
+    );
+    let lookups = spawn(
+        Box::new(|runtime| {
+            let found = runtime
+                .execute_query("SELECT grp FROM wide WHERE id = 30001")
+                .expect("lookup")
+                .result
+                .records
+                .len();
+            assert_eq!(found, 1);
+        }),
+        Duration::from_millis(5),
+    );
+    let cursors = spawn(
+        Box::new(|runtime| {
+            let manager = runtime.db().store().get_collection("wide").expect("wide");
+            if let Some(mut cursor) = manager.try_paged_physical_cursor().expect("cursor") {
+                for _ in 0..100 {
+                    if cursor.next().is_none() {
+                        break;
+                    }
+                }
+            }
+        }),
+        Duration::from_millis(10),
+    );
+    let writes = spawn(
+        Box::new(|runtime| {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            runtime
+                .execute_query(&format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"))
+                .expect("insert");
+        }),
+        Duration::from_millis(5),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    let deferred = runtime
+        .checkpoint_deferring_read_collections()
+        .expect("checkpoint")
+        .expect("deferral available");
+    let took = started.elapsed();
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    let report = |name: &str, handle: std::thread::JoinHandle<(Duration, u64)>| {
+        let (longest, done) = handle.join().expect(name);
+        eprintln!("  {name}: {done} done, longest {longest:?}");
+        longest
+    };
+    eprintln!("checkpoint {took:?}, deferred {deferred:?}");
+    let longest_scan = report("scans", scans);
+    report("lookups", lookups);
+    report("cursors", cursors);
+    let longest_write = report("writes", writes);
+    assert!(
+        longest_scan <= took + Duration::from_secs(2),
+        "a scan waited {longest_scan:?}"
+    );
+    assert!(
+        longest_write < took + Duration::from_secs(2),
+        "a write waited {longest_write:?}"
+    );
+    check_invariants_on(
+        &runtime,
+        &["wide".to_string(), "other".to_string()],
+        "grp",
+        false,
+        "after the copy",
+    );
 }

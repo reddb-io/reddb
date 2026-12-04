@@ -162,20 +162,38 @@ impl PublicationDeferral {
 /// every statement, while a cursor stayed open.
 const VOLUME_CHECKPOINT_DEFERRAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether a checkpoint by volume may defer a collection a reader holds.
-/// `RED_CHECKPOINT_DEFER_BY_VOLUME=false` (or `REDDB_...`) turns it off: such
-/// a checkpoint then copies the collection, as before deferral existed.
+/// Whether a checkpoint by volume may defer a collection a reader holds. Off
+/// unless `RED_CHECKPOINT_DEFER_BY_VOLUME=true` (or `REDDB_...`): only a
+/// checkpoint asked for with `{"defer_read_collections": true}` defers by
+/// default, so that a store defers only where its operator chose to.
 pub(crate) fn volume_checkpoint_deferral_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = VOLUME_DEFERRAL_FOR_TEST.with(std::cell::Cell::get) {
+        return enabled;
+    }
     let value = std::env::var("RED_CHECKPOINT_DEFER_BY_VOLUME")
-        .or_else(|_| std::env::var("REDDB_CHECKPOINT_DEFER_BY_VOLUME"));
-    !matches!(
-        value
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Ok("0" | "false" | "off" | "no")
+        .or_else(|_| std::env::var("REDDB_CHECKPOINT_DEFER_BY_VOLUME"))
+        .ok();
+    volume_deferral_setting(value.as_deref())
+}
+
+pub(crate) fn volume_deferral_setting(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "on" | "yes")
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    static VOLUME_DEFERRAL_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// For the statements of this thread; `None` restores the setting.
+#[cfg(test)]
+pub(crate) fn set_volume_deferral_for_test(enabled: Option<bool>) {
+    VOLUME_DEFERRAL_FOR_TEST.with(|slot| slot.set(enabled));
 }
 
 /// Checkpoints in a row that left the WAL uncut, and since when.
@@ -1041,10 +1059,13 @@ impl UnifiedStore {
         // changes that tree in place without them: the base installed after it
         // would carry indexes without the rows published here. Its copy
         // rebuilds them with the data.
-        if previous.has_unprojected_rows && self.key_indices.read().contains_key(collection) {
-            return declined(
-                "the collection has no base yet and its previous checkpoint deferred rows",
-            );
+        //
+        // The same holds for a collection whose first base was published but
+        // not installed (a checkpoint that may defer leaves it so when a
+        // reader holds the collection): its indexes are published, and only
+        // a copy keeps them in step with the data tree.
+        if self.key_indices.read().contains_key(collection) {
+            return declined("the collection has no base yet and its indexes are published");
         }
         if Arc::strong_count(tree) != 1 || tree.has_retirement_readers() {
             return declined_by_reader("a reader holds the data tree");
