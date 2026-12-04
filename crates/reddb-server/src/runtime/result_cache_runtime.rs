@@ -298,6 +298,108 @@ fn decode_result_cache_payload(
 }
 
 impl RedDBRuntime {
+    pub(super) fn result_cache_range(
+        &self,
+        expr: &reddb_rql::ast::QueryExpr,
+    ) -> Option<crate::storage::unified::store::ResultCacheRange> {
+        use reddb_rql::ast::{
+            CompareOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, TableSource,
+        };
+        use reddb_types::{DataType, Value};
+
+        let QueryExpr::Table(query) = expr else {
+            return None;
+        };
+        // Bound the evidence to a direct table read with a single integer
+        // predicate. Expressions that could read other rows or resources use
+        // the ordinary collection proof.
+        if query.as_of.is_some()
+            || query.expand.is_some()
+            || query.sessionize.is_some()
+            || query.having.is_some()
+            || query.having_expr.is_some()
+            || !query.group_by.is_empty()
+            || !query.group_by_exprs.is_empty()
+            || matches!(query.source, Some(TableSource::Subquery(_)))
+            || query.order_by.iter().any(|order| {
+                order
+                    .expr
+                    .as_ref()
+                    .is_some_and(|expr| !matches!(expr, Expr::Column { .. }))
+            })
+            || query.select_items.is_empty()
+            || !query.select_items.iter().all(|item| match item {
+                SelectItem::Wildcard
+                | SelectItem::Expr {
+                    expr: Expr::Column { .. },
+                    ..
+                } => true,
+                SelectItem::Expr {
+                    expr: Expr::FunctionCall { name, args, .. },
+                    ..
+                } => {
+                    name.eq_ignore_ascii_case("count")
+                        && args
+                            .iter()
+                            .all(|arg| matches!(arg, Expr::Column { .. } | Expr::Literal { .. }))
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        let Filter::Compare {
+            field: FieldRef::TableColumn { table, column },
+            op,
+            value,
+        } = reddb_rql::sql_lowering::effective_table_filter(query)?
+        else {
+            return None;
+        };
+        if !(table.is_empty() || table == query.table || query.alias.as_deref() == Some(&table))
+            || !self
+                .index_store_ref()
+                .indexed_columns_set(&query.table)
+                .contains(&column)
+        {
+            return None;
+        }
+        let contract = self.db().collection_contract_arc(&query.table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::Table
+            || !contract.table_def.as_ref().is_some_and(|table| {
+                table
+                    .columns
+                    .iter()
+                    .any(|field| field.name == column && field.data_type == DataType::Integer)
+            })
+            || super::rls_injection::rls_is_enabled(self, &query.table)
+            || self.inner.views.read().contains_key(&query.table)
+        {
+            return None;
+        }
+        let value = match value {
+            Value::Integer(value) => value,
+            Value::UnsignedInteger(value) => i64::try_from(value).ok()?,
+            _ => return None,
+        };
+        let (start, end) = match op {
+            CompareOp::Eq => (value, value),
+            CompareOp::Lt => (i64::MIN, value.checked_sub(1)?),
+            CompareOp::Le => (i64::MIN, value),
+            CompareOp::Gt => (value.checked_add(1)?, i64::MAX),
+            CompareOp::Ge => (value, i64::MAX),
+            CompareOp::Ne => return None,
+        };
+        let range = crate::storage::unified::store::ResultCacheRange {
+            table: query.table.clone(),
+            column,
+            start,
+            end,
+        };
+        self.inner.db.store().enable_result_cache_ranges();
+        Some(range)
+    }
+
     fn invalidate_result_cache_during_wal_capture(&self) {
         DEFERRED_CACHE_INVALIDATION.with(|pending| pending.set(true));
         let store = self.inner.db.store();
@@ -474,7 +576,11 @@ impl RedDBRuntime {
         {
             return store.result_cache_epoch() == Some(entry.data_epoch);
         }
-        store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
+        if let Some(range) = entry.range.as_ref() {
+            store.result_cache_range_unchanged_since(entry.data_epoch, &entry.scopes, Some(range))
+        } else {
+            store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
+        }
     }
 
     fn get_blob_result_cache_entry(&self, key: &str, epoch: u64) -> Option<RuntimeQueryResult> {
@@ -524,6 +630,7 @@ impl RedDBRuntime {
             result: result.clone(),
             cached_at: std::time::Instant::now(),
             scopes,
+            range: None,
             data_epoch,
         };
         // The lifecycle gate may close while the durable cache read is in
@@ -744,6 +851,14 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn invalidate_result_cache_for_table(&self, table: &str) {
+        self.invalidate_result_cache_after_table_write(table, false);
+    }
+
+    pub(super) fn invalidate_result_cache_after_table_write(
+        &self,
+        table: &str,
+        native_row_update: bool,
+    ) {
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             table,
@@ -759,7 +874,23 @@ impl RedDBRuntime {
         {
             let mut blob_entries = self.inner.result_blob_entries.write();
             let previous_epoch = blob_entries.6;
-            if let Some(epoch) = self.inner.db.store().result_cache_epoch() {
+            let mut retained_ranges = std::collections::HashSet::new();
+            if let Some(epoch) = store.result_cache_epoch() {
+                if native_row_update {
+                    for (key, entry) in blob_entries.0.iter_mut() {
+                        if entry.range.as_ref().is_some_and(|range| {
+                            range.table == table
+                                && store.result_cache_range_unchanged_since(
+                                    entry.data_epoch,
+                                    &entry.scopes,
+                                    Some(range),
+                                )
+                        }) {
+                            entry.data_epoch = epoch;
+                            retained_ranges.insert(key.clone());
+                        }
+                    }
+                }
                 if previous_epoch.checked_add(1) == Some(epoch) {
                     for entry in blob_entries.0.values_mut() {
                         if entry.data_epoch == previous_epoch && !entry.scopes.contains(table) {
@@ -776,31 +907,37 @@ impl RedDBRuntime {
             }
             // A query that started before any write must not publish after it.
             blob_entries.3 = blob_entries.3.wrapping_add(1);
+            let invalidated = |key: &String, entry: &RuntimeResultCacheEntry| {
+                entry.scopes.contains(table) && !retained_ranges.contains(key)
+            };
             let has_match = blob_entries
                 .0
-                .values()
-                .any(|entry| entry.scopes.contains(table));
+                .iter()
+                .any(|(key, entry)| invalidated(key, entry));
             let has_durable_match = blob_entries
                 .0
                 .iter()
-                .any(|(key, entry)| entry.scopes.contains(table) && !blob_entries.4.contains(key));
-            if blob_entries.2 || has_durable_match {
-                blob_entries.0.clear();
-                blob_entries.1.clear();
-                blob_entries.4.clear();
-                blob_entries.2 = self.invalidate_blob_result_namespace();
-                blob_entries.3 = blob_entries.3.wrapping_add(1);
-            } else if has_match {
+                .any(|(key, entry)| !blob_entries.4.contains(key) && invalidated(key, entry));
+            let invalidate_namespace = blob_entries.2 || has_durable_match;
+            if invalidate_namespace {
                 blob_entries
                     .0
-                    .retain(|_, entry| !entry.scopes.contains(table));
-                let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
-                    *blob_entries;
+                    .retain(|key, _| retained_ranges.contains(key));
+                blob_entries.2 = self.invalidate_blob_result_namespace();
+            } else if has_match {
+                blob_entries.0.retain(|key, entry| !invalidated(key, entry));
+            }
+            let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
+                *blob_entries;
+            if invalidate_namespace || has_match {
                 order.retain(|key| map.contains_key(key));
                 volatile_keys.retain(|key| map.contains_key(key));
                 *revision = revision.wrapping_add(1);
             }
-            if has_match {
+            if has_match || !retained_ranges.is_empty() {
+                // The disk dependency remains collection-scoped. Publish the
+                // proved entries from memory until the normal L2 promotion.
+                volatile_keys.extend(retained_ranges);
                 blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
         }

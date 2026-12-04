@@ -23,6 +23,7 @@ use std::sync::{Arc, Weak};
 const SCAN_REQUIRED: u8 = 255;
 
 struct BtreeProjection {
+    uuid_columns: Arc<[String]>,
     columns: Vec<String>,
     schema: Option<Arc<Vec<String>>>,
 }
@@ -35,7 +36,9 @@ impl BtreeProjection {
             let Some(value) = index_field_value(fields, column) else {
                 return Ok(None);
             };
-            let Some(key) = value_to_canonical_key(value.as_ref()) else {
+            let uuid =
+                super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref());
+            let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value.as_ref())) else {
                 return Ok(Some(vec![SCAN_REQUIRED]));
             };
             match encode_ordered_key(&key, &mut output[length..]) {
@@ -90,7 +93,9 @@ impl SecondaryIndexProjector for BtreeProjection {
             let Some(value) = index_field_value(&fields, column) else {
                 return Ok(None);
             };
-            let Some(key) = value_to_canonical_key(value.as_ref()) else {
+            let uuid =
+                super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref());
+            let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value.as_ref())) else {
                 output[0] = SCAN_REQUIRED;
                 return Ok(Some(1));
             };
@@ -109,7 +114,11 @@ impl SecondaryIndexProjector for BtreeProjection {
 
 /// The definition a BTREE tree is published under: encoding, uniqueness, the
 /// indexed columns and the collection schema the projection read them with.
-fn ordered_identity(index: &RegisteredIndex, schema: Option<&[String]>) -> SecondaryIndexIdentity {
+fn ordered_identity(
+    index: &RegisteredIndex,
+    schema: Option<&[String]>,
+    uuid_columns: &[String],
+) -> SecondaryIndexIdentity {
     let codec_version =
         crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
     let mut digest = Sha256::new();
@@ -117,6 +126,13 @@ fn ordered_identity(index: &RegisteredIndex, schema: Option<&[String]>) -> Secon
         2 => b"runtime-btree-current-ordered-v2".as_slice(),
         _ => b"runtime-btree-current-ordered-v3".as_slice(),
     });
+    // Legacy ordered roots distinguished TEXT from UUID. Bind the indexed UUID positions.
+    for (position, name) in index.columns.iter().enumerate() {
+        if uuid_columns.contains(name) {
+            digest.update(b"uuid-16");
+            digest.update((position as u64).to_le_bytes());
+        }
+    }
     digest.update([u8::from(index.unique), u8::from(schema.is_some())]);
     for names in [index.columns.as_slice(), schema.unwrap_or(&[])] {
         digest.update((names.len() as u64).to_le_bytes());
@@ -1874,16 +1890,17 @@ impl RedDBRuntime {
             .get_collection(&index.collection)
             .and_then(|manager| manager.column_schema());
         let projection = Arc::new(BtreeProjection {
+            uuid_columns: super::index_store::declared_uuid_columns(&self.db(), &index.collection),
             columns: index.columns.clone(),
             schema,
         });
         let schema = projection.schema.as_deref().map(Vec::as_slice);
-        let identity = ordered_identity(index, schema);
+        let identity = ordered_identity(index, schema, &projection.uuid_columns);
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key.
         let predecessors = super::paged_hash_index::earlier_schemas(schema)
             .into_iter()
-            .map(|earlier| ordered_identity(index, earlier))
+            .map(|earlier| ordered_identity(index, earlier, &projection.uuid_columns))
             .collect();
         self.db().store().register_optional_secondary_index_after(
             &index.collection,
@@ -2050,6 +2067,259 @@ mod tests {
                 other => panic!("unexpected id {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn uuid_equality_and_conjunction_survive_reopen() {
+        let directory = tempfile::tempdir().expect("UUID fixture");
+        let options = RedDBOptions::persistent(directory.path().join("uuid.rdb"));
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+        for sql in [
+            "CREATE TABLE events (id INTEGER, uid UUID)",
+            "CREATE INDEX events_uid ON events (uid) USING BTREE",
+            "INSERT INTO events (id,uid) VALUES (7,'00112233-4455-6677-8899-aabbccddeeff')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let verify = |runtime: &RedDBRuntime| {
+            let literal = "'00112233-4455-6677-8899-aabbccddeeff'";
+            for predicate in [
+                format!("uid={literal}"),
+                format!("id=7 AND uid={literal}"),
+                format!("uid={literal} AND id=7"),
+                format!("uid=CAST({literal} AS UUID)"),
+                format!("uid={}", literal.to_uppercase()),
+            ] {
+                assert_eq!(
+                    ids(runtime, &format!("SELECT id FROM events WHERE {predicate}")),
+                    [7]
+                );
+            }
+            assert!(ids(
+                runtime,
+                &format!("SELECT id FROM events WHERE id=8 AND uid={literal}")
+            )
+            .is_empty());
+        };
+        verify(&runtime);
+        runtime.flush().expect("UUID checkpoint");
+        drop(runtime);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+        verify(&runtime);
+        runtime
+            .execute_query("CREATE INDEX events_id ON events (id) USING BTREE")
+            .expect("second index");
+        verify(&runtime);
+        runtime.flush().expect("checkpoint both indexes");
+        drop(runtime);
+        verify(&RedDBRuntime::with_options(options.clone()).expect("reopen"));
+    }
+
+    #[test]
+    fn uuid_equality_projects_mixed_legacy_and_native_rows() {
+        for paged in [false, true] {
+            let directory = tempfile::tempdir().expect("mixed UUID fixture");
+            let database = directory.path().join("mixed.rdb");
+            let mut options = RedDBOptions::persistent(&database);
+            if paged {
+                options = options
+                    .with_memory_budget(64 << 20)
+                    .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                    .expect("paged");
+                // Publish the historical paged layout: textual rows and postings beneath
+                // a UUID declaration. Changing the contract alone leaves the old root intact.
+                let seed = open(&options);
+                seed.execute_query("CREATE TABLE events (id INTEGER, uid TEXT)")
+                    .unwrap();
+                seed.execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
+                    .unwrap();
+                seed.execute_query(
+                    "INSERT INTO events (id,uid) VALUES (7,'00112233445566778899AABBCCDDEEFF')",
+                )
+                .unwrap();
+                seed.flush().unwrap();
+                let mut contract = seed.db().collection_contract("events").unwrap();
+                let uid = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|column| column.name == "uid")
+                    .unwrap();
+                uid.data_type = "UUID".into();
+                uid.sql_type = Some(reddb_types::SqlTypeName::new("UUID"));
+                seed.db().save_collection_contract(contract).unwrap();
+                seed.flush().unwrap();
+            } else {
+                // Same table, index and row created with the public embedded release 1.46.0.
+                let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
+                let mut source = flate2::read::GzDecoder::new(&fixture[..]);
+                std::io::copy(&mut source, &mut std::fs::File::create(&database).unwrap()).unwrap();
+            }
+            let open_fixture = || {
+                if paged {
+                    open(&options)
+                } else {
+                    RedDBRuntime::with_options(options.clone()).expect("open eager")
+                }
+            };
+            let rt = open_fixture();
+            assert_eq!(
+                ids(&rt, "SELECT id FROM events WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'"),
+                [7],
+                "old index on first open, paged={paged}"
+            );
+            rt.execute_query(
+                "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')",
+            )
+            .expect("native row");
+            let verify = |rt: &RedDBRuntime| {
+                let predicate = "uid='00112233-4455-6677-8899-aabbccddeeff'";
+                let mut result = ids(rt, &format!("SELECT id FROM events WHERE {predicate}"));
+                result.sort_unstable();
+                assert_eq!(result, [7, 8]);
+                assert_eq!(
+                    ids(
+                        rt,
+                        &format!("SELECT id FROM events WHERE id=7 AND {predicate}")
+                    ),
+                    [7]
+                );
+                assert_eq!(
+                    ids(
+                        rt,
+                        &format!("SELECT id FROM events WHERE {predicate} AND id=8")
+                    ),
+                    [8]
+                );
+            };
+            verify(&rt);
+            rt.flush().expect("checkpoint");
+            drop(rt);
+            let rt = open_fixture();
+            verify(&rt);
+            rt.execute_query("UPDATE events SET uid='00000000-0000-0000-0000-000000000009' WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'").expect("update legacy row");
+            assert_eq!(
+                ids(
+                    &rt,
+                    "SELECT id FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff'"
+                ),
+                [8]
+            );
+            assert_eq!(
+                ids(
+                    &rt,
+                    "SELECT id FROM events WHERE uid='00000000-0000-0000-0000-000000000009'"
+                ),
+                [7]
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_1460_uuid_conversion_preserves_declared_type_and_conjunction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("converted.rdb");
+        let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
+        let mut source = flate2::read::GzDecoder::new(&fixture[..]);
+        std::io::copy(&mut source, &mut std::fs::File::create(&path).unwrap()).unwrap();
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(64 << 20)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        let uid = "uid='00112233-4455-6677-8899-aabbccddeeff'";
+        for phase in ["conversion", "reopen"] {
+            let runtime = open(&options);
+            assert!(runtime.db().store().pager().is_some());
+            assert!(
+                runtime
+                    .index_store_ref()
+                    .find_hash_index_for_column("events", "uid")
+                    .is_some(),
+                "missing UUID index at {phase}"
+            );
+            let contract = runtime.db().collection_contract("events").expect(phase);
+            let column = contract
+                .declared_columns
+                .iter()
+                .find(|c| c.name == "uid")
+                .expect(phase);
+            assert_eq!(
+                reddb_types::knowledge::resolve_type_name(&column.data_type),
+                Some(reddb_types::DataType::Uuid),
+                "{phase}"
+            );
+            for predicate in [format!("id=7 AND {uid}"), format!("{uid} AND id=7")] {
+                assert_eq!(
+                    ids(
+                        &runtime,
+                        &format!("SELECT id FROM events WHERE {predicate}")
+                    ),
+                    [7],
+                    "{phase}: {predicate}"
+                );
+            }
+            assert!(ids(
+                &runtime,
+                &format!("SELECT id FROM events WHERE {uid} AND id=8")
+            )
+            .is_empty());
+            runtime.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn embedded_conversion_replays_committed_wal_before_publishing() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("embedded.rdb");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&source)).unwrap();
+        runtime
+            .execute_query("CREATE TABLE events (id INTEGER, uid UUID)")
+            .unwrap();
+        runtime
+            .execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
+            .unwrap();
+        runtime.flush().unwrap();
+        runtime
+            .execute_query(
+                "INSERT INTO events (id,uid) VALUES (42,'00112233-4455-6677-8899-aabbccddeeff')",
+            )
+            .unwrap();
+        // Copy before close checkpoints the committed insert out of the WAL.
+        let path = directory.path().join("copy.rdb");
+        std::fs::copy(&source, &path).unwrap();
+        drop(runtime);
+        let artifact = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
+        assert!(
+            !crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact)
+                .unwrap()
+                .is_empty()
+        );
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        for _ in 0..2 {
+            let runtime = open(&options);
+            assert_eq!(ids(&runtime, "SELECT id FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' AND id=42"), [42]);
+            runtime.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn embedded_conversion_keeps_source_on_invalid_contracts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.rdb");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        runtime
+            .db()
+            .store()
+            .persist_aux_metadata(vec![0xff])
+            .unwrap();
+        drop(runtime);
+        let before = std::fs::read(&path).unwrap();
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .unwrap();
+        assert!(RedDBRuntime::with_options(options).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     /// `column IN (…)` and the targets of UPDATE and DELETE are found

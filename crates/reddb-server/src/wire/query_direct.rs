@@ -23,7 +23,6 @@ use crate::runtime::query_exec::{
 use crate::runtime::RedDBRuntime;
 use crate::storage::unified::{EntityData, EntityId, RowData, UnifiedEntity};
 use reddb_rql::ast::{Expr, FieldRef, Filter, QueryExpr, SelectItem, TableQuery, TableSource};
-use reddb_rql::sql_lowering::effective_table_filter;
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
 use crate::runtime::memory_buffers::{BinaryQueryResponse, GrowingQueryBuffer};
@@ -187,7 +186,7 @@ pub(super) fn execute_direct_scan(
     runtime: &RedDBRuntime,
     tq: &TableQuery,
 ) -> Option<BinaryQueryResponse> {
-    let effective_filter = effective_table_filter(tq);
+    let effective_filter = crate::runtime::query_exec::bound_table_filter(&runtime.db(), tq);
 
     // Defer to execute_query's point-lookup path when WHERE reduces
     // to `rid = N` — that path handles MVCC + error shapes

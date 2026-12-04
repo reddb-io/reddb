@@ -552,31 +552,60 @@ impl RedDBRuntime {
         bookmark: &crate::replication::CausalBookmark,
         timeout: std::time::Duration,
     ) -> RedDBResult<()> {
+        use super::impl_replica_loop::ReplicaReplayWatermark;
+        use crate::replication::{logical::BookmarkWaitError, ReplicationRole};
+
+        let replica = matches!(
+            self.inner.db.options().replication.role,
+            ReplicationRole::Replica { .. }
+        );
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let applied_lsn = self.local_contiguous_applied_lsn();
-            if applied_lsn >= bookmark.commit_lsn() {
-                return Ok(());
+            let applied = if replica {
+                self.replica_replay_watermark()?
+            } else {
+                Some(ReplicaReplayWatermark {
+                    term: self.current_replication_term(),
+                    first_lsn: 0,
+                    last_lsn: self.replication_commit_lsn(),
+                })
+            };
+            if let Some(applied) = applied {
+                if applied.term == bookmark.term() {
+                    if bookmark.commit_lsn() < applied.first_lsn {
+                        return Err(RedDBError::InvalidOperation(format!(
+                            "causal bookmark LSN {} precedes verified WAL replay starting at {} in term {}",
+                            bookmark.commit_lsn(), applied.first_lsn, applied.term,
+                        )));
+                    }
+                    if applied.last_lsn >= bookmark.commit_lsn() {
+                        return Ok(());
+                    }
+                }
+                // A primary cannot change term without restarting. A replica
+                // can still catch up to a newer term while this call waits.
+                if applied.term > bookmark.term() || (!replica && applied.term != bookmark.term()) {
+                    return Err(RedDBError::InvalidOperation(
+                        BookmarkWaitError::TermMismatch {
+                            target_term: bookmark.term(),
+                            applied_term: applied.term,
+                        }
+                        .to_string(),
+                    ));
+                }
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "timed out waiting for causal bookmark lsn {}; applied={}",
-                    bookmark.commit_lsn(),
-                    applied_lsn
-                )));
+                return Err(RedDBError::InvalidOperation(
+                    BookmarkWaitError::Timeout {
+                        target_lsn: bookmark.commit_lsn(),
+                        applied_lsn: applied.map_or(0, |applied| applied.last_lsn),
+                    }
+                    .to_string(),
+                ));
             }
             let remaining = deadline.saturating_duration_since(now);
             std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
-        }
-    }
-
-    fn local_contiguous_applied_lsn(&self) -> u64 {
-        match self.inner.db.options().replication.role {
-            crate::replication::ReplicationRole::Replica { .. } => {
-                self.config_u64("replication.last_applied_lsn", 0)
-            }
-            _ => self.replication_commit_lsn(),
         }
     }
 
@@ -758,6 +787,10 @@ impl RedDBRuntime {
 
         let statement = query_expr_name(&expr);
         let result_cache_scopes = query_expr_result_cache_scopes(&expr);
+        let result_cache_range = frame
+            .can_read_result_cache()
+            .then(|| self.result_cache_range(&expr))
+            .flatten();
         let control_event_specs = query_control_event_specs(&expr);
         let query_audit_plan = query_audit_plan(&expr);
 
@@ -2471,7 +2504,12 @@ impl RedDBRuntime {
         // zero while the clone cost (100 records × ~16 fields each) is high.
         // Aggregations (1 row) and point lookups (1 row) still benefit.
         if let Ok(ref result) = query_result {
-            frame.write_result_cache(self, result, result_cache_scopes);
+            frame.write_result_cache_for_query(
+                self,
+                result,
+                result_cache_scopes,
+                result_cache_range,
+            );
         }
 
         query_result

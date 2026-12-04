@@ -230,33 +230,82 @@ fn operational_store_from_embedded_artifact(
     path: &Path,
     config: UnifiedStoreConfig,
 ) -> Result<Option<UnifiedStore>, Box<dyn std::error::Error>> {
-    let artifact = match crate::storage::EmbeddedRdbArtifact::try_open(path) {
-        Ok(artifact) => artifact,
-        Err(_) => return Ok(None),
-    };
-    let Some(snapshot) = crate::storage::EmbeddedRdbArtifact::read_snapshot(&artifact)? else {
+    use crate::storage::EmbeddedRdbArtifact;
+    if EmbeddedRdbArtifact::try_open(path).is_err() {
         return Ok(None);
+    }
+    let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(path)?;
+    let (artifact, snapshot) = EmbeddedRdbArtifact::try_open_with_snapshot(path)?;
+    let source = match snapshot {
+        Some(snapshot) => UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?,
+        None => UnifiedStore::with_config(config.clone()),
     };
-    let source = UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?;
+    for payload in EmbeddedRdbArtifact::read_wal_payloads(&artifact)? {
+        source.apply_encoded_store_wal_action(&payload)?;
+    }
     source.normalize_red_config_keys()?;
 
-    std::fs::remove_file(path)?;
-    let store = UnifiedStore::open_with_config(path, config)?;
+    // Keep the embedded file intact until its paged catalog and rows are durable.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::tempdir_in(parent)?;
+    let image = staging.path().join("converted.rdb");
+    let store = UnifiedStore::open_with_config(&image, config.clone())?;
     for collection in source.list_collections() {
         store.create_collection(collection.clone())?;
         let Some(manager) = source.get_collection(&collection) else {
             continue;
         };
+        if let Some(schema) = manager.column_schema() {
+            if let Some(target) = store.get_collection(&collection) {
+                target.set_column_schema_if_empty(schema.to_vec());
+            }
+        }
         for entity in manager.query_all(|_| true) {
             store.insert_auto(&collection, entity)?;
         }
     }
     let aux = source.aux_metadata();
-    if !aux.is_empty() {
-        store.set_aux_metadata(aux);
-    }
     store.persist()?;
-    Ok(Some(store))
+    if !aux.is_empty() {
+        // Embedded files keep the full declaration in the snapshot/WAL. Paged
+        // recovery reads it from the internal physical metadata record instead.
+        let contracts = crate::physical::deserialize_collection_contracts(&aux)?;
+        let staged = RedDB::finish_open(
+            &RedDBOptions::persistent(path),
+            store,
+            Some(image.clone()),
+            true,
+            None,
+            None,
+        )?;
+        let mut metadata = staged.load_or_bootstrap_physical_metadata(false)?;
+        metadata.collection_contracts = contracts;
+        crate::reserved_fields::validate_physical_metadata_contracts(&metadata)?;
+        for contract in &metadata.collection_contracts {
+            staged.store.fence_required_capabilities(
+                reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(
+                    contract,
+                ),
+            )?;
+        }
+        staged.persist_physical_metadata_record(&metadata)?;
+        staged.store.persist()?;
+    } else {
+        drop(store);
+    }
+    std::fs::set_permissions(&image, std::fs::metadata(path)?.permissions())?;
+    File::options()
+        .read(true)
+        .write(true)
+        .open(&image)?
+        .sync_all()?;
+    std::fs::rename(&image, path)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(Some(UnifiedStore::open_with_config(path, config)?))
 }
 
 fn should_cleanup_ephemeral_data_path(options: &RedDBOptions, path: &Path) -> bool {
@@ -857,13 +906,14 @@ impl RedDB {
         // loading the snapshot; publish that recovered value before boot writes.
         store.load_result_cache_epoch()?;
         if let Some((snapshot_lsn, replica_id)) = &replica_bootstrap {
-            store.set_config_tree(
+            store.try_set_config_tree(
                 "replication",
                 &crate::json!({
                     "last_applied_lsn": snapshot_lsn,
+                    "replayed_wal": "",
                     "replica_id": replica_id,
                 }),
-            );
+            )?;
         }
         // Initialize primary replication state if configured as primary.
         let replication = match &options.replication.role {

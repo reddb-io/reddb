@@ -1122,6 +1122,7 @@ type PagedBtreeProviders =
 
 /// Unified index store aggregating all secondary index managers.
 pub struct IndexStore {
+    uuid_columns: RwLock<HashMap<String, std::sync::Arc<[String]>>>,
     pub hash: HashIndexManager,
     pub bitmap: BitmapIndexManager,
     cron: RwLock<HashMap<(String, String), CronIndex>>,
@@ -1326,6 +1327,7 @@ impl Drop for IndexedMutationGuard<'_> {
 impl IndexStore {
     pub fn new() -> Self {
         Self {
+            uuid_columns: RwLock::default(),
             hash: HashIndexManager::new(),
             bitmap: BitmapIndexManager::new(),
             cron: RwLock::default(),
@@ -1344,6 +1346,33 @@ impl IndexStore {
             #[cfg(test)]
             mutation_hook: parking_lot::Mutex::new(None),
         }
+    }
+
+    pub(super) fn bind_uuid_columns(&self, collection: &str, db: &crate::storage::RedDB) {
+        let names = declared_uuid_columns(db, collection);
+        let mut columns = self.uuid_columns.write();
+        if names.is_empty() {
+            columns.remove(collection);
+        } else {
+            columns.insert(collection.to_owned(), names);
+        }
+    }
+
+    pub(super) fn bound_fields<'a>(
+        &self,
+        collection: &str,
+        fields: &'a [(String, Value)],
+    ) -> std::borrow::Cow<'a, [(String, Value)]> {
+        let columns = self.uuid_columns.read();
+        let mut result = std::borrow::Cow::Borrowed(fields);
+        if let Some(names) = columns.get(collection) {
+            for (i, (column, value)) in fields.iter().enumerate() {
+                if let Some(uuid) = legacy_index_uuid(names, column, value) {
+                    result.to_mut()[i].1 = uuid;
+                }
+            }
+        }
+        result
     }
 
     fn collection_mutation_state(
@@ -1500,6 +1529,11 @@ impl IndexStore {
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {
         let _indexed_mutation = self.begin_indexed_mutation(collection);
         let mut registry = self.registry.write();
+        {
+            let mut columns = self.uuid_columns.write();
+            columns.remove(collection);
+            columns.extend(prepared.uuid_columns.into_inner());
+        }
         self.hash.replace_collection_from(collection, prepared.hash);
         #[cfg(test)]
         self.mutation_test_hook(collection, MutationTestPhase::IndexTopologyPublishing);
@@ -1845,6 +1879,9 @@ impl IndexStore {
         let mut registry = write_unpoisoned(&self.registry);
         let key = (collection.to_string(), name.to_string());
         if let Some(info) = registry.remove(&key) {
+            if !registry.keys().any(|(table, _)| table == collection) {
+                self.uuid_columns.write().remove(collection);
+            }
             #[cfg(test)]
             self.mutation_test_hook(collection, MutationTestPhase::IndexTopologyDropping);
             self.paged_btrees.write().remove(&key);
@@ -2131,6 +2168,23 @@ impl IndexStore {
         if rows.is_empty() {
             return Ok(());
         }
+        let legacy_fields = self
+            .uuid_columns
+            .read()
+            .get(collection)
+            .is_some_and(|names| {
+                rows.iter().any(|(_, fields)| {
+                    fields.iter().any(|(column, value)| {
+                        matches!(value, Value::Text(_)) && names.contains(column)
+                    })
+                })
+            });
+        if legacy_fields {
+            for (id, fields) in rows {
+                self.index_entity_insert(collection, *id, fields)?;
+            }
+            return Ok(());
+        }
         for (entity_id, fields) in rows {
             self.paged_btree_overlay_insert(collection, *entity_id, fields)?;
             self.hash
@@ -2244,6 +2298,8 @@ impl IndexStore {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
+        let fields = self.bound_fields(collection, fields);
+        let fields = fields.as_ref();
         self.paged_btree_overlay_insert(collection, entity_id, fields)?;
         self.hash
             .paged_overlay_insert(collection, entity_id, fields);
@@ -2333,6 +2389,8 @@ impl IndexStore {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
+        let fields = self.bound_fields(collection, fields);
+        let fields = fields.as_ref();
         self.paged_btree_overlay_delete(collection, entity_id, fields)?;
         self.hash
             .paged_overlay_delete(collection, entity_id, fields);
@@ -2418,6 +2476,10 @@ impl IndexStore {
         old_fields: &[(String, Value)],
         new_fields: &[(String, Value)],
     ) -> Result<(), String> {
+        let old_fields = self.bound_fields(collection, old_fields);
+        let old_fields = old_fields.as_ref();
+        let new_fields = self.bound_fields(collection, new_fields);
+        let new_fields = new_fields.as_ref();
         self.paged_btree_overlay_update(collection, entity_id, old_fields, new_fields)?;
         self.hash
             .paged_overlay_update(collection, entity_id, old_fields, new_fields);
@@ -2779,6 +2841,7 @@ fn estimate_registered_index_growth(index: &RegisteredIndex, fields: &[(String, 
 fn value_to_bytes_len(value: &Value) -> u64 {
     match value {
         Value::Text(text) => text.len() as u64,
+        Value::Uuid(_) => 16,
         Value::Integer(_) | Value::UnsignedInteger(_) | Value::Float(_) => 8,
         Value::Boolean(_) => 1,
         _ => {
@@ -2800,9 +2863,7 @@ fn value_to_bytes_len(value: &Value) -> u64 {
 /// Physical HASH key of `fields` for an index over `columns`, or `None` when
 /// the row has no entry in that index.
 ///
-/// A single-column index keeps its historical key (`value_to_bytes` of the
-/// column, an explicit NULL included), so existing single-column indexes and
-/// lookups are unchanged. A composite index keys on **every** column: each
+/// A single-column index uses the value bytes directly, including explicit NULL. A composite index keys on **every** column: each
 /// column's bytes are length-prefixed, so distinct tuples cannot collide
 /// (`('ab','c')` vs `('a','bc')`), and a row with an absent or NULL column has
 /// no key, because a NULL never equals anything and so cannot conflict.
@@ -2921,10 +2982,37 @@ fn is_enforced_unique(collection: &str, index: &RegisteredIndex) -> bool {
         && matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
 }
 
-/// Convert a Value to bytes for index key
+pub(super) fn declared_uuid_columns(
+    db: &crate::storage::RedDB,
+    table: &str,
+) -> std::sync::Arc<[String]> {
+    db.collection_contract_arc(table)
+        .iter()
+        .filter(|c| c.declared_model == crate::catalog::CollectionModel::Table)
+        .flat_map(|c| &c.declared_columns)
+        .filter(|c| {
+            reddb_types::knowledge::resolve_type_name(&c.data_type)
+                == Some(reddb_types::DataType::Uuid)
+        })
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// Older engines could store SQL UUIDs as text. Project them without changing the source row.
+pub(super) fn legacy_index_uuid(names: &[String], column: &str, value: &Value) -> Option<Value> {
+    let Value::Text(text) = value else {
+        return None;
+    };
+    if !names.iter().any(|name| name == column) {
+        return None;
+    }
+    reddb_types::coerce::coerce(text, reddb_types::DataType::Uuid, None).ok()
+}
+
 pub(crate) fn value_to_bytes(value: &Value) -> Vec<u8> {
     match value {
         Value::Text(s) => s.as_bytes().to_vec(),
+        Value::Uuid(bytes) => bytes.to_vec(),
         Value::Integer(n) => n.to_le_bytes().to_vec(),
         Value::UnsignedInteger(n) => n.to_le_bytes().to_vec(),
         Value::Float(n) => n.to_le_bytes().to_vec(),
@@ -3414,7 +3502,10 @@ mod tests {
 
     #[test]
     fn row_index_key_size_matches_the_existing_encoding() {
+        let uuid = Value::Uuid([0xaa; 16]);
+        assert_eq!(value_to_bytes(&uuid), [0xaa; 16]);
         for value in [
+            uuid,
             Value::Null,
             Value::Integer(-7),
             Value::UnsignedInteger(u64::MAX),

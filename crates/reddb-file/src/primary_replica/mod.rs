@@ -726,6 +726,40 @@ mod tests {
     }
 
     #[test]
+    fn wal_batch_preserves_bytes_across_segments_and_retries() {
+        let root = tempfile::tempdir().expect("fixture");
+        let batch = PrimaryReplicaFilePlan::new(root.path().join("batch"), TimelineId(1));
+        let single = PrimaryReplicaFilePlan::new(root.path().join("single"), TimelineId(1));
+        let boundary = batch.wal_segment_end_lsn(0);
+        let rows: Vec<_> = (boundary - 3..boundary + 9)
+            .map(|lsn| (lsn, b"value".as_slice()))
+            .collect();
+        for &(lsn, payload) in &rows {
+            single
+                .append_wal_record(lsn, payload)
+                .expect("single append");
+        }
+        batch
+            .append_wal_records(&rows[..2])
+            .expect("durable prefix");
+        batch
+            .append_wal_records(&rows)
+            .expect("retry and cross boundary");
+        batch.append_wal_records(&rows).expect("idempotent repeat");
+        let conflicting = [
+            (boundary + 9, b"new".as_slice()),
+            (boundary, b"conflict".as_slice()),
+        ];
+        assert!(batch.append_wal_records(&conflicting).is_err());
+        for lsn in [boundary - 1, boundary] {
+            assert_eq!(
+                fs::read(batch.wal_segment_path(lsn)).expect("batched bytes"),
+                fs::read(single.wal_segment_path(lsn)).expect("reference bytes")
+            );
+        }
+    }
+
+    #[test]
     fn file_plan_appends_logical_wal_records_to_existing_segment() {
         let root = temp_root("primary-wal-append");
         let plan =

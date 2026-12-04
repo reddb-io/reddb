@@ -34,6 +34,26 @@ INSERT INTO users (name, email, age) VALUES
   ($4, $5, $6)
 ```
 
+### Get or Create a Row
+
+Use a primary key or unique constraint to return either the inserted row or the
+existing row in one statement.
+
+```sql
+INSERT INTO accounts (email, name) VALUES ($1, $2)
+ON CONFLICT (email) DO SELECT RETURNING rid, email, name;
+```
+
+This form takes one relational row and requires an explicit conflict target and
+a RETURNING projection. Both outcomes return one row. A conflict leaves the
+existing row unchanged and emits no change event. The caller needs insert and
+read permission, including access to the conflict and returned columns.
+PostgreSQL wire clients use text results for this statement.
+
+If a concurrent transaction still owns the key, retry after it commits or
+rolls back. In an explicit transaction whose snapshot cannot see the
+conflicting row, restart the transaction before retrying.
+
 ### Insert a Native Time-Series Point
 
 If the target collection was declared with `CREATE TIMESERIES`, a plain `INSERT INTO` writes native

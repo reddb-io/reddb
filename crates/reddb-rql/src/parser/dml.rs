@@ -178,6 +178,23 @@ impl<'a> Parser<'a> {
 
         let on_conflict = self.parse_on_conflict_clause()?;
         let returning = self.parse_returning_clause()?;
+        if matches!(
+            on_conflict.as_ref().map(|clause| &clause.action),
+            Some(OnConflictAction::DoSelect)
+        ) {
+            if returning.is_none() {
+                return Err(ParseError::new(
+                    "ON CONFLICT DO SELECT requires RETURNING",
+                    self.position(),
+                ));
+            }
+            if entity_type != InsertEntityType::Row || all_value_exprs.len() != 1 {
+                return Err(ParseError::new(
+                    "ON CONFLICT DO SELECT requires a single table row",
+                    self.position(),
+                ));
+            }
+        }
 
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
             self.expect_ident_ci("EVENTS")?;
@@ -217,6 +234,14 @@ impl<'a> Parser<'a> {
         self.expect_ident_ci("DO")?;
         let action = if self.consume_ident_ci("NOTHING")? {
             OnConflictAction::DoNothing
+        } else if self.consume(&Token::Select)? {
+            if target.as_ref().is_none_or(Vec::is_empty) {
+                return Err(ParseError::new(
+                    "ON CONFLICT DO SELECT requires a column target",
+                    self.position(),
+                ));
+            }
+            OnConflictAction::DoSelect
         } else {
             if target.is_none() {
                 return Err(ParseError::new(

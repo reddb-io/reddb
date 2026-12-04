@@ -172,6 +172,7 @@ pub(super) fn authorized(
                 result: result.clone(),
                 cached_at: Instant::now(),
                 scopes: [name].into(),
+                range: None,
                 data_epoch: epoch,
             },
             Some(epoch),
