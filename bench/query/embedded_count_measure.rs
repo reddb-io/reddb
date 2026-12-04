@@ -283,3 +283,45 @@ fn pure_count_full_crash() {
         println!("CRASH {point} exit=173 total={} confirmed_base={n} inserted={added} visits={:?} logical={} file={}", n+added, metrics.count_scan.map(|s|s.resident), metrics.logical_page_reads,metrics.file_page_reads);
     }
 }
+
+/// Measure one writer on a fresh copy of the 2.75M-row seed; the first four
+/// commits warm the caches. INSERT lines report latency (ns) and process read
+/// bytes, including OS-cached reads. SQL construction is outside the timer.
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn win_insert_cost() {
+    let root = std::path::PathBuf::from(std::env::var_os("PURE_ROOT").unwrap());
+    let n = 2_750_000;
+    let dir = tempfile::tempdir_in(&root).unwrap();
+    let path = dir.path().join("events.rdb");
+    std::fs::copy(root.join(format!("seed-{n}.rdb")), &path).unwrap();
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = true")
+        .unwrap();
+    let count = |rt: &RedDBRuntime, q: &str, expected| {
+        assert_eq!(
+            rt.execute_query(q).unwrap().result.records[0].get("n"),
+            Some(&Value::Integer(expected))
+        );
+    };
+    count(&rt, "SELECT COUNT(*) AS n FROM events", n as i64);
+    let hits = rt.result_cache_metrics().0;
+    for i in 0..28 {
+        let sql = events_insert(n + i, n + i + 1, false).unwrap();
+        let before = process_read_bytes().unwrap();
+        let t = Instant::now();
+        rt.execute_query(&sql).unwrap();
+        let ns = t.elapsed().as_nanos();
+        println!("INSERT {i} {ns} {}", process_read_bytes().unwrap() - before);
+    }
+    assert_eq!(rt.result_cache_metrics().0, hits);
+    drop(rt);
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    count(&rt, "SELECT COUNT(*) AS n FROM events", n as i64 + 28);
+    count(
+        &rt,
+        "SELECT COUNT(*) AS n FROM events WHERE id >= 2750000",
+        28,
+    );
+}
