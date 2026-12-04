@@ -12,8 +12,9 @@ pub(super) struct ReplicaReplayWatermark {
 const REPLICA_LOOP_CRASH_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_AT";
 const REPLICA_LOOP_CRASH_LSN_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_LSN";
 const REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK: &str = "after_cursor_before_ack";
+pub(super) const REPLICA_LOOP_BEFORE_PROGRESS_COMMIT: &str = "before_progress_commit";
 
-fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
+pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
     let target_matches = std::env::var(REPLICA_LOOP_CRASH_LSN_ENV)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -122,11 +123,8 @@ async fn pull_wal_chunk(
             Ok(response) => {
                 *binary_stream_supported = Some(true);
                 let mut stream = response.into_inner();
-                // Consume one bounded chunk per apply/relay/cursor/ACK cycle.
-                // Dropping the remaining stream applies backpressure to the
-                // capacity-one producer; the next request resumes from the
-                // newly durable LSN instead of accumulating a whole catch-up
-                // response in replica memory.
+                // Consume one bounded chunk per pull. Drop the rest of the
+                // stream so the next pull starts at the local durable cursor.
                 let chunk = stream.message().await?.ok_or_else(|| {
                     tonic::Status::data_loss("primary returned an empty WAL stream")
                 })?;
@@ -440,11 +438,9 @@ mod tests {
 
 impl RedDBRuntime {
     pub(super) fn replica_replay_watermark(&self) -> RedDBResult<Option<ReplicaReplayWatermark>> {
-        let saved = self
-            .inner
-            .db
-            .store()
-            .try_get_config("replication.replayed_wal")?;
+        let store = self.inner.db.store();
+        let _publication = store.vault_publication_lock.lock();
+        let saved = store.try_get_config("replication.replayed_wal")?;
         let Some(Value::Text(saved)) = saved else {
             return Ok(None);
         };
@@ -454,32 +450,26 @@ impl RedDBRuntime {
         let applied: ReplicaReplayWatermark = ::serde_json::from_str(&saved).map_err(|err| {
             crate::RedDBError::Internal(format!("invalid replica replay watermark: {err}"))
         })?;
-        // A crash between config writes can leave the cursor and watermark
-        // at different points. Only use a watermark at the durable cursor.
+        // Older replicas can have a cursor ahead of the verified watermark.
         Ok(
             (applied.last_lsn == self.config_u64("replication.last_applied_lsn", 0))
                 .then_some(applied),
         )
     }
 
-    fn persist_replica_lsn(
-        &self,
+    fn replica_cursor_config(
         lsn: u64,
         applied: Option<ReplicaReplayWatermark>,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<crate::serde_json::Value> {
         let replayed_wal = match applied {
             Some(applied) => ::serde_json::to_string(&applied)
                 .map_err(|err| crate::RedDBError::Internal(err.to_string()))?,
             None => String::new(),
         };
-        self.inner.db.store().try_set_config_tree(
-            "replication",
-            &crate::json!({
-                "last_applied_lsn": lsn,
-                "replayed_wal": replayed_wal,
-            }),
-        )?;
-        Ok(())
+        Ok(crate::json!({
+            "last_applied_lsn": lsn,
+            "replayed_wal": replayed_wal,
+        }))
     }
 
     /// Resolve this replica's stable identity (issue #812). The primary keys
@@ -796,6 +786,7 @@ impl RedDBRuntime {
             // ahead of the primary slot. Reconcile it before awaiting or
             // applying more WAL, and retain it until the primary accepts the ACK.
             let mut pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
+            let mut prefetched = None;
 
             loop {
                 let open = reddb_wire::replication::WalStreamOpen {
@@ -808,14 +799,19 @@ impl RedDBRuntime {
                     await_timeout_ms: 30_000,
                 };
                 let routing_endpoints = self.routing_endpoints();
-                let pull_result = pull_wal_chunk(
-                    &mut client,
-                    &request_auth,
-                    &open,
-                    &routing_endpoints,
-                    &mut binary_stream_supported,
-                )
-                .await;
+                let pull_result = match prefetched.take() {
+                    Some(result) => result,
+                    None => {
+                        pull_wal_chunk(
+                            &mut client,
+                            &request_auth,
+                            &open,
+                            &routing_endpoints,
+                            &mut binary_stream_supported,
+                        )
+                        .await
+                    }
+                };
                 if let Err(error) = &pull_result {
                     self.persist_replication_health(
                         "connecting",
@@ -1010,7 +1006,6 @@ impl RedDBRuntime {
                         {
                             let mut batch_applied_lsn = None;
                             let mut applied_relay_records: Vec<(u64, &[u8])> = Vec::new();
-                            let mut ack_failed = false;
                             for record in &chunk.records {
                                 let Ok(change) = ChangeRecord::decode(&record.data) else {
                                     self.inner.replica_apply_metrics.record(
@@ -1124,35 +1119,30 @@ impl RedDBRuntime {
                                 applied_relay_records.push((change.lsn, &record.data));
                             }
                             if let Some(applied_lsn) = batch_applied_lsn {
-                                if let Err(err) = self.record_replica_relay_batch(
-                                    &replica_id,
-                                    &applied_relay_records,
-                                    applied_lsn,
-                                ) {
-                                    ack_failed = true;
+                                let cursor = (applied_lsn > since_lsn)
+                                    .then(|| {
+                                        let replayed = replayed_wal
+                                            .filter(|applied| applied.last_lsn == applied_lsn);
+                                        Self::replica_cursor_config(applied_lsn, replayed)
+                                    })
+                                    .transpose();
+                                let persisted = cursor.and_then(|cursor| {
+                                    self.record_replica_relay_batch_with_cursor(
+                                        &replica_id,
+                                        &applied_relay_records,
+                                        applied_lsn,
+                                        cursor.as_ref(),
+                                    )
+                                });
+                                if let Err(err) = persisted {
                                     self.persist_replication_health(
                                         "relay_error",
-                                        &format!("failed to persist replica relay manifest: {err}"),
+                                        &format!("failed to persist replica replay progress: {err}"),
                                         current_lsn,
                                         oldest_available_lsn,
                                     );
-                                }
-                                if !ack_failed && applied_lsn > since_lsn {
-                                    let replayed = replayed_wal
-                                        .filter(|applied| applied.last_lsn == applied_lsn);
-                                    if let Err(err) = self.persist_replica_lsn(applied_lsn, replayed) {
-                                        ack_failed = true;
-                                        self.persist_replication_health(
-                                            "cursor_error",
-                                            &format!(
-                                                "failed to persist replica apply cursor: {err}"
-                                            ),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                        );
-                                    }
-                                }
-                                if !ack_failed {
+                                    std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+                                } else {
                                     // On storage failure pull the same records again, even if the
                                     // in-memory applier already accepted them.
                                     since_lsn = applied_lsn;
@@ -1161,30 +1151,69 @@ impl RedDBRuntime {
                                         REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK,
                                         applied_lsn,
                                     );
-                                    if acknowledge_replica_cursor(
-                                        &mut client,
-                                        &request_auth,
-                                        self,
-                                        &replica_id,
-                                        applied_lsn,
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        ack_failed = true;
-                                        self.persist_replication_health(
-                                            "ack_error",
-                                            "primary ack_replica_lsn request failed",
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                        );
-                                    } else {
-                                        pending_ack_lsn = None;
+                                    let next_open = reddb_wire::replication::WalStreamOpen {
+                                        since_lsn,
+                                        installed_snapshot_token: installed_snapshot_token.clone(),
+                                        term: self.current_replication_term(),
+                                        await_data: true,
+                                        ..open
+                                    };
+                                    let mut receive_client = client.clone();
+                                    let receive = async {
+                                        // Hand a pull error back to the outer loop after publishing
+                                        // the ACK and health of the previous, durable batch.
+                                        Ok(pull_wal_chunk(
+                                            &mut receive_client,
+                                            &request_auth,
+                                            &next_open,
+                                            &routing_endpoints,
+                                            &mut binary_stream_supported,
+                                        )
+                                        .await)
+                                    };
+                                    let acknowledge = async {
+                                        acknowledge_replica_cursor(
+                                            &mut client,
+                                            &request_auth,
+                                            self,
+                                            &replica_id,
+                                            applied_lsn,
+                                        )
+                                        .await?;
+                                        let runtime = self.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            runtime.persist_replication_health(
+                                                "healthy",
+                                                "",
+                                                current_lsn,
+                                                oldest_available_lsn,
+                                            );
+                                        })
+                                        .await
+                                        .expect("invariant: replica health writer must complete");
+                                        Ok::<(), tonic::Status>(())
+                                    };
+                                    // One receive slot, whether the response is still in flight
+                                    // or already buffered. An ACK error drops that slot; the next
+                                    // iteration reconciles from the durable cursor before apply.
+                                    match tokio::try_join!(biased; receive, acknowledge) {
+                                        Ok((next, ())) => {
+                                            pending_ack_lsn = None;
+                                            prefetched = Some(next);
+                                        }
+                                        Err(_) => {
+                                            self.persist_replication_health(
+                                                "ack_error",
+                                                "primary ack_replica_lsn request failed",
+                                                current_lsn,
+                                                oldest_available_lsn,
+                                            );
+                                            std::thread::sleep(std::time::Duration::from_millis(
+                                                poll_ms,
+                                            ));
+                                        }
                                     }
                                 }
-                            }
-                            if ack_failed {
-                                std::thread::sleep(std::time::Duration::from_millis(poll_ms));
                                 continue;
                             }
                         }

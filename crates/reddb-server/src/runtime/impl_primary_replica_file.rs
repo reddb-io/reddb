@@ -10,8 +10,10 @@ impl RedDBRuntime {
         &self,
         replica_id: &str,
     ) -> RedDBResult<Option<reddb_file::ReplicaRelayLogManifest>> {
+        let store = self.inner.db.store();
+        let _publication = store.vault_publication_lock.lock();
         let key = format!("replication.relay.{}", hex::encode(replica_id));
-        if let Some(bytes) = crate::replication::metadata::read(&self.inner.db.store(), &key)
+        if let Some(bytes) = crate::replication::metadata::read(&store, &key)
             .map_err(|err| RedDBError::Internal(err.to_string()))?
         {
             return reddb_file::ReplicaRelayLogManifest::decode(&bytes)
@@ -736,9 +738,22 @@ impl RedDBRuntime {
         records: &[(u64, T)],
         applied_lsn: u64,
     ) -> RedDBResult<()> {
+        self.record_replica_relay_batch_with_cursor(replica_id, records, applied_lsn, None)
+    }
+
+    pub(super) fn record_replica_relay_batch_with_cursor<T: AsRef<[u8]>>(
+        &self,
+        replica_id: &str,
+        records: &[(u64, T)],
+        applied_lsn: u64,
+        cursor: Option<&crate::serde_json::Value>,
+    ) -> RedDBResult<()> {
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         let Some(plan) = self.primary_replica_file_plan_result()? else {
+            if let Some(cursor) = cursor {
+                store.publish_replica_progress(None, cursor)?;
+            }
             return Ok(());
         };
         let path = plan.relay_manifest_path(replica_id);
@@ -784,12 +799,25 @@ impl RedDBRuntime {
         let bytes = manifest
             .encode()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        crate::replication::metadata::write(
-            &self.inner.db.store(),
-            &format!("replication.relay.{}", hex::encode(replica_id)),
-            &bytes,
-        )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let key = format!("replication.relay.{}", hex::encode(replica_id));
+        if let Some(cursor) = cursor {
+            super::impl_replica_loop::maybe_crash_replica_loop(
+                super::impl_replica_loop::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
+                applied_lsn,
+            );
+            store.publish_replica_progress(
+                Some((&key, &crate::json!(hex::encode(bytes)))),
+                cursor,
+            )?;
+            // Recovery prefers the committed native manifest. A failed cleanup
+            // cannot make the already committed cursor pending again.
+            if let Err(error) = crate::replication::metadata::retire_legacy(&path) {
+                tracing::warn!(%error, "failed to retire legacy replica relay manifest");
+            }
+            return Ok(());
+        }
+        crate::replication::metadata::write(&store, &key, &bytes)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
         crate::replication::metadata::retire_legacy(&path)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }

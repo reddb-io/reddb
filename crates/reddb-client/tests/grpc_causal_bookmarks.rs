@@ -107,7 +107,7 @@ struct ReplicaFixture {
 }
 
 impl ReplicaFixture {
-    async fn start() -> Self {
+    async fn start(max_batch_size: usize) -> Self {
         let directory = tempfile::tempdir().expect("replication fixture directory");
         let primary_listener = listen();
         let (proxy, replay) = gate_wal(primary_listener.local_addr().expect("bound primary")).await;
@@ -132,7 +132,7 @@ impl ReplicaFixture {
                 .expect("persist empty store");
             let mut config = ReplicationConfig::replica(proxy.to_string()).with_term(7);
             config.poll_interval_ms = 10;
-            config.max_batch_size = 16;
+            config.max_batch_size = max_batch_size;
             let replica = RedDBRuntime::with_options(options.with_replication(config))
                 .expect("replica runtime");
             (primary, replica, seed_bookmark)
@@ -206,25 +206,21 @@ impl ReplicaFixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sdk_causal_cte_waits_for_wal_while_redwire_reads_the_current_replica() {
-    let cluster = ReplicaFixture::start().await;
+    let cluster = ReplicaFixture::start(1).await;
     let client = cluster.sdk().await;
     let mut redwire = cluster.redwire().await;
     cluster.replay.send(false).expect("pause WAL replay");
-    let bookmark = cluster.commit(2).await;
+    cluster.commit(2).await;
+    let bookmark = cluster.commit(3).await;
+    let read =
+        "WITH picked AS (SELECT label FROM causal_items WHERE id > 1) SELECT label FROM picked";
 
     let mut query = tokio::spawn(async move {
         client
-            .query_causal(
-                DELAYED_READ,
-                bookmark,
-                CausalReadOptions::with_deadline(DEADLINE),
-            )
+            .query_causal(read, bookmark, CausalReadOptions::with_deadline(DEADLINE))
             .await
     });
-    let ordinary = redwire
-        .query(DELAYED_READ)
-        .await
-        .expect("ordinary RedWire query");
+    let ordinary = redwire.query(read).await.expect("ordinary RedWire query");
     assert!(
         ordinary.rows.is_empty(),
         "the replica has not received this commit"
@@ -238,9 +234,9 @@ async fn sdk_causal_cte_waits_for_wal_while_redwire_reads_the_current_replica() 
 
     cluster.replay.send(true).expect("release WAL");
     let causal = query.await.expect("join SDK query").expect("causal CTE");
-    assert_eq!(causal.rows.len(), 1);
+    assert_eq!(causal.rows.len(), 2);
     let ordinary = redwire
-        .query(DELAYED_READ)
+        .query(read)
         .await
         .expect("RedWire query after replay");
     assert_eq!(ordinary.rows, causal.rows);
@@ -350,7 +346,7 @@ fn report(label: &str, mut micros: Vec<u64>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "release timing probe for gRPC causal wait and RedWire queries"]
 async fn causal_and_redwire_release_latency() {
-    let cluster = ReplicaFixture::start().await;
+    let cluster = ReplicaFixture::start(16).await;
     let mut grpc = RedDBClient::connect(&cluster.replica_address.to_string(), None)
         .await
         .expect("gRPC probe");
