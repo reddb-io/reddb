@@ -301,6 +301,8 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
     // Keep the primary's WAL stream paused until the causal read has started.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test primary");
     let endpoint = listener.local_addr().expect("bound address").to_string();
+    let directory = tempfile::tempdir().expect("replica directory");
+    let replica_path = directory.path().join("replica.rdb");
     let (primary, replica, token) = tokio::task::spawn_blocking(move || {
         let primary = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
@@ -314,9 +316,15 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
             .expect("write on primary")
             .bookmark
             .expect("write bookmark");
+        // Create a local store so opening the follower can start with WAL
+        // replay instead of trying to fetch a basebackup from the paused server.
+        let options = RedDBOptions::persistent(replica_path);
+        {
+            let empty = RedDBRuntime::with_options(options.clone()).expect("empty replica store");
+            empty.flush().expect("persist empty replica store");
+        }
         let replica = RedDBRuntime::with_options(
-            RedDBOptions::in_memory()
-                .with_replication(ReplicationConfig::replica(endpoint).with_term(7)),
+            options.with_replication(ReplicationConfig::replica(endpoint).with_term(7)),
         )
         .expect("replica");
         (primary, replica, token)

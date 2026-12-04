@@ -451,10 +451,9 @@ impl RedDBRuntime {
         if saved.is_empty() {
             return Ok(None);
         }
-        let applied: ReplicaReplayWatermark =
-            crate::serde_json::from_str(&saved).map_err(|err| {
-                crate::RedDBError::Internal(format!("invalid replica replay watermark: {err}"))
-            })?;
+        let applied: ReplicaReplayWatermark = ::serde_json::from_str(&saved).map_err(|err| {
+            crate::RedDBError::Internal(format!("invalid replica replay watermark: {err}"))
+        })?;
         // A crash between config writes can leave the cursor and watermark
         // at different points. Only use a watermark at the durable cursor.
         Ok(
@@ -469,7 +468,7 @@ impl RedDBRuntime {
         applied: Option<ReplicaReplayWatermark>,
     ) -> RedDBResult<()> {
         let replayed_wal = match applied {
-            Some(applied) => crate::serde_json::to_string(&applied)
+            Some(applied) => ::serde_json::to_string(&applied)
                 .map_err(|err| crate::RedDBError::Internal(err.to_string()))?,
             None => String::new(),
         };
@@ -585,24 +584,7 @@ impl RedDBRuntime {
     }
 
     fn replica_rejoin_startup(&self, since_lsn: u64) -> ReplicaRejoinStartup {
-        let state = self.config_string("replication.state", "");
-        if matches!(
-            state.as_str(),
-            "rejoin_follow_wal" | "rejoin_rewind_required" | "reclone_required"
-        ) {
-            if let Err(err) = self
-                .inner
-                .db
-                .store()
-                .try_set_config_tree("replication", &crate::json!({ "replayed_wal": "" }))
-            {
-                return ReplicaRejoinStartup::Blocked {
-                    state: "cursor_error",
-                    message: err.to_string(),
-                };
-            }
-        }
-        match state.as_str() {
+        match self.config_string("replication.state", "").as_str() {
             "rejoin_follow_wal" => {
                 let start_lsn = self.config_u64("replication.rejoin_start_lsn", since_lsn);
                 self.inner.db.store().set_config_tree(
