@@ -210,3 +210,103 @@ fn pager_attributes_one_file_read_and_one_cache_hit_to_separate_scopes() {
         (1, 1, 0)
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sealed_counts_keep_sql_visibility_and_fallback() {
+    let rt = RedDBRuntime::memory_only().expect("runtime");
+    rt.execute_query("CREATE TABLE events (id INT, bucket INT)")
+        .unwrap();
+    let manager = rt.db().store().get_collection("events").unwrap();
+    for start in [0, 3] {
+        rt.execute_query(&format!(
+            "INSERT INTO events (id,bucket) VALUES ({start},7),({},8),({},7)",
+            start + 1,
+            start + 2
+        ))
+        .unwrap();
+        manager.seal_current().unwrap();
+    }
+    rt.execute_query("INSERT INTO events (id,bucket) VALUES (6,7)")
+        .unwrap();
+    let count = |expected| {
+        let r = rt
+            .execute_query("SELECT COUNT(*) AS n FROM events WHERE bucket=7")
+            .unwrap();
+        assert_eq!(
+            r.result.records[0].get("n"),
+            Some(&Value::Integer(expected))
+        );
+        let r = rt
+            .execute_query("EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE bucket=7")
+            .unwrap();
+        assert_eq!(metric(&r, "rows_matched"), expected as u64);
+    };
+    count(5);
+    rt.execute_query("BEGIN").unwrap();
+    rt.execute_query("UPDATE events SET bucket=7 WHERE id=1")
+        .unwrap();
+    count(6);
+    rt.execute_query("ROLLBACK").unwrap();
+    count(5);
+    rt.execute_query("INSERT INTO events (id,bucket) VALUES (7,NULL)")
+        .unwrap();
+    count(5);
+    rt.execute_query("INSERT INTO events (id,bucket,_expires_at) VALUES (8,7,1)")
+        .unwrap();
+    count(5);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_count_captures_growing_and_sealed_together() {
+    use std::sync::{mpsc, Barrier};
+    if rayon::current_num_threads() < 2 {
+        return;
+    }
+    let rt = RedDBRuntime::memory_only().unwrap();
+    rt.execute_query("CREATE TABLE events (bucket INT)")
+        .unwrap();
+    let manager = rt.db().store().get_collection("events").unwrap();
+    let mut first_id = None;
+    for i in 0..3 {
+        rt.execute_query(&format!("INSERT INTO events (bucket) VALUES ({i})"))
+            .unwrap();
+        if i == 0 {
+            manager.for_each_entity(|row| {
+                first_id = Some(row.id);
+                false
+            });
+        }
+        if i < 2 {
+            manager.seal_current().unwrap();
+        }
+    }
+    // Only pause a row in the first sealed segment, so sealing the growing
+    // segment can proceed while the worker holds that row's read lock.
+    let first_id = first_id.unwrap();
+    let (entered, waiting) = mpsc::channel();
+    let resumed = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let scan = scope.spawn(|| {
+            manager.try_parallel_resident_count(|| {
+                |row| {
+                    if row.id == first_id {
+                        entered.send(()).unwrap();
+                        resumed.wait();
+                    }
+                    Some(true)
+                }
+            })
+        });
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let sealed = manager.seal_current();
+        resumed.wait();
+        sealed.unwrap();
+        let (counts, complete) = scan.join().unwrap().unwrap();
+        assert!(complete);
+        assert_eq!((counts.resident, counts.matched), (3, 3));
+    });
+}

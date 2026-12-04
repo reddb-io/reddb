@@ -559,7 +559,7 @@ impl CompiledEntityFilter {
     /// are ordinary integers. A document body or a coerced value needs the normal evaluator.
     pub(super) fn physical_integer_equality(
         &self,
-    ) -> Option<impl FnMut(&UnifiedEntity) -> Option<bool> + '_> {
+    ) -> Option<impl FnMut(&UnifiedEntity) -> Option<bool> + Clone + '_> {
         let [CompiledEntityOp::Compare {
             kind,
             op: CompareOp::Eq,

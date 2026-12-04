@@ -589,6 +589,10 @@ pub struct GrowingSegment {
 }
 
 impl GrowingSegment {
+    pub(crate) fn has_entity_metadata(&self) -> bool {
+        self.metadata.entity_count() != 0
+    }
+
     pub fn may_contain_graph_kind(&self, kind: GraphEntityKind) -> bool {
         self.graph_kind_mask & kind.mask() != 0
     }

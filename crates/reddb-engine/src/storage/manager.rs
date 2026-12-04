@@ -2280,6 +2280,68 @@ impl SegmentManager {
         }
     }
 
+    /// Count resident rows using at most two tasks. A predicate can decline a row.
+    /// On fallback, only resident visits are reported so EXPLAIN includes the retry.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_parallel_resident_count<P>(
+        &self,
+        make_predicate: impl Fn() -> P + Sync,
+    ) -> Option<(crate::storage::scan_metrics::CountScan, bool)>
+    where
+        P: FnMut(&UnifiedEntity) -> Option<bool>,
+    {
+        use crate::storage::scan_metrics::CountScan;
+
+        let backing = self.backing.read();
+        if backing.is_some() {
+            return None;
+        }
+        // Capture membership in the same lock order as sealing. A segment that
+        // moves from growing to sealed during execution must be counted once.
+        let segments: Vec<_> = {
+            let growing = self.growing.read();
+            let sealed = self.sealed.read();
+            if sealed.len() < 2 || rayon::current_num_threads() < 2 {
+                return None;
+            }
+            sealed.iter().chain(growing.iter()).cloned().collect()
+        };
+        let scan = |segments: &[Arc<RwLock<GrowingSegment>>]| {
+            let mut counts = CountScan::default();
+            for segment in segments {
+                let segment = segment.read();
+                // A writer needs this same lock to change authoritative TTL metadata.
+                if segment.has_entity_metadata() {
+                    return (counts, false);
+                }
+                let mut matches = make_predicate();
+                if !segment.for_each_fast(|row| {
+                    counts.resident += 1;
+                    if let Some(matched) = matches(row) {
+                        counts.matched += u64::from(matched);
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    return (counts, false);
+                }
+            }
+            (counts, true)
+        };
+        let (left, right) = segments.split_at(segments.len() / 2);
+        let ((mut counts, left_done), (other, right_done)) =
+            rayon::join(|| scan(left), || scan(right));
+        counts.resident += other.resident;
+        let complete = left_done && right_done;
+        counts.matched = if complete {
+            counts.matched + other.matched
+        } else {
+            0
+        };
+        Some((counts, complete))
+    }
+
     /// Parallel fold across all entities. Each sealed segment is
     /// processed on its own rayon task; the growing segment stays on
     /// the caller thread (its read lock is briefly held).

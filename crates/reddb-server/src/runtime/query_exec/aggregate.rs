@@ -682,6 +682,31 @@ fn aggregate_rows(
     } else {
         None
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(compare) = integer_equality
+        .as_ref()
+        .filter(|_| scalar_count && count_projection_has_no_ttl)
+    {
+        let snapshot = snapshot.as_ref();
+        if let Some((counts, complete)) = manager.try_parallel_resident_count(|| {
+            let mut compare = compare.clone();
+            move |row| {
+                compare(row).map(|matched| {
+                    matched
+                        && crate::storage::unified::SegmentManager::scan_entity_visible(
+                            snapshot, row,
+                        )
+                })
+            }
+        }) {
+            if reddb_engine::storage::scan_metrics::active() {
+                reddb_engine::storage::scan_metrics::record_count(counts);
+            }
+            if complete {
+                return finish_count((counts.matched != 0).then_some(counts.matched), None);
+            }
+        }
+    }
     // The storage visitor is synchronous. A proof applies only to the row passed to visit.
     let filter_proven = std::cell::Cell::new(false);
     let mut observed =
