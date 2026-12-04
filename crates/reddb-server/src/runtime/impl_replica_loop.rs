@@ -9,6 +9,65 @@ pub(super) struct ReplicaReplayWatermark {
     pub last_lsn: u64,
 }
 
+#[derive(Clone, Copy)]
+struct ReplicaHealthyProgress {
+    primary_lsn: Option<u64>,
+    oldest_available_lsn: Option<u64>,
+}
+
+struct ReplicaHealthWriter {
+    pending: tokio::sync::watch::Sender<Option<ReplicaHealthyProgress>>,
+    write_lock: std::sync::Arc<parking_lot::Mutex<()>>,
+}
+
+impl ReplicaHealthWriter {
+    fn start(runtime: RedDBRuntime) -> Self {
+        let (pending, mut receiver) = tokio::sync::watch::channel(None::<ReplicaHealthyProgress>);
+        let write_lock = std::sync::Arc::new(parking_lot::Mutex::new(()));
+        let worker_lock = write_lock.clone();
+        tokio::spawn(async move {
+            while receiver.changed().await.is_ok() {
+                let runtime = runtime.clone();
+                let write_lock = worker_lock.clone();
+                receiver = tokio::task::spawn_blocking(move || {
+                    let _write = write_lock.lock();
+                    let progress = *receiver.borrow_and_update();
+                    if let Some(progress) = progress {
+                        runtime.persist_replication_health(
+                            "healthy",
+                            "",
+                            progress.primary_lsn,
+                            progress.oldest_available_lsn,
+                        );
+                    }
+                    receiver
+                })
+                .await
+                .expect("invariant: replica health writer must complete");
+            }
+        });
+        Self {
+            pending,
+            write_lock,
+        }
+    }
+
+    fn publish(&self, primary_lsn: Option<u64>, oldest_available_lsn: Option<u64>) {
+        // Keep the latest observation while one publication is in flight.
+        self.pending.send_replace(Some(ReplicaHealthyProgress {
+            primary_lsn,
+            oldest_available_lsn,
+        }));
+    }
+
+    fn discard_pending(&self) {
+        // Only the replay loop submits observations. Discard the queued one and
+        // let an in-flight write finish before persisting a different state.
+        self.pending.send_replace(None);
+        let _finished = self.write_lock.lock();
+    }
+}
+
 const REPLICA_LOOP_CRASH_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_AT";
 const REPLICA_LOOP_CRASH_LSN_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_LSN";
 const REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK: &str = "after_cursor_before_ack";
@@ -191,6 +250,46 @@ enum ReplicaRejoinStartup {
 mod tests {
     use super::*;
     use crate::RedDBOptions;
+
+    #[tokio::test]
+    async fn healthy_replica_progress_coalesces_without_blocking_cursor_publication() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let writer = ReplicaHealthWriter::start(runtime.clone());
+        {
+            let _write = writer.write_lock.lock();
+            writer.publish(Some(11), Some(1));
+            writer.publish(Some(12), Some(2));
+            runtime
+                .inner
+                .db
+                .store()
+                .publish_replica_progress(None, &crate::json!({ "last_applied_lsn": 10 }))
+                .expect("replay cursor can publish while the health worker is blocked");
+            assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 10);
+            assert_eq!(
+                runtime.config_u64("replication.last_seen_primary_lsn", 0),
+                0
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if runtime.config_u64("replication.last_seen_primary_lsn", 0) == 12 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the newest queued frontier is persisted");
+        assert_eq!(runtime.config_u64("replication.last_seen_oldest_lsn", 0), 2);
+        assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 10);
+
+        writer.publish(Some(13), Some(3));
+        writer.discard_pending();
+        runtime.persist_replication_health("ack_error", "ACK failed", Some(13), Some(3));
+        assert!(writer.pending.borrow().is_none());
+        assert_eq!(runtime.config_string("replication.state", ""), "ack_error");
+    }
 
     #[test]
     fn legacy_wal_fallback_is_only_for_old_servers() {
@@ -787,6 +886,17 @@ impl RedDBRuntime {
             // applying more WAL, and retain it until the primary accepts the ACK.
             let mut pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
             let mut prefetched = None;
+            let health_writer = ReplicaHealthWriter::start(self.clone());
+            let persist_health_with_catchup =
+                |state: &str, message: &str, primary_lsn, oldest_lsn, catchup| {
+                    health_writer.discard_pending();
+                    self.persist_replication_health_with_catchup_mode(
+                        state, message, primary_lsn, oldest_lsn, catchup,
+                    );
+                };
+            let persist_health = |state: &str, message: &str, primary_lsn, oldest_lsn| {
+                persist_health_with_catchup(state, message, primary_lsn, oldest_lsn, None);
+            };
 
             loop {
                 let open = reddb_wire::replication::WalStreamOpen {
@@ -813,7 +923,7 @@ impl RedDBRuntime {
                     }
                 };
                 if let Err(error) = &pull_result {
-                    self.persist_replication_health(
+                    persist_health(
                         "connecting",
                         &format!("primary WAL stream request failed: {error}"),
                         None,
@@ -833,7 +943,7 @@ impl RedDBRuntime {
                                     "rebootstrap_snapshot_token": "",
                                 }),
                             ) {
-                                self.persist_replication_health(
+                                persist_health(
                                     "cursor_error",
                                     &format!(
                                         "failed to retire installed snapshot proof: {error}"
@@ -866,7 +976,7 @@ impl RedDBRuntime {
                                     .await
                                 {
                                     Ok(Some(checkpoint_lsn)) => {
-                                        self.persist_replication_health_with_catchup_mode(
+                                        persist_health_with_catchup(
                                             "rebootstrap_ready",
                                             &rebootstrap_ready_message(
                                                 catchup_mode,
@@ -883,7 +993,7 @@ impl RedDBRuntime {
                                     }
                                     Ok(None) => {}
                                     Err(err) => {
-                                        self.persist_replication_health_with_catchup_mode(
+                                        persist_health_with_catchup(
                                             "rebootstrap_error",
                                             &format!("failed to stage basebackup rebootstrap: {err}"),
                                             current_lsn,
@@ -897,7 +1007,7 @@ impl RedDBRuntime {
                                     }
                                 }
                             }
-                            self.persist_replication_health_with_catchup_mode(
+                            persist_health_with_catchup(
                                 "rebootstrap_required",
                                 &format!("replication slot invalidated ({reason}); re-bootstrap required"),
                                 current_lsn,
@@ -929,7 +1039,7 @@ impl RedDBRuntime {
                                     .await
                                 {
                                     Ok(Some(checkpoint_lsn)) => {
-                                        self.persist_replication_health(
+                                        persist_health(
                                             "rebootstrap_ready",
                                             &format!(
                                                 "basebackup staged at checkpoint_lsn={checkpoint_lsn}; restart or store swap required"
@@ -944,7 +1054,7 @@ impl RedDBRuntime {
                                     }
                                     Ok(None) => {}
                                     Err(err) => {
-                                        self.persist_replication_health(
+                                        persist_health(
                                             "rebootstrap_error",
                                             &format!("failed to stage basebackup rebootstrap: {err}"),
                                             current_lsn,
@@ -957,7 +1067,7 @@ impl RedDBRuntime {
                                     }
                                 }
                             }
-                            self.persist_replication_health(
+                            persist_health(
                                 "rebootstrap_required",
                                 "replica is behind the oldest logical WAL available on primary; re-bootstrap required",
                                 current_lsn,
@@ -968,7 +1078,7 @@ impl RedDBRuntime {
                         }
                         if let Some(applied_lsn) = pending_ack_lsn {
                             if applied_lsn > chunk.current_lsn {
-                                self.persist_replication_health(
+                                persist_health(
                                     "rejoin_primary_behind",
                                     &format!(
                                         "local durable cursor {applied_lsn} is ahead of primary head {}",
@@ -992,7 +1102,7 @@ impl RedDBRuntime {
                             .await
                             .is_err()
                             {
-                                self.persist_replication_health(
+                                persist_health(
                                     "ack_error",
                                     "primary ack_replica_lsn request failed",
                                     current_lsn,
@@ -1011,7 +1121,7 @@ impl RedDBRuntime {
                                     self.inner.replica_apply_metrics.record(
                                         crate::replication::logical::ApplyErrorKind::Decode,
                                     );
-                                    self.persist_replication_health(
+                                    persist_health(
                                         "apply_error",
                                         "failed to decode logical WAL record",
                                         current_lsn,
@@ -1096,7 +1206,7 @@ impl RedDBRuntime {
                                             crate::replication::logical::LogicalApplyError::RangeFenced { .. } => "authority_divergence",
                                             _ => "apply_error",
                                         };
-                                        self.persist_replication_health(
+                                        persist_health(
                                             kind,
                                             &format!("replica apply rejected: {err}"),
                                             current_lsn,
@@ -1135,7 +1245,7 @@ impl RedDBRuntime {
                                     )
                                 });
                                 if let Err(err) = persisted {
-                                    self.persist_replication_health(
+                                    persist_health(
                                         "relay_error",
                                         &format!("failed to persist replica replay progress: {err}"),
                                         current_lsn,
@@ -1161,7 +1271,7 @@ impl RedDBRuntime {
                                     let mut receive_client = client.clone();
                                     let receive = async {
                                         // Hand a pull error back to the outer loop after publishing
-                                        // the ACK and health of the previous, durable batch.
+                                        // the ACK of the previous, durable batch.
                                         Ok(pull_wal_chunk(
                                             &mut receive_client,
                                             &request_auth,
@@ -1180,17 +1290,7 @@ impl RedDBRuntime {
                                             applied_lsn,
                                         )
                                         .await?;
-                                        let runtime = self.clone();
-                                        tokio::task::spawn_blocking(move || {
-                                            runtime.persist_replication_health(
-                                                "healthy",
-                                                "",
-                                                current_lsn,
-                                                oldest_available_lsn,
-                                            );
-                                        })
-                                        .await
-                                        .expect("invariant: replica health writer must complete");
+                                        health_writer.publish(current_lsn, oldest_available_lsn);
                                         Ok::<(), tonic::Status>(())
                                     };
                                     // One receive slot, whether the response is still in flight
@@ -1202,7 +1302,7 @@ impl RedDBRuntime {
                                             prefetched = Some(next);
                                         }
                                         Err(_) => {
-                                            self.persist_replication_health(
+                                            persist_health(
                                                 "ack_error",
                                                 "primary ack_replica_lsn request failed",
                                                 current_lsn,
@@ -1217,12 +1317,7 @@ impl RedDBRuntime {
                                 continue;
                             }
                         }
-                        self.persist_replication_health(
-                            "healthy",
-                            "",
-                            current_lsn,
-                            oldest_available_lsn,
-                        );
+                        health_writer.publish(current_lsn, oldest_available_lsn);
                     }
                     Err(_) => {
                         std::thread::sleep(std::time::Duration::from_millis(poll_ms.max(250)));
