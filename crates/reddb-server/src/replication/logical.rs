@@ -1761,7 +1761,7 @@ mod tests {
     #[test]
     fn replay_publication_error_discards_the_prepared_insert_for_retry() {
         let directory = tempfile::tempdir().expect("temporary replica directory");
-        let db = RedDB::with_options(crate::RedDBOptions::persistent(
+        let db = RedDB::open_with_options(&crate::RedDBOptions::persistent(
             directory.path().join("replica.rdb"),
         ))
         .expect("open native replica");
