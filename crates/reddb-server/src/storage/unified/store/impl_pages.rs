@@ -3010,7 +3010,14 @@ impl UnifiedStore {
         let wal_has_room = self.reader_wal_has_room();
         let may_defer = self.may_defer_for_reader(deferral);
         let due = may_defer && self.deferral_due();
-        let backing_wait = may_defer.then(|| super::checkpoint_delta::deferrable_backing_wait(due));
+        // Every wait for a reader below comes out of one budget, so that a
+        // checkpoint with many collections held stays within its caller's.
+        let reader_waits = may_defer.then(|| super::checkpoint_delta::ReaderWaits::new(due));
+        let backing_wait = || {
+            reader_waits
+                .as_ref()
+                .map(super::checkpoint_delta::ReaderWaits::next)
+        };
         let pending_vault = Arc::new(pending_vault_versions.clone());
         let excluded = Arc::new(excluded);
         for (name, manager) in collections.iter() {
@@ -3056,7 +3063,7 @@ impl UnifiedStore {
                 if hidden_graph_ids.is_empty()
                     && prepared.still_matches(self, manager, &excluded, &pending_vault_versions)
                 {
-                    if backing_wait.is_some() {
+                    if reader_waits.is_some() {
                         pending_installs.push((name.clone(), true));
                     }
                     collection_roots.push((name.clone(), prepared.tree.root_page_id()));
@@ -3084,7 +3091,7 @@ impl UnifiedStore {
                         tree,
                         previous,
                         &mut version,
-                        backing_wait,
+                        backing_wait(),
                     )?;
                     // A reader that left between the delta's wait and the
                     // question why it gave up leaves the delta possible now.
@@ -3100,7 +3107,7 @@ impl UnifiedStore {
                                     tree,
                                     previous,
                                     &mut version,
-                                    backing_wait,
+                                    backing_wait(),
                                 )?;
                             } else {
                                 super::checkpoint_delta::refuse(declined);
@@ -3143,7 +3150,8 @@ impl UnifiedStore {
                     // without the lock; a reader that arrives meanwhile is
                     // found when the lock is taken, before publication.
                     let copy_waits_for_reader = !by_reader
-                        && backing_wait.is_some_and(|wait| manager.reserve_backing(wait).is_none());
+                        && backing_wait()
+                            .is_some_and(|wait| manager.reserve_backing(wait).is_none());
                     if may_defer && (by_reader || copy_waits_for_reader) {
                         let reason = if copy_waits_for_reader {
                             "installing a copy would wait for a reader of the base"
@@ -3260,7 +3268,7 @@ impl UnifiedStore {
             let replaced = btree_indices
                 .get(name)
                 .is_some_and(|published| !Arc::ptr_eq(published, &btree));
-            if replaced && backing_wait.is_some() {
+            if replaced && reader_waits.is_some() {
                 pending_installs.push((name.clone(), false));
             }
             checkpoint_versions.insert(name.clone(), version);
@@ -3284,7 +3292,7 @@ impl UnifiedStore {
         // waits for, as without deferral. No base stays locked then: a reader
         // of that collection may be waiting for another base this loop
         // locked, and holding that one through the wait would be a cycle.
-        if let Some(wait) = backing_wait {
+        if reader_waits.is_some() {
             let mut install_blocking = false;
             for (name, staged) in std::mem::take(&mut pending_installs) {
                 let manager = collections
@@ -3295,6 +3303,7 @@ impl UnifiedStore {
                     // reader holds the collection then, or left for later.
                     continue;
                 }
+                let wait = backing_wait().unwrap_or_default();
                 if let Some(reservation) = manager.reserve_backing(wait) {
                     reservations.insert(name, reservation);
                     continue;
@@ -3526,7 +3535,7 @@ impl UnifiedStore {
                                 self.format_version(),
                                 read_max,
                             )
-                        } else if let Some(wait) = backing_wait.filter(|_| {
+                        } else if let Some(wait) = backing_wait().filter(|_| {
                             // A base may be left as it is when this checkpoint
                             // changed it in place (it already reads what was
                             // published), or when the collection has none yet

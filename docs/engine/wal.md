@@ -107,6 +107,12 @@ A checkpoint by write volume does it too only with
   whatever tables they deferred, the next ones wait for the readers first,
   then one second with writers held and new readers queued, before deferring
   again, with a warning.
+- Every wait for a reader with writers held comes out of one budget per
+  checkpoint (half a second, three seconds once due): once it is spent, a
+  table a reader still holds is deferred without waiting. With up to 20
+  seconds of waiting for scans before, a checkpoint asked for over HTTP
+  answers within the handler's 30 seconds however many tables readers hold,
+  unless copying or staging a table takes longer.
 - A table a checkpoint deferred is not the reason for a checkpoint by volume
   for 30 seconds (when those defer): a cursor left open would otherwise make
   every statement take one.

@@ -131,8 +131,10 @@ storage-apocalypse-page-cache:
 	cargo test --locked -p reddb-io-engine --lib storage::page_cache::tests -- --test-threads=1
 storage-apocalypse-portable:
 	cargo test --locked -p reddb-io-engine --test portable -- --test-threads=1
+# Skipped here: experimental_retaining_released_root_is_not_recoverable fails on
+# main as well (reddb#3152); it still runs in the unit lane of ci.yml.
 storage-apocalypse-commit:
-	cargo test --locked -p reddb-io-server --lib storage::unified::store::commit:: -- --test-threads=1 --nocapture --skip cold_delete_refill_and_overflow_resize_plateau_100_cycles
+	cargo test --locked -p reddb-io-server --lib storage::unified::store::commit:: -- --test-threads=1 --nocapture --skip cold_delete_refill_and_overflow_resize_plateau_100_cycles --skip experimental_retaining_released_root_is_not_recoverable
 # Alone: it overflows its stack and aborts the process (reddb#3147), which
 # would keep every other suite of the same binary from running.
 storage-apocalypse-cold-refill-plateau:

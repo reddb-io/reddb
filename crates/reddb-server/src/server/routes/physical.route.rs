@@ -521,11 +521,13 @@ fn physical_stats(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpR
 /// waiting (`RedDBRuntime::checkpoint_deferring_read_collections`). Without
 /// it, as an operator, a backup or a snapshot asks, every change is published.
 fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let body = match crate::server::request_body::parse_json_body_allow_empty(req.body) {
-        Ok(body) => body,
-        Err(response) => return Some(response),
-    };
-    let defer = match body.get("defer_read_collections") {
+    // A body that is not JSON carries no flag and is ignored, as before the
+    // flag existed: a scheduler that sent one keeps getting a checkpoint.
+    let body = crate::server::request_body::parse_json_body_allow_empty(req.body).ok();
+    let defer = match body
+        .as_ref()
+        .and_then(|body| body.get("defer_read_collections"))
+    {
         None => false,
         Some(value) => match value.as_bool() {
             Some(defer) => defer,
@@ -789,7 +791,8 @@ mod checkpoint_route_tests {
     }
 
     /// The body is optional; the flag must be a boolean; a scan held across
-    /// the flagged request leaves its table deferred and says so.
+    /// the flagged request leaves its table deferred and says so; a body that
+    /// is not JSON is ignored, as before the flag existed.
     #[test]
     fn the_checkpoint_route_defers_a_scanned_table_only_when_asked() {
         let directory = tempfile::tempdir().expect("temporary store");
@@ -797,7 +800,6 @@ mod checkpoint_route_tests {
         let manager = runtime.db().store().get_collection("busy").expect("busy");
         let server = RedDBServer::new(runtime);
 
-        assert_eq!(post(&server, "{not json").0, 400);
         let (status, body) = post(&server, r#"{"defer_read_collections": "yes"}"#);
         assert_eq!(status, 400, "{body}");
 
@@ -827,7 +829,10 @@ mod checkpoint_route_tests {
         scan.join().expect("scan thread");
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""deferral_available":true"#), "{body}");
-        assert!(body.contains(r#""deferred_collections":["busy"]"#), "{body}");
+        assert!(
+            body.contains(r#""deferred_collections":["busy"]"#),
+            "{body}"
+        );
 
         // Without the flag, and with an empty body, every change is published.
         let (status, body) = post(&server, "");
@@ -836,6 +841,14 @@ mod checkpoint_route_tests {
         let (status, body) = post(&server, r#"{"defer_read_collections": true}"#);
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""deferred_collections":[]"#), "{body}");
+
+        // A body that is not JSON: an ordinary checkpoint, as before.
+        for unparsable in ["{not json", "checkpoint please"] {
+            let (status, body) = post(&server, unparsable);
+            assert_eq!(status, 200, "{unparsable}: {body}");
+            assert!(body.contains("checkpoint completed"), "{body}");
+            assert!(!body.contains("deferred_collections"), "{body}");
+        }
     }
 
     /// A store whose data file is snapshotted after each checkpoint never
@@ -844,9 +857,7 @@ mod checkpoint_route_tests {
     fn the_checkpoint_route_says_when_deferral_is_not_available() {
         let directory = tempfile::tempdir().expect("temporary store");
         let mut options = RedDBOptions::persistent(directory.path().join("remote.rdb"))
-            .with_atomic_remote_backend(std::sync::Arc::new(
-                crate::storage::backend::LocalBackend,
-            ));
+            .with_atomic_remote_backend(std::sync::Arc::new(crate::storage::backend::LocalBackend));
         options.remote_key = Some(
             directory
                 .path()

@@ -227,6 +227,44 @@ pub struct CheckpointDeferralStats {
     pub retained_wal_bytes: u64,
 }
 
+/// What a deferring checkpoint waits in all, with the writers held, for the
+/// readers of the collections it writes. Each wait is cut to what is left of
+/// it; once it is spent, a collection a reader still holds is deferred
+/// without waiting. A checkpoint asked for over HTTP must answer within the
+/// handler's 30 s, after up to 20 s of waiting for scans before it holds the
+/// writers, however many collections readers hold.
+const DEFERRABLE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_millis(500);
+const DUE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The waits for readers left to one deferring checkpoint.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReaderWaits {
+    step: std::time::Duration,
+    until: std::time::Instant,
+}
+
+impl ReaderWaits {
+    pub(super) fn new(due: bool) -> Self {
+        let total = if due {
+            DUE_READER_WAIT_TOTAL
+        } else {
+            DEFERRABLE_READER_WAIT_TOTAL
+        };
+        Self {
+            step: deferrable_backing_wait(due),
+            until: std::time::Instant::now() + total,
+        }
+    }
+
+    /// The next wait: a step, or what is left of the total (zero: one try).
+    pub(super) fn next(&self) -> std::time::Duration {
+        self.step.min(
+            self.until
+                .saturating_duration_since(std::time::Instant::now()),
+        )
+    }
+}
+
 /// How long a delta in progress may wait for the readers of its base: `None`
 /// for as long as copying the collection would be worth (the engine's own
 /// bound), otherwise a lookup's time, or `DUE_READER_WAIT` once the WAL has
