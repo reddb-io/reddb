@@ -657,11 +657,13 @@ impl<'a> QueryRequestExecutor<'a> {
                 .remove(&connection);
         }
         let result = result?;
-        if !still_in_transaction
-            && matches!(
-                result.statement_type,
-                "insert" | "update" | "delete" | "commit"
-            )
+        let catalog_commit = result.statement_type == "create" && result.bookmark.is_some();
+        if catalog_commit
+            || (!still_in_transaction
+                && matches!(
+                    result.statement_type,
+                    "insert" | "update" | "delete" | "commit"
+                ))
         {
             let lsn = result
                 .bookmark
@@ -728,6 +730,7 @@ fn commit_statement_kind(sql: &str, prepared: Option<&QueryExpr>) -> RedDBResult
     };
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
+        || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::Kv)
         || super::statement_frame::statement_is_write(inner)
         // Extension dispatch may accept a statement absent from parse_multi.
         // Validate conservatively before such a statement can mutate data.

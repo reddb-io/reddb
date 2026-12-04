@@ -297,6 +297,7 @@ pub struct SegmentManager {
     /// Statement-scoped constraint admission. Reentrant because SQL upserts
     /// invoke the same typed mutation APIs while holding this collection gate.
     row_constraint_lock: Arc<parking_lot::ReentrantMutex<()>>,
+    row_update_gate: Arc<RwLock<()>>,
     /// Collection name
     collection: String,
     /// Configuration
@@ -373,6 +374,7 @@ impl SegmentManager {
     pub fn with_config(collection: impl Into<String>, config: ManagerConfig) -> Self {
         Self {
             row_constraint_lock: Arc::new(parking_lot::ReentrantMutex::new(())),
+            row_update_gate: Arc::new(RwLock::new(())),
             physical_root_cache: parking_lot::Mutex::new(None),
             backing: RwLock::new(None),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
@@ -404,6 +406,11 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn row_constraint_lock(&self) -> Arc<parking_lot::ReentrantMutex<()>> {
         Arc::clone(&self.row_constraint_lock)
+    }
+
+    #[doc(hidden)]
+    pub fn row_update_gate(&self) -> Arc<RwLock<()>> {
+        Arc::clone(&self.row_update_gate)
     }
 
     /// Get or create the shared column schema from first row's named fields.
@@ -984,22 +991,30 @@ impl SegmentManager {
 
         // Convert named HashMap → positional Vec (compact memory representation)
         // The schema (column order) is shared across all rows in the collection.
+        // A row with a field the schema does not name (a column added after the
+        // schema was fixed) stays named: its positional form would lose it.
         if let Some(first_row) = entities.first() {
             if let super::entity::EntityData::Row(ref row) = first_row.data {
                 if let Some(ref named) = row.named {
                     let schema = self.get_or_init_schema(named);
                     for entity in &mut entities {
                         if let super::entity::EntityData::Row(ref mut row) = entity.data {
-                            if let Some(named) = row.named.take() {
-                                let mut cols = Vec::with_capacity(schema.len());
-                                for col_name in schema.iter() {
-                                    cols.push(
-                                        named
-                                            .get(col_name)
-                                            .cloned()
-                                            .unwrap_or(reddb_types::Value::Null),
-                                    );
+                            let Some(named) = row.named.as_ref() else {
+                                continue;
+                            };
+                            let mut cols = Vec::with_capacity(schema.len());
+                            let mut named_in_schema = 0usize;
+                            for col_name in schema.iter() {
+                                match named.get(col_name) {
+                                    Some(value) => {
+                                        named_in_schema += 1;
+                                        cols.push(value.clone());
+                                    }
+                                    None => cols.push(reddb_types::Value::Null),
                                 }
+                            }
+                            if named_in_schema == named.len() {
+                                row.named = None;
                                 row.columns = cols;
                                 row.schema = Some(Arc::clone(&schema));
                             }

@@ -68,6 +68,9 @@ pub(crate) mod unified;
 // Per-collection disk usage accounting for runtime catalog views.
 pub(crate) mod disk_accountant;
 
+// "Must exist" guard for `create_if_missing = false` opens.
+pub mod existing_store;
+
 // Pure tiered storage layout derivation.
 pub mod layout;
 

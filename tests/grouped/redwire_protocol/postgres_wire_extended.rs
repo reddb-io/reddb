@@ -482,6 +482,14 @@ async fn postgres_extended_ask_binds_question_and_returns_canonical_row() {
 
     write_frontend_frame(
         &mut stream,
+        b'Q',
+        b"SET CONFIG ai.ask.planner = false\0".to_vec(),
+    )
+    .await;
+    read_until_ready(&mut stream).await;
+
+    write_frontend_frame(
+        &mut stream,
         b'P',
         parse_body(
             "ask_stmt",

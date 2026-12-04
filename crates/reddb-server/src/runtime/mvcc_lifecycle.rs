@@ -560,6 +560,26 @@ impl RedDBRuntime {
         }
     }
 
+    /// The caller holds the publication fence. Keep individual WAL actions
+    /// bounded while appending the complete set before CDC or row visibility.
+    pub(super) fn persist_delete_postimages(
+        &self,
+        collection: &str,
+        entities: &[UnifiedEntity],
+    ) -> RedDBResult<()> {
+        let store = self.db().store();
+        let size = super::impl_dml::UPDATE_APPLY_CHUNK_SIZE;
+        let capture = (entities.len() > size && !UnifiedStore::deferred_store_wal_capture_active())
+            .then(|| DmlWalCapture::begin(self, false));
+        for chunk in entities.chunks(size) {
+            store.persist_entities_to_pager_wal_only(collection, chunk)?;
+        }
+        if let Some(capture) = capture {
+            store.append_deferred_store_wal_actions(capture.finish().actions)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_deferred_store_wal_for_dml<T>(
         &self,
         capture_autocommit_events: bool,
@@ -725,19 +745,29 @@ impl RedDBRuntime {
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> bool {
-        xid != 0
-            && !own_xids.contains(&xid)
-            && !self
-                .inner
-                .transaction_state
-                .snapshot_manager()
-                .is_aborted(xid)
-            && !self
-                .inner
-                .transaction_state
-                .snapshot_manager()
-                .is_active(xid)
+        !own_xids.contains(&xid)
             && (xid > snapshot.xid || snapshot.in_progress.contains(&xid))
+            && self.xid_is_committed(xid)
+    }
+
+    pub(crate) fn xid_is_committed(&self, xid: u64) -> bool {
+        if xid == 0 {
+            return false;
+        }
+        let snapshots = self.snapshot_manager();
+        !snapshots.is_active(xid) && !snapshots.is_aborted(xid)
+    }
+
+    pub(crate) fn check_autocommit_predecessor(
+        &self,
+        collection: &str,
+        logical_id: crate::storage::EntityId,
+        xmax: u64,
+    ) -> RedDBResult<()> {
+        if xmax != 0 && !self.snapshot_manager().is_aborted(xmax) {
+            return Err(Self::conflict_error(collection, logical_id, xmax));
+        }
+        Ok(())
     }
 
     pub(super) fn conflict_error(

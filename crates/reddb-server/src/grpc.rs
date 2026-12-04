@@ -115,6 +115,12 @@ impl GrpcTlsOptions {
     pub fn to_tonic_config(
         &self,
     ) -> Result<tonic::transport::ServerTlsConfig, Box<dyn std::error::Error>> {
+        // With both providers linked, tonic cannot infer a default for a
+        // gRPC-only process. Keep its existing ring default unless an embedder
+        // already installed a provider.
+        #[cfg(feature = "http-tls-pq")]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
         let identity = tonic::transport::Identity::from_pem(&self.cert_pem, &self.key_pem);
         let mut cfg = tonic::transport::ServerTlsConfig::new().identity(identity);
         if let Some(ca_pem) = &self.client_ca_pem {
@@ -493,9 +499,20 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    grpc_spawn_blocking_admitted(runtime, &runtime.execution_admission(), f).await
+}
+
+async fn grpc_spawn_blocking_admitted<F, R>(
+    runtime: &RedDBRuntime,
+    admission: &crate::transport::execution_admission::ExecutionAdmission,
+    f: F,
+) -> Result<R, Status>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
     use crate::transport::execution_admission::ExecutionAdmissionError;
 
-    let admission = runtime.execution_admission();
     let permit =
         match tokio::time::timeout(runtime.execution_queue_timeout(), admission.acquire()).await {
             Ok(Ok(permit)) => permit,

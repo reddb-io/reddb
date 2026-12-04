@@ -143,6 +143,18 @@ pub trait RemoteBackend: Send + Sync {
 /// caller that needs CAS will fail at compile time rather than at the
 /// first contended write.
 pub trait AtomicRemoteBackend: RemoteBackend {
+    /// Read a small control record. Backends may replace the destination
+    /// during download, so open the finished path after a successful transfer.
+    fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
+        let io_error = |e: std::io::Error| BackendError::Transport(e.to_string());
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let path = tmp.path().join("record");
+        if !self.download(key, &path)? {
+            return Ok(None);
+        }
+        std::fs::read(path).map(Some).map_err(io_error)
+    }
+
     /// Return the current opaque version token for an object.
     /// `Ok(None)` means the object does not exist.
     fn object_version(
@@ -159,6 +171,14 @@ pub trait AtomicRemoteBackend: RemoteBackend {
         remote_key: &str,
         condition: ConditionalPut,
     ) -> Result<BackendObjectVersion, BackendError>;
+
+    /// Upload an immutable object that must not already exist. Backends
+    /// may skip fetching the new version token. `PreconditionFailed` when
+    /// the key is taken.
+    fn upload_if_absent(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
+        self.upload_conditional(local_path, remote_key, ConditionalPut::IfAbsent)
+            .map(|_| ())
+    }
 
     /// Delete a remote object only if the backend-side condition
     /// still holds. `BackendError::PreconditionFailed` on contention.

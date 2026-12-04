@@ -277,8 +277,9 @@ function normalizeResult(value) {
 }
 
 function embeddedArgs(parsed) {
+  if (parsed.path === 'tmp://') return ['rpc', '--stdio', '--temporary']
   if (parsed.path) return ['rpc', '--stdio', '--path', parsed.path]
-  return ['rpc', '--stdio']
+  return ['rpc', '--stdio', '--memory']
 }
 
 /**
@@ -488,6 +489,7 @@ export class RedDB {
       return new KvClient(client, collection)
     }, {
       put: defaultKv.put.bind(defaultKv),
+      incr: defaultKv.incr.bind(defaultKv),
       invalidateTags: defaultKv.invalidateTags.bind(defaultKv),
       watch: defaultKv.watch.bind(defaultKv),
       watchPrefix: defaultKv.watchPrefix.bind(defaultKv),

@@ -24,6 +24,8 @@ import { connect, RedDBError } from '../src/index.js'
 const EMBEDDED_URIS = [
   'memory://',
   'memory:',
+  'tmp://',
+  'tmp:',
   'file:///tmp/foo.rdb',
   'file:///abs/path/data.rdb',
   'red:///',

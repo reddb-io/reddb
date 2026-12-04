@@ -203,6 +203,10 @@ pub struct ExprSubquery {
     pub query: Box<QueryExpr>,
 }
 
+/// Internal expression name for SQL EXISTS. Its first argument is the
+/// subquery; the aggregate planner can attach values from the outer group.
+pub const EXISTS_EXPR: &str = "__SQL_EXISTS";
+
 impl PartialEq for ExprSubquery {
     fn eq(&self, other: &Self) -> bool {
         format!("{:?}", self.query) == format!("{:?}", other.query)

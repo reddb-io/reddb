@@ -30,20 +30,21 @@ use reddb_types::Value;
 /// Drop expired rows from `records` in-place based on the
 /// collection contract's retention policy.
 pub(crate) fn apply(records: &mut Vec<UnifiedRecord>, contract: Option<&CollectionContract>) {
-    let Some(contract) = contract else {
-        return;
-    };
-    let Some(retention_ms) = contract.retention_duration_ms else {
-        return;
-    };
-    let Some(ts_column) = resolve_timestamp_column(contract) else {
-        return;
-    };
+    if let Some(retained) = retained_rows(contract) {
+        records.retain(retained);
+    }
+}
 
+pub(super) fn retained_rows(
+    contract: Option<&CollectionContract>,
+) -> Option<impl Fn(&UnifiedRecord) -> bool> {
+    let contract = contract?;
+    let retention_ms = contract.retention_duration_ms?;
+    let ts_column = resolve_timestamp_column(contract)?;
     let now_ms = current_unix_ms();
     let cutoff = now_ms.saturating_sub(retention_ms as u128);
 
-    records.retain(|record| {
+    Some(move |record: &UnifiedRecord| {
         // Records that don't carry the timestamp column (e.g.
         // because the SELECT projection elided it) are left in
         // place — slice 1 is intentionally permissive here.
@@ -53,7 +54,7 @@ pub(crate) fn apply(records: &mut Vec<UnifiedRecord>, contract: Option<&Collecti
                 .unwrap_or(true),
             None => true,
         }
-    });
+    })
 }
 
 /// Resolve which column carries the row's timestamp for retention.

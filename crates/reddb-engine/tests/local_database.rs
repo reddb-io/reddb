@@ -280,6 +280,38 @@ fn rejected_batches_are_atomic_and_abort_explicit_transactions() {
 }
 
 #[test]
+fn insert_checks_composite_keys_against_committed_and_staged_rows() {
+    let mut database = create();
+    run(
+        &mut database,
+        "CREATE TABLE pairs (id INT PRIMARY KEY, region TEXT, label TEXT, CONSTRAINT pair_key UNIQUE (region, label))",
+    );
+    run(
+        &mut database,
+        "INSERT INTO pairs VALUES (1, 'north', 'a'), (2, NULL, 'a'), (3, NULL, 'a')",
+    );
+    for sql in [
+        "INSERT INTO pairs VALUES (4, 'south', 'a'), (5, 'north', 'a')",
+        "INSERT INTO pairs VALUES (4, 'south', 'a'), (5, 'south', 'a')",
+    ] {
+        let error = database.query(sql, 2000).expect_err("reject duplicate key");
+        assert!(error.to_string().contains("pair_key"), "{error}");
+    }
+    run(&mut database, "BEGIN");
+    run(&mut database, "INSERT INTO pairs VALUES (4, 'south', 'a')");
+    let error = database
+        .query("INSERT INTO pairs VALUES (5, 'south', 'a')", 2000)
+        .expect_err("reject a key already staged in the transaction");
+    assert!(error.to_string().contains("pair_key"), "{error}");
+    run(&mut database, "ROLLBACK");
+    let mut database = LocalDatabase::open(database.into_inner(), "sql.rdb").expect("reopen");
+    assert_eq!(
+        rows(&mut database, "SELECT id FROM pairs ORDER BY id"),
+        [1, 2, 3].map(|id| vec![Value::Integer(id)])
+    );
+}
+
+#[test]
 fn native_constraints_defaults_and_generated_fields_are_shared() {
     let mut database = create();
     run(&mut database, "CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER DEFAULT = 3 CHECK (qty > 0), doubled INTEGER GENERATED ALWAYS AS (qty * 2) STORED)");

@@ -148,7 +148,9 @@ The client follows the SDK Helper Spec for the shared JS/TS surface:
   creates the document collection when needed; patch currently accepts top-level
   fields.
 - `db.kv(collection?)` preserves exact keys, including namespaced keys such as
-  `characters:hansel`, and exposes `put/get/exists/delete/list`.
+  `characters:hansel`, and exposes `put/get/incr/exists/delete/list`.
+  Use `await db.kv('limits').incr(key, { expireMs: 120_000 })` to increment a
+  counter atomically and receive its new value.
 - `db.queue` exposes `push/pop/peek/len/purge/readWait/readWaitEntries`.
   On RedWire, a single-message `readWait` uses the native async queue-wait
   frame, so an idle consumer does not occupy an engine execution worker.
@@ -177,11 +179,11 @@ JavaScript.
 
 ## Rejected URI schemes
 
-`memory://`, `memory:`, `file:///abs/path`, `red://`, `red:///path`,
+`memory://`, `memory:`, `tmp://`, `tmp:`, `file:///abs/path`, `red://`, `red:///path`,
 `red://:memory`, `red://:memory:` — all throw `EmbeddedNotSupported`
 with the same wording as the underlying `red_client` binary:
 
-> embedded schemes (memory:// / file://) are not supported. Use the
+> embedded schemes (memory:// / tmp:// / file://) are not supported. Use the
 > full `red` binary for in-memory or file-backed engines.
 
 ## Authentication

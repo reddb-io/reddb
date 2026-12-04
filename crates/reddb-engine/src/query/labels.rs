@@ -44,6 +44,9 @@ fn projection_operator_symbol(name: &str) -> Option<&'static str> {
 /// Render one argument of an unaliased function/operator projection back to
 /// its source-text label.
 fn projection_arg_label(projection: &Projection) -> String {
+    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection) {
+        return reddb_rql::sql_lowering::render_expr_label(input);
+    }
     match projection {
         Projection::Column(column) => match column.strip_prefix("LIT:") {
             // Numbers / bool / null render bare; string literals are re-quoted
@@ -74,7 +77,21 @@ fn projection_arg_label(projection: &Projection) -> String {
 /// projection: operators render infix (`id * 2`), other functions render as
 /// calls (`UPPER(name)`, `COALESCE(name, 'fb')`).
 fn render_projection_label(name: &str, args: &[Projection]) -> String {
-    if let Some(symbol) = projection_operator_symbol(name) {
+    if let Some((inputs, predicate)) = reddb_rql::sql_lowering::aggregate_filter_projection(args) {
+        let invocation = render_projection_label(name, inputs);
+        return format!(
+            "{invocation} FILTER (WHERE {})",
+            reddb_rql::sql_lowering::render_expr_label(predicate)
+        );
+    }
+    if name == "SUM_DISTINCT" {
+        let input = args
+            .iter()
+            .map(projection_arg_label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("SUM(DISTINCT {input})")
+    } else if let Some(symbol) = projection_operator_symbol(name) {
         args.iter()
             .map(projection_arg_label)
             .collect::<Vec<_>>()

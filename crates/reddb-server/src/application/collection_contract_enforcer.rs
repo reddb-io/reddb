@@ -352,10 +352,41 @@ fn current_unix_ms_u64() -> u64 {
 /// Hold across validation and installation, not for the transaction lifetime.
 /// Unconstrained collections do not acquire this gate. Pending rows themselves
 /// reserve keys until their creator/deleter's outcome is known.
+pub(crate) struct RowConstraintLock {
+    serial: std::sync::Arc<parking_lot::ReentrantMutex<()>>,
+    updates: std::sync::Arc<parking_lot::RwLock<()>>,
+}
+
+pub(crate) struct RowConstraintGuard<'a> {
+    _updates: Option<parking_lot::RwLockWriteGuard<'a, ()>>,
+    _serial: parking_lot::ReentrantMutexGuard<'a, ()>,
+}
+
+impl RowConstraintLock {
+    pub(crate) fn lock(&self) -> RowConstraintGuard<'_> {
+        // The outer constraint holder already fences concurrent point
+        // updates. INSERT ... ON CONFLICT can enter this lock recursively.
+        let outer = !self.serial.is_owned_by_current_thread();
+        let serial = self.serial.lock();
+        RowConstraintGuard {
+            _updates: outer.then(|| self.updates.write()),
+            _serial: serial,
+        }
+    }
+
+    pub(crate) fn lock_for_point_update(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+        (!self.serial.is_owned_by_current_thread()).then(|| self.updates.read())
+    }
+
+    pub(crate) fn protects(&self, gate: &std::sync::Arc<parking_lot::RwLock<()>>) -> bool {
+        std::sync::Arc::ptr_eq(&self.updates, gate)
+    }
+}
+
 pub(crate) fn row_constraint_lock(
     runtime: &crate::RedDBRuntime,
     collection: &str,
-) -> Option<std::sync::Arc<parking_lot::ReentrantMutex<()>>> {
+) -> Option<RowConstraintLock> {
     let db = runtime.db();
     let constrained = db
         .collection_contract_arc(collection)
@@ -370,7 +401,10 @@ pub(crate) fn row_constraint_lock(
     }
     db.store()
         .get_collection(collection)
-        .map(|manager| manager.row_constraint_lock())
+        .map(|manager| RowConstraintLock {
+            serial: manager.row_constraint_lock(),
+            updates: manager.row_update_gate(),
+        })
 }
 
 fn enforce_row_uniqueness(

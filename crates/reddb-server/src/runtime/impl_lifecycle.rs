@@ -129,8 +129,14 @@ pub(crate) fn table_row_index_fields(
 }
 
 impl RedDBRuntime {
+    /// Open a process-local database without a data or WAL file.
+    pub fn memory_only() -> RedDBResult<Self> {
+        Self::with_options(RedDBOptions::memory_only())
+    }
+
+    /// Legacy constructor for a database backed by a temporary file.
     pub fn in_memory() -> RedDBResult<Self> {
-        Self::with_options(RedDBOptions::in_memory())
+        Self::with_options(RedDBOptions::temporary())
     }
 
     pub fn flush(&self) -> RedDBResult<()> {
@@ -141,8 +147,9 @@ impl RedDBRuntime {
             .db
             .flush_local_only()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        let retired_btrees = btree_checkpoint.publish();
-        self.index_store_ref().hash.clear_paged_retired();
+        let deferred = store.checkpoint_deferred_rows();
+        let retired_btrees = btree_checkpoint.publish(&deferred);
+        self.index_store_ref().hash.clear_paged_retired(&deferred);
         drop(publication);
         drop(retired_btrees);
         if let Err(err) = self.assert_remote_write_allowed("flush") {
@@ -401,6 +408,7 @@ impl RedDBRuntime {
                     None,
                     db.store().result_cache_epoch().unwrap_or(0),
                 )),
+                ask_threads: Default::default(),
                 ask_answer_cache_entries: parking_lot::RwLock::new((
                     HashSet::new(),
                     std::collections::VecDeque::new(),
@@ -452,6 +460,7 @@ impl RedDBRuntime {
                 }),
                 rls_policies: parking_lot::RwLock::new(HashMap::new()),
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
+                rls_requires_policy: parking_lot::RwLock::new(HashSet::new()),
                 foreign_tables: Arc::new(crate::storage::fdw::ForeignTableRegistry::with_builtins()),
                 pending_tombstones: parking_lot::RwLock::new(HashMap::new()),
                 pending_versioned_updates: parking_lot::RwLock::new(HashMap::new()),
@@ -476,8 +485,10 @@ impl RedDBRuntime {
                 lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
-                audit_log: {
-                    // Default audit-log path for the in-memory case
+                audit_log: if !options.mode.is_persistent() {
+                    Arc::new(crate::runtime::audit_log::AuditLogger::stderr())
+                } else {
+                    // Default audit-log path for the temporary case
                     // sits in the system temp dir; persistent runs
                     // place it next to the resolved data file.
                     //
@@ -547,6 +558,7 @@ impl RedDBRuntime {
                     options.query_audit.clone(),
                 )),
                 lease_lifecycle: std::sync::OnceLock::new(),
+                serverless_wal_archive: std::sync::OnceLock::new(),
                 routing_primary_endpoints: parking_lot::RwLock::new(Default::default()),
                 replica_apply_metrics: std::sync::Arc::new(
                     crate::replication::logical::ReplicaApplyMetrics::default(),
@@ -596,7 +608,7 @@ impl RedDBRuntime {
                         .and_then(|s| s.parse::<u8>().ok())
                         .unwrap_or(100);
                     let (_, slow_dest) = crate::api::tier_wiring::current_log_destinations();
-                    let slow_dest = if options.read_only {
+                    let slow_dest = if options.read_only || !options.mode.is_persistent() {
                         crate::storage::layout::LogDestination::Stderr
                     } else {
                         slow_dest
@@ -763,7 +775,7 @@ impl RedDBRuntime {
         // Phase 2.5.4: replay `tenant_tables.{table}.column` markers so
         // tables declared via `TENANT BY (col)` survive restart. Each
         // entry re-registers the auto-policy and flips RLS on again.
-        runtime.rehydrate_tenant_tables();
+        runtime.rehydrate_tenant_tables()?;
         // Issue #593 slice 9a — replay persisted materialized-view
         // descriptors so `CREATE MATERIALIZED VIEW v AS …` survives a
         // restart. Runs after the system-keyed collections bootstrap
@@ -777,6 +789,16 @@ impl RedDBRuntime {
             }
         }
         runtime.recover_transactional_replication()?;
+        if matches!(
+            options.replication.role,
+            crate::replication::ReplicationRole::Replica { .. }
+        ) {
+            let replica_id = runtime.replication_replica_id();
+            if !replica_id.is_empty() {
+                // Check the recovered cursor's backing files before the replica can serve or ACK.
+                runtime.validate_replica_relay_history(&replica_id)?;
+            }
+        }
 
         // Save system info to red.config on boot
         {
@@ -1354,16 +1376,13 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
         let snapshot_manager = self.inner.transaction_state.snapshot_manager();
         let base_high_water_mark = store.startup_xid_high_water_mark();
-        if let Some(high_water_mark) = base_high_water_mark {
-            snapshot_manager.observe_committed_xid(high_water_mark);
-        }
+        let mut high_water_mark = base_high_water_mark.unwrap_or(0);
         for collection in store.list_collections() {
             let Some(manager) = store.get_collection(&collection) else {
                 continue;
             };
             let observe = |entity: &crate::storage::UnifiedEntity| {
-                snapshot_manager.observe_committed_xid(entity.xmin);
-                snapshot_manager.observe_committed_xid(entity.xmax);
+                high_water_mark = high_water_mark.max(entity.xmin).max(entity.xmax);
                 true
             };
             if base_high_water_mark.is_some() {
@@ -1376,6 +1395,8 @@ impl RedDBRuntime {
                 manager.try_for_each_entity(usize::MAX, observe)?;
             }
         }
+        // At boot only the maximum advances the allocator and retires reserved slots.
+        snapshot_manager.observe_committed_xid(high_water_mark);
         if base_high_water_mark.is_none() {
             store.remember_startup_xid_high_water_mark(
                 snapshot_manager.peek_next_xid().saturating_sub(1),
@@ -1549,7 +1570,18 @@ impl RedDBRuntime {
     /// after the vault has been bootstrapped, so that `Value::Secret`
     /// auto-encrypt/decrypt can reach the vault AES key.
     pub fn set_auth_store(&self, store: Arc<crate::auth::store::AuthStore>) {
+        *store.credential_registry.write() = self.persistent_credential_registry();
         *self.inner.auth_store.write() = Some(store);
+    }
+
+    fn persistent_credential_registry(
+        &self,
+    ) -> Option<Arc<crate::auth::credential_registry::CredentialRegistry>> {
+        crate::auth::credential_registry::CredentialRegistry::persistent(
+            self.inner.db.options(),
+            self.inner.db.path(),
+        )
+        .map(Arc::new)
     }
 
     /// Snapshot the current AuthStore (if any). Used by the wire listener
@@ -1581,6 +1613,11 @@ impl RedDBRuntime {
         &self,
         authority: Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>,
     ) {
+        if let (Some(authority), Some(registry)) =
+            (&authority, self.persistent_credential_registry())
+        {
+            authority.set_registry(registry);
+        }
         *self.inner.browser_token_authority.write() = authority;
     }
 
@@ -1746,13 +1783,16 @@ mod cache_boot_tests {
                 .expect("expired L2 payload");
         }
         runtime.checkpoint().expect("initial L2 checkpoint");
-        let initial_pages = runtime
-            .db()
-            .store()
-            .pager()
-            .expect("pager")
-            .page_count()
-            .expect("initial page count");
+        let (initial_pages, initial_in_use) = {
+            let db = runtime.db();
+            let store = db.store();
+            let pager = store.pager().expect("pager");
+            let pages = pager.page_count().expect("initial page count");
+            (
+                pages,
+                pages - pager.free_page_count().expect("initial free pages"),
+            )
+        };
         drop(runtime);
 
         let mut runtime = RedDBRuntime::with_options(options).expect("reopened runtime");
@@ -1789,6 +1829,7 @@ mod cache_boot_tests {
             runtime.checkpoint().expect("publish reusable L2 pages");
         }
         let free_before_reuse = pager.free_page_count().expect("free pages");
+        let pages_before_reuse = pager.page_count().expect("page count before reuse");
 
         for id in 0..8 {
             runtime
@@ -1806,9 +1847,18 @@ mod cache_boot_tests {
         }
         runtime.checkpoint().expect("replacement L2 checkpoint");
         let pages_after_reuse = pager.page_count().expect("page count after reuse");
+        let in_use_after_reuse =
+            pages_after_reuse - pager.free_page_count().expect("free pages after reuse");
+        // Pages a checkpoint retires are free from the next publication, so
+        // the file may grow by one checkpoint's rewrite after the sweep. The
+        // replacement payloads must fit in the pages the reclaim returned,
+        // and no reclaimed page may stay in use.
         assert!(
-            pages_after_reuse <= initial_pages.saturating_add(16),
-            "expired L2 pages were not reused: initial={initial_pages}, free_before={free_before_reuse}, after={pages_after_reuse}"
+            pages_after_reuse <= pages_before_reuse.saturating_add(16)
+                && in_use_after_reuse <= initial_in_use.saturating_add(16),
+            "expired L2 pages were not reused: initial={initial_pages} (in use {initial_in_use}), \
+             before reuse={pages_before_reuse} (free {free_before_reuse}), \
+             after={pages_after_reuse} (in use {in_use_after_reuse})"
         );
     }
 

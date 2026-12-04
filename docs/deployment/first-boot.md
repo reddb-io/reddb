@@ -25,8 +25,9 @@ default is `simple`. The `production` and `cloud` presets auto-enable `--auth`,
 
 `--bootstrap-preset production` creates the first platform admin, installs an
 allow-all policy, attaches it to that admin, and persists the bootstrap-complete
-marker. When vault-backed, the preset prints the newly issued certificate to
-stderr; save it and update the runtime secret before any restart.
+marker. When bootstrapping a vault that needs a new certificate, set
+`--bootstrap-cert-out` and import the resulting file into your secret store
+before any restart.
 
 ## Single-Process Bootstrap Then Serve
 
@@ -53,8 +54,9 @@ red server \
 On a fresh `--path`, `red server` creates the paged vault in place, applies the
 bootstrap intent, writes `system.bootstrap.completed`, opens listeners, and
 keeps serving. `--bootstrap-cert-out` writes the minted 64-hex unseal
-certificate to a file as well as emitting it on stderr. Before the next restart,
-copy that file into your secret store and mount it back with:
+certificate into a new file with mode `0600` on Unix. Use an output directory
+restricted to the service account. Before the next restart, import that file
+into your secret store and mount the secret as `REDDB_CERTIFICATE_FILE`.
 
 ```bash
 REDDB_CERTIFICATE_FILE=/run/secrets/reddb_certificate

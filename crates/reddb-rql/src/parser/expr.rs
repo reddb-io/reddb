@@ -28,6 +28,7 @@
 //!  10   OR
 //!  20   AND
 //!  25   NOT                      (prefix)
+//!  28   IS [NOT] DISTINCT FROM
 //!  30   = <> < <= > >=           (comparison)
 //!  32   IS NULL / IS NOT NULL    (postfix)
 //!  33   BETWEEN … AND …          (postfix)
@@ -183,7 +184,45 @@ impl<'a> Parser<'a> {
         let max_infix_chain = self.depth.max_depth.saturating_mul(8).max(1);
         let mut infix_chain = 0usize;
         loop {
-            let Some((op, prec)) = self.peek_binop() else {
+            // PostgreSQL casts bind tighter than unary operators. Regex uses
+            // the same generic operator precedence as concatenation.
+            let regex_precedence = BinOp::Concat.precedence();
+            let is_cast = self.check(&Token::DoubleColon);
+            let is_regex = min_prec <= regex_precedence && self.check(&Token::Tilde);
+            if is_cast || is_regex {
+                infix_chain += 1;
+                if infix_chain > max_infix_chain {
+                    return Err(ParseError::token_limit(
+                        "max_tokens",
+                        self.max_tokens,
+                        self.position(),
+                    ));
+                }
+                let start = self.span_start_of(&left);
+                self.advance()?;
+                left = if is_cast {
+                    let target = self.parse_cast_target()?;
+                    Expr::Cast {
+                        inner: Box::new(left),
+                        target,
+                        span: Span::new(start, self.position()),
+                    }
+                } else {
+                    let right = self.parse_expr_prec(regex_precedence + 1)?;
+                    let end = self.span_end_of(&right);
+                    Expr::FunctionCall {
+                        name: "REGEXP_LIKE".into(),
+                        args: vec![left, right],
+                        span: Span::new(start, end),
+                    }
+                };
+                continue;
+            }
+            let operator = self
+                .peek_distinctness_comparison()?
+                .map(|op| (op, op.precedence()))
+                .or_else(|| self.peek_binop());
+            let Some((op, prec)) = operator else {
                 // Not a standard infix op — check for postfix forms.
                 if min_prec <= 32 {
                     let (node, consumed_postfix) = self.try_parse_postfix(left)?;
@@ -213,6 +252,10 @@ impl<'a> Parser<'a> {
                     self.max_tokens,
                     self.position(),
                 ));
+            }
+            if op.is_distinctness_comparison() {
+                left = self.parse_is_predicate(left)?;
+                continue;
             }
             self.advance()?; // consume the operator token
             let start_span = self.span_start_of(&left);
@@ -267,6 +310,26 @@ impl<'a> Parser<'a> {
     /// parenthesised subexpression, CAST, CASE, or function call.
     fn parse_expr_factor(&mut self) -> Result<Expr, ParseError> {
         let start = self.position();
+
+        if self.allow_having_exists && self.consume(&Token::Exists)? {
+            self.expect(Token::LParen)?;
+            self.allow_having_exists = false;
+            let query = self.parse_select_query();
+            self.allow_having_exists = true;
+            let query = query?;
+            self.expect(Token::RParen)?;
+            let span = Span::new(start, self.position());
+            return Ok(Expr::FunctionCall {
+                name: crate::ast::EXISTS_EXPR.into(),
+                args: vec![Expr::Subquery {
+                    query: ExprSubquery {
+                        query: Box::new(query),
+                    },
+                    span,
+                }],
+                span,
+            });
+        }
 
         // Parenthesised subexpression: `( expr )`
         if self.consume(&Token::LParen)? {
@@ -554,7 +617,55 @@ impl<'a> Parser<'a> {
         start: crate::lexer::Position,
         function_name: String,
     ) -> Result<Expr, ParseError> {
-        let call = self.parse_function_call_expr_with_name_inner(start, function_name)?;
+        if function_name.eq_ignore_ascii_case(crate::sql_lowering::AGGREGATE_FILTER) {
+            return Err(ParseError::new("invalid SQL function name", start));
+        }
+        let mut call = self.parse_function_call_expr_with_name_inner(start, function_name)?;
+        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FILTER")) {
+            let Expr::FunctionCall { name, args, span } = &mut call else {
+                return Err(ParseError::new(
+                    "FILTER requires an aggregate function",
+                    self.position(),
+                ));
+            };
+            if !super::table::is_aggregate_function(&name.to_ascii_uppercase()) {
+                return Err(ParseError::new(
+                    "FILTER requires an aggregate function",
+                    self.position(),
+                ));
+            }
+            let filter_start = self.position();
+            self.advance()?;
+            self.expect(Token::LParen)?;
+            self.expect(Token::Where)?;
+            let predicate = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            if super::table::contains_nested_aggregate(&predicate) {
+                return Err(ParseError::new(
+                    "aggregate functions are not allowed in FILTER",
+                    filter_start,
+                ));
+            }
+            if matches!(&predicate, Expr::Literal { value, .. } if !matches!(value, Value::Boolean(_) | Value::Null | Value::Secret(_)))
+            {
+                return Err(ParseError::new(
+                    "FILTER requires a boolean expression",
+                    filter_start,
+                ));
+            }
+            if self.check(&Token::Over) {
+                return Err(ParseError::new(
+                    "FILTER on window functions is not supported",
+                    self.position(),
+                ));
+            }
+            *span = Span::new(start, self.position());
+            args.push(Expr::FunctionCall {
+                name: crate::sql_lowering::AGGREGATE_FILTER.into(),
+                args: vec![predicate],
+                span: Span::new(filter_start, self.position()),
+            });
+        }
         // Issue #589 slice 7a: `fn(args) OVER (...)` lifts a plain
         // FunctionCall into a WindowFunctionCall carrying the OVER
         // clause. CAST and other shapes that don't return a
@@ -576,18 +687,9 @@ impl<'a> Parser<'a> {
         if function_name.eq_ignore_ascii_case("CAST") {
             let inner = self.parse_expr_prec(0)?;
             self.expect(Token::As)?;
-            let type_name = self.expect_ident_or_keyword()?;
+            let target = self.parse_cast_target()?;
             self.expect(Token::RParen)?;
             let end = self.position();
-            let Some(target) = DataType::from_sql_name(&type_name) else {
-                return Err(ParseError::new(
-                    // F-05: `type_name` is caller-controlled identifier text.
-                    // Render via `{:?}` so embedded CR/LF/NUL/quotes are
-                    // escaped before reaching downstream serialization sinks.
-                    format!("unknown type name {type_name:?} in CAST"),
-                    self.position(),
-                ));
-            };
             return Ok(Expr::Cast {
                 inner: Box::new(inner),
                 target,
@@ -663,33 +765,32 @@ impl<'a> Parser<'a> {
             });
         }
 
-        if function_name.eq_ignore_ascii_case("COUNT") {
-            if self.consume(&Token::Distinct)? {
-                let arg = self.parse_expr_prec(0)?;
-                self.expect(Token::RParen)?;
-                let end = self.position();
-                return Ok(Expr::FunctionCall {
-                    name: "COUNT_DISTINCT".to_string(),
-                    args: vec![arg],
-                    span: Span::new(start, end),
-                });
-            }
+        if matches!(function_name.to_ascii_uppercase().as_str(), "COUNT" | "SUM")
+            && self.consume(&Token::Distinct)?
+        {
+            let arg = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: format!("{}_DISTINCT", function_name.to_ascii_uppercase()),
+                args: vec![arg],
+                span: Span::new(start, self.position()),
+            });
+        }
 
-            if self.consume(&Token::Star)? {
-                self.expect(Token::RParen)?;
-                let end = self.position();
-                return Ok(Expr::FunctionCall {
-                    name: function_name,
-                    args: vec![Expr::Column {
-                        field: FieldRef::TableColumn {
-                            table: String::new(),
-                            column: "*".to_string(),
-                        },
-                        span: Span::synthetic(),
-                    }],
-                    span: Span::new(start, end),
-                });
-            }
+        if function_name.eq_ignore_ascii_case("COUNT") && self.consume(&Token::Star)? {
+            self.expect(Token::RParen)?;
+            let end = self.position();
+            return Ok(Expr::FunctionCall {
+                name: function_name,
+                args: vec![Expr::Column {
+                    field: FieldRef::TableColumn {
+                        table: String::new(),
+                        column: "*".to_string(),
+                    },
+                    span: Span::synthetic(),
+                }],
+                span: Span::new(start, end),
+            });
         }
 
         // CONFIG()/KV() take bare dotted config paths as arguments
@@ -737,6 +838,17 @@ impl<'a> Parser<'a> {
             name: function_name,
             args,
             span: Span::new(start, end),
+        })
+    }
+
+    fn parse_cast_target(&mut self) -> Result<DataType, ParseError> {
+        let type_name = self.expect_ident_or_keyword()?;
+        DataType::from_sql_name(&type_name).ok_or_else(|| {
+            // Quote caller-controlled type names in wire and log diagnostics.
+            ParseError::new(
+                format!("unknown type name {type_name:?} in CAST"),
+                self.position(),
+            )
         })
     }
 
@@ -1214,19 +1326,8 @@ impl<'a> Parser<'a> {
     fn try_parse_postfix(&mut self, left: Expr) -> Result<(Expr, bool), ParseError> {
         let start = self.span_start_of(&left);
 
-        // IS [NOT] NULL
-        if self.consume(&Token::Is)? {
-            let negated = self.consume(&Token::Not)?;
-            self.expect(Token::Null)?;
-            let end = self.position();
-            return Ok((
-                Expr::IsNull {
-                    operand: Box::new(left),
-                    negated,
-                    span: Span::new(start, end),
-                },
-                true,
-            ));
+        if self.check(&Token::Is) {
+            return self.parse_is_predicate(left).map(|expr| (expr, true));
         }
 
         if matches!(self.peek(), Token::Not) {
@@ -1241,6 +1342,50 @@ impl<'a> Parser<'a> {
         }
 
         self.parse_between_or_in_postfix(left, start, false)
+    }
+
+    pub(super) fn peek_distinctness_comparison(&mut self) -> Result<Option<BinOp>, ParseError> {
+        if !self.check(&Token::Is) {
+            return Ok(None);
+        }
+        match self.peek_next()? {
+            Token::Distinct => Ok(Some(BinOp::IsDistinctFrom)),
+            Token::Not => {
+                let mut lookahead = self.lexer.clone();
+                lookahead.next_token()?;
+                Ok(matches!(lookahead.next_token()?.token, Token::Distinct)
+                    .then_some(BinOp::IsNotDistinctFrom))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn parse_is_predicate(&mut self, left: Expr) -> Result<Expr, ParseError> {
+        let start = self.span_start_of(&left);
+        self.expect(Token::Is)?;
+        let negated = self.consume(&Token::Not)?;
+        if self.consume(&Token::Distinct)? {
+            self.expect(Token::From)?;
+            let op = if negated {
+                BinOp::IsNotDistinctFrom
+            } else {
+                BinOp::IsDistinctFrom
+            };
+            let right = self.parse_expr_prec(op.precedence() + 1)?;
+            let span = Span::new(start, self.span_end_of(&right));
+            return Ok(Expr::BinaryOp {
+                op,
+                lhs: Box::new(left),
+                rhs: Box::new(right),
+                span,
+            });
+        }
+        self.expect(Token::Null)?;
+        Ok(Expr::IsNull {
+            operand: Box::new(left),
+            negated,
+            span: Span::new(start, self.position()),
+        })
     }
 
     fn parse_between_or_in_postfix(

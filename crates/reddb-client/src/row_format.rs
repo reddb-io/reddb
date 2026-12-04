@@ -28,6 +28,49 @@ impl RowFormat {
     }
 }
 
+pub fn format_ask_answer(sql: &str, result: &QueryResult, verbose: bool) -> Option<String> {
+    if !sql.split_whitespace().next()?.eq_ignore_ascii_case("ask") {
+        return None;
+    }
+    let row = result.rows.first()?;
+    let field = |name: &str| {
+        row.iter().find_map(|(key, value)| match value {
+            ValueOut::String(text) if key == name => Some(text.as_str()),
+            _ => None,
+        })
+    };
+    let answer = field("answer")?;
+    if !verbose {
+        return Some(answer.to_owned());
+    }
+    let trace =
+        field("reasoning").and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+    let mut output = String::new();
+    if let Some(steps) = trace.as_ref().and_then(|r| r["steps"].as_array()) {
+        for step in steps {
+            use std::fmt::Write;
+            writeln!(
+                output,
+                "{}. {}",
+                step["sequence"],
+                step["tool"].as_str().unwrap_or("tool")
+            )
+            .unwrap();
+            for key in ["purpose", "sql", "params", "arguments", "observation"] {
+                if let Some(value) = step.get(key) {
+                    let text = value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string());
+                    writeln!(output, "   {key}: {text}").unwrap();
+                }
+            }
+        }
+    }
+    output.push_str(answer);
+    Some(output)
+}
+
 pub fn format_query_result(result: &QueryResult, format: RowFormat) -> Vec<u8> {
     match format {
         RowFormat::Table => format_table(result).into_bytes(),
@@ -448,6 +491,28 @@ mod tests {
             br#"[1]{label,empty,dash,truthy,nullable,count,enabled}:
   "a,b","","-x","true",null,7,false
 "#
+        );
+    }
+
+    #[test]
+    fn ask_displays_only_answer_unless_verbose() {
+        let result = QueryResult::from_envelope(serde_json::json!({
+            "result": {"records": [{"answer":"Lotes", "reasoning":{"steps":[
+                {"sequence":1, "tool":"reddb_catalog"},
+                {"sequence":2, "tool":"reddb_final_query", "sql":"SELECT 2"}
+            ]}}]}
+        }));
+        assert_eq!(
+            format_ask_answer("ASK 'second?'", &result, false).as_deref(),
+            Some("Lotes")
+        );
+        assert_eq!(
+            format_ask_answer("ASK 'second?'", &result, true).as_deref(),
+            Some("1. reddb_catalog\n2. reddb_final_query\n   sql: SELECT 2\nLotes")
+        );
+        assert_eq!(
+            format_ask_answer("SELECT answer FROM docs", &result, true),
+            None
         );
     }
 

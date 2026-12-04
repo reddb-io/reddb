@@ -4,7 +4,8 @@
 /// - Auto-generated self-signed certificates for dev mode
 /// - TLS acceptor configuration from cert/key files
 /// - TLS-wrapped TCP listener
-use std::io;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,9 +48,18 @@ pub(crate) fn generate_self_signed_dev_cert(
     cn_label: &str,
     org: Option<&str>,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
-    use rcgen::{CertificateParams, KeyPair};
+    let key_pair = rcgen::KeyPair::generate()?;
+    let cert_pem = self_sign_dev_cert(hostname, cn_label, org, &key_pair)?;
+    Ok((cert_pem, key_pair.serialize_pem()))
+}
 
-    let mut params = CertificateParams::new(vec![hostname.to_string()])?;
+fn self_sign_dev_cert(
+    hostname: &str,
+    cn_label: &str,
+    org: Option<&str>,
+    key_pair: &rcgen::KeyPair,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut params = rcgen::CertificateParams::new(vec![hostname.to_string()])?;
     params.distinguished_name.push(
         rcgen::DnType::CommonName,
         rcgen::DnValue::Utf8String(format!("{cn_label} {hostname}")),
@@ -77,10 +87,68 @@ pub(crate) fn generate_self_signed_dev_cert(
             std::net::Ipv4Addr::LOCALHOST,
         )));
 
-    let key_pair = KeyPair::generate()?;
-    let cert = params.self_signed(&key_pair)?;
+    Ok(params.self_signed(key_pair)?.pem())
+}
 
-    Ok((cert.pem(), key_pair.serialize_pem()))
+/// Ensure the development pair exists. Returns true when a certificate was issued.
+pub(crate) fn ensure_dev_tls_cert_pair(
+    cert_path: &Path,
+    key_path: &Path,
+    cn_label: &str,
+    org: Option<&str>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    match key_path.symlink_metadata() {
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                return Err(
+                    format!("TLS key {} must be a regular file", key_path.display()).into(),
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err(format!(
+                        "TLS key {} is accessible to other users; replace the development certificate and key",
+                        key_path.display()
+                    )
+                    .into());
+                }
+            }
+            if cert_path.try_exists()? {
+                return Ok(false);
+            }
+            // Recover a missing certificate using the existing private key.
+            let key_pair = rcgen::KeyPair::from_pem(&fs::read_to_string(key_path)?)?;
+            let cert_pem = self_sign_dev_cert("localhost", cn_label, org, &key_pair)?;
+            fs::write(cert_path, cert_pem)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let (cert_pem, key_pem) = generate_self_signed_dev_cert("localhost", cn_label, org)?;
+            if let Some(dir) = key_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                fs::create_dir_all(dir)?;
+            }
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+
+                options.mode(0o600);
+            }
+            let mut key_file = options.open(key_path)?;
+            let result = key_file.write_all(key_pem.as_bytes());
+            drop(key_file);
+            if let Err(err) = result.and_then(|()| fs::write(cert_path, cert_pem)) {
+                // This call owns the freshly created key. Leave retries free to issue a new pair.
+                let _ = fs::remove_file(key_path);
+                return Err(err.into());
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(true)
 }
 
 /// Generate self-signed cert and write to files in the given directory.
@@ -103,34 +171,15 @@ pub fn auto_generate_cert(dir: &Path) -> Result<WireTlsConfig, Box<dyn std::erro
     let cert_path = dir.join("wire-tls-cert.pem");
     let key_path = dir.join("wire-tls-key.pem");
 
-    // If files already exist, reuse them
-    if cert_path.exists() && key_path.exists() {
+    if ensure_dev_tls_cert_pair(&cert_path, &key_path, "RedDB Wire", Some("RedDB"))? {
+        tracing::info!(
+            cert = %cert_path.display(),
+            key = %key_path.display(),
+            "wire TLS: wrote self-signed cert"
+        );
+    } else {
         tracing::info!(cert = %cert_path.display(), "wire TLS: reusing existing cert");
-        return Ok(WireTlsConfig {
-            cert_path,
-            key_path,
-        });
     }
-
-    tracing::info!("wire TLS: generating self-signed certificate");
-    let (cert_pem, key_pem) = generate_self_signed_cert("localhost")?;
-
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(&cert_path, &cert_pem)?;
-    std::fs::write(&key_path, &key_pem)?;
-
-    // Restrict key file permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-
-    tracing::info!(
-        cert = %cert_path.display(),
-        key = %key_path.display(),
-        "wire TLS: wrote self-signed cert"
-    );
 
     Ok(WireTlsConfig {
         cert_path,
@@ -163,6 +212,53 @@ pub fn build_tls_acceptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_tls_pair_recovers_a_missing_certificate_without_replacing_key() {
+        let directory = tempfile::tempdir().expect("TLS directory");
+        let cert = directory.path().join("cert.pem");
+        let key = directory.path().join("key.pem");
+        let ensure = || ensure_dev_tls_cert_pair(&cert, &key, "RedDB Wire", Some("RedDB"));
+
+        assert!(ensure().expect("generate pair"));
+        let original_key = fs::read(&key).expect("read key");
+        let original_cert = fs::read(&cert).expect("read certificate");
+        assert!(!ensure().expect("reuse pair"));
+        assert_eq!(
+            fs::read(&cert).expect("read reused certificate"),
+            original_cert
+        );
+        fs::remove_file(&cert).expect("remove certificate");
+
+        assert!(ensure().expect("recover missing certificate"));
+        assert_eq!(fs::read(&key).expect("read reused key"), original_key);
+        build_tls_acceptor(&WireTlsConfig {
+            cert_path: cert,
+            key_path: key,
+        })
+        .expect("recovered certificate matches the private key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_tls_key_is_private_and_reuse_rejects_broad_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("TLS directory");
+        let cert = directory.path().join("cert.pem");
+        let key = directory.path().join("key.pem");
+        let ensure = || ensure_dev_tls_cert_pair(&cert, &key, "RedDB Wire", Some("RedDB"));
+
+        assert!(ensure().expect("generate pair"));
+        assert_eq!(
+            fs::metadata(&key).expect("key mode").permissions().mode() & 0o077,
+            0
+        );
+
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("set key mode");
+        let err = ensure().expect_err("reject a group- or world-readable key");
+        assert!(err.to_string().contains("accessible to other users"));
+    }
 
     /// Parse the subject CN + Organization out of a self-signed PEM cert,
     /// so the wire-vs-HTTP DN difference is pinned end-to-end (issue #1055).

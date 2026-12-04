@@ -1,5 +1,57 @@
 # @reddb-io/client
 
+## 1.48.4
+
+## 1.48.3
+
+## 1.48.2
+
+## 1.48.1
+
+## 1.48.0
+
+## 1.47.0
+
+## 1.46.4
+
+## 1.46.3
+
+## 1.46.2
+
+## 1.46.1
+
+## 1.46.0
+
+### Minor Changes
+
+- [#3099](https://github.com/reddb-io/reddb/pull/3099) [`bd491f6`](https://github.com/reddb-io/reddb/commit/bd491f673005102f59eb0be10651da8a64f9adb7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Expose atomic KV increments with optional expiry in the JavaScript and TypeScript embedded SDK and remote client.
+
+## 1.45.0
+
+## 1.44.0
+
+## 1.43.21
+
+## 1.43.20
+
+## 1.43.19
+
+## 1.43.18
+
+## 1.43.17
+
+## 1.43.16
+
+## 1.43.15
+
+## 1.43.14
+
+## 1.43.13
+
+## 1.43.12
+
+## 1.43.11
+
 ## 1.43.10
 
 ## 1.43.9

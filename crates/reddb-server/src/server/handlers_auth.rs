@@ -253,6 +253,9 @@ impl RedDBServer {
                 );
                 json_response(200, JsonValue::Object(object))
             }
+            Err(crate::auth::AuthError::Internal(_)) => {
+                json_error(503, "credential service unavailable")
+            }
             Err(err) => {
                 tracing::warn!(
                     target: "reddb::http_auth",
@@ -1282,17 +1285,18 @@ fn unix_now_ms() -> u128 {
 /// the store. With `REDDB_BOOTSTRAP_TOKEN` (or its `_FILE` companion) set,
 /// the caller must present it in `x-reddb-bootstrap-token` (HTTP) or the
 /// gRPC metadata key of the same name. Unset keeps today's behaviour.
-pub(crate) fn bootstrap_token_expected() -> Option<String> {
-    crate::utils::env_with_file_fallback("REDDB_BOOTSTRAP_TOKEN")
-}
-
 pub(crate) fn bootstrap_token_matches(presented: Option<&str>) -> bool {
-    match bootstrap_token_expected() {
-        None => true,
-        Some(expected) => {
+    const TOKEN: &str = "REDDB_BOOTSTRAP_TOKEN";
+    let configured = std::env::var_os(TOKEN).is_some()
+        || std::env::var_os("REDDB_BOOTSTRAP_TOKEN_FILE").is_some();
+
+    match crate::utils::env_with_file_fallback(TOKEN) {
+        Some(expected) if !expected.trim().is_empty() => {
             let presented = presented.unwrap_or_default();
             crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes())
         }
+        // A configured token that cannot be loaded must never authorize bootstrap.
+        _ => !configured,
     }
 }
 

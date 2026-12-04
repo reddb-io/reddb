@@ -186,18 +186,50 @@ impl<'rt> MutationEngine<'rt> {
             return Ok(());
         }
         for row in rows {
-            if !crate::runtime::rls_injection::table_row_fields_pass_rls(
-                self.runtime,
-                collection,
-                reddb_rql::ast::PolicyAction::Insert,
-                &row.fields,
-            ) {
-                return Err(RedDBError::Query(format!(
-                    "insert into collection '{collection}' denied by row-level security"
-                )));
-            }
+            self.check_insert_row_policy(collection, &row.fields)?;
         }
         Ok(())
+    }
+
+    pub(super) fn check_insert_row_policy(
+        &self,
+        collection: &str,
+        fields: &[(String, Value)],
+    ) -> RedDBResult<()> {
+        if !self.proposed_row_passes_policy(
+            collection,
+            fields,
+            reddb_rql::ast::PolicyAction::Insert,
+        ) {
+            return Err(RedDBError::Query(format!(
+                "insert into collection '{collection}' denied by row-level security"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn proposed_row_passes_policy(
+        &self,
+        collection: &str,
+        fields: &[(String, Value)],
+        action: reddb_rql::ast::PolicyAction,
+    ) -> bool {
+        let mut data = RowData::new(Vec::new());
+        data.named = Some(fields.iter().cloned().collect());
+        let entity = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::TableRow {
+                table: Arc::from(collection),
+                row_id: 0,
+            },
+            EntityData::Row(data),
+        );
+        crate::runtime::rls_injection::entity_passes_rls_action(
+            self.runtime,
+            collection,
+            action,
+            &entity,
+        )
     }
 
     fn apply_with_topology(
@@ -371,11 +403,12 @@ impl<'rt> MutationEngine<'rt> {
         // CDC + cache invalidation (once)
         let cdc_item_kind =
             self.collection_cdc_item_kind_for_fields(&collection, Some(row.fields.as_slice()));
-        let lsn = self.runtime.cdc_emit(
+        let lsn = self.runtime.cdc_emit_with_replaced_id(
             crate::replication::cdc::ChangeOperation::Insert,
             &collection,
             id.raw(),
             cdc_item_kind,
+            self.keyed_previous.flatten(),
         )?;
         if !self.suppress_events {
             self.runtime
@@ -1203,7 +1236,7 @@ fn current_unix_ms() -> u64 {
 // ── Helper ────────────────────────────────────────────────────────────────
 
 /// Build a `UnifiedEntity` from validated fields, mirroring `BatchBuilder::add_row`.
-fn build_table_entity(
+pub(super) fn build_table_entity(
     store: &UnifiedStore,
     collection: &str,
     fields: Vec<(String, Value)>,

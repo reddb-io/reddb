@@ -12,6 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use super::*;
+use crate::server::tls::{self, HttpTlsProfile};
 use crate::transport::{
     TransportDescriptor, TransportKind, TransportReadiness, TransportRole, TransportSet,
 };
@@ -117,6 +118,7 @@ type TransportFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 /// all on the same runtime.
 pub struct BootedNode {
     config: ServerCommandConfig,
+    http_tls_profile: HttpTlsProfile,
     runtime: RedDBRuntime,
     auth_store: Arc<AuthStore>,
     tokio_runtime: tokio::runtime::Runtime,
@@ -137,6 +139,17 @@ impl BootedNode {
             return Err("at least one server bind address must be configured".to_string());
         };
         let transport_set = transport_set(&config);
+        let http_tls_profile = HttpTlsProfile::from_env()?;
+        if http_tls_profile != HttpTlsProfile::Default
+            && !transport_set
+                .descriptors()
+                .iter()
+                .any(|descriptor| descriptor.kind == TransportKind::Https)
+        {
+            return Err(
+                "REDDB_HTTP_TLS_PROFILE needs an active HTTPS listener (--http-tls-bind)".into(),
+            );
+        }
         warn_plaintext_listeners(&config, &transport_set);
 
         // Phase 1 — the HTTP and gRPC listeners the pre-#2133 runners bound
@@ -188,6 +201,7 @@ impl BootedNode {
 
         Ok(Self {
             config,
+            http_tls_profile,
             runtime,
             auth_store,
             tokio_runtime,
@@ -205,6 +219,7 @@ impl BootedNode {
     /// runtime, and park on the shape's primary transport.
     pub fn run(mut self) -> Result<(), String> {
         let signal_runtime = self.runtime.clone();
+        let http_tls_profile = self.http_tls_profile;
         let front = std::mem::take(&mut self.front);
         let deferred = std::mem::take(&mut self.deferred);
         let mut readiness = std::mem::take(&mut self.readiness);
@@ -226,9 +241,12 @@ impl BootedNode {
             // SYN backlog while recovery is still running.
             let mut transports = front;
             for descriptor in deferred {
-                if let Some(bound) =
-                    bind_deferred_transport(&context.config, &mut readiness, descriptor)?
-                {
+                if let Some(bound) = bind_deferred_transport(
+                    &context.config,
+                    &mut readiness,
+                    descriptor,
+                    http_tls_profile,
+                )? {
                     transports.push(bound);
                 }
             }
@@ -518,16 +536,18 @@ fn bind_deferred_transport(
     config: &ServerCommandConfig,
     readiness: &mut TransportReadiness,
     descriptor: TransportDescriptor,
+    http_tls_profile: HttpTlsProfile,
 ) -> Result<Option<BoundTransport>, String> {
     let transport = descriptor.kind.as_str();
     let prepared = match descriptor.kind {
         TransportKind::Https => {
-            let tls = resolve_http_tls_config(config)?;
-            let server_config = crate::server::tls::build_server_config(&tls)
-                .map_err(|err| format!("HTTP TLS: {err}"))?;
+            let tls_config = resolve_http_tls_config(config)?;
+            let server_config =
+                tls::build_server_config_with_profile(&tls_config, http_tls_profile)
+                    .map_err(|err| format!("HTTP TLS: {err}"))?;
             PreparedTransport::HttpTls {
                 server_config,
-                mtls: tls.client_ca_path.is_some(),
+                mtls: tls_config.client_ca_path.is_some(),
             }
         }
         TransportKind::GrpcTls => match resolve_grpc_tls_options(config) {
@@ -586,7 +606,13 @@ fn bind_deferred_transport(
         }));
     }
 
-    let listener = match bind_policy(&descriptor) {
+    let policy =
+        if descriptor.kind == TransportKind::Https && http_tls_profile != HttpTlsProfile::Default {
+            BindPolicy::Fatal
+        } else {
+            bind_policy(&descriptor)
+        };
+    let listener = match policy {
         BindPolicy::Fatal => Some(bind_fatal_listener(readiness, &descriptor)?),
         BindPolicy::ExplicitFatal => bind_listener_for_startup(
             readiness,
@@ -916,22 +942,10 @@ fn log_listener_exit(kind: TransportKind, err: &str) {
 /// never configured a certificate has never been told that credentials
 /// and data cross the network in clear.
 fn warn_plaintext_listeners(config: &ServerCommandConfig, transports: &TransportSet) {
-    use crate::transport::{is_loopback_bind, TransportKind};
-    let http_tls = config.http_tls_bind_addr.is_some()
-        || (config.http_tls_cert.is_some() && config.http_tls_key.is_some());
-    let grpc_tls = config.grpc_tls_bind_addr.is_some()
-        || (config.grpc_tls_cert.is_some() && config.grpc_tls_key.is_some());
-    let wire_tls = config.wire_tls_bind_addr.is_some()
+    let postgres_tls_configured = config.wire_tls_bind_addr.is_some()
         || (config.wire_tls_cert.is_some() && config.wire_tls_key.is_some());
     for descriptor in transports.descriptors() {
-        let tls_configured = match descriptor.kind {
-            TransportKind::Http => http_tls,
-            TransportKind::Grpc => grpc_tls,
-            TransportKind::Wire | TransportKind::Postgres => wire_tls,
-            TransportKind::Router => http_tls || grpc_tls || wire_tls,
-            TransportKind::Https | TransportKind::GrpcTls | TransportKind::WireTls => true,
-        };
-        if tls_configured || is_loopback_bind(&descriptor.bind_addr) {
+        if !plaintext_listener_needs_warning(descriptor, postgres_tls_configured) {
             continue;
         }
         let message = format!(
@@ -948,5 +962,43 @@ fn warn_plaintext_listeners(config: &ServerCommandConfig, transports: &Transport
             bind = %descriptor.bind_addr,
             "{message}"
         );
+    }
+}
+
+fn plaintext_listener_needs_warning(
+    descriptor: &TransportDescriptor,
+    postgres_tls_configured: bool,
+) -> bool {
+    let plaintext = match descriptor.kind {
+        TransportKind::Router | TransportKind::Http | TransportKind::Grpc | TransportKind::Wire => {
+            true
+        }
+        // Postgres negotiates TLS on the same bind.
+        TransportKind::Postgres => !postgres_tls_configured,
+        TransportKind::Https | TransportKind::GrpcTls | TransportKind::WireTls => false,
+    };
+    plaintext && !crate::transport::is_loopback_bind(&descriptor.bind_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_listener_warnings_are_independent_of_parallel_tls() {
+        for (kind, bind, expected) in [
+            (TransportKind::Http, "0.0.0.0:5000", true),
+            (TransportKind::Https, "0.0.0.0:5443", false),
+            (TransportKind::Http, "127.0.0.1:5000", false),
+            (TransportKind::Router, "0.0.0.0:5050", true),
+            (TransportKind::Postgres, "0.0.0.0:5432", false),
+        ] {
+            let descriptor =
+                TransportDescriptor::new(kind, bind.to_string(), true, TransportRole::Secondary);
+            assert_eq!(
+                plaintext_listener_needs_warning(&descriptor, true),
+                expected
+            );
+        }
     }
 }

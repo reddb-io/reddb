@@ -879,6 +879,11 @@ impl RedDBServer {
 
         let auth_store = self.auth_store.as_deref();
         let oauth_enabled = self.runtime.oauth_validator().is_some();
+        // Only the collection POST handler may resolve an unauthenticated
+        // publication. A supplied credential always takes the normal auth path.
+        if super::rest::visitor_insert_candidate(method, path, headers) {
+            return true;
+        }
         let local_auth_enabled = auth_store.is_some_and(|store| store.is_enabled());
         if !local_auth_enabled && !oauth_enabled {
             return true;
@@ -899,14 +904,15 @@ impl RedDBServer {
                     BearerOutcome::Invalid => return false,
                     BearerOutcome::NoMatch => return false,
                 };
-                // POST /auth/can is a self-introspection probe — any
-                // authenticated principal (including read-only) can ask
-                // what they themselves are permitted to do.
-                let is_self_probe = matches!((method, path), ("POST", "/auth/can"));
+                // Read-only principals can inspect permissions and end their own session.
+                let is_self_probe =
+                    matches!((method, path), ("POST", "/auth/can" | "/auth/logout"));
                 let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
                 if admin_role_required {
                     role.can_admin()
-                } else if is_self_probe {
+                } else if is_self_probe || path.starts_with("/rest/v1/") {
+                    // REST checks mutation capability after resolving a session, so a
+                    // valid read-only caller receives 403 on writes and can use GET.
                     role.can_read()
                 } else if is_write {
                     role.can_write()
@@ -1558,6 +1564,91 @@ mod tests {
             "canonical auth alias should dispatch to auth handler: {}",
             String::from_utf8_lossy(&response.body)
         );
+    }
+
+    #[test]
+    fn bootstrap_token_file_controls_first_admin() {
+        const TEST_CASE: &str = "REDDB_TEST_BOOTSTRAP_TOKEN_FILE_CASE";
+        const TOKEN: &str = "REDDB_BOOTSTRAP_TOKEN";
+        const TOKEN_FILE: &str = "REDDB_BOOTSTRAP_TOKEN_FILE";
+        const VALID_TOKEN: &str = "test-bootstrap-token";
+
+        if let Ok(case) = std::env::var(TEST_CASE) {
+            let (server, auth) = auth_server(true);
+            let bootstrap = |token: Option<&str>| {
+                let mut request = request_with(
+                    "POST",
+                    "/v1/auth/bootstrap",
+                    br#"{"username":"admin","password":"test-password"}"#.to_vec(),
+                );
+                request
+                    .headers
+                    .insert("content-type".to_string(), "application/json".to_string());
+                if let Some(token) = token {
+                    request
+                        .headers
+                        .insert("x-reddb-bootstrap-token".to_string(), token.to_string());
+                }
+                server.route(request)
+            };
+
+            assert!(auth.needs_bootstrap());
+            if case == "unset" {
+                assert_eq!(bootstrap(None).status, 200);
+                assert!(!auth.needs_bootstrap());
+                return;
+            }
+
+            assert_eq!(bootstrap(None).status, 403, "{case}");
+            assert!(auth.needs_bootstrap(), "{case}");
+            assert_eq!(bootstrap(Some("wrong-token")).status, 403, "{case}");
+            assert!(auth.needs_bootstrap(), "{case}");
+
+            if case == "valid" {
+                assert_eq!(bootstrap(Some(VALID_TOKEN)).status, 200);
+                assert!(!auth.needs_bootstrap());
+            }
+            return;
+        }
+
+        // Isolate env changes from other auth tests that run in parallel.
+        let directory = tempfile::tempdir().expect("temporary token directory");
+        let empty = directory.path().join("empty");
+        let whitespace = directory.path().join("whitespace");
+        let valid = directory.path().join("valid");
+        std::fs::write(&empty, "").expect("empty token file");
+        std::fs::write(&whitespace, "  \n").expect("whitespace-only token file");
+        std::fs::write(&valid, format!("{VALID_TOKEN}\n")).expect("valid token file");
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        let test = format!("{module}::bootstrap_token_file_controls_first_admin");
+
+        for (case, path) in [
+            ("empty", Some(empty.as_path())),
+            ("whitespace", Some(whitespace.as_path())),
+            ("unreadable", Some(directory.path())),
+            ("valid", Some(valid.as_path())),
+            ("unset", None),
+        ] {
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("test executable"));
+            command
+                .args(["--exact", &test])
+                .env(TEST_CASE, case)
+                .env_remove(TOKEN);
+            if let Some(path) = path {
+                command.env(TOKEN_FILE, path);
+            } else {
+                command.env_remove(TOKEN_FILE);
+            }
+            let output = command.output().expect("run bootstrap token test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
     }
 
     #[test]

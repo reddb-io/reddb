@@ -163,12 +163,8 @@ impl<P: PageStore> BTree<P> {
 
             match search_leaf(&page, key)? {
                 SearchResult::Found(pos) => {
-                    let (_, stored) = read_leaf_cell(&page, pos)?;
-                    let value = value_layout::decode_with_budget(
-                        self.pager.as_ref(),
-                        &stored,
-                        limit_bytes,
-                    )?;
+                    let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
+                    let value = decode_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
                     return Ok(Some(value));
                 }
                 SearchResult::NotFound(_) => {
@@ -194,9 +190,8 @@ impl<P: PageStore> BTree<P> {
         let page = self.pager.read_page(leaf_id)?;
         match search_leaf(&page, key)? {
             SearchResult::Found(pos) => {
-                let (_, stored) = read_leaf_cell(&page, pos)?;
-                let value =
-                    value_layout::decode_with_budget(self.pager.as_ref(), &stored, limit_bytes)?;
+                let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
+                let value = decode_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
                 Ok(Some(value))
             }
             SearchResult::NotFound(_) => Ok(None),
@@ -380,14 +375,15 @@ impl<P: PageStore> BTree<P> {
         let mut page = self.pager.read_page(leaf_id)?;
 
         if let SearchResult::Found(pos) = search_leaf(&page, key)? {
-            let (_, old_value) = read_leaf_cell(&page, pos)?;
-            if new_stored.len() <= old_value.len() {
+            let (_, old_value) = read_leaf_cell_borrowed(&page, pos)?;
+            let packed = reference_dictionary::pack_existing(&page, &new_stored)?;
+            if packed.len() <= old_value.len() {
                 // Shrinking (or same-size) overwrite. If the old cell
                 // owned an overflow chain, free it before the new bytes
                 // overwrite the pointer header — otherwise the chain
                 // is unreachable but still allocated (slice F).
                 self.free_chain_if_pointer(&old_value)?;
-                overwrite_leaf_value(&mut page, pos, &new_stored)?;
+                overwrite_leaf_value(&mut page, pos, &packed)?;
                 let page_id = page.page_id();
                 self.pager.write_page(page_id, page)?;
                 return Ok(());
@@ -506,16 +502,21 @@ impl<P: PageStore> BTree<P> {
             let applied_in_place = {
                 let (_, page, dirty) = current_leaf.as_mut().expect("set above");
                 if let SearchResult::Found(pos) = search_leaf(page, key)? {
-                    let (_, old_value) = read_leaf_cell(page, pos)?;
+                    let (_, old_value) = read_leaf_cell_borrowed(page, pos)?;
                     match value_layout::encode(self.pager.as_ref(), value) {
-                        Ok(new_stored) if new_stored.len() <= old_value.len() => {
-                            // Shrinking overwrite: free the old chain
-                            // before the pointer header is scribbled over
-                            // (slice F).
-                            self.free_chain_if_pointer(&old_value)?;
-                            overwrite_leaf_value(page, pos, &new_stored)?;
-                            *dirty = true;
-                            true
+                        Ok(new_stored) => {
+                            let packed = reference_dictionary::pack_existing(page, &new_stored)?;
+                            if packed.len() > old_value.len() {
+                                false
+                            } else {
+                                // Shrinking overwrite: free the old chain
+                                // before the pointer header is scribbled over
+                                // (slice F).
+                                self.free_chain_if_pointer(&old_value)?;
+                                overwrite_leaf_value(page, pos, &packed)?;
+                                *dirty = true;
+                                true
+                            }
                         }
                         _ => false,
                     }
@@ -807,23 +808,7 @@ impl<P: PageStore> BTree<P> {
                     break;
                 }
 
-                // Append the cell at the tail of the cell-data area
-                // and push a new slot pointer. `page.cell_count()`
-                // still reflects the state before this inserted batch,
-                // so the new slot index is `cell_count + inserted`.
-                let cell_offset = cells_start - cell_size;
-                {
-                    let data = page.as_bytes_mut();
-                    data[cell_offset..cell_offset + 2]
-                        .copy_from_slice(&(key.len() as u16).to_le_bytes());
-                    data[cell_offset + 2..cell_offset + 4]
-                        .copy_from_slice(&(value.len() as u16).to_le_bytes());
-                    data[cell_offset + 4..cell_offset + 4 + key.len()].copy_from_slice(key);
-                    data[cell_offset + 4 + key.len()..cell_offset + cell_size]
-                        .copy_from_slice(value);
-                }
-                page.set_free_end(cell_offset as u16);
-
+                let cell_offset = append_leaf_cell(&mut page, key, value, slot_end_after, None)?;
                 let new_slot_index = page.cell_count() as usize + inserted;
                 let slot_pos = leaf_slot_offset_for(new_slot_index);
                 {
@@ -894,29 +879,10 @@ impl<P: PageStore> BTree<P> {
                     // If the cell carries a spill pointer, return every
                     // overflow page to the free list before the leaf cell
                     // goes away; otherwise the chain leaks (slice F).
-                    let (_, stored) = read_leaf_cell(&page, pos)?;
-                    self.free_chain_if_pointer(&stored)?;
+                    let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
+                    self.free_chain_if_pointer(stored)?;
                     delete_from_leaf(&mut page, pos)?;
-                    page.update_checksum();
-                    let page_id = page.page_id();
-                    self.pager.write_page(page_id, page.clone())?;
-
-                    *self
-                        .rightmost_leaf
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-
-                    if page.cell_count() == 0 && page_id == root_id {
-                        self.pager.free_page(root_id)?;
-                        self.pager.reset_empty()?;
-                        *self.root_page_id.write().map_err(|e| {
-                            BTreeError::LockPoisoned(format!(
-                                "delete: root_page_id write lock: {e}"
-                            ))
-                        })? = 0;
-                    } else {
-                        self.rebalance_leaf(current_id, path)?;
-                    }
+                    self.finish_leaf_delete(page, root_id, path)?;
                     return Ok(true);
                 }
                 SearchResult::NotFound(_) => {
@@ -934,6 +900,78 @@ impl<P: PageStore> BTree<P> {
             }
         }
         Ok(false)
+    }
+
+    /// Remove sorted posting keys, writing each modified leaf once until it
+    /// needs rebalancing. Returns false at the first missing key, after having
+    /// removed its predecessors. Nonempty values use ordinary deletion.
+    pub fn delete_sorted_postings(&self, keys: &[&[u8]]) -> BTreeResult<bool> {
+        let _writer = self.writer.lock();
+        let inline_empty = reddb_file::encode_btree_inline_raw(&[]);
+        let mut next = 0;
+        while let Some(key) = keys.get(next) {
+            let root_id = self.root_page_id();
+            if root_id == 0 {
+                return Ok(false);
+            }
+            let (leaf_id, path) = self.find_leaf(root_id, key)?;
+            let mut leaf = self.pager.read_page(leaf_id)?;
+            let minimum = if leaf_id == root_id {
+                0
+            } else {
+                leaf_min_bytes()
+            };
+            let mut used = leaf_used_bytes(&leaf)?;
+            let start = next;
+            for key in &keys[start..] {
+                let SearchResult::Found(index) = search_leaf(&leaf, key)? else {
+                    break;
+                };
+                let (key_bytes, stored) = read_leaf_cell_borrowed(&leaf, index)?;
+                if stored != inline_empty.as_slice() {
+                    break;
+                }
+                // When this delete needs a borrow or merge, revisit the tree
+                // before acting on any subsequent key.
+                used -= 2 + 4 + key_bytes.len() + stored.len();
+                delete_from_leaf(&mut leaf, index)?;
+                next += 1;
+                if used < minimum {
+                    break;
+                }
+            }
+            if next != start {
+                self.finish_leaf_delete(leaf, root_id, path)?;
+            } else {
+                if !self.delete(key)? {
+                    return Ok(false);
+                }
+                next += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    fn finish_leaf_delete(&self, mut page: Page, root_id: u32, path: Vec<u32>) -> BTreeResult<()> {
+        page.update_checksum();
+        let page_id = page.page_id();
+        self.pager.write_page(page_id, page.clone())?;
+
+        *self
+            .rightmost_leaf
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        if page.cell_count() == 0 && page_id == root_id {
+            self.pager.free_page(root_id)?;
+            self.pager.reset_empty()?;
+            *self.root_page_id.write().map_err(|e| {
+                BTreeError::LockPoisoned(format!("delete: root_page_id write lock: {e}"))
+            })? = 0;
+        } else {
+            self.rebalance_leaf(page_id, path)?;
+        }
+        Ok(())
     }
 
     /// Create a cursor at the first entry of a tree that nothing writes while
@@ -1153,13 +1191,15 @@ impl<P: PageStore> BTree<P> {
         // Balance occupied bytes, including slots. A count midpoint can put
         // almost every wide cell on one side of a mixed-width leaf.
         let capacity = PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET;
-        let total = leaf_entries_size(&entries);
-        let mut left_bytes = 0;
+        let mut right = reference_dictionary::Occupancy::from_entries(&entries);
+        let mut left = reference_dictionary::Occupancy::default();
         let mut split = None;
         let mut best_balance = usize::MAX;
         for index in 1..entries.len() {
-            left_bytes += leaf_entry_size(&entries[index - 1]);
-            let right_bytes = total - left_bytes;
+            let moved = &entries[index - 1];
+            left.add(moved);
+            right.remove(moved);
+            let (left_bytes, right_bytes) = (left.bytes, right.bytes);
             if left_bytes <= capacity && right_bytes <= capacity {
                 let balance = left_bytes.abs_diff(right_bytes);
                 if balance < best_balance {
@@ -1314,7 +1354,8 @@ impl<P: PageStore> BTree<P> {
         // parent says it is. Answer that from the page bytes: decoding the
         // leaf and its parent for every deleted row was most of a checkpoint
         // that applied a retention sweep.
-        if leaf_used_bytes(&leaf)? >= min_bytes {
+        let full_enough = reference_dictionary::full_enough(&leaf, min_bytes)?;
+        if full_enough {
             match interior_child_slot(&parent, leaf_id)? {
                 None => return Err(BTreeError::Corrupted("Leaf missing from parent".into())),
                 Some((_, None)) => return Ok(None),
@@ -1346,7 +1387,7 @@ impl<P: PageStore> BTree<P> {
             }
         }
 
-        if leaf_entries_size(&leaf_entries) >= min_bytes {
+        if full_enough {
             return Ok(None);
         }
 
@@ -1358,21 +1399,12 @@ impl<P: PageStore> BTree<P> {
             // this one reaches the minimum: topped up to the minimum, the
             // next row deleted here borrows again, and a sweep in key order
             // rewrote both leaves and their parent for every row.
-            let mut leaf_size = leaf_entries_size(&leaf_entries);
-            let mut left_size = leaf_entries_size(&left_entries);
-            let mut taken = 0;
-            for entry in left_entries.iter().rev() {
-                let moved = leaf_entry_size(entry);
-                let left_after = left_size - moved;
-                if left_after < min_bytes
-                    || (leaf_size >= min_bytes && leaf_size + moved > left_after)
-                {
-                    break;
-                }
-                leaf_size += moved;
-                left_size = left_after;
-                taken += 1;
-            }
+            let taken = reference_dictionary::borrow_count(
+                &leaf_entries,
+                &left_entries,
+                left_entries.iter().rev(),
+                min_bytes,
+            );
             let borrowed = taken > 0;
             if borrowed {
                 let mut moved = left_entries.split_off(left_entries.len() - taken);
@@ -1404,21 +1436,12 @@ impl<P: PageStore> BTree<P> {
             let right_id = parent_children[child_index + 1];
             let mut right = self.pager.read_page(right_id)?;
             let mut right_entries = read_leaf_entries(&right)?;
-            let mut leaf_size = leaf_entries_size(&leaf_entries);
-            let mut right_size = leaf_entries_size(&right_entries);
-            let mut taken = 0;
-            for entry in &right_entries {
-                let moved = leaf_entry_size(entry);
-                let right_after = right_size - moved;
-                if right_after < min_bytes
-                    || (leaf_size >= min_bytes && leaf_size + moved > right_after)
-                {
-                    break;
-                }
-                leaf_size += moved;
-                right_size = right_after;
-                taken += 1;
-            }
+            let taken = reference_dictionary::borrow_count(
+                &leaf_entries,
+                &right_entries,
+                right_entries.iter(),
+                min_bytes,
+            );
             let borrowed = taken > 0;
             if borrowed {
                 leaf_entries.extend(right_entries.drain(..taken));

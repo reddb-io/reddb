@@ -1,5 +1,204 @@
 # Changelog
 
+## 1.48.4
+
+### Patch Changes
+
+- [#3146](https://github.com/reddb-io/reddb/pull/3146) [`da72b62`](https://github.com/reddb-io/reddb/commit/da72b62b32cfca2219cb0a1bb6de4579aafbcd56) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep cached SQL results for indexed integer ranges when an update affects only rows outside the queried range. Use `red vcs impact` to see which rows a query gains or loses between two committed database revisions.
+
+## 1.48.3
+
+### Patch Changes
+
+- [#3140](https://github.com/reddb-io/reddb/pull/3140) [`49213a4`](https://github.com/reddb-io/reddb/commit/49213a4783c9d0b7318bafaf8c8f861c749fc0ff) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Group WAL publication for concurrent increments of the same replicated KV key while preserving each increment's result and replication bookmark.
+
+## 1.48.2
+
+### Patch Changes
+
+- [#3137](https://github.com/reddb-io/reddb/pull/3137) [`0fe2d2f`](https://github.com/reddb-io/reddb/commit/0fe2d2f6c61bcbdb3f93320433398b92fe483863) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use the same 16-byte UUID key for indexed writes and lookups. Preserve declared UUID columns when converting an embedded database to paged storage so indexed AND queries continue to find legacy rows after reopening.
+
+## 1.48.1
+
+### Patch Changes
+
+- [#3133](https://github.com/reddb-io/reddb/pull/3133) [`2c9e649`](https://github.com/reddb-io/reddb/commit/2c9e649f8f98186e74af14e0773154ae8fed857e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Prevent concurrent writers from acknowledging divergent versions of a table row. Explicit commits validate through publication, and an autocommit UPDATE or DELETE reports a serialization conflict if another writer already owns the row version.
+
+  Keep superseded row versions hidden from fresh readers while a stale transaction stages an UPDATE or DELETE.
+
+## 1.48.0
+
+### Minor Changes
+
+- [#3101](https://github.com/reddb-io/reddb/pull/3101) [`24ec4af`](https://github.com/reddb-io/reddb/commit/24ec4af53b51b3230316442b8cec00c850031e43) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Serve opt-in collection resources at `/rest/v1` under the caller’s native session, collection policies and tenant. Read-only credentials can list and traverse published resources.
+
+  Add opt-in caching of authorized table reads and publish tenant-scoped Blob Cache namespaces as keyed REST resources.
+
+  Allow public lead submissions when an administrator publishes the collection and grants the visitor an INSERT policy. RedDB derives the tenant from the open form and returns the same empty receipt for new and repeated submissions.
+
+  Administrators can publish tables and manage visitor access with `red rest`. Table reads support cursor pagination and related resources through `include`. Publications also support document relationships, bounded time-series reads, keyed KV reads and tenant-scoped queue deliveries. Per-database configuration controls activation, page sizes, rate limits and read caching.
+
+  Persist row policies and browser sessions across cold starts. Revoking an active login also denies its next query on an open RedWire connection in another worker. Other logins by the same user keep their own sessions.
+
+  When upgrading from a release with memory-only SQL policy definitions, reapply the application's policy migration before publishing its collections. Sessions issued by a memory-only server require a fresh login.
+
+## 1.47.0
+
+### Minor Changes
+
+- [#3130](https://github.com/reddb-io/reddb/pull/3130) [`d08c0f5`](https://github.com/reddb-io/reddb/commit/d08c0f532998fede49fbc007ea49619d41301994) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Verify that native ASK tools, catalog counts, citations and conversation follow-ups respect the caller's tenant, collection and column permissions, and row-level policies across HTTP and RedWire.
+
+### Patch Changes
+
+- [#3125](https://github.com/reddb-io/reddb/pull/3125) [`a2edc52`](https://github.com/reddb-io/reddb/commit/a2edc52c67abe95372946ab18c33e6f037fdee35) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep WAL pulls available while synchronous writes wait for a replica ACK, including on two-vCPU deployments.
+
+- [#3119](https://github.com/reddb-io/reddb/pull/3119) [`4aa5839`](https://github.com/reddb-io/reddb/commit/4aa5839033248a5400038afc34b86f8120cf9aed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate CREATE KV and its native collection contract to connected replicas before acknowledging dependent increments.
+
+## 1.46.4
+
+### Patch Changes
+
+- [#3121](https://github.com/reddb-io/reddb/pull/3121) [`73162c2`](https://github.com/reddb-io/reddb/commit/73162c2a57fe9653fc0ada1a828140e2902f4c98) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK can correct a malformed final SQL proposal once within the planning budget. Relative rankings select the requested row in one read-only query.
+
+- [#3115](https://github.com/reddb-io/reddb/pull/3115) [`6a061ed`](https://github.com/reddb-io/reddb/commit/6a061ede73e358777288661ae509dc1a716a650f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use native collection names and 64-bit IDs as indexed SQL join keys for VECTORREF and DOCREF columns.
+
+- [#3113](https://github.com/reddb-io/reddb/pull/3113) [`f4e0f53`](https://github.com/reddb-io/reddb/commit/f4e0f53276018603c68f711b566c21b914dd0699) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read back each new replica relay segment before acknowledging it. Replicas check retained relay segments on recovery and before promotion, and retry a failed relay write before advancing their replication cursor.
+
+## 1.46.3
+
+### Patch Changes
+
+- [#3117](https://github.com/reddb-io/reddb/pull/3117) [`95d7e57`](https://github.com/reddb-io/reddb/commit/95d7e570d92f1ed76cecd8c29cbff268775ba028) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept an optional trailing semicolon in an ASK tool query and keep validating the entire statement before execution.
+
+- [#3116](https://github.com/reddb-io/reddb/pull/3116) [`cec7b66`](https://github.com/reddb-io/reddb/commit/cec7b66d82f29aec3f3739121270857875409b90) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `--no-create-if-missing` (and the new `REDDB_NO_CREATE_IF_MISSING=true`) now holds on the vault and bootstrap-preset boot path: a server that must reopen existing data refuses an empty or missing data path, or one holding only leftovers, with exit status 66 and a `RED_DATA_MISSING` message instead of creating a new empty database.
+
+## 1.46.2
+
+### Patch Changes
+
+- [#3110](https://github.com/reddb-io/reddb/pull/3110) [`2dfcf04`](https://github.com/reddb-io/reddb/commit/2dfcf04b1acef87bea2ec83d836a291066d6b40e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK now investigates factual questions with read-only database tools by default. It can discover collections without a matching schema keyword and compare their row counts under the caller's row-level policies. RedUI clients and RQL can continue a conversation using a caller-scoped continuation. The CLI prints the answer by default and shows executed tool steps with `--verbose`.
+
+- [#3108](https://github.com/reddb-io/reddb/pull/3108) [`cf03b54`](https://github.com/reddb-io/reddb/commit/cf03b54ef0af54bce8e75c13e3eeac948eeabf94) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce repeated row copies in paged SQL joins and collection lookups during embedded snapshot recovery while preserving the compact file format.
+
+- [#3112](https://github.com/reddb-io/reddb/pull/3112) [`9a8c50a`](https://github.com/reddb-io/reddb/commit/9a8c50af14358497f10aa3f403fe00436858b599) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Compare native references of the same type directly in SQL equality filters and use native collection and ID pairs for indexed joins over ROWREF columns.
+
+- [#3109](https://github.com/reddb-io/reddb/pull/3109) [`9286db9`](https://github.com/reddb-io/reddb/commit/9286db967f53c82cd7fb082f3894165af0d80d91) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate keyed replacements atomically and reuse the verified base backup when multiple replicas bootstrap at the same WAL position. A fresh replica reports a failed snapshot before serving reads.
+
+## 1.46.1
+
+### Patch Changes
+
+- [#3105](https://github.com/reddb-io/reddb/pull/3105) [`dc40035`](https://github.com/reddb-io/reddb/commit/dc40035fc9e8ace53249c8ecf42340368c7ff7e1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Share a durable WAL write among concurrent increments on the same ordinary KV key with the same expiry. Each caller still receives its own counter value.
+
+- [#3104](https://github.com/reddb-io/reddb/pull/3104) [`c6c1ff4`](https://github.com/reddb-io/reddb/commit/c6c1ff41850e255bc1a1f11b831870aa0ca767fb) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Validate SQL literals for native columns and preserve their declared value type during writes. UUID, MACADDR, IPADDR, reference and DECIMAL_TEXT columns now use their native representation. Malformed literals return a conversion error.
+
+  Before upgrading a database that stored textual literals in affected columns, recreate the affected tables and their indexes in a fresh database and reload their values through the new writer. Existing rows and index keys are not rewritten on open. Mixing legacy text and native keys can invalidate uniqueness checks.
+
+## 1.46.0
+
+### Patch Changes
+
+- [#3100](https://github.com/reddb-io/reddb/pull/3100) [`04b89ec`](https://github.com/reddb-io/reddb/commit/04b89ecab4aa9969f5728bd6f209ea336cb4d4e5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep integer steps exact in `KV INCR` and `KV DECR`, including values above
+  2^53. Both commands reuse the selected row when updating an existing
+  counter in ordinary in-memory KV collections.
+
+## 1.45.0
+
+### Minor Changes
+
+- [#3093](https://github.com/reddb-io/reddb/pull/3093) [`eee0b27`](https://github.com/reddb-io/reddb/commit/eee0b2741b07dc3a1aa9240cdcca516660cc7ef1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Lease-fenced serverless writers with a paged store, including the vault store `red server --vault true` creates, can now keep recovery copies in object storage with a recovery point of at most 5 seconds. The mode is opt-in with `RED_SERVERLESS_WAL_ARCHIVE=true` and one-way: the first boot with it publishes a full generation and rewrites `HEAD.json` to format 2. Older binaries and boots without the variable then refuse to start from that head. Commits are still acknowledged on the local WAL fsync. The WAL is uploaded to the bucket in immutable, checksummed segments, at most once per 4-second window and only when there is new WAL. Physical generations copy every file needed to reopen the store, and `HEAD.json` records which writer epoch owns each WAL range. A new node restores the latest generation and replays the archived WAL after it. Restore fails closed on a missing, corrupted or foreign segment. A graceful shutdown uploads and verifies the whole WAL before it releases the lease. A successor that restored before taking the lease refuses to claim when the previous writer archived more WAL in the meantime. Uploads no longer block lease renewal. New `reddb_serverless_*` metrics report archive lag, archived LSN, upload errors and object PUTs. The S3 backend now reads every page of a bucket listing, so the first WAL retention pass may delete an older backlog beyond the first 1000 keys that listings used to hide. A 401 or 403 on a read is now an authorization error instead of a missing object. A failed or partial download no longer touches the existing file, because downloads land in a temporary file that is renamed into place only after a complete response. Uploads stream from disk instead of buffering the whole file, and every request now has a connect timeout and a stall timeout. With `RED_LEASE_REQUIRED=true`, boot now fails when the bucket accepts a write whose `If-Match` or `If-None-Match` no longer holds, as OCI's S3-compatible API does. The docs now say that the `remote_wal` commit policy is not available.
+
+### Patch Changes
+
+- [#3093](https://github.com/reddb-io/reddb/pull/3093) [`8cf1ec5`](https://github.com/reddb-io/reddb/commit/8cf1ec50138fc2c0c776b573ad66eb2a6f5aed13) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix two S3 backend defects that break the writer lease and serverless snapshot head on real object stores:
+
+  - Read object versions with `curl -I` instead of `-X HEAD`. With `-X HEAD`, curl waits for the `Content-Length` body that a HEAD response never sends. Every version read of a non-empty object then blocked until the server dropped the connection, which takes minutes on Cloudflare R2.
+  - Take the version installed by a conditional PUT from that PUT's own `ETag` response header instead of a follow-up HEAD. A writer that stalled between its PUT and the HEAD could adopt a successor's ETag and then overwrite the successor's lease or snapshot head with its next `If-Match`. A 2xx response without an `ETag` now fails closed.
+
+  Add the opt-in `s3_conditional_writes_live` provider qualification test (`REDDB_S3_CAS_FIXTURE`). It checks create-only and versioned PUTs, conditional DELETE, concurrent compare-and-swap races and lease fencing against a real staging bucket. Cloudflare R2 passes it. The OCI Object Storage S3 Compatibility API ignores `If-Match` on PUT and DELETE, so it must not back `RED_LEASE_REQUIRED=true`.
+
+## 1.44.0
+
+### Patch Changes
+
+- [#3095](https://github.com/reddb-io/reddb/pull/3095) [`43b2d7e`](https://github.com/reddb-io/reddb/commit/43b2d7e31191b086f1578916cffdb4ea9ce8a68d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Group durable single-row autocommit updates across tables and across distinct indexed integer primary keys in the same table. Share a WAL sync across compatible updates and confirm each commit after the batch is durable.
+
+## 1.43.21
+
+### Patch Changes
+
+- Speed up paged joins between tables and documents. RedDB handles larger candidate batches and more pending document writes, reuses B-tree leaves across document lookups, and materializes only the fields needed for joins with simple column projections and sort keys.
+
+## 1.43.20
+
+### Patch Changes
+
+- [#3077](https://github.com/reddb-io/reddb/pull/3077) [`d47a9bf`](https://github.com/reddb-io/reddb/commit/d47a9bfe631f8a524958f403593469f67ba34b7e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A query whose `WHERE` ends in expression predicates (`COALESCE(col, '') <= $1`, `UPPER(col) = 'X'`, `CAST`, `CASE`, arithmetic) no longer gives up the index: the plain conjuncts still pick the candidate rows through the paged BTREE, sorted or hash index, and the expressions are evaluated only on those candidates with the same evaluator, sort, limit and projection as the full scan. On 60k rows such a query went from ~700 ms to ~1.6 ms. Only pure functions qualify, and an expression under OR or NOT, before a plain conjunct, or without an indexed plain conjunct keeps the previous path.
+
+  A parenthesised predicate now ends before any following clause: `WHERE a = $1 AND (b IS NULL OR b <= $2) ORDER BY id LIMIT 10` used to fail with "Unexpected token: ORDER (expected: =, <>, ...)".
+
+## 1.43.19
+
+### Patch Changes
+
+- [#3054](https://github.com/reddb-io/reddb/pull/3054) [`f896642`](https://github.com/reddb-io/reddb/commit/f896642905130f6c2460ce22fa8ec85cd3eb17fd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Range and IN reads through a paged BTREE index no longer wait for a checkpoint, and a checkpoint no longer waits for them: the postings and the overlay are read without the publication lock and checked against a generation the checkpoint bumps before it retires the overlay, and the candidate rows are read with no lock held. A range with no key between its bounds (`BETWEEN 5 AND 3`) answers no rows instead of panicking once a row of the table is resident.
+
+## 1.43.18
+
+### Patch Changes
+
+- [#3049](https://github.com/reddb-io/reddb/pull/3049) [`b1c1604`](https://github.com/reddb-io/reddb/commit/b1c1604e46022b5965f71cdb40cebe07c13480c2) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A lookup by key through a paged HASH index no longer waits for a checkpoint. It took the publication lock to see the published index and the in-memory overlay together, so every SELECT, UPDATE or DELETE by key that arrived during a checkpoint waited for the whole of it (about 1 s on STG platform-db, every 5 minutes). It now reads the published postings without that lock and checks a generation the checkpoint bumps before it resets the overlay; it falls back to the fenced lookup whenever that read cannot vouch for its answer.
+
+## 1.43.17
+
+### Patch Changes
+
+- [#3027](https://github.com/reddb-io/reddb/pull/3027) [`d1c26e4`](https://github.com/reddb-io/reddb/commit/d1c26e4c22942ebc69833b600bb5509256e183b4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A checkpoint publishes its data and its physical metadata in one catalog publication instead of two.
+
+  - Each checkpoint of a disk-paged store used to publish twice: the data, then the physical metadata alone, paying the fixed cost of a publication (format fence, ownership records, catalog switch, manifest and header, their fsyncs) a second time. The metadata is now written before the data publication and goes out with it; nothing in it depends on the data publication. Writes committed after the checkpoint's cut stay in the WAL until the next checkpoint.
+
+## 1.43.16
+
+### Patch Changes
+
+- [#3044](https://github.com/reddb-io/reddb/pull/3044) [`50b263a`](https://github.com/reddb-io/reddb/commit/50b263ae61ae4269631d41a7a87e698c819cc694) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The first checkpoint after a restart that follows ALTER TABLE ADD COLUMN no longer copies the table inside the writers' wait. Its indexes, including the internal COUNT projection, were published under the identity they had before the column was appended; every row keeps its key under the new identity, so the checkpoint applies its delta to those trees and publishes them under the new one. On STG this copy held platform-db writers for 36 s.
+
+- [#3045](https://github.com/reddb-io/reddb/pull/3045) [`ad0904c`](https://github.com/reddb-io/reddb/commit/ad0904c674b24a3419cb61900c76b89eb712dc81) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A parenthesised predicate is the same predicate: `WHERE completed_at IS NULL AND (id = $1)` and `... AND (id = $1 OR id = $2)` lower to the typed filter they have without parentheses, so SELECT, UPDATE and DELETE find their rows through the key and BTREE indexes instead of walking the table. UPDATE and DELETE also read a disjunction of equalities on one column through a BTREE index, as they read `IN (...)`. On STG these statements took about 1 s each on `park_usage_allocations`.
+
+## 1.43.15
+
+### Patch Changes
+
+- [#3036](https://github.com/reddb-io/reddb/pull/3036) [`ee01146`](https://github.com/reddb-io/reddb/commit/ee011469049eaec4ae83dc7b3a30fc4e266dd24a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - On a store that keeps its tables on disk, UPDATE and DELETE find their target rows through BTREE indexes instead of walking the table, and `column IN (…)` is read through a BTREE index value by value (at most 64 values, no more rows than a range read admits).
+
+## 1.43.14
+
+### Patch Changes
+
+- [#3035](https://github.com/reddb-io/reddb/pull/3035) [`636ef71`](https://github.com/reddb-io/reddb/commit/636ef71925e56d9fd92c18c28ad5e08c97986dd2) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A store killed while it writes its WAL during a checkpoint opens again. The file then ends inside a page image, an ownership record or a commit batch; none of those is acted on before it is durable, so recovery treats the WAL as it was before that frame and undoes the pending checkpoint, instead of refusing to open ("incomplete WAL prevents ownership recovery").
+
+## 1.43.13
+
+### Patch Changes
+
+- [#3029](https://github.com/reddb-io/reddb/pull/3029) [`5624e28`](https://github.com/reddb-io/reddb/commit/5624e28b924efd45aae5bd8c5f26f89c348ab34e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `SELECT c FROM t WHERE … GROUP BY c ORDER BY c LIMIT n` over a composite index whose columns are an equality prefix, `c` bounded by a comparison and then the column the rest of the filter bounds is answered by walking the index from group to group, reading a row or two of each, instead of walking the table. Each row is still checked against the complete filter; a group none of whose rows passes sends the statement back to the walk. `IS NOT NULL` now bounds a composite index after an equality prefix.
+
+## 1.43.12
+
+### Patch Changes
+
+- [#3028](https://github.com/reddb-io/reddb/pull/3028) [`617b19a`](https://github.com/reddb-io/reddb/commit/617b19a0c5ccd35cc34badfed008d9924a293909) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A multi-row INSERT into a table that gained a column through ALTER TABLE ADD COLUMN keeps that column's values; they were stored as NULL. A GROUP BY puts rows that lack a grouped column (such as rows written before the column was added) in the NULL group instead of leaving them out.
+
+## 1.43.11
+
+### Patch Changes
+
+- [#3024](https://github.com/reddb-io/reddb/pull/3024) [`34bebab`](https://github.com/reddb-io/reddb/commit/34bebab497ce7223ab2af3572593ea8515fad5ce) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A checkpoint that meets an open transaction writes a delta instead of copying the table, and the transaction's rows stay findable by index after it commits.
+
+  - On a disk-resident table with indexes, any checkpoint taken while a transaction had uncommitted changes on the table copied the whole table, and so did every following checkpoint until the transaction ended. The checkpoint now defers those rows, writes the rest as a delta, and revisits the deferred rows at the next checkpoint, with index entries computed from the same image the data tree publishes.
+  - Fixes a read bug: the index entries of rows written by a transaction that was open while a checkpoint ran were dropped from memory at the end of that checkpoint, so after the commit an index lookup did not find those rows until a later checkpoint copied the table (on 1.43.10: 0 of 50 rows found by index, 50 by a walk). Both the B-tree and hash indexes now keep the entries of the rows a checkpoint deferred.
+  - Fixes index entries missing for good: when a table's very first checkpoint met an open transaction on it, the following checkpoints updated its data in place while keeping the indexes built before, and the table's first disk base was installed with indexes that lacked the transaction's rows (a lookup by key or index did not find them, a walk did). Such a table is now copied with its indexes until its rows are published.
+
 ## 1.43.10
 
 ### Patch Changes

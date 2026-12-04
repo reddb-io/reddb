@@ -163,31 +163,32 @@ or at a volume/image that is copied to production as-is. Do not bootstrap a
 scratch database just to harvest a certificate for another empty database:
 the certificate unseals the vault pages written by that bootstrap run.
 
-```bash
-# Production pattern: bootstrap into a one-off container, capture stdout
-docker run --rm \
-  -v reddb-data:/data \
-  ghcr.io/reddb-io/reddb:latest \
-  bootstrap --path /data/data.rdb \
-            --vault \
-            --username admin \
-            --password "$(openssl rand -base64 24)" \
-            --print-certificate \
-  | tee /tmp/bootstrap.log
+For production, mount the initial admin password as a secret file. Create
+an output directory accessible only to the RedDB service account. Run the
+production preset against the real database volume.
 
-# Now extract the cert and ship it to AWS Secrets Manager
-CERT=$(grep '^certificate:' /tmp/bootstrap.log | awk '{print $2}')
-aws secretsmanager create-secret \
-  --name prod/reddb/certificate \
-  --secret-string "$CERT"
-shred -u /tmp/bootstrap.log
+```bash
+red server \
+  --path /data/data.rdb \
+  --http \
+  --http-bind 127.0.0.1:5000 \
+  --bootstrap-preset production \
+  --bootstrap-admin admin \
+  --bootstrap-admin-password-file /run/secrets/reddb_admin_password \
+  --bootstrap-cert-out /run/reddb/bootstrap/certificate
 ```
+
+The server creates the output file exclusively and gives it mode `0600` on
+Unix. Import it directly into your secret manager using its file input, then
+mount the managed secret as `REDDB_CERTIFICATE_FILE` for subsequent starts.
+Keep the original protected until you have verified the managed copy.
 
 ### Option B — HTTP (`POST /auth/bootstrap`)
 
 Available when the server is already running with `--vault` and no admin
-user exists yet. Useful for managed-service deployments where you can't
-run a one-off container.
+user exists yet. For remote bootstrap, use HTTPS and configure
+`REDDB_BOOTSTRAP_TOKEN_FILE` or `REDDB_BOOTSTRAP_TOKEN` before exposing the
+listener. Send that token in `x-reddb-bootstrap-token`.
 
 ```bash
 curl -X POST http://127.0.0.1:5000/auth/bootstrap \

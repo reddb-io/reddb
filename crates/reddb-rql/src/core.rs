@@ -515,6 +515,9 @@ pub struct DropForeignTableQuery {
 /// Row-level security policy definition.
 #[derive(Debug, Clone)]
 pub struct CreatePolicyQuery {
+    /// Original DDL, including predicate literals and identifier quoting.
+    /// The implicit tenant policy is reconstructed from its tenancy declaration.
+    pub source_sql: Option<std::sync::Arc<str>>,
     pub name: String,
     pub table: String,
     /// Which action this policy gates. `None` = `ALL` (applies to all four).
@@ -965,6 +968,8 @@ pub struct AskQuery {
     pub question: String,
     /// Optional `$N` / `?` parameter slot for the question text.
     pub question_param: Option<usize>,
+    /// Opaque continuation from the previous turn, or `new` to start a conversation.
+    pub thread: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub depth: Option<usize>,
@@ -1454,6 +1459,10 @@ pub struct JoinQuery {
     pub on: JoinCondition,
     /// Post-join filter condition
     pub filter: Option<Filter>,
+    /// Columns used to group the filtered join rows.
+    pub group_by: Vec<FieldRef>,
+    /// Predicate applied to the aggregated groups.
+    pub having: Option<super::Expr>,
     /// Post-join ordering
     pub order_by: Vec<OrderByClause>,
     /// Post-join limit
@@ -1475,6 +1484,8 @@ impl JoinQuery {
             join_type: JoinType::Inner,
             on,
             filter: None,
+            group_by: Vec::new(),
+            having: None,
             order_by: Vec::new(),
             limit: None,
             offset: None,

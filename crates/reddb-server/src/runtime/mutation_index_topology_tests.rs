@@ -415,12 +415,94 @@ fn incomplete_autocommit_update_restores_indexed_preimage() {
 }
 
 #[test]
+fn independent_primary_key_updates_prepare_concurrently() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let runtime = RedDBRuntime::with_options(
+        crate::RedDBOptions::persistent(directory.path().join("point-updates.rdb"))
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0)
+            .with_bounded_disk_residency(true)
+            .with_memory_budget(1 << 30),
+    )
+    .expect("file-backed runtime");
+    runtime
+        .execute_query("CREATE TABLE point_updates (id INTEGER PRIMARY KEY, n INTEGER)")
+        .expect("table");
+    runtime
+        .execute_query("INSERT INTO point_updates (id, n) VALUES (1, 0), (2, 0)")
+        .expect("seed");
+    runtime.checkpoint().expect("checkpoint fixture");
+
+    let (ready_send, ready) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let hook_release = Arc::clone(&release);
+    runtime
+        .index_store_ref()
+        .set_mutation_test_hook(Some(Arc::new(move |collection, phase| {
+            if collection == "point_updates" && phase == MutationTestPhase::DmlPostImageCandidate {
+                ready_send.send(()).expect("arrived at post-image");
+                let (lock, changed) = &*hook_release;
+                let _guard = changed
+                    .wait_while(lock.lock().unwrap(), |released| !*released)
+                    .unwrap();
+            }
+        })));
+    std::thread::scope(|scope| {
+        let writers = [1, 2].map(|id| {
+            let runtime = &runtime;
+            scope.spawn(move || {
+                crate::runtime::mvcc::set_current_connection_id(52_000 + id);
+                runtime.execute_query(&format!(
+                    "UPDATE point_updates SET n = n + 1 WHERE id = {id}"
+                ))
+            })
+        });
+        let overlapped = ready.recv_timeout(TIMEOUT).is_ok() && ready.recv_timeout(TIMEOUT).is_ok();
+        let (inserted_send, inserted) = mpsc::channel();
+        let database = &runtime;
+        let duplicate = scope.spawn(move || {
+            crate::runtime::mvcc::set_current_connection_id(52_003);
+            let result = database.execute_query("INSERT INTO point_updates (id, n) VALUES (1, 9)");
+            inserted_send.send(()).expect("insert finished");
+            result
+        });
+        let insert_finished_early = inserted.recv_timeout(BLOCKING_PROBE).is_ok();
+        let (lock, changed) = &*release;
+        *lock.lock().unwrap() = true;
+        changed.notify_all();
+        for writer in writers {
+            assert_eq!(writer.join().unwrap().expect("update").affected_rows, 1);
+        }
+        assert!(
+            overlapped,
+            "independent rows must reach preparation together"
+        );
+        assert!(
+            !insert_finished_early,
+            "constraint writer must wait for both point updates"
+        );
+        assert!(duplicate.join().expect("insert thread").is_err());
+    });
+    runtime.index_store_ref().set_mutation_test_hook(None);
+    let result = runtime
+        .execute_query("SELECT id FROM point_updates WHERE n = 1")
+        .expect("read both counters");
+    assert_eq!(result.result.records.len(), 2);
+}
+
+#[test]
 fn failed_autocommit_update_preserves_preimage_after_restart() {
-    for phase in [1, 2, 3] {
+    for phase in [1, 2, 3, 4] {
         let directory = tempfile::tempdir().expect("temp directory");
         let path = directory.path().join("update-recovery.rdb");
-        let runtime =
-            RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("runtime");
+        let mut options = crate::RedDBOptions::persistent(&path);
+        if phase == 4 {
+            options = options
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(1 << 30);
+        }
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable cache");
@@ -442,18 +524,46 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
                 .store()
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::SeqCst);
-            runtime.with_deferred_store_wal_for_dml(true, || {
+            let update = || {
                 runtime
                     .execute_query(
                         "UPDATE mutation_records SET record_key = 2 WHERE record_key = 1",
                     )
                     .map(|_| ())
-            })
+            };
+            if phase == 3 {
+                runtime.with_deferred_store_wal_for_dml(true, update)
+            } else {
+                update()
+            }
         };
         assert!(result.is_err(), "failure injection {phase}");
+        if phase == 4 {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("injected row publication failure"));
+            assert_eq!(
+                runtime
+                    .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
+                    .expect("old row after grouped WAL failure")
+                    .result
+                    .records
+                    .len(),
+                1
+            );
+            assert_eq!(
+                runtime
+                    .execute_query("SELECT * FROM mutation_records WHERE record_key = 2")
+                    .expect("new row after grouped WAL failure")
+                    .result
+                    .records
+                    .len(),
+                0
+            );
+        }
         drop(runtime);
-        let reopened =
-            RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(
             reopened
                 .execute_query("SELECT * FROM mutation_records WHERE record_key = 1")
@@ -1380,6 +1490,15 @@ fn rollback_backfill_with_gc(savepoint: bool) {
 
 #[test]
 fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
+    assert_savepoint_journal_available(false);
+}
+
+#[test]
+fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_publication() {
+    assert_savepoint_journal_available(true);
+}
+
+fn assert_savepoint_journal_available(block_publication: bool) {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let id = seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("index");
@@ -1391,13 +1510,28 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
     let topology_lock = runtime
         .index_store_ref()
         .collection_topology_lock(COLLECTION);
-    let topology_guard = topology_lock.write();
+    let store = runtime.db().store();
     let (completed_early, journal_available) = std::thread::scope(|scope| {
         let (started_send, started_receive) = mpsc::channel();
+        let (resume, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == COLLECTION && phase == MutationTestPhase::BeforeUndoTopology {
+                    started_send
+                        .send(())
+                        .expect("undo reached lock acquisition");
+                    waiting
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(TIMEOUT)
+                        .expect("lock probe ready");
+                }
+            })));
         let (done_send, done_receive) = mpsc::channel();
         let runtime = &runtime;
         let rollback = scope.spawn(move || {
-            started_send.send(()).expect("rollback started");
             let result = runtime.execute_query("ROLLBACK TO SAVEPOINT before_update");
             done_send.send(()).expect("rollback complete");
             result
@@ -1405,6 +1539,9 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
         started_receive
             .recv_timeout(TIMEOUT)
             .expect("rollback attempted");
+        let topology_guard = (!block_publication).then(|| topology_lock.write());
+        let publication_guard = block_publication.then(|| store.vault_publication_lock.lock());
+        resume.send(()).expect("resume undo");
         let completed_early = done_receive.recv_timeout(BLOCKING_PROBE).is_ok();
         let journal_available = runtime
             .inner
@@ -1413,6 +1550,7 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
             .is_some();
         // Release before asserting so a failing lock-order probe cannot hang the test.
         drop(topology_guard);
+        drop(publication_guard);
         rollback
             .join()
             .expect("rollback thread")
@@ -1421,11 +1559,11 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_topology() {
     });
     assert!(
         !completed_early,
-        "savepoint undo must coordinate with topology"
+        "savepoint undo must wait for the held lock"
     );
     assert!(
         journal_available,
-        "savepoint undo must not hold the pending journal while waiting for topology"
+        "savepoint undo must leave the pending journal available"
     );
     assert!(runtime
         .index_store_ref()

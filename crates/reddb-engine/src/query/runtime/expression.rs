@@ -268,8 +268,13 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
     a: Value,
     b: Value,
 ) -> Result<Option<Value>, H::Error> {
+    let distinct = op == BinOp::IsDistinctFrom;
+    if op.is_distinctness_comparison() && (a.is_null() || b.is_null()) {
+        let both_null = a.is_null() && b.is_null();
+        return Ok(Some(Value::Boolean(both_null != distinct)));
+    }
     let comparison = match op {
-        BinOp::Eq => Some(CompareOp::Eq),
+        BinOp::Eq | BinOp::IsDistinctFrom | BinOp::IsNotDistinctFrom => Some(CompareOp::Eq),
         BinOp::Ne => Some(CompareOp::Ne),
         BinOp::Lt => Some(CompareOp::Lt),
         BinOp::Le => Some(CompareOp::Le),
@@ -278,9 +283,9 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
         _ => None,
     };
     if let Some(comparison) = comparison {
-        return Ok(Some(Value::Boolean(compare_values(
-            host, &a, &b, comparison,
-        )?)));
+        return Ok(Some(Value::Boolean(
+            compare_values(host, &a, &b, comparison)? != distinct,
+        )));
     }
     Ok(match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arith(op, a, b),
@@ -292,6 +297,12 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
 fn arith(op: BinOp, a: Value, b: Value) -> Option<Value> {
     if let Some(value) = timestamp_ms_arith(op, &a, &b) {
         return Some(value);
+    }
+
+    if op == BinOp::Div {
+        if let Some(result) = super::super::evaluator::divide_signed_integers(&a, &b) {
+            return result.ok();
+        }
     }
 
     let (la, lb) = (value_as_number(&a)?, value_as_number(&b)?);

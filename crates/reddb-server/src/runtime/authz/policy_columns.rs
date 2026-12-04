@@ -581,6 +581,10 @@ pub(crate) fn collect_projection_columns_for_table(
     alias: Option<&str>,
     out: &mut BTreeSet<String>,
 ) {
+    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection) {
+        collect_expr_columns(input, table, alias, out);
+        return;
+    }
     match projection {
         Projection::Column(column) | Projection::Alias(column, _) => {
             match split_qualified_column(column) {
@@ -629,6 +633,10 @@ pub(crate) fn collect_projection_columns_for_table(
             for arg in args {
                 collect_projection_columns_for_table(arg, table, alias, out);
             }
+            if let Some((_, predicate)) = reddb_rql::sql_lowering::aggregate_filter_projection(args)
+            {
+                collect_expr_columns(predicate, table, alias, out);
+            }
         }
         Projection::Expression(_, _) | Projection::All | Projection::Field(_, _) => {}
         Projection::Window { args, .. } => {
@@ -645,6 +653,9 @@ pub(crate) fn collect_projection_columns_for_join_side(
     right: Option<&JoinTableSide>,
     out: &mut HashMap<String, BTreeSet<String>>,
 ) -> RedDBResult<()> {
+    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection) {
+        return collect_expr_columns_for_join_side(input, left, right, out);
+    }
     match projection {
         Projection::Column(column) | Projection::Alias(column, _) => {
             if let Some((qualifier, column)) = split_qualified_column(column) {
@@ -672,6 +683,10 @@ pub(crate) fn collect_projection_columns_for_join_side(
             for arg in args {
                 collect_projection_columns_for_join_side(arg, left, right, out)?;
             }
+            if let Some((_, predicate)) = reddb_rql::sql_lowering::aggregate_filter_projection(args)
+            {
+                collect_expr_columns_for_join_side(predicate, left, right, out)?;
+            }
         }
         Projection::Expression(_, _) | Projection::All | Projection::Field(_, _) => {}
         Projection::Window { args, .. } => {
@@ -679,6 +694,24 @@ pub(crate) fn collect_projection_columns_for_join_side(
                 collect_projection_columns_for_join_side(arg, left, right, out)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn collect_expr_columns_for_join_side(
+    expr: &reddb_rql::ast::Expr,
+    left: Option<&JoinTableSide>,
+    right: Option<&JoinTableSide>,
+    out: &mut HashMap<String, BTreeSet<String>>,
+) -> RedDBResult<()> {
+    let mut columns = Vec::new();
+    reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
+        if let reddb_rql::ast::Expr::Column { field, .. } = expr {
+            columns.push(Projection::Field(field.clone(), None));
+        }
+    });
+    for column in &columns {
+        collect_projection_columns_for_join_side(column, left, right, out)?;
     }
     Ok(())
 }

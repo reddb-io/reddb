@@ -13,8 +13,10 @@ pub(super) use reddb_engine::query::records::{
 };
 use reddb_rql::sql_lowering::effective_table_projections;
 
-fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
-    record.set_arc(sys_key_collection(), Value::text(collection.to_string()));
+pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
+    if !matches!(record.get("collection"), Some(Value::Text(name)) if name.as_ref() == collection) {
+        record.set_arc(sys_key_collection(), Value::text(collection));
+    }
 }
 
 #[inline(never)]
@@ -132,6 +134,17 @@ pub(super) fn scan_runtime_table_source_records_window(
         .collect());
     }
 
+    scan_runtime_table_source_records_matching(db, table, offset, limit, |_| Ok(true))
+}
+
+/// Apply the predicate before counting OFFSET and LIMIT.
+pub(super) fn scan_runtime_table_source_records_matching(
+    db: &RedDB,
+    table: &str,
+    offset: usize,
+    limit: usize,
+    mut matches: impl FnMut(&UnifiedRecord) -> RedDBResult<bool>,
+) -> RedDBResult<Vec<UnifiedRecord>> {
     let store = db.store();
     let manager = store
         .get_collection(table)
@@ -144,28 +157,33 @@ pub(super) fn scan_runtime_table_source_records_window(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let schema = manager.column_schema();
     let mut remaining_offset = offset;
-    crate::runtime::function_budget::try_scan(
+    crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
         |entity| {
             if !db.entity_visible_at_read(table, entity) {
-                return true;
+                return Ok(true);
             }
-            let hydrated =
-                crate::runtime::impl_timeseries::hydrate_timeseries_entity(store.as_ref(), entity);
+            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
+                store.as_ref(),
+                entity,
+            );
             if let Some(mut record) =
                 runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
             {
+                set_source_collection(&mut record, table);
+                if !matches(&record)? {
+                    return Ok(true);
+                }
                 if remaining_offset > 0 {
                     remaining_offset -= 1;
-                    return true;
+                    return Ok(true);
                 }
-                set_source_collection(&mut record, table);
                 records.push(record);
                 if records.len() >= limit {
-                    return false;
+                    return Ok(false);
                 }
             }
-            true
+            Ok(true)
         },
     )?;
     Ok(records)
@@ -814,14 +832,16 @@ pub(super) fn hybrid_candidate_keys(
     }
 }
 
+pub(super) const SOURCE_IDENTITY_FIELDS: [&str; 5] = [
+    "_source_row",
+    "_source_node",
+    "_source_edge",
+    "_source_entity",
+    "_linked_identity",
+];
+
 pub(super) fn runtime_record_identity_key(record: &UnifiedRecord) -> String {
-    for key in [
-        "_source_row",
-        "_source_node",
-        "_source_edge",
-        "_source_entity",
-        "_linked_identity",
-    ] {
+    for key in SOURCE_IDENTITY_FIELDS {
         if let Some(value) = record.get(key) {
             if let Some(fragment) = runtime_identity_fragment(value) {
                 return format!("link:{fragment}");
@@ -1135,6 +1155,9 @@ pub(super) fn merge_hybrid_records(
     merged
 }
 
+pub(super) const JOIN_LEFT_AGGREGATE_INPUTS: &str = "_\0join_left_aggregate_inputs";
+pub(super) const JOIN_RIGHT_AGGREGATE_INPUTS: &str = "_\0join_right_aggregate_inputs";
+
 pub(super) fn merge_join_records(
     left: Option<&UnifiedRecord>,
     right: Option<&UnifiedRecord>,
@@ -1154,6 +1177,9 @@ pub(super) fn merge_join_records(
             false,
             false,
         );
+        if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
+            merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
+        }
     }
 
     if let Some(right_record) = right {

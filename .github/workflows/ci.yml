@@ -254,6 +254,11 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
+      - name: Verify embedded SDK storage modes over stdio
+        working-directory: drivers/js
+        env:
+          REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+        run: node --test --test-name-pattern='^stdio RAM' test/native-engine.e2e.test.mjs
       - name: Install Bun workspace dependencies
         run: |
           corepack enable
@@ -477,6 +482,7 @@ jobs:
           cargo test --locked -p reddb-io-server --features backend-s3 --test operational_backup_restore
           cargo test --locked -p reddb-io-server --features backend-s3 --test s3_rotating_credentials_live --no-run
           cargo test --locked -p reddb-io-server --features backend-s3 --test operational_offline_r2_live --no-run
+          cargo test --locked -p reddb-io-server --features backend-s3 --test serverless_archive_r2_live --no-run
       - run: cargo clippy --locked --all -- -D warnings
       - name: Generate command coverage matrix
         run: cargo run --locked -p reddb-io-server --bin command-coverage > command-coverage.md
@@ -488,6 +494,35 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+
+  serverless-wal-archive:
+    name: Serverless WAL archive drills (RPO, restore, fencing)
+    needs:
+      - gate
+      - platforms
+    if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-rust-1.91.0
+          cache-on-failure: "true"
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Real `red` binary against an R2-semantics S3 server
+        run: cargo test --locked -p reddb-io --features backend-s3 --test serverless_wal_archive
+      - name: Takeover after a stale restore
+        run: cargo test --locked -p reddb-io-server --features backend-s3 --test serverless_wal_archive_takeover
 
   rql-conformance:
     # PRD #1098 / ADR 0053 — the `reddb-io-rql` crate owns the

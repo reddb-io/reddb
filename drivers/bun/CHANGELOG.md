@@ -1,5 +1,173 @@
 # @reddb-io/client-bun
 
+## 1.48.4
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.4
+
+## 1.48.3
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.3
+
+## 1.48.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.2
+
+## 1.48.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.1
+
+## 1.48.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.48.0
+
+## 1.47.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.47.0
+
+## 1.46.4
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.46.4
+
+## 1.46.3
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.46.3
+
+## 1.46.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.46.2
+
+## 1.46.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.46.1
+
+## 1.46.0
+
+### Patch Changes
+
+- Updated dependencies [[`bd491f6`](https://github.com/reddb-io/reddb/commit/bd491f673005102f59eb0be10651da8a64f9adb7)]:
+  - @reddb-io/client@1.46.0
+
+## 1.45.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.45.0
+
+## 1.44.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.44.0
+
+## 1.43.21
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.21
+
+## 1.43.20
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.20
+
+## 1.43.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.19
+
+## 1.43.18
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.18
+
+## 1.43.17
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.17
+
+## 1.43.16
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.16
+
+## 1.43.15
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.15
+
+## 1.43.14
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.14
+
+## 1.43.13
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.13
+
+## 1.43.12
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.12
+
+## 1.43.11
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.43.11
+
 ## 1.43.10
 
 ### Patch Changes

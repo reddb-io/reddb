@@ -95,6 +95,8 @@ pub struct Parser<'a> {
     pub(crate) tokens_consumed: usize,
     /// Maximum token budget for this parse.
     pub(crate) max_tokens: usize,
+    /// EXISTS expressions are currently admitted in table HAVING predicates.
+    allow_having_exists: bool,
 }
 
 /// Placeholder style locked in by the first placeholder seen.
@@ -106,6 +108,10 @@ pub(crate) enum PlaceholderMode {
 }
 
 impl<'a> Parser<'a> {
+    pub(crate) fn source_through_current_token(&self) -> &'a str {
+        &self.lexer.source()[..self.current.end.offset as usize]
+    }
+
     /// Create a new parser with default DoS limits.
     pub fn new(input: &'a str) -> Result<Self, ParseError> {
         Self::with_limits(input, ParserLimits::default())
@@ -134,6 +140,7 @@ impl<'a> Parser<'a> {
             question_count: 0,
             tokens_consumed: 0,
             max_tokens: limits.max_tokens,
+            allow_having_exists: false,
         })
     }
 
@@ -387,6 +394,8 @@ impl<'a> Parser<'a> {
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus

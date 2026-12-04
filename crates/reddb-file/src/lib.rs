@@ -198,10 +198,11 @@ pub use file_format::{
     write_paged_encryption_marker_and_header, DatabaseHeader, DatabaseHeaderError, PagedDwbEntry,
     PagedDwbFrameError, PagedEncryptionHeader, PagedPageHeader, PagedSuperblockSelection,
     PhysicalFileHeader, BLOOM_SEGMENT_V2_MAGIC, COLUMN_BLOCK_MAGIC, COLUMN_BLOCK_VERSION_V1,
-    DWB_MAGIC, FILE_CAPABILITIES_SUPPORTED, FILE_CAPABILITY_CATALOG_ROOT, FILE_CAPABILITY_CRON,
-    FILE_CAPABILITY_DISK_RESIDENCY, FILE_CAPABILITY_TEMPERATURE, PAGED_CELL_HEADER_SIZE,
-    PAGED_CELL_POINTER_SIZE, PAGED_DWB_ENTRY_HEADER_SIZE, PAGED_DWB_ENTRY_SIZE,
-    PAGED_DWB_HEADER_SIZE, PAGED_ENCRYPTION_HEADER_SIZE, PAGED_ENCRYPTION_KEY_CHECK_BLOB_SIZE,
+    DWB_MAGIC, FILE_CAPABILITIES_SUPPORTED, FILE_CAPABILITY_CATALOG_ROOT,
+    FILE_CAPABILITY_COMPACT_VALUES, FILE_CAPABILITY_CRON, FILE_CAPABILITY_DISK_RESIDENCY,
+    FILE_CAPABILITY_TEMPERATURE, PAGED_CELL_HEADER_SIZE, PAGED_CELL_POINTER_SIZE,
+    PAGED_DWB_ENTRY_HEADER_SIZE, PAGED_DWB_ENTRY_SIZE, PAGED_DWB_HEADER_SIZE,
+    PAGED_ENCRYPTION_HEADER_SIZE, PAGED_ENCRYPTION_KEY_CHECK_BLOB_SIZE,
     PAGED_ENCRYPTION_KEY_CHECK_PLAINTEXT_SIZE, PAGED_ENCRYPTION_MARKER,
     PAGED_ENCRYPTION_MARKER_OFFSET, PAGED_ENCRYPTION_SALT_SIZE, PAGED_PAGE_HEADER_SIZE,
     PAGED_PAGE_SIZE, PAGED_SUPERBLOCK_SLOT_COUNT, PAGED_SUPERBLOCK_SLOT_SIZE,
@@ -409,6 +410,19 @@ pub use salvage::{
 };
 pub use scrub::{
     scrub_embedded_store, StorageScrubFinding, StorageScrubReport, StorageScrubVerifiedCounters,
+};
+#[cfg(feature = "full")]
+pub use serverless::{
+    decode_serverless_generation_manifest_json, decode_serverless_wal_segment,
+    encode_serverless_generation_manifest_json, encode_serverless_wal_segment,
+    parse_serverless_sha256_hex, parse_serverless_wal_segment_key,
+    push_serverless_wal_segment_frame, serverless_generation_manifest_key,
+    serverless_generation_prefix, serverless_generations_root, serverless_root_key,
+    serverless_sha256_hex, serverless_wal_epoch_prefix, serverless_wal_prefix,
+    serverless_wal_segment_key, validate_serverless_generation_relative_path,
+    ServerlessGenerationFile, ServerlessGenerationFileRole, ServerlessGenerationManifest,
+    ServerlessGenerationRef, ServerlessWalEpoch, ServerlessWalSegment, ServerlessWalSegmentHeader,
+    SERVERLESS_GENERATION_HEAD_FORMAT_VERSION,
 };
 #[cfg(feature = "full")]
 pub use serverless::{

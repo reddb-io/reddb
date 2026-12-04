@@ -239,13 +239,17 @@ pub type BindError = UserParamError;
 /// Walk `expr`, collecting parameter placeholders that carry source spans.
 pub fn scan_parameters(expr: &QueryExpr) -> Vec<ParameterRef> {
     let mut out = Vec::new();
-    visit_query_expr(expr, &mut |e| {
-        if let Expr::Parameter { index, span } = e {
-            out.push(ParameterRef {
-                index: *index,
-                span: *span,
-            });
+    visit_query_expr(expr, &mut |e| match e {
+        Expr::Parameter { index, span } => out.push(ParameterRef {
+            index: *index,
+            span: *span,
+        }),
+        Expr::FunctionCall { name, args, .. } if name == reddb_rql::ast::EXISTS_EXPR => {
+            if let Some(Expr::Subquery { query, .. }) = args.first() {
+                out.extend(scan_parameters(&query.query));
+            }
         }
+        _ => {}
     });
     out
 }
@@ -1218,6 +1222,9 @@ fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
         QueryExpr::Join(q) => {
             visit_query_expr(&q.left, visit);
             visit_query_expr(&q.right, visit);
+            if let Some(having) = &q.having {
+                visit_expr(having, visit);
+            }
             for item in &q.return_items {
                 if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
                     visit_expr(expr, visit);
@@ -1277,7 +1284,8 @@ fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
     }
 }
 
-fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, visit: &mut F) {
+/// Visit an expression and its children in the current query scope.
+pub fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, visit: &mut F) {
     visit(expr);
     match expr {
         Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => {}

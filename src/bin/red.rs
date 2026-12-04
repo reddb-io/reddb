@@ -29,6 +29,9 @@ use reddb_client::http::{HttpClient, HttpOptions};
 use reddb_client::{format_query_result, JsonValue, QueryResult, RowFormat};
 use reddb_types::encoding::json_escape;
 
+#[path = "vcs_impact/mod.rs"]
+mod vcs_impact;
+
 // ---------------------------------------------------------------------------
 // JSON output helpers
 // ---------------------------------------------------------------------------
@@ -54,10 +57,18 @@ fn json_ok(command: &str, data: &str) {
 /// in-memory runtime so one-shot commands like `red query "SELECT 1"`
 /// still work for smoke tests.
 fn open_local_runtime(flags: &HashMap<String, FlagValue>) -> Result<reddb::RedDBRuntime, String> {
+    open_local_runtime_with_read_only(flags, false)
+}
+
+fn open_local_runtime_with_read_only(
+    flags: &HashMap<String, FlagValue>,
+    read_only: bool,
+) -> Result<reddb::RedDBRuntime, String> {
     match flag_string(flags, "path") {
         Some(path) if !path.is_empty() => {
             let storage_profile = resolve_storage_profile(flags, "local")?;
             let options = reddb::api::RedDBOptions::persistent(&path)
+                .with_read_only(read_only)
                 .with_bounded_disk_residency(flag_bool(flags, "bounded-disk-residency"))
                 .with_storage_profile(storage_profile)
                 .map_err(|e| format!("storage profile: {e}"))?;
@@ -210,6 +221,16 @@ fn run_ephemeral_query(
                 }
             }
             let result = reddb_client::embedded::query_result_from_runtime(&qr);
+            if !json_mode && row_format == RowFormat::Table && !dry_run {
+                if let Some(answer) = reddb_client::row_format::format_ask_answer(
+                    sql,
+                    &result,
+                    cli_flag_supplied(args, "verbose", 'v'),
+                ) {
+                    println!("{answer}");
+                    std::process::exit(0);
+                }
+            }
             emit_data_result(
                 "query",
                 &result,
@@ -295,7 +316,9 @@ fn resolve_mcp_client_options(
     }
     if !matches!(
         spec.target,
-        reddb_wire::ConnectionTarget::Memory | reddb_wire::ConnectionTarget::File { .. }
+        reddb_wire::ConnectionTarget::Memory
+            | reddb_wire::ConnectionTarget::Temporary
+            | reddb_wire::ConnectionTarget::File { .. }
     ) && matches!(spec.auth, reddb_wire::ConnectionAuth::Anonymous)
     {
         return Err(format!(
@@ -440,7 +463,9 @@ fn validate_mcp_remote_connect(options: &mut McpClientOptions) -> Result<(), Str
         reddb_wire::ConnectionTarget::GrpcCluster { .. } => {
             Err("red mcp: clustered MCP client URLs are not supported yet".to_string())
         }
-        reddb_wire::ConnectionTarget::Memory | reddb_wire::ConnectionTarget::File { .. } => Ok(()),
+        reddb_wire::ConnectionTarget::Memory
+        | reddb_wire::ConnectionTarget::Temporary
+        | reddb_wire::ConnectionTarget::File { .. } => Ok(()),
     }
 }
 
@@ -1472,7 +1497,25 @@ fn run_data_command(
         .map_err(|err| err.to_string());
     let result = result.and_then(|result| close_result.map(|()| result));
     match result {
-        Ok(result) => emit_data_result(command, &result, row_format, json_mode, dry_run),
+        Ok(result) => {
+            if command == "query"
+                && !json_mode
+                && row_format == RowFormat::Table
+                && dry_run.is_none()
+            {
+                if let Some(answer) = remaining.first().and_then(|sql| {
+                    reddb_client::row_format::format_ask_answer(
+                        sql,
+                        &result,
+                        flag_bool(flags, "verbose"),
+                    )
+                }) {
+                    println!("{answer}");
+                    return;
+                }
+            }
+            emit_data_result(command, &result, row_format, json_mode, dry_run);
+        }
         Err(err) => {
             if json_mode {
                 json_error(command, &err);
@@ -1874,6 +1917,16 @@ fn run_cli() {
             }
         }
 
+        "rest" => match cli::rest::run(remaining, &result.flags, wants_json(&result.flags)) {
+            Ok(output) => println!("{output}"),
+            Err(error) => {
+                if wants_json(&result.flags) {
+                    json_error("rest", &error);
+                }
+                eprintln!("rest: {error}");
+                std::process::exit(1);
+            }
+        },
         "doctor" => {
             std::process::exit(run_doctor(&result));
         }
@@ -1899,7 +1952,7 @@ fn run_cli() {
                     json_error("server", &err.to_string());
                 }
                 eprintln!("red server: {err}");
-                std::process::exit(1);
+                std::process::exit(server_failure_exit_code(&err));
             }
         }
 
@@ -1989,20 +2042,35 @@ fn run_cli() {
                     json_error("replica", &err.to_string());
                 }
                 eprintln!("red replica: {err}");
-                std::process::exit(1);
+                std::process::exit(server_failure_exit_code(&err));
             }
         }
 
         "rpc" => {
             let stdio = result.flags.get("stdio").is_some_and(|v| v.is_truthy());
             if !stdio {
-                eprintln!("Usage: red rpc --stdio [--path file | --connect grpc://host:port]");
+                eprintln!("Usage: red rpc --stdio [--memory | --temporary | --path file | --connect grpc://host:port]");
                 eprintln!("Only --stdio mode is currently implemented.");
+                std::process::exit(1);
+            }
+            let memory = flag_bool(&result.flags, "memory");
+            let temporary = flag_bool(&result.flags, "temporary");
+            let connect = flag_string(&result.flags, "connect").filter(|arg| !arg.is_empty());
+            let path = flag_string(&result.flags, "path").filter(|arg| !arg.is_empty());
+            if [memory, temporary, connect.is_some(), path.is_some()]
+                .into_iter()
+                .filter(|enabled| *enabled)
+                .count()
+                > 1
+            {
+                eprintln!(
+                    "rpc: --memory, --temporary, --path and --connect are mutually exclusive"
+                );
                 std::process::exit(1);
             }
             // Remote mode: --connect grpc://host:port forwards every
             // JSON-RPC call via tonic. No local engine is opened.
-            if let Some(connect) = flag_string(&result.flags, "connect") {
+            if let Some(connect) = connect {
                 if !connect.is_empty() {
                     let token = flag_string(&result.flags, "token").filter(|s| !s.is_empty());
                     let endpoint = match reddb_wire::parse(&connect) {
@@ -2021,7 +2089,13 @@ fn run_cli() {
                 }
             }
             // Local mode: open the engine in-process (path or memory).
-            let rt = open_local_runtime(&result.flags).unwrap_or_else(|err| {
+            // The legacy implicit local mode and --temporary both use a temporary file.
+            let rt = if memory {
+                reddb::RedDBRuntime::memory_only().map_err(|err| err.to_string())
+            } else {
+                open_local_runtime(&result.flags)
+            }
+            .unwrap_or_else(|err| {
                 eprintln!("rpc: {err}");
                 std::process::exit(1);
             });
@@ -2231,6 +2305,9 @@ fn run_cli() {
                     reddb_wire::ConnectionTarget::Memory => {
                         Some(reddb_wire::ConnectionTarget::Memory)
                     }
+                    reddb_wire::ConnectionTarget::Temporary => {
+                        Some(reddb_wire::ConnectionTarget::Temporary)
+                    }
                     reddb_wire::ConnectionTarget::File { path } => {
                         Some(reddb_wire::ConnectionTarget::File { path: path.clone() })
                     }
@@ -2249,6 +2326,9 @@ fn run_cli() {
                 .unwrap_or_default();
             let runtime = match url_embedded_target {
                 Some(reddb_wire::ConnectionTarget::Memory) => {
+                    reddb::runtime::RedDBRuntime::memory_only().unwrap()
+                }
+                Some(reddb_wire::ConnectionTarget::Temporary) => {
                     reddb::runtime::RedDBRuntime::in_memory().unwrap()
                 }
                 Some(reddb_wire::ConnectionTarget::File { path }) => {
@@ -2408,6 +2488,7 @@ fn run_cli() {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "localhost:6380".to_string());
             let token = result.flags.get("token").map(|v| v.as_str_value());
+            let verbose = flag_bool(&result.flags, "verbose");
             let one_shot_query = result.flags.get("query").map(|v| v.as_str_value());
 
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2434,7 +2515,10 @@ fn run_cli() {
                             if json_mode {
                                 json_ok("connect", &json);
                             } else {
-                                println!("{}", json);
+                                println!(
+                                    "{}",
+                                    reddb_client::repl::display_reply(&query, json, verbose)
+                                );
                             }
                         }
                         Err(e) => {
@@ -2447,7 +2531,7 @@ fn run_cli() {
                     }
                 } else {
                     // Interactive REPL -- JSON mode not applicable
-                    reddb::client::repl::run_repl(&mut client).await;
+                    reddb_client::repl::run_repl_with_verbosity(&mut client, verbose).await;
                 }
             });
         }
@@ -4098,6 +4182,20 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let json_mode = wants_json(flags);
     let subcommand = remaining.first().map(|s| s.as_str()).unwrap_or("help");
     let args: Vec<&str> = remaining.iter().skip(1).map(|s| s.as_str()).collect();
+    if subcommand == "impact" {
+        match vcs_impact::run(flags, &args) {
+            Ok(text) if json_mode => json_ok("vcs.impact", &text),
+            Ok(text) => print!("{text}"),
+            Err(error) => {
+                if json_mode {
+                    json_error("vcs.impact", &error);
+                }
+                eprintln!("vcs impact error: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     let rt = match open_local_runtime(flags) {
         Ok(rt) => rt,
@@ -4533,7 +4631,7 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
         }
         _ => Err(format!(
             "Unknown vcs subcommand `{subcommand}`\n\n\
-             Usage: red vcs <commit|branch|branches|tag|tags|checkout|merge|reset|log|status|lca|resolve|versioned> [args] [flags]\n"
+             Usage: red vcs <commit|branch|branches|tag|tags|checkout|merge|reset|log|status|lca|resolve|versioned|impact> [args] [flags]\n"
         )),
     };
 
@@ -4865,6 +4963,17 @@ fn build_server_config(
             .map(PathBuf::from),
         bootstrap,
     })
+}
+
+/// `RED_DATA_MISSING` (a must-exist boot found no store) exits with its own
+/// status so an orchestrator can tell it apart from every other failure.
+fn server_failure_exit_code(err: &str) -> i32 {
+    use reddb::storage::existing_store::{MISSING_STORE_ERROR_CODE, MISSING_STORE_EXIT_CODE};
+    if err.contains(MISSING_STORE_ERROR_CODE) {
+        MISSING_STORE_EXIT_CODE
+    } else {
+        1
+    }
 }
 
 fn validate_auth_bootstrap_env_for_cluster_shape(

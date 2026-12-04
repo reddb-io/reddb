@@ -37,6 +37,24 @@ pub(super) fn identity(schema: Option<&[String]>) -> SecondaryIndexIdentity {
     }
 }
 
+/// The identities of this projection under the schemas the collection had
+/// before columns were appended to it. Its key holds a row's visibility; the
+/// schema only locates the moderation marker, so a prefix that holds the
+/// marker exactly when the schema does gives every row the same key. A
+/// projection built without any schema is replaced, not continued.
+fn predecessors(schema: Option<&[String]>) -> Vec<SecondaryIndexIdentity> {
+    use reddb_engine::storage::visibility::MODERATION_STATUS_FIELD;
+    let Some(schema) = schema else {
+        return Vec::new();
+    };
+    let marked = |columns: &[String]| columns.iter().any(|name| name == MODERATION_STATUS_FIELD);
+    (1..schema.len())
+        .map(|columns| &schema[..columns])
+        .filter(|prefix| marked(prefix) == marked(schema))
+        .map(|prefix| identity(Some(prefix)))
+        .collect()
+}
+
 pub(super) struct VisibilityProjection {
     pub(super) schema: Option<Arc<Vec<String>>>,
 }
@@ -49,6 +67,7 @@ pub(super) struct CountProjectionSeed {
 
 pub(super) struct CountProjectionSeedCollector {
     identity: SecondaryIndexIdentity,
+    predecessors: Vec<SecondaryIndexIdentity>,
     projector: Arc<dyn SecondaryIndexProjector>,
     postings: Vec<[u8; 25]>,
     max_rows: usize,
@@ -59,6 +78,7 @@ impl CountProjectionSeedCollector {
         let max_rows = max_bytes / 25;
         (max_rows != 0).then(|| Self {
             identity: identity(schema.as_deref().map(Vec::as_slice)),
+            predecessors: predecessors(schema.as_deref().map(Vec::as_slice)),
             projector: Arc::new(VisibilityProjection { schema }),
             postings: Vec::new(),
             max_rows,
@@ -144,8 +164,18 @@ impl SecondaryIndexProjector for VisibilityProjection {
     }
 }
 
-fn visible(snapshot: Option<&SnapshotContext>, xmin: u64, xmax: u64, hidden: bool) -> bool {
-    !hidden && snapshot.map_or(xmax == 0, |context| visibility_check(context, xmin, xmax))
+fn visible(
+    snapshot: Option<&SnapshotContext>,
+    id: EntityId,
+    xmin: u64,
+    xmax: u64,
+    hidden: bool,
+) -> bool {
+    !hidden
+        && snapshot.map_or(xmax == 0, |context| {
+            (xmax == 0 || !context.hides_contested_predecessor(id))
+                && visibility_check(context, xmin, xmax)
+        })
 }
 
 /// A private, retired tree is durably owned after each batch. It is never
@@ -418,7 +448,7 @@ impl UnifiedStore {
                 NAME.to_owned(),
                 super::secondary_index::SecondaryIndexSpec {
                     identity: seed.identity.clone(),
-                    predecessors: Vec::new(),
+                    predecessors: seed.predecessors,
                     projector: seed.projector,
                     deferred: false,
                     optional: false,
@@ -564,10 +594,11 @@ impl UnifiedStore {
         let schema = self
             .get_collection(collection)
             .and_then(|manager| manager.column_schema());
-        self.register_secondary_index(
+        self.register_secondary_index_after(
             collection,
             NAME,
             identity(schema.as_deref().map(Vec::as_slice)),
+            predecessors(schema.as_deref().map(Vec::as_slice)),
             Arc::new(VisibilityProjection { schema }),
         )
     }
@@ -645,7 +676,7 @@ impl UnifiedStore {
             if !manager.backing_row_is_shadowed(id) {
                 let xmin = u64::from_be_bytes(key[..8].try_into().expect("eight-byte xmin"));
                 let xmax = u64::from_be_bytes(key[8..16].try_into().expect("eight-byte xmax"));
-                count += u64::from(visible(snapshot, xmin, xmax, key[16] != 0));
+                count += u64::from(visible(snapshot, id, xmin, xmax, key[16] != 0));
             }
             Ok(())
         })?;
@@ -654,6 +685,7 @@ impl UnifiedStore {
         manager.for_each_entity(|entity| {
             count += u64::from(visible(
                 snapshot,
+                entity.id,
                 entity.xmin,
                 entity.xmax,
                 moderation_hidden(entity, schema.as_deref().map(Vec::as_slice)),

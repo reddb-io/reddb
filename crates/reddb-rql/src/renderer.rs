@@ -276,6 +276,8 @@ fn render_bin_op(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsDistinctFrom => "IS DISTINCT FROM",
+        BinOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
         BinOp::And => "AND",
         BinOp::Or => "OR",
         _ => "",

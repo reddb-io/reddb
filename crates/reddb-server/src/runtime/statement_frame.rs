@@ -101,6 +101,11 @@ pub(crate) trait ReadFrame {
     /// or feed RLS policy lookups without re-reading thread-locals.
     fn identity(&self) -> Option<(&str, Role)>;
 
+    /// Immutable credential principal behind the SQL identity projection.
+    fn auth_principal(&self) -> Option<&crate::auth::UserId> {
+        None
+    }
+
     /// MVCC snapshot the statement reads against. For autocommit
     /// this is a fresh snapshot; inside an active transaction it
     /// is the txn's snapshot; under AS OF it is the resolved
@@ -326,6 +331,7 @@ pub(super) struct StatementExecutionFrame {
     /// Auth identity captured at frame-build time. `None` for
     /// embedded / anonymous callers.
     identity: Option<(String, Role)>,
+    auth_principal: Option<crate::auth::UserId>,
     /// `Some(xid)` when AS OF resolved to a historical xid; `None`
     /// for live reads.
     as_of_floor: Option<Xid>,
@@ -488,7 +494,8 @@ impl StatementExecutionFrame {
         };
         // Branch and tag references can move without changing the query text.
         // The result cache key does not include the resolved snapshot.
-        let cache_safe = as_of_floor.is_none()
+        let cache_safe = !super::execution_context::UncachedResults::active()
+            && as_of_floor.is_none()
             && branch.is_none()
             && graph_insert_xid.is_none()
             && runtime.result_cache_safe(conn_id);
@@ -542,6 +549,7 @@ impl StatementExecutionFrame {
             cache_safe,
             effective_scope,
             identity,
+            auth_principal: super::execution_context::current_auth_principal(),
             as_of_floor,
             requires_index_fallback,
             hidden_writers_only,
@@ -641,6 +649,16 @@ impl StatementExecutionFrame {
         result: &RuntimeQueryResult,
         scopes: HashSet<String>,
     ) {
+        self.write_result_cache_for_query(runtime, result, scopes, None);
+    }
+
+    pub(super) fn write_result_cache_for_query(
+        &self,
+        runtime: &RedDBRuntime,
+        result: &RuntimeQueryResult,
+        scopes: HashSet<String>,
+        range: Option<crate::storage::unified::store::ResultCacheRange>,
+    ) {
         if self.should_write_result_cache(result) {
             runtime.put_result_cache_entry(
                 self.cache_key(),
@@ -648,6 +666,7 @@ impl StatementExecutionFrame {
                     result: result.clone(),
                     cached_at: std::time::Instant::now(),
                     scopes,
+                    range,
                     data_epoch: self.cache_data_epoch.unwrap_or(0),
                 },
                 self.cache_data_epoch,
@@ -949,6 +968,9 @@ impl ReadFrame for StatementExecutionFrame {
     fn identity(&self) -> Option<(&str, Role)> {
         self.identity.as_ref().map(|(u, r)| (u.as_str(), *r))
     }
+    fn auth_principal(&self) -> Option<&crate::auth::UserId> {
+        self.auth_principal.as_ref()
+    }
 
     fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -1036,6 +1058,9 @@ impl ReadFrame for EffectiveScope {
     }
     fn identity(&self) -> Option<(&str, Role)> {
         self.identity.as_ref().map(|(u, r)| (u.as_str(), *r))
+    }
+    fn auth_principal(&self) -> Option<&crate::auth::UserId> {
+        self.auth_principal.as_ref()
     }
     fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -1266,7 +1291,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn result_cache_safe(&self, conn_id: u64) -> bool {
+    pub(super) fn result_cache_safe(&self, conn_id: u64) -> bool {
         let has_unsafe_xids = self
             .inner
             .transaction_state

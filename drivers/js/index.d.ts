@@ -288,6 +288,8 @@ export class KvClient {
     value: unknown,
     options?: { collection?: string; expireMs?: number; tags?: string[] },
   ): Promise<QueryResult>
+  /** Atomically add a positive integer and return the updated counter. TTL is in milliseconds. */
+  incr(key: string, options?: { collection?: string; by?: number; expireMs?: number }): Promise<number | bigint>
   get(key: string, options?: { collection?: string }): Promise<unknown | null>
   getMany(keys: string[], options?: { collection?: string }): Promise<Array<unknown | null>>
   exists(key: string, options?: { collection?: string }): Promise<{ exists: boolean }>
@@ -570,7 +572,8 @@ export class RedDB {
  * Connect to a RedDB instance.
  *
  * Accepted URI schemes:
- *   - `memory://`              — ephemeral in-memory database
+ *   - `memory://`              — ephemeral RAM-backed database
+ *   - `tmp://`                 — ephemeral file-backed database
  *   - `file:///absolute/path`  — embedded, persisted to disk
  *
  * Remote URI schemes throw `EMBEDDED_ONLY`; use @reddb-io/client.
@@ -608,7 +611,7 @@ export interface ParsedUri {
   originalUri: string
 }
 
-/** Parse any URI (red://, memory://, file://, grpc://, http(s)://) into a normalised shape. */
+/** Parse any URI (red://, memory://, tmp://, file://, grpc://, http(s)://) into a normalised shape. */
 export function parseUri(uri: string): ParsedUri
 
 /** Derive the HTTP `/auth/login` URL from a parsed URI. */

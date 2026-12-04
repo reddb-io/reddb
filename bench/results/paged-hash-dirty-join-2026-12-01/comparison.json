@@ -1,0 +1,968 @@
+{
+  "statement": "SELECT o.id AS owner, p.seq AS seq FROM join_documents p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq",
+  "expected_rows": [
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 2
+    },
+    {
+      "owner": "chave-00000-caf\u00e9",
+      "seq": 16000
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2000
+    },
+    {
+      "owner": "chave-01000-caf\u00e9",
+      "seq": 2001
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4000
+    },
+    {
+      "owner": "chave-02000-caf\u00e9",
+      "seq": 4001
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6000
+    },
+    {
+      "owner": "chave-03000-caf\u00e9",
+      "seq": 6001
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8000
+    },
+    {
+      "owner": "chave-04000-caf\u00e9",
+      "seq": 8001
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10000
+    },
+    {
+      "owner": "chave-05000-caf\u00e9",
+      "seq": 10001
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12000
+    },
+    {
+      "owner": "chave-06000-caf\u00e9",
+      "seq": 12001
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14000
+    },
+    {
+      "owner": "chave-07000-caf\u00e9",
+      "seq": 14001
+    },
+    {
+      "owner": "chave-16000-caf\u00e9",
+      "seq": 0
+    }
+  ],
+  "documents": 16000,
+  "body_bytes_per_document": 3072,
+  "key_type": "text",
+  "uncheckpointed_writes": [
+    "INSERT INTO join_documents DOCUMENT VALUES ({\"owner\": \"chave-00000-caf\\u00e9\", \"seq\": 16000, \"body\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"})",
+    "UPDATE join_documents SET owner = 'chave-16000-caf\u00e9' WHERE seq = 0",
+    "UPDATE join_documents SET owner = 'chave-00000-caf\u00e9' WHERE seq = 2",
+    "DELETE FROM join_documents WHERE seq = 1"
+  ],
+  "engines": {
+    "before": {
+      "revision": "75cb792dcf089a327976164ea6f37b83774d1094",
+      "binary_sha256": "d120ef308845de0dfcaa92ff07a9214ed0ee90a81165f5e4ae943cb9be82a159"
+    },
+    "after": {
+      "revision": "c5e369b686eeda8f222b9d20af1ef11b07b0d1c7",
+      "binary_sha256": "3bc992ea75d6e14b1526f73c740bb7e0f4faafa7dc2be3e4befac3c126d5c35a"
+    }
+  },
+  "publication": {
+    "before": {
+      "ms": 651.3421,
+      "file_bytes_before": 83263488,
+      "file_bytes_after": 84541440,
+      "pending_wal_bytes": 12821,
+      "live_query": {
+        "ms": 1116.2177,
+        "process_read_bytes": 0,
+        "rss_bytes_before": 137859072,
+        "rss_bytes_peak": 216223744,
+        "verified_rows": 17
+      },
+      "live_resident_postings": 0
+    },
+    "after": {
+      "ms": 3434.8009,
+      "file_bytes_before": 83263488,
+      "file_bytes_after": 84541440,
+      "pending_wal_bytes": 12821,
+      "live_query": {
+        "ms": 14.5029,
+        "process_read_bytes": 98304,
+        "rss_bytes_before": 137965568,
+        "rss_bytes_peak": 138612736,
+        "verified_rows": 17
+      },
+      "live_resident_postings": 5
+    }
+  },
+  "samples": [
+    {
+      "round": 0,
+      "case": "before",
+      "first": {
+        "ms": 994.2031,
+        "process_read_bytes": 78774272,
+        "rss_bytes_before": 51752960,
+        "rss_bytes_peak": 214130688,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 715.5405,
+          "process_read_bytes": 278528,
+          "rss_bytes_before": 134524928,
+          "rss_bytes_peak": 212484096,
+          "verified_rows": 17
+        },
+        {
+          "ms": 598.505,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135385088,
+          "rss_bytes_peak": 210919424,
+          "verified_rows": 17
+        },
+        {
+          "ms": 697.3444,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135614464,
+          "rss_bytes_peak": 214118400,
+          "verified_rows": 17
+        },
+        {
+          "ms": 632.1412,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 135974912,
+          "rss_bytes_peak": 210501632,
+          "verified_rows": 17
+        },
+        {
+          "ms": 669.4724,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136159232,
+          "rss_bytes_peak": 213118976,
+          "verified_rows": 17
+        },
+        {
+          "ms": 615.909,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136331264,
+          "rss_bytes_peak": 213061632,
+          "verified_rows": 17
+        },
+        {
+          "ms": 657.0485,
+          "process_read_bytes": 98304,
+          "rss_bytes_before": 136331264,
+          "rss_bytes_peak": 212254720,
+          "verified_rows": 17
+        },
+        {
+          "ms": 645.3554,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136568832,
+          "rss_bytes_peak": 213254144,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 0,
+      "case": "after",
+      "first": {
+        "ms": 9.8988,
+        "process_read_bytes": 704512,
+        "rss_bytes_before": 52105216,
+        "rss_bytes_peak": 55373824,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 8.9839,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55373824,
+          "rss_bytes_peak": 55742464,
+          "verified_rows": 17
+        },
+        {
+          "ms": 7.5429,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55742464,
+          "rss_bytes_peak": 55742464,
+          "verified_rows": 17
+        },
+        {
+          "ms": 10.427,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55562240,
+          "rss_bytes_peak": 55955456,
+          "verified_rows": 17
+        },
+        {
+          "ms": 9.648,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55955456,
+          "rss_bytes_peak": 55975936,
+          "verified_rows": 17
+        },
+        {
+          "ms": 8.1963,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55975936,
+          "rss_bytes_peak": 55996416,
+          "verified_rows": 17
+        },
+        {
+          "ms": 8.261,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55996416,
+          "rss_bytes_peak": 55996416,
+          "verified_rows": 17
+        },
+        {
+          "ms": 8.1158,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55984128,
+          "rss_bytes_peak": 55984128,
+          "verified_rows": 17
+        },
+        {
+          "ms": 9.8963,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55959552,
+          "rss_bytes_peak": 56020992,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "case": "after",
+      "first": {
+        "ms": 14.5583,
+        "process_read_bytes": 704512,
+        "rss_bytes_before": 51994624,
+        "rss_bytes_peak": 55377920,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 12.0271,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55377920,
+          "rss_bytes_peak": 55603200,
+          "verified_rows": 17
+        },
+        {
+          "ms": 15.5413,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55603200,
+          "rss_bytes_peak": 55619584,
+          "verified_rows": 17
+        },
+        {
+          "ms": 13.4901,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55619584,
+          "rss_bytes_peak": 55619584,
+          "verified_rows": 17
+        },
+        {
+          "ms": 13.0458,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55562240,
+          "rss_bytes_peak": 55681024,
+          "verified_rows": 17
+        },
+        {
+          "ms": 15.273,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55681024,
+          "rss_bytes_peak": 55681024,
+          "verified_rows": 17
+        },
+        {
+          "ms": 16.4563,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 55242752,
+          "rss_bytes_peak": 56037376,
+          "verified_rows": 17
+        },
+        {
+          "ms": 12.9173,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56037376,
+          "rss_bytes_peak": 56037376,
+          "verified_rows": 17
+        },
+        {
+          "ms": 20.0907,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56020992,
+          "rss_bytes_peak": 56078336,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "case": "before",
+      "first": {
+        "ms": 1227.5626,
+        "process_read_bytes": 79151104,
+        "rss_bytes_before": 50647040,
+        "rss_bytes_peak": 211931136,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 1067.9207,
+          "process_read_bytes": 360448,
+          "rss_bytes_before": 134660096,
+          "rss_bytes_peak": 212635648,
+          "verified_rows": 17
+        },
+        {
+          "ms": 839.701,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 135876608,
+          "rss_bytes_peak": 212955136,
+          "verified_rows": 17
+        },
+        {
+          "ms": 805.2752,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136003584,
+          "rss_bytes_peak": 213372928,
+          "verified_rows": 17
+        },
+        {
+          "ms": 638.3494,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 135962624,
+          "rss_bytes_peak": 213368832,
+          "verified_rows": 17
+        },
+        {
+          "ms": 633.6268,
+          "process_read_bytes": 65536,
+          "rss_bytes_before": 135852032,
+          "rss_bytes_peak": 213458944,
+          "verified_rows": 17
+        },
+        {
+          "ms": 623.8112,
+          "process_read_bytes": 16384,
+          "rss_bytes_before": 136060928,
+          "rss_bytes_peak": 213463040,
+          "verified_rows": 17
+        },
+        {
+          "ms": 593.7375,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136151040,
+          "rss_bytes_peak": 213663744,
+          "verified_rows": 17
+        },
+        {
+          "ms": 604.3572,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136261632,
+          "rss_bytes_peak": 211537920,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "case": "before",
+      "first": {
+        "ms": 998.2026,
+        "process_read_bytes": 78528512,
+        "rss_bytes_before": 51879936,
+        "rss_bytes_peak": 211533824,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 865.643,
+          "process_read_bytes": 327680,
+          "rss_bytes_before": 134529024,
+          "rss_bytes_peak": 212414464,
+          "verified_rows": 17
+        },
+        {
+          "ms": 801.3429,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 135073792,
+          "rss_bytes_peak": 215216128,
+          "verified_rows": 17
+        },
+        {
+          "ms": 694.6049,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 135774208,
+          "rss_bytes_peak": 212848640,
+          "verified_rows": 17
+        },
+        {
+          "ms": 633.755,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136134656,
+          "rss_bytes_peak": 210997248,
+          "verified_rows": 17
+        },
+        {
+          "ms": 616.5647,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 135905280,
+          "rss_bytes_peak": 213118976,
+          "verified_rows": 17
+        },
+        {
+          "ms": 688.5138,
+          "process_read_bytes": 32768,
+          "rss_bytes_before": 136052736,
+          "rss_bytes_peak": 212959232,
+          "verified_rows": 17
+        },
+        {
+          "ms": 730.1036,
+          "process_read_bytes": 32768,
+          "rss_bytes_before": 136327168,
+          "rss_bytes_peak": 213012480,
+          "verified_rows": 17
+        },
+        {
+          "ms": 867.4046,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136622080,
+          "rss_bytes_peak": 213127168,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "case": "after",
+      "first": {
+        "ms": 3053.4674,
+        "process_read_bytes": 1425408,
+        "rss_bytes_before": 53161984,
+        "rss_bytes_peak": 56889344,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 14.6924,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56889344,
+          "rss_bytes_peak": 57200640,
+          "verified_rows": 17
+        },
+        {
+          "ms": 13.0504,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57200640,
+          "rss_bytes_peak": 57315328,
+          "verified_rows": 17
+        },
+        {
+          "ms": 14.6455,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57315328,
+          "rss_bytes_peak": 57344000,
+          "verified_rows": 17
+        },
+        {
+          "ms": 11.2916,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57344000,
+          "rss_bytes_peak": 57344000,
+          "verified_rows": 17
+        },
+        {
+          "ms": 11.2458,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57339904,
+          "rss_bytes_peak": 57380864,
+          "verified_rows": 17
+        },
+        {
+          "ms": 11.634,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57380864,
+          "rss_bytes_peak": 57503744,
+          "verified_rows": 17
+        },
+        {
+          "ms": 12.6969,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57503744,
+          "rss_bytes_peak": 57638912,
+          "verified_rows": 17
+        },
+        {
+          "ms": 14.2534,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 57614336,
+          "rss_bytes_peak": 57614336,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "case": "after",
+      "first": {
+        "ms": 11.3389,
+        "process_read_bytes": 704512,
+        "rss_bytes_before": 51871744,
+        "rss_bytes_peak": 55472128,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 9.355,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55472128,
+          "rss_bytes_peak": 55885824,
+          "verified_rows": 17
+        },
+        {
+          "ms": 8.5717,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55885824,
+          "rss_bytes_peak": 55918592,
+          "verified_rows": 17
+        },
+        {
+          "ms": 8.1881,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55635968,
+          "rss_bytes_peak": 55771136,
+          "verified_rows": 17
+        },
+        {
+          "ms": 10.0531,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 55771136,
+          "rss_bytes_peak": 56008704,
+          "verified_rows": 17
+        },
+        {
+          "ms": 9.1786,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55967744,
+          "rss_bytes_peak": 56020992,
+          "verified_rows": 17
+        },
+        {
+          "ms": 11.7124,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56020992,
+          "rss_bytes_peak": 56020992,
+          "verified_rows": 17
+        },
+        {
+          "ms": 13.8406,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56004608,
+          "rss_bytes_peak": 56250368,
+          "verified_rows": 17
+        },
+        {
+          "ms": 12.9346,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56000512,
+          "rss_bytes_peak": 56254464,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "case": "before",
+      "first": {
+        "ms": 932.6834,
+        "process_read_bytes": 78790656,
+        "rss_bytes_before": 51798016,
+        "rss_bytes_peak": 211898368,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 783.5572,
+          "process_read_bytes": 278528,
+          "rss_bytes_before": 134746112,
+          "rss_bytes_peak": 212860928,
+          "verified_rows": 17
+        },
+        {
+          "ms": 683.0531,
+          "process_read_bytes": 163840,
+          "rss_bytes_before": 136077312,
+          "rss_bytes_peak": 210685952,
+          "verified_rows": 17
+        },
+        {
+          "ms": 642.3779,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136384512,
+          "rss_bytes_peak": 213245952,
+          "verified_rows": 17
+        },
+        {
+          "ms": 590.4675,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136429568,
+          "rss_bytes_peak": 213217280,
+          "verified_rows": 17
+        },
+        {
+          "ms": 806.2443,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136536064,
+          "rss_bytes_peak": 213442560,
+          "verified_rows": 17
+        },
+        {
+          "ms": 737.7127,
+          "process_read_bytes": 65536,
+          "rss_bytes_before": 136298496,
+          "rss_bytes_peak": 213438464,
+          "verified_rows": 17
+        },
+        {
+          "ms": 794.8291,
+          "process_read_bytes": 16384,
+          "rss_bytes_before": 136425472,
+          "rss_bytes_peak": 213663744,
+          "verified_rows": 17
+        },
+        {
+          "ms": 776.2859,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136364032,
+          "rss_bytes_peak": 213557248,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 4,
+      "case": "before",
+      "first": {
+        "ms": 758.9365,
+        "process_read_bytes": 78626816,
+        "rss_bytes_before": 51630080,
+        "rss_bytes_peak": 209854464,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 667.6903,
+          "process_read_bytes": 409600,
+          "rss_bytes_before": 134205440,
+          "rss_bytes_peak": 210694144,
+          "verified_rows": 17
+        },
+        {
+          "ms": 790.9868,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135147520,
+          "rss_bytes_peak": 212672512,
+          "verified_rows": 17
+        },
+        {
+          "ms": 746.7425,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135884800,
+          "rss_bytes_peak": 212865024,
+          "verified_rows": 17
+        },
+        {
+          "ms": 727.2084,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136126464,
+          "rss_bytes_peak": 212934656,
+          "verified_rows": 17
+        },
+        {
+          "ms": 803.1568,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136298496,
+          "rss_bytes_peak": 212852736,
+          "verified_rows": 17
+        },
+        {
+          "ms": 826.1593,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 136220672,
+          "rss_bytes_peak": 213118976,
+          "verified_rows": 17
+        },
+        {
+          "ms": 803.7662,
+          "process_read_bytes": 32768,
+          "rss_bytes_before": 136380416,
+          "rss_bytes_peak": 213118976,
+          "verified_rows": 17
+        },
+        {
+          "ms": 871.0465,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136552448,
+          "rss_bytes_peak": 213295104,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 4,
+      "case": "after",
+      "first": {
+        "ms": 56.0147,
+        "process_read_bytes": 966656,
+        "rss_bytes_before": 52297728,
+        "rss_bytes_peak": 55844864,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 12.0115,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55844864,
+          "rss_bytes_peak": 56545280,
+          "verified_rows": 17
+        },
+        {
+          "ms": 12.2041,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56274944,
+          "rss_bytes_peak": 56778752,
+          "verified_rows": 17
+        },
+        {
+          "ms": 13.1422,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56778752,
+          "rss_bytes_peak": 56778752,
+          "verified_rows": 17
+        },
+        {
+          "ms": 9.721,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56733696,
+          "rss_bytes_peak": 56852480,
+          "verified_rows": 17
+        },
+        {
+          "ms": 9.8724,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56852480,
+          "rss_bytes_peak": 56852480,
+          "verified_rows": 17
+        },
+        {
+          "ms": 10.742,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56696832,
+          "rss_bytes_peak": 56881152,
+          "verified_rows": 17
+        },
+        {
+          "ms": 10.2696,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56881152,
+          "rss_bytes_peak": 56881152,
+          "verified_rows": 17
+        },
+        {
+          "ms": 11.4253,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56786944,
+          "rss_bytes_peak": 56856576,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 5,
+      "case": "after",
+      "first": {
+        "ms": 14.9741,
+        "process_read_bytes": 704512,
+        "rss_bytes_before": 52011008,
+        "rss_bytes_peak": 55451648,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 8.9115,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55451648,
+          "rss_bytes_peak": 55685120,
+          "verified_rows": 17
+        },
+        {
+          "ms": 10.8788,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 55685120,
+          "rss_bytes_peak": 56033280,
+          "verified_rows": 17
+        },
+        {
+          "ms": 10.4268,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56033280,
+          "rss_bytes_peak": 56033280,
+          "verified_rows": 17
+        },
+        {
+          "ms": 9.8818,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56000512,
+          "rss_bytes_peak": 56004608,
+          "verified_rows": 17
+        },
+        {
+          "ms": 12.2442,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56004608,
+          "rss_bytes_peak": 56168448,
+          "verified_rows": 17
+        },
+        {
+          "ms": 10.4803,
+          "process_read_bytes": 262144,
+          "rss_bytes_before": 56168448,
+          "rss_bytes_peak": 56320000,
+          "verified_rows": 17
+        },
+        {
+          "ms": 10.8447,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56311808,
+          "rss_bytes_peak": 56311808,
+          "verified_rows": 17
+        },
+        {
+          "ms": 12.5369,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 56287232,
+          "rss_bytes_peak": 56287232,
+          "verified_rows": 17
+        }
+      ]
+    },
+    {
+      "round": 5,
+      "case": "before",
+      "first": {
+        "ms": 833.3665,
+        "process_read_bytes": 78708736,
+        "rss_bytes_before": 51617792,
+        "rss_bytes_peak": 211668992,
+        "verified_rows": 17
+      },
+      "warm": [
+        {
+          "ms": 690.1278,
+          "process_read_bytes": 344064,
+          "rss_bytes_before": 134660096,
+          "rss_bytes_peak": 212889600,
+          "verified_rows": 17
+        },
+        {
+          "ms": 709.8393,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 135696384,
+          "rss_bytes_peak": 213327872,
+          "verified_rows": 17
+        },
+        {
+          "ms": 639.9762,
+          "process_read_bytes": 81920,
+          "rss_bytes_before": 136278016,
+          "rss_bytes_peak": 210763776,
+          "verified_rows": 17
+        },
+        {
+          "ms": 616.7695,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136581120,
+          "rss_bytes_peak": 213262336,
+          "verified_rows": 17
+        },
+        {
+          "ms": 727.8526,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 137089024,
+          "rss_bytes_peak": 213712896,
+          "verified_rows": 17
+        },
+        {
+          "ms": 910.266,
+          "process_read_bytes": 32768,
+          "rss_bytes_before": 136572928,
+          "rss_bytes_peak": 213725184,
+          "verified_rows": 17
+        },
+        {
+          "ms": 803.0202,
+          "process_read_bytes": 16384,
+          "rss_bytes_before": 136568832,
+          "rss_bytes_peak": 211808256,
+          "verified_rows": 17
+        },
+        {
+          "ms": 811.5253,
+          "process_read_bytes": 0,
+          "rss_bytes_before": 136617984,
+          "rss_bytes_peak": 213659648,
+          "verified_rows": 17
+        }
+      ]
+    }
+  ],
+  "complete": true,
+  "candidate_postings": 17,
+  "replay_resident_postings": 3,
+  "median_first": {
+    "before": {
+      "ms": 963.44325,
+      "process_read_bytes": 78741504.0,
+      "rss_bytes_peak": 211783680.0
+    },
+    "after": {
+      "ms": 14.7662,
+      "process_read_bytes": 704512.0,
+      "rss_bytes_peak": 55461888.0
+    }
+  },
+  "old_reader_verified": true
+}

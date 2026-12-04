@@ -7,15 +7,24 @@ use super::super::*;
 use super::policy_columns::*;
 use crate::auth::column_policy_gate::ColumnAccessRequest;
 use crate::auth::UserId;
-use reddb_rql::ast::TableSource;
+use reddb_rql::ast::{Expr, TableSource};
 
 impl RedDBRuntime {
     /// Apply table-level read authorization and RLS rewriting for a
     /// relational SELECT leaf.
     pub(crate) fn authorize_relational_table_select(
         &self,
+        table: TableQuery,
+        frame: &dyn super::super::statement_frame::ReadFrame,
+    ) -> RedDBResult<Option<TableQuery>> {
+        self.authorize_relational_table_select_with_columns(table, frame, Default::default())
+    }
+
+    pub(in crate::runtime) fn authorize_relational_table_select_with_columns(
+        &self,
         mut table: TableQuery,
         frame: &dyn super::super::statement_frame::ReadFrame,
+        columns: BTreeSet<String>,
     ) -> RedDBResult<Option<TableQuery>> {
         if let Some(TableSource::Subquery(inner)) = table.source.take() {
             let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
@@ -23,7 +32,7 @@ impl RedDBRuntime {
             return Ok(Some(table));
         }
 
-        self.check_table_column_projection_authz(&table, frame)?;
+        self.check_table_column_projection_authz_with_columns(&table, frame, columns)?;
 
         if self.inner.rls_enabled_tables.read().contains(&table.table) {
             return Ok(inject_rls_filters(self, frame, table));
@@ -93,6 +102,15 @@ impl RedDBRuntime {
         table: &TableQuery,
         frame: &dyn super::super::statement_frame::ReadFrame,
     ) -> RedDBResult<()> {
+        self.check_table_column_projection_authz_with_columns(table, frame, Default::default())
+    }
+
+    pub(in crate::runtime) fn check_table_column_projection_authz_with_columns(
+        &self,
+        table: &TableQuery,
+        frame: &dyn super::super::statement_frame::ReadFrame,
+        mut columns: BTreeSet<String>,
+    ) -> RedDBResult<()> {
         // A source-free scalar SELECT (`SELECT CURRENT_USER()`, `SELECT 1`,
         // ...) parses to the synthetic `any` table but reads no user rows,
         // so table-read authorization does not apply. Secret/KV/CONFIG
@@ -111,8 +129,8 @@ impl RedDBRuntime {
         // Resolve the projection after deciding whether the principal may
         // read the table at all: resolving first turned "no such table" into
         // an existence oracle for principals with no grant on it.
-        let columns = match self.resolved_table_projection_columns(table) {
-            Ok(columns) => columns,
+        match self.resolved_table_projection_columns(table) {
+            Ok(projected) => columns.extend(projected),
             Err(resolve_err) => {
                 let probe = ColumnAccessRequest::select(table.table.clone(), Vec::<String>::new());
                 let principal = UserId::from_parts(frame.effective_scope(), username);
@@ -126,14 +144,14 @@ impl RedDBRuntime {
                     table.table
                 )));
             }
-        };
+        }
         check_select_columns(
             &auth_store,
             username,
             role,
             frame.effective_scope(),
             &table.table,
-            columns,
+            columns.into_iter().collect(),
         )
     }
 
@@ -165,7 +183,23 @@ impl RedDBRuntime {
         frame: &dyn super::super::statement_frame::ReadFrame,
     ) -> RedDBResult<()> {
         let mut by_table: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let projections = reddb_rql::sql_lowering::effective_join_projections(join);
+        let mut projections = reddb_rql::sql_lowering::effective_join_projections(join);
+        projections.extend(
+            join.group_by
+                .iter()
+                .cloned()
+                .map(|field| Projection::Field(field, None)),
+        );
+        if let Some(having) = &join.having {
+            reddb_engine::query::parameters::visit_expr(having, &mut |expr| {
+                if let Expr::Column { field, .. } = expr {
+                    if !matches!(field, FieldRef::TableColumn { table, column } if table.is_empty() && column == "*")
+                    {
+                        projections.push(Projection::Field(field.clone(), None));
+                    }
+                }
+            });
+        }
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
         for (table, columns) in by_table {

@@ -40,7 +40,7 @@ fn open_with_budget(path: &Path, bytes: u64) -> RedDBRuntime {
 }
 
 #[test]
-fn checkpoint_publishes_one_data_catalog_and_one_metadata_catalog() {
+fn checkpoint_publishes_data_and_metadata_in_one_catalog() {
     let directory = tempfile::tempdir().expect("temporary database");
     let db = open(&directory.path().join("catalog-count.rdb"));
     db.execute_query("CREATE TABLE catalog_count (v INTEGER)")
@@ -59,7 +59,7 @@ fn checkpoint_publishes_one_data_catalog_and_one_metadata_catalog() {
         store
             .published_ownership_epoch()
             .expect("read final catalog"),
-        before + 2
+        before + 1
     );
 }
 

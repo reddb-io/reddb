@@ -277,7 +277,10 @@ fn peek_top_level_as_of(sql: &str) -> Option<crate::application::vcs::AsOfSpec> 
 
 pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
     match expr {
-        QueryExpr::Table(t) => out.push(t.table.clone()),
+        QueryExpr::Table(t) => {
+            out.push(t.table.clone());
+            super::having_exists::visit_having_exists(t, |inner| walk_collections(inner, out));
+        }
         QueryExpr::Join(j) => {
             walk_collections(&j.left, out);
             walk_collections(&j.right, out);

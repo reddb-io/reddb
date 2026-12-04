@@ -168,7 +168,7 @@ pub(crate) async fn connect(uri: &str) -> Result<DynTransport> {
     })?;
     if matches!(
         spec.target,
-        ConnectionTarget::Memory | ConnectionTarget::File { .. }
+        ConnectionTarget::Memory | ConnectionTarget::Temporary | ConnectionTarget::File { .. }
     ) {
         return transport::connect(spec.target).await;
     }

@@ -261,20 +261,22 @@ pub enum Token {
     Star,    // *
     Slash,   // /
     Percent, // %
+    Tilde,   // ~
 
     // Delimiters
-    LParen,   // (
-    RParen,   // )
-    LBracket, // [
-    RBracket, // ]
-    LBrace,   // {
-    RBrace,   // }
-    Comma,    // ,
-    Dot,      // .
-    Colon,    // :
-    Semi,     // ;
-    Dollar,   // $
-    Question, // ?
+    LParen,      // (
+    RParen,      // )
+    LBracket,    // [
+    RBracket,    // ]
+    LBrace,      // {
+    RBrace,      // }
+    Comma,       // ,
+    Dot,         // .
+    Colon,       // :
+    DoubleColon, // ::
+    Semi,        // ;
+    Dollar,      // $
+    Question,    // ?
 
     // Named-argument syntax (e.g. `louvain(g, resolution => 0.5)`)
     FatArrow, // =>
@@ -491,6 +493,7 @@ impl fmt::Display for Token {
             Token::Star => write!(f, "*"),
             Token::Slash => write!(f, "/"),
             Token::Percent => write!(f, "%"),
+            Token::Tilde => write!(f, "~"),
             Token::LParen => write!(f, "("),
             Token::RParen => write!(f, ")"),
             Token::LBracket => write!(f, "["),
@@ -500,6 +503,7 @@ impl fmt::Display for Token {
             Token::Comma => write!(f, ","),
             Token::Dot => write!(f, "."),
             Token::Colon => write!(f, ":"),
+            Token::DoubleColon => write!(f, "::"),
             Token::Semi => write!(f, ";"),
             Token::Dollar => write!(f, "$"),
             Token::Question => write!(f, "?"),
@@ -625,6 +629,7 @@ impl std::error::Error for LexerError {}
 pub const JSON_LITERAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// RQL Lexer
+#[derive(Clone)]
 pub struct Lexer<'a> {
     /// Original input text — kept so the JSON sub-mode can slice raw
     /// bytes between `{` and the matching `}` without re-tokenising.
@@ -849,6 +854,10 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 Token::Percent
             }
+            '~' => {
+                self.advance();
+                Token::Tilde
+            }
             '(' => {
                 self.advance();
                 Token::LParen
@@ -889,7 +898,12 @@ impl<'a> Lexer<'a> {
             '.' => self.scan_dot()?,
             ':' => {
                 self.advance();
-                Token::Colon
+                if self.peek() == Some(':') {
+                    self.advance();
+                    Token::DoubleColon
+                } else {
+                    Token::Colon
+                }
             }
             ';' => {
                 self.advance();

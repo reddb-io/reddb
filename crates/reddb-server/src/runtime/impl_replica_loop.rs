@@ -982,22 +982,11 @@ impl RedDBRuntime {
                                 ) {
                                     Ok(crate::replication::logical::ApplyOutcome::Applied) => {
                                         self.invalidate_result_cache_for_table(&change.collection);
-                                        since_lsn = since_lsn.max(change.lsn);
-                                        batch_applied_lsn = Some(since_lsn);
-                                        applied_relay_records.push((change.lsn, &record.data));
                                     }
                                     Ok(
                                         crate::replication::logical::ApplyOutcome::Idempotent
                                         | crate::replication::logical::ApplyOutcome::Skipped,
-                                    ) => {
-                                        // The local cursor can be ahead of the primary slot when
-                                        // a process stops after cursor persistence but before ACK.
-                                        // Re-run the relay write idempotently so it validates the
-                                        // already-durable segment, then repeat cursor + ACK.
-                                        since_lsn = since_lsn.max(applier.last_applied_lsn());
-                                        batch_applied_lsn = Some(since_lsn);
-                                        applied_relay_records.push((change.lsn, &record.data));
-                                    }
+                                    ) => {}
                                     Err(err) => {
                                         self.inner.replica_apply_metrics.record(err.kind());
                                         // Issue #205 — emit operator-grade event
@@ -1070,6 +1059,8 @@ impl RedDBRuntime {
                                         break;
                                     }
                                 }
+                                batch_applied_lsn = Some(since_lsn.max(change.lsn));
+                                applied_relay_records.push((change.lsn, &record.data));
                             }
                             if let Some(applied_lsn) = batch_applied_lsn {
                                 if let Err(err) = self.record_replica_relay_batch(
@@ -1099,6 +1090,9 @@ impl RedDBRuntime {
                                     }
                                 }
                                 if !ack_failed {
+                                    // On storage failure pull the same records again, even if the
+                                    // in-memory applier already accepted them.
+                                    since_lsn = applied_lsn;
                                     pending_ack_lsn = Some(applied_lsn);
                                     maybe_crash_replica_loop(
                                         REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK,

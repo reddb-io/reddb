@@ -194,12 +194,21 @@ impl TransactionState {
                 name: name.to_string(),
             })?;
         let savepoint_xid = context.savepoints[position].1;
-        let aborted_xids = context
+        let mut aborted_xids = context
             .savepoints
             .split_off(position)
             .into_iter()
             .map(|(_, xid)| xid)
             .collect::<Vec<_>>();
+        // RELEASE removes the name, but the enclosing savepoint still owns
+        // the child's changes, including its deferred physical and logical WAL.
+        context.released_sub_xids.retain(|&xid| {
+            if xid < savepoint_xid {
+                return true;
+            }
+            aborted_xids.push(xid);
+            false
+        });
         drop(contexts);
 
         let rollback = RollbackToSavepoint {
@@ -334,6 +343,8 @@ mod tests {
     fn savepoint_release_and_rollback_follow_nested_sequence() {
         let state = TransactionState::new();
         let parent_xid = state.begin(21, IsolationLevel::SnapshotIsolation);
+        let prior = state.savepoint(21, "prior").unwrap();
+        state.release_savepoint(21, "prior").unwrap();
         let outer_xid = state
             .savepoint(21, "outer")
             .expect("transaction should accept a savepoint");
@@ -357,7 +368,10 @@ mod tests {
             .expect("savepoint should exist")
             .expect("connection should have an active transaction");
         assert_eq!(rolled_back.savepoint_xid, outer_xid);
-        assert_eq!(rolled_back.aborted_xids, vec![outer_xid, nested_xid]);
+        assert_eq!(
+            rolled_back.aborted_xids,
+            vec![outer_xid, nested_xid, released_xid]
+        );
         assert_eq!(state.writer_xid(21), Some(parent_xid));
         assert!(state.snapshot_manager().is_aborted(outer_xid));
         assert!(state.snapshot_manager().is_aborted(nested_xid));
@@ -368,7 +382,9 @@ mod tests {
             .expect("connection should have an active transaction");
         assert!(!state.snapshot_manager().is_active(parent_xid));
         assert!(!state.snapshot_manager().is_active(released_xid));
-        assert!(!state.snapshot_manager().is_aborted(released_xid));
+        assert!(state.snapshot_manager().is_aborted(released_xid));
+        assert!(!state.snapshot_manager().is_aborted(prior));
+        assert!(!state.snapshot_manager().is_active(prior));
     }
 
     #[test]

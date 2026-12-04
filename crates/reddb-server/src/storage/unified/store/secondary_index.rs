@@ -264,6 +264,21 @@ impl UnifiedStore {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, false)
     }
 
+    /// As [`Self::register_secondary_index`], for an index whose identity
+    /// moved because columns were appended to the collection's schema: a
+    /// tree published under one of `predecessors` holds the same key for
+    /// every row.
+    pub(super) fn register_secondary_index_after(
+        &self,
+        collection: &str,
+        name: &str,
+        identity: SecondaryIndexIdentity,
+        predecessors: Vec<SecondaryIndexIdentity>,
+        projector: Arc<dyn SecondaryIndexProjector>,
+    ) -> Result<(), StoreError> {
+        self.register_secondary_index_as(collection, name, identity, predecessors, projector, false)
+    }
+
     /// Register an index that statements can do without: one a user declared.
     /// A missing tree for it does not hold up opening the store.
     pub fn register_optional_secondary_index(
@@ -408,6 +423,37 @@ impl UnifiedStore {
                     spec.identity == *identity && spec.predecessors.contains(&published)
                 });
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
+    }
+
+    /// [`Self::secondary_index`] without the publication lock, for a reader that
+    /// must not wait for a checkpoint. The data tree and the key generation are
+    /// read under their own locks; a checkpoint between the two reads makes
+    /// them disagree and the answer is `None`, as it is for a generation that
+    /// is not this index's: the caller then takes the fenced path. The returned
+    /// handle pins both trees, so their pages outlive a retirement.
+    pub(crate) fn secondary_index_unfenced(
+        &self,
+        collection: &str,
+        name: &str,
+        identity: &SecondaryIndexIdentity,
+    ) -> Option<SecondaryIndexRead> {
+        let collection = Self::canonical_collection(collection);
+        let (published, tree, data) = {
+            let trees = self.btree_indices.read();
+            let data = trees.get(collection)?;
+            let keys = self.key_indices.read();
+            let generation = keys.get(collection)?;
+            if !generation.source.ptr_eq(&Arc::downgrade(data)) {
+                return None;
+            }
+            let index = generation.secondary.get(name)?;
+            (
+                index.identity.clone(),
+                Arc::clone(&index.tree),
+                Arc::clone(data),
+            )
+        };
+        (published == *identity).then(|| SecondaryIndexRead::with_source(tree, data))
     }
 
     /// The next checkpoint publishes the removal. Already-pinned readers keep

@@ -410,6 +410,7 @@ impl RedDB {
     }
 
     pub(crate) fn with_initialized_metadata(self) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut boot_metadata = None;
         if self.options.mode == StorageMode::Persistent {
             // A damaged authoritative record must never fall back to stale sidecars.
             let has_internal_metadata = self.load_internal_physical_metadata()?.is_some();
@@ -421,6 +422,7 @@ impl RedDB {
                     if !has_internal_metadata && !self.options.read_only {
                         self.persist_physical_metadata_record(&metadata)?;
                     }
+                    boot_metadata = Some(metadata);
                 }
                 Err(error)
                     if error
@@ -439,7 +441,7 @@ impl RedDB {
             // This avoids the recursive catalog_model_snapshot → physical_metadata loop
             // that caused stack overflow / 12-second hang on startup.
         }
-        self.load_collection_ttl_defaults_from_metadata();
+        self.load_collection_ttl_defaults_from_metadata(boot_metadata.as_ref());
         // Single-file artifact: collection contracts ride the store's binary
         // dump, not the metadata sidecar (which is never written in this
         // profile). Seed the contract cache from that blob so each
@@ -456,7 +458,9 @@ impl RedDB {
         // Issue #866 — rehydrate the hypertable chunk spine before the
         // API opens so chunk routing / pruning / TTL work immediately
         // after a restart.
-        self.load_hypertables_from_metadata();
+        if let Some(metadata) = &boot_metadata {
+            self.load_hypertables_from_metadata(metadata);
+        }
         // Pending deliveries retain their persisted lock deadlines on recovery
         // (ADR 0020). The lifecycle lazily reclaims expired locks on delivery;
         // deleting every pending row here would redeliver still-owned work.

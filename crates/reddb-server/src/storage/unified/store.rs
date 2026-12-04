@@ -429,6 +429,8 @@ mod checkpoint_cold_append;
 mod checkpoint_delta;
 mod checkpoint_wal;
 mod commit;
+#[cfg(test)]
+mod commit_bench;
 mod config_keys;
 mod impl_entities;
 mod impl_file;
@@ -486,8 +488,13 @@ mod impl_vault_import;
 mod key_index;
 mod keyed_write;
 mod result_cache_epoch;
+pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;
-pub(crate) use row_publication::RowPublication;
+mod wal_archive_tap;
+pub(crate) use row_publication::{RowPublication, VersionedRowPublication};
+pub(crate) use wal_archive_tap::{
+    SealedWalSegment, WalArchiveCut, WalArchiveTap, WalArchiveTapStatus,
+};
 mod mvcc_reclaim;
 pub(crate) use mvcc_reclaim::MvccReclaimCursor;
 pub(crate) mod count_index;

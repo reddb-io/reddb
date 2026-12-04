@@ -532,7 +532,12 @@ fn binop_result_type(op: BinOp, lhs: DataType, rhs: DataType) -> Result<DataType
                 Err(TypeError::OperatorMismatch { op, lhs, rhs })
             }
         }
-        Eq | Ne | Lt | Le | Gt | Ge => {
+        IsDistinctFrom | IsNotDistinctFrom
+            if lhs == DataType::Nullable || rhs == DataType::Nullable =>
+        {
+            Ok(DataType::Boolean)
+        }
+        Eq | Ne | Lt | Le | Gt | Ge | IsDistinctFrom | IsNotDistinctFrom => {
             // Same type → trivial. Different types → must share a
             // category and have an implicit-cast bridge in either
             // direction.

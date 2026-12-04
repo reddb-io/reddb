@@ -52,6 +52,7 @@ fn is_scalar_function(name: &str) -> bool {
             | "LAST"
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
+            | "SUM_DISTINCT"
             | "MONEY"
             | "MONEY_ASSET"
             | "MONEY_MINOR"
@@ -62,7 +63,7 @@ fn is_scalar_function(name: &str) -> bool {
     )
 }
 
-fn is_aggregate_function(name: &str) -> bool {
+pub(super) fn is_aggregate_function(name: &str) -> bool {
     matches!(
         name,
         "COUNT"
@@ -80,6 +81,7 @@ fn is_aggregate_function(name: &str) -> bool {
             | "LAST"
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
+            | "SUM_DISTINCT"
     )
 }
 
@@ -468,6 +470,14 @@ impl<'a> Parser<'a> {
             let return_ = std::mem::take(&mut query.columns);
             let mut expr = self.parse_join_query(QueryExpr::Table(query))?;
             if let QueryExpr::Join(join) = &mut expr {
+                if join.group_by.is_empty() {
+                    self.bind_select_order_by(&mut join.order_by, &return_items, true)?;
+                } else if distinct {
+                    return Err(ParseError::new(
+                        "SELECT DISTINCT with GROUP BY on joins is unsupported",
+                        self.position(),
+                    ));
+                }
                 join.return_items = return_items;
                 join.return_ = return_;
             }
@@ -490,8 +500,92 @@ impl<'a> Parser<'a> {
 
         // Parse optional clauses
         self.parse_table_clauses(&mut query)?;
+        self.bind_select_order_by(&mut query.order_by, &query.select_items, false)?;
 
         Ok(QueryExpr::Table(query))
+    }
+
+    fn bind_select_order_by(
+        &self,
+        clauses: &mut [OrderByClause],
+        items: &[SelectItem],
+        bind_aliases: bool,
+    ) -> Result<(), ParseError> {
+        for clause in clauses {
+            if let Some(Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                operand,
+                ..
+            }) = &clause.expr
+            {
+                if let Expr::Literal {
+                    value: Value::Integer(position),
+                    ..
+                } = operand.as_ref()
+                {
+                    return Err(ParseError::new(
+                        format!("ORDER BY position -{position} is not in the select list"),
+                        self.position(),
+                    ));
+                }
+            }
+            let selected = match (&clause.expr, &clause.field) {
+                (
+                    Some(Expr::Literal {
+                        value: Value::Integer(position),
+                        ..
+                    }),
+                    _,
+                ) => {
+                    let item = usize::try_from(*position)
+                        .ok()
+                        .and_then(|position| position.checked_sub(1))
+                        .and_then(|index| items.get(index));
+                    let Some(item) = item else {
+                        return Err(ParseError::new(
+                            format!("ORDER BY position {position} is not in the select list"),
+                            self.position(),
+                        ));
+                    };
+                    if items
+                        .iter()
+                        .any(|item| matches!(item, SelectItem::Wildcard))
+                    {
+                        return Err(ParseError::new(
+                            "ORDER BY position with SELECT * is unsupported",
+                            self.position(),
+                        ));
+                    }
+                    Some(item)
+                }
+                (None, FieldRef::TableColumn { table, column })
+                    if bind_aliases && table.is_empty() =>
+                {
+                    let mut aliases = items.iter().filter(|item| {
+                        matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == column)
+                    });
+                    let selected = aliases.next();
+                    if aliases.next().is_some() {
+                        return Err(ParseError::new(
+                            format!("ORDER BY alias {column} is ambiguous"),
+                            self.position(),
+                        ));
+                    }
+                    selected
+                }
+                _ => None,
+            };
+            if let Some(SelectItem::Expr { expr, .. }) = selected {
+                match expr {
+                    Expr::Column { field, .. } => {
+                        clause.field = field.clone();
+                        clause.expr = None;
+                    }
+                    _ => clause.expr = Some(expr.clone()),
+                }
+            }
+        }
+        Ok(())
     }
 
     fn parse_sessionize_clause(&mut self) -> Result<crate::ast::SessionizeClause, ParseError> {
@@ -522,19 +616,20 @@ impl<'a> Parser<'a> {
 impl<'a> Parser<'a> {
     /// Check if current identifier is a clause keyword
     pub fn is_clause_keyword(&self) -> bool {
-        matches!(
-            self.peek(),
-            Token::Where
-                | Token::Order
-                | Token::Limit
-                | Token::Offset
-                | Token::Join
-                | Token::Inner
-                | Token::Left
-                | Token::Right
-                | Token::As
-                | Token::Sessionize
-        )
+        matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("HAVING"))
+            || matches!(
+                self.peek(),
+                Token::Where
+                    | Token::Order
+                    | Token::Limit
+                    | Token::Offset
+                    | Token::Join
+                    | Token::Inner
+                    | Token::Left
+                    | Token::Right
+                    | Token::As
+                    | Token::Sessionize
+            )
     }
 
     /// Parse projection list (column selections)
@@ -592,7 +687,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn contains_nested_aggregate(expr: &Expr) -> bool {
+pub(super) fn contains_nested_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::FunctionCall { name, args, .. } => {
             is_aggregate_function(&name.to_uppercase())
@@ -729,9 +824,12 @@ impl<'a> Parser<'a> {
             query.group_by = group_by;
         }
 
-        // HAVING clause (only valid after GROUP BY)
-        if !query.group_by_exprs.is_empty() && self.consume_ident_ci("HAVING")? {
-            let having = self.parse_filter()?;
+        // Without GROUP BY, HAVING filters the single implicit group.
+        if self.consume_ident_ci("HAVING")? {
+            let previous = std::mem::replace(&mut self.allow_having_exists, true);
+            let having = self.parse_filter();
+            self.allow_having_exists = previous;
+            let having = having?;
             query.having_expr = Some(filter_to_expr(&having));
             query.having = Some(having);
         }

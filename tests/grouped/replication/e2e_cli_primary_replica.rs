@@ -429,6 +429,110 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
     }
 }
 
+#[test]
+fn fresh_replica_requires_a_successful_snapshot_without_auth() {
+    let directory = tempfile::tempdir().expect("bootstrap fixture");
+    let path = directory.path().join("replica.rdb");
+    let ports = free_ports(3);
+    let mut replica = spawn_replica(&path, ports[0], ports[1], ports[2]);
+    let _output = wait_for_exit(
+        &mut replica,
+        PROCESS_READY_TIMEOUT,
+        "unbootstrapped replica",
+    );
+    assert!(!replica.child.wait().expect("replica exit status").success());
+    assert!(
+        !path.exists(),
+        "failed bootstrap must be retried on the next boot"
+    );
+}
+
+#[test]
+fn two_replicas_at_one_frontier_recover_a_single_counter() {
+    let directory = tempfile::tempdir().expect("replication fixture");
+    let ports = free_ports(6);
+    let paths = ["primary.rdb", "first.rdb", "second.rdb"].map(|name| directory.path().join(name));
+    let mut primary = spawn_primary(&paths[0], ports[0], ports[1]);
+    wait_for_health(&mut primary, ports[0], "primary");
+    let query = |port, sql: &str, policy: &str| {
+        let body = format!(r#"{{"query":"{sql}","commit_policy":"{policy}"}}"#);
+        let (status, reply) = http_request(port, "POST", "/query", Some(&body));
+        assert_eq!(status, 200, "{sql}: {reply}");
+        serde_json::from_str::<serde_json::Value>(&reply).expect("query JSON")
+    };
+    query(ports[0], "CREATE KV counters", "local");
+    query(
+        ports[0],
+        "KV INCR counters.hot BY 99 EXPIRE 300000 ms",
+        "local",
+    );
+    let mut replicas = Vec::new();
+    for node in 1..=2 {
+        let port = ports[2 * node];
+        let mut replica = spawn_replica(&paths[node], port, ports[2 * node + 1], ports[1]);
+        wait_for_liveness(&mut replica, port, "replica");
+        let result = query(port, "KV GET counters.hot", "local");
+        assert_eq!(result["result"]["records"][0]["values"]["value"], 99);
+        replicas.push(replica);
+    }
+    for expected in [100, 101] {
+        let result = query(ports[0], "KV INCR counters.hot BY 1", "ack_n=2");
+        assert_eq!(result["result"]["records"][0]["values"]["value"], expected);
+    }
+    for port in [ports[2], ports[4]] {
+        let result = query(port, "KV GET counters.hot", "local");
+        assert_eq!(result["result"]["records"][0]["values"]["value"], 101);
+    }
+    // Both replicas have acknowledged the old counter. This new collection
+    // can only reach them through logical replay, including while empty.
+    let created = query(ports[0], "CREATE KV late", "ack_n=2");
+    assert!(
+        created["bookmark"].is_string(),
+        "CREATE must acknowledge its own LSN"
+    );
+    for port in [ports[0], ports[2], ports[4]] {
+        let catalog = query(port, "SHOW COLLECTIONS WHERE name = 'late'", "local");
+        assert_eq!(catalog["result"]["records"][0]["values"]["model"], "kv");
+    }
+    for (delta, expected) in [(1, 1), (2, 3), (4, 7)] {
+        let sql = format!("KV INCR late.hot BY {delta}");
+        let reply = query(ports[0], &sql, "ack_n=2");
+        assert_eq!(reply["result"]["records"][0]["values"]["value"], expected);
+        for port in [ports[0], ports[2], ports[4]] {
+            let reply = query(port, "KV GET late.hot", "local");
+            assert_eq!(reply["result"]["records"][0]["values"]["value"], expected);
+        }
+    }
+    drop(primary);
+    drop(replicas);
+    for path in paths {
+        let runtime = reddb::RedDBRuntime::with_options(
+            reddb::RedDBOptions::persistent(&path)
+                .with_storage_profile(reddb::StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("native storage profile"),
+        )
+        .expect("open without a replication source");
+        for (sql, expected) in [("KV GET late.hot", 7), ("KV INCR late.hot BY 4", 11)] {
+            let reply = runtime.execute_query(sql).expect("recovered late KV");
+            assert_eq!(
+                reply.result.records[0].get("value"),
+                Some(&reddb_types::Value::Integer(expected))
+            );
+        }
+        let rows = runtime
+            .execute_query("SELECT value FROM counters")
+            .expect("live counters");
+        assert_eq!(rows.result.len(), 1);
+        let next = runtime
+            .execute_query("KV INCR counters.hot BY 1")
+            .expect("recovered increment");
+        assert_eq!(
+            next.result.records[0].get("value"),
+            Some(&reddb_types::Value::Integer(102))
+        );
+    }
+}
+
 #[cfg(feature = "grpc")]
 #[test]
 fn cli_replication_snapshots_preserve_independent_native_generations() {

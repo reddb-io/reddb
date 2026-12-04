@@ -78,6 +78,50 @@ fn store_config_from_options(
     Ok(config.with_group_commit(group_commit))
 }
 
+/// Materialise the support directories the tiered layout demands
+/// (logs/wal/snapshots/etc). Failure degrades the layout, never the open.
+fn ensure_tier_support_dirs(options: &RedDBOptions) {
+    if options.read_only || embedded_single_file_selected(options) {
+        return;
+    }
+    if let Some((_, paths)) = options.resolve_tiered_layout() {
+        if let Err(err) = paths.ensure_dirs() {
+            tracing::warn!(
+                target: "reddb::tier_wiring",
+                error = %err,
+                support_dir = %paths.support_dir.display(),
+                "failed to ensure tier support directories; continuing with degraded layout"
+            );
+        }
+    }
+}
+
+/// The outermost ancestor of `path` that does not exist yet, if any.
+fn first_missing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut missing = None;
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing = Some(dir.to_path_buf());
+        current = dir.parent();
+    }
+    missing
+}
+
+/// Remove the empty directories between `path` and `top` (inclusive),
+/// innermost first, stopping at the first one that is not empty.
+fn remove_empty_dirs_up_to(path: &Path, top: &Path) {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if std::fs::remove_dir(dir).is_err() || dir == top {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
 fn embedded_single_file_selected(options: &RedDBOptions) -> bool {
     options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
         && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile
@@ -186,33 +230,82 @@ fn operational_store_from_embedded_artifact(
     path: &Path,
     config: UnifiedStoreConfig,
 ) -> Result<Option<UnifiedStore>, Box<dyn std::error::Error>> {
-    let artifact = match crate::storage::EmbeddedRdbArtifact::try_open(path) {
-        Ok(artifact) => artifact,
-        Err(_) => return Ok(None),
-    };
-    let Some(snapshot) = crate::storage::EmbeddedRdbArtifact::read_snapshot(&artifact)? else {
+    use crate::storage::EmbeddedRdbArtifact;
+    if EmbeddedRdbArtifact::try_open(path).is_err() {
         return Ok(None);
+    }
+    let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(path)?;
+    let (artifact, snapshot) = EmbeddedRdbArtifact::try_open_with_snapshot(path)?;
+    let source = match snapshot {
+        Some(snapshot) => UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?,
+        None => UnifiedStore::with_config(config.clone()),
     };
-    let source = UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?;
+    for payload in EmbeddedRdbArtifact::read_wal_payloads(&artifact)? {
+        source.apply_encoded_store_wal_action(&payload)?;
+    }
     source.normalize_red_config_keys()?;
 
-    std::fs::remove_file(path)?;
-    let store = UnifiedStore::open_with_config(path, config)?;
+    // Keep the embedded file intact until its paged catalog and rows are durable.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::tempdir_in(parent)?;
+    let image = staging.path().join("converted.rdb");
+    let store = UnifiedStore::open_with_config(&image, config.clone())?;
     for collection in source.list_collections() {
         store.create_collection(collection.clone())?;
         let Some(manager) = source.get_collection(&collection) else {
             continue;
         };
+        if let Some(schema) = manager.column_schema() {
+            if let Some(target) = store.get_collection(&collection) {
+                target.set_column_schema_if_empty(schema.to_vec());
+            }
+        }
         for entity in manager.query_all(|_| true) {
             store.insert_auto(&collection, entity)?;
         }
     }
     let aux = source.aux_metadata();
-    if !aux.is_empty() {
-        store.set_aux_metadata(aux);
-    }
     store.persist()?;
-    Ok(Some(store))
+    if !aux.is_empty() {
+        // Embedded files keep the full declaration in the snapshot/WAL. Paged
+        // recovery reads it from the internal physical metadata record instead.
+        let contracts = crate::physical::deserialize_collection_contracts(&aux)?;
+        let staged = RedDB::finish_open(
+            &RedDBOptions::persistent(path),
+            store,
+            Some(image.clone()),
+            true,
+            None,
+            None,
+        )?;
+        let mut metadata = staged.load_or_bootstrap_physical_metadata(false)?;
+        metadata.collection_contracts = contracts;
+        crate::reserved_fields::validate_physical_metadata_contracts(&metadata)?;
+        for contract in &metadata.collection_contracts {
+            staged.store.fence_required_capabilities(
+                reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(
+                    contract,
+                ),
+            )?;
+        }
+        staged.persist_physical_metadata_record(&metadata)?;
+        staged.store.persist()?;
+    } else {
+        drop(store);
+    }
+    std::fs::set_permissions(&image, std::fs::metadata(path)?.permissions())?;
+    File::options()
+        .read(true)
+        .write(true)
+        .open(&image)?
+        .sync_all()?;
+    std::fs::rename(&image, path)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(Some(UnifiedStore::open_with_config(path, config)?))
 }
 
 fn should_cleanup_ephemeral_data_path(options: &RedDBOptions, path: &Path) -> bool {
@@ -320,7 +413,15 @@ impl RedDB {
         if let Some(parent) = local_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(local_path, bytes)?;
+        // Publish the image last. Its presence tells the next boot it can skip bootstrap.
+        let mut image = tempfile::NamedTempFile::new_in(
+            local_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        std::io::Write::write_all(image.as_file_mut(), &bytes)?;
+        image.as_file().sync_all()?;
 
         let metadata_binary_path =
             crate::physical::PhysicalMetadataFile::metadata_binary_path_for(local_path);
@@ -329,16 +430,14 @@ impl RedDB {
         let metadata_json_path =
             crate::physical::PhysicalMetadataFile::metadata_path_for(local_path);
         write_optional_snapshot_sidecar(&json, "metadata_json_hex", &metadata_json_path)?;
+        image.persist_noclobber(local_path)?;
         Ok(Some(snapshot_lsn))
     }
 
     /// Construct an ephemeral RedDB instance backed by a unique tempfile.
     ///
-    /// There is no longer a true in-memory execution mode — this simply opens
-    /// a persistent database at a temp path so all code paths run through the
-    /// same storage pipeline.
     pub fn new() -> Self {
-        Self::open_with_options(&RedDBOptions::in_memory()).expect("failed to open ephemeral RedDB")
+        Self::open_with_options(&RedDBOptions::temporary()).expect("failed to open ephemeral RedDB")
     }
 
     /// Open or create a RedDB instance with persistence
@@ -348,6 +447,21 @@ impl RedDB {
 
     /// Open using the crate-level runtime options.
     pub fn open_with_options(options: &RedDBOptions) -> Result<Self, Box<dyn std::error::Error>> {
+        if options.mode == StorageMode::InMemory {
+            if options.data_path.is_some()
+                || options.read_only
+                || options.bounded_disk_residency
+                || options.replication.role != ReplicationRole::Standalone
+                || options.remote_backend.is_some()
+                || options.remote_backend_atomic.is_some()
+            {
+                return Err(
+                    "memory-only databases require writable, standalone, pathless options".into(),
+                );
+            }
+            let store = UnifiedStore::with_config(store_config_from_options(options)?);
+            return Self::finish_open(options, store, None, false, None, None);
+        }
         if options.read_only
             && !options
                 .resolved_path(reddb_file::default_database_path())
@@ -381,20 +495,19 @@ impl RedDB {
         // Must run before any physical-layer call site reads the
         // toggles, so it sits at the top of open_with_options.
         options.apply_tier_defaults();
-        if !options.read_only && !embedded_single_file_selected(options) {
-            if let Some((_, paths)) = options.resolve_tiered_layout() {
-                if let Err(err) = paths.ensure_dirs() {
-                    tracing::warn!(
-                        target: "reddb::tier_wiring",
-                        error = %err,
-                        support_dir = %paths.support_dir.display(),
-                        "failed to ensure tier support directories; continuing with degraded layout"
-                    );
-                }
-            }
+        // `create_if_missing = false` means the data must already exist: no
+        // support directory is materialised until the data file is proven to
+        // hold a store (after any replica/remote hydration below), so a
+        // refused boot leaves nothing behind.
+        let require_existing = !options.create_if_missing;
+        if !require_existing {
+            ensure_tier_support_dirs(options);
         }
 
         let local_path = options.resolved_path(reddb_file::default_database_path());
+        let created_ancestor = require_existing
+            .then(|| first_missing_ancestor(&local_path))
+            .flatten();
         if promote_ready_replica_rebootstrap(&local_path, options.read_only)? {
             tracing::info!(
                 target: "reddb::replication::rebootstrap",
@@ -423,7 +536,8 @@ impl RedDB {
                         .map_err(|_| "authenticated replica snapshot bootstrap failed")?
                         .ok_or("authenticated replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
-                } else if let Ok(Some(snapshot_lsn)) = snapshot {
+                } else {
+                    let snapshot_lsn = snapshot?.ok_or("replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
                 }
             }
@@ -561,6 +675,23 @@ impl RedDB {
         }
 
         let path_buf = options.resolved_path(reddb_file::default_database_path());
+        if require_existing {
+            // Hydration (staged replica rebootstrap, replica snapshot, remote
+            // restore) has had its chance; from here on every open path would
+            // initialise a fresh store, so this is the one gate.
+            if let Err(message) = crate::storage::existing_store::require_existing_store(&path_buf)
+            {
+                drop(bootstrap_writer_lock);
+                if let Some(ancestor) = &created_ancestor {
+                    // Directories that did not exist when this open began
+                    // (staged for a remote download) are removed while empty;
+                    // anything holding bytes is left for the operator.
+                    remove_empty_dirs_up_to(&path_buf, ancestor);
+                }
+                return Err(message.into());
+            }
+            ensure_tier_support_dirs(options);
+        }
         let store_config = store_config_from_options(options)?;
         // Bootstrapping runtime catalogs may update the resident view. A
         // read-only open must never attach a writer to the source artifact.
@@ -738,6 +869,24 @@ impl RedDB {
             )
         };
 
+        Self::finish_open(
+            options,
+            store,
+            path,
+            paged_mode,
+            embedded_writer_lock,
+            replica_bootstrap,
+        )
+    }
+
+    fn finish_open(
+        options: &RedDBOptions,
+        store: UnifiedStore,
+        path: Option<PathBuf>,
+        paged_mode: bool,
+        embedded_writer_lock: Option<reddb_file::EmbeddedRdbWriterLock>,
+        replica_bootstrap: Option<(u64, String)>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.read_only {
             store.require_normalized_red_config_keys()?;
         } else {
@@ -886,6 +1035,19 @@ impl RedDB {
         flush_local_only_qualification_phase(&qualification_started, "ec-consolidation");
         if let Some(path) = &self.path {
             if self.paged_mode {
+                // The physical metadata of the checkpoint is written first, so
+                // that its record and native pages go out in the same catalog
+                // publication as the data: one publication per checkpoint
+                // instead of a second one for the metadata alone. Nothing in
+                // the metadata depends on the data publication.
+                self.persist_metadata_with(
+                    super::impl_metadata::CatalogPublication::WithCheckpoint,
+                )?;
+                #[cfg(test)]
+                flush_local_only_qualification_phase(
+                    &qualification_started,
+                    "metadata-publication",
+                );
                 if runtime_snapshots_durable {
                     self.store.persist_after_runtime_snapshots(prepared)?;
                 } else {
@@ -908,16 +1070,19 @@ impl RedDB {
             let _publication = self.store.vault_publication_lock.lock();
             #[cfg(test)]
             let qualification_started = std::time::Instant::now();
-            self.persist_metadata_with(super::impl_metadata::CatalogPublication::WithCheckpoint)?;
-            if self.paged_mode {
-                // A writer may have committed after the runtime snapshot cut.
-                // Fold in the physical metadata but preserve runtime-only WAL
-                // until its own snapshot is durable.
-                self.store.persist()?;
+            // A paged store published its metadata with the data. Writes
+            // committed after that cut stay in the WAL until the next one.
+            if !self.paged_mode {
+                self.persist_metadata_with(
+                    super::impl_metadata::CatalogPublication::WithCheckpoint,
+                )?;
+                #[cfg(test)]
+                flush_local_only_qualification_phase(
+                    &qualification_started,
+                    "metadata-publication",
+                );
             }
             self.remove_imported_metadata_sidecars(path)?;
-            #[cfg(test)]
-            flush_local_only_qualification_phase(&qualification_started, "metadata-publication");
             // Issue #674 — tie `vector.turbo` `.tv` snapshot dumps to
             // the WAL checkpoint cycle. Each turbo collection with a
             // resolved snapshot path spawns at most one in-flight

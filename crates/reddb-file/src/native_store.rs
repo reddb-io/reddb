@@ -9,6 +9,11 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+mod reference_frame;
+pub use reference_frame::encode_native_record_with_names;
+mod snapshot_names;
+pub use snapshot_names::{SnapshotNamesReader, SnapshotNamesWriter};
+
 use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::physical_metadata::{ManifestEvent, ManifestEventKind};
 
@@ -40,6 +45,8 @@ pub const STORE_VERSION_V13: u32 = 13;
 /// Optional entity branch provenance and independent branch deletion stamps.
 pub const STORE_VERSION_V14: u32 = 14;
 pub const STORE_VERSION_CURRENT: u32 = STORE_VERSION_V14;
+/// A resident checkpoint with compact values. Its logical entity schema is V14.
+pub const COMPACT_SNAPSHOT_VERSION: u32 = 15;
 
 pub const METADATA_MAGIC: &[u8; 4] = b"RDM2";
 pub const METADATA_HEADER_BYTES: usize = 12;
@@ -59,6 +66,7 @@ pub const METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeEntityRecordFrame<'a> {
+    pub reference_names: &'a [u8],
     pub entity: &'a [u8],
     pub metadata: &'a [u8],
 }
@@ -318,24 +326,35 @@ pub fn write_native_store_bytes_atomically(path: &Path, bytes: &[u8]) -> RdbFile
 }
 
 pub fn encode_native_entity_record_frame(entity: &[u8], metadata: Option<&[u8]>) -> Vec<u8> {
-    let metadata = metadata.unwrap_or(&[]);
-    let mut out = Vec::with_capacity(12 + entity.len() + metadata.len());
-    out.extend_from_slice(ENTITY_RECORD_MAGIC);
-    out.extend_from_slice(&(entity.len() as u32).to_le_bytes());
-    out.extend_from_slice(entity);
-    out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-    out.extend_from_slice(metadata);
-    out
+    encode_native_record_with_names(entity, metadata, &[])
 }
 
 pub fn decode_native_entity_record_frame(
     data: &[u8],
 ) -> RdbFileResult<Option<NativeEntityRecordFrame<'_>>> {
-    if data.len() < 8 || &data[..4] != ENTITY_RECORD_MAGIC {
-        return Ok(None);
-    }
-
     let mut pos = 4usize;
+    let reference_names = match data.get(..4) {
+        Some(b"RER2") => {
+            let len =
+                read_native_varu32(data, &mut pos, "truncated reference vocabulary")? as usize;
+            if len == 0 || len > u16::MAX as usize {
+                return Err(RdbFileError::InvalidOperation(
+                    "invalid reference vocabulary size".into(),
+                ));
+            }
+            read_native_bytes(data, &mut pos, len, "truncated reference vocabulary")?
+        }
+        Some(b"RER1") if data.len() >= 8 => &[][..],
+        _ => return Ok(None),
+    };
+    decode_record_body(data, pos, reference_names).map(Some)
+}
+
+fn decode_record_body<'a>(
+    data: &'a [u8],
+    mut pos: usize,
+    reference_names: &'a [u8],
+) -> RdbFileResult<NativeEntityRecordFrame<'a>> {
     let entity_len =
         read_native_u32(data, &mut pos, "truncated entity record entity length")? as usize;
     let entity = read_native_bytes(
@@ -353,7 +372,11 @@ pub fn decode_native_entity_record_frame(
         "truncated entity record metadata",
     )?;
 
-    Ok(Some(NativeEntityRecordFrame { entity, metadata }))
+    Ok(NativeEntityRecordFrame {
+        reference_names,
+        entity,
+        metadata,
+    })
 }
 
 pub fn encode_native_metadata_overflow_header(
@@ -677,7 +700,7 @@ pub fn decode_native_store_header(bytes: &[u8]) -> RdbFileResult<u32> {
         ));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if !is_supported_store_version(version) {
+    if !is_supported_store_version(version) && version != COMPACT_SNAPSHOT_VERSION {
         return Err(RdbFileError::InvalidOperation(format!(
             "Unsupported version: {version}"
         )));
@@ -789,6 +812,11 @@ pub(crate) fn read_native_varu32(
     let mut shift = 0u32;
     for _ in 0..5 {
         let byte = read_native_u8(data, pos, err)?;
+        if shift == 28 && byte > 15 {
+            return Err(RdbFileError::InvalidOperation(
+                "native varu32 overflow".into(),
+            ));
+        }
         result |= ((byte & 0x7f) as u32) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
@@ -809,6 +837,11 @@ pub(crate) fn read_native_varu64(
     let mut shift = 0u32;
     for _ in 0..10 {
         let byte = read_native_u8(data, pos, err)?;
+        if shift == 63 && byte > 1 {
+            return Err(RdbFileError::InvalidOperation(
+                "native varu64 overflow".into(),
+            ));
+        }
         result |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);

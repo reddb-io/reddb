@@ -12,8 +12,8 @@
 //! explicit imports from sibling helpers/indexed_scan submodules.
 
 use super::helpers::{
-    extract_all_eq_candidates, extract_bloom_key_for_pk, extract_entity_id_from_filter,
-    extract_index_candidate, extract_select_column_names, extract_zone_predicates,
+    extract_all_eq_candidates, extract_bloom_key_for_pk, extract_index_candidate,
+    extract_select_column_names, extract_zone_predicates,
 };
 use super::indexed_scan::{
     extract_cross_index_predicates, find_range_predicate_with_sorted_index,
@@ -24,8 +24,7 @@ use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::manager::SegmentScanStats;
 use reddb_rql::ast::geo_predicate::{geo_within_truth_test, GeoWithinPredicate};
 use reddb_rql::sql_lowering::{
-    effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
-    effective_table_projections,
+    effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
 };
 
 thread_local! {
@@ -373,15 +372,6 @@ fn finish_ordered_index_records(
     )
 }
 
-fn resolve_table_row_by_logical_id(
-    db: &RedDB,
-    table: &str,
-    logical_id: EntityId,
-) -> Option<UnifiedEntity> {
-    let store = db.store();
-    TableRowMvccReadResolver::current_statement().resolve_logical_id(&store, table, logical_id)
-}
-
 fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
     projections.iter().any(|projection| {
         matches!(
@@ -713,7 +703,7 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     };
     // A transaction, AS OF or a branch pins the snapshot: nothing to wait for.
     if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
-        || !indexed_query_can_retry(query, store)
+        || !indexed_query_can_retry(db, query, store)
         || crate::runtime::function_budget::stored_function_active()
     {
         return execute_runtime_canonical_table_query_indexed(db, query, index_store);
@@ -763,7 +753,7 @@ fn try_indexed_table_query(
     // Only mutations of this collection (and those that name none) can leave
     // its indexes behind this read.
     let start = index_store.indexed_mutation_generation_for(&query.table);
-    if !indexed_query_can_retry(query, index_store)
+    if !indexed_query_can_retry(db, query, index_store)
         || crate::runtime::function_budget::stored_function_active()
         || index_store.indexed_mutation_active_for(&query.table)
         || !index_store.await_insert_publications(&query.table, Some(&snapshot.snapshot))
@@ -806,7 +796,11 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
 
 // The optimistic path may repeat a read when a writer races it. Never repeat
 // arbitrary expressions, subqueries, graph expansion, or metered work.
-fn indexed_query_can_retry(query: &TableQuery, store: &super::index_store::IndexStore) -> bool {
+fn indexed_query_can_retry(
+    db: &RedDB,
+    query: &TableQuery,
+    store: &super::index_store::IndexStore,
+) -> bool {
     use reddb_rql::ast::{Expr, SelectItem, TableSource};
 
     let plain_source = matches!(query.source, None | Some(TableSource::Name(_)));
@@ -829,15 +823,23 @@ fn indexed_query_can_retry(query: &TableQuery, store: &super::index_store::Index
                 | Projection::Field(_, _)
         )
     });
-    let plain_filter = effective_table_filter(query).as_ref().is_none_or(|filter| {
+    let filter = super::bound_table_filter(db, query);
+    // Pure trailing expression conjuncts are applied to index candidates (#3074).
+    let expression_residual = filter.as_ref().is_some_and(|filter| {
+        runtime_filter_contains_compare_expr(filter)
+            && !is_universal_query_source(&query.table)
+            && super::expression_residual::lookup_filter(filter, &query.table, store).is_some()
+    });
+    let plain_filter = filter.as_ref().is_none_or(|filter| {
         !runtime_filter_contains_compare_expr(filter)
             || cron_filter_window(filter, query)
                 .is_some_and(|(column, _, _)| store.has_cron_index(&query.table, column))
+            || expression_residual
     });
-    let plain_where = query
-        .where_expr
-        .as_ref()
-        .is_none_or(indexed_where_can_retry);
+    let plain_where = query.where_expr.as_ref().is_none_or(|expr| {
+        indexed_where_can_retry(expr)
+            || (expression_residual && super::expression_residual::pure_scalar_expr(expr))
+    });
     plain_source
         && plain_select
         && plain_columns
@@ -940,6 +942,17 @@ fn cron_filter_window<'a>(filter: &'a Filter, query: &TableQuery) -> Option<(&'a
 
 fn indexed_where_can_retry(expr: &Expr) -> bool {
     match expr {
+        Expr::Cast {
+            inner,
+            target: reddb_types::DataType::Uuid,
+            ..
+        } => matches!(
+            inner.as_ref(),
+            Expr::Literal {
+                value: Value::Text(_),
+                ..
+            }
+        ),
         Expr::FunctionCall { .. } => cron_call_window(expr).is_some(),
         Expr::BinaryOp { lhs, rhs, .. } => {
             indexed_where_can_retry(lhs) && indexed_where_can_retry(rhs)
@@ -981,7 +994,7 @@ fn execute_runtime_canonical_table_query_inner(
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let effective_projections = effective_table_projections(query);
-    let effective_filter = effective_table_filter(query);
+    let effective_filter = super::bound_table_filter(db, query);
     let effective_group_by = effective_table_group_by_exprs(query);
     let effective_having = effective_table_having_filter(query);
     // Filtered/index-only shortcuts materialize source column names. An
@@ -1130,9 +1143,9 @@ fn execute_runtime_canonical_table_query_inner(
 
     // ── ULTRA-FAST PATH: entity_id lookup bypasses planner entirely ──
     if !requires_runtime_projection {
-        if let Some(entity_id) = extract_entity_id_from_filter(&effective_filter) {
+        if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
             let entity =
-                resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id));
+                resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?;
             if let Some(entity) = entity {
                 return Ok(
                     super::super::record_search::runtime_table_record_lean_in_collection(
@@ -1156,7 +1169,8 @@ fn execute_runtime_canonical_table_query_inner(
         effective_filter.as_ref(),
     ) {
         if let Some((column, start, end)) = cron_filter_window(filter, query) {
-            if indexed_query_can_retry(query, store) && !is_universal_query_source(&query.table) {
+            if indexed_query_can_retry(db, query, store) && !is_universal_query_source(&query.table)
+            {
                 // Keep exact WHERE, projection, ordering and pagination in the normal plan.
                 let ids = store.cron_candidates(&query.table, column, start, end);
                 if let Some(ids) = &ids {
@@ -1170,6 +1184,39 @@ fn execute_runtime_canonical_table_query_inner(
                     }
                 }
                 return execute_table_plan_with_candidates(db, query, ids.as_deref());
+            }
+        }
+    }
+
+    // ── EXPRESSION RESIDUAL PATH (#3074) ──
+    // The plain conjuncts name the candidates; the scan's plan operators
+    // apply the complete WHERE, trailing expressions included, with ORDER BY
+    // and the window, to them. Without candidates the plan reads the
+    // collection, as it did before.
+    if let (false, Some(store), Some(filter)) = (
+        requires_mvcc_index_fallback,
+        index_store,
+        effective_filter.as_ref(),
+    ) {
+        if !is_universal_query_source(&query.table) && indexed_query_can_retry(db, query, store) {
+            if let Some(lookup) =
+                super::expression_residual::lookup_filter(filter, &query.table, store)
+            {
+                let Some(ids) =
+                    super::expression_residual::candidates(&lookup, &query.table, store)?
+                else {
+                    return execute_table_plan_with_candidates(db, query, None);
+                };
+                // The scan's operators, without its catalog-wide statistics.
+                let plan = CanonicalPlanner::new(db).build_over_candidates(query, ids.len());
+                let table_name = query.table.as_str();
+                let context = RuntimeTableExecutionContext {
+                    query,
+                    table_name,
+                    table_alias: query.alias.as_deref().unwrap_or(table_name),
+                    candidate_ids: Some(&*ids),
+                };
+                return execute_runtime_canonical_table_node(db, &plan.root, &context);
             }
         }
     }
@@ -2464,7 +2511,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
     ) -> RedDBResult<Vec<UnifiedRecord>> {
         let db = self.db;
         let context = self.context;
-        let effective_filter = effective_table_filter(context.query);
+        let effective_filter = super::bound_table_filter(db, context.query);
         let effective_projections = effective_table_projections(context.query);
         let uses_document_projection =
             runtime_projections_use_document_path(&effective_projections, context.query);
@@ -2506,20 +2553,17 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
             // A dangling posting cannot prove coverage. Use the authoritative snapshot.
             return scan_runtime_table_source_records_limited(db, context.table_name, None);
         }
-        // ── FAST PATH 1: Direct entity_id lookup (O(1) instead of full scan) ──
+        // ── FAST PATH 1: Direct entity_id lookup ──
         if !projections_require_runtime_projection(&effective_projections)
             && !uses_document_projection
         {
-            if let Some(entity_id) = extract_entity_id_from_filter(&effective_filter) {
+            if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
                 let entity = resolve_table_row_by_logical_id(
                     db,
                     &context.query.table,
                     EntityId::new(entity_id),
-                );
+                )?;
                 if let Some(entity) = entity {
-                    if !db.entity_visible_at_read(&context.query.table, &entity) {
-                        return Ok(Vec::new());
-                    }
                     return Ok(
                         super::super::record_search::runtime_table_record_lean_in_collection(
                             entity,
@@ -2666,15 +2710,12 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
             }
 
         // ── DEFAULT: Full scan with LIMIT pushdown ──
-        // A calendar test runs above the source. LIMIT cannot truncate its input
-        // when a dense window or an older snapshot needs a scan.
-        let scan_cap = if effective_filter
-            .as_ref()
-            .is_some_and(|f| cron_filter_window(f, context.query).is_some())
-        {
-            None
-        } else {
+        // Fallback predicates run above the source, so a scan cap may
+        // only count raw rows for an unfiltered query.
+        let scan_cap = if effective_filter.is_none() {
             reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
+        } else {
+            None
         };
         scan_runtime_table_source_records_limited(db, context.query.table.as_str(), scan_cap)
     }
@@ -2684,20 +2725,20 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         }
         let db = self.db;
         let context = self.context;
-        let effective_filter = effective_table_filter(context.query);
+        let effective_filter = super::bound_table_filter(db, context.query);
         let effective_projections = effective_table_projections(context.query);
         let uses_document_projection =
             runtime_projections_use_document_path(&effective_projections, context.query);
-        // ── FAST PATH: Direct entity_id lookup (O(1)) ──
+        // ── FAST PATH: Direct entity_id lookup ──
         if !projections_require_runtime_projection(&effective_projections)
             && !uses_document_projection
         {
-            if let Some(entity_id) = extract_entity_id_from_filter(&effective_filter) {
+            if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
                 let entity = resolve_table_row_by_logical_id(
                     db,
                     &context.query.table,
                     EntityId::new(entity_id),
-                );
+                )?;
                 if let Some(entity) = entity {
                     return Ok(Some(
                         super::super::record_search::runtime_table_record_lean_in_collection(
@@ -2721,7 +2762,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
     ) -> RedDBResult<Vec<UnifiedRecord>> {
         let db = self.db;
         let context = self.context;
-        let Some(filter) = effective_table_filter(context.query) else {
+        let Some(filter) = super::bound_table_filter(db, context.query) else {
             return Ok(records);
         };
         filter_records_result(records, |record| {
@@ -4155,6 +4196,61 @@ mod tests {
             "SELECT id * 2 AS doubled FROM plan_values LIMIT 9223372036854775807 OFFSET 9223372036854775807",
         ).expect("wide SQL scan bounds must not wrap or panic");
         assert!(result.result.records.is_empty());
+    }
+
+    #[test]
+    fn document_rid_lookup_survives_paged_checkpoint_and_reopen() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("documents.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .expect("runtime")
+        };
+        let runtime = open();
+        exec(&runtime, "CREATE DOCUMENT point_docs");
+        exec(
+            &runtime,
+            r#"INSERT INTO point_docs DOCUMENT VALUES ({"seq":1})"#,
+        );
+        let rows = runtime
+            .execute_query("SELECT rid FROM point_docs")
+            .expect("document scan");
+        let rid = match rows.result.records[0].get("rid") {
+            Some(Value::UnsignedInteger(rid)) => *rid,
+            Some(Value::Integer(rid)) => u64::try_from(*rid).expect("non-negative RID"),
+            other => panic!("expected a native RID, got {other:?}"),
+        };
+        let assert_point_reads = |runtime: &RedDBRuntime| {
+            for key in [rid.to_string(), format!("'{rid}'")] {
+                let result = runtime
+                    .execute_query(&format!("SELECT seq FROM point_docs WHERE rid = {key}"))
+                    .expect("point lookup");
+                assert_eq!(result.result.records.len(), 1, "RID {key}");
+                assert_eq!(
+                    result.result.records[0].get("seq"),
+                    Some(&Value::Integer(1))
+                );
+            }
+            let result = runtime
+                .execute_query(&format!(
+                    "SELECT seq FROM point_docs WHERE rid = {rid} AND seq = 2"
+                ))
+                .expect("point predicate with residual");
+            assert!(result.result.records.is_empty());
+        };
+        assert_point_reads(&runtime);
+        let store = runtime.db().store();
+        store.persist().expect("checkpoint");
+        let manager = store.get_collection("point_docs").expect("documents");
+        assert!(manager.has_backing());
+        assert!(manager.query_all(|_| true).is_empty());
+        assert_point_reads(&runtime);
+        drop(manager);
+        drop(store);
+        drop(runtime);
+        assert_point_reads(&open());
     }
 
     #[test]

@@ -109,6 +109,17 @@ impl RedDBRuntime {
         entity_id: u64,
         entity_kind: &str,
     ) -> RedDBResult<u64> {
+        self.cdc_emit_with_replaced_id(operation, collection, entity_id, entity_kind, None)
+    }
+
+    pub(super) fn cdc_emit_with_replaced_id(
+        &self,
+        operation: crate::replication::cdc::ChangeOperation,
+        collection: &str,
+        entity_id: u64,
+        entity_kind: &str,
+        replaced_id: Option<EntityId>,
+    ) -> RedDBResult<u64> {
         let lsn = self
             .inner
             .cdc
@@ -147,7 +158,29 @@ impl RedDBRuntime {
                 range_id: None,
                 ownership_epoch: None,
             };
-            self.stage_or_publish_logical_record(record)?;
+            // One source commit and one replica cursor for the entire keyed replacement.
+            let record = if let Some(previous) = replaced_id {
+                let deletion = ChangeRecord {
+                    term: record.term,
+                    lsn,
+                    timestamp: record.timestamp,
+                    operation: crate::replication::cdc::ChangeOperation::Delete,
+                    collection: collection.to_owned(),
+                    entity_id: previous.raw(),
+                    entity_kind: entity_kind.to_owned(),
+                    entity_bytes: None,
+                    metadata: None,
+                    refresh_records: None,
+                    range_id: record.range_id,
+                    ownership_epoch: record.ownership_epoch,
+                };
+                let term = record.term;
+                ChangeRecord::for_transaction(lsn, record.timestamp, vec![deletion, record])
+                    .with_term(term)
+            } else {
+                record
+            };
+            self.stage_keyed_logical_record(record)?;
         }
         Ok(lsn)
     }

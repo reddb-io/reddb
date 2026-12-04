@@ -7,6 +7,58 @@ use reddb_types::vector_metadata::MetadataFilter;
 
 pub const PARAMETER_PROJECTION_PREFIX: &str = "__user_param_projection__:";
 
+// A trailing argument carried by the compatibility AST. Keeping the predicate
+// as an Expr retains ordinary parameter binding and column authorization.
+pub const AGGREGATE_FILTER: &str = "__AGG_FILTER";
+const SUM_DISTINCT_INPUT: &str = "__SUM_DISTINCT_INPUT";
+
+pub fn aggregate_filter_expr(args: &[Expr]) -> Option<(&[Expr], &Expr)> {
+    let (Expr::FunctionCall { name, args, .. }, inputs) = args.split_last()? else {
+        return None;
+    };
+    match (name.as_str(), args.as_slice()) {
+        (AGGREGATE_FILTER, [predicate]) => Some((inputs, predicate)),
+        _ => None,
+    }
+}
+
+pub fn aggregate_filter_projection(args: &[Projection]) -> Option<(&[Projection], &Expr)> {
+    let (Projection::Function(name, args), inputs) = args.split_last()? else {
+        return None;
+    };
+    let (AGGREGATE_FILTER, [condition]) = (name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    Some((inputs, condition_projection_expr(condition)?))
+}
+
+/// SUM(DISTINCT) retains its typed input through legacy projection lowering.
+pub fn sum_distinct_input(projection: &Projection) -> Option<&Expr> {
+    let Projection::Function(name, args) = projection else {
+        return None;
+    };
+    let (SUM_DISTINCT_INPUT, [input]) = (name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    condition_projection_expr(input)
+}
+
+pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
+    args.iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            if index == 0 && name.eq_ignore_ascii_case("SUM_DISTINCT") {
+                Some(Projection::Function(
+                    SUM_DISTINCT_INPUT.to_string(),
+                    vec![case_condition_projection(arg.clone())],
+                ))
+            } else {
+                expr_to_projection(arg)
+            }
+        })
+        .collect()
+}
+
 /// Recursively check whether `expr` contains any `Expr::Parameter` node.
 /// Used by the INSERT parser to know when to defer literal folding to
 /// the user_params binder.
@@ -93,11 +145,18 @@ pub fn expr_to_projection(expr: &Expr) -> Option<Projection> {
                 Projection::Column(format!("TYPE:{target}")),
             ],
         )),
+        Expr::FunctionCall { name, args, .. } if name == AGGREGATE_FILTER => {
+            let [predicate] = args.as_slice() else {
+                return None;
+            };
+            Some(Projection::Function(
+                name.clone(),
+                vec![case_condition_projection(predicate.clone())],
+            ))
+        }
         Expr::FunctionCall { name, args, .. } => Some(Projection::Function(
             name.to_uppercase(),
-            args.iter()
-                .map(expr_to_projection)
-                .collect::<Option<Vec<_>>>()?,
+            function_args_to_projections(name, args)?,
         )),
         Expr::Case {
             branches, else_, ..
@@ -250,6 +309,9 @@ pub fn effective_vector_filter(query: &VectorQuery) -> Option<MetadataFilter> {
 }
 
 pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<String>)> {
+    if let Some(input) = sum_distinct_input(projection) {
+        return Some((input.clone(), None));
+    }
     match projection {
         Projection::All => Some((
             Expr::Column {
@@ -267,27 +329,26 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
         }
         Projection::Function(name, args) => {
             let (name, alias) = split_projection_function_alias(name);
+            if name == AGGREGATE_FILTER {
+                let [condition] = args.as_slice() else {
+                    return None;
+                };
+                return Some((
+                    Expr::FunctionCall {
+                        name,
+                        args: vec![condition_projection_expr(condition)?.clone()],
+                        span: Span::synthetic(),
+                    },
+                    alias,
+                ));
+            }
             if name == "CASE" {
                 if args.len() < 2 {
                     return None;
                 }
                 let mut branches = Vec::with_capacity(args.len() / 2);
                 for pair in args.chunks_exact(2) {
-                    let Projection::Expression(filter, None) = &pair[0] else {
-                        return None;
-                    };
-                    let Filter::CompareExpr {
-                        lhs,
-                        op: CompareOp::Eq,
-                        rhs:
-                            Expr::Literal {
-                                value: Value::Boolean(true),
-                                ..
-                            },
-                    } = filter.as_ref()
-                    else {
-                        return None;
-                    };
+                    let lhs = condition_projection_expr(&pair[0])?;
                     branches.push((lhs.clone(), projection_to_expr(&pair[1])?.0));
                 }
                 let else_ = if args.len() % 2 == 1 {
@@ -345,6 +406,16 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                     ) => Some((lhs.clone(), alias)),
                     _ => None,
                 };
+            }
+            if let ("DIV", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
+                return Some((
+                    Expr::binop(
+                        BinOp::Div,
+                        projection_to_expr(lhs)?.0,
+                        projection_to_expr(rhs)?.0,
+                    ),
+                    alias,
+                ));
             }
             let args = args
                 .iter()
@@ -462,13 +533,18 @@ pub fn expr_to_filter(expr: &Expr) -> Filter {
                     }
                 })
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat => {
-                Filter::CompareExpr {
-                    lhs: expr.clone(),
-                    op: CompareOp::Eq,
-                    rhs: Expr::lit(Value::Boolean(true)),
-                }
-            }
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Concat
+            | BinOp::IsDistinctFrom
+            | BinOp::IsNotDistinctFrom => Filter::CompareExpr {
+                lhs: expr.clone(),
+                op: CompareOp::Eq,
+                rhs: Expr::lit(Value::Boolean(true)),
+            },
         },
         Expr::UnaryOp {
             op: UnaryOp::Not,
@@ -806,6 +882,24 @@ pub fn case_condition_projection(condition: Expr) -> Projection {
     )
 }
 
+fn condition_projection_expr(projection: &Projection) -> Option<&Expr> {
+    let Projection::Expression(filter, None) = projection else {
+        return None;
+    };
+    match filter.as_ref() {
+        Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs:
+                Expr::Literal {
+                    value: Value::Boolean(true),
+                    ..
+                },
+        } => Some(lhs),
+        _ => None,
+    }
+}
+
 pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
     match expr {
         Expr::Literal { value, .. } => Ok(value),
@@ -898,6 +992,8 @@ fn projection_binop_name(op: BinOp) -> &'static str {
         | BinOp::Le
         | BinOp::Gt
         | BinOp::Ge
+        | BinOp::IsDistinctFrom
+        | BinOp::IsNotDistinctFrom
         | BinOp::And
         | BinOp::Or => {
             unreachable!("boolean operators are lowered through Projection::Expression")
@@ -909,7 +1005,7 @@ fn projection_binop_name(op: BinOp) -> &'static str {
 // the pre-move module (no live caller today); kept for the upcoming Fase 2
 // projection-aliasing work rather than dropped during the byte-faithful move.
 #[allow(dead_code)]
-fn render_expr_label(expr: &Expr) -> String {
+pub fn render_expr_label(expr: &Expr) -> String {
     render_expr_label_prec(expr, 0)
 }
 
@@ -941,12 +1037,26 @@ fn render_expr_label_prec(expr: &Expr, parent_prec: u8) -> String {
             format!("CAST({} AS {target})", render_expr_label(inner))
         }
         Expr::FunctionCall { name, args, .. } => {
-            let args = args
-                .iter()
-                .map(render_expr_label)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{name}({args})")
+            let format_call = |inputs: &[Expr]| {
+                let inputs = inputs
+                    .iter()
+                    .map(render_expr_label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if name.eq_ignore_ascii_case("SUM_DISTINCT") {
+                    format!("SUM(DISTINCT {inputs})")
+                } else {
+                    format!("{name}({inputs})")
+                }
+            };
+            if let Some((inputs, predicate)) = aggregate_filter_expr(args) {
+                return format!(
+                    "{} FILTER (WHERE {})",
+                    format_call(inputs),
+                    render_expr_label(predicate)
+                );
+            }
+            format_call(args)
         }
         Expr::Case {
             branches, else_, ..
@@ -1027,6 +1137,8 @@ fn render_binop_label(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsDistinctFrom => "IS DISTINCT FROM",
+        BinOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
         BinOp::And => "AND",
         BinOp::Or => "OR",
     }

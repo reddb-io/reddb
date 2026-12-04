@@ -26,6 +26,8 @@ impl reddb_engine::query::runtime::projection_value::ProjectionValueHost
             record: source,
             table_name: None,
             table_alias: None,
+            regex_cache: None,
+            exists: None,
         };
         crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(expression, &row).ok()
     }
@@ -84,6 +86,8 @@ pub(in crate::runtime) fn try_eval_projection_value_with_db(
                     record: source,
                     table_name: None,
                     table_alias: None,
+                    regex_cache: None,
+                    exists: None,
                 };
                 match crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(
                     &expression,

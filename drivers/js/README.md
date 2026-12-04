@@ -240,8 +240,13 @@ other `QUERY_ERROR` propagates on the first attempt.
 
 | URI                        | Mode                                 |
 |----------------------------|--------------------------------------|
-| `memory://`                | Ephemeral, in-memory database        |
+| `memory://`                | Private RAM-backed database           |
+| `tmp://`                   | Private temporary `.rdb` removed on normal close |
 | `file:///absolute/path`    | Embedded engine, persisted to disk   |
+
+Use `tmp://` for the temporary-file behavior previously used by `memory://`.
+Set `REDDB_MEMORY_BUDGET` to configure the engine's memory budget, for example `256MiB`.
+The SDK and the native addon or `red` executable must come from the same release.
 
 Remote URIs such as `http://...`, `red://...`, and `grpc://...` are rejected
 with `EMBEDDED_ONLY`. Use `@reddb-io/client` for those transports.
@@ -352,6 +357,10 @@ await kv.exists('characters:hansel')     // { exists: true }
 await kv.list({ prefix: 'characters:' }) // { items: [{ key, value }] }
 await kv.delete('characters:hansel')     // { affected, deleted }
 ```
+
+`await kv.incr('page:views', { by: 1, expireMs: 120_000 })` atomically
+increments the counter, refreshes its TTL and returns the new value.
+[Rate limiter example](https://github.com/reddb-io/reddb/blob/main/docs/getting-started/quickstart-key-value.md#limit-each-user-to-100-requests-per-minute)
 
 A `kv.get` of a missing key returns `null` (never `NOT_FOUND`). `kv.delete`
 returns the `{ affected, deleted }` envelope; deleting a missing key is not an

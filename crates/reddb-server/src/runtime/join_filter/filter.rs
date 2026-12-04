@@ -1,5 +1,9 @@
 //! Runtime filter evaluation and LIKE/metadata helpers.
 use super::*;
+use reddb_engine::query::runtime::text::RegexCache;
+
+pub(in crate::runtime) type ExistsEvaluator<'a> =
+    dyn Fn(&reddb_rql::ast::QueryExpr, &[Value]) -> crate::RedDBResult<bool> + 'a;
 
 pub(in crate::runtime) fn evaluate_runtime_filter(
     record: &UnifiedRecord,
@@ -19,6 +23,8 @@ pub(in crate::runtime) struct RecordRow<'a> {
     pub(in crate::runtime) record: &'a UnifiedRecord,
     pub(in crate::runtime) table_name: Option<&'a str>,
     pub(in crate::runtime) table_alias: Option<&'a str>,
+    pub(in crate::runtime) regex_cache: Option<&'a RegexCache>,
+    pub(in crate::runtime) exists: Option<&'a ExistsEvaluator<'a>>,
 }
 
 impl crate::storage::query::evaluator::Row for RecordRow<'_> {
@@ -43,6 +49,27 @@ impl crate::storage::query::evaluator::Row for RecordRow<'_> {
                     limit_bytes: limit.limit_bytes,
                 },
             )
+    }
+
+    fn regex_cache(&self) -> Option<&RegexCache> {
+        self.regex_cache
+    }
+
+    fn evaluate_exists(
+        &self,
+        query: &reddb_rql::ast::QueryExpr,
+        parameters: &[Value],
+    ) -> Result<bool, crate::storage::query::evaluator::EvalError> {
+        use crate::storage::query::evaluator::EvalError;
+        let evaluate = self.exists.ok_or_else(|| {
+            EvalError::ExistsFailed("EXISTS is only supported in HAVING over a single table".into())
+        })?;
+        evaluate(query, parameters).map_err(|error| {
+            EvalError::ExistsFailed(match error {
+                crate::RedDBError::Query(message) => message,
+                error => error.to_string(),
+            })
+        })
     }
 }
 
@@ -90,11 +117,24 @@ pub(in crate::runtime) fn evaluate_runtime_filter_result_with_db(
     table_name: Option<&str>,
     table_alias: Option<&str>,
 ) -> crate::RedDBResult<bool> {
+    evaluate_runtime_filter_with_exists(db, record, filter, table_name, table_alias, None)
+}
+
+pub(in crate::runtime) fn evaluate_runtime_filter_with_exists(
+    db: Option<&RedDB>,
+    record: &UnifiedRecord,
+    filter: &Filter,
+    table_name: Option<&str>,
+    table_alias: Option<&str>,
+    exists: Option<&ExistsEvaluator<'_>>,
+) -> crate::RedDBResult<bool> {
     let host = RuntimeFilterHost {
         db,
         record,
         table_name,
         table_alias,
+        regex_cache: None,
+        exists,
     };
     reddb_engine::query::runtime::filter::evaluate_runtime_filter_result_with_host(
         &host,
@@ -105,11 +145,45 @@ pub(in crate::runtime) fn evaluate_runtime_filter_result_with_db(
     )
 }
 
+pub(in crate::runtime) fn evaluate_aggregate_filter_with_db(
+    db: &RedDB,
+    record: &UnifiedRecord,
+    predicate: &reddb_rql::ast::Expr,
+    table_name: &str,
+    table_alias: &str,
+    regex_cache: &RegexCache,
+) -> crate::RedDBResult<bool> {
+    use reddb_engine::query::runtime::filter::FilterHost;
+    let host = RuntimeFilterHost {
+        db: Some(db),
+        record,
+        table_name: Some(table_name),
+        table_alias: Some(table_alias),
+        regex_cache: Some(regex_cache),
+        exists: None,
+    };
+    aggregate_filter_accepts(host.evaluate_expression(predicate)?)
+}
+
+pub(in crate::runtime) fn aggregate_filter_accepts(
+    value: Option<Value>,
+) -> crate::RedDBResult<bool> {
+    match value {
+        Some(Value::Boolean(value)) => Ok(value),
+        Some(Value::Null) | None => Ok(false),
+        Some(_) => Err(crate::RedDBError::Query(
+            "FILTER requires a boolean expression".into(),
+        )),
+    }
+}
+
 struct RuntimeFilterHost<'a> {
     db: Option<&'a RedDB>,
     record: &'a UnifiedRecord,
     table_name: Option<&'a str>,
     table_alias: Option<&'a str>,
+    regex_cache: Option<&'a RegexCache>,
+    exists: Option<&'a ExistsEvaluator<'a>>,
 }
 impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> {
     type Error = crate::RedDBError;
@@ -136,6 +210,8 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
             record: self.record,
             table_name: self.table_name,
             table_alias: self.table_alias,
+            regex_cache: self.regex_cache,
+            exists: self.exists,
         };
         match crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(expr, &row) {
             Ok(value) => Ok(Some(value)),

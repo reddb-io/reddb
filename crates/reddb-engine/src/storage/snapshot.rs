@@ -43,12 +43,21 @@ pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Resul
             position,
             if version >= 7 { 4 } else { 1 },
         )?;
+        let mut names = reddb_file::native_store::SnapshotNamesReader::default();
         for _ in 0..collection.entity_count {
             let (entity, metadata) = if version >= reddb_file::STORE_VERSION_V7 {
                 let record = reddb_file::decode_native_dump_entity_record(bytes, &mut position)
                     .map_err(|err| err.to_string())?;
-                deserialize_entity_record(record, version)
-                    .map_err(|err| format!("Entity record deserialization error: {err}"))?
+                if version == reddb_file::native_store::COMPACT_SNAPSHOT_VERSION {
+                    let frame = names.frame(record).map_err(|err| err.to_string())?;
+                    super::metadata_codec::deserialize_entity_frame(
+                        frame,
+                        reddb_file::STORE_VERSION_V14,
+                    )
+                } else {
+                    deserialize_entity_record(record, version)
+                }
+                .map_err(|err| format!("Entity record deserialization error: {err}"))?
             } else {
                 (
                     super::entity_codec::read_entity_binary(bytes, &mut position, version)

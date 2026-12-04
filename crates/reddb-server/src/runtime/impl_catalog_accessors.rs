@@ -144,8 +144,11 @@ impl RedDBRuntime {
         self.inner
             .db
             .flush_local_after_runtime_snapshots(prepared.as_ref(), || {
-                let retired_btrees = btree_checkpoint.publish();
-                self.index_store_ref().hash.clear_paged_retired();
+                // Rows the checkpoint deferred keep their resident index
+                // entries: their postings were not published.
+                let deferred = self.inner.db.store().checkpoint_deferred_rows();
+                let retired_btrees = btree_checkpoint.publish(&deferred);
+                self.index_store_ref().hash.clear_paged_retired(&deferred);
                 self.inner.probabilistic.replayed_names.lock().clear();
                 parking_lot::ReentrantMutexGuard::unlock_fair(publication);
                 drop(retired_btrees);
@@ -211,6 +214,9 @@ impl RedDBRuntime {
 
     pub(super) fn publish_remote_snapshot(&self) -> RedDBResult<()> {
         self.assert_remote_write_allowed("snapshot publication")?;
+        if let Some(archive) = self.serverless_wal_archive() {
+            return archive.publish_generation(self);
+        }
         if let Some(lifecycle) = self.lease_lifecycle() {
             let store = self.inner.db.store();
             // Other snapshot entrypoints already hold this reentrant lock.
@@ -767,6 +773,23 @@ mod checkpoint_cut_test {
             ] {
                 db.execute_query(sql).unwrap();
             }
+            // An interrupted publication: the rows and the sketch were
+            // committed before the checkpoint, which publishes data and
+            // metadata together and dies before or after its catalog root.
+            if let Ok(point) = std::env::var(INTERRUPT) {
+                assert_eq!(
+                    db.execute_query("INSERT INTO late_rows (v) VALUES (42)")
+                        .unwrap()
+                        .affected_rows,
+                    1
+                );
+                db.execute_query("SKETCH ADD late_counts 'red' 4").unwrap();
+                std::env::set_var(point, "1");
+                db.checkpoint().unwrap();
+                std::process::exit(72);
+            }
+            // A completed checkpoint: what commits after its cut stays in
+            // the WAL and recovers from it.
             let (ready, cut) = mpsc::channel();
             let (resume, proceed) = mpsc::channel();
             let checkpoint = Arc::clone(&db);
@@ -783,9 +806,6 @@ mod checkpoint_cut_test {
                 1
             );
             db.execute_query("SKETCH ADD late_counts 'red' 4").unwrap();
-            if let Ok(point) = std::env::var(INTERRUPT) {
-                std::env::set_var(point, "1");
-            }
             resume.send(()).unwrap();
             builder.join().unwrap();
             std::process::exit(72);

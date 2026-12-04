@@ -12,6 +12,90 @@ const CACHE_COLLECTION: &str = "red.cache.blob_l2";
 const EPOCH_KEY: &str = "__result_data_epoch_v1";
 const HISTORY_LIMIT: usize = 256;
 
+#[derive(Clone, Debug)]
+pub(crate) struct ResultCacheRange {
+    pub table: String,
+    pub column: String,
+    pub start: i64,
+    pub end: i64,
+}
+
+struct ResultCacheRowUpdate {
+    collection: String,
+    before: Vec<(String, i64)>,
+    after: Vec<(String, i64)>,
+}
+
+impl ResultCacheRowUpdate {
+    fn from_action(action: &StoreWalAction, format_version: u32) -> Option<Self> {
+        let StoreWalAction::BulkUpsertEntityRecords {
+            collection,
+            records,
+        } = action
+        else {
+            return None;
+        };
+        let [before, after] = records.as_slice() else {
+            return None;
+        };
+        if before.len() > 16 * 1024 || after.len() > 16 * 1024 {
+            return None;
+        }
+        let (before, _) = UnifiedStore::deserialize_entity_record(before, format_version).ok()?;
+        let (after, _) = UnifiedStore::deserialize_entity_record(after, format_version).ok()?;
+        // A native MVCC update publishes the old and replacement versions
+        // as a pair. Two arbitrary bulk upserts cannot prove prior keys.
+        if !matches!(before.kind, EntityKind::TableRow { .. })
+            || !matches!(after.kind, EntityKind::TableRow { .. })
+            || before.id == after.id
+            || before.logical_id() != after.logical_id()
+            || before.xmax == 0
+            || before.xmax != after.xmin
+            || after.xmax != 0
+            || before.branch_version().is_some()
+            || after.branch_version().is_some()
+        {
+            return None;
+        }
+
+        fn integers(entity: &UnifiedEntity) -> Option<Vec<(String, i64)>> {
+            let row = entity.data.as_row()?;
+            let mut keys = Vec::new();
+            for (name, value) in row.iter_fields().take(32) {
+                if let Value::Integer(value) = value {
+                    if name.len() <= 128 {
+                        keys.push((name.to_owned(), *value));
+                    }
+                }
+            }
+            Some(keys)
+        }
+
+        Some(Self {
+            collection: collection.to_owned(),
+            before: integers(&before)?,
+            after: integers(&after)?,
+        })
+    }
+
+    fn misses(&self, range: &ResultCacheRange) -> bool {
+        self.collection == range.table
+            && [&self.before, &self.after].into_iter().all(|fields| {
+                fields
+                    .iter()
+                    .find(|(name, _)| name == &range.column)
+                    .is_some_and(|(_, value)| *value < range.start || *value > range.end)
+            })
+    }
+}
+
+struct CachePublication {
+    epoch: u64,
+    // None covers DDL and changes whose effects cannot be limited to collections.
+    collections: Option<HashSet<String>>,
+    row_updates: Option<Vec<ResultCacheRowUpdate>>,
+}
+
 #[derive(Default)]
 pub(super) struct ResultCacheEpochState {
     epoch: AtomicU64,
@@ -19,9 +103,9 @@ pub(super) struct ResultCacheEpochState {
     pending: AtomicUsize,
     poisoned: AtomicBool,
     format_fenced: AtomicBool,
+    ranges_enabled: AtomicBool,
     snapshot_format_current: AtomicBool,
-    // None means a publication whose effects cannot be limited to collections.
-    history: parking_lot::Mutex<VecDeque<(u64, Option<HashSet<String>>)>>,
+    history: parking_lot::Mutex<VecDeque<CachePublication>>,
     #[cfg(test)]
     on_pending: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -47,6 +131,12 @@ impl Drop for ResultCacheEpochGuard {
 }
 
 impl UnifiedStore {
+    pub(crate) fn enable_result_cache_ranges(&self) {
+        self.result_cache_epoch
+            .ranges_enabled
+            .store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn result_cache_format_fenced(&self) -> bool {
         self.result_cache_epoch
             .format_fenced
@@ -217,6 +307,15 @@ impl UnifiedStore {
         epoch: u64,
         scopes: &HashSet<String>,
     ) -> bool {
+        self.result_cache_range_unchanged_since(epoch, scopes, None)
+    }
+
+    pub(crate) fn result_cache_range_unchanged_since(
+        &self,
+        epoch: u64,
+        scopes: &HashSet<String>,
+        range: Option<&ResultCacheRange>,
+    ) -> bool {
         let state = &self.result_cache_epoch;
         let history = state.history.lock();
         if state.poisoned.load(Ordering::SeqCst) {
@@ -232,10 +331,15 @@ impl UnifiedStore {
         if scopes.is_empty() {
             return false;
         }
+        let range = range.filter(|range| {
+            scopes.len() == 1
+                && scopes.contains(&range.table)
+                && state.pending.load(Ordering::SeqCst) == 0
+        });
         let mut next = epoch + 1;
-        for (version, changed) in history.iter().filter(|(version, _)| *version > epoch) {
-            if *version != next
-                || changed.as_ref().is_none_or(|changed| {
+        for publication in history.iter().filter(|entry| entry.epoch > epoch) {
+            if publication.epoch != next
+                || publication.collections.as_ref().is_none_or(|changed| {
                     changed.iter().any(|collection| {
                         scopes.iter().any(|scope| {
                             scope.eq_ignore_ascii_case(collection)
@@ -245,13 +349,25 @@ impl UnifiedStore {
                                         .next()
                                         .is_some_and(|other| name.eq_ignore_ascii_case(other))
                                 })
+                        }) && !range.is_some_and(|range| {
+                            // Exact names only. Qualified/canonical aliases retain the
+                            // conservative collection invalidation above.
+                            collection == &range.table
+                                && publication.row_updates.as_ref().is_some_and(|updates| {
+                                    let mut matching = updates
+                                        .iter()
+                                        .filter(|update| update.collection == *collection)
+                                        .peekable();
+                                    matching.peek().is_some()
+                                        && matching.all(|update| update.misses(range))
+                                })
                         })
                     })
                 })
             {
                 return false;
             }
-            next = version.saturating_add(1);
+            next = publication.epoch.saturating_add(1);
         }
         next == current.saturating_add(1)
     }
@@ -300,6 +416,7 @@ impl UnifiedStore {
         };
         let entity = Self::result_cache_epoch_entity(id, 1);
         self.publish_rows(super::row_publication::RowPublication {
+            versioned_update: None,
             replacements: Vec::new(),
             inserts: vec![(CACHE_COLLECTION.to_string(), entity, None)],
             deletes: Vec::new(),
@@ -422,7 +539,21 @@ impl UnifiedStore {
             changed.insert(collection.clone());
             true
         });
-        history.push_back((next, scoped.then_some(changed)));
+        let row_updates =
+            if scoped && actions.len() <= 16 && state.ranges_enabled.load(Ordering::Relaxed) {
+                let format = self.format_version();
+                actions
+                    .iter()
+                    .map(|action| ResultCacheRowUpdate::from_action(action, format))
+                    .collect()
+            } else {
+                None
+            };
+        history.push_back(CachePublication {
+            epoch: next,
+            collections: scoped.then_some(changed),
+            row_updates,
+        });
         while history.len() > HISTORY_LIMIT {
             history.pop_front();
         }

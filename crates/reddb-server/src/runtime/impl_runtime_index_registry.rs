@@ -326,6 +326,10 @@ impl RedDBRuntime {
         store.unregister_secondary_index(collection, name);
         store.unregister_secondary_index(
             collection,
+            &super::paged_hash_index::join_storage_name(name),
+        );
+        store.unregister_secondary_index(
+            collection,
             &super::paged_btree_index::equality_storage_name(name),
         );
         Ok(())
@@ -521,6 +525,7 @@ impl RedDBRuntime {
             (registered.len() as u64).saturating_mul(4096),
         )?;
         let prepared = super::index_store::IndexStore::new();
+        prepared.bind_uuid_columns(collection, &self.db());
         let mut resident = false;
         #[cfg(test)]
         let mut rebuilt_unique_indexes = 0usize;
@@ -703,6 +708,10 @@ impl RedDBRuntime {
                     .push(index);
             } else {
                 store.unregister_secondary_index(&collection, &name);
+                store.unregister_secondary_index(
+                    &collection,
+                    &super::paged_hash_index::join_storage_name(&name),
+                );
                 store.unregister_secondary_index(
                     &collection,
                     &super::paged_btree_index::equality_storage_name(&name),

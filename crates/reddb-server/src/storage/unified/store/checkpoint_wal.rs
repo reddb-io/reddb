@@ -41,33 +41,26 @@ impl CheckpointWalBatch {
         Ok((bytes, batch))
     }
 
-    /// The rows of a commit frame recovery read back from the WAL, so the
-    /// first checkpoint after a crash can prove them like rows committed
-    /// since. `frame` is the frame as the file holds it, starting at
-    /// `start_lsn`; a frame that does not hold each action where the encoder
-    /// puts it proves nothing, about these rows or earlier images of them.
+    /// Recover exact row references from the span and unmodified action bytes of
+    /// a CRC-validated commit frame. The framing code derives each action's
+    /// position from the length-prefixed suffix shared by both WAL versions.
     pub(super) fn replayed(
-        frame: &[u8],
-        start_lsn: u64,
+        span: std::ops::Range<u64>,
         actions: &[Vec<u8>],
         generation: u64,
     ) -> Self {
+        const FRAME_BYTES_MAX: u64 = 64 * 1024 * 1024;
+        let length = span.end.saturating_sub(span.start);
+        if length == 0 || length > FRAME_BYTES_MAX {
+            return Self::unknown();
+        }
         let mut batch = Self::default();
         let visited = reddb_file::visit_main_wal_commit_batch_actions(
-            frame.len(),
+            length as usize,
             actions,
-            |offset, action| {
-                let start = offset as usize;
-                if frame.get(start..start.saturating_add(action.len())) != Some(action) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "commit frame holds its actions elsewhere",
-                    ));
-                }
-                batch.visit_action(offset, action, generation)
-            },
+            |offset, action| batch.visit_action(offset, action, generation),
         );
-        if visited.is_err() || batch.relocate(start_lsn).is_err() {
+        if visited.is_err() || batch.relocate(span.start).is_err() {
             return Self::unknown();
         }
         batch
@@ -224,6 +217,50 @@ mod tests {
             },
             record,
         )
+    }
+
+    #[test]
+    fn replayed_references_cover_the_exact_bytes_in_current_and_legacy_commit_frames() {
+        use crate::storage::wal::WalRecord;
+        use reddb_file::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
+        use std::io::Cursor;
+
+        let (action, record) = action();
+        let actions = vec![
+            StoreWalAction::CreateCollection {
+                name: "rows".into(),
+            }
+            .encode(),
+            action.encode(),
+        ];
+        let frame = reddb_file::MainWalRecordFrame::TxCommitBatch { tx_id: 1, actions };
+        let current = reddb_file::encode_main_wal_record_frame(&frame, 1).expect("encode commit");
+        for version in [WAL_FILE_VERSION, WAL_FILE_VERSION_V2] {
+            let mut encoded = current.clone();
+            if version == WAL_FILE_VERSION_V2 {
+                encoded.truncate(encoded.len() - size_of::<u32>());
+                // Version 2 has no term or ownership epoch after the type tag.
+                encoded.drain(1..1 + 2 * size_of::<u64>());
+                encoded.extend_from_slice(&crc32fast::hash(&encoded).to_le_bytes());
+            }
+            let start = 4096;
+            let mut reader = Cursor::new(&encoded);
+            let (_, WalRecord::TxCommitBatch { actions, .. }) =
+                WalRecord::read_with_format_version(&mut reader, version)
+                    .expect("validate commit CRC")
+                    .expect("decode commit frame")
+            else {
+                panic!("expected a commit batch");
+            };
+            let batch = CheckpointWalBatch::replayed(start..start + reader.position(), &actions, 7);
+            assert!(!batch.incomplete);
+            assert_eq!(batch.rows.len(), 1);
+            let reference = batch.rows[0].reference;
+            assert_eq!(reference.generation, 7);
+            let offset = usize::try_from(reference.offset - start).expect("offset in frame");
+            assert_eq!(&encoded[offset..offset + reference.length as usize], record);
+            assert_eq!(reference.checksum, crc32fast::hash(&record));
+        }
     }
 
     #[test]

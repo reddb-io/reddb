@@ -472,26 +472,10 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
     let record_type = MainWalRecordType::from_u8(type_buf[0])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid record type"))?;
 
-    // Unlike ordinary WAL tails, an incomplete ownership intent cannot be
-    // ignored: the pager may already have acted on an earlier durable record.
-    let strict_ownership = |error: io::Error| {
-        if record_type == MainWalRecordType::PageOwnership
-            && error.kind() == io::ErrorKind::UnexpectedEof
-        {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incomplete page ownership WAL record",
-            )
-        } else {
-            error
-        }
-    };
-
     let authority = match format_version {
         WAL_FILE_VERSION => {
-            let term = read_u64_tracked(reader, &mut checksum_bytes).map_err(strict_ownership)?;
-            let ownership_epoch =
-                read_u64_tracked(reader, &mut checksum_bytes).map_err(strict_ownership)?;
+            let term = read_u64_tracked(reader, &mut checksum_bytes)?;
+            let ownership_epoch = read_u64_tracked(reader, &mut checksum_bytes)?;
             MainWalRecordAuthority {
                 term,
                 ownership_epoch: if ownership_epoch == 0 {
@@ -521,8 +505,7 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             let payload = read_array_tracked::<_, { crate::page_ownership_journal::RECORD_SIZE }>(
                 reader,
                 &mut checksum_bytes,
-            )
-            .map_err(strict_ownership)?;
+            )?;
             MainWalRecordFrame::PageOwnership {
                 record: crate::page_ownership_journal::decode(&payload)?,
             }
@@ -646,7 +629,7 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         },
     };
 
-    let stored_crc = read_u32_untracked(reader).map_err(strict_ownership)?;
+    let stored_crc = read_u32_untracked(reader)?;
     if crc32(&checksum_bytes) != stored_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -841,8 +824,12 @@ mod tests {
         }
     }
 
+    /// A file that ends inside an ownership record reads as a WAL tail, like
+    /// any other frame: whether recovery may continue from it is decided by
+    /// the store, which knows that no page is written before its ownership
+    /// record is durable.
     #[test]
-    fn incomplete_page_ownership_wal_record_is_not_a_skippable_tail() {
+    fn incomplete_page_ownership_wal_record_reads_as_a_wal_tail() {
         let frame = MainWalRecordFrame::PageOwnership {
             record: crate::page_ownership_journal::PageOwnershipRecord::Reserve {
                 epoch: 9,
@@ -854,8 +841,8 @@ mod tests {
         for end in 1..bytes.len() {
             let error =
                 decode_main_wal_record_frame(&mut Cursor::new(&bytes[..end]), WAL_FILE_VERSION, 0)
-                    .expect_err("a partial ownership record must fail closed");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "prefix {end}");
+                    .expect_err("a partial ownership record is not a record");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "prefix {end}");
         }
     }
 

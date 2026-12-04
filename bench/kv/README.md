@@ -1,5 +1,21 @@
 # KV benchmark suite
 
+The [fixed-window rate limiter comparison](../../docs/perf/kv-rate-limit-46k-2026-12-02.md)
+measures RedDB and Redis with 46,000 requests across 256 tokens and one shared token.
+The [latency profile](../../docs/perf/kv-rate-limit-phases-2026-12-02.md) matches each
+increment to HTTP admission, key-lock and WAL timings and counts Redis AOF syncs.
+The [durable counter experiment](../../docs/perf/kv-durability-modes-2026-12-02.md)
+compares strict and grouped WAL, ordered increments on a hot key, and crash recovery.
+The [native per-key queue comparison](../../docs/perf/kv-native-key-queue-2026-12-02.md)
+adds a single-client control and compares RedDB before and after the Rust change with durable Redis.
+
+For signed counters, see the [INCR and DECR comparison](../../docs/perf/kv-counter-rmw-2026-12-01.md)
+and its [native Rust benchmark](../../examples/kv_counter_bench.rs).
+
+The [SDK counter benchmark](../../docs/perf/sdk-kv-incr-2026-12-01.md) compares
+`kv.incr` with direct `KV INCR` over stdio and HTTP, including per-user and
+shared counters with TTL.
+
 For durable KV pipelines and complete queue cycles against Redis, RabbitMQ and
 Kafka, see [BATCHING.md](BATCHING.md). That matrix includes process-crash checks.
 

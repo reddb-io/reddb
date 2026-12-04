@@ -521,10 +521,11 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    pub(crate) fn load_collection_ttl_defaults_from_metadata(&self) {
-        let metadata = self.physical_metadata();
+    pub(super) fn load_collection_ttl_defaults_from_metadata(
+        &self,
+        metadata: Option<&PhysicalMetadataFile>,
+    ) {
         let defaults = metadata
-            .as_ref()
             .map(|m| m.collection_ttl_defaults_ms.clone())
             .unwrap_or_default();
 
@@ -591,10 +592,7 @@ impl RedDB {
     /// [`load_collection_ttl_defaults_from_metadata`] — specs and
     /// chunks are restored verbatim so bounds / routing / TTL are
     /// identical to the pre-restart state (issue #866).
-    pub(crate) fn load_hypertables_from_metadata(&self) {
-        let Some(metadata) = self.physical_metadata() else {
-            return;
-        };
+    pub(super) fn load_hypertables_from_metadata(&self, metadata: &PhysicalMetadataFile) {
         if metadata.hypertables.is_empty() {
             return;
         }

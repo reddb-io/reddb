@@ -665,6 +665,28 @@ impl UnifiedStore {
         }
     }
 
+    /// The rows the last checkpoint deferred, by collection: `None` for a
+    /// collection that deferred more rows than it lists. Collections that
+    /// deferred nothing are absent.
+    pub(crate) fn checkpoint_deferred_rows(
+        &self,
+    ) -> crate::storage::unified::hash_index::DeferredRowsByCollection {
+        self.checkpoint_versions
+            .read()
+            .iter()
+            .filter(|(_, version)| version.has_unprojected_rows)
+            .map(|(name, version)| {
+                (
+                    name.clone(),
+                    version
+                        .deferred_rows
+                        .as_ref()
+                        .map(|rows| rows.iter().copied().collect()),
+                )
+            })
+            .collect()
+    }
+
     /// Every changed ID must be accounted for by the bounded segment journal.
     /// An unchanged tree image needs no write; a different image requires an
     /// exact retained WAL record. Deferred MVCC rows are revisited when their
@@ -680,6 +702,17 @@ impl UnifiedStore {
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         if manager.has_backing() {
             return self.sparse_cold_row_tree(collection, manager, tree, previous, current);
+        }
+        // A collection with no base yet got one deferred by its previous
+        // checkpoint. Its published key and secondary indexes are kept as long
+        // as the data tree object is (checkpoint_key_indices), and this delta
+        // changes that tree in place without them: the base installed after it
+        // would carry indexes without the rows published here. Its copy
+        // rebuilds them with the data.
+        if previous.has_unprojected_rows && self.key_indices.read().contains_key(collection) {
+            return declined(
+                "the collection has no base yet and its previous checkpoint deferred rows",
+            );
         }
         if Arc::strong_count(tree) != 1 || tree.has_retirement_readers() {
             return declined("a reader holds the data tree");

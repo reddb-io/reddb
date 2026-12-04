@@ -1773,6 +1773,20 @@ impl RedDBRuntime {
         if is_versioned(store, collection)? == enabled {
             return Ok(());
         }
+        // Never wait for a point update while holding the fence it needs to
+        // publish. Keep the VCS mode stable until admitted updates finish.
+        let update_gate = store
+            .get_collection(collection)
+            .map(|manager| manager.row_update_gate());
+        let _updates = if let Some(gate) = &update_gate {
+            Some(gate.try_write().ok_or_else(|| {
+                RedDBError::InvalidOperation(
+                    "finish active writes before changing version history".into(),
+                )
+            })?)
+        } else {
+            None
+        };
         if self.snapshot_manager().oldest_active_xid().is_some() {
             return Err(RedDBError::InvalidOperation(
                 "finish active transactions before changing version history".into(),

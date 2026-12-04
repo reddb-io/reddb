@@ -61,7 +61,7 @@ cast_possible_truncation = "warn"
 
 [package]
 name = "reddb-io"
-version = "1.43.10"
+version = "1.48.4"
 edition.workspace = true
 # Cargo auto-discovers every top-level `tests/*.rs` file as a separate
 # integration-test binary. This crate has 269 such files; keep discovery off
@@ -97,6 +97,11 @@ workspace = true
 [[test]]
 name = "llms_txt_generated"
 path = "tests/llms_txt_generated.rs"
+
+[[test]]
+name = "serverless_wal_archive"
+path = "tests/serverless_wal_archive.rs"
+required-features = ["backend-s3"]
 
 
 [[test]]
@@ -187,6 +192,7 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "time"] }
 
 [features]
 default = []
+http-tls-pq = ["reddb-server/http-tls-pq"]
 backend-s3 = ["reddb-server/backend-s3"]
 backend-turso = ["reddb-server/backend-turso"]
 backend-d1 = ["reddb-server/backend-d1"]

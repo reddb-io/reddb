@@ -71,6 +71,7 @@ pub(super) struct CompiledUpdatePlan {
     pub(super) static_field_assignments: Vec<(String, Value)>,
     pub(super) static_metadata_assignments: Vec<(String, MetadataValue)>,
     dynamic_assignments: Vec<CompiledUpdateAssignment>,
+    post_image_policy: Option<Filter>,
     row_contract_plan: Option<RowUpdateContractPlan>,
     row_modified_columns: Vec<String>,
     row_touches_unique_columns: bool,
@@ -741,7 +742,9 @@ impl RedDBRuntime {
                 }
                 let (mut fields, mut metadata) =
                     split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                let visitor = super::execution_context::VisitorInsert::active();
                 if select_conflict.is_some()
+                    || visitor
                     || query
                         .on_conflict
                         .as_ref()
@@ -753,6 +756,16 @@ impl RedDBRuntime {
                         &query.table,
                     )
                     .normalize_insert_fields(fields)?;
+                }
+                // A duplicate also needs to pass the policy. DO NOTHING skips
+                // the mutation kernel entirely when it finds an existing key.
+                if visitor {
+                    self.check_collection_privilege(
+                        reddb_rql::ast::PolicyAction::Insert,
+                        &query.table,
+                    )?;
+                    self.mutation_engine()
+                        .check_insert_row_policy(&query.table, &fields)?;
                 }
                 if let Some(clause) = &query.on_conflict {
                     if select_conflict.is_some() {
@@ -1081,8 +1094,9 @@ impl RedDBRuntime {
             if select_conflict.is_some() {
                 // The proposed row was already normalized for the arbiter.
                 // Check every uniqueness rule before passing it to the writer.
+                let db = self.db();
                 let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
-                    self, &self.db(), &query.table,
+                    self, &db, &query.table,
                 );
                 for row in &rows {
                     contract.enforce_row_uniqueness(&row.fields, None)?;
@@ -1832,14 +1846,13 @@ impl RedDBRuntime {
 
         super::mutation::enforce_tenant_fields(self, &query.table, fields)?;
         self.check_conflict_returning_columns(query, fields)?;
-        for action in [PolicyAction::Insert, PolicyAction::Select] {
-            if !super::rls_injection::table_row_fields_pass_rls(self, &query.table, action, fields)
-            {
-                return Err(RedDBError::Query(format!(
-                    "permission denied by row-level security on collection '{}'",
-                    query.table
-                )));
-            }
+        let engine = self.mutation_engine();
+        engine.check_insert_row_policy(&query.table, fields)?;
+        if !engine.proposed_row_passes_policy(&query.table, fields, PolicyAction::Select) {
+            return Err(RedDBError::Query(format!(
+                "permission denied by row-level security on collection '{}'",
+                query.table
+            )));
         }
         Ok(())
     }
@@ -2236,7 +2249,6 @@ impl RedDBRuntime {
             self,
             &query.table,
         );
-        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
         // Issue #523 — blockchain collections are immutable. Reject before
         // RLS / RETURNING work so the operator sees a clean 409-mapped
         // error instead of a partially-applied mutation surface.
@@ -2293,6 +2305,7 @@ impl RedDBRuntime {
         // from ever exposing rows the UPDATE policy would have
         // denied.
         let rls_gated = crate::runtime::impl_core::rls_is_enabled(self, &query.table);
+        let mut post_image_policy = None;
         let augmented_query: UpdateQuery;
         let effective_query: &UpdateQuery = if rls_gated {
             let update_filter = crate::runtime::impl_core::rls_policy_filter(
@@ -2314,6 +2327,7 @@ impl RedDBRuntime {
                 }
                 return Ok(response);
             };
+            post_image_policy = Some(policy.clone());
             if query.claim_limit.is_some() {
                 let read_filter = crate::runtime::impl_core::rls_policy_filter(
                     self,
@@ -2345,6 +2359,17 @@ impl RedDBRuntime {
             query
         };
 
+        if !rls_gated && _branch_publication.is_none() {
+            if let Some(lock) = &constraint_lock {
+                if let Some(result) =
+                    self.try_execute_point_update(raw_query, effective_query, lock)?
+                {
+                    return Ok(result);
+                }
+            }
+        }
+        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+
         // RETURNING wraps the inner executor and uses the touched-id
         // list the inner reports so the post-image reflects exactly
         // the rows the UPDATE actually mutated (not whatever a
@@ -2353,7 +2378,7 @@ impl RedDBRuntime {
             let mut inner_query = effective_query.clone();
             inner_query.returning = None;
             let (mut response, touched_ids) =
-                self.execute_update_inner_tracked(raw_query, &inner_query)?;
+                self.execute_update_inner_tracked(raw_query, &inner_query, post_image_policy)?;
 
             let mut snapshots = if matches!(
                 effective_query.target,
@@ -2378,17 +2403,122 @@ impl RedDBRuntime {
             return Ok(response);
         }
 
-        self.execute_update_inner(raw_query, effective_query)
+        self.execute_update_inner_tracked(raw_query, effective_query, post_image_policy)
+            .map(|(response, _)| response)
     }
 
-    /// Back-compat shim: the older entry point ignored touched ids.
-    fn execute_update_inner(
+    fn try_execute_point_update(
         &self,
         raw_query: &str,
         query: &UpdateQuery,
-    ) -> RedDBResult<RuntimeQueryResult> {
-        self.execute_update_inner_tracked(raw_query, query)
-            .map(|(res, _)| res)
+        constraint_lock: &crate::application::collection_contract_enforcer::RowConstraintLock,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        if query.target != UpdateTarget::Rows
+            || query.returning.is_some()
+            || query.claim_limit.is_some()
+            || query.limit.is_some()
+            || !query.order_by.is_empty()
+            || self.current_xid().is_some()
+            || self.update_may_emit_events(query)
+            || super::function_budget::stored_function_active()
+            || !self.db().store().can_group_same_table_updates()
+            || !query
+                .assignment_exprs
+                .iter()
+                .all(|(_, expr)| point_update_expr(expr))
+        {
+            return Ok(None);
+        }
+        let Some(filter) = effective_update_filter(query) else {
+            return Ok(None);
+        };
+        let Filter::Compare {
+            field,
+            op: CompareOp::Eq,
+            value: Value::Integer(_) | Value::UnsignedInteger(_),
+        } = &filter
+        else {
+            return Ok(None);
+        };
+        let Some(_point_guard) = constraint_lock.lock_for_point_update() else {
+            return Ok(None);
+        };
+        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
+        let topology_lock = self
+            .index_store_ref()
+            .collection_topology_lock(&query.table);
+        let topology_guard = topology_lock.read();
+        if !self
+            .db()
+            .store()
+            .get_collection(&query.table)
+            .is_some_and(|manager| constraint_lock.protects(&manager.row_update_gate()))
+        {
+            return Ok(None);
+        }
+        let Some(contract) = self.db().collection_contract_arc(&query.table) else {
+            return Ok(None);
+        };
+        if contract.declared_model != crate::catalog::CollectionModel::Table
+            || !contract.table_def.as_ref().is_some_and(|table| {
+                let [key] = table.primary_key.as_slice() else {
+                    return false;
+                };
+                field_ref_matches_update_column(field, &query.table, key)
+                    && table.columns.iter().any(|column| {
+                        column.name == *key
+                            && matches!(
+                                column.data_type,
+                                reddb_types::DataType::Integer
+                                    | reddb_types::DataType::UnsignedInteger
+                            )
+                    })
+            })
+            || self.vcs_is_versioned(&query.table)?
+        {
+            return Ok(None);
+        }
+        let plan = self.compile_update_plan(query)?;
+        if plan.row_touches_unique_columns
+            || plan.touches_unique_index
+            || plan
+                .row_contract_plan
+                .as_ref()
+                .is_some_and(|plan| plan.has_expressions || plan.timestamps_enabled)
+        {
+            return Ok(None);
+        }
+        let manager = self.snapshot_manager();
+        let _snapshot =
+            super::impl_core::CurrentSnapshotGuard::install(super::impl_core::SnapshotContext {
+                snapshot: manager.fresh_read_snapshot(),
+                manager,
+                branch: None,
+                own_xids: Default::default(),
+                requires_index_fallback: false,
+                hidden_writers_only: false,
+                serializable_reader: None,
+            });
+        let target = super::dml_target_scan::DmlTargetScan::with_update_target(
+            self,
+            &query.table,
+            Some(&filter),
+            None,
+            UpdateTarget::Rows,
+        );
+        let Some(id) = target.indexed_point_update_target()? else {
+            return Ok(None);
+        };
+        let ids = self.filter_claim_locked_target_ids(&query.table, vec![id])?;
+        let (result, _) = self.execute_update_inner_tracked_locked(
+            raw_query,
+            query,
+            &plan,
+            &ids,
+            Some(&filter),
+            topology_guard,
+        )?;
+        Ok(Some(result))
     }
 
     /// Enforce the concurrent-claim ORDER BY index-gate (ADR 0063, #1607).
@@ -2419,14 +2549,19 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: &UpdateQuery,
+        post_image_policy: Option<Filter>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         self.enforce_claim_order_by_index_gate(query)?;
         let store = self.inner.db.store();
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
-        let effective_filter = effective_update_filter(query);
-        let compiled_plan = self.compile_update_plan(query)?;
+        let mut effective_filter = effective_update_filter(query);
+        if let Some(filter) = &mut effective_filter {
+            super::query_exec::bind_uuid_filter(&self.db(), &query.table, &query.table, filter);
+        }
+        let mut compiled_plan = self.compile_update_plan(query)?;
+        compiled_plan.post_image_policy = post_image_policy;
         // Autocommit table-row UPDATE replaces an MVCC version even when its
         // assignments are constants. Resolve the current pre-image under the
         // RMW lock. Explicit transactions keep their statement snapshot and
@@ -2587,6 +2722,7 @@ impl RedDBRuntime {
                 &compiled_plan,
                 &ids_to_update,
                 effective_filter.as_ref(),
+                topology_lock.read(),
             )?;
             if query.claim_limit.is_some() {
                 self.record_pending_claim_locks_for_touched_ids(&query.table, &result.1);
@@ -2695,7 +2831,11 @@ impl RedDBRuntime {
         drop(reservations);
 
         if affected > 0 {
-            self.note_table_write(&query.table);
+            let native_row_update = query.target == UpdateTarget::Rows
+                && published_mutations
+                    .iter()
+                    .all(|item| item.autocommit_update.is_some());
+            self.note_table_write_with_ranges(&query.table, native_row_update);
         }
         if query.claim_limit.is_some() {
             self.record_pending_claim_locks_for_touched_ids(&query.table, &touched_ids);
@@ -2765,13 +2905,10 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         ids_to_update: &[EntityId],
         effective_filter: Option<&Filter>,
+        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
-        let topology_lock = self
-            .index_store_ref()
-            .collection_topology_lock(&query.table);
-        let topology_guard = topology_lock.read();
         let store = self.inner.db.store();
         let mut touched_ids = Vec::new();
         let mut lock_entries = Vec::new();
@@ -2855,6 +2992,23 @@ impl RedDBRuntime {
             // Cancellation after this point cannot safely abort a prefix.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
             let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, applied_chunk.len());
+            // A retryable conflict must precede the first durable chunk. All
+            // row RMW and topology locks have already been acquired.
+            let multi_chunk_autocommit = applied_chunk.len() > UPDATE_APPLY_CHUNK_SIZE
+                && applied_chunk
+                    .iter()
+                    .any(|item| item.autocommit_update.is_some());
+            let _publication = multi_chunk_autocommit.then(|| store.vault_publication_lock.lock());
+            if multi_chunk_autocommit {
+                let manager = store
+                    .get_collection(&query.table)
+                    .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
+                self.check_autocommit_update_predecessors(
+                    &manager,
+                    self.vcs_writer_epoch(&query.table)?,
+                    &applied_chunk,
+                )?;
+            }
             for chunk in applied_chunk.chunks(UPDATE_APPLY_CHUNK_SIZE) {
                 if compiled_plan.row_touches_unique_columns
                     || compiled_plan
@@ -2893,7 +3047,11 @@ impl RedDBRuntime {
         persistence?;
 
         if affected > 0 {
-            self.note_table_write(&query.table);
+            let native_row_update = query.target == UpdateTarget::Rows
+                && published_mutations
+                    .iter()
+                    .all(|item| item.autocommit_update.is_some());
+            self.note_table_write_with_ranges(&query.table, native_row_update);
         }
 
         Ok((
@@ -3050,6 +3208,7 @@ impl RedDBRuntime {
         }
 
         Ok(CompiledUpdatePlan {
+            post_image_policy: None,
             static_field_assignments,
             static_metadata_assignments,
             dynamic_assignments,
@@ -3182,8 +3341,8 @@ impl RedDBRuntime {
                     .push(("key".to_string(), key));
             }
         }
-        if matches!(entity.data, EntityData::Row(_)) {
-            return self.apply_loaded_sql_update_row_core(
+        let applied = if matches!(entity.data, EntityData::Row(_)) {
+            self.apply_loaded_sql_update_row_core(
                 query.table.clone(),
                 entity,
                 &compiled_plan.static_field_assignments,
@@ -3193,22 +3352,36 @@ impl RedDBRuntime {
                 compiled_plan.row_contract_plan.as_ref(),
                 &compiled_plan.row_modified_columns,
                 compiled_plan.row_touches_unique_columns,
+            )?
+        } else {
+            ensure_graph_identity_update_allowed(&entity, compiled_plan, &assignments)?;
+
+            let operations = build_patch_operations_from_materialized_assignments(
+                &entity,
+                compiled_plan,
+                assignments,
             );
+            self.apply_loaded_patch_entity_core(
+                query.table.clone(),
+                entity,
+                crate::json::Value::Null,
+                operations,
+            )?
+        };
+        if let Some(policy) = &compiled_plan.post_image_policy {
+            if !super::query_exec::evaluate_entity_filter_result_with_db(
+                Some(&self.inner.db),
+                &applied.entity,
+                policy,
+                &query.table,
+                &query.table,
+            )? {
+                return Err(RedDBError::Query(
+                    "permission denied: updated row violates row-level security".into(),
+                ));
+            }
         }
-
-        ensure_graph_identity_update_allowed(&entity, compiled_plan, &assignments)?;
-
-        let operations = build_patch_operations_from_materialized_assignments(
-            &entity,
-            compiled_plan,
-            assignments,
-        );
-        self.apply_loaded_patch_entity_core(
-            query.table.clone(),
-            entity,
-            crate::json::Value::Null,
-            operations,
-        )
+        Ok(applied)
     }
 
     /// Execute DELETE FROM table WHERE filter
@@ -3259,11 +3432,16 @@ impl RedDBRuntime {
                     "DELETE ... RETURNING: cannot rewrite query for pre-image scan".to_string(),
                 )
             })?;
-            let captured = self.execute_query(&select_sql)?;
+            let mut captured = self.execute_query(&select_sql)?;
 
             let mut inner_query = query.clone();
             inner_query.returning = None;
-            let _ = self.execute_delete(raw_query, &inner_query)?;
+            let deleted = self.execute_delete(raw_query, &inner_query)?;
+            // SELECT and DELETE can have different row policies. A readable
+            // pre-image is not a successful deletion.
+            if deleted.affected_rows == 0 {
+                captured.result.records.clear();
+            }
 
             let snapshots: Vec<Vec<(String, Value)>> = captured
                 .result
@@ -3330,7 +3508,10 @@ impl RedDBRuntime {
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
-        let effective_filter = effective_delete_filter(query);
+        let mut effective_filter = effective_delete_filter(query);
+        if let Some(filter) = &mut effective_filter {
+            super::query_exec::bind_uuid_filter(&self.db(), &query.table, &query.table, filter);
+        }
 
         // Find the rows that match the WHERE clause. The "find target
         // rows" loop lives in DmlTargetScan so UPDATE (#52) can reuse
@@ -3341,28 +3522,41 @@ impl RedDBRuntime {
             effective_filter.as_ref(),
             maintenance_limit,
         );
-        let ids_to_delete = {
+        let (ids_to_delete, batch_size) = {
             let _topology_guard = topology_lock.read();
             let ids = scan.find_target_ids()?;
-            if ids.len() > UPDATE_APPLY_CHUNK_SIZE
-                && self.current_xid().is_none()
-                && UnifiedStore::deferred_store_wal_capture_active()
-            {
+            let bulk = ids.len() > UPDATE_APPLY_CHUNK_SIZE && self.current_xid().is_none();
+            let bulk_table = bulk
+                && self
+                    .db()
+                    .collection_contract_arc(&query.table)
+                    .is_some_and(|contract| {
+                        contract.declared_model == crate::catalog::CollectionModel::Table
+                    });
+            // Keep the table's topology and all logical row locks through
+            // conflict checking, WAL and visibility before emitting any CDC.
+            let batch_size = if bulk_table {
+                ids.len()
+            } else {
+                UPDATE_APPLY_CHUNK_SIZE
+            };
+            let ids = if bulk && !bulk_table && UnifiedStore::deferred_store_wal_capture_active() {
                 super::delete_publication::order_target_ids(self, &query.table, ids)?
             } else {
                 ids
-            }
+            };
+            (ids, batch_size)
         };
 
         let needs_delete_events =
             !query.suppress_events && self.collection_has_delete_subscriptions(&query.table);
-        let mut affected: u64 = 0;
         // Final cooperative checkpoint before DELETE begins publishing its
         // prepared target set. A later timeout must not strand a partial
         // statement merely to stop sooner.
         let _durable_publication = super::query_budget::begin_durable_publication()?;
         self.validate_graph_changes(&query.table, &[], &ids_to_delete)?;
-        for chunk in ids_to_delete.chunks(UPDATE_APPLY_CHUNK_SIZE) {
+        let mut affected = 0;
+        for chunk in ids_to_delete.chunks(batch_size) {
             let deleted = self.delete_entities_batch(
                 &query.table,
                 chunk,
@@ -3401,6 +3595,16 @@ impl RedDBRuntime {
     }
 }
 
+// Shared admission cannot run expressions that enter another DML statement.
+fn point_update_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal { .. } | Expr::Column { .. } => true,
+        Expr::BinaryOp { lhs, rhs, .. } => point_update_expr(lhs) && point_update_expr(rhs),
+        Expr::UnaryOp { operand, .. } => point_update_expr(operand),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::storage::wal::{WalReader, WalRecord};
@@ -3410,7 +3614,129 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn captured_bulk_delete_keeps_global_row_lock_order_across_chunks() {
+    fn late_writer_conflict_leaves_no_durable_bulk_update_or_delete_prefix() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
+        )
+        .unwrap();
+        runtime
+            .execute_query("CREATE TABLE bulk_conflict (id INTEGER, rev INTEGER)")
+            .unwrap();
+        let rows = super::UPDATE_APPLY_CHUNK_SIZE + 2;
+        for batch in (0..rows).collect::<Vec<_>>().chunks(512) {
+            let values = batch
+                .iter()
+                .map(|id| format!("({id},0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO bulk_conflict (id, rev) VALUES {values}"
+                ))
+                .unwrap();
+        }
+        let mut keys: Vec<_> = runtime
+            .db()
+            .store()
+            .get_collection("bulk_conflict")
+            .unwrap()
+            .query_all(|_| true)
+            .iter()
+            .map(|row| row.logical_id())
+            .collect();
+        keys.sort_by_key(|id| format!("row:{}", id.raw()));
+        let tail = keys[rows - 2].raw();
+        let (start, ready) = mpsc::channel();
+        let (staged, done) = mpsc::channel();
+        let peer = runtime.clone();
+        let writer = std::thread::spawn(move || {
+            ready
+                .recv_timeout(Duration::from_secs(60))
+                .expect("prepared tail row");
+            set_current_connection_id(875_100);
+            peer.execute_query("BEGIN").unwrap();
+            let write = peer
+                .execute_query(&format!(
+                    "UPDATE bulk_conflict SET rev = 7 WHERE rid = {tail}"
+                ))
+                .unwrap();
+            assert_eq!(write.affected_rows, 1);
+            clear_current_connection_id();
+            staged.send(()).unwrap();
+        });
+        let calls = AtomicUsize::new(0);
+        let done = Mutex::new(done);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == "bulk_conflict"
+                    && phase == super::super::index_store::MutationTestPhase::DmlPostImageCandidate
+                    && calls.fetch_add(1, Ordering::Relaxed) == rows - 1
+                {
+                    start.send(()).unwrap();
+                    done.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("writer staged before publication");
+                }
+            })));
+        let update = "UPDATE bulk_conflict SET rev = rev + 1";
+        for sql in [update, "DELETE FROM bulk_conflict"] {
+            let before = runtime.cdc_current_lsn();
+            let error = runtime
+                .execute_query(sql)
+                .expect_err("pending tail row conflicts");
+            assert!(
+                error.to_string().contains("serialization conflict"),
+                "{sql}: {error}"
+            );
+            assert!(
+                runtime
+                    .cdc_poll(before, rows + 1)
+                    .iter()
+                    .all(|event| event.collection != "bulk_conflict"
+                        || event.operation != crate::replication::cdc::ChangeOperation::Delete),
+                "aborted statement emitted a deletion"
+            );
+            let scan = runtime
+                .execute_query("SELECT rev FROM bulk_conflict")
+                .unwrap();
+            assert_eq!(scan.result.records.len(), rows, "{sql}");
+            assert!(
+                scan.result
+                    .records
+                    .iter()
+                    .all(|row| row.get("rev") == Some(&Value::Integer(0))),
+                "{sql} changed a prefix"
+            );
+        }
+        writer.join().unwrap();
+        runtime.index_store_ref().set_mutation_test_hook(None);
+        set_current_connection_id(875_100);
+        runtime.execute_query("ROLLBACK").unwrap();
+        clear_current_connection_id();
+        assert_eq!(
+            runtime.execute_query(update).unwrap().affected_rows,
+            rows as u64
+        );
+        let scan = runtime
+            .execute_query("SELECT rev FROM bulk_conflict")
+            .unwrap();
+        assert_eq!(scan.result.records.len(), rows);
+        assert!(scan
+            .result
+            .records
+            .iter()
+            .all(|row| row.get("rev") == Some(&Value::Integer(1))));
+    }
+
+    #[test]
+    fn captured_bulk_table_delete_locks_all_rows_in_global_order() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -3470,8 +3796,7 @@ mod tests {
                     let runtime = weak_runtime.upgrade().expect("writer still alive");
                     let held =
                         super::super::delete_publication::pending_lock_keys(&runtime, collection);
-                    assert!(!held.is_empty());
-                    assert!(held.len() <= expected.len());
+                    assert_eq!(held.len(), expected.len());
                     let mismatch = held
                         .iter()
                         .zip(&expected)
@@ -3492,10 +3817,7 @@ mod tests {
             result.affected_rows,
             u64::try_from(count).expect("small fixture")
         );
-        assert!(
-            calls.load(Ordering::SeqCst) >= 2,
-            "fixture must cross an apply chunk"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(runtime
             .execute_query("SELECT id FROM bulk_lock_order")
             .expect("deleted rows")
@@ -3576,16 +3898,33 @@ mod tests {
         };
         // Candidate discovery has succeeded. Fail only the locked recheck,
         // after the first row's postimage can already have been prepared.
+        let topology = runtime
+            .index_store_ref()
+            .collection_topology_lock(&query.table);
         install(1);
         let error = runtime
-            .execute_update_inner_tracked_locked(sql, &query, &compiled, &ids, filter.as_ref())
+            .execute_update_inner_tracked_locked(
+                sql,
+                &query,
+                &compiled,
+                &ids,
+                filter.as_ref(),
+                topology.read(),
+            )
             .err()
             .expect("locked recheck must propagate its read failure");
         assert!(error.to_string().contains("read memory limit"), "{error}");
         install(4096);
         assert_ids([1, 2]);
         let retried = runtime
-            .execute_update_inner_tracked_locked(sql, &query, &compiled, &ids, filter.as_ref())
+            .execute_update_inner_tracked_locked(
+                sql,
+                &query,
+                &compiled,
+                &ids,
+                filter.as_ref(),
+                topology.read(),
+            )
             .expect("retry locked recheck");
         assert_eq!(retried.0.affected_rows, 2);
         assert_ids([11, 12]);

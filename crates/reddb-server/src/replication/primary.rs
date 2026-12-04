@@ -401,11 +401,9 @@ impl LogicalWalSpool {
     }
 
     pub fn oldest_lsn(&self) -> io::Result<Option<u64>> {
-        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(reddb_file::read_and_repair_logical_wal_entries(&self.path)?
-            .into_iter()
-            .next()
-            .map(|entry| entry.lsn))
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Ordinal zero is indexed on append and on rebuild after open or prune.
+        Ok(state.seek_index.first().map(|&(lsn, _)| lsn))
     }
 
     pub fn prune_through(&self, upto_lsn: u64) -> io::Result<()> {
@@ -514,6 +512,9 @@ pub struct PrimaryReplication {
     pub replicas: RwLock<Vec<ReplicaState>>,
     pub(crate) routing_endpoints: RwLock<BTreeMap<String, reddb_wire::routing::RoutingEndpoints>>,
     wal_appended: (Mutex<u64>, Condvar),
+    wal_published: tokio::sync::Notify,
+    // Serving a replica must make progress while every query worker waits for its ACK.
+    pub(crate) wal_read_admission: crate::transport::execution_admission::ExecutionAdmission,
     metadata_store: Option<Arc<crate::storage::unified::UnifiedStore>>,
     metadata_error: Mutex<Option<String>>,
     slot_path: Option<PathBuf>,
@@ -731,6 +732,9 @@ impl PrimaryReplication {
             replicas: RwLock::new(Vec::new()),
             routing_endpoints: RwLock::new(BTreeMap::new()),
             wal_appended: (Mutex::new(current_lsn), Condvar::new()),
+            wal_published: tokio::sync::Notify::new(),
+            wal_read_admission: crate::transport::execution_admission::ExecutionAdmission::for_host(
+            ),
             metadata_store: None,
             metadata_error: Mutex::new(None),
             slot_path,
@@ -851,7 +855,7 @@ impl PrimaryReplication {
     }
 
     pub fn append_logical_record(&self, lsn: u64, encoded: Vec<u8>) {
-        if let Err(error) = self.try_append_logical_record(lsn, encoded) {
+        if let Err(error) = self.try_append_logical_records(&mut [(lsn, encoded)]) {
             warn!(%error, lsn, "failed to publish logical replication record");
         }
     }
@@ -859,7 +863,13 @@ impl PrimaryReplication {
     /// Publish durable projections before making a record available to readers.
     /// Replaying a committed outbox is idempotent, including a crash between the
     /// segment append and the spool append.
-    pub(crate) fn try_append_logical_record(&self, lsn: u64, encoded: Vec<u8>) -> io::Result<()> {
+    pub(crate) fn try_append_logical_records(
+        &self,
+        records: &mut [(u64, Vec<u8>)],
+    ) -> io::Result<()> {
+        let Some(&(last_lsn, _)) = records.last() else {
+            return Ok(());
+        };
         let _guard = self
             .primary_replica_wal_lock
             .lock()
@@ -869,22 +879,46 @@ impl PrimaryReplication {
                 .current_timeline(&plan.root)
                 .map_err(io::Error::other)?;
             let plan = reddb_file::PrimaryReplicaFilePlan::new(plan.root.clone(), timeline);
-            plan.append_wal_record(lsn, &encoded)
+            let entries: Vec<_> = records
+                .iter()
+                .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
+                .collect();
+            plan.append_wal_records(&entries)
                 .map_err(io::Error::other)?;
         }
-        if let Some(spool) = &self.logical_wal_spool {
-            if spool.current_lsn() < lsn {
-                spool.append(lsn, &encoded)?;
+        for (lsn, encoded) in records {
+            if let Some(spool) = &self.logical_wal_spool {
+                if spool.current_lsn() < *lsn {
+                    spool.append(*lsn, encoded)?;
+                }
             }
-        }
-        if self.wal_buffer.current_lsn() < lsn {
-            self.wal_buffer.append(lsn, encoded);
+            if self.wal_buffer.current_lsn() < *lsn {
+                self.wal_buffer.append(*lsn, std::mem::take(encoded));
+            }
         }
         let (lock, cvar) = &self.wal_appended;
         let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
-        *latest = (*latest).max(lsn);
-        cvar.notify_all();
+        if last_lsn > *latest {
+            *latest = last_lsn;
+            cvar.notify_all();
+            self.wal_published.notify_waiters();
+        }
         Ok(())
+    }
+
+    pub(crate) async fn await_logical_lsn_after(&self, since_lsn: u64, timeout: Duration) {
+        let wait = async {
+            loop {
+                // notify_waiters also wakes Notified futures created before the
+                // notification but not yet polled. Subscribe before checking the head.
+                let published = self.wal_published.notified();
+                if self.current_logical_lsn() > since_lsn {
+                    return;
+                }
+                published.await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, wait).await;
     }
 
     pub fn wait_for_logical_lsn_after(&self, since_lsn: u64, timeout: Duration) -> bool {

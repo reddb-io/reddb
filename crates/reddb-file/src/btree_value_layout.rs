@@ -229,3 +229,26 @@ mod tests {
         );
     }
 }
+
+/// Leaf-local reference vocabulary cell. Its two-byte offset addresses an
+/// immutable entry in the same checksummed leaf image. It never owns a page.
+pub const BTREE_REFERENCE_VOCABULARY: u8 = 4;
+
+/// Split a raw portable RER2 into its shareable length-prefixed vocabulary
+/// and its opaque remainder. A new dictionary entry plus a cell costs exactly
+/// the original bytes. Bound expansion so arbitrary B-tree keys still split.
+pub fn btree_reference_parts(stored: &[u8]) -> Option<(&[u8], &[u8])> {
+    if !stored.starts_with(b"\0RER2") {
+        return None;
+    }
+    let len = usize::from(*stored.get(5)?);
+    if !(1..128).contains(&len) {
+        return None;
+    }
+    let names = stored.get(5..6 + len)?;
+    let body = &stored[6 + len..];
+    if names.len() + 2 > body.len() {
+        return None;
+    }
+    Some((names, body))
+}

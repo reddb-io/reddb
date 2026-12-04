@@ -2,7 +2,7 @@
 //!
 //! Handles SQL aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`,
 //! `VARIANCE`, `MEDIAN`, `PERCENTILE`, `GROUP_CONCAT`, `STRING_AGG`, `FIRST`, `LAST`,
-//! `ARRAY_AGG`, `COUNT_DISTINCT`) plus `GROUP BY` (including
+//! `ARRAY_AGG`, `COUNT_DISTINCT`, `SUM_DISTINCT`) plus `GROUP BY` (including
 //! `TIME_BUCKET` grouping for time-series rollups).
 //!
 //! Split out of `query_exec.rs` to keep the main executor file focused
@@ -22,21 +22,25 @@ use reddb_engine::query::runtime::aggregation::{
 pub(crate) use reddb_engine::query::runtime::aggregation::{
     base_function_name, has_aggregate_projections, is_aggregate_function,
 };
+use reddb_engine::query::runtime::text::RegexCache;
 
 use super::filter_compiled::{classify_field, EntityColumnResolver};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::join_filter::{
-    eval_projection_value_with_db, evaluate_runtime_filter_result_with_db,
-    evaluate_runtime_filter_with_db, field_ref_name, projection_name, resolve_runtime_field,
+    eval_projection_value_with_db, evaluate_aggregate_filter_with_db,
+    evaluate_runtime_filter_result_with_db, evaluate_runtime_filter_with_db,
+    evaluate_runtime_filter_with_exists, field_ref_name, projection_name, resolve_runtime_field,
     sort_records_by_order_by_with_db, try_eval_projection_value_with_db, try_secret_runtime_input,
+    ExistsEvaluator,
 };
 use crate::runtime::runtime_table_record_from_entity_ref;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::RedDB;
 use reddb_rql::ast::{Expr, FieldRef, Filter, OrderByClause, Projection};
 use reddb_rql::sql_lowering::{
-    effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
-    effective_table_projections, expr_to_projection as lower_expr_to_projection,
+    aggregate_filter_projection, effective_table_filter, effective_table_group_by_exprs,
+    effective_table_having_filter, effective_table_projections,
+    expr_to_projection as lower_expr_to_projection,
 };
 use reddb_types::Value;
 
@@ -57,7 +61,7 @@ impl AggregateShapeHost for NativeAggregateShapeHost {
     }
 }
 
-struct NativeAggregateHost;
+pub(super) struct NativeAggregateHost;
 impl AggregateHost for NativeAggregateHost {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
         crate::runtime::join_filter::runtime_partial_cmp(left, right)
@@ -68,6 +72,7 @@ impl AggregateHost for NativeAggregateHost {
 }
 struct NativeAggregateResultHost<'a> {
     db: &'a RedDB,
+    exists: Option<&'a ExistsEvaluator<'a>>,
 }
 impl AggregateHost for NativeAggregateResultHost<'_> {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
@@ -88,7 +93,7 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
         evaluate_runtime_filter_with_db(Some(self.db), record, filter, None, None)
     }
     fn try_having_matches(&self, filter: &Filter, record: &UnifiedRecord) -> RedDBResult<bool> {
-        evaluate_runtime_filter_result_with_db(Some(self.db), record, filter, None, None)
+        evaluate_runtime_filter_with_exists(Some(self.db), record, filter, None, None, self.exists)
     }
     fn sort_records(&self, records: &mut Vec<UnifiedRecord>, clauses: &[OrderByClause]) {
         sort_records_by_order_by_with_db(Some(self.db), records, clauses, None, None)
@@ -174,6 +179,70 @@ struct IndexedAggregateRows<'a> {
     index_store: &'a IndexStore,
     ids: crate::storage::unified::hash_index::HashCandidates,
     generation: u64,
+    /// Rows of a result built from a row of each group: a group none of whose
+    /// rows passes the complete filter leaves fewer, and the walk answers.
+    groups_rows: Option<usize>,
+}
+
+/// The column of `SELECT c FROM t WHERE … GROUP BY c [ORDER BY c]
+/// [LIMIT n [OFFSET m]]`, with that limit and offset: any row of a group
+/// answers for it, so a walk of the index's groups answers the statement.
+fn distinct_group_column(query: &TableQuery) -> Option<(&str, Option<usize>, usize)> {
+    if query.distinct
+        || query.having.is_some()
+        || query.having_expr.is_some()
+        || query.limit_param.is_some()
+        || query.offset_param.is_some()
+    {
+        return None;
+    }
+    let column = match (query.group_by_exprs.as_slice(), query.group_by.as_slice()) {
+        (
+            [Expr::Column {
+                field: FieldRef::TableColumn { column, .. },
+                ..
+            }],
+            _,
+        ) => column.as_str(),
+        ([], [column]) => column.as_str(),
+        _ => return None,
+    };
+    let names = |field: &FieldRef| matches!(field, FieldRef::TableColumn { column: candidate, .. } if candidate == column);
+    let projects_only_the_group =
+        effective_table_projections(query)
+            .iter()
+            .all(|projection| match projection {
+                Projection::Column(candidate) | Projection::Alias(candidate, _) => {
+                    candidate == column
+                }
+                Projection::Field(field, _) => names(field),
+                _ => false,
+            });
+    if !projects_only_the_group {
+        return None;
+    }
+    // The walk yields the groups in ascending order: a limit keeps the first.
+    let ordered = match query.order_by.as_slice() {
+        [] => false,
+        [clause]
+            if clause.ascending
+                && names(&clause.field)
+                && clause.expr.as_ref().is_none_or(
+                    |expression| matches!(expression, Expr::Column { field, .. } if names(field)),
+                ) =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    if query.limit.is_some() && !ordered {
+        return None;
+    }
+    let limit = query
+        .limit
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+    let offset = usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX);
+    Some((column, limit, offset))
 }
 
 /// A filter an indexed read may evaluate twice: once over the candidates and,
@@ -204,7 +273,7 @@ fn indexed_aggregate_rows<'a>(
     use reddb_rql::ast::TableSource;
 
     let table = query.table.as_str();
-    let Some(filter) = effective_table_filter(query) else {
+    let Some(filter) = super::bound_table_filter(db, query) else {
         return Ok(None);
     };
     let Some(manager) = db.store().get_collection(table) else {
@@ -230,6 +299,26 @@ fn indexed_aggregate_rows<'a>(
         return Ok(None);
     }
     let generation = index_store.indexed_mutation_generation_for(table);
+    if let Some((column, limit, offset)) = distinct_group_column(query) {
+        let groups_max = limit.map_or(usize::MAX, |limit| limit.saturating_add(offset));
+        if let Some(walk) =
+            index_store.paged_btree_distinct_groups(table, &filter, column, groups_max)?
+        {
+            // Fewer groups than wanted only when the range holds no more.
+            if walk.groups == groups_max || walk.exhausted {
+                return Ok(Some(IndexedAggregateRows {
+                    index_store,
+                    ids: walk.ids,
+                    generation,
+                    groups_rows: Some(
+                        walk.groups
+                            .saturating_sub(offset)
+                            .min(limit.unwrap_or(usize::MAX)),
+                    ),
+                }));
+            }
+        }
+    }
     let ids = match index_store.paged_btree_lookup(table, &filter)? {
         Some(ids) => Some(ids),
         None => match super::helpers::try_hash_eq_lookup(&filter, table, index_store)? {
@@ -257,6 +346,7 @@ fn indexed_aggregate_rows<'a>(
             index_store,
             ids,
             generation,
+            groups_rows: None,
         }))
 }
 
@@ -278,21 +368,25 @@ const INDEXED_AGGREGATE_ROWS_MIN: usize = 64;
 /// each one still checked against the complete filter. When a change of the
 /// table ran beside that read, what it gathered is dropped and the collection
 /// is walked instead.
-pub(crate) fn execute_aggregate_query(
+pub(super) fn execute_aggregate_query(
     db: &RedDB,
     query: &TableQuery,
     index_store: Option<&IndexStore>,
+    exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
     if let Some(index_store) = index_store {
         if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
-            if let Some(result) = aggregate_rows(db, query, Some(indexed))? {
+            let groups_rows = indexed.groups_rows;
+            if let Some(result) = aggregate_rows(db, query, Some(indexed), exists)?
+                .filter(|result| groups_rows.is_none_or(|rows| rows == result.records.len()))
+            {
                 #[cfg(test)]
                 INDEXED_AGGREGATES.with(|answered| answered.set(answered.get() + 1));
                 return Ok(result);
             }
         }
     }
-    aggregate_rows(db, query, None)?.ok_or_else(|| {
+    aggregate_rows(db, query, None, exists)?.ok_or_else(|| {
         RedDBError::Internal("an aggregate over the collection has no result".to_string())
     })
 }
@@ -302,6 +396,7 @@ fn aggregate_rows(
     db: &RedDB,
     query: &TableQuery,
     indexed: Option<IndexedAggregateRows<'_>>,
+    exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<Option<UnifiedResult>> {
     validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
     let mut sensitivity_source = UnifiedRecord::new();
@@ -410,7 +505,7 @@ fn aggregate_rows(
     }
 
     let effective_projections = effective_table_projections(query);
-    let effective_filter = effective_table_filter(query);
+    let effective_filter = super::bound_table_filter(db, query);
     let runtime_plan = prepare_aggregate_runtime_plan(query)
         .map_err(|message| RedDBError::Query(message.into()))?;
     let all_aggregate_projections = &runtime_plan.aggregate_projections;
@@ -528,6 +623,16 @@ fn aggregate_rows(
     // so the hot loop can use O(1) array writes instead of HashMap lookups.
     let agg_plan = CompiledAggPlan::compile(all_aggregate_projections)
         .ok_or_else(|| RedDBError::Query("aggregate projection exceeds nesting limit".into()))?;
+    let aggregate_filters: Vec<_> = all_aggregate_projections
+        .iter()
+        .map(|projection| match projection {
+            Projection::Function(_, args) => {
+                aggregate_filter_projection(args).map(|(_, predicate)| predicate)
+            }
+            _ => None,
+        })
+        .collect();
+    let regex_cache = RegexCache::default();
 
     // COUNT(*) needs visibility, not row payloads. Keep filters (including
     // injected tenant/RLS predicates), expressions, SSI and CALL work budgets
@@ -557,7 +662,7 @@ fn aggregate_rows(
             let mut state = SlottedAggState::new(&agg_plan);
             state.count = count;
             return reddb_engine::query::runtime::aggregate_results::finish_aggregate_results_with_host(
-                &NativeAggregateResultHost { db },
+                &NativeAggregateResultHost { db, exists },
                 reddb_engine::query::runtime::aggregate_results::AggregateResultContext {
                     query,
                     visible_projections: &effective_projections,
@@ -780,6 +885,25 @@ fn aggregate_rows(
             if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
                 continue;
             }
+            if let Some(predicate) = aggregate_filters[proj_idx] {
+                let Some(record) = get_or_make_record!() else {
+                    continue;
+                };
+                if !evaluate_aggregate_filter_with_db(
+                    db,
+                    record,
+                    predicate,
+                    table_name,
+                    table_alias,
+                    &regex_cache,
+                )? {
+                    continue;
+                }
+                if matches!(args.first(), Some(Projection::All)) {
+                    state.accumulate(&NativeAggregateHost, slot, Value::Boolean(true));
+                    continue;
+                }
+            }
 
             // Resolve argument value: entity fast path first, then record.
             let val = if let Some(kind) = agg_arg_kinds.get(proj_idx).and_then(|k| k.as_ref()) {
@@ -863,7 +987,7 @@ fn aggregate_rows(
     };
 
     reddb_engine::query::runtime::aggregate_results::finish_aggregate_results_with_host(
-        &NativeAggregateResultHost { db },
+        &NativeAggregateResultHost { db, exists },
         reddb_engine::query::runtime::aggregate_results::AggregateResultContext {
             query,
             visible_projections: &effective_projections,
@@ -1051,10 +1175,11 @@ fn resolve_group_by_value(
     }
 
     match group_expr {
-        Expr::Column { field, .. } => resolve_runtime_field(record, field, None, None)
-            .map(try_secret_runtime_input)
-            .transpose()
-            .map(Option::flatten),
+        // A row without the column holds NULL in it: it joins the NULL group.
+        Expr::Column { field, .. } => match resolve_runtime_field(record, field, None, None) {
+            Some(value) => try_secret_runtime_input(value),
+            None => Ok(Some(Value::Null)),
+        },
         _ => {
             let Some(projection) = projection_from_expr(group_expr) else {
                 return Ok(None);
@@ -1153,7 +1278,7 @@ struct AggregateGroup {
 // SlottedAggState fields are encoded as length-prefixed Vec<T> sequences so
 // that decode can reconstruct the Vec without the CompiledAggPlan.
 mod agg_spill_codec {
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::io::{Read, Write};
 
     use crate::storage::query::executors::agg_spill::{
@@ -1822,6 +1947,68 @@ mod agg_spill_codec {
         Ok(u32::from_le_bytes(nb) as usize)
     }
 
+    fn w_sum_distinct_sets<W: Write>(
+        w: &mut W,
+        values: &[BTreeSet<CanonicalKey>],
+    ) -> Result<usize, SpillError> {
+        let length = |n| {
+            u32::try_from(n).map_err(|_| {
+                SpillError::Codec("SUM DISTINCT spill set exceeds length limit".into())
+            })
+        };
+        w.write_all(&length(values.len())?.to_le_bytes())
+            .map_err(SpillError::Io)?;
+        let mut bytes = 4;
+        for set in values {
+            w.write_all(&length(set.len())?.to_le_bytes())
+                .map_err(SpillError::Io)?;
+            bytes += 4;
+            for key in set {
+                bytes += w_canonical_key(w, key)?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn r_sum_distinct_sets<R: Read>(
+        r: &mut R,
+        budget: &mut SpillDecodeBudget,
+    ) -> Result<Vec<BTreeSet<CanonicalKey>>, SpillError> {
+        use CanonicalKeyFamily::{Decimal, Integer, UnsignedInteger};
+        let length = r_len(r).map_err(SpillError::Io)?;
+        budget.charge_elements::<BTreeSet<CanonicalKey>>(length)?;
+        let mut sets = Vec::with_capacity(length);
+        for _ in 0..length {
+            let size = r_len(r).map_err(SpillError::Io)?;
+            if size != 0 {
+                // Even a singleton allocates a root node. Also account for
+                // partially filled descendant nodes and their child pointers.
+                let slots = size
+                    .checked_mul(4)
+                    .and_then(|n| n.checked_add(12))
+                    .ok_or_else(|| {
+                        SpillError::Codec("SUM DISTINCT spill decode allocation overflow".into())
+                    })?;
+                budget.charge_elements::<CanonicalKey>(slots)?;
+            }
+            let mut set = BTreeSet::new();
+            for _ in 0..size {
+                let key = r_canonical_key(r, budget)?;
+                if !matches!(
+                    key,
+                    CanonicalKey::Signed(Integer | Decimal, _)
+                        | CanonicalKey::Unsigned(UnsignedInteger, _)
+                        | CanonicalKey::Float(_)
+                ) {
+                    return Err(SpillError::Codec("invalid SUM DISTINCT spill key".into()));
+                }
+                set.insert(key);
+            }
+            sets.push(set);
+        }
+        Ok(sets)
+    }
+
     // ── SpillCodec ───────────────────────────────────────────────────────────
 
     impl SpillCodec for GroupKeyPart {
@@ -1915,6 +2102,7 @@ mod agg_spill_codec {
             t += w_vec_option_val(w, &s.last_values).map_err(SpillError::Io)?;
             t += w_vec_vec_val(w, &s.array_values).map_err(SpillError::Io)?;
             t += w_vec_option_set_str(w, &s.distinct_sets).map_err(SpillError::Io)?;
+            t += w_sum_distinct_sets(w, &s.sum_distinct_values)?;
             Ok(t)
         }
 
@@ -1951,6 +2139,7 @@ mod agg_spill_codec {
                     last_values: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
                     array_values: r_vec_vec_val(r, budget).map_err(SpillError::Io)?,
                     distinct_sets: r_vec_option_set_str(r, budget).map_err(SpillError::Io)?,
+                    sum_distinct_values: r_sum_distinct_sets(r, budget)?,
                 },
             }))
         }
@@ -3190,7 +3379,7 @@ mod materialization_limit_tests {
 #[cfg(test)]
 mod shared_kernel_spill_tests {
     use super::*;
-    use crate::storage::query::executors::agg_spill::{Mergeable, SpillCodec};
+    use crate::storage::query::executors::agg_spill::{Mergeable, SpillCodec, SpillDecodeBudget};
 
     #[test]
     fn native_spill_prefixes_do_not_treat_truncation_as_clean_eof() {
@@ -3223,6 +3412,7 @@ mod shared_kernel_spill_tests {
             "LAST",
             "ARRAY_AGG",
             "COUNT_DISTINCT",
+            "SUM_DISTINCT",
         ]
         .map(|name| Projection::Function(name.into(), vec![Projection::Column("value".into())]));
         let plan = CompiledAggPlan::compile(&projections).expect("bounded spill plan");
@@ -3241,6 +3431,7 @@ mod shared_kernel_spill_tests {
         };
         let source = [
             Value::Null,
+            Value::Integer(10),
             Value::Integer(10),
             Value::Integer(20),
             Value::Integer(30),
@@ -3273,6 +3464,44 @@ mod shared_kernel_spill_tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn sum_distinct_spill_charges_the_root_node_for_a_single_value() {
+        let projection = Projection::Function("SUM_DISTINCT".into(), vec![Projection::column("n")]);
+        let plan = CompiledAggPlan::compile(&[projection]).expect("SUM DISTINCT plan");
+        let mut state = SlottedAggState::new(&plan);
+        state.accumulate(
+            &NativeAggregateHost,
+            &plan.proj_slots[0],
+            Value::Integer(42),
+        );
+        let group = AggregateGroup {
+            group_values: Vec::new(),
+            state,
+        };
+        let mut encoded = Vec::new();
+        group
+            .encode(&mut encoded)
+            .expect("encode SUM DISTINCT state");
+
+        let small_budget = 8 * std::mem::size_of::<reddb_types::CanonicalKey>();
+        assert!(encoded.len() < small_budget);
+        let decoded = AggregateGroup::decode_with_budget(
+            &mut encoded.as_slice(),
+            &mut SpillDecodeBudget::new(small_budget),
+        );
+        assert!(decoded.is_err(), "decoding must admit the root allocation");
+        let decoded = AggregateGroup::decode_with_budget(
+            &mut encoded.as_slice(),
+            &mut SpillDecodeBudget::new(4096),
+        )
+        .expect("enough room to decode SUM DISTINCT state")
+        .expect("group");
+        assert_eq!(
+            decoded.state.sum_distinct_values,
+            group.state.sum_distinct_values
+        );
     }
 }
 
@@ -3842,6 +4071,191 @@ mod indexed_aggregate_tests {
         .expect("runtime");
         drop(runtime.background_tasks.take());
         runtime
+    }
+
+    /// `SELECT organization_id … GROUP BY organization_id ORDER BY
+    /// organization_id LIMIT n`: the organizations of a period, page after
+    /// page, from the published tree and from changes made after it.
+    #[test]
+    fn the_organizations_of_a_period_are_listed_from_the_groups_of_an_index() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = disk_resident(&directory);
+        for query in [
+            "CREATE TABLE ledger (id TEXT PRIMARY KEY, environment TEXT, organization_id TEXT, \
+             occurred_at TEXT, amount INTEGER)",
+            "CREATE INDEX ledger_period ON ledger (environment, organization_id, occurred_at)",
+        ] {
+            runtime.execute_query(query).expect("schema");
+        }
+        // (id, environment, organization, occurred_at, amount)
+        let mut rows: Vec<(String, String, String, String, i64)> = Vec::new();
+        for organization in 0..120 {
+            let name = format!("org-{organization:03}");
+            for k in 0..40 {
+                rows.push((
+                    format!("{name}-o{k:02}"),
+                    "stg".into(),
+                    name.clone(),
+                    format!("2026-10-{:02}T00:{k:02}:00.000Z", 1 + k % 28),
+                    k,
+                ));
+            }
+            // Four organizations in five have usage in November.
+            if organization % 5 != 3 {
+                for k in 0..3 {
+                    rows.push((
+                        format!("{name}-n{k}"),
+                        "stg".into(),
+                        name.clone(),
+                        format!("2026-11-{:02}T0{k}:00:00.000Z", 1 + organization % 28),
+                        k,
+                    ));
+                }
+            }
+        }
+        for organization in 200..230 {
+            rows.push((
+                format!("prd-{organization}"),
+                "prd".into(),
+                format!("org-{organization:03}"),
+                "2026-11-05T00:00:00.000Z".into(),
+                1,
+            ));
+        }
+        let insert = |batch: &[(String, String, String, String, i64)]| {
+            let values = batch
+                .iter()
+                .map(|(id, environment, organization, at, amount)| {
+                    format!("('{id}','{environment}','{organization}','{at}',{amount})")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO ledger (id, environment, organization_id, occurred_at, amount) \
+                     VALUES {values}"
+                ))
+                .expect("rows");
+        };
+        for batch in rows.chunks(250) {
+            insert(batch);
+        }
+        runtime.checkpoint().expect("rows on disk");
+
+        // After the checkpoint: an organization only the overlay knows, one
+        // that loses its November, and a row moved to another organization.
+        let late = (
+            "late-1".to_string(),
+            "stg".to_string(),
+            "org-500".to_string(),
+            "2026-11-20T00:00:00.000Z".to_string(),
+            1,
+        );
+        insert(std::slice::from_ref(&late));
+        rows.push(late);
+        runtime
+            .execute_query(
+                "DELETE FROM ledger WHERE organization_id = 'org-010' \
+                 AND occurred_at >= '2026-11-01'",
+            )
+            .expect("delete");
+        rows.retain(|row| !(row.2 == "org-010" && row.3.as_str() >= "2026-11-01"));
+        runtime
+            .execute_query("UPDATE ledger SET organization_id = 'org-600' WHERE id = 'org-020-n0'")
+            .expect("update");
+        for row in &mut rows {
+            if row.0 == "org-020-n0" {
+                row.2 = "org-600".into();
+            }
+        }
+
+        let expected = |cursor: &str, amount: Option<i64>, limit: usize, offset: usize| {
+            rows.iter()
+                .filter(|row| {
+                    row.1 == "stg"
+                        && row.3.as_str() >= "2026-11-01"
+                        && row.3.as_str() < "2026-12-01"
+                        && row.2.as_str() > cursor
+                        && amount.is_none_or(|amount| row.4 == amount)
+                })
+                .map(|row| row.2.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect::<Vec<_>>()
+        };
+        let listed = |sql: &str| {
+            runtime
+                .execute_query(sql)
+                .expect(sql)
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    text(record, "organization_id", "organization_id").expect("organization")
+                })
+                .collect::<Vec<_>>()
+        };
+        let period = "environment = 'stg' AND occurred_at >= '2026-11-01T00:00:00.000Z' \
+                      AND occurred_at < '2026-12-01T00:00:00.000Z'";
+
+        let mut cursor = String::new();
+        let mut listed_all = Vec::new();
+        loop {
+            let sql = format!(
+                "SELECT organization_id FROM ledger WHERE {period} AND organization_id > \
+                 '{cursor}' GROUP BY organization_id ORDER BY organization_id LIMIT 25"
+            );
+            let before = indexed_aggregates();
+            let page = listed(&sql);
+            assert_eq!(page, expected(&cursor, None, 25, 0), "{sql}");
+            assert_eq!(indexed_aggregates(), before + 1, "from the index: {sql}");
+            let Some(last) = page.last() else {
+                break;
+            };
+            cursor = last.clone();
+            listed_all.extend(page);
+        }
+        assert_eq!(listed_all, expected("", None, usize::MAX, 0));
+        assert!(listed_all.contains(&"org-500".to_string()));
+        assert!(listed_all.contains(&"org-600".to_string()));
+        assert!(listed_all.contains(&"org-020".to_string()));
+        assert!(!listed_all.contains(&"org-010".to_string()));
+        assert!(!listed_all.contains(&"org-013".to_string()));
+
+        let before = indexed_aggregates();
+        let sql = format!(
+            "SELECT organization_id FROM ledger WHERE {period} AND organization_id > '' \
+             GROUP BY organization_id ORDER BY organization_id LIMIT 10 OFFSET 30"
+        );
+        assert_eq!(listed(&sql), expected("", None, 10, 30), "{sql}");
+        assert_eq!(indexed_aggregates(), before + 1, "an offset");
+        let sql = format!(
+            "SELECT organization_id FROM ledger WHERE {period} AND organization_id > 'org-100' \
+             GROUP BY organization_id"
+        );
+        let mut every = listed(&sql);
+        every.sort();
+        assert_eq!(every, expected("org-100", None, usize::MAX, 0), "{sql}");
+        assert_eq!(indexed_aggregates(), before + 2, "no limit");
+
+        // A condition the index does not hold, met by a later row of each
+        // group than the walk reads, and an order the index does not give:
+        // both are answered by the walk of the table.
+        let sql = format!(
+            "SELECT organization_id FROM ledger WHERE {period} AND amount = 2 AND \
+             organization_id > '' GROUP BY organization_id ORDER BY organization_id LIMIT 25"
+        );
+        assert_eq!(listed(&sql), expected("", Some(2), 25, 0), "{sql}");
+        let sql = format!(
+            "SELECT organization_id FROM ledger WHERE {period} AND organization_id > '' \
+             GROUP BY organization_id ORDER BY organization_id DESC LIMIT 5"
+        );
+        let mut last_five = expected("", None, usize::MAX, 0);
+        last_five.reverse();
+        last_five.truncate(5);
+        assert_eq!(listed(&sql), last_five, "{sql}");
     }
 
     #[test]

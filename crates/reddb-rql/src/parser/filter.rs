@@ -31,6 +31,8 @@ fn token_can_start_field_ref(token: &Token) -> bool {
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus
@@ -102,33 +104,23 @@ impl<'a> Parser<'a> {
 
     /// Parse primary filter (comparison, parenthesized, etc.)
     fn parse_primary_filter(&mut self) -> Result<Filter, ParseError> {
+        let filter = self.parse_primary_filter_leaf()?;
+        if self.peek_distinctness_comparison()?.is_some() {
+            let left = crate::sql_lowering::filter_to_expr(&filter);
+            let expression = self.parse_is_predicate(left)?;
+            return Ok(crate::sql_lowering::expr_to_filter(&expression));
+        }
+        Ok(filter)
+    }
+
+    fn parse_primary_filter_leaf(&mut self) -> Result<Filter, ParseError> {
         let lhs = self.parse_filter_operand_expr()?;
         let lhs_field = expr_as_field_ref(&lhs);
 
-        // IS NULL / IS NOT NULL
-        if self.consume(&Token::Is)? {
-            let negated = self.consume(&Token::Not)?;
-            self.expect(Token::Null)?;
-            return Ok(if let Some(field) = lhs_field.clone() {
-                if negated {
-                    Filter::IsNotNull(field)
-                } else {
-                    Filter::IsNull(field)
-                }
-            } else {
-                Filter::CompareExpr {
-                    lhs: Expr::IsNull {
-                        operand: Box::new(lhs),
-                        negated,
-                        span: Span::synthetic(),
-                    },
-                    op: CompareOp::Eq,
-                    rhs: Expr::Literal {
-                        value: Value::Boolean(true),
-                        span: Span::synthetic(),
-                    },
-                }
-            });
+        if self.check(&Token::Is) {
+            return self
+                .parse_is_predicate(lhs)
+                .map(|expression| crate::sql_lowering::expr_to_filter(&expression));
         }
 
         // Infix `NOT IN` / `NOT LIKE`. A prefix `NOT` is consumed earlier at
@@ -329,17 +321,30 @@ impl<'a> Parser<'a> {
         // a function that returns boolean — the latter is recognised
         // wherever it appears (before `ORDER BY`, `LIMIT`, …) as long as
         // the user did not go on to compare it, as in `... = TRUE`.
-        let at_clause_boundary = matches!(
-            self.peek(),
-            Token::And | Token::Or | Token::RParen | Token::Eof
-        );
         let compared = matches!(
             self.peek(),
             Token::Eq | Token::Ne | Token::Lt | Token::Le | Token::Gt | Token::Ge
         );
+        // Every predicate operator that can follow an operand (IS, BETWEEN,
+        // IN, LIKE, CONTAINS) was consumed above, so an uncompared operand ends
+        // the predicate here: before AND/OR/`)`/EOF and equally before
+        // ORDER BY, LIMIT, GROUP BY, RETURNING, `;` and the other clauses.
+        // `... AND (a IS NULL OR a <= $5) ORDER BY id` used to fail with
+        // "expected: =, <>, ...".
+        let at_clause_boundary = !compared;
         if (at_clause_boundary && expr_is_booleanish(&lhs))
-            || (!compared && expr_is_boolean_function_call(&lhs))
+            || (!compared
+                && matches!(
+                    lhs,
+                    Expr::BinaryOp { op, .. } if op.is_distinctness_comparison()
+                ))
         {
+            // Parentheses carry no meaning of their own: `(id = $1)` and
+            // `(id = $1 OR id = $2)` lower to the typed form they have
+            // without them, which index selection and DML targeting match.
+            return Ok(crate::sql_lowering::expr_to_filter(&lhs));
+        }
+        if !compared && expr_is_boolean_function_call(&lhs) {
             return Ok(Filter::CompareExpr {
                 lhs,
                 op: CompareOp::Eq,
@@ -373,11 +378,11 @@ impl<'a> Parser<'a> {
                         field: right,
                         span: Span::new(start, self.position()),
                     },
-                    0,
+                    35,
                 )?;
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
-            if self.rhs_looks_like_expression() {
+            if self.rhs_looks_like_expression()? {
                 let rhs = self.parse_filter_operand_expr()?;
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
@@ -385,7 +390,7 @@ impl<'a> Parser<'a> {
             return Ok(Filter::Compare { field, op, value });
         }
 
-        let rhs = if self.rhs_looks_like_bare_field_ref()? || self.rhs_looks_like_expression() {
+        let rhs = if self.rhs_looks_like_bare_field_ref()? || self.rhs_looks_like_expression()? {
             self.parse_filter_operand_expr()?
         } else {
             Expr::Literal {
@@ -420,15 +425,15 @@ impl<'a> Parser<'a> {
     /// any identifier that isn't already in the literal-value set).
     /// Used by `parse_primary_filter` to decide between the fast
     /// `Compare` form and the general `CompareExpr` form.
-    fn rhs_looks_like_expression(&self) -> bool {
-        match self.peek() {
+    fn rhs_looks_like_expression(&mut self) -> Result<bool, ParseError> {
+        Ok(match self.peek() {
             // Literal tokens stay on the fast path.
             Token::Integer(_)
             | Token::Float(_)
             | Token::String(_)
             | Token::True
             | Token::False
-            | Token::Null => false,
+            | Token::Null => matches!(self.peek_next()?, Token::DoubleColon | Token::Tilde),
             // Minus is ambiguous — `-5` is a literal, `-col` is an
             // expression. The legacy `parse_value` already handles
             // the literal case, so err on the literal side.
@@ -439,7 +444,7 @@ impl<'a> Parser<'a> {
             Token::LParen => true,
             token if token_can_start_field_ref(token) => true,
             _ => false,
-        }
+        })
     }
 
     /// Bare RHS identifiers should stay on the `CompareFields` fast
@@ -471,6 +476,8 @@ impl<'a> Parser<'a> {
                 | Token::Slash
                 | Token::Percent
                 | Token::DoublePipe
+                | Token::DoubleColon
+                | Token::Tilde
                 | Token::Is
                 | Token::Between
                 | Token::In
@@ -556,6 +563,8 @@ impl<'a> Parser<'a> {
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
+            | Token::DoubleColon
+            | Token::Tilde
             | Token::Semi
             | Token::Star
             | Token::Plus
@@ -631,7 +640,10 @@ fn expr_is_booleanish(expr: &Expr) -> bool {
 /// needs no `= TRUE` to be a filter.
 fn expr_is_boolean_function_call(expr: &Expr) -> bool {
     matches!(expr, Expr::FunctionCall { name, .. }
-        if name.eq_ignore_ascii_case("GEO_WITHIN") || name.eq_ignore_ascii_case("CRON_OVERLAPS"))
+        if name.eq_ignore_ascii_case("GEO_WITHIN")
+            || name.eq_ignore_ascii_case("CRON_OVERLAPS")
+            || name == crate::ast::EXISTS_EXPR
+            || name.eq_ignore_ascii_case("REGEXP_LIKE"))
 }
 
 #[cfg(test)]
@@ -650,6 +662,67 @@ mod tests {
             "filter did not consume all input: {input:?}"
         );
         filter
+    }
+
+    #[test]
+    fn a_parenthesised_predicate_parses_to_its_typed_form() {
+        let Filter::And(left, right) = parse("completed_at IS NULL AND (id = 7)") else {
+            panic!("expected AND");
+        };
+        assert!(matches!(*left, Filter::IsNull(_)));
+        assert_compare_integer(&right, "id", CompareOp::Eq, 7);
+        let Filter::Or(first, second) = parse("(id = 1 OR id = 2)") else {
+            panic!("expected OR");
+        };
+        assert_compare_integer(&first, "id", CompareOp::Eq, 1);
+        assert_compare_integer(&second, "id", CompareOp::Eq, 2);
+        assert_eq!(parse("(id = 1 OR id = 2)"), parse("id = 1 OR id = 2"));
+        assert_eq!(parse("NOT (id = 3)"), parse("NOT id = 3"));
+    }
+
+    #[test]
+    fn a_parenthesised_predicate_ends_before_any_following_clause() {
+        for clause in [
+            "ORDER BY id",
+            "LIMIT 10",
+            "GROUP BY id",
+            "OFFSET 5",
+            "RETURNING id",
+        ] {
+            let input = format!("a = 1 AND (b IS NULL OR b <= 5) {clause}");
+            let mut parser = Parser::new(&input).unwrap();
+            let filter = parser
+                .parse_filter()
+                .unwrap_or_else(|err| panic!("failed to parse {input:?}: {err:?}"));
+            assert_eq!(filter, parse("a = 1 AND (b IS NULL OR b <= 5)"), "{input}");
+            assert!(
+                matches!(
+                    parser.peek(),
+                    Token::Order | Token::Limit | Token::Group | Token::Offset | Token::Returning
+                ),
+                "{input}: stopped at {:?}",
+                parser.peek()
+            );
+        }
+        // A comparison after the parentheses still compares the expression.
+        assert!(matches!(
+            parse("(a = 1) = TRUE"),
+            Filter::CompareExpr { .. }
+        ));
+        // A non-boolean operand before a clause is still an error.
+        let mut parser = Parser::new("a ORDER BY id").unwrap();
+        assert!(parser.parse_filter().is_err());
+    }
+
+    #[test]
+    fn a_select_with_a_parenthesised_or_and_placeholders_parses() {
+        for sql in [
+            "SELECT id FROM t WHERE env = $1 AND id > $4 AND (retry_after IS NULL OR retry_after <= $5) ORDER BY id LIMIT 10",
+            "SELECT id FROM t WHERE env = $1 AND (retry_after <= $2) ORDER BY id LIMIT 10",
+            "SELECT id FROM t WHERE (retry_after IS NULL OR retry_after <= 'z') LIMIT 10",
+        ] {
+            crate::parser::parse(sql).unwrap_or_else(|err| panic!("failed to parse {sql:?}: {err:?}"));
+        }
     }
 
     fn parse_err(input: &str) -> ParseError {

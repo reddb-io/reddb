@@ -88,7 +88,7 @@ class RunnerPolicy(unittest.TestCase):
 const fs = require('node:fs');
 const vm = require('node:vm');
 const jobs = JSON.parse(fs.readFileSync(0, 'utf8'));
-const outputs = {should_skip:'false', release_channel:'stable', publish_cargo:'true', linux_x64:'true', docker_platforms:'linux/amd64,linux/arm64'};
+const outputs = {should_skip:'false', release_channel:'stable', enabled_build:'true', publish_cargo:'true', linux_x64:'true', docker_platforms:'linux/amd64,linux/arm64'};
 const needs = Object.fromEntries(Object.keys(jobs).map(name => [name, {result:'success', outputs}]));
 const results = {};
 for (const build_only of [false, true]) {

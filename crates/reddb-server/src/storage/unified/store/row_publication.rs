@@ -13,12 +13,26 @@ pub(crate) struct RowPublication {
     /// Existing physical versions whose MVCC stamps change in this publication.
     pub replacements: Vec<(String, UnifiedEntity, Option<Metadata>)>,
     pub deletes: Vec<(String, EntityId)>,
+    pub versioned_update: Option<VersionedRowPublication>,
+}
+
+/// An autocommit update uses the ordinary MVCC row installer inside the group.
+/// Visibility advances only after the whole group is durable.
+pub(crate) struct VersionedRowPublication {
+    pub collection: String,
+    pub previous: UnifiedEntity,
+    pub replacement: UnifiedEntity,
+    pub previous_xmax: u64,
+    pub metadata: Option<Metadata>,
+    pub on_durable: Box<dyn FnOnce() + Send>,
 }
 
 struct Request {
     prepare: RowPreparation,
     bytes: u64,
     result: PublicationResult,
+    #[cfg(test)]
+    enqueued_at: Option<std::time::Instant>,
 }
 
 type PublicationResult = Arc<parking_lot::Mutex<Option<Result<(), String>>>>;
@@ -38,9 +52,68 @@ struct QueueState {
 pub(super) struct RowPublicationQueue {
     state: parking_lot::Mutex<QueueState>,
     changed: parking_lot::Condvar,
+    counter_generations: [std::sync::atomic::AtomicU64; 32],
 }
 
 impl UnifiedStore {
+    fn counter_generation(&self, collection: &str, key: &str) -> &std::sync::atomic::AtomicU64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (Self::canonical_collection(collection), key).hash(&mut hash);
+        let stripes = &self.row_publications.counter_generations;
+        &stripes[hash.finish() as usize % stripes.len()]
+    }
+
+    /// A resident point lookup normally needs no publication lock. Retry if
+    /// it overlapped the staged part of a counter chain, including rollback.
+    pub(crate) fn read_keyed<T>(
+        &self,
+        collection: &str,
+        key: &str,
+        backed: bool,
+        mut read: impl FnMut() -> T,
+    ) -> T {
+        if !backed {
+            if self.config.embedded_wal_path.is_none()
+                || self.config.durability_mode != DurabilityMode::WalDurableGrouped
+            {
+                return read();
+            }
+            let generation = self.counter_generation(collection, key);
+            let before = generation.load(Ordering::Acquire);
+            if before % 2 == 0 {
+                let result = read();
+                std::sync::atomic::fence(Ordering::Acquire);
+                if before == generation.load(Ordering::Acquire) {
+                    return result;
+                }
+            }
+        }
+        let _publication = self.vault_publication_lock.lock();
+        read()
+    }
+
+    pub(crate) fn can_group_same_table_updates(&self) -> bool {
+        #[cfg(test)]
+        if super::commit_bench::SERIAL_POINT_UPDATES.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.can_group_row_updates()
+    }
+
+    pub(crate) fn can_group_row_updates(&self) -> bool {
+        #[cfg(test)]
+        if super::commit_bench::legacy_updates() {
+            return false;
+        }
+        self.commit.is_some()
+            && self.config.durability_mode == DurabilityMode::WalDurableGrouped
+            && self.config.embedded_wal_path.is_none()
+            && !self.is_read_only()
+            && !Self::deferred_store_wal_capture_active()
+            && !self.vault_publication_lock.is_owned_by_current_thread()
+    }
+
     pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         Self::validate_row_publication(&rows)?;
@@ -50,7 +123,7 @@ impl UnifiedStore {
         {
             return self.publish_row_group(vec![rows]);
         }
-        let bytes = self.row_publication_bytes(&rows);
+        let bytes = self.row_publication_bytes(&rows)?;
         self.enqueue_row_preparation(Box::new(move |_, _| Ok(rows)), bytes)
     }
 
@@ -80,8 +153,9 @@ impl UnifiedStore {
         Ok(value)
     }
 
-    fn row_publication_bytes(&self, rows: &RowPublication) -> u64 {
-        rows.inserts
+    fn row_publication_bytes(&self, rows: &RowPublication) -> Result<u64, StoreError> {
+        let mut bytes = rows
+            .inserts
             .iter()
             .chain(&rows.replacements)
             .fold(0u64, |sum, (collection, entity, metadata)| {
@@ -101,7 +175,29 @@ impl UnifiedStore {
                     .iter()
                     .map(|(name, _)| name.len() as u64 + 16)
                     .sum::<u64>(),
-            )
+            );
+        if let Some(update) = &rows.versioned_update {
+            let metadata =
+                self.try_get_metadata(&update.collection, update.previous.id, usize::MAX)?;
+            for (entity, metadata) in [
+                (&update.previous, metadata.as_ref()),
+                (
+                    &update.replacement,
+                    update.metadata.as_ref().or(metadata.as_ref()),
+                ),
+            ] {
+                let size = StoreWalAction::upsert_entity(
+                    &update.collection,
+                    entity,
+                    metadata,
+                    self.format_version(),
+                )
+                .encode()
+                .len() as u64;
+                bytes = bytes.saturating_add(size);
+            }
+        }
+        Ok(bytes)
     }
 
     fn validate_row_publication(rows: &RowPublication) -> Result<(), StoreError> {
@@ -127,11 +223,17 @@ impl UnifiedStore {
         }
         let result = Arc::new(parking_lot::Mutex::new(None));
         let queue = &self.row_publications;
+        #[cfg(test)]
+        let probe = super::commit_bench::probe();
+        #[cfg(test)]
+        let mut woke = false;
         let mut state = queue.state.lock();
         state.requests.push_back(Request {
             prepare,
             bytes,
             result: Arc::clone(&result),
+            #[cfg(test)]
+            enqueued_at: probe.map(|_| std::time::Instant::now()),
         });
         queue.changed.notify_all();
         loop {
@@ -139,7 +241,16 @@ impl UnifiedStore {
                 return result.map_err(|error| StoreError::Io(std::io::Error::other(error)));
             }
             if state.active {
+                #[cfg(test)]
+                if let Some(probe) = probe.filter(|_| woke) {
+                    probe.row_empty_wakes.fetch_add(1, Ordering::Relaxed);
+                }
                 queue.changed.wait(&mut state);
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.row_wakes.fetch_add(1, Ordering::Relaxed);
+                    woke = true;
+                }
                 continue;
             }
             state.active = true;
@@ -169,10 +280,19 @@ impl UnifiedStore {
                     break;
                 }
                 let request = state.requests.pop_front().expect("front exists");
+                #[cfg(test)]
+                if let (Some(probe), Some(started)) = (probe, request.enqueued_at) {
+                    probe.row_requests.fetch_add(1, Ordering::Relaxed);
+                    super::commit_bench::add_elapsed(&probe.row_queue_ns, started);
+                }
                 bytes = bytes.saturating_add(request.bytes);
                 requests.push(request);
             }
             drop(state);
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe.row_groups.fetch_add(1, Ordering::Relaxed);
+            }
             self.publish_prepared_group(requests);
             state = queue.state.lock();
             state.active = false;
@@ -198,7 +318,13 @@ impl UnifiedStore {
             match (request.prepare)(self, &rows) {
                 Ok(prepared) => {
                     let prepared_bytes = if request.bytes == 0 {
-                        self.row_publication_bytes(&prepared)
+                        match self.row_publication_bytes(&prepared) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                *request.result.lock() = Some(Err(error.to_string()));
+                                continue;
+                            }
+                        }
                     } else {
                         request.bytes
                     };
@@ -226,12 +352,68 @@ impl UnifiedStore {
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
+        self.publish_row_group_with_transients(rows, &[])
+    }
+
+    /// The caller holds the RMW lock and allocated every RID in this chain.
+    /// Each increment has its own row and WAL transition. Intermediate deletes
+    /// remove rows inserted by this group, so rollback needs no disk preimage
+    /// for those IDs. Ordinary row publications still require every preimage.
+    pub(crate) fn publish_keyed_chain(
+        &self,
+        collection: &str,
+        key: &str,
+        entities: Vec<UnifiedEntity>,
+        metadata: &Metadata,
+        mut previous: Option<EntityId>,
+    ) -> Result<bool, StoreError> {
+        let ids: Vec<_> = entities.iter().map(|entity| entity.id).collect();
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut bytes = 0u64;
+        for entity in entities {
+            let old = previous.replace(entity.id);
+            let publication = RowPublication {
+                inserts: vec![(collection.to_owned(), entity, Some(metadata.clone()))],
+                deletes: old
+                    .into_iter()
+                    .map(|id| (collection.to_owned(), id))
+                    .collect(),
+                ..Default::default()
+            };
+            bytes = bytes.saturating_add(self.row_publication_bytes(&publication)?);
+            if bytes > self.config.group_commit.max_wal_bytes {
+                return Ok(false);
+            }
+            rows.push(publication);
+        }
+        let _publication = self.vault_publication_lock.lock();
+        let generation = self.counter_generation(collection, key);
+        struct EndChain<'a>(&'a std::sync::atomic::AtomicU64);
+        impl Drop for EndChain<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        generation.fetch_add(1, Ordering::AcqRel);
+        let _chain = EndChain(generation);
+        self.publish_row_group_with_transients(rows, &ids)?;
+        Ok(true)
+    }
+
+    fn publish_row_group_with_transients(
+        &self,
+        rows: Vec<RowPublication>,
+        transients: &[EntityId],
+    ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
             Self::validate_row_publication(request)?;
         }
         if rows.iter().all(|rows| {
-            rows.inserts.is_empty() && rows.replacements.is_empty() && rows.deletes.is_empty()
+            rows.inserts.is_empty()
+                && rows.replacements.is_empty()
+                && rows.deletes.is_empty()
+                && rows.versioned_update.is_none()
         }) {
             return Ok(());
         }
@@ -255,20 +437,43 @@ impl UnifiedStore {
         let mut inserted = Vec::new();
         let mut deleted_ids = std::collections::HashSet::new();
         for request in &rows {
-            for (collection, id) in request.deletes.iter().map(|(name, id)| (name, *id)).chain(
-                request
-                    .replacements
-                    .iter()
-                    .map(|(name, entity, _)| (name, entity.id)),
-            ) {
+            for (collection, id, update) in request
+                .deletes
+                .iter()
+                .map(|(name, id)| (name, *id, None))
+                .chain(
+                    request
+                        .replacements
+                        .iter()
+                        .map(|(name, entity, _)| (name, entity.id, None)),
+                )
+                .chain(
+                    request
+                        .versioned_update
+                        .iter()
+                        .map(|update| (&update.collection, update.previous.id, Some(update))),
+                )
+            {
                 if !deleted_ids.insert((collection.as_str(), id)) {
                     return Err(StoreError::Io(std::io::Error::other(
                         "overlapping row publications",
                     )));
                 }
+                if transients.contains(&id) {
+                    continue;
+                }
                 let entity = self
                     .try_get(collection, id, usize::MAX)?
                     .ok_or(StoreError::EntityNotFound(id))?;
+                if update.is_some_and(|update| {
+                    entity.xmin != update.previous.xmin
+                        || entity.xmax != update.previous_xmax
+                        || entity.logical_id() != update.previous.logical_id()
+                }) {
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "serialization conflict: row changed before grouped update publication",
+                    )));
+                }
                 let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
                 before.push((
                     collection.clone(),
@@ -283,8 +488,19 @@ impl UnifiedStore {
             }
         }
         let capture = StoreWalCaptureGuard::begin(session);
+        let mut durable_updates = Vec::new();
         let staged = (|| {
             for request in rows {
+                if let Some(update) = request.versioned_update {
+                    inserted.push((update.collection.clone(), update.replacement.id));
+                    self.install_versioned_table_row_update(
+                        &update.collection,
+                        update.previous,
+                        update.replacement,
+                        update.metadata.as_ref(),
+                    )?;
+                    durable_updates.push(update.on_durable);
+                }
                 for (collection, entity, metadata) in request.replacements {
                     let manager = self
                         .get_collection(&collection)
@@ -326,7 +542,8 @@ impl UnifiedStore {
                 self.config.durability_mode == DurabilityMode::WalDurableGrouped
                     && !self.is_read_only()
             }) {
-                let track = self.config.resident_memory_bytes_max.is_some();
+                let track =
+                    self.config.resident_memory_bytes_max.is_some() || !durable_updates.is_empty();
                 let epoch_guard = self.append_result_cache_epoch_action(&mut actions.actions)?;
                 let references = commit
                     .append_ready_actions(&actions.actions, track)
@@ -367,6 +584,9 @@ impl UnifiedStore {
             }
             return Err(error);
         }
+        for publish in durable_updates {
+            publish();
+        }
         Ok(())
     }
 }
@@ -399,6 +619,7 @@ mod tests {
                 prepare: Box::new(move |_, previous| {
                     assert!(previous.is_empty());
                     Ok(RowPublication {
+                        versioned_update: None,
                         replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(2), None)],
                         deletes: vec![("keys".into(), original)],
@@ -406,6 +627,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&first),
+                enqueued_at: None,
             },
             Request {
                 prepare: Box::new(|_, previous| {
@@ -414,11 +636,13 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&invalid),
+                enqueued_at: None,
             },
             Request {
                 prepare: Box::new(|_, previous| {
                     assert_eq!(previous.len(), 1, "rejected request has no plan");
                     Ok(RowPublication {
+                        versioned_update: None,
                         replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(3), None)],
                         deletes: Vec::new(),
@@ -426,6 +650,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&second),
+                enqueued_at: None,
             },
         ]);
         assert!(first.lock().as_ref().expect("first result").is_err());
@@ -461,11 +686,13 @@ mod tests {
                 prepare: Box::new(|_, _| Err(StoreError::Io(std::io::Error::other("rejected")))),
                 bytes: 0,
                 result: Arc::clone(&invalid),
+                enqueued_at: None,
             },
             Request {
                 prepare: Box::new(|_, previous| {
                     assert!(previous.is_empty());
                     Ok(RowPublication {
+                        versioned_update: None,
                         replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(7), None)],
                         deletes: Vec::new(),
@@ -473,6 +700,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&valid),
+                enqueued_at: None,
             },
         ]);
         assert!(invalid.lock().as_ref().expect("invalid result").is_err());
@@ -501,6 +729,7 @@ mod tests {
                 .map(|(key, result)| Request {
                     prepare: Box::new(move |_, _| {
                         Ok(RowPublication {
+                            versioned_update: None,
                             replacements: Vec::new(),
                             inserts: vec![("keys".into(), row(key), None)],
                             deletes: Vec::new(),
@@ -508,6 +737,7 @@ mod tests {
                     }),
                     bytes: 0,
                     result: Arc::clone(result),
+                    enqueued_at: None,
                 })
                 .collect(),
         );
@@ -654,6 +884,7 @@ mod tests {
             .store(true, Ordering::Release);
         assert!(store
             .publish_rows(RowPublication {
+                versioned_update: None,
                 replacements: Vec::new(),
                 inserts: vec![("keys".into(), row(3), None)],
                 deletes: vec![("keys".into(), first), ("keys".into(), second)],

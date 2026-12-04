@@ -794,10 +794,11 @@ impl<'a> Parser<'a> {
         let mut cache = AskCacheClause::Default;
         let mut plan_only = false;
         let mut steps = None;
+        let mut thread = None;
 
         // Parse optional clauses in any order. Loop bound = number of
         // clause kinds, so each can appear at most once.
-        for _ in 0..15 {
+        for _ in 0..16 {
             if self.consume(&Token::Using)? {
                 provider = Some(match &self.current.token {
                     Token::String(_) => self.parse_string()?,
@@ -877,6 +878,14 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 plan_only = true;
+            } else if self.consume_ident_ci("THREAD")? {
+                if thread.is_some() {
+                    return Err(ParseError::new(
+                        "ASK THREAD specified twice",
+                        self.position(),
+                    ));
+                }
+                thread = Some(self.parse_string()?);
             } else if self.consume_ident_ci("STEPS")? {
                 if steps.is_some() {
                     return Err(ParseError::new(
@@ -901,6 +910,7 @@ impl<'a> Parser<'a> {
             explain,
             question,
             question_param,
+            thread,
             provider,
             model,
             depth,

@@ -11,32 +11,47 @@ use std::sync::{Arc, Condvar, Mutex};
 #[path = "checkpoint_undo.rs"]
 mod checkpoint_undo;
 
-/// References to the rows of the commit frame at `span` in the WAL, read
-/// back from `file` and compared with the actions decoded from it.
-fn replayed_row_references(
-    file: &mut std::fs::File,
-    frame: &mut Vec<u8>,
-    span: std::ops::Range<u64>,
-    actions: &[Vec<u8>],
-    generation: u64,
-) -> super::checkpoint_wal::CheckpointWalBatch {
-    use super::checkpoint_wal::CheckpointWalBatch;
-    use std::io::{Read, Seek, SeekFrom};
-    // A frame larger than this carries more rows than a delta takes.
-    const FRAME_BYTES_MAX: u64 = 64 * 1024 * 1024;
-    let length = span.end.saturating_sub(span.start);
-    if length == 0 || length > FRAME_BYTES_MAX {
-        return CheckpointWalBatch::unknown();
+/// Write the WAL header and every archived (logical) frame in
+/// `[header, end)` of `source` to `destination`. Refuses a WAL that still
+/// holds page ownership records: those belong to an in-flight epoch whose
+/// pages a generation must not capture half-published.
+fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let mut file = std::fs::File::open(source)?;
+    let length = usize::try_from(end)
+        .map_err(|_| io::Error::other("WAL prefix exceeds addressable memory"))?;
+    let mut bytes = vec![0u8; length];
+    file.read_exact(&mut bytes)?;
+    let header_len = reddb_file::WAL_FILE_HEADER_BYTES;
+    if bytes.len() < header_len {
+        return Err(io::Error::other("WAL prefix is shorter than its header"));
     }
-    frame.clear();
-    frame.resize(length as usize, 0);
-    let read = file
-        .seek(SeekFrom::Start(span.start))
-        .and_then(|_| file.read_exact(frame));
-    match read {
-        Ok(()) => CheckpointWalBatch::replayed(frame, span.start, actions, generation),
-        Err(_) => CheckpointWalBatch::unknown(),
+    let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+    header.copy_from_slice(&bytes[..header_len]);
+    let version = reddb_file::decode_wal_file_header(&header)?.version;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    output.write_all(&header)?;
+    let mut position = header_len;
+    while position < bytes.len() {
+        let mut cursor = io::Cursor::new(&bytes[position..]);
+        let Some((_, record)) = WalRecord::read_with_format_version(&mut cursor, version)? else {
+            break;
+        };
+        let frame_end = position + cursor.position() as usize;
+        if matches!(record, WalRecord::PageOwnership { .. }) {
+            return Err(io::Error::other(
+                "WAL holds an in-flight page ownership epoch; retry the generation after the next checkpoint",
+            ));
+        }
+        if super::wal_archive_tap::archived_record(&record) {
+            output.write_all(&bytes[position..frame_end])?;
+        }
+        position = frame_end;
     }
+    output.sync_all()
 }
 
 fn validate_incomplete_wal_tail(
@@ -46,11 +61,14 @@ fn validate_incomplete_wal_tail(
     if ownership_journal.is_empty() {
         return Ok(());
     }
-    // A complete Finish closes the pager's obligations. A later torn SQL
-    // batch has no replayable actions and cannot contain a physical intent.
-    if reddb_file::page_ownership_journal::pending_epoch(ownership_journal)?.is_none()
-        && records.incomplete_frame_is_commit_batch()?
-    {
+    // The file ends inside this frame: the process stopped while writing it.
+    // Nothing waits on a frame before it is durable. A commit batch is
+    // acknowledged only then, and the page images and ownership records a
+    // checkpoint queues are made durable (`flush_page_ownership`) before the
+    // pages they describe are written, so a torn one describes no write the
+    // file holds. Recovery then sees the WAL as it was just before this frame
+    // was written, pending epoch included, which it already recovers.
+    if records.incomplete_frame_is_written_before_its_effects()? {
         return Ok(());
     }
     Err(io::Error::new(
@@ -405,6 +423,9 @@ pub(crate) struct StoreCommitCoordinator {
     ownership_wal_state: AtomicU8,
     // 0: existing WAL not scanned; 1: no runtime records; 2: retained.
     runtime_wal_state: AtomicU8,
+    /// Serverless remote WAL archive. Captures frames before a checkpoint
+    /// discards them; commits never touch it.
+    archive_tap: parking_lot::Mutex<Option<Arc<super::wal_archive_tap::WalArchiveTap>>>,
 }
 
 /// Connects a fenced pager ownership epoch to the store's durable WAL.
@@ -633,7 +654,92 @@ impl StoreCommitCoordinator {
             ownership_last_epoch: AtomicU64::new(0),
             ownership_wal_state: AtomicU8::new(0),
             runtime_wal_state: AtomicU8::new(0),
+            archive_tap: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Start archiving frames written after the current durable end. Frames
+    /// already in the local WAL belong to the restored or published state.
+    pub(crate) fn attach_archive_tap(
+        &self,
+        tap: Arc<super::wal_archive_tap::WalArchiveTap>,
+    ) -> io::Result<()> {
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.reset_cursor(
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            self.wal_format_version()?,
+        );
+        *self.archive_tap.lock() = Some(tap);
+        Ok(())
+    }
+
+    pub(crate) fn archive_tap(&self) -> Option<Arc<super::wal_archive_tap::WalArchiveTap>> {
+        self.archive_tap.lock().clone()
+    }
+
+    /// Copy durable logical frames into the archive tap. Runs off the commit
+    /// path; the shared epoch lease only excludes a concurrent WAL rewrite.
+    pub(crate) fn capture_archive_frames(&self) -> io::Result<()> {
+        let Some(tap) = self.archive_tap() else {
+            return Ok(());
+        };
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.capture(
+            &self.wal_path,
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+        )
+    }
+
+    /// Cut a physical generation: make queued frames durable, capture them,
+    /// seal the archive batch, and copy the logical frames of the local WAL up
+    /// to the same boundary into `destination`. The generation's files then
+    /// contain exactly the stream through the returned LSN.
+    pub(crate) fn cut_archive_generation(
+        &self,
+        destination: &Path,
+    ) -> io::Result<super::wal_archive_tap::WalArchiveCut> {
+        let tap = self
+            .archive_tap()
+            .ok_or_else(|| io::Error::other("WAL archive tap is not attached"))?;
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.cut(
+            &self.wal_path,
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            |end| copy_logical_wal_prefix(&self.wal_path, end, destination),
+        )
+    }
+
+    pub(crate) fn wal_path(&self) -> &Path {
+        &self.wal_path
+    }
+
+    pub(crate) fn restart_archive_after_discontinuity(&self) -> io::Result<()> {
+        let Some(tap) = self.archive_tap() else {
+            return Ok(());
+        };
+        self.sync_pending()?;
+        let _epoch = self.queue.epoch.read();
+        let durable = self.wal.lock().durable_lsn();
+        tap.restart_after_discontinuity(
+            self.wal_generation.load(Ordering::Acquire),
+            durable,
+            self.wal_format_version()?,
+        )
+    }
+
+    fn wal_format_version(&self) -> io::Result<u8> {
+        use std::io::Read;
+        let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+        std::fs::File::open(&self.wal_path)?.read_exact(&mut header)?;
+        Ok(reddb_file::decode_wal_file_header(&header)?.version)
     }
 
     /// Resolve the effective group-commit window from the configured
@@ -1130,7 +1236,7 @@ impl StoreCommitCoordinator {
         }
         // Async appenders may have returned while their entries remain queued.
         // Drain them before deciding what the checkpoint may discard.
-        {
+        let synced_end = {
             let mut wal = self.wal.lock();
             for (offset, bytes) in self.queue.drain_sorted() {
                 if offset != wal.current_lsn() {
@@ -1139,6 +1245,17 @@ impl StoreCommitCoordinator {
                 wal.append_bytes(&bytes)?;
             }
             wal.sync()?;
+            wal.current_lsn()
+        };
+        // The remote archive must see every frame before the checkpoint can
+        // discard it; otherwise the archived stream would have a hole.
+        let archive_tap = self.archive_tap();
+        if let Some(tap) = &archive_tap {
+            tap.capture(
+                &self.wal_path,
+                self.wal_generation.load(Ordering::Acquire),
+                synced_end,
+            )?;
         }
         if self.ownership_wal_state.load(Ordering::Acquire) == 0 {
             let reader = WalReader::open(&self.wal_path)?;
@@ -1200,6 +1317,14 @@ impl StoreCommitCoordinator {
         let durable = wal.durable_lsn();
         let current = wal.current_lsn();
         drop(wal);
+        if let Some(tap) = &archive_tap {
+            // Retained frames were captured above; continue after them.
+            tap.reset_cursor(
+                self.wal_generation.load(Ordering::Acquire),
+                current,
+                self.wal_format_version()?,
+            );
+        }
 
         // Queue's next_lsn tracks byte offsets in the same space as
         // wal.current_lsn. After truncate both must be reset together
@@ -1596,14 +1721,8 @@ impl StoreCommitCoordinator {
         let mut latest_ownership_epoch = 0;
         let mut incomplete_wal_tail = None;
         let mut applied = false;
-        // A store that keeps its WAL until the next checkpoint proves the
-        // replayed rows to that checkpoint from the frames they were read
-        // from, read a second time as the file holds them.
-        let mut replayed_frames = coordinator
-            .filter(|_| store.config.resident_memory_bytes_max.is_some())
-            .and_then(|coordinator| {
-                Some((coordinator, std::fs::File::open(wal_path).ok()?, Vec::new()))
-            });
+        let replay_coordinator =
+            coordinator.filter(|_| store.config.resident_memory_bytes_max.is_some());
 
         let mut records = reader.iter();
         while let Some(record) = records.next() {
@@ -1628,14 +1747,14 @@ impl StoreCommitCoordinator {
                         .extend_from_slice(&reddb_file::page_ownership_journal::encode(record)?);
                 }
                 WalRecord::TxCommitBatch { actions, .. } => {
-                    if let Some((coordinator, file, frame)) = &mut replayed_frames {
-                        store.remember_replayed_rows(replayed_row_references(
-                            file,
-                            frame,
+                    if let Some(coordinator) = replay_coordinator {
+                        // The iterator advances only after a complete frame passes its CRC.
+                        let references = super::checkpoint_wal::CheckpointWalBatch::replayed(
                             lsn..records.next_record_lsn(),
                             &actions,
                             coordinator.wal_generation.load(Ordering::Acquire),
-                        ));
+                        );
+                        store.remember_replayed_rows(references);
                     }
                     for (index, payload) in actions.into_iter().enumerate() {
                         if boot_wal.is_some_and(|proof| proof.skips_action(lsn, index)) {
@@ -1809,6 +1928,10 @@ impl StoreCommitCoordinator {
                 Ok(())
             }
             DurabilityMode::WalDurableGrouped => {
+                #[cfg(test)]
+                let probe = super::commit_bench::probe();
+                #[cfg(test)]
+                let wait_started = probe.map(|_| Instant::now());
                 let (state_lock, cond) = &*self.state;
                 let mut state = state_lock.lock();
                 state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
@@ -1827,11 +1950,23 @@ impl StoreCommitCoordinator {
                         return Err(io::Error::other(err));
                     }
                     if state.durable_lsn >= target_lsn {
+                        #[cfg(test)]
+                        if let (Some(probe), Some(started)) = (probe, wait_started) {
+                            probe.wal_waiters.fetch_add(1, Ordering::Relaxed);
+                            super::commit_bench::add_elapsed(&probe.wal_wait_ns, started);
+                        }
                         return Ok(());
                     }
                     // parking_lot::Condvar mutates the guard in place —
                     // no LockResult to unwrap, no poisoning to fold.
                     cond.wait(&mut state);
+                    #[cfg(test)]
+                    if let Some(probe) = probe {
+                        probe.wal_wakes.fetch_add(1, Ordering::Relaxed);
+                        if state.durable_lsn < target_lsn && state.last_error.is_none() {
+                            probe.wal_empty_wakes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -1914,14 +2049,25 @@ impl StoreCommitCoordinator {
                 }
                 match write_err {
                     Some(e) => Err(e),
-                    None => wal.sync().map(|_| {
-                        // Count the fsync exactly once per drain
-                        // cycle so tests can compare it against the
-                        // number of `append_actions` callers that
-                        // entered the queue.
-                        fsync_count.fetch_add(1, Ordering::Relaxed);
-                        wal.durable_lsn()
-                    }),
+                    None => {
+                        #[cfg(test)]
+                        let probe = super::commit_bench::probe();
+                        #[cfg(test)]
+                        let started = probe.map(|_| Instant::now());
+                        wal.sync().map(|_| {
+                            #[cfg(test)]
+                            if let (Some(probe), Some(started)) = (probe, started) {
+                                probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
+                                super::commit_bench::add_elapsed(&probe.wal_sync_ns, started);
+                            }
+                            // Count the fsync exactly once per drain
+                            // cycle so tests can compare it against the
+                            // number of `append_actions` callers that
+                            // entered the queue.
+                            fsync_count.fetch_add(1, Ordering::Relaxed);
+                            wal.durable_lsn()
+                        })
+                    }
                 }
             };
 
@@ -3581,17 +3727,25 @@ mod tests {
                 wal.sync_all().expect("sync truncation");
             }
             let before = std::fs::read(&path).expect("baseline data");
-            let error = match UnifiedStore::open(&path) {
-                Ok(_) => panic!("unresolved ownership must prevent opening"),
-                Err(error) => error,
-            };
-            let expected = if truncated {
-                "incomplete page ownership WAL record"
+            let opened = UnifiedStore::open(&path);
+            if truncated {
+                // The pager writes no page before its ownership is durable: a
+                // record the file ends inside was never acted on.
+                let store = opened.expect("a torn ownership record has no effect to recover");
+                assert!(store.get_collection("rows").is_some());
             } else {
-                "page ownership journal requires recovery"
-            };
-            assert!(error.to_string().contains(expected), "{error}");
-            assert_eq!(std::fs::read(&path).expect("preserved data"), before);
+                let error = match opened {
+                    Ok(_) => panic!("unresolved ownership must prevent opening"),
+                    Err(error) => error,
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("page ownership journal requires recovery"),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read(&path).expect("preserved data"), before);
+            }
         }
     }
 

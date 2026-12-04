@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
-use reddb::RedDBRuntime;
+use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
 use support::{checkpoint_and_reopen, PersistentDbPath};
@@ -143,6 +143,172 @@ fn sql_insert_stores_json_document_and_get_by_id_returns_it() {
     assert_eq!(by_id.result.records.len(), 1);
     assert_eq!(text_field(&by_id.result.records[0], "event_type"), "login");
     assert_eq!(number_field(&by_id.result.records[0], "attempts"), 2.0);
+}
+
+#[test]
+fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let path = directory.path().join("join.rdb");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+        )
+        .expect("bounded runtime")
+    };
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE links (id INTEGER, label TEXT)",
+        "INSERT INTO links (id,label) VALUES (1,'a'),(1,'b'),(2,'c')",
+        "CREATE DOCUMENT join_docs",
+        r#"INSERT INTO join_docs DOCUMENT VALUES ({"owner":1,"seq":10}),({"owner":1.0,"seq":11}),({"seq":12})"#,
+        "CREATE INDEX doc_owner ON join_docs (owner) USING HASH",
+    ] {
+        runtime.execute_query(sql).expect("fixture SQL");
+    }
+    let read = |runtime: &RedDBRuntime| {
+        let sql = concat!(
+            "SELECT t.label AS label, d.seq AS seq FROM links t ",
+            "LEFT JOIN join_docs d ON t.id = d.owner ORDER BY label, seq",
+        );
+        runtime
+            .execute_query(sql)
+            .expect("join")
+            .result
+            .records
+            .into_iter()
+            .map(|row| {
+                (
+                    text_field(&row, "label").to_owned(),
+                    row.get("seq").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = read(&runtime);
+    assert_eq!(expected.len(), 5);
+    assert_eq!(expected[4].0, "c");
+    assert!(matches!(expected[4].1, None | Some(Value::Null)));
+    runtime.db().store().persist().expect("publish index");
+    drop(runtime);
+    let runtime = open();
+    assert_eq!(read(&runtime), expected);
+
+    runtime
+        .execute_query(
+            r#"INSERT INTO join_docs DOCUMENT VALUES ({"d.owner":2,"owner":99,"seq":13})"#,
+        )
+        .expect("alias-shadowing document");
+    let with_shadow = read(&runtime);
+    assert_eq!(with_shadow.len(), 5);
+    assert_eq!(with_shadow[4], ("c".to_string(), Some(Value::Integer(13))));
+    runtime
+        .db()
+        .store()
+        .persist()
+        .expect("publish uncovered generation");
+    drop(runtime);
+    assert_eq!(read(&open()), with_shadow);
+}
+
+#[test]
+fn paged_document_text_join_preserves_exact_keys_after_reopen() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let path = directory.path().join("join.rdb");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+        )
+        .expect("bounded runtime")
+    };
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE text_links (id TEXT, label TEXT)",
+        "INSERT INTO text_links (id,label) VALUES ('café','accent'),('café','duplicate'),('café','decomposed'),('Café','case'),('','empty'),('1','numeric-text'),('true','boolean-text'),('[]','json-text'),('missing','unmatched')",
+        "CREATE DOCUMENT text_docs",
+        r#"INSERT INTO text_docs DOCUMENT VALUES
+          ({"owner":"café","seq":1}),({"owner":"café","seq":2}),({"owner":"Café","seq":3}),
+          ({"owner":"","seq":4}),({"owner":"1","seq":5}),({"owner":"true","seq":6}),
+          ({"owner":[],"seq":7}),({"owner":"café","seq":8}),
+          ({"owner":1,"seq":80}),({"owner":true,"seq":81}),({"owner":null,"seq":82}),({"seq":83})"#,
+        "CREATE INDEX doc_text_owner ON text_docs (owner) USING HASH",
+    ] {
+        runtime.execute_query(sql).expect("fixture SQL");
+    }
+    let rows = |runtime: &RedDBRuntime| {
+        let sql = concat!(
+            "SELECT t.label AS label, d.seq AS seq FROM text_links t ",
+            "LEFT JOIN text_docs d ON t.id = d.owner ORDER BY label, seq",
+        );
+        runtime
+            .execute_query(sql)
+            .expect("text join")
+            .result
+            .records
+            .into_iter()
+            .map(|row| {
+                (
+                    text_field(&row, "label").to_owned(),
+                    row.get("seq").cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        ("accent", Some(1)),
+        ("accent", Some(8)),
+        ("boolean-text", Some(6)),
+        ("case", Some(3)),
+        ("decomposed", Some(2)),
+        ("duplicate", Some(1)),
+        ("duplicate", Some(8)),
+        ("empty", Some(4)),
+        ("json-text", Some(7)),
+        ("numeric-text", Some(5)),
+        ("unmatched", None),
+    ]
+    .map(|(label, seq)| (label.to_owned(), seq.map_or(Value::Null, Value::Integer)));
+    assert_eq!(rows(&runtime), expected);
+    runtime.db().store().persist().expect("publish index");
+    drop(runtime);
+    let runtime = open();
+    assert_eq!(rows(&runtime), expected);
+    for sql in [
+        "UPDATE text_docs SET owner = 'missing' WHERE seq = 1",
+        "DELETE FROM text_docs WHERE seq = 8",
+        r#"INSERT INTO text_docs DOCUMENT VALUES ({"owner":"café","seq":9})"#,
+    ] {
+        assert_eq!(
+            runtime
+                .execute_query(sql)
+                .expect("pending write")
+                .affected_rows,
+            1
+        );
+    }
+    let extra = (10..310)
+        .map(|seq| format!(r#"({{"owner":"pending-only","seq":{seq}}})"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        runtime
+            .execute_query(&format!("INSERT INTO text_docs DOCUMENT VALUES {extra}"))
+            .expect("extra pending inserts")
+            .affected_rows,
+        300
+    );
+    let mut dirty = expected
+        .into_iter()
+        .filter(|(_, seq)| !matches!(seq, Value::Null | Value::Integer(1 | 8)))
+        .collect::<Vec<_>>();
+    dirty.extend([
+        ("unmatched".to_owned(), Value::Integer(1)),
+        ("accent".to_owned(), Value::Integer(9)),
+        ("duplicate".to_owned(), Value::Integer(9)),
+    ]);
+    dirty.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(rows(&runtime), dirty);
+    drop(runtime);
+    assert_eq!(rows(&open()), dirty);
 }
 
 // Acceptance: HTTP POST stores a JSON document and HTTP GET by id returns it.

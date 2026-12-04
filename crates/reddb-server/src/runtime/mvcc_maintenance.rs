@@ -290,6 +290,112 @@ mod tests {
     /// references such a delta is proven from did not: they were kept within
     /// a byte budget of about 4,300 rows, the collection's were dropped past
     /// it, and the next checkpoint copied the whole table.
+    /// ALTER TABLE ADD COLUMN moves the identity of every index of the
+    /// table, and after a restart the published trees still carry the old
+    /// one. Every row keeps its key under the new identity: the next
+    /// checkpoint applies its delta to those trees and publishes them under
+    /// it, instead of copying the table inside the writers' wait.
+    #[test]
+    fn a_checkpoint_after_add_column_and_a_restart_leaves_a_delta() {
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("altered.rdb");
+        let open = || {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap();
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let count = |runtime: &RedDBRuntime, filter: &str| {
+            runtime
+                .execute_query(&format!("SELECT COUNT(*) AS n FROM altered WHERE {filter}"))
+                .unwrap()
+                .result
+                .records[0]
+                .get("n")
+                .unwrap()
+                .display_string()
+        };
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        {
+            let runtime = open();
+            runtime
+                .execute_query(
+                    "CREATE TABLE altered (id INTEGER PRIMARY KEY, org TEXT, payload TEXT)",
+                )
+                .unwrap();
+            runtime
+                .execute_query("CREATE INDEX altered_org ON altered (org) USING BTREE")
+                .unwrap();
+            for start in (0..rows).step_by(500) {
+                let values = (start..(start + 500).min(rows))
+                    .map(|id| format!("({id}, 'org-{}', 'payload-{id}')", id % 50))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO altered (id, org, payload) VALUES {values}"
+                    ))
+                    .unwrap();
+            }
+            runtime.checkpoint().unwrap();
+            runtime
+                .execute_query("ALTER TABLE altered ADD COLUMN extra TEXT")
+                .unwrap();
+            runtime
+                .execute_query("UPDATE altered SET payload = 'before' WHERE id < 10")
+                .unwrap();
+            runtime.checkpoint().unwrap();
+        }
+        let runtime = open();
+        take_republished_collections();
+        runtime
+            .execute_query(
+                "UPDATE altered SET payload = 'after', extra = 'x', org = 'moved' WHERE id < 20",
+            )
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("altered:"))
+            .collect();
+        assert!(
+            copied.is_empty(),
+            "the checkpoint copied the table: {copied:?}"
+        );
+        assert_eq!(count(&runtime, "org = 'moved'"), "20");
+        assert_eq!(
+            count(&runtime, "org = 'org-7'"),
+            ((0..rows).filter(|id| id % 50 == 7 && *id >= 20).count()).to_string()
+        );
+        // The trees are published under the current identity: another
+        // checkpoint and another restart keep them, still as deltas.
+        runtime
+            .execute_query("UPDATE altered SET org = 'again' WHERE id < 5")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        drop(runtime);
+        let runtime = open();
+        take_republished_collections();
+        runtime
+            .execute_query("UPDATE altered SET payload = 'later' WHERE id < 3")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("altered:"))
+            .collect();
+        assert!(copied.is_empty(), "after another restart: {copied:?}");
+        assert_eq!(count(&runtime, "org = 'again'"), "5");
+        assert_eq!(count(&runtime, "org = 'moved'"), "15");
+    }
+
     #[test]
     fn a_statement_of_a_few_thousand_rows_still_leaves_a_delta() {
         use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
@@ -784,6 +890,427 @@ mod tests {
         set_current_connection_id(42);
         assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 7"), "1");
         assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 8"), "0");
+    }
+
+    #[test]
+    fn an_open_transaction_does_not_make_the_checkpoint_copy_its_table() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use crate::storage::unified::store::take_republished_collections;
+        use std::collections::BTreeMap;
+        let directory = tempfile::tempdir().unwrap();
+        let open = || {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join("pending.rdb"))
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap();
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let runtime = open();
+        for query in [
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER, tag TEXT)",
+            "CREATE INDEX wide_grp ON wide (grp)",
+        ] {
+            runtime.execute_query(query).unwrap();
+        }
+        let rows = 4_000;
+        for start in (0..rows).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, {}, 't{}')", id % 5, id % 3))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO wide (id, grp, tag) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+        let mut model: BTreeMap<i64, i64> = (0..rows as i64).map(|id| (id, id % 5)).collect();
+        let copies = || {
+            take_republished_collections()
+                .into_iter()
+                .filter(|collection| collection.starts_with("wide:"))
+                .collect::<Vec<_>>()
+        };
+        // Every row by a walk of the table, and every group by its index.
+        let check = |runtime: &RedDBRuntime, model: &BTreeMap<i64, i64>, phase: &str| {
+            let integer = |value: Option<&reddb_types::Value>| match value {
+                Some(reddb_types::Value::Integer(n)) => *n,
+                Some(reddb_types::Value::UnsignedInteger(n)) => *n as i64,
+                other => panic!("{phase}: expected an integer, got {other:?}"),
+            };
+            let walked = runtime
+                .execute_query("SELECT id, grp FROM wide")
+                .unwrap()
+                .result
+                .records
+                .iter()
+                .map(|record| (integer(record.get("id")), integer(record.get("grp"))))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(&walked, model, "{phase}: the rows");
+            for grp in [0, 1, 2, 3, 4, 7, 9] {
+                let mut indexed = runtime
+                    .execute_query(&format!("SELECT id FROM wide WHERE grp = {grp}"))
+                    .unwrap()
+                    .result
+                    .records
+                    .iter()
+                    .map(|record| integer(record.get("id")))
+                    .collect::<Vec<_>>();
+                indexed.sort_unstable();
+                let expected = model
+                    .iter()
+                    .filter(|(_, g)| **g == grp)
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    indexed, expected,
+                    "{phase}: the rows of group {grp} by index"
+                );
+            }
+            for id in [5, 105, 205, 305, 405] {
+                let found = runtime
+                    .execute_query(&format!("SELECT grp FROM wide WHERE id = {id}"))
+                    .unwrap()
+                    .result
+                    .records
+                    .first()
+                    .map(|record| integer(record.get("grp")));
+                assert_eq!(found, model.get(&id).copied(), "{phase}: row {id} by key");
+            }
+        };
+
+        // A transaction updates and deletes rows and stays open across two
+        // checkpoints, while another connection changes other rows.
+        set_current_connection_id(51);
+        runtime.execute_query("BEGIN").unwrap();
+        runtime
+            .execute_query("UPDATE wide SET grp = 7 WHERE id < 50")
+            .unwrap();
+        runtime
+            .execute_query("DELETE FROM wide WHERE id >= 100 AND id < 110")
+            .unwrap();
+        set_current_connection_id(52);
+        runtime
+            .execute_query("UPDATE wide SET grp = 3 WHERE id >= 200 AND id < 220")
+            .unwrap();
+        for id in 200..220 {
+            model.insert(id, 3);
+        }
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            copies(),
+            Vec::<String>::new(),
+            "first checkpoint beside the transaction"
+        );
+        check(&runtime, &model, "transaction open");
+        runtime
+            .execute_query("UPDATE wide SET grp = 4 WHERE id = 300")
+            .unwrap();
+        model.insert(300, 4);
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            copies(),
+            Vec::<String>::new(),
+            "second checkpoint beside the transaction"
+        );
+        check(&runtime, &model, "transaction still open");
+
+        set_current_connection_id(51);
+        runtime.execute_query("COMMIT").unwrap();
+        for id in 0..50 {
+            model.insert(id, 7);
+        }
+        for id in 100..110 {
+            model.remove(&id);
+        }
+        set_current_connection_id(52);
+        check(&runtime, &model, "committed, before the checkpoint");
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            copies(),
+            Vec::<String>::new(),
+            "checkpoint after the commit"
+        );
+        check(&runtime, &model, "committed");
+
+        // The same with a transaction that rolls back.
+        set_current_connection_id(53);
+        runtime.execute_query("BEGIN").unwrap();
+        runtime
+            .execute_query("UPDATE wide SET grp = 9 WHERE id >= 400 AND id < 440")
+            .unwrap();
+        runtime
+            .execute_query("DELETE FROM wide WHERE id >= 500 AND id < 505")
+            .unwrap();
+        set_current_connection_id(52);
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            copies(),
+            Vec::<String>::new(),
+            "checkpoint beside the second transaction"
+        );
+        set_current_connection_id(53);
+        runtime.execute_query("ROLLBACK").unwrap();
+        set_current_connection_id(52);
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            copies(),
+            Vec::<String>::new(),
+            "checkpoint after the rollback"
+        );
+        check(&runtime, &model, "rolled back");
+
+        drop(runtime);
+        let runtime = open();
+        check(&runtime, &model, "after a restart");
+    }
+
+    fn deferral_runtime(directory: &tempfile::TempDir) -> RedDBRuntime {
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("deferral.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        for query in [
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)",
+            "CREATE INDEX wide_grp ON wide (grp)",
+        ] {
+            runtime.execute_query(query).unwrap();
+        }
+        for start in (0..6_000).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, {})", id % 5))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO wide (id, grp) VALUES {values}"))
+                .unwrap();
+        }
+        runtime
+    }
+
+    /// The rows of group `grp` by a walk of the table, by its index, and the
+    /// group of row `id` by its key.
+    fn groups_by_walk_index_and_key(
+        runtime: &RedDBRuntime,
+        grp: i64,
+        id: i64,
+    ) -> (usize, usize, Option<String>) {
+        let walked = runtime
+            .execute_query("SELECT id, grp FROM wide")
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .filter(|record| {
+                record.get("grp").map(|value| value.display_string()) == Some(grp.to_string())
+            })
+            .count();
+        let indexed = runtime
+            .execute_query(&format!("SELECT id FROM wide WHERE grp = {grp}"))
+            .unwrap()
+            .result
+            .records
+            .len();
+        let by_key = runtime
+            .execute_query(&format!("SELECT grp FROM wide WHERE id = {id}"))
+            .unwrap()
+            .result
+            .records
+            .first()
+            .and_then(|record| record.get("grp").map(|value| value.display_string()));
+        (walked, indexed, by_key)
+    }
+
+    #[test]
+    fn a_table_whose_first_checkpoint_meets_an_open_transaction_keeps_its_indexes() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = deferral_runtime(&directory);
+        // The table's first checkpoints run while a transaction has rows of
+        // it open: it gets no base until they are published. Its 800
+        // deferred versions are few enough for the checkpoint to list them.
+        set_current_connection_id(81);
+        runtime.execute_query("BEGIN").unwrap();
+        runtime
+            .execute_query("UPDATE wide SET grp = 7 WHERE id < 400")
+            .unwrap();
+        set_current_connection_id(82);
+        runtime.checkpoint().unwrap();
+        runtime
+            .execute_query("UPDATE wide SET grp = 3 WHERE id = 5000")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        set_current_connection_id(81);
+        runtime.execute_query("COMMIT").unwrap();
+        set_current_connection_id(82);
+        assert_eq!(
+            groups_by_walk_index_and_key(&runtime, 7, 10),
+            (400, 400, Some("7".to_string())),
+            "committed, before the checkpoint"
+        );
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            groups_by_walk_index_and_key(&runtime, 7, 10),
+            (400, 400, Some("7".to_string())),
+            "after the checkpoint that publishes them"
+        );
+        runtime.checkpoint().unwrap();
+        assert_eq!(
+            groups_by_walk_index_and_key(&runtime, 3, 5000),
+            // 1,200 rows of group 3, less the 80 the transaction moved to 7,
+            // and row 5000.
+            (1121, 1121, Some("3".to_string())),
+            "the other connection's rows"
+        );
+    }
+
+    /// A process killed while it writes the WAL during a checkpoint leaves the
+    /// file ending inside a frame: an ownership record, a page image the
+    /// checkpoint captured before overwriting a page, or a commit batch. The
+    /// store must open with every committed row, the checkpoint undone.
+    #[test]
+    fn a_checkpoint_whose_wal_write_is_torn_leaves_a_store_that_opens() {
+        const CHILD_PATH: &str = "REDDB_TEST_TORN_CHECKPOINT_WAL_PATH";
+        const CHILD_BYTES: &str = "REDDB_TEST_TORN_CHECKPOINT_WAL_BYTES";
+        let open = |path: &std::path::Path| {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(path)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .expect("runtime");
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let count = |runtime: &RedDBRuntime| {
+            runtime
+                .execute_query("SELECT COUNT(*) AS n FROM torn")
+                .expect("count")
+                .result
+                .records[0]
+                .get("n")
+                .expect("n")
+                .display_string()
+        };
+        let rows = |from: usize, to: usize| {
+            (from..to)
+                .map(|id| format!("({id}, 'row-{id}-{}')", "x".repeat(400)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let runtime = open(std::path::Path::new(&path));
+            runtime
+                .execute_query("CREATE TABLE torn (id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            runtime
+                .execute_query("CREATE INDEX torn_v ON torn (v) USING BTREE")
+                .unwrap();
+            for chunk in 0..4 {
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO torn (id, v) VALUES {}",
+                        rows(chunk * 500, chunk * 500 + 500)
+                    ))
+                    .unwrap();
+            }
+            runtime.checkpoint().unwrap();
+            // Changes spread over the published pages, so the next checkpoint
+            // captures their images before it overwrites them.
+            runtime
+                .execute_query("UPDATE torn SET v = 'changed' WHERE id % 7 = 0")
+                .unwrap();
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO torn (id, v) VALUES {}",
+                    rows(2000, 2050)
+                ))
+                .unwrap();
+            let bytes = std::env::var(CHILD_BYTES).unwrap().parse().unwrap();
+            // The checkpoint's WAL writes stop `bytes` into it, as a process
+            // killed in the middle of a write would leave the file.
+            runtime.db().store().test_fail_wal_flush_after(bytes);
+            let outcome = runtime.checkpoint();
+            eprintln!("TORN checkpoint after {bytes} bytes: {outcome:?}");
+            std::process::exit(73);
+        }
+        let mut torn_kinds = std::collections::BTreeSet::new();
+        for bytes in [
+            0usize, 17, 200, 3_000, 12_000, 30_000, 60_000, 120_000, 250_000,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("torn.rdb");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::mvcc_maintenance::tests::a_checkpoint_whose_wal_write_is_torn_leaves_a_store_that_opens",
+                    "--nocapture",
+                ])
+                .env(CHILD_PATH, &path)
+                .env(CHILD_BYTES, bytes.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(73),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            // The kind of frame the file ends inside.
+            let wal = reddb_file::layout::unified_wal_path(&path);
+            let mut records = crate::storage::wal::WalReader::open(&wal).unwrap().iter();
+            for record in records.by_ref() {
+                if record.is_err() {
+                    break;
+                }
+            }
+            let file = std::fs::read(&wal).unwrap();
+            let at = records.next_record_lsn() as usize;
+            if at < file.len() {
+                torn_kinds.insert(file[at]);
+            }
+            let recovered = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "a WAL torn after {bytes} bytes (frame type {:?}): {error}; child: {}",
+                    file.get(at),
+                    String::from_utf8_lossy(&child.stderr)
+                        .lines()
+                        .filter(|line| line.contains("TORN"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            });
+            assert_eq!(count(&recovered), "2050", "torn after {bytes} bytes");
+            let changed = recovered
+                .execute_query("SELECT COUNT(*) AS n FROM torn WHERE v = 'changed'")
+                .unwrap()
+                .result
+                .records[0]
+                .get("n")
+                .unwrap()
+                .display_string();
+            assert_eq!(changed, "286", "torn after {bytes} bytes");
+            recovered.checkpoint().unwrap();
+            drop(recovered);
+            let reopened = open(&path);
+            assert_eq!(count(&reopened), "2050", "reopened after {bytes} bytes");
+        }
+        // The offsets reach into the page images of the checkpoint.
+        assert!(
+            torn_kinds.contains(&(reddb_file::MainWalRecordType::FullPageImage as u8)),
+            "no tear landed in a page image: {torn_kinds:?}"
+        );
     }
 
     #[test]

@@ -104,14 +104,12 @@ fn set_public_row_envelope(
         sys_key_rid(),
         Value::UnsignedInteger(entity.logical_id().raw()),
     );
-    record.set_arc(
-        sys_key_collection(),
-        Value::text(entity.kind.collection().to_string()),
-    );
-    record.set_arc(
-        sys_key_kind(),
-        Value::text(public_row_kind(row).to_string()),
-    );
+    let collection = match &entity.kind {
+        EntityKind::TableRow { table, .. } => Value::text(table.clone()),
+        kind => Value::text(kind.collection()),
+    };
+    record.set_arc(sys_key_collection(), collection);
+    record.set_arc(sys_key_kind(), Value::text(public_row_kind(row)));
     record.set_arc(sys_key_tenant(), runtime_row_tenant_value(row));
     // Managed `created_at` / `updated_at` row columns (WITH timestamps =
     // true) take precedence over the second-precision envelope values.
@@ -686,6 +684,44 @@ pub fn runtime_table_record_from_entity_ref_projected(
     }
     let row = entity.data.as_row()?;
 
+    let mut record = projected_row_fields(entity, row, columns);
+    fill_document_body_fields(
+        &mut record,
+        Some(columns),
+        document_row_body_bytes(row).as_deref(),
+    );
+    Some(record)
+}
+
+/// Materialize requested top-level fields and the regular row envelope from
+/// a native document. The column list is sorted and excludes the whole body.
+pub fn runtime_document_record_from_entity_ref_projected(
+    entity: &UnifiedEntity,
+    columns: &[String],
+) -> Option<UnifiedRecord> {
+    let row = entity.data.as_row()?;
+    let Some(Value::Json(body)) = row.get_field("body") else {
+        return None;
+    };
+    let mut record = projected_row_fields(entity, row, columns);
+    reddb_types::document_body_codec::visit_selected_fields(
+        body,
+        |name| {
+            columns
+                .binary_search_by(|column| column.as_str().cmp(name))
+                .is_ok()
+        },
+        |name, value| record.set(name, value),
+    )
+    .ok()?;
+    Some(record)
+}
+
+fn projected_row_fields(
+    entity: &UnifiedEntity,
+    row: &crate::storage::entity::RowData,
+    columns: &[String],
+) -> UnifiedRecord {
     let mut record = UnifiedRecord::with_capacity(6 + columns.len());
 
     if let Some(ref named) = row.named {
@@ -712,13 +748,7 @@ pub fn runtime_table_record_from_entity_ref_projected(
         }
     }
     set_public_row_envelope(&mut record, entity, row);
-    // Single-source document: offset-read the projected body fields.
-    fill_document_body_fields(
-        &mut record,
-        Some(columns),
-        document_row_body_bytes(row).as_deref(),
-    );
-    Some(record)
+    record
 }
 
 #[inline(never)]

@@ -839,7 +839,7 @@ pub struct RuntimeGraphPropertiesResult {
 // Context Search types
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextSearchResult {
     pub query: String,
     pub tables: Vec<ContextEntity>,
@@ -879,7 +879,7 @@ pub enum DiscoveryMethod {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextGraphResult {
     pub nodes: Vec<ContextEntity>,
     pub edges: Vec<ContextEntity>,
@@ -900,7 +900,7 @@ pub enum ContextConnectionType {
     VectorSimilarity(f32),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextSummary {
     pub total_entities: usize,
     pub direct_matches: usize,
@@ -938,6 +938,7 @@ struct RuntimeResultCacheEntry {
     result: RuntimeQueryResult,
     cached_at: std::time::Instant,
     scopes: HashSet<String>,
+    range: Option<crate::storage::unified::store::ResultCacheRange>,
     data_epoch: u64,
 }
 
@@ -959,6 +960,7 @@ struct RmwLockTable {
 
 struct RmwRowLock {
     mutex: Arc<parking_lot::Mutex<()>>,
+    counter_waiters: std::sync::OnceLock<Box<kv_counter_queue::Waiters>>,
     shard: std::sync::Weak<RmwLockShard>,
     key: String,
 }
@@ -1029,6 +1031,7 @@ impl RmwLockTable {
         }
         let lock = Arc::new(RmwRowLock {
             mutex: Arc::new(parking_lot::Mutex::new(())),
+            counter_waiters: Default::default(),
             shard: Arc::downgrade(&self.shards[shard_idx]),
             key: map_key.clone(),
         });
@@ -1181,6 +1184,7 @@ struct RuntimeInner {
         // Last data epoch whose table invalidation has been processed.
         u64,
     )>,
+    ask_threads: ask_threads::AskThreads,
     ask_answer_cache_entries:
         parking_lot::RwLock<(HashSet<String>, std::collections::VecDeque<String>)>,
     /// Result-cache observability counters (issue #802). Process-cumulative
@@ -1264,6 +1268,8 @@ struct RuntimeInner {
     rls_policies:
         parking_lot::RwLock<HashMap<(String, String), Arc<reddb_rql::ast::CreatePolicyQuery>>>,
     rls_enabled_tables: parking_lot::RwLock<HashSet<String>>,
+    // A dropped or not-yet-restored application policy must not grant tenant-wide access.
+    rls_requires_policy: parking_lot::RwLock<HashSet<String>>,
     /// Foreign Data Wrapper registry (Phase 3.2 PG parity).
     ///
     /// Maps server names → wrapper instances and foreign-table names →
@@ -1394,6 +1400,10 @@ struct RuntimeInner {
     /// records lease/* audit entries — keeping those two side-effects
     /// from drifting.
     lease_lifecycle: std::sync::OnceLock<Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>>,
+    /// Serverless generation + WAL archive. Set only for lease-fenced paged
+    /// stores that publish physical generations.
+    serverless_wal_archive:
+        std::sync::OnceLock<Arc<crate::runtime::serverless_wal_archive::ServerlessWalArchive>>,
     /// PLAN.md Phase 11.5 — counters bumped by the replica apply
     /// loop on `Gap` / `Divergence` / `Apply` errors so /metrics
     /// surfaces them as `reddb_replica_apply_errors_total{kind}`.
@@ -1616,6 +1626,7 @@ mod allocator_pressure;
 pub mod analytics_schema_registry;
 pub(crate) mod analytics_source_catalog;
 pub mod ask_pipeline;
+mod ask_threads;
 pub mod audit_log;
 pub mod audit_query;
 pub mod authorized_search;
@@ -1642,6 +1653,7 @@ pub(crate) mod execution_watchdog;
 mod expr_eval;
 mod graph_dsl;
 mod graph_tvf;
+mod having_exists;
 mod health_connection;
 mod impl_audit_control;
 mod impl_backup;
@@ -1653,6 +1665,7 @@ pub(crate) mod impl_core;
 mod impl_core_outer_scope;
 mod impl_core_result_cache_scopes;
 mod impl_ddl;
+pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
@@ -1722,6 +1735,7 @@ mod index_intersection_memory;
 pub mod integrity_tombstone;
 mod join_filter;
 mod keyed_spine;
+mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
 pub(crate) mod kv_write;
@@ -1753,6 +1767,7 @@ mod page_integrity_faults;
 #[cfg(test)]
 mod recovery_io_faults;
 pub mod serverless_snapshot_publication;
+pub mod serverless_wal_archive;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
@@ -1769,10 +1784,13 @@ pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
+pub(crate) use red_schema::render_filter_for_catalog;
 pub mod resource_limits;
+pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
 pub(crate) mod retention_filter;
 pub(crate) mod retention_sweeper;
+mod rls_catalog;
 pub(crate) mod rls_injection;
 pub mod schema_diff;
 pub mod schema_vocabulary;

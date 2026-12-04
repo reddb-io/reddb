@@ -149,6 +149,14 @@ the written table, or when L2 may contain untracked results (such as after a
 restart or tracking eviction). It skips the flush for unrelated writes when
 all entries are tracked.
 
+For a local SQL SELECT on a table with a simple indexed integer predicate,
+the in-process cache can also retain the result across an unrelated native
+MVCC row update on that same table. The publication history summarizes
+the old and new integer keys from bounded WAL batches. Reuse requires proving
+that both keys were outside the cached range. This also applies to an empty
+result. Other write paths and entries loaded from disk use collection-level
+invalidation.
+
 ---
 
 ## Query Plan Cache

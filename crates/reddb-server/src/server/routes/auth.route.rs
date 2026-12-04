@@ -46,6 +46,11 @@ const LOGIN_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
     "/v1/auth/login",
     "canonical v1 auth path",
 )];
+const LOGOUT_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
+    RouteMethod::Post,
+    "/v1/auth/logout",
+    "canonical v1 auth path",
+)];
 const BROWSER_LOGIN_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
     RouteMethod::Post,
     "/v1/auth/browser/login",
@@ -188,6 +193,13 @@ const PUBLIC_AUTH_ROUTES: &[RouteEntry] = &[
 ];
 
 const USER_AUTH_ROUTES: &[RouteEntry] = &[
+    RouteEntry::with_aliases(
+        "auth.logout",
+        RouteMethod::Post,
+        "/auth/logout",
+        LOGOUT_ALIASES,
+        auth_logout,
+    ),
     RouteEntry::with_aliases(
         "auth.users.list",
         RouteMethod::Get,
@@ -418,6 +430,24 @@ fn auth_api_keys_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
 
 fn auth_change_password(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_auth_change_password(req.headers, req.body.to_vec()))
+}
+
+fn auth_logout(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let token = req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    let Some(token) = token.filter(|t| t.starts_with("rs_")) else {
+        return Some(json_error(401, "session bearer required"));
+    };
+    let Some(store) = server.runtime.auth_store() else {
+        return Some(json_error(501, "authentication is not configured"));
+    };
+    Some(match store.revoke_session(token) {
+        Ok(()) => json_ok("logged out"),
+        Err(_) => json_error(503, "credential registry unavailable"),
+    })
 }
 
 fn auth_whoami(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

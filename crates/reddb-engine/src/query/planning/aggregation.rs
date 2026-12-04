@@ -10,7 +10,7 @@ use reddb_rql::ast::{
 };
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
-    projection_to_expr,
+    function_args_to_projections, projection_to_expr, sum_distinct_input,
 };
 use reddb_types::Value;
 
@@ -39,10 +39,7 @@ impl HiddenAggregateRegistry {
             return Some(output_name.clone());
         }
 
-        let projection_args = args
-            .iter()
-            .map(reddb_rql::sql_lowering::expr_to_projection)
-            .collect::<Option<Vec<_>>>()?;
+        let projection_args = function_args_to_projections(func_name, args)?;
         if validate_nodes(projection_args.iter().map(Node::Projection)).is_err() {
             self.depth_error = true;
             return None;
@@ -135,7 +132,9 @@ pub fn prepare_aggregate_runtime_plan(
         };
         let name = base_function_name(name).to_uppercase();
         is_aggregate_function(&name)
-            && seen.insert(aggregate_projection_signature(&name, arguments))
+            && (name == "SUM_DISTINCT"
+                || reddb_rql::sql_lowering::aggregate_filter_projection(arguments).is_some()
+                || seen.insert(aggregate_projection_signature(&name, arguments)))
     });
     Ok(AggregateRuntimePlan {
         group_bindings,
@@ -341,24 +340,44 @@ fn aggregate_output_expr(output_name: String, span: Span) -> Expr {
 }
 
 fn aggregate_projection_signature(func_name: &str, args: &[Projection]) -> String {
-    let rendered = args
+    use reddb_rql::sql_lowering::aggregate_filter_projection;
+    let (inputs, filter) = aggregate_filter_projection(args)
+        .map_or((args, None), |(inputs, filter)| (inputs, Some(filter)));
+    let rendered = inputs
         .iter()
         .map(render_projection_signature_unchecked)
         .collect::<Vec<_>>()
         .join(",");
-    format!("{func_name}({rendered})")
+    let signature = format!("{func_name}({rendered})");
+    let Some(filter) = filter else {
+        return signature;
+    };
+    let predicate =
+        render_expr_signature_unchecked(filter).unwrap_or_else(|| format!("{filter:?}"));
+    format!("{signature} FILTER (WHERE {predicate})")
 }
 
 fn aggregate_expr_signature(func_name: &str, args: &[Expr]) -> Option<String> {
-    let rendered = args
+    use reddb_rql::sql_lowering::aggregate_filter_expr;
+    let (inputs, filter) =
+        aggregate_filter_expr(args).map_or((args, None), |(inputs, filter)| (inputs, Some(filter)));
+    let rendered = inputs
         .iter()
         .map(render_expr_signature_unchecked)
         .collect::<Option<Vec<_>>>()?
         .join(",");
-    Some(format!("{func_name}({rendered})"))
+    let signature = format!("{func_name}({rendered})");
+    let Some(filter) = filter else {
+        return Some(signature);
+    };
+    let predicate = render_expr_signature_unchecked(filter)?;
+    Some(format!("{signature} FILTER (WHERE {predicate})"))
 }
 
 fn render_projection_signature_unchecked(projection: &Projection) -> String {
+    if let Some(input) = sum_distinct_input(projection) {
+        return render_expr_signature_unchecked(input).unwrap_or_else(|| format!("{input:?}"));
+    }
     match projection {
         Projection::All => "*".to_string(),
         Projection::Column(column) => column
@@ -465,7 +484,14 @@ fn render_expr_signature_unchecked(expr: &Expr) -> Option<String> {
                     render_expr_signature_unchecked(rhs)?
                 ))
             }
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some(format!(
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::IsDistinctFrom
+            | BinOp::IsNotDistinctFrom => Some(format!(
                 "({}{}{})",
                 render_expr_signature_unchecked(lhs)?,
                 render_binop_compare_symbol(*op),
@@ -565,7 +591,14 @@ fn render_binop_signature_name(op: BinOp) -> &'static str {
         BinOp::Div => "DIV",
         BinOp::Mod => "MOD",
         BinOp::Concat => "CONCAT",
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => "CMP",
+        BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge
+        | BinOp::IsDistinctFrom
+        | BinOp::IsNotDistinctFrom => "CMP",
         BinOp::And => "AND",
         BinOp::Or => "OR",
     }
@@ -579,6 +612,8 @@ fn render_binop_compare_symbol(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::IsDistinctFrom => " IS DISTINCT FROM ",
+        BinOp::IsNotDistinctFrom => " IS NOT DISTINCT FROM ",
         _ => "?",
     }
 }

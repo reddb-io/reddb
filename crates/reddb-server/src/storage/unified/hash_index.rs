@@ -90,16 +90,52 @@ impl IntoIterator for HashCandidates {
     }
 }
 
+/// The rows of one collection that the last checkpoint deferred: versions of a
+/// transaction still open, and rows whose delete it has not committed. Their
+/// index entries were not published, so the resident overlays keep them until
+/// a checkpoint does publish them.
+#[derive(Clone, Copy)]
+pub(crate) enum DeferredRows<'a> {
+    None,
+    Rows(&'a std::collections::HashSet<EntityId>),
+    /// More rows than the checkpoint lists: keep every overlay entry.
+    Unknown,
+}
+
+/// The deferred rows of every collection, as `UnifiedStore::checkpoint_deferred_rows`
+/// reports them.
+pub(crate) type DeferredRowsByCollection =
+    HashMap<String, Option<std::collections::HashSet<EntityId>>>;
+
+pub(crate) fn deferred_rows_of<'a>(
+    deferred: &'a DeferredRowsByCollection,
+    collection: &str,
+) -> DeferredRows<'a> {
+    match deferred.get(collection) {
+        None => DeferredRows::None,
+        Some(Some(rows)) => DeferredRows::Rows(rows),
+        Some(None) => DeferredRows::Unknown,
+    }
+}
+
 /// The source store owns all mutations. This provider resolves physical
 /// candidates; snapshot visibility and logical uniqueness remain runtime work.
 pub(crate) trait PagedHashIndex: Send + Sync {
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError>;
+    /// Probe sorted, distinct join keys.
+    fn lookup_join_batch(
+        &self,
+        _keys: &[JoinHashKey],
+    ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
+        Ok(None)
+    }
     fn memory_bytes(&self) -> usize;
     /// A row was removed after the last publication; its published posting
     /// is now expected to dangle until the next one.
     fn note_retired(&self, _entity_id: EntityId) {}
-    /// The published index was rebuilt: nothing retired before it dangles.
-    fn clear_retired(&self) {}
+    /// The published index was rebuilt: nothing retired before it dangles,
+    /// except for the rows the checkpoint deferred.
+    fn clear_retired(&self, _deferred: DeferredRows<'_>) {}
     /// A resident row was inserted; `fields` may be a partial snapshot.
     fn overlay_insert(&self, _entity_id: EntityId, _fields: &[(String, reddb_types::Value)]) {}
     /// A resident row (or one of its indexed values) was removed.
@@ -112,6 +148,21 @@ pub(crate) trait PagedHashIndex: Send + Sync {
         _new_fields: &[(String, reddb_types::Value)],
     ) {
     }
+}
+
+/// Numeric join keys and fixed-width digests of textual join keys.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum JoinHashKey {
+    Number(u64),
+    Text([u8; 32]),
+}
+
+/// Join keys paired with physical posting IDs.
+pub(crate) struct JoinHashCandidates {
+    pub(crate) postings: Vec<(JoinHashKey, EntityId)>,
+    pub(crate) resident_postings: usize,
+    pub(crate) resident_rows: usize,
+    pub(crate) _reservation: Box<dyn Send + Sync>,
 }
 
 /// A single hash index on one or more columns
@@ -436,9 +487,20 @@ impl HashIndexManager {
     }
 
     /// See [`PagedHashIndex::clear_retired`].
-    pub(crate) fn clear_paged_retired(&self) {
-        for provider in self.paged_providers(None) {
-            provider.clear_retired();
+    pub(crate) fn clear_paged_retired(&self, deferred: &DeferredRowsByCollection) {
+        let providers: Vec<(String, Arc<dyn PagedHashIndex>)> = self
+            .indices
+            .read()
+            .iter()
+            .flat_map(|(collection, indexes)| {
+                indexes
+                    .values()
+                    .filter_map(|index| index.paged.clone())
+                    .map(move |paged| (collection.clone(), paged))
+            })
+            .collect();
+        for (collection, provider) in providers {
+            provider.clear_retired(deferred_rows_of(deferred, &collection));
         }
     }
 
@@ -517,6 +579,24 @@ impl HashIndexManager {
     ) -> Result<HashCandidates, HashIndexError> {
         self.lookup_candidates(collection, index_name, std::iter::once(key), Some(key))
             .map(|result| result.expect("invariant: a point lookup admits every backing"))
+    }
+
+    pub(crate) fn lookup_join_batch(
+        &self,
+        collection: &str,
+        index_name: &str,
+        keys: &[JoinHashKey],
+    ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
+        let provider = self
+            .indices
+            .read()
+            .get(collection)
+            .and_then(|indexes| indexes.get(index_name))
+            .and_then(|index| index.paged.clone());
+        match provider {
+            Some(provider) => provider.lookup_join_batch(keys),
+            None => Ok(None),
+        }
     }
 
     /// Admit the complete resident IN union before copying any posting list.

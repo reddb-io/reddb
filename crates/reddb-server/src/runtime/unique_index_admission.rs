@@ -19,13 +19,6 @@ fn matches_target(index: &RegisteredIndex, target: Option<&[String]>) -> bool {
     })
 }
 
-fn index_key(index: &RegisteredIndex, fields: &[(String, Value)]) -> Option<Vec<u8>> {
-    // Match the physical writer exactly, including legacy numeric encodings.
-    // Logical SQL equality is not its key representation. A composite index
-    // keys on every column; a NULL column reserves no key (`unique_index_key`).
-    unique_index_key(&index.columns, fields)
-}
-
 fn duplicate_key_error(index: &RegisteredIndex, collection: &str) -> RedDBError {
     RedDBError::Query(format!(
         "duplicate key violates unique index '{}' on collection '{}'",
@@ -34,6 +27,18 @@ fn duplicate_key_error(index: &RegisteredIndex, collection: &str) -> RedDBError 
 }
 
 impl RedDBRuntime {
+    fn index_key(&self, index: &RegisteredIndex, fields: &[(String, Value)]) -> Option<Vec<u8>> {
+        // Match the physical writer exactly, including legacy numeric encodings.
+        // Logical SQL equality is not its key representation. A composite index
+        // keys on every column; a NULL column reserves no key (`unique_index_key`).
+        unique_index_key(
+            &index.columns,
+            &self
+                .index_store_ref()
+                .bound_fields(&index.collection, fields),
+        )
+    }
+
     pub(crate) fn has_unique_target(&self, collection: &str, target: &[String]) -> bool {
         self.index_store_ref()
             .unique_indexes(collection)
@@ -51,7 +56,7 @@ impl RedDBRuntime {
             if !matches_target(&index, target) {
                 continue;
             }
-            if let Some(key) = index_key(&index, fields) {
+            if let Some(key) = self.index_key(&index, fields) {
                 if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
                     return Ok(Some(id));
                 }
@@ -86,7 +91,7 @@ impl RedDBRuntime {
                                 .iter_fields()
                                 .map(|(name, value)| (name.to_string(), value.clone()))
                                 .collect();
-                            if index_key(index, &fields).as_deref() == Some(key) {
+                            if self.index_key(index, &fields).as_deref() == Some(key) {
                                 conflict = Some(entity.id);
                                 return false;
                             }
@@ -187,7 +192,7 @@ impl RedDBRuntime {
                 matches!(index.method, super::index_store::IndexMethodKind::Hash)
                     && matches_target(index, Some(columns))
             })
-            .and_then(|index| Some((index_key(&index, fields)?, index)));
+            .and_then(|index| Some((self.index_key(&index, fields)?, index)));
         if let Some((key, index)) = candidates {
             let ids = self
                 .index_store_ref()
@@ -231,10 +236,10 @@ impl RedDBRuntime {
             .iter()
             .any(|index| {
                 matches_target(index, target)
-                    && index_key(index, fields).is_some_and(|key| {
+                    && self.index_key(index, fields).is_some_and(|key| {
                         accepted
                             .iter()
-                            .any(|row| index_key(index, row).as_ref() == Some(&key))
+                            .any(|row| self.index_key(index, row).as_ref() == Some(&key))
                     })
             })
     }
@@ -247,7 +252,7 @@ impl RedDBRuntime {
         for index in self.index_store_ref().unique_indexes(collection) {
             let mut proposed = HashSet::with_capacity(rows.len());
             for row in rows {
-                let Some(key) = index_key(&index, &row.fields) else {
+                let Some(key) = self.index_key(&index, &row.fields) else {
                     continue;
                 };
                 if self.unique_key_conflict(&index, &key, None)?.is_some() || !proposed.insert(key)
@@ -269,7 +274,7 @@ impl RedDBRuntime {
         for index in self.index_store_ref().unique_indexes(collection) {
             let mut proposed = HashSet::with_capacity(rows.len());
             for (previous, fields) in rows {
-                let Some(key) = index_key(&index, fields) else {
+                let Some(key) = self.index_key(&index, fields) else {
                     continue;
                 };
                 if self

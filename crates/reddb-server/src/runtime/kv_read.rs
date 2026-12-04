@@ -91,28 +91,32 @@ impl<'a> KvReadResolver<'a> {
         let Some(manager) = store.get_collection(self.collection) else {
             return Ok(None);
         };
-        let _publication = manager
-            .has_backing()
-            .then(|| store.vault_publication_lock.lock());
-        let (snapshot, _retention) = if self.versioned {
-            if let Some(snapshot) = super::impl_core::capture_current_snapshot() {
-                (Some(snapshot), None)
-            } else {
-                let (snapshot, retention) = self.runtime.native_read_snapshot()?;
-                (Some(snapshot), Some(retention))
+        store.read_keyed(self.collection, key, manager.has_backing(), || {
+            if !self.versioned && !self.runtime.inner.db.is_replica_role() {
+                // Plain KV physically removes the old RID. A promoted replica can
+                // also contain MVCC tombstones from previously replayed replacements.
+                match manager.try_project_key_entity(key, None, false, usize::MAX, |entity| {
+                    (entity.xmax == 0).then(|| projection(entity))
+                })? {
+                    Some(None) => {
+                        return manager
+                            .try_project_key_entity(key, None, true, usize::MAX, &mut projection)
+                            .map_err(RedDBError::from)
+                    }
+                    found => return Ok(found.flatten()),
+                }
             }
-        } else {
-            (None, None)
-        };
-        manager
-            .try_project_key_entity(
-                key,
-                snapshot.as_ref(),
-                self.versioned,
-                usize::MAX,
-                projection,
-            )
-            .map_err(RedDBError::from)
+            let (snapshot, _retention) =
+                if let Some(snapshot) = super::impl_core::capture_current_snapshot() {
+                    (snapshot, None)
+                } else {
+                    let (snapshot, retention) = self.runtime.native_read_snapshot()?;
+                    (snapshot, Some(retention))
+                };
+            manager
+                .try_project_key_entity(key, Some(&snapshot), true, usize::MAX, &mut projection)
+                .map_err(RedDBError::from)
+        })
     }
 }
 
