@@ -649,6 +649,16 @@ impl StatementExecutionFrame {
         result: &RuntimeQueryResult,
         scopes: HashSet<String>,
     ) {
+        self.write_result_cache_for_query(runtime, result, scopes, None);
+    }
+
+    pub(super) fn write_result_cache_for_query(
+        &self,
+        runtime: &RedDBRuntime,
+        result: &RuntimeQueryResult,
+        scopes: HashSet<String>,
+        range: Option<crate::storage::unified::store::ResultCacheRange>,
+    ) {
         if self.should_write_result_cache(result) {
             runtime.put_result_cache_entry(
                 self.cache_key(),
@@ -656,6 +666,7 @@ impl StatementExecutionFrame {
                     result: result.clone(),
                     cached_at: std::time::Instant::now(),
                     scopes,
+                    range,
                     data_epoch: self.cache_data_epoch.unwrap_or(0),
                 },
                 self.cache_data_epoch,

@@ -277,7 +277,7 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "vcs",
       summary: "Version-control operations (Git for Data)",
-      usage: "red vcs <commit|branch|branches|tag|tags|checkout|merge|log|status|lca|resolve> [args] [flags]",
+      usage: "red vcs <commit|branch|branches|tag|tags|checkout|merge|log|status|lca|resolve|impact> [args] [flags]",
       flags: vcs_flags(),
     },
     CommandDef {

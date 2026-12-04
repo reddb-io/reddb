@@ -2580,7 +2580,11 @@ impl RedDBRuntime {
         drop(reservations);
 
         if affected > 0 {
-            self.note_table_write(&query.table);
+            let native_row_update = query.target == UpdateTarget::Rows
+                && published_mutations
+                    .iter()
+                    .all(|item| item.autocommit_update.is_some());
+            self.note_table_write_with_ranges(&query.table, native_row_update);
         }
         if query.claim_limit.is_some() {
             self.record_pending_claim_locks_for_touched_ids(&query.table, &touched_ids);
@@ -2792,7 +2796,11 @@ impl RedDBRuntime {
         persistence?;
 
         if affected > 0 {
-            self.note_table_write(&query.table);
+            let native_row_update = query.target == UpdateTarget::Rows
+                && published_mutations
+                    .iter()
+                    .all(|item| item.autocommit_update.is_some());
+            self.note_table_write_with_ranges(&query.table, native_row_update);
         }
 
         Ok((
