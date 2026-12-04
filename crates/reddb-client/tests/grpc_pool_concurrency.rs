@@ -88,6 +88,19 @@ impl RedDb for SlowMock {
         Box<dyn tokio_stream::Stream<Item = Result<AskStreamEvent, Status>> + Send + 'static>,
     >;
 
+    type StreamWalRecordsStream = ::core::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
+    >;
+
+    async fn stream_wal_records(
+        &self,
+        _request: Request<WalStreamRequest>,
+    ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
+        Err(Status::unimplemented(
+            "topology mock does not serve WAL records",
+        ))
+    }
+
     async fn kv_watch(
         &self,
         _request: Request<KvWatchRequest>,
