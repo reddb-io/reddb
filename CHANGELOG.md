@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.48.4
+
+### Patch Changes
+
+- [#3146](https://github.com/reddb-io/reddb/pull/3146) [`da72b62`](https://github.com/reddb-io/reddb/commit/da72b62b32cfca2219cb0a1bb6de4579aafbcd56) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep cached SQL results for indexed integer ranges when an update affects only rows outside the queried range. Use `red vcs impact` to see which rows a query gains or loses between two committed database revisions.
+
 ## 1.48.3
 
 ### Patch Changes
