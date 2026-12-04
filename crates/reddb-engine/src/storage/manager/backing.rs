@@ -636,6 +636,7 @@ impl SegmentManager {
         }
         for source in sealed.drain(..) {
             self.restore_sequence_id_next(source.read().sequence_id_next());
+            source.write().detach_count();
             retired.push(Arc::downgrade(&source));
         }
         *consolidation = None;

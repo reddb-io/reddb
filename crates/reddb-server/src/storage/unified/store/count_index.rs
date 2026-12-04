@@ -625,6 +625,16 @@ impl UnifiedStore {
         Ok(())
     }
 
+    pub(crate) fn try_resident_row_count(
+        &self,
+        collection: &str,
+        snapshot: Option<&SnapshotContext>,
+    ) -> Option<reddb_engine::storage::scan_metrics::CountScan> {
+        let _publication = self.vault_publication_lock.lock();
+        self.get_collection(collection)?
+            .resident_row_count(snapshot)
+    }
+
     /// None means the ordinary entity scan is required. In particular SSI
     /// readers retain per-entity logical read tracking on that existing path.
     #[doc(hidden)]

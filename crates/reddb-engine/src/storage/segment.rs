@@ -501,6 +501,57 @@ impl GraphIndexCursor {
     }
 }
 
+/// Contribution to the collection's current cardinality. The enclosing segment lock
+/// publishes both payload and count. Bounds include removed versions conservatively.
+#[derive(Default)]
+struct RowCount {
+    rows: u64,
+    max_xid: u64,
+    min_xid: Option<u64>,
+    unavailable: bool,
+}
+
+impl RowCount {
+    fn includes(entity: &UnifiedEntity) -> bool {
+        entity.xmax == 0 && !super::visibility::entity_moderation_hidden(entity)
+    }
+
+    fn add(&mut self, entity: &UnifiedEntity) {
+        if self.unavailable {
+            return;
+        }
+        if !matches!(entity.kind, EntityKind::TableRow { .. })
+            || !matches!(entity.data, EntityData::Row(_))
+            || entity.branch_version().is_some()
+        {
+            self.unavailable = true;
+            return;
+        }
+        self.rows += u64::from(Self::includes(entity));
+        for xid in [entity.xmin, entity.xmax] {
+            if xid != 0 {
+                self.min_xid = Some(self.min_xid.map_or(xid, |min| min.min(xid)));
+                self.max_xid = self.max_xid.max(xid);
+            }
+        }
+    }
+
+    fn remove(&mut self, entity: &UnifiedEntity) {
+        if !self.unavailable && Self::includes(entity) {
+            self.rows -= 1;
+        }
+    }
+}
+
+/// The sealed part of a collection's count. The writable segment maintains its
+/// contribution under its existing writer lock. Sealing transfers it once.
+#[derive(Default)]
+pub(super) struct SealedRowCount {
+    pub(super) rows: u64,
+    pub(super) blocked_segments: usize,
+    pub(super) xid_range: Option<(u64, u64)>,
+}
+
 /// Growing segment implementation (in-memory, writable)
 pub struct GrowingSegment {
     /// Segment ID
@@ -562,6 +613,9 @@ pub struct GrowingSegment {
     /// Sequence counter for ordering
     sequence: AtomicU64,
     /// Volatile checkpoint invalidation; never part of the storage format.
+    row_count: RowCount,
+    count_owner: Option<std::sync::Arc<parking_lot::Mutex<SealedRowCount>>>,
+    published_count: (u64, bool),
     checkpoint_revision: u64,
     checkpoint_mutations: std::collections::VecDeque<(u64, EntityId)>,
     // Latest revisions retain complete coverage across repeated edits of the
@@ -589,7 +643,71 @@ pub struct GrowingSegment {
 }
 
 impl GrowingSegment {
-    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn count_rows_for_snapshot(
+        &self,
+        snapshot: Option<&crate::transaction::read::SnapshotContext>,
+        scan: &mut super::scan_metrics::CountScan,
+    ) -> Option<()> {
+        if self.row_count.unavailable || self.has_entity_metadata() {
+            return None;
+        }
+        if let (Some(ctx), Some(min)) = (snapshot, self.row_count.min_xid) {
+            if !ctx
+                .manager
+                .snapshot_covers_count(&ctx.snapshot, min, self.row_count.max_xid)
+            {
+                self.for_each_fast(|entity| {
+                    scan.resident += 1;
+                    scan.matched += u64::from(super::visibility::entity_visible_with_context(
+                        Some(ctx),
+                        entity,
+                    ));
+                    true
+                });
+                return Some(());
+            }
+        }
+        scan.matched += self.row_count.rows;
+        Some(())
+    }
+
+    pub(super) fn attach_count(
+        &mut self,
+        owner: &std::sync::Arc<parking_lot::Mutex<SealedRowCount>>,
+    ) {
+        self.count_owner = Some(owner.clone());
+        self.publish_count();
+    }
+
+    pub(super) fn detach_count(&mut self) {
+        if let Some(owner) = self.count_owner.take() {
+            let mut total = owner.lock();
+            total.rows -= self.published_count.0;
+            total.blocked_segments -= usize::from(self.published_count.1);
+            self.published_count = (0, false);
+        }
+    }
+
+    fn publish_count(&mut self) {
+        let Some(owner) = &self.count_owner else {
+            return;
+        };
+        if self.row_count.unavailable && self.published_count.1 {
+            return;
+        }
+        let blocked = self.row_count.unavailable || self.has_entity_metadata();
+        let mut total = owner.lock();
+        total.rows = total.rows - self.published_count.0 + self.row_count.rows;
+        total.blocked_segments =
+            total.blocked_segments - usize::from(self.published_count.1) + usize::from(blocked);
+        if let Some(min) = self.row_count.min_xid {
+            let bounds = total.xid_range.get_or_insert((min, self.row_count.max_xid));
+            bounds.0 = bounds.0.min(min);
+            bounds.1 = bounds.1.max(self.row_count.max_xid);
+        }
+        self.published_count = (self.row_count.rows, blocked);
+    }
+
     pub(crate) fn has_entity_metadata(&self) -> bool {
         self.metadata.entity_count() != 0
     }
@@ -743,6 +861,9 @@ impl GrowingSegment {
             zone_payload_bytes: 0,
             sealed_col_zones: HashMap::new(),
             sequence: AtomicU64::new(0),
+            row_count: RowCount::default(),
+            count_owner: None,
+            published_count: (0, false),
             checkpoint_revision: 0,
             checkpoint_mutations: std::collections::VecDeque::new(),
             checkpoint_latest_mutations: HashMap::new(),
@@ -882,6 +1003,15 @@ impl GrowingSegment {
         // Record before replacement, including forced sealed updates. Failed
         // updates may leave a false positive, never a false negative.
         self.observe_graph_kind(&entity.kind);
+        let old_included = self.get(entity.id).map(RowCount::includes);
+        if let Some(included) = old_included {
+            if !self.row_count.unavailable {
+                self.row_count.rows -= u64::from(included);
+                self.row_count.add(entity);
+            }
+        } else {
+            self.row_count.unavailable = true;
+        }
         if self.use_flat {
             let raw = entity.id.raw();
             if raw >= self.base_entity_id {
@@ -930,6 +1060,7 @@ impl GrowingSegment {
         if let Some(metadata) = metadata {
             self.metadata.set_all(entity.id, metadata);
         }
+        self.publish_count();
         Ok(())
     }
 
@@ -944,6 +1075,7 @@ impl GrowingSegment {
         if let Some(metadata) = metadata {
             self.metadata.set_all(entity.id, metadata);
         }
+        self.publish_count();
         Ok(())
     }
 
@@ -1006,10 +1138,12 @@ impl GrowingSegment {
             self.graph_read_index_bytes
                 .store(index.memory_bytes(), Ordering::Relaxed);
         }
+        self.row_count.remove(&self.flat_entities[idx]);
         let size = Self::estimate_entity_size(&self.flat_entities[idx]) as u64;
         self.dead_entity_bytes += size;
         self.dead_resident_count += 1;
         self.metadata.remove_all(id);
+        self.publish_count();
         true
     }
 
@@ -1026,6 +1160,7 @@ impl GrowingSegment {
         self.unindex_entity(&entity);
         self.metadata.remove_all(id);
         self.record_tombstone(id);
+        self.publish_count();
         true
     }
 
@@ -1230,13 +1365,16 @@ impl GrowingSegment {
         self.add_memory(Self::estimate_entity_size(&entity));
         self.index_entity(&entity);
         self.update_col_zones_from_entity(&entity);
-        self.entities.insert(id, entity);
+        if let Some(old) = self.entities.insert(id, entity) {
+            self.row_count.remove(&old);
+        }
 
         if let Some(metadata) = metadata {
             if !metadata.is_empty() {
                 self.metadata.set_all(id, &metadata);
             }
         }
+        self.publish_count();
     }
 
     /// Physically remove an entity without leaving a tombstone.
@@ -1258,6 +1396,7 @@ impl GrowingSegment {
             }
         }
         self.metadata.remove_all(id);
+        self.publish_count();
         true
     }
 
@@ -1393,6 +1532,19 @@ impl GrowingSegment {
 
     /// Index an entity
     fn index_entity(&mut self, entity: &UnifiedEntity) {
+        // Low-level callers can reuse a flat slot or a tombstone. Their ID
+        // then hides multiple physical bodies from the ordinary iterator.
+        if self.deleted.contains_key(&entity.id)
+            || self.use_flat
+                && entity
+                    .id
+                    .raw()
+                    .checked_sub(self.base_entity_id)
+                    .is_some_and(|offset| offset < self.flat_entities.len() as u64)
+        {
+            self.row_count.unavailable = true;
+        }
+        self.row_count.add(entity);
         self.mark_checkpoint_entity_dirty(entity.id);
         if let Some(index) = self.key_lookup.as_mut() {
             index.insert(entity);
@@ -1807,6 +1959,7 @@ impl GrowingSegment {
 
     /// Remove entity from indices
     fn unindex_entity(&mut self, entity: &UnifiedEntity) {
+        self.row_count.remove(entity);
         if let Some(index) = self.key_lookup.as_mut() {
             index.remove(entity);
         }
@@ -1956,7 +2109,12 @@ impl GrowingSegment {
             return Err(SegmentError::NotWritable);
         }
 
+        let previous_len = self.live_entity_count();
         for entity in &entities {
+            if self.deleted.contains_key(&entity.id) {
+                self.row_count.unavailable = true;
+            }
+            self.row_count.add(entity);
             self.mark_checkpoint_entity_dirty(entity.id);
         }
 
@@ -2093,8 +2251,14 @@ impl GrowingSegment {
                 // there when the flat probe misses.
                 let expected = self.base_entity_id + self.flat_entities.len() as u64;
                 if id.raw() == expected {
+                    if self.entities.contains_key(&id) {
+                        self.row_count.unavailable = true;
+                    }
                     self.flat_entities.push(entity);
                 } else {
+                    if (self.base_entity_id..expected).contains(&id.raw()) {
+                        self.row_count.unavailable = true;
+                    }
                     self.hash_scan_ids.push(id);
                     self.entities.insert(id, entity);
                 }
@@ -2173,6 +2337,10 @@ impl GrowingSegment {
                 .store(self.flat_entities.len(), Ordering::Release);
         }
 
+        if self.live_entity_count() != previous_len + ids.len() {
+            self.row_count.unavailable = true;
+        }
+        self.publish_count();
         Ok(ids)
     }
 
@@ -2274,6 +2442,8 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn get_mut(&mut self, id: EntityId) -> Option<&mut UnifiedEntity> {
+        self.row_count.unavailable = true;
+        self.publish_count();
         self.mark_checkpoint_entity_dirty(id);
         self.invalidate_unique_key_lookup();
         self.invalidate_graph_read_index();
@@ -2335,6 +2505,7 @@ impl UnifiedSegment for GrowingSegment {
         // Store
         let id = entity.id;
         self.entities.insert(id, entity);
+        self.publish_count();
 
         // Update write timestamp
         self.last_write_at = current_unix_secs();
@@ -2406,6 +2577,7 @@ impl UnifiedSegment for GrowingSegment {
         }
 
         self.metadata.set_all(id, &metadata);
+        self.publish_count();
         Ok(())
     }
 
