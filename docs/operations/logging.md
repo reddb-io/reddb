@@ -180,6 +180,15 @@ jq --arg id "018f1a2b-3c4d-7e8f-9a0b-1c2d3e4f5a6b" \
 | **Retention** | Configurable via `RED_LOG_ROTATION_KEEP_DAYS` (default: 14). A background janitor thread removes files older than the threshold every hour. |
 | **Durability** | Non-blocking — 1 000 000-entry buffer, lossy on overflow. Prefer the audit log for anything that must survive. |
 
+For an embedded single-file database, enable
+`RUST_LOG=info,reddb::storage::startup=debug,reddb::embedded_checkpoint=debug`.
+Startup events time snapshot validation and reading, snapshot decoding, and WAL
+replay. The first event also reports the snapshot length and live WAL bytes.
+After a flush or drop publishes a snapshot, the checkpoint event records its
+length, offset and generation, plus the time spent serializing and publishing
+it. Embedded applications that install their own tracing subscriber can enable
+the same targets in its filter.
+
 ---
 
 ## 3. Configuration Knobs

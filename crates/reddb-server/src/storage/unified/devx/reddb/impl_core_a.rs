@@ -749,10 +749,14 @@ impl RedDB {
                 let validation_started = std::time::Instant::now();
                 match crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path_buf) {
                     Ok((artifact, snapshot)) => {
-                        crate::storage::unified::store::trace_startup_phase(
-                            &path_buf,
-                            "embedded_snapshot_validation_and_read",
-                            validation_started,
+                        tracing::debug!(
+                            target: "reddb::storage::startup",
+                            path = %path_buf.display(),
+                            phase = "embedded_snapshot_validation_and_read",
+                            elapsed = ?validation_started.elapsed(),
+                            snapshot_bytes = artifact.manifest.snapshot_bytes,
+                            wal_live_bytes = artifact.manifest.wal_live_bytes,
+                            "database startup phase completed"
                         );
                         let snapshot_decode_started = std::time::Instant::now();
                         let store = match snapshot {
@@ -1054,14 +1058,36 @@ impl RedDB {
                     self.store.persist()?;
                 }
             } else if embedded_single_file_selected(&self.options) {
-                let snapshot = self.store.to_binary_dump_bytes();
-                crate::storage::EmbeddedRdbArtifact::write_snapshot(path, &snapshot)?;
+                self.write_embedded_snapshot(path, "flush")?;
             } else {
                 self.store.save_to_file(path)?;
             }
             #[cfg(test)]
             flush_local_only_qualification_phase(&qualification_started, "store-persist");
         }
+        Ok(())
+    }
+
+    pub(super) fn write_embedded_snapshot(
+        &self,
+        path: &Path,
+        reason: &'static str,
+    ) -> crate::RedDBResult<()> {
+        let started = std::time::Instant::now();
+        let snapshot = self.store.to_binary_dump_bytes();
+        let serialized = std::time::Instant::now();
+        let published = crate::storage::EmbeddedRdbArtifact::write_snapshot(path, &snapshot)?;
+        tracing::debug!(
+            target: "reddb::embedded_checkpoint",
+            path = %path.display(),
+            reason,
+            snapshot_bytes = snapshot.len(),
+            snapshot_offset = published.manifest.snapshot_offset,
+            generation = published.selected_superblock.generation,
+            serialize_elapsed = ?serialized.duration_since(started),
+            publish_elapsed = ?serialized.elapsed(),
+            "embedded snapshot published"
+        );
         Ok(())
     }
 
