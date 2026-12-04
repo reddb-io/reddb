@@ -921,13 +921,29 @@ impl SegmentManager {
 
     /// Restore a snapshot image without allocating a new sequence identity.
     #[doc(hidden)]
-    pub fn restore_snapshot_entity(
+    pub fn restore_snapshot_entity(&self, entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
+        self.restore_checked_snapshot_entity(entity, true)
+    }
+
+    /// A fresh, private dump target advances its allocator for every adopted ID.
+    /// An ID above its prior high-water mark cannot occur in an earlier segment.
+    pub(super) fn restore_private_snapshot_entity(
+        &self,
+        entity: UnifiedEntity,
+    ) -> Result<EntityId, SegmentError> {
+        let check_duplicate =
+            entity.id.raw().saturating_add(1) <= self.next_entity_id.load(Ordering::Relaxed);
+        self.restore_checked_snapshot_entity(entity, check_duplicate)
+    }
+
+    fn restore_checked_snapshot_entity(
         &self,
         mut entity: UnifiedEntity,
+        check_duplicate: bool,
     ) -> Result<EntityId, SegmentError> {
         self.restore_snapshot_row_layout(&mut entity);
         self.maybe_seal_growing()?;
-        if self.get(entity.id).is_some() {
+        if check_duplicate && self.get_with(entity.id, |_| ()).is_some() {
             return Err(SegmentError::AlreadyExists(entity.id));
         }
         let entity_id = entity.id;
@@ -3575,6 +3591,22 @@ mod tests {
     use crate::storage::entity::{EntityData, EntityKind, RowData};
     use crate::transaction::snapshot::{Snapshot, SnapshotManager};
     use reddb_types::Value;
+
+    #[test]
+    fn private_restore_accepts_unordered_ids_and_rejects_duplicates_after_sealing() {
+        let manager = SegmentManager::new("events");
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "events", 1, vec![]);
+        for id in [9, 3, u64::MAX] {
+            manager.restore_private_snapshot_entity(row(id)).unwrap();
+        }
+        manager.seal_current().unwrap();
+        manager.restore_private_snapshot_entity(row(7)).unwrap();
+        for id in [9, 3, 7, u64::MAX] {
+            assert!(matches!(manager.restore_private_snapshot_entity(row(id)),
+                Err(SegmentError::AlreadyExists(duplicate)) if duplicate.raw() == id));
+        }
+        assert_eq!(manager.count(), 4);
+    }
 
     #[test]
     fn a_removal_confirmed_while_a_reader_holds_the_backing_stays_confirmed() {
