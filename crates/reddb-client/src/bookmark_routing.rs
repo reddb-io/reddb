@@ -343,6 +343,24 @@ impl RoutingTable {
             .position(|r| r.healthy && !r.rebootstrapping)
     }
 
+    // The advertised LSN is only a hint for selecting a fallback. Both
+    // endpoints must validate the bookmark in the actual query RPC.
+    #[cfg(feature = "grpc")]
+    pub(crate) fn causal_rpc_endpoints(
+        &self,
+        bookmark: BookmarkTarget,
+        preferred_region: Option<&str>,
+    ) -> (Endpoint, Option<Endpoint>) {
+        let Some(index) = self.pick_target_index(preferred_region) else {
+            return (self.write.endpoint(), None);
+        };
+        let target = ReadEndpoint::from_replica(&self.replicas[index], bookmark).endpoint();
+        let fallback = self
+            .fall_back(bookmark, Some(index), Duration::ZERO)
+            .endpoint;
+        (target, Some(fallback))
+    }
+
     /// Resolve a causal read with bounded-wait-then-fallback.
     ///
     /// Never errors: a lagging target degrades to a fallback hop

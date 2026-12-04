@@ -447,7 +447,8 @@ impl RemoteRouter {
                     match consistency {
                         Some(ReadConsistency::Strong) => false,
                         Some(ReadConsistency::Causal { bookmark, .. }) => {
-                            replica.last_applied_lsn >= bookmark.commit_lsn()
+                            matches!(self.template.protocol.as_str(), "grpc" | "grpcs")
+                                || replica.last_applied_lsn >= bookmark.commit_lsn()
                         }
                         Some(ReadConsistency::BoundedStaleness { max_lag }) => {
                             u128::from(replica.lag_ms) <= max_lag.as_millis()
@@ -530,10 +531,31 @@ impl RemoteRouter {
         params: &[Value],
         options: Option<&QueryOptions>,
     ) -> Result<QueryResult> {
-        self.query_operation(sql, options, |endpoint| async move {
-            endpoint.query_with(sql, params).await
+        self.query_operation(sql, options, |endpoint, fallback| async move {
+            match self.grpc_causal_options(options, fallback) {
+                Some(options) => endpoint.query_with_options(sql, options).await,
+                None => endpoint.query_with(sql, params).await,
+            }
         })
         .await
+    }
+
+    fn grpc_causal_options(
+        &self,
+        options: Option<&QueryOptions>,
+        fallback: bool,
+    ) -> Option<QueryOptions> {
+        if !matches!(self.template.protocol.as_str(), "grpc" | "grpcs") {
+            return None;
+        }
+        let ReadConsistency::Causal { bookmark, opts } = &options?.consistency else {
+            return None;
+        };
+        let mut opts = opts.clone();
+        if fallback {
+            opts.deadline = Duration::ZERO;
+        }
+        Some(QueryOptions::causal(*bookmark, opts))
     }
 
     async fn query_operation<T, F, Fut>(
@@ -543,19 +565,19 @@ impl RemoteRouter {
         operation: F,
     ) -> Result<T>
     where
-        F: Fn(SharedTransport) -> Fut,
+        F: Fn(SharedTransport, bool) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
         let route = match sql_route(sql) {
             SqlRoute::Replica if options.is_none() => SqlRoute::Primary,
             route => route,
         };
-        if route == SqlRoute::Replica {
+        if route == SqlRoute::Replica && self.grpc_causal_options(options, false).is_none() {
             self.wait_for_causal(options).await;
         }
         let (address, endpoint) = self.select(route, options).await?;
         let started = Instant::now();
-        let result = operation(endpoint).await;
+        let result = operation(endpoint, false).await;
         match result {
             Ok(result) => {
                 let mut state = self.state.lock().await;
@@ -586,7 +608,7 @@ impl RemoteRouter {
                 let primary = state.membership.primary.addr.clone();
                 let endpoint = self.endpoint(&mut state, &primary).await?;
                 drop(state);
-                operation(endpoint).await
+                operation(endpoint, true).await
             }
             Err(error) => Err(error),
         }
@@ -661,8 +683,11 @@ impl Transport for RemoteRouter {
         params: &[Value],
         options: Option<QueryOptions>,
     ) -> Result<serde_json::Value> {
-        self.query_operation(sql, options.as_ref(), |endpoint| async move {
-            endpoint.query_json(sql, params, None).await
+        let options = options.as_ref();
+        self.query_operation(sql, options, |endpoint, fallback| async move {
+            endpoint
+                .query_json(sql, params, self.grpc_causal_options(options, fallback))
+                .await
         })
         .await
     }

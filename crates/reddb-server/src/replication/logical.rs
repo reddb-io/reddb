@@ -344,8 +344,19 @@ impl std::error::Error for LogicalApplyError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BookmarkWaitError {
-    Timeout { target_lsn: u64, applied_lsn: u64 },
-    TermMismatch { target_term: u64, applied_term: u64 },
+    Timeout {
+        target_lsn: u64,
+        applied_lsn: u64,
+    },
+    TermMismatch {
+        target_term: u64,
+        applied_term: u64,
+    },
+    BeforeVerifiedReplay {
+        target_lsn: u64,
+        first_lsn: u64,
+        term: u64,
+    },
 }
 
 impl BookmarkWaitError {
@@ -370,6 +381,10 @@ impl std::fmt::Display for BookmarkWaitError {
             } => write!(
                 f,
                 "causal bookmark term mismatch: target={target_term} applied={applied_term}"
+            ),
+            Self::BeforeVerifiedReplay { target_lsn, first_lsn, term } => write!(
+                f,
+                "causal bookmark LSN {target_lsn} precedes verified WAL replay starting at {first_lsn} in term {term}"
             ),
         }
     }

@@ -167,6 +167,7 @@ The response returns the total inserted count and the ID of the first inserted e
 | RPC | Request | Description |
 |:----|:--------|:------------|
 | `Query` | `QueryRequest` | Execute SQL/universal query |
+| `QueryCausal` | `CausalQueryRequest` | Verify a commit bookmark and execute a fresh SQL read in one call |
 | `ExplainQuery` | `QueryRequest` | Get execution plan |
 | `Scan` | `ScanRequest` | Paginate through a collection |
 | `Search` | `JsonPayloadRequest` | Unified search (`mode=auto|index|multimodal|hybrid`) |
@@ -176,6 +177,19 @@ The response returns the total inserted count and the ID of the first inserted e
 | `Similar` | `JsonCreateRequest` | Vector similarity search |
 | `IvfSearch` | `JsonCreateRequest` | IVF approximate search |
 | `ContextSearch` | `JsonPayloadRequest` | Context search across all data structures |
+
+`QueryCausal` accepts a SQL `SELECT` or `WITH ... SELECT` together with
+a commit bookmark. It checks the bookmark before acquiring the statement
+snapshot. `wait_timeout_ms` bounds the WAL wait, with a server maximum of
+30 seconds and an immediate check at zero. `DEADLINE_EXCEEDED` means the
+replica failed to catch up in time. `FAILED_PRECONDITION` covers bookmarks
+outside the verified WAL history and reads with a pinned snapshot.
+Older gRPC servers return `UNIMPLEMENTED`. The Rust SDK keeps the bookmark
+on fallback requests.
+
+The reply reports `bookmark_wait_us` and `execution_us` as separate
+server-side durations. The execution interval includes statement
+execution and result materialization and ends before response encoding.
 
 ### Graph Analytics
 
