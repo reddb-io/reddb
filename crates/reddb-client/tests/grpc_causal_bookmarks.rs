@@ -54,6 +54,12 @@ async fn gate_wal(primary: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
                 let Ok(primary) = tokio::net::TcpStream::connect(primary).await else {
                     return;
                 };
+                primary
+                    .set_nodelay(true)
+                    .expect("disable Nagle on primary WAL socket");
+                replica
+                    .set_nodelay(true)
+                    .expect("disable Nagle on replica WAL socket");
                 let (mut from_replica, mut to_replica) = replica.into_split();
                 let (mut from_primary, mut to_primary) = primary.into_split();
                 let uplink = tokio::io::copy(&mut from_replica, &mut to_primary);
@@ -135,15 +141,20 @@ impl ReplicaFixture {
 
         let primary_address = serve_grpc(primary.clone(), primary_listener);
         let replica_address = serve_grpc(replica.clone(), listen());
-        let redwire_listener = listen();
+        let redwire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind native RedWire listener");
         let redwire_port = redwire_listener
             .local_addr()
             .expect("bound RedWire listener")
             .port();
-        std::thread::spawn(move || {
-            reddb_server::server::RedDBServer::new(replica)
-                .serve_one_on(redwire_listener)
-                .expect("serve test RedWire");
+        tokio::spawn(async move {
+            reddb_server::wire::start_redwire_listener_on(
+                redwire_listener,
+                std::sync::Arc::new(replica),
+            )
+            .await
+            .expect("serve native RedWire");
         });
 
         let mut raw = RedDBClient::connect(&replica_address.to_string(), None)
