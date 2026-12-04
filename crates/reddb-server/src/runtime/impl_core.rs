@@ -758,6 +758,10 @@ impl RedDBRuntime {
 
         let statement = query_expr_name(&expr);
         let result_cache_scopes = query_expr_result_cache_scopes(&expr);
+        let result_cache_range = frame
+            .can_read_result_cache()
+            .then(|| self.result_cache_range(&expr))
+            .flatten();
         let control_event_specs = query_control_event_specs(&expr);
         let query_audit_plan = query_audit_plan(&expr);
 
@@ -2471,7 +2475,12 @@ impl RedDBRuntime {
         // zero while the clone cost (100 records × ~16 fields each) is high.
         // Aggregations (1 row) and point lookups (1 row) still benefit.
         if let Ok(ref result) = query_result {
-            frame.write_result_cache(self, result, result_cache_scopes);
+            frame.write_result_cache_for_query(
+                self,
+                result,
+                result_cache_scopes,
+                result_cache_range,
+            );
         }
 
         query_result

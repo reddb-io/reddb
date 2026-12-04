@@ -488,6 +488,7 @@ mod impl_vault_import;
 mod key_index;
 mod keyed_write;
 mod result_cache_epoch;
+pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;
 mod wal_archive_tap;
 pub(crate) use row_publication::{RowPublication, VersionedRowPublication};

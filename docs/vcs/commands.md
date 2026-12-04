@@ -95,6 +95,26 @@ Move the branch ref + workset base to `target`.
   untouched.
 - `--hard`: returns `not yet implemented` — Phase 6.2 work.
 
+### `red vcs impact <base> <head> <select> --path <file>`
+
+Compare one SELECT between two committed revisions. Branches, tags and commit
+hashes use the same resolution as time-travel queries. The command opens the
+database read-only and prints rows removed from or added to the result. Use
+`--json` for structured output with commit hashes, row counts and affected
+rows. A changed aggregate appears as a removed row and an added row.
+
+```bash
+red vcs impact main proposed "SELECT id FROM orders WHERE blocked = true ORDER BY id" --path orders.rdb
+```
+
+Use one versioned table and deterministic expressions. Any explicit LIMIT
+requires ORDER BY and is capped at 1,000 rows. Use a unique order for stable
+limited results. Results larger than 1,000 rows require a bounded query.
+Repeated rows are compared by multiplicity. The comparison is between the two
+selected snapshots. To review the outcome of a merge between diverged
+branches, point the second revision at a commit that contains the proposed
+merge.
+
 ### `red vcs log [--branch <ref>] [--limit N]`
 
 Walk commit history in reverse topological order from `--branch`

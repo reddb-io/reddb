@@ -938,6 +938,7 @@ struct RuntimeResultCacheEntry {
     result: RuntimeQueryResult,
     cached_at: std::time::Instant,
     scopes: HashSet<String>,
+    range: Option<crate::storage::unified::store::ResultCacheRange>,
     data_epoch: u64,
 }
 
