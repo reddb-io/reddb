@@ -816,7 +816,7 @@ impl LogicalChangeApplier {
                 && previous.is_empty()
                 && store.get_collection(&record.collection).is_some()
         });
-        let discard_prepared_insert = || {
+        let discard_prepared_insert = || -> RedDBResult<()> {
             store
                 .apply_replayed_action(
                     &StoreWalAction::DeleteEntityRecord {
@@ -825,7 +825,15 @@ impl LogicalChangeApplier {
                     },
                     true,
                 )
-                .map_err(|error| RedDBError::Internal(error.to_string()))
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            // A tombstone survives in its segment. Retrying this WAL record
+            // must restore the same physical ID in a successor segment.
+            store
+                .get_collection(&record.collection)
+                .expect("prepared insert has an existing collection")
+                .force_seal()
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            Ok(())
         };
         let mut capture = (!UnifiedStore::deferred_store_wal_capture_active())
             .then(|| crate::storage::unified::store::StoreWalCaptureGuard::begin(None));
