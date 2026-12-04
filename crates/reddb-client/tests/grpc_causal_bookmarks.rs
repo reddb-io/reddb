@@ -187,7 +187,12 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
     let listener = listen();
     let address = listener.local_addr().expect("replica address");
     let server = RedDBGrpcServer::new(replica.clone());
-    let server = tokio::spawn(async move { server.serve_on(listener).await });
+    let server = tokio::spawn(async move {
+        server
+            .serve_on(listener)
+            .await
+            .expect("serve recovered replica");
+    });
     let client = Reddb::connect(&format!("grpc://{address}"))
         .await
         .expect("connect SDK to recovered replica");
