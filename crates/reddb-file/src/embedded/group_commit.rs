@@ -22,7 +22,6 @@ struct PendingAppend {
     completion: Completion,
     options: EmbeddedGroupCommitOptions,
     deadline: Instant,
-    queued_during_flush: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +29,8 @@ struct GroupState {
     pending: VecDeque<PendingAppend>,
     pending_bytes: u64,
     flushing: bool,
+    // Observed concurrent writers and when that observation expires.
+    recent_writers: Option<(usize, Instant)>,
     failure: Option<RdbFileError>,
 }
 
@@ -85,6 +86,7 @@ struct FlushBatch<'a> {
     group: &'a GroupCommit,
     requests: Vec<PendingAppend>,
     completed: bool,
+    started: Instant,
 }
 
 impl FlushBatch<'_> {
@@ -107,6 +109,16 @@ impl FlushBatch<'_> {
                 Err(error) => Err(copy_error(error)),
             });
         }
+        // Writers already queued behind this publication overlap its members.
+        // Keep the estimate for one publication time so an idle session forgets it.
+        let writers = self.requests.len().saturating_add(state.pending.len());
+        let now = Instant::now();
+        state.recent_writers = if result.is_ok() && writers > 1 {
+            now.checked_add(now - self.started)
+                .map(|until| (writers, until))
+        } else {
+            None
+        };
         state.flushing = false;
         self.completed = true;
         self.group.changed.notify_all();
@@ -168,14 +180,12 @@ impl GroupCommit {
         state.pending_bytes = state.pending_bytes.checked_add(bytes).ok_or_else(|| {
             RdbFileError::InvalidOperation("embedded group commit byte count overflow".into())
         })?;
-        let queued_during_flush = state.flushing;
         state.pending.push_back(PendingAppend {
             payloads: payloads.to_vec(),
             bytes,
             completion: Arc::clone(&completion),
             options,
             deadline,
-            queued_during_flush,
         });
         self.changed.notify_all();
         Ok(completion)
@@ -216,18 +226,23 @@ impl GroupCommit {
                 .front()
                 .expect("unfinished caller must be queued");
             let options = first.options;
-            let deadline = first.deadline;
-            let has_peers = first.queued_during_flush || state.pending.len() > 1;
+            let started = Instant::now();
+            let target = state
+                .recent_writers
+                .filter(|(_, until)| started <= *until && !first.payloads.is_empty())
+                .map_or(1, |(writers, _)| writers.min(options.max_statements.max(1)));
+            // Time spent waiting for the previous publication cannot gather its
+            // members again: they can submit their next write only after it returns.
+            let deadline = started
+                .checked_add(options.window)
+                .unwrap_or(first.deadline);
             let mut batch = FlushBatch {
                 group: self,
                 requests: Vec::new(),
                 completed: false,
+                started,
             };
-            // Pay the window only after observing another request in the queue
-            // or an overlapping flush. Later arrivals can queue during this write.
-            while has_peers
-                && state.pending.len() < options.max_statements.max(1)
-                && state.pending_bytes < options.max_wal_bytes.max(1)
+            while state.pending.len() < target && state.pending_bytes < options.max_wal_bytes.max(1)
             {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
