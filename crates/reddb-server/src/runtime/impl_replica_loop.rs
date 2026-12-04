@@ -2,6 +2,13 @@ use super::*;
 use crate::replication::cdc::ChangeRecord;
 use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
 
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+pub(super) struct ReplicaReplayWatermark {
+    pub term: u64,
+    pub first_lsn: u64,
+    pub last_lsn: u64,
+}
+
 const REPLICA_LOOP_CRASH_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_AT";
 const REPLICA_LOOP_CRASH_LSN_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_LSN";
 const REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK: &str = "after_cursor_before_ack";
@@ -392,7 +399,7 @@ mod tests {
                 "last_applied_lsn": 77,
             }),
         );
-        runtime.mark_replica_rejoin_rewind_confirmed(3, 42);
+        runtime.mark_replica_rejoin_rewind_confirmed(3, 42).unwrap();
 
         assert_eq!(
             runtime.replica_rejoin_startup(77),
@@ -432,11 +439,44 @@ mod tests {
 }
 
 impl RedDBRuntime {
-    fn persist_replica_lsn(&self, lsn: u64) -> RedDBResult<()> {
+    pub(super) fn replica_replay_watermark(&self) -> RedDBResult<Option<ReplicaReplayWatermark>> {
+        let saved = self
+            .inner
+            .db
+            .store()
+            .try_get_config("replication.replayed_wal")?;
+        let Some(Value::Text(saved)) = saved else {
+            return Ok(None);
+        };
+        if saved.is_empty() {
+            return Ok(None);
+        }
+        let applied: ReplicaReplayWatermark = ::serde_json::from_str(&saved).map_err(|err| {
+            crate::RedDBError::Internal(format!("invalid replica replay watermark: {err}"))
+        })?;
+        // A crash between config writes can leave the cursor and watermark
+        // at different points. Only use a watermark at the durable cursor.
+        Ok(
+            (applied.last_lsn == self.config_u64("replication.last_applied_lsn", 0))
+                .then_some(applied),
+        )
+    }
+
+    fn persist_replica_lsn(
+        &self,
+        lsn: u64,
+        applied: Option<ReplicaReplayWatermark>,
+    ) -> RedDBResult<()> {
+        let replayed_wal = match applied {
+            Some(applied) => ::serde_json::to_string(&applied)
+                .map_err(|err| crate::RedDBError::Internal(err.to_string()))?,
+            None => String::new(),
+        };
         self.inner.db.store().try_set_config_tree(
             "replication",
             &crate::json!({
-                "last_applied_lsn": lsn
+                "last_applied_lsn": lsn,
+                "replayed_wal": replayed_wal,
             }),
         )?;
         Ok(())
@@ -530,15 +570,17 @@ impl RedDBRuntime {
         &self,
         target_timeline: u64,
         rewind_to_lsn: u64,
-    ) {
-        self.inner.db.store().set_config_tree(
+    ) -> RedDBResult<()> {
+        self.inner.db.store().try_set_config_tree(
             "replication",
             &crate::json!({
                 "rejoin_rewind_confirmed_timeline": target_timeline,
                 "rejoin_rewind_confirmed_lsn": rewind_to_lsn,
                 "last_applied_lsn": rewind_to_lsn,
+                "replayed_wal": "",
             }),
-        );
+        )?;
+        Ok(())
     }
 
     fn replica_rejoin_startup(&self, since_lsn: u64) -> ReplicaRejoinStartup {
@@ -731,8 +773,18 @@ impl RedDBRuntime {
             // monotonicity across pulls. Seed with the persisted
             // `last_applied_lsn` so reboots don't lose the chain
             // pointer.
-            let applier = LogicalChangeApplier::with_metrics(
+            let mut replayed_wal = match self.replica_replay_watermark() {
+                Ok(applied) => applied.filter(|applied| applied.last_lsn == since_lsn),
+                Err(err) => {
+                    self.persist_replication_health("cursor_error", &err.to_string(), None, None);
+                    return;
+                }
+            };
+            let applier = LogicalChangeApplier::with_watermark(
                 since_lsn,
+                replayed_wal.map_or(crate::replication::DEFAULT_REPLICATION_TERM, |applied| {
+                    applied.term
+                }),
                 self.inner.replica_apply_metrics.clone(),
             );
             // Register the replica and publish a healthy link state before
@@ -982,6 +1034,15 @@ impl RedDBRuntime {
                                 ) {
                                     Ok(crate::replication::logical::ApplyOutcome::Applied) => {
                                         self.invalidate_result_cache_for_table(&change.collection);
+                                        // A newly observed term proves only the WAL we replayed.
+                                        let first_lsn = replayed_wal
+                                            .filter(|applied| applied.term == change.term)
+                                            .map_or(change.lsn, |applied| applied.first_lsn);
+                                        replayed_wal = Some(ReplicaReplayWatermark {
+                                            term: change.term,
+                                            first_lsn,
+                                            last_lsn: change.lsn,
+                                        });
                                     }
                                     Ok(
                                         crate::replication::logical::ApplyOutcome::Idempotent
@@ -1076,8 +1137,10 @@ impl RedDBRuntime {
                                         oldest_available_lsn,
                                     );
                                 }
-                                if !ack_failed {
-                                    if let Err(err) = self.persist_replica_lsn(applied_lsn) {
+                                if !ack_failed && applied_lsn > since_lsn {
+                                    let replayed = replayed_wal
+                                        .filter(|applied| applied.last_lsn == applied_lsn);
+                                    if let Err(err) = self.persist_replica_lsn(applied_lsn, replayed) {
                                         ack_failed = true;
                                         self.persist_replication_health(
                                             "cursor_error",

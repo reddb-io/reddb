@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use reddb_server::auth::policies::Policy;
 use reddb_server::auth::store::PrincipalRef;
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
-use reddb_server::replication::ReplicationConfig;
+use reddb_server::replication::{CausalBookmark, ReplicationConfig, DEFAULT_REPLICATION_TERM};
 use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -290,14 +290,40 @@ async fn join_child(child: tokio::task::JoinHandle<ExitStatus>, phase: &str, exp
     );
 }
 
-fn assert_persisted_replica(path: &Path, phase: u8, target_lsn: u64, minimum_segments: usize) {
-    let replica = RedDBRuntime::with_options(RedDBOptions::persistent(path))
-        .expect("reopen persisted replica without follower thread");
+fn assert_persisted_replica(
+    path: &Path,
+    phase: u8,
+    first_replayed_lsn: u64,
+    target_lsn: u64,
+    minimum_segments: usize,
+) {
+    let replica = RedDBRuntime::with_options(
+        RedDBOptions::persistent(path)
+            .with_replication(ReplicationConfig::replica("127.0.0.1:1".to_string()))
+            .with_replica_loop_enabled(false),
+    )
+    .expect("reopen persisted replica without follower thread");
     assert!(phase_visible(&replica, phase), "phase {phase} rows persist");
     assert_eq!(
         config_u64(&replica, "replication.last_applied_lsn"),
         Some(target_lsn),
         "phase {phase} cursor must persist across process restart"
+    );
+    for lsn in [first_replayed_lsn, target_lsn] {
+        replica
+            .wait_for_bookmark(
+                &CausalBookmark::new(DEFAULT_REPLICATION_TERM, lsn),
+                Duration::ZERO,
+            )
+            .expect("crash recovery preserves the verified WAL range");
+    }
+    let from_basebackup = CausalBookmark::new(DEFAULT_REPLICATION_TERM, first_replayed_lsn - 1);
+    let error = replica
+        .wait_for_bookmark(&from_basebackup, Duration::ZERO)
+        .expect_err("the snapshot cursor has no verified WAL term");
+    assert!(
+        error.to_string().contains("precedes verified WAL"),
+        "{error}"
     );
     let manifest = replica
         .replica_relay_manifest(REPLICA_ID)
@@ -401,7 +427,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         replica_ack_lsn(&primary) < phase1_target,
         "crash point must stop the process after cursor persistence and before ACK"
     );
-    assert_persisted_replica(&replica_path, 1, phase1_target, 3);
+    assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target, 3);
 
     let recovery_child = spawn_replica_child(
         child_context.clone(),
@@ -415,7 +441,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     wait_for_ack(&primary, phase1_target).await;
     release_child(&directory.path().join("phase1-recovery.release"));
     join_child(recovery_child, "1 recovery", 0).await;
-    assert_persisted_replica(&replica_path, 1, phase1_target, 3);
+    assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target, 3);
 
     primary
         .execute_query("UPDATE cycle_items SET value = 100 WHERE id = 'phase1-0'")
@@ -450,7 +476,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     wait_for_ack(&primary, phase2_target).await;
     release_child(&directory.path().join("phase2.release"));
     join_child(phase2_child, "2 restart", 0).await;
-    assert_persisted_replica(&replica_path, 2, phase2_target, 6);
+    assert_persisted_replica(&replica_path, 2, phase1_baseline + 1, phase2_target, 6);
 
     server_task.abort();
     let _ = server_task.await;

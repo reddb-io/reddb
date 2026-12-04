@@ -190,14 +190,15 @@ impl RedDBRuntime {
         loaded
             .normalize_red_config_keys()
             .map_err(RedDBError::from)?;
-        loaded.set_config_tree(
+        loaded.try_set_config_tree(
             "replication",
             &crate::json!({
                 "last_applied_lsn": manifest.checkpoint_lsn,
+                "replayed_wal": "",
                 "state": "healthy",
                 "last_error": "",
             }),
-        );
+        )?;
         if let Some(replica_id) = replica_id {
             loaded.set_config_tree(
                 "replication",
@@ -576,7 +577,11 @@ impl RedDBRuntime {
             ),
             reddb_file::RejoinDecision::Reclone => ("reclone_required", 0, 0, 0),
         };
-        self.inner.db.store().set_config_tree(
+        let store = self.inner.db.store();
+        if decision != reddb_file::RejoinDecision::AlreadyCurrent {
+            store.try_set_config_tree("replication", &crate::json!({ "replayed_wal": "" }))?;
+        }
+        store.try_set_config_tree(
             "replication",
             &crate::json!({
                 "state": state,
@@ -589,7 +594,7 @@ impl RedDBRuntime {
                 "rejoin_rewind_confirmed_timeline": 0,
                 "rejoin_rewind_confirmed_lsn": 0,
             }),
-        );
+        )?;
 
         Ok(Some(decision))
     }
