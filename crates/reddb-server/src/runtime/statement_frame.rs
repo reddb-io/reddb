@@ -417,13 +417,47 @@ impl<'a> StatementIdentity<'a> {
     }
 }
 
+// Activating the durable result cache can write WAL and validate the embedded
+// artifact. A plain count that already has a resident projection can answer
+// without that I/O. The ordinary statement frame still supplies auth and MVCC.
+fn cold_cache_count(runtime: &RedDBRuntime, sql: &str) -> bool {
+    let store = runtime.db().store();
+    if store.config().embedded_wal_path.is_none()
+        || store.result_cache_format_fenced()
+        || !sql
+            .as_bytes()
+            .windows(5)
+            .any(|w| w.eq_ignore_ascii_case(b"count"))
+    {
+        return false;
+    }
+    let Ok(parsed) = reddb_rql::parser::parse(sql) else {
+        return false;
+    };
+    let QueryExpr::Table(table) = parsed.query else {
+        return false;
+    };
+    parsed.with_clause.is_none()
+        && super::query_exec::is_scalar_count_query(&table)
+        && table.where_expr.is_none()
+        && table.filter.is_none()
+        && table.having_expr.is_none()
+        && table.having.is_none()
+        && table.as_of.is_none()
+        && table.expand.is_none()
+        && table.order_by.is_empty()
+        && current_tenant().is_none()
+        && !runtime.is_rls_enabled(&table.table)
+        && store.try_resident_row_count(&table.table, None).is_some()
+}
+
 impl StatementExecutionFrame {
     pub(super) fn build(
         runtime: &RedDBRuntime,
         identity_source: StatementIdentity<'_>,
     ) -> RedDBResult<Self> {
         let query = identity_source.text();
-        let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query) if statement_uses_result_cache(query));
+        let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query) if statement_uses_result_cache(query) && !cold_cache_count(runtime, query));
         let (cache_data_epoch, cache_revision) = match identity_source {
             StatementIdentity::Text(_) if uses_result_cache => runtime.result_cache_snapshot(),
             StatementIdentity::Text(_)
@@ -742,7 +776,17 @@ impl StatementExecutionFrame {
         let (cache_key, prescan_binds) = if bypass_plan_cache {
             (String::new(), Vec::new())
         } else {
-            crate::storage::query::planner::cache_key::normalize_and_extract(query)
+            let (shape, binds) =
+                crate::storage::query::planner::cache_key::normalize_and_extract(query);
+            // A comparison can fold unary minus into its literal, while an
+            // arithmetic expression can retain the operator in its AST. The
+            // lexical binds contain only the magnitude. Cache the parsed SQL
+            // by exact text when an operator minus survives normalization.
+            if shape.contains('-') {
+                (query.to_owned(), Vec::new())
+            } else {
+                (shape, binds)
+            }
         };
 
         let expr = if bypass_plan_cache {
@@ -798,7 +842,9 @@ impl StatementExecutionFrame {
                 // Cache miss — parse, parameterize, store.
                 let parsed =
                     parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
-                let (cached_expr, parameter_count) = if let Some(prepared) =
+                let (cached_expr, parameter_count) = if prescan_binds.is_empty() {
+                    (parsed.clone(), 0)
+                } else if let Some(prepared) =
                     crate::storage::query::planner::shape::parameterize_query_expr(&parsed)
                 {
                     (prepared.shape, prepared.parameter_count)

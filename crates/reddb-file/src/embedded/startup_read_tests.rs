@@ -57,3 +57,24 @@ fn opening_embedded_snapshot_reads_its_bytes_once() {
         snapshot.len()
     );
 }
+
+#[test]
+fn unchanged_checkpoint_validates_the_published_image_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot.rdb");
+    let mut snapshot = vec![42; 8 * 1024 * 1024];
+    snapshot[..4].copy_from_slice(b"RDST");
+    let before = EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot).unwrap();
+    let mut file = CountingFile {
+        file: std::fs::File::open(&path).unwrap(),
+        bytes_read: 0,
+    };
+    let after = checkpoint_file(&mut file, &path, &snapshot, 0).unwrap();
+    assert_eq!(after.selected_superblock, before.selected_superblock);
+    assert!(
+        file.bytes_read <= snapshot.len() as u64 + 128 * 1024,
+        "read {} bytes for a {}-byte checkpoint",
+        file.bytes_read,
+        snapshot.len()
+    );
+}

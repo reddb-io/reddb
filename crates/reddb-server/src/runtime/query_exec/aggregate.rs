@@ -116,63 +116,6 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
     }
 }
 
-struct QueryTempDir {
-    path: std::path::PathBuf,
-}
-
-impl QueryTempDir {
-    fn new(prefix: &str) -> std::io::Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-
-        let now_nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let unique = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}{}-{now_nanos}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for QueryTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-#[cfg(test)]
-mod query_temp_dir_tests {
-    use super::QueryTempDir;
-
-    #[test]
-    fn query_temp_dir_new_creates_directory() {
-        let dir = QueryTempDir::new("reddb-agg-test-").expect("temp dir should be created");
-
-        assert!(dir.path().is_dir());
-    }
-
-    #[test]
-    fn query_temp_dir_drop_removes_directory() {
-        let path = {
-            let dir = QueryTempDir::new("reddb-agg-test-").expect("temp dir should be created");
-            let path = dir.path().to_path_buf();
-            assert!(path.is_dir());
-            path
-        };
-
-        assert!(!path.exists());
-    }
-}
-
 /// The rows an index names for an aggregate's filter, and what proves after
 /// the read that no change of the table ran beside it.
 struct IndexedAggregateRows<'a> {
@@ -401,6 +344,9 @@ fn aggregate_rows(
     validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
     let mut sensitivity_source = UnifiedRecord::new();
     let contract = db.collection_contract(&query.table);
+    let declared_table = contract
+        .as_ref()
+        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Table);
     let declared_schema = contract
         .as_ref()
         .is_some_and(|contract| !contract.declared_columns.is_empty());
@@ -529,9 +475,14 @@ fn aggregate_rows(
     // See `runtime/query_exec/filter_compiled.rs` for the algorithm
     // and `runtime/query_exec/table.rs` for the canonical scan-path
     // wire-up.
-    let compiled_filter = effective_filter
-        .as_ref()
-        .map(|f| super::filter_compiled::CompiledEntityFilter::compile(f, table_name, table_alias));
+    let compiled_filter = effective_filter.as_ref().map(|filter| {
+        use super::filter_compiled::CompiledEntityFilter;
+        if let Some(schema) = declared_table.then(|| manager.column_schema()).flatten() {
+            CompiledEntityFilter::compile_with_schema(filter, table_name, table_alias, &schema)
+        } else {
+            CompiledEntityFilter::compile(filter, table_name, table_alias)
+        }
+    });
 
     // ── GROUP BY fast path ───────────────────────────────────────────────
     // Pre-classify each GROUP BY expression once. When all expressions are
@@ -639,43 +590,66 @@ fn aggregate_rows(
     // on the full scan path. Reuse the ordinary result assembly for aliases,
     // empty input, materialization admission and OFFSET/LIMIT semantics.
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let scalar_count = !has_group_by
+        && !effective_projections.is_empty()
+        && effective_projections
+            .iter()
+            .chain(&runtime_plan.hidden_aggregates)
+            .all(|projection| {
+                matches!(projection, Projection::Function(name, args)
+                if base_function_name(name) == "COUNT" && projection_is_count_star(args))
+            });
+    // An empty scan admits zero groups; the result builder emits its scalar zero row.
+    let finish_count = |count: Option<u64>, sensitivity_source: Option<&UnifiedRecord>| {
+        use reddb_engine::query::runtime::aggregate_results::{
+            finish_aggregate_results_with_host, AggregateGroupRef, AggregateResultContext,
+        };
+        let mut state = SlottedAggState::new(&agg_plan);
+        state.count = count.unwrap_or(0);
+        finish_aggregate_results_with_host(
+            &NativeAggregateResultHost { db, exists },
+            AggregateResultContext {
+                query,
+                visible_projections: &effective_projections,
+                runtime_plan: &runtime_plan,
+                slots: &agg_plan,
+                sensitivity_source,
+            },
+            count
+                .map(|_| AggregateGroupRef {
+                    group_values: &[],
+                    state: &state,
+                })
+                .into_iter(),
+        )
+        .map(Some)
+    };
+
     let count_projection_has_no_ttl = db.store().get_collection(table_name).is_none_or(|manager| {
         manager.metadata_expiry_projection_ready() && manager.scheduled_metadata_expiry_count() == 0
     });
     if count_projection_has_no_ttl
         && effective_filter.is_none()
-        && !has_group_by
+        && scalar_count
         && effective_table_having_filter(query).is_none()
         && query.order_by.is_empty()
         && query.expand.is_none()
         && !crate::runtime::function_budget::active()
-        && !effective_projections.is_empty()
-        && effective_projections.iter().all(|projection| {
-            matches!(projection, Projection::Function(name, args)
-                if base_function_name(name) == "COUNT" && projection_is_count_star(args))
-        })
     {
+        if declared_table && !sensitive_query && indexed.is_none() {
+            if let Some(scan) = db
+                .store()
+                .try_resident_row_count(table_name, snapshot.as_ref())
+            {
+                reddb_engine::storage::scan_metrics::record_count(scan);
+                return finish_count((scan.matched != 0).then_some(scan.matched), None);
+            }
+        }
         if let Some(count) = db
             .store()
             .try_count_from_index(table_name, snapshot.as_ref())?
         {
-            let mut state = SlottedAggState::new(&agg_plan);
-            state.count = count;
-            return reddb_engine::query::runtime::aggregate_results::finish_aggregate_results_with_host(
-                &NativeAggregateResultHost { db, exists },
-                reddb_engine::query::runtime::aggregate_results::AggregateResultContext {
-                    query,
-                    visible_projections: &effective_projections,
-                    runtime_plan: &runtime_plan,
-                    slots: &agg_plan,
-                    sensitivity_source: None,
-                },
-                std::iter::once(reddb_engine::query::runtime::aggregate_results::AggregateGroupRef {
-                    group_values: &[],
-                    state: &state,
-                }),
-            )
-            .map(Some);
+            return finish_count(Some(count), None);
         }
     }
 
@@ -694,18 +668,61 @@ fn aggregate_rows(
         std::collections::HashMap::new();
 
     // SpilledHashAgg receives flushed batches and performs the final merge.
-    let spill_dir = QueryTempDir::new("reddb-agg-")
-        .map_err(|e| RedDBError::Query(format!("agg spill dir: {e}")))?;
     let mut spill_agg = crate::storage::query::executors::agg_spill::SpilledHashAgg::<
         AggregateGroupKey,
         AggregateGroup,
-    >::new(spill_dir.path(), WORK_MEM_BYTES, ESTIMATED_ENTRY_BYTES);
+    >::temporary(WORK_MEM_BYTES, ESTIMATED_ENTRY_BYTES);
     let mut spill_err: Option<String> = None;
 
-    let consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
-        if !db.entity_visible_at_read(table_name, entity) {
-            return Ok(true);
+    // SSI records every visible row read and CALL charges for visited rows.
+    // Keep their scan order even when an integer comparison could reject early.
+    let integer_equality = if indexed.is_none()
+        && declared_table
+        && declared_schema
+        && !sensitive_query
+        && !crate::runtime::function_budget::active()
+        && snapshot
+            .as_ref()
+            .is_none_or(|ctx| ctx.serializable_reader.is_none())
+    {
+        compiled_filter
+            .as_ref()
+            .and_then(|f| f.physical_integer_equality())
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(compare) = integer_equality
+        .as_ref()
+        .filter(|_| scalar_count && count_projection_has_no_ttl)
+    {
+        let snapshot = snapshot.as_ref();
+        if let Some((counts, complete)) = manager.try_parallel_resident_count(|| {
+            let mut compare = compare.clone();
+            move |row| {
+                compare(row).map(|matched| {
+                    matched
+                        && crate::storage::unified::SegmentManager::scan_entity_visible(
+                            snapshot, row,
+                        )
+                })
+            }
+        }) {
+            if reddb_engine::storage::scan_metrics::active() {
+                reddb_engine::storage::scan_metrics::record_count(counts);
+            }
+            if complete {
+                return finish_count((counts.matched != 0).then_some(counts.matched), None);
+            }
         }
+    }
+    // The storage visitor is synchronous. A proof applies only to the row passed to visit.
+    let filter_proven = std::cell::Cell::new(false);
+    let mut observed =
+        (scalar_count && indexed.is_none() && reddb_engine::storage::scan_metrics::active())
+            .then(reddb_engine::storage::scan_metrics::CountScan::default);
+    let mut matched_count = 0u64;
+    let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         // ── Lazy record materialisation ──────────────────────────────────
         // We defer `runtime_table_record_from_entity` until we actually
         // need it (complex filters, GROUP BY exprs or aggregate args that
@@ -740,7 +757,7 @@ fn aggregate_rows(
             }
         }
 
-        if let Some(c) = compiled_filter.as_ref() {
+        if let Some(c) = compiled_filter.as_ref().filter(|_| !filter_proven.get()) {
             let matches = c.try_evaluate(entity)?.try_resolve_with_fallback(|| {
                 let Some(record) = get_or_make_record!() else {
                     return Ok(false);
@@ -762,6 +779,11 @@ fn aggregate_rows(
             if !matches {
                 return Ok(true);
             }
+        }
+
+        if scalar_count {
+            matched_count += 1;
+            return Ok(true);
         }
 
         let group_values = if has_group_by {
@@ -927,16 +949,43 @@ fn aggregate_rows(
 
         Ok(true)
     };
+    let visible = |entity: &crate::storage::UnifiedEntity| {
+        crate::storage::unified::SegmentManager::scan_entity_visible(snapshot.as_ref(), entity)
+    };
     match &indexed {
         None => crate::runtime::function_budget::try_scan_result(
-            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
-            consume,
+            |visit| {
+                if let Some(mut compare) = integer_equality {
+                    let mut check = |entity: &crate::storage::UnifiedEntity| {
+                        let matched = compare(entity);
+                        if matched == Some(false) || !visible(entity) {
+                            return true;
+                        }
+                        filter_proven.set(matched == Some(true));
+                        visit(entity)
+                    };
+                    return manager.try_for_each_entity_observed(
+                        usize::MAX,
+                        observed.as_mut(),
+                        &mut check,
+                    );
+                }
+                manager.try_for_each_entity_observed(usize::MAX, observed.as_mut(), |entity| {
+                    !visible(entity) || visit(entity)
+                })
+            },
+            |entity| {
+                if RedDB::entity_visible_in_collection_at_read(table_name, &manager, entity) {
+                    consume(entity)
+                } else {
+                    Ok(true)
+                }
+            },
         )?,
         Some(rows) => {
-            let mut consume = consume;
             let mut wanted = true;
             // Each candidate is resolved to the version this statement sees,
-            // once per row, as an indexed SELECT reads it. `None` is an index
+            // including the TTL check inside indexed_table_records. `None` is an index
             // entry whose row is gone.
             let complete = super::table::indexed_table_records(
                 db,
@@ -963,6 +1012,17 @@ fn aggregate_rows(
                 return Ok(None);
             }
         }
+    }
+
+    if scalar_count {
+        if let Some(mut counters) = observed.filter(|_| !sensitive_query) {
+            counters.matched = matched_count;
+            reddb_engine::storage::scan_metrics::record_count(counters);
+        }
+        return finish_count(
+            (matched_count != 0).then_some(matched_count),
+            sensitive_query.then_some(&sensitivity_source),
+        );
     }
 
     // Propagate any spill I/O error from the iteration callback
@@ -2573,6 +2633,12 @@ fn build_fast_numeric_agg_output(
     }
 }
 
+pub(crate) fn is_scalar_count_query(query: &TableQuery) -> bool {
+    effective_table_group_by_exprs(query).is_empty()
+        && matches!(effective_table_projections(query).as_slice(),
+        [Projection::Function(name, args)] if base_function_name(name) == "COUNT" && projection_is_count_star(args))
+}
+
 fn projection_is_count_star(args: &[Projection]) -> bool {
     if args.len() != 1 {
         return false;
@@ -3835,6 +3901,21 @@ mod streaming_group_memory_tests {
     }
 
     #[test]
+    fn an_absent_integer_still_charges_the_filtered_count_scan() {
+        let runtime = grouped_runtime();
+        let budget =
+            crate::runtime::function_budget::Scope::enter(256, 10_000).expect("bounded scan work");
+        let sql = "SELECT COUNT(*) AS n FROM grouped_rows WHERE cohort=99999";
+        let error = runtime
+            .execute_query(sql)
+            .expect_err("charge nonmatching rows");
+        assert!(error.to_string().contains("work_max"), "{error}");
+        drop(budget);
+        let result = runtime.execute_query(sql).expect("unbudgeted scan");
+        assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(0)));
+    }
+
+    #[test]
     fn interrupted_group_scan_does_not_return_or_cache_partial_aggregates() {
         let runtime = grouped_runtime();
         let sql = "SELECT cohort, COUNT(*) FROM grouped_rows GROUP BY cohort";
@@ -4060,6 +4141,106 @@ mod indexed_aggregate_tests {
             .execute_query(&format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}"))
             .expect("count");
         integer(&result.result.records[0], "n", "COUNT(*)").unwrap_or(0)
+    }
+
+    #[test]
+    fn a_proven_integer_match_does_not_apply_to_the_next_row() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE ledger (bucket INT)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO ledger (bucket) VALUES (7),(NULL),(7),(9),(NULL)")
+            .expect("rows");
+        assert_eq!(count(&runtime, "bucket=7"), 2);
+        assert_eq!(count(&runtime, "bucket=9"), 1);
+        assert_eq!(count(&runtime, "bucket=8"), 0);
+    }
+
+    #[test]
+    fn scalar_count_preserves_empty_results_aliases_and_other_aggregate_slots() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE ledger (bucket INT, amount INT)")
+            .expect("table");
+        let query = |sql: &str| runtime.execute_query(sql).expect(sql).result.records;
+        let empty = query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7");
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].get("n"), Some(&Value::Integer(0)));
+        runtime
+            .execute_query("INSERT INTO ledger (bucket, amount) VALUES (7,10),(7,NULL),(1,20)")
+            .expect("rows");
+        let same = query("SELECT COUNT(*) AS n, COUNT(*) AS total FROM ledger WHERE bucket=7");
+        for alias in ["n", "total"] {
+            assert_eq!(same[0].get(alias), Some(&Value::Integer(2)));
+        }
+        let mixed =
+            query("SELECT COUNT(*) AS n, COUNT(amount) AS present FROM ledger WHERE bucket=7");
+        assert_eq!(mixed[0].get("n"), Some(&Value::Integer(2)));
+        assert_eq!(mixed[0].get("present"), Some(&Value::Integer(1)));
+        let filtered = query("SELECT COUNT(*) FILTER (WHERE amount=10) AS n FROM ledger");
+        assert_eq!(filtered[0].get("n"), Some(&Value::Integer(1)));
+        let hidden = query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 HAVING SUM(amount)=10");
+        assert_eq!(hidden[0].get("n"), Some(&Value::Integer(2)));
+        assert!(
+            query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=8 HAVING COUNT(*)>0").is_empty()
+        );
+        assert!(
+            query("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 LIMIT 1 OFFSET 1").is_empty()
+        );
+    }
+
+    #[test]
+    fn filtered_count_ignores_expired_and_deleted_matching_rows() {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        for sql in [
+            "CREATE TABLE ledger (entry INT, bucket INT)",
+            "INSERT INTO ledger (entry, bucket) VALUES (1,7),(2,7),(3,9)",
+            "INSERT INTO ledger (entry, bucket, _expires_at) VALUES (4,7,1)",
+            "DELETE FROM ledger WHERE entry=2",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        for (bucket, expected) in [(7, 1), (9, 1), (8, 0)] {
+            let sql = format!("SELECT COUNT(*) AS n FROM ledger WHERE bucket={bucket}");
+            let result = runtime.execute_query(&sql).expect("filtered count");
+            assert_eq!(
+                integer(&result.result.records[0], "n", "COUNT(*)"),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn negative_filter_literals_retain_their_sign_on_one_connection() {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        runtime
+            .execute_query("CREATE TABLE ledger (bucket INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO ledger (bucket) VALUES (-10),(0),(29),(30),(31)")
+            .expect("rows");
+        for (predicate, expected) in [
+            ("bucket < -2", 1),
+            ("bucket < -30", 0),
+            ("bucket < -2", 1),
+            ("bucket < - 30", 0),
+            ("bucket < 30", 3),
+            ("bucket < -0", 1),
+        ] {
+            let result = runtime
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM ledger WHERE {predicate}"
+                ))
+                .expect("count");
+            assert_eq!(
+                integer(&result.result.records[0], "n", "COUNT(*)"),
+                Some(expected),
+                "{predicate}"
+            );
+        }
     }
 
     fn disk_resident(directory: &tempfile::TempDir) -> RedDBRuntime {

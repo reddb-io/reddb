@@ -180,9 +180,12 @@ fn checkpoint_kill_point(point: &str) {
     if *CHECKPOINT_KILL_POINT.lock() == Some(point) {
         eprintln!("checkpoint killed at {point}");
         // SAFETY: sends a signal to this process; touches no memory.
+        #[cfg(unix)]
         unsafe {
             libc::kill(libc::getpid(), libc::SIGKILL);
         }
+        #[cfg(not(unix))]
+        std::process::abort();
     }
 }
 

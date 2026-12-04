@@ -411,6 +411,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// [`Self::read_page`] that never waits: `None` only while a dirty image
     /// another thread's ownership epoch evicted is on its way to the file.
     pub fn try_read_page(&self, page_id: u32) -> Result<Option<Page>, PagerError> {
+        super::scan_metrics::record(|m| m.logical_page_reads += 1);
         self.read_page_now(page_id, true)
     }
 
@@ -448,6 +449,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             return Ok(None);
         }
         if let Some(page) = self.cache.get(page_id) {
+            super::scan_metrics::record(|m| m.page_cache_hits += 1);
             return Ok(Some(page));
         }
         let page = read();
@@ -1005,6 +1007,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
     /// Read a page (cache-aware)
     pub fn read_page(&self, page_id: u32) -> Result<Page, PagerError> {
+        super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
             if let Some(page) = self.read_page_now(page_id, true)? {
                 return Ok(page);
@@ -1029,9 +1032,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         // Check cache first
         if let Some(page) = self.cache.get(page_id) {
+            super::scan_metrics::record(|m| m.page_cache_hits += 1);
             return Ok(Some(page));
         }
         let read = || {
+            super::scan_metrics::record(|m| m.file_page_reads += 1);
             if verify {
                 return self.read_page_raw(page_id);
             }
@@ -1048,6 +1053,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             return self.read_outside_epoch(page_id, read);
         };
         if let Some(page) = self.cache.get(page_id) {
+            super::scan_metrics::record(|m| m.page_cache_hits += 1);
             return Ok(Some(page));
         }
 
@@ -1068,6 +1074,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// Use this when the page content has its own integrity protection
     /// (e.g., AES-GCM authentication tag for encrypted pages).
     pub fn read_page_no_checksum(&self, page_id: u32) -> Result<Page, PagerError> {
+        super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
             if let Some(page) = self.read_page_now(page_id, false)? {
                 return Ok(page);

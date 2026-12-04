@@ -18,6 +18,7 @@ pub mod page_store;
 pub mod paged_file;
 pub mod pager;
 pub mod pager_io;
+pub mod scan_metrics;
 
 // Canonical resident collection storage used by native and browser hosts.
 #[cfg(feature = "full")]
