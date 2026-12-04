@@ -9,20 +9,14 @@ pub(super) struct ReplicaReplayWatermark {
     pub last_lsn: u64,
 }
 
-#[derive(Clone, Copy)]
-struct ReplicaHealthyProgress {
-    primary_lsn: Option<u64>,
-    oldest_available_lsn: Option<u64>,
-}
-
 struct ReplicaHealthWriter {
-    pending: tokio::sync::watch::Sender<Option<ReplicaHealthyProgress>>,
+    pending: tokio::sync::watch::Sender<bool>,
     write_lock: std::sync::Arc<parking_lot::Mutex<()>>,
 }
 
 impl ReplicaHealthWriter {
     fn start(runtime: RedDBRuntime) -> Self {
-        let (pending, mut receiver) = tokio::sync::watch::channel(None::<ReplicaHealthyProgress>);
+        let (pending, mut receiver) = tokio::sync::watch::channel(false);
         let write_lock = std::sync::Arc::new(parking_lot::Mutex::new(()));
         let worker_lock = write_lock.clone();
         tokio::spawn(async move {
@@ -31,14 +25,9 @@ impl ReplicaHealthWriter {
                 let write_lock = worker_lock.clone();
                 receiver = tokio::task::spawn_blocking(move || {
                     let _write = write_lock.lock();
-                    let progress = *receiver.borrow_and_update();
-                    if let Some(progress) = progress {
-                        runtime.persist_replication_health(
-                            "healthy",
-                            "",
-                            progress.primary_lsn,
-                            progress.oldest_available_lsn,
-                        );
+                    let pending = *receiver.borrow_and_update();
+                    if pending {
+                        runtime.persist_replication_health("healthy", "", None, None);
                     }
                     receiver
                 })
@@ -52,20 +41,27 @@ impl ReplicaHealthWriter {
         }
     }
 
-    fn publish(&self, primary_lsn: Option<u64>, oldest_available_lsn: Option<u64>) {
-        // Keep the latest observation while one publication is in flight.
-        self.pending.send_replace(Some(ReplicaHealthyProgress {
-            primary_lsn,
-            oldest_available_lsn,
-        }));
+    fn publish(&self) {
+        // The cursor already carries the frontier. One pending signal suffices.
+        assert!(
+            self.pending.send(true).is_ok(),
+            "invariant: replica health worker must accept updates"
+        );
     }
 
     fn discard_pending(&self) {
         // Only the replay loop submits observations. Discard the queued one and
         // let an in-flight write finish before persisting a different state.
-        self.pending.send_replace(None);
+        self.pending.send_replace(false);
         let _finished = self.write_lock.lock();
     }
+}
+
+fn replica_health_updated_at_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 const REPLICA_LOOP_CRASH_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_AT";
@@ -257,37 +253,44 @@ mod tests {
         let writer = ReplicaHealthWriter::start(runtime.clone());
         {
             let _write = writer.write_lock.lock();
-            writer.publish(Some(11), Some(1));
-            writer.publish(Some(12), Some(2));
+            writer.publish();
+            writer.publish();
+            let cursor = RedDBRuntime::replica_cursor_config(10, None, 12, Some(2))
+                .expect("prepare durable replay progress");
             runtime
                 .inner
                 .db
                 .store()
-                .publish_replica_control(None, &crate::json!({ "last_applied_lsn": 10 }))
+                .publish_replica_control(None, &cursor)
                 .expect("replay cursor can publish while the health worker is blocked");
             assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 10);
             assert_eq!(
                 runtime.config_u64("replication.last_seen_primary_lsn", 0),
-                0
+                12
             );
+            assert_ne!(runtime.config_string("replication.state", ""), "healthy");
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if runtime.config_u64("replication.last_seen_primary_lsn", 0) == 12 {
+                if runtime.config_string("replication.state", "") == "healthy" {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the newest queued frontier is persisted");
+        .expect("the queued healthy state is persisted");
+        assert_eq!(
+            runtime.config_u64("replication.last_seen_primary_lsn", 0),
+            12
+        );
         assert_eq!(runtime.config_u64("replication.last_seen_oldest_lsn", 0), 2);
         assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 10);
 
-        writer.publish(Some(13), Some(3));
+        writer.publish();
         writer.discard_pending();
-        runtime.persist_replication_health("ack_error", "ACK failed", Some(13), Some(3));
-        assert!(writer.pending.borrow().is_none());
+        runtime.persist_replication_health("ack_error", "ACK failed", None, None);
+        assert!(!*writer.pending.borrow());
         assert_eq!(runtime.config_string("replication.state", ""), "ack_error");
     }
 
@@ -559,16 +562,26 @@ impl RedDBRuntime {
     fn replica_cursor_config(
         lsn: u64,
         applied: Option<ReplicaReplayWatermark>,
+        primary_lsn: u64,
+        oldest_available_lsn: Option<u64>,
     ) -> RedDBResult<crate::serde_json::Value> {
         let replayed_wal = match applied {
             Some(applied) => ::serde_json::to_string(&applied)
                 .map_err(|err| crate::RedDBError::Internal(err.to_string()))?,
             None => String::new(),
         };
-        Ok(crate::json!({
+        // Promotion compares the local cursor with the observed head. Publish
+        // both before the ACK even if the health worker has not run yet.
+        let mut cursor = crate::json!({
             "last_applied_lsn": lsn,
             "replayed_wal": replayed_wal,
-        }))
+            "last_seen_primary_lsn": primary_lsn,
+            "updated_at_unix_ms": replica_health_updated_at_unix_ms(),
+        });
+        if let Some(oldest_available_lsn) = oldest_available_lsn {
+            cursor["last_seen_oldest_lsn"] = crate::json!(oldest_available_lsn);
+        }
+        Ok(cursor)
     }
 
     /// Resolve this replica's stable identity (issue #812). The primary keys
@@ -619,13 +632,6 @@ impl RedDBRuntime {
         let catchup_mode = catchup_mode
             .map(reddb_file::ReplicaCatchupMode::as_str)
             .unwrap_or("");
-        // A connection failure carries no new frontier. Preserve the last
-        // observed values so failover can distinguish a never-synced replica
-        // from one that was caught up immediately before the primary vanished.
-        let primary_lsn =
-            primary_lsn.unwrap_or_else(|| self.config_u64("replication.last_seen_primary_lsn", 0));
-        let oldest_available_lsn = oldest_available_lsn
-            .unwrap_or_else(|| self.config_u64("replication.last_seen_oldest_lsn", 0));
         // Issue #1243 — observe every persisted health transition for
         // reconnect telemetry. This is the single chokepoint the replica
         // loop routes all state changes through, so the counter sees each
@@ -634,22 +640,27 @@ impl RedDBRuntime {
         if self.config_string("replication.state", "") == state
             && self.config_string("replication.last_error", "") == last_error
             && self.config_string("replication.catchup_mode", "") == catchup_mode
-            && self.config_u64("replication.last_seen_primary_lsn", 0) == primary_lsn
-            && self.config_u64("replication.last_seen_oldest_lsn", 0) == oldest_available_lsn
+            && primary_lsn
+                .is_none_or(|lsn| self.config_u64("replication.last_seen_primary_lsn", 0) == lsn)
+            && oldest_available_lsn
+                .is_none_or(|lsn| self.config_u64("replication.last_seen_oldest_lsn", 0) == lsn)
         {
             return;
         }
-        let health = crate::json!({
+        let mut health = crate::json!({
             "state": state,
             "last_error": last_error,
             "catchup_mode": catchup_mode,
-            "last_seen_primary_lsn": primary_lsn,
-            "last_seen_oldest_lsn": oldest_available_lsn,
-            "updated_at_unix_ms": SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64
+            "updated_at_unix_ms": replica_health_updated_at_unix_ms(),
         });
+        // Connection failures and the asynchronous worker carry no observation
+        // and must leave the frontier already stored by replay intact.
+        if let Some(primary_lsn) = primary_lsn {
+            health["last_seen_primary_lsn"] = crate::json!(primary_lsn);
+        }
+        if let Some(oldest_available_lsn) = oldest_available_lsn {
+            health["last_seen_oldest_lsn"] = crate::json!(oldest_available_lsn);
+        }
         let store = self.inner.db.store();
         if state == "healthy" {
             if let Err(error) = store.publish_replica_control(None, &health) {
@@ -1234,11 +1245,17 @@ impl RedDBRuntime {
                                 applied_relay_records.push((change.lsn, &record.data));
                             }
                             if let Some(applied_lsn) = batch_applied_lsn {
-                                let cursor = (applied_lsn > since_lsn)
+                                let advanced = applied_lsn > since_lsn;
+                                let cursor = advanced
                                     .then(|| {
                                         let replayed = replayed_wal
                                             .filter(|applied| applied.last_lsn == applied_lsn);
-                                        Self::replica_cursor_config(applied_lsn, replayed)
+                                        Self::replica_cursor_config(
+                                            applied_lsn,
+                                            replayed,
+                                            chunk.current_lsn,
+                                            oldest_available_lsn,
+                                        )
                                     })
                                     .transpose();
                                 let persisted = cursor.and_then(|cursor| {
@@ -1295,7 +1312,11 @@ impl RedDBRuntime {
                                             applied_lsn,
                                         )
                                         .await?;
-                                        health_writer.publish(current_lsn, oldest_available_lsn);
+                                        if advanced {
+                                            health_writer.publish();
+                                        } else {
+                                            persist_health("healthy", "", current_lsn, oldest_available_lsn);
+                                        }
                                         Ok::<(), tonic::Status>(())
                                     };
                                     // One receive slot, whether the response is still in flight
@@ -1322,7 +1343,7 @@ impl RedDBRuntime {
                                 continue;
                             }
                         }
-                        health_writer.publish(current_lsn, oldest_available_lsn);
+                        persist_health("healthy", "", current_lsn, oldest_available_lsn);
                     }
                     Err(_) => {
                         std::thread::sleep(std::time::Duration::from_millis(poll_ms.max(250)));

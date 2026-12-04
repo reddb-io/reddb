@@ -508,7 +508,10 @@ impl UnifiedStore {
         // These keys can be staged together before their durable publication.
         let _progress = matches!(
             key,
-            "replication.last_applied_lsn" | "replication.replayed_wal"
+            "replication.last_applied_lsn"
+                | "replication.replayed_wal"
+                | "replication.last_seen_primary_lsn"
+                | "replication.last_seen_oldest_lsn"
         )
         .then(|| self.vault_publication_lock.lock());
         let Some(manager) = self.get_collection("red.config") else {
