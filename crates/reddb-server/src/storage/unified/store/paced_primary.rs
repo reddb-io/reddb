@@ -5,7 +5,10 @@ use std::collections::HashSet;
 type Source = Arc<dyn CollectionRead + Send + Sync>;
 
 struct Input {
-    base: Option<Source>,
+    /// The base the copy was made from. Holding it keeps a delta of the
+    /// collection from having the base to itself, as a reader would; a copy
+    /// that turns out stale lets go of it (`PreparedPrimary::release_base`).
+    base: parking_lot::Mutex<Option<Source>>,
     overlay: Arc<FrozenOverlay>,
 }
 
@@ -51,7 +54,7 @@ impl Input {
             true
         });
         complete.then(|| Self {
-            base,
+            base: parking_lot::Mutex::new(base),
             overlay: Arc::new(rows),
         })
     }
@@ -64,6 +67,7 @@ pub(crate) struct PreparedPrimary {
     input: Input,
     version: u32,
     limit: usize,
+    released: std::sync::atomic::AtomicBool,
 }
 
 impl PreparedPrimary {
@@ -81,12 +85,20 @@ impl PreparedPrimary {
         let Some(now) = Input::capture(store, manager, excluded, pending, self.limit) else {
             return false;
         };
-        let same_base = match (&self.input.base, &now.base) {
+        let same_base = match (&*self.input.base.lock(), &*now.base.lock()) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-            (None, None) => true,
+            (None, None) => !self.released.load(std::sync::atomic::Ordering::Acquire),
             _ => false,
         };
         same_base && self.input.overlay == now.overlay
+    }
+
+    /// Let go of the base the copy was made from, once the checkpoint knows
+    /// it will not publish the copy.
+    pub(super) fn release_base(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.input.base.lock().take();
     }
 }
 
@@ -175,6 +187,7 @@ impl UnifiedStore {
                     input,
                     version: self.format_version(),
                     limit,
+                    released: std::sync::atomic::AtomicBool::new(false),
                 });
                 break;
             }
@@ -200,7 +213,8 @@ impl UnifiedStore {
             records.push((id.raw().to_be_bytes().to_vec(), value.to_vec()));
             Ok(())
         };
-        if let Some(base) = &prepared.input.base {
+        let base = prepared.input.base.lock().clone();
+        if let Some(base) = &base {
             let view = MergedCollection::new(base.as_ref(), Arc::clone(&prepared.input.overlay));
             let mut cursor = view.cursor()?;
             loop {

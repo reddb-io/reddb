@@ -158,7 +158,6 @@ pub mod ui_deeplink;
 
 pub(crate) mod handlers_query;
 mod handlers_replication;
-mod rest;
 mod handlers_topology;
 mod handlers_vector;
 pub mod header_escape_guard;
@@ -173,6 +172,7 @@ mod patch_support;
 mod request_body;
 mod request_context;
 mod request_identity;
+mod rest;
 pub(crate) mod route_catalog;
 mod routes;
 pub(crate) use routes::discovered_route_catalog;

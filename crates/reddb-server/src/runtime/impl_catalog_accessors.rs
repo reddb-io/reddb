@@ -17,8 +17,14 @@ fn runtime_pool_lock(runtime: &RedDBRuntime) -> std::sync::MutexGuard<'_, PoolSt
 /// How long a checkpoint waits for scans before it holds writers, when the
 /// store sets no limit on how long a read may run. A scan that outlasts the
 /// wait is waited for three more seconds with the writers held, and then its
-/// table is published again.
+/// table is published again. A checkpoint that may defer a table a scan
+/// holds waits at most `DEFERRING_READER_PATIENCE` (see
+/// `checkpoint_deferring_read_collections`).
 const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a checkpoint that may defer waits for scans, before it holds writers,
+/// once the WAL has stayed uncut for long enough: well inside the 30 s an HTTP
+/// handler gets by default.
+const DEFERRING_READER_PATIENCE_DUE: std::time::Duration = std::time::Duration::from_secs(20);
 /// The wait never exceeds this, whatever the read limit is.
 const CHECKPOINT_READER_PATIENCE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -88,7 +94,47 @@ impl RedDBRuntime {
         self.publish_remote_snapshot()
     }
 
+    /// A periodic maintenance checkpoint, as a scheduler asks for one
+    /// (`POST /checkpoint` with `{"defer_read_collections": true}`). Unlike
+    /// `checkpoint`, it may leave a large table a scan is reading where the
+    /// previous checkpoint published it, instead of copying the whole table
+    /// with every writer waiting: the table's changes stay in the WAL, which
+    /// it then does not cut, and a later checkpoint writes them as a delta
+    /// (bounds in `checkpoint_delta`). Returns the collections it deferred.
+    ///
+    /// Only a store nothing copies the data file of right after a checkpoint
+    /// may do that: with a remote backend, a serverless WAL archive or a
+    /// writer lease, the checkpoint is followed by a snapshot of that file,
+    /// and this is the ordinary `checkpoint`: the answer is then `None`.
+    pub fn checkpoint_deferring_read_collections(&self) -> RedDBResult<Option<Vec<String>>> {
+        if !self.reader_deferral_available() {
+            self.checkpoint()?;
+            return Ok(None);
+        }
+        self.checkpoint_local_with(crate::storage::unified::store::ReaderDeferral::Allowed)?;
+        Ok(Some(
+            self.inner.db.store().checkpoint_deferred_collections(),
+        ))
+    }
+
+    /// Whether this store's checkpoints may ever defer a collection a reader
+    /// holds: not when a snapshot of the data file follows them.
+    pub(super) fn reader_deferral_available(&self) -> bool {
+        self.inner.db.remote_backend.is_none()
+            && self.inner.db.remote_backend_atomic.is_none()
+            && self.serverless_wal_archive().is_none()
+            && self.lease_lifecycle().is_none()
+    }
+
     pub(super) fn checkpoint_local(&self) -> RedDBResult<()> {
+        self.checkpoint_local_with(Default::default())
+    }
+
+    /// `deferral`: see `checkpoint_deferring_read_collections`.
+    pub(super) fn checkpoint_local_with(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+    ) -> RedDBResult<()> {
         let started = std::time::Instant::now();
         self.seal_hypertable_chunks_for_checkpoint(
             self.inner.checkpoint_columnar_emission_budget_chunks,
@@ -121,7 +167,7 @@ impl RedDBRuntime {
         if !store.vault_publication_lock.is_owned_by_current_thread() {
             // A read is stopped at the store's limit on its duration: a wait
             // a little longer than that outlasts every scan there is.
-            let patience = self
+            let mut patience = self
                 .resource_limits()
                 .max_query_duration
                 .filter(|limit| !limit.is_zero())
@@ -129,6 +175,17 @@ impl RedDBRuntime {
                     (limit + std::time::Duration::from_secs(2))
                         .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
                 });
+            // A checkpoint that can leave a scanned table for later waits for
+            // a short scan, which costs nothing, and defers a long one, until
+            // the WAL has stayed uncut for long enough.
+            if store.checkpoint_may_defer_without_waiting(deferral) {
+                patience = patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE);
+            } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
+                // Asked for over HTTP, whose handlers are cut at 30 s by
+                // default: past that the request answers 503 and the store
+                // reports itself not ready until the checkpoint ends.
+                patience = patience.min(DEFERRING_READER_PATIENCE_DUE);
+            }
             store.await_readers_of_changed_collections(patience);
         }
         // Statements that would change rows wait outside from here on: one
@@ -143,7 +200,7 @@ impl RedDBRuntime {
         let checkpoint_lsn = self.replication_commit_lsn();
         self.inner
             .db
-            .flush_local_after_runtime_snapshots(prepared.as_ref(), || {
+            .flush_local_after_runtime_snapshots(prepared.as_ref(), deferral, || {
                 // Rows the checkpoint deferred keep their resident index
                 // entries: their postings were not published.
                 let deferred = self.inner.db.store().checkpoint_deferred_rows();

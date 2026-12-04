@@ -185,6 +185,39 @@ impl RedDBServer {
         );
         let _ = writeln!(body, "# TYPE reddb_wal_archive_lag_records gauge");
         let _ = writeln!(body, "reddb_wal_archive_lag_records {}", lag);
+        // Checkpoints that left a large table a scan held unpublished keep
+        // the WAL for it instead of copying the table with writers waiting.
+        let deferrals = self.runtime.db().store().checkpoint_deferral_stats();
+        for (name, kind, help, value) in [
+            (
+                "reddb_checkpoint_reader_deferrals_total",
+                "counter",
+                "Collections a checkpoint left unpublished because a reader held them.",
+                deferrals.deferrals_total,
+            ),
+            (
+                "reddb_checkpoint_forced_publications_total",
+                "counter",
+                "Collections a deferring checkpoint copied whole because the WAL kept for deferrals was at its bound.",
+                deferrals.forced_publications_total,
+            ),
+            (
+                "reddb_checkpoint_deferred_collections",
+                "gauge",
+                "Collections the last checkpoint left unpublished for a reader.",
+                deferrals.deferred_collections,
+            ),
+            (
+                "reddb_checkpoint_deferred_wal_bytes",
+                "gauge",
+                "WAL bytes the last checkpoint kept, instead of cutting, for deferred collections.",
+                deferrals.retained_wal_bytes,
+            ),
+        ] {
+            let _ = writeln!(body, "# HELP {name} {help}");
+            let _ = writeln!(body, "# TYPE {name} {kind}");
+            let _ = writeln!(body, "{name} {value}");
+        }
         if let Some(archive) = self.runtime.serverless_wal_archive() {
             write_serverless_archive_metrics(&mut body, archive);
         }

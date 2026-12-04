@@ -17,6 +17,66 @@ const UNSHARED_BACKING_WAIT: std::time::Duration = std::time::Duration::from_mil
 const UNSHARED_BACKING_WAIT_PER_ROW: std::time::Duration = std::time::Duration::from_micros(25);
 const UNSHARED_BACKING_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// A collection's base locked for writing by a host that will install a new
+/// base under it; see `SegmentManager::reserve_backing`.
+pub struct BackingReservation<'a> {
+    guard: parking_lot::RwLockWriteGuard<'a, Option<BackingRead>>,
+    manager: &'a SegmentManager,
+}
+
+impl BackingReservation<'_> {
+    /// `SegmentManager::backing_root_page`, read under the reservation: the
+    /// manager's own accessor would wait for it.
+    pub fn root_page(&self) -> Option<u32> {
+        self.guard.as_ref().map(|base| base.root_page)
+    }
+
+    /// `SegmentManager::backing_count_at_root`, read under the reservation.
+    pub fn count_at_root(&self, root_page: u32) -> Option<u64> {
+        self.guard
+            .as_ref()
+            .filter(|base| base.root_page == root_page)
+            .map(|base| base.total_entities)
+    }
+}
+
+/// Why a delta could not have a collection's base to itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackingRefusal {
+    /// A reader holds the base's lock: a scan in progress.
+    ReaderHoldsLock,
+    /// A reader holds the base's source: a cursor that outlives its scan.
+    ReaderHoldsSource,
+    /// A reader held the base and had left by the time this was asked.
+    ReaderLeft,
+    NoBacking,
+    OtherRoot,
+    TooManyRemovals,
+    UnloggedRemovals,
+}
+
+impl BackingRefusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::ReaderHoldsLock => "a reader holds the backing lock",
+            Self::ReaderHoldsSource => "a reader holds the backing source",
+            Self::ReaderLeft => "a reader held the backing and has left",
+            Self::NoBacking => "the collection has no backing",
+            Self::OtherRoot => "the backing was published from another root",
+            Self::TooManyRemovals => "more rows were removed than one delta takes",
+            Self::UnloggedRemovals => "rows were removed without a WAL record",
+        }
+    }
+
+    /// Whether a reader, and nothing else, kept the delta from the base.
+    pub fn is_reader(self) -> bool {
+        matches!(
+            self,
+            Self::ReaderHoldsLock | Self::ReaderHoldsSource | Self::ReaderLeft
+        )
+    }
+}
+
 pub(super) struct BackingRead {
     pub source: Arc<dyn CollectionRead + Send + Sync>,
     pub root_page: u32,
@@ -280,8 +340,135 @@ impl SegmentManager {
         format_version: u32,
         read_bytes_max: usize,
     ) -> Option<Vec<(u64, u64)>> {
+        if let Some(unchanged) = self.checkpoint_backing_unchanged(
+            cut,
+            &source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        ) {
+            return unchanged;
+        }
+        let mut backing = self.backing.write();
+        self.publish_checkpoint_backing_in(
+            &mut backing,
+            cut,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        )
+    }
+
+    /// As `publish_checkpoint_backing`, waiting for the readers of the base at
+    /// most `wait`: `None` when one still held it, and nothing was installed.
+    pub fn publish_checkpoint_backing_within<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        wait: std::time::Duration,
+        cut: Option<&CleanBackingCut>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+    ) -> Option<Option<Vec<(u64, u64)>>> {
+        if let Some(unchanged) = self.checkpoint_backing_unchanged(
+            cut,
+            &source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        ) {
+            return Some(unchanged);
+        }
+        let mut backing = self.backing.try_write_for(wait)?;
+        Some(self.publish_checkpoint_backing_in(
+            &mut backing,
+            cut,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        ))
+    }
+
+    /// What `publish_checkpoint_backing` answers when it has nothing to
+    /// change, found without the base's write lock, which waits for every
+    /// reader of it: `None` when the base must change.
+    fn checkpoint_backing_unchanged<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        cut: Option<&CleanBackingCut>,
+        source: &crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+    ) -> Option<Option<Vec<(u64, u64)>>> {
+        let backing = self.backing.read();
+        let cut_matches = cut.is_some_and(|cut| {
+            backing
+                .as_ref()
+                .is_some_and(|base| cut.matches(base, root_page, format_version, read_bytes_max))
+                && source.shares_primary_with(cut.source.as_ref())
+        });
+        if cut_matches {
+            return cut
+                .is_some_and(|cut| source.shares_trees_with(cut.source.as_ref()))
+                .then_some(None);
+        }
+        backing
+            .as_ref()
+            .is_some_and(|base| {
+                self.installed_base_matches(
+                    base,
+                    source,
+                    root_page,
+                    format_version,
+                    read_bytes_max,
+                    self.count() as u64,
+                )
+            })
+            .then(|| Some(self.checkpoint_revisions()))
+    }
+
+    /// As `publish_checkpoint_backing`, under a lock the host reserved
+    /// beforehand: no reader can arrive between that and this.
+    pub fn publish_checkpoint_backing_reserved<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        mut reservation: BackingReservation<'_>,
+        cut: Option<&CleanBackingCut>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+    ) -> Option<Vec<(u64, u64)>> {
+        debug_assert!(std::ptr::eq(reservation.manager, self));
+        self.publish_checkpoint_backing_in(
+            &mut reservation.guard,
+            cut,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+        )
+    }
+
+    fn publish_checkpoint_backing_in<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        backing: &mut Option<BackingRead>,
+        cut: Option<&CleanBackingCut>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+    ) -> Option<Vec<(u64, u64)>> {
         if let Some(cut) = cut {
-            let backing = self.backing.read();
             if backing
                 .as_ref()
                 .is_some_and(|base| cut.matches(base, root_page, format_version, read_bytes_max))
@@ -290,25 +477,34 @@ impl SegmentManager {
                 if source.shares_trees_with(cut.source.as_ref()) {
                     return None;
                 }
-                // Only the lookup tree changed. Writers are fenced by the host,
-                // so releasing the shared guard here cannot replace the base.
-                drop(backing);
-                self.backing
-                    .write()
-                    .as_mut()
-                    .expect("fenced checkpoint base")
-                    .source = Arc::new(source);
+                // Only the lookup tree changed.
+                backing.as_mut().expect("fenced checkpoint base").source = Arc::new(source);
                 return None;
             }
         }
-        self.install_paged_backing(
+        let total_entities = self.count() as u64;
+        self.install_paged_backing_in(
+            backing,
             source,
             root_page,
             format_version,
             read_bytes_max,
-            self.count() as u64,
+            total_entities,
         );
         Some(self.checkpoint_revisions())
+    }
+
+    /// The base's lock, held for writing within `wait`: no reader of the base
+    /// is in progress, and none can start until the reservation is used or
+    /// dropped. For a host that installs a new base later in the same
+    /// publication and must not wait for a reader then.
+    pub fn reserve_backing(&self, wait: std::time::Duration) -> Option<BackingReservation<'_>> {
+        self.backing
+            .try_write_for(wait)
+            .map(|guard| BackingReservation {
+                guard,
+                manager: self,
+            })
     }
 
     /// Install a published base under the host's write fence. An untouched cold
@@ -324,20 +520,74 @@ impl SegmentManager {
         total_entities: u64,
     ) {
         if self.backing.read().as_ref().is_some_and(|base| {
-            base.root_page == root_page
-                && base.format_version == format_version
-                && base.read_bytes_max == read_bytes_max
-                && base.total_entities == total_entities
-                && base.removed.is_empty()
-                && base.logged_removals.is_empty()
-                && source.shares_trees_with(base.source.as_ref())
-                && self.consolidation.read().is_none()
-                && self.growing.read().is_none()
-                && self.sealed.read().is_empty()
+            self.installed_base_matches(
+                base,
+                &source,
+                root_page,
+                format_version,
+                read_bytes_max,
+                total_entities,
+            )
         }) {
             return;
         }
-        self.install_backing(
+        let mut backing = self.backing.write();
+        self.install_paged_backing_in(
+            &mut backing,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+            total_entities,
+        );
+    }
+
+    fn installed_base_matches<P: crate::storage::page_store::PageStore + Send + Sync + 'static>(
+        &self,
+        base: &BackingRead,
+        source: &crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+        total_entities: u64,
+    ) -> bool {
+        base.root_page == root_page
+            && base.format_version == format_version
+            && base.read_bytes_max == read_bytes_max
+            && base.total_entities == total_entities
+            && base.removed.is_empty()
+            && base.logged_removals.is_empty()
+            && source.shares_trees_with(base.source.as_ref())
+            && self.consolidation.read().is_none()
+            && self.growing.read().is_none()
+            && self.sealed.read().is_empty()
+    }
+
+    fn install_paged_backing_in<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        backing: &mut Option<BackingRead>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+        total_entities: u64,
+    ) {
+        if backing.as_ref().is_some_and(|base| {
+            self.installed_base_matches(
+                base,
+                &source,
+                root_page,
+                format_version,
+                read_bytes_max,
+                total_entities,
+            )
+        }) {
+            return;
+        }
+        self.install_backing_in(
+            backing,
             Arc::new(source),
             root_page,
             format_version,
@@ -357,6 +607,25 @@ impl SegmentManager {
         total_entities: u64,
     ) {
         let mut backing = self.backing.write();
+        self.install_backing_in(
+            &mut backing,
+            source,
+            root_page,
+            format_version,
+            read_bytes_max,
+            total_entities,
+        );
+    }
+
+    fn install_backing_in(
+        &self,
+        backing: &mut Option<BackingRead>,
+        source: Arc<dyn CollectionRead + Send + Sync>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+        total_entities: u64,
+    ) {
         let mut consolidation = self.consolidation.write();
         let mut growing = self.growing.write();
         let mut sealed = self.sealed.write();
@@ -428,10 +697,30 @@ impl SegmentManager {
         max_removals: usize,
         update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
     ) -> Option<T> {
+        self.try_with_unshared_backing_source_delta_within(
+            root_page,
+            max_removals,
+            UNSHARED_BACKING_WAIT_MAX,
+            update,
+        )
+    }
+
+    /// As `try_with_unshared_backing_source_delta`, waiting for base readers
+    /// for at most `wait_max`. A host that can defer the delta to a later
+    /// checkpoint has no reason to hold its writers while a scan finishes.
+    #[doc(hidden)]
+    pub fn try_with_unshared_backing_source_delta_within<T>(
+        &self,
+        root_page: u32,
+        max_removals: usize,
+        wait_max: std::time::Duration,
+        update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
+    ) -> Option<T> {
         let rows = u32::try_from(self.count()).unwrap_or(u32::MAX);
         let wait = UNSHARED_BACKING_WAIT_PER_ROW
             .saturating_mul(rows)
-            .clamp(UNSHARED_BACKING_WAIT, UNSHARED_BACKING_WAIT_MAX);
+            .clamp(UNSHARED_BACKING_WAIT, UNSHARED_BACKING_WAIT_MAX)
+            .min(wait_max);
         let mut backing = self.backing.try_write_for(wait)?;
         let backing = backing.as_mut()?;
         self.fold_unconfirmed_removals(backing);
@@ -466,27 +755,27 @@ impl SegmentManager {
         }
     }
 
-    /// Why `try_with_unshared_backing_source_delta` declined, for the host's
-    /// log. The host still holds its publication fence, so the answer is the
-    /// one that call saw unless a reader left in between.
+    /// Why `try_with_unshared_backing_source_delta` declined. The host still
+    /// holds its publication fence, so the answer is the one that call saw
+    /// unless a reader left in between.
     #[doc(hidden)]
-    pub fn backing_delta_refusal(&self, root_page: u32, max_removals: usize) -> &'static str {
+    pub fn backing_delta_refusal(&self, root_page: u32, max_removals: usize) -> BackingRefusal {
         let Some(mut backing) = self.backing.try_write_for(UNSHARED_BACKING_WAIT) else {
-            return "a reader holds the backing lock";
+            return BackingRefusal::ReaderHoldsLock;
         };
         let Some(backing) = backing.as_mut() else {
-            return "the collection has no backing";
+            return BackingRefusal::NoBacking;
         };
         if backing.root_page != root_page {
-            "the backing was published from another root"
+            BackingRefusal::OtherRoot
         } else if backing.removed.len() > max_removals {
-            "more rows were removed than one delta takes"
+            BackingRefusal::TooManyRemovals
         } else if backing.removed.len() != backing.logged_removals.len() {
-            "rows were removed without a WAL record"
+            BackingRefusal::UnloggedRemovals
         } else if Arc::get_mut(&mut backing.source).is_none() {
-            "a reader holds the backing source"
+            BackingRefusal::ReaderHoldsSource
         } else {
-            "a reader held the backing and has left"
+            BackingRefusal::ReaderLeft
         }
     }
 
