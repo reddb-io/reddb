@@ -2414,6 +2414,19 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unbounded_store_defers_a_table_whose_data_tree_a_reader_holds() {
+    // On the 8 MiB stack the server gives its threads: opening this store
+    // in a debug build takes about as much as a test thread's 2 MiB, and
+    // overflowed it in CI.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(unbounded_deferral)
+        .expect("test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[cfg(target_os = "linux")]
+fn unbounded_deferral() {
     const CHILD: &str = "REDDB_TEST_UNBOUNDED_DEFERRAL_DIR";
     let tables = vec!["t".to_string()];
     if let Some(directory) = std::env::var_os(CHILD) {
