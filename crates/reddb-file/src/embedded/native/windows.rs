@@ -8,7 +8,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    ReOpenFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    ReOpenFile, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 pub(super) fn read_fence(file: &File) -> Option<File> {
@@ -57,7 +57,10 @@ impl Writer {
             .unwrap_or_else(|p| p.into_inner())
             .take();
         if let Some((file, root)) = cached {
-            let named = File::open(path)?;
+            // This handle only identifies the path. Data I/O uses the protected handle.
+            let named = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .open(path)?;
             self.check_identity(&named)?;
             return Ok(Some((file, Some(root))));
         }
