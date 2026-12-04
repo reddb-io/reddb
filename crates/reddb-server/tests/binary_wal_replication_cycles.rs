@@ -115,7 +115,8 @@ fn child_replica_cycle() {
     let expected_state = std::env::var(EXPECTED_STATE_ENV).ok();
 
     let mut replication = ReplicationConfig::replica(endpoint);
-    replication.max_batch_size = 2;
+    // Exercise singleton publication in phase 2 and multi-record replay in phase 1.
+    replication.max_batch_size = if phase == 2 { 1 } else { 2 };
     replication.poll_interval_ms = 20;
     let replica = RedDBRuntime::with_options(
         RedDBOptions::persistent(replica_path).with_replication(replication),
@@ -507,6 +508,11 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
                 Duration::ZERO,
             )
             .is_err());
+        assert_eq!(
+            query_count(&replica, "SELECT * FROM cycle_items WHERE id = 'phase2-2'"),
+            Some(0),
+            "the last insert and its cursor must both remain unpublished after the crash"
+        );
     }
 
     let phase2_child = spawn_replica_child(

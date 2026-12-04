@@ -738,7 +738,13 @@ impl RedDBRuntime {
         records: &[(u64, T)],
         applied_lsn: u64,
     ) -> RedDBResult<()> {
-        self.record_replica_relay_batch_with_cursor(replica_id, records, applied_lsn, None)
+        self.record_replica_relay_batch_with_cursor(
+            replica_id,
+            records,
+            applied_lsn,
+            None,
+            crate::storage::unified::DeferredStoreWalActions::default(),
+        )
     }
 
     pub(super) fn record_replica_relay_batch_with_cursor<T: AsRef<[u8]>>(
@@ -747,17 +753,20 @@ impl RedDBRuntime {
         records: &[(u64, T)],
         applied_lsn: u64,
         cursor: Option<&crate::serde_json::Value>,
+        replay_wal: crate::storage::unified::DeferredStoreWalActions,
     ) -> RedDBResult<()> {
+        assert!(cursor.is_some() || replay_wal.is_empty());
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             if let Some(cursor) = cursor {
-                store.publish_replica_control(None, cursor)?;
+                store.publish_replica_control_with_wal(None, cursor, replay_wal)?;
             }
             return Ok(());
         };
         let path = plan.relay_manifest_path(replica_id);
         let Some((first_lsn, _)) = records.first() else {
+            assert!(replay_wal.is_empty());
             return Ok(());
         };
         let end_lsn = records
@@ -805,8 +814,11 @@ impl RedDBRuntime {
                 super::impl_replica_loop::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
                 applied_lsn,
             );
-            store
-                .publish_replica_control(Some((&key, &crate::json!(hex::encode(bytes)))), cursor)?;
+            store.publish_replica_control_with_wal(
+                Some((&key, &crate::json!(hex::encode(bytes)))),
+                cursor,
+                replay_wal,
+            )?;
             // Recovery prefers the committed native manifest. A failed cleanup
             // cannot make the already committed cursor pending again.
             if let Err(error) = crate::replication::metadata::retire_legacy(&path) {

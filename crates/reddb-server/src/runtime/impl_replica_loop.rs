@@ -1,12 +1,27 @@
 use super::*;
-use crate::replication::cdc::ChangeRecord;
-use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
+use crate::replication::cdc::{ChangeOperation, ChangeRecord};
+use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
+use crate::storage::unified::DeferredStoreWalActions;
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub(super) struct ReplicaReplayWatermark {
     pub term: u64,
     pub first_lsn: u64,
     pub last_lsn: u64,
+}
+
+impl ReplicaReplayWatermark {
+    fn including(previous: Option<Self>, change: &ChangeRecord) -> Self {
+        // A newly observed term proves only the WAL we replayed.
+        let first_lsn = previous
+            .filter(|applied| applied.term == change.term)
+            .map_or(change.lsn, |applied| applied.first_lsn);
+        Self {
+            term: change.term,
+            first_lsn,
+            last_lsn: change.lsn,
+        }
+    }
 }
 
 struct ReplicaHealthWriter {
@@ -914,7 +929,7 @@ impl RedDBRuntime {
                 persist_health_with_catchup(state, message, primary_lsn, oldest_lsn, None);
             };
 
-            loop {
+            'replay: loop {
                 let open = reddb_wire::replication::WalStreamOpen {
                     since_lsn,
                     max_count,
@@ -1137,6 +1152,7 @@ impl RedDBRuntime {
                         {
                             let mut batch_applied_lsn = None;
                             let mut applied_relay_records: Vec<(u64, &[u8])> = Vec::new();
+                            let mut progress_publication = None;
                             for record in &chunk.records {
                                 let Ok(change) = ChangeRecord::decode(&record.data) else {
                                     self.inner.replica_apply_metrics.record(
@@ -1152,28 +1168,57 @@ impl RedDBRuntime {
                                 };
                                 let range_authority =
                                     self.inner.write_gate.primary_replica_range_authority();
-                                match applier.apply_fenced(
+                                let next_watermark = ReplicaReplayWatermark::including(replayed_wal, &change);
+                                let combine_publications = chunk.records.len() == 1
+                                    && change.operation == ChangeOperation::Insert
+                                    && change.lsn > since_lsn
+                                    && self.inner.db.store().config().embedded_wal_path.is_some();
+                                let mut publish_progress = |actions: DeferredStoreWalActions| {
+                                    let result = Self::replica_cursor_config(
+                                        change.lsn,
+                                        Some(next_watermark),
+                                        primary_lsn,
+                                        oldest_available_lsn,
+                                    ).and_then(|cursor| {
+                                        self.record_replica_relay_batch_with_cursor(
+                                            &replica_id,
+                                            &[(change.lsn, record.data.as_slice())],
+                                            change.lsn,
+                                            Some(&cursor),
+                                            actions,
+                                        )
+                                    });
+                                    progress_publication = Some(result.is_ok());
+                                    result
+                                };
+                                let publisher = combine_publications.then_some(
+                                    &mut publish_progress as &mut ReplicaProgressPublisher<'_>,
+                                );
+                                match applier.apply_fenced_with_progress(
                                     self.inner.db.as_ref(),
                                     &change,
                                     ApplyMode::Replica,
                                     range_authority.as_ref(),
+                                    publisher,
                                 ) {
                                     Ok(crate::replication::logical::ApplyOutcome::Applied) => {
                                         self.invalidate_result_cache_for_table(&change.collection);
-                                        // A newly observed term proves only the WAL we replayed.
-                                        let first_lsn = replayed_wal
-                                            .filter(|applied| applied.term == change.term)
-                                            .map_or(change.lsn, |applied| applied.first_lsn);
-                                        replayed_wal = Some(ReplicaReplayWatermark {
-                                            term: change.term,
-                                            first_lsn,
-                                            last_lsn: change.lsn,
-                                        });
+                                        replayed_wal = Some(next_watermark);
                                     }
                                     Ok(
                                         crate::replication::logical::ApplyOutcome::Idempotent
                                         | crate::replication::logical::ApplyOutcome::Skipped,
                                     ) => {}
+                                    Err(err) if progress_publication == Some(false) => {
+                                        persist_health(
+                                            "relay_error",
+                                            &format!("failed to persist replica replay progress: {err}"),
+                                            current_lsn,
+                                            oldest_available_lsn,
+                                        );
+                                        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+                                        continue 'replay;
+                                    }
                                     Err(err) => {
                                         self.inner.replica_apply_metrics.record(err.kind());
                                         // Issue #205 — emit operator-grade event
@@ -1251,26 +1296,31 @@ impl RedDBRuntime {
                             }
                             if let Some(applied_lsn) = batch_applied_lsn {
                                 let advanced = applied_lsn > since_lsn;
-                                let cursor = advanced
-                                    .then(|| {
-                                        let replayed = replayed_wal
-                                            .filter(|applied| applied.last_lsn == applied_lsn);
-                                        Self::replica_cursor_config(
+                                let persisted = if progress_publication == Some(true) {
+                                    Ok(())
+                                } else {
+                                    let cursor = advanced
+                                        .then(|| {
+                                            let replayed = replayed_wal
+                                                .filter(|applied| applied.last_lsn == applied_lsn);
+                                            Self::replica_cursor_config(
+                                                applied_lsn,
+                                                replayed,
+                                                primary_lsn,
+                                                oldest_available_lsn,
+                                            )
+                                        })
+                                        .transpose();
+                                    cursor.and_then(|cursor| {
+                                        self.record_replica_relay_batch_with_cursor(
+                                            &replica_id,
+                                            &applied_relay_records,
                                             applied_lsn,
-                                            replayed,
-                                            primary_lsn,
-                                            oldest_available_lsn,
+                                            cursor.as_ref(),
+                                            DeferredStoreWalActions::default(),
                                         )
                                     })
-                                    .transpose();
-                                let persisted = cursor.and_then(|cursor| {
-                                    self.record_replica_relay_batch_with_cursor(
-                                        &replica_id,
-                                        &applied_relay_records,
-                                        applied_lsn,
-                                        cursor.as_ref(),
-                                    )
-                                });
+                                };
                                 if let Err(err) = persisted {
                                     persist_health(
                                         "relay_error",
