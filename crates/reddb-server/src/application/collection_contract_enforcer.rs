@@ -232,6 +232,18 @@ mod write_adapter {
             Ok(())
         }
 
+        pub(crate) fn has_row_uniqueness_target(&self, target: &[String]) -> bool {
+            self.runtime.has_unique_target(self.collection, target)
+                || self
+                    .db
+                    .collection_contract(self.collection)
+                    .is_some_and(|contract| {
+                        resolved_uniqueness_rules(&contract)
+                            .iter()
+                            .any(|rule| uniqueness_columns_match(&rule.columns, target))
+                    })
+        }
+
         pub(crate) fn row_uniqueness_conflict_id(
             &self,
             fields: &[(String, Value)],

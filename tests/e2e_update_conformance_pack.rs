@@ -288,6 +288,78 @@ fn update_returning_obeys_rls_and_column_policy() {
 }
 
 #[test]
+fn insert_on_conflict_do_select_obeys_rls_and_column_policy() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE TABLE accounts (id INT PRIMARY KEY, tenant_id TEXT, secret TEXT)",
+    );
+    exec(&rt, "INSERT INTO accounts (id, tenant_id, secret) VALUES (1, 'globex', 'other'), (2, 'acme', 'own')");
+    exec(
+        &rt,
+        "CREATE POLICY tenant_visibility ON accounts USING (tenant_id = CURRENT_TENANT())",
+    );
+    exec(&rt, "ALTER TABLE accounts ENABLE ROW LEVEL SECURITY");
+
+    let auth = Arc::new(AuthStore::new(AuthConfig::default()));
+    auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+    auth.create_user_in_tenant(Some("acme"), "alice", "p", Role::Write)
+        .expect("create alice");
+    attach_alice_policy(
+        &auth,
+        "accounts-insert-and-select",
+        r#"[
+            {"effect":"allow","actions":["insert","select"],"resources":["table:accounts"]},
+            {"effect":"deny","actions":["select"],"resources":["column:accounts.secret"]}
+        ]"#,
+    );
+    auth.attach_policy(
+        reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::from_parts(
+            Some("acme"),
+            "alice",
+        )),
+        "accounts-insert-and-select",
+    )
+    .expect("attach tenant policy");
+    rt.set_auth_store(auth);
+
+    set_current_tenant("acme".to_string());
+    let results = as_user("alice", Role::Write, || {
+        [
+            rt.execute_query("INSERT INTO accounts (id, tenant_id) VALUES (1, 'acme') ON CONFLICT (id) DO SELECT RETURNING id"),
+            rt.execute_query("INSERT INTO accounts (id, tenant_id) VALUES (2, 'globex') ON CONFLICT (id) DO SELECT RETURNING id"),
+            rt.execute_query("INSERT INTO accounts (id, tenant_id) VALUES (2, 'acme') ON CONFLICT (id) DO SELECT RETURNING secret"),
+            rt.execute_query("INSERT INTO accounts (id, tenant_id) VALUES (3, 'acme') ON CONFLICT (id) DO SELECT RETURNING *"),
+            rt.execute_query("INSERT INTO accounts (id, tenant_id) VALUES (2, 'acme') ON CONFLICT (id) DO SELECT RETURNING id"),
+        ]
+    });
+    clear_current_tenant();
+    let [cross_tenant, invalid_offer, forbidden_column, forbidden_star, visible] = results;
+    assert!(cross_tenant
+        .expect_err("row belongs to another tenant")
+        .to_string()
+        .contains("permission denied"));
+    assert!(invalid_offer
+        .expect_err("proposed row violates RLS")
+        .to_string()
+        .contains("row-level security"));
+    for denied in [forbidden_column, forbidden_star] {
+        assert!(denied
+            .expect_err("secret column cannot be selected")
+            .to_string()
+            .contains("accounts.secret"));
+    }
+    assert_eq!(
+        int_field(only_record(&visible.expect("can read own account")), "id"),
+        2
+    );
+    assert!(exec(&rt, "SELECT id FROM accounts WHERE id = 3")
+        .result
+        .records
+        .is_empty());
+}
+
+#[test]
 fn claim_candidate_selection_requires_read_visibility() {
     let rt = runtime();
     exec(

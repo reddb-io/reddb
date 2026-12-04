@@ -722,6 +722,20 @@ where
         .await?;
         return Ok(());
     };
+    if msg.result_format_codes.iter().any(|code| *code != 0)
+        && prepared_registry
+            .insert_on_conflict_do_select(stmt.prepared_id)
+            .is_some()
+    {
+        send_error(
+            stream,
+            "0A000",
+            "ON CONFLICT DO SELECT supports text results over PostgreSQL wire",
+        )
+        .await?;
+        return Ok(());
+    }
+
     let params = match bind_pg_params(stmt, &msg) {
         Ok(params) => params,
         Err(err) => {
@@ -780,7 +794,10 @@ where
                 &BackendMessage::ParameterDescription(stmt.param_type_oids.clone()),
             )
             .await?;
-            if is_ask_query(&stmt.sql) {
+            if let Some(insert) = prepared_registry.insert_on_conflict_do_select(stmt.prepared_id) {
+                emit_insert_conflict_description(stream, runtime, auth_context, &insert).await?;
+                Ok(())
+            } else if is_ask_query(&stmt.sql) {
                 emit_ask_row_description(stream).await
             } else {
                 write_frame(stream, &BackendMessage::NoData).await
@@ -796,7 +813,13 @@ where
                 .await?;
                 return Ok(());
             };
-            if is_ask_query(&portal.sql) {
+            if let Some(insert) = prepared_registry.insert_on_conflict_do_select(portal.prepared_id)
+            {
+                portal.row_description_sent =
+                    emit_insert_conflict_description(stream, runtime, auth_context, &insert)
+                        .await?;
+                Ok(())
+            } else if is_ask_query(&portal.sql) {
                 emit_ask_row_description(stream).await?;
                 portal.row_description_sent = true;
                 Ok(())
@@ -1443,6 +1466,65 @@ fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
     None
 }
 
+async fn emit_insert_conflict_description<S>(
+    stream: &mut S,
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
+    insert: &reddb_rql::ast::InsertQuery,
+) -> Result<bool, PgWireError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let descriptors = execute_with_pg_auth_context(auth_context, || {
+        let clause = insert
+            .on_conflict
+            .as_ref()
+            .expect("prepared DO SELECT has conflict clause");
+        let names = runtime.validate_insert_conflict_select(insert, clause)?;
+        let contract = runtime.db().collection_contract_arc(&insert.table);
+        let declared_columns = contract
+            .as_deref()
+            .map(|contract| contract.declared_columns.as_slice())
+            .unwrap_or_default();
+        Ok::<_, crate::RedDBError>(
+            names
+                .into_iter()
+                .map(|name| {
+                    let type_oid = match name.as_str() {
+                        "rid" | "created_at" | "updated_at" => PgOid::Int8.as_u32(),
+                        _ => declared_columns
+                            .iter()
+                            .find(|column| column.name == name)
+                            .map_or(PgOid::Text.as_u32(), |column| {
+                                super::catalog_views::pg_type_oid(&column.data_type)
+                            }),
+                    };
+                    ColumnDescriptor {
+                        name,
+                        table_oid: 0,
+                        column_attr: 0,
+                        type_oid,
+                        type_size: -1,
+                        type_mod: -1,
+                        format: 0,
+                    }
+                })
+                .collect(),
+        )
+    });
+    match descriptors {
+        Ok(descriptors) => {
+            write_frame(stream, &BackendMessage::RowDescription(descriptors)).await?;
+            Ok(true)
+        }
+        Err(error) => {
+            let message = error.to_string();
+            send_error(stream, classify_sqlstate(&message), &message).await?;
+            Ok(false)
+        }
+    }
+}
+
 async fn emit_success_result<S>(
     stream: &mut S,
     result: &crate::runtime::RuntimeQueryResult,
@@ -1461,7 +1543,7 @@ where
         emit_result_rows(stream, &result.result).await?;
         write_frame(
             stream,
-            &BackendMessage::CommandComplete(format!("SELECT {}", result.result.records.len())),
+            &BackendMessage::CommandComplete(result_command_tag(result)),
         )
         .await?;
     } else {
@@ -1469,12 +1551,7 @@ where
         // high-level statement tag back. PG format is
         // "<CMD> [<OID>] <COUNT>"; we keep the count where
         // applicable and fall back to the runtime's message.
-        let tag = match result.statement_type {
-            "insert" => format!("INSERT 0 {}", result.affected_rows),
-            "update" => format!("UPDATE {}", result.affected_rows),
-            "delete" => format!("DELETE {}", result.affected_rows),
-            other => other.to_uppercase(),
-        };
+        let tag = result_command_tag(result);
         write_frame(stream, &BackendMessage::CommandComplete(tag)).await?;
     }
     Ok(())
@@ -1500,16 +1577,11 @@ where
         emit_result_data_rows(stream, &result.result).await?;
         write_frame(
             stream,
-            &BackendMessage::CommandComplete(format!("SELECT {}", result.result.records.len())),
+            &BackendMessage::CommandComplete(result_command_tag(result)),
         )
         .await?;
     } else {
-        let tag = match result.statement_type {
-            "insert" => format!("INSERT 0 {}", result.affected_rows),
-            "update" => format!("UPDATE {}", result.affected_rows),
-            "delete" => format!("DELETE {}", result.affected_rows),
-            other => other.to_uppercase(),
-        };
+        let tag = result_command_tag(result);
         write_frame(stream, &BackendMessage::CommandComplete(tag)).await?;
     }
     Ok(())
@@ -1572,7 +1644,8 @@ async fn emit_row_returning_portal_execution<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    if !row_description_sent {
+    // Extended INSERT results are described by Describe, just as in PostgreSQL.
+    if !row_description_sent && result.statement_type != "insert" {
         emit_result_row_description(stream, &result.result)
             .await
             .map_err(|err| err.to_string())?;
@@ -1598,7 +1671,7 @@ where
     } else {
         write_frame(
             stream,
-            &BackendMessage::CommandComplete(format!("SELECT {}", total_rows)),
+            &BackendMessage::CommandComplete(result_command_tag(result)),
         )
         .await
         .map_err(|err| err.to_string())?;
@@ -1624,6 +1697,17 @@ where
 
 fn result_returns_rows(result: &crate::runtime::RuntimeQueryResult) -> bool {
     result.statement_type == "select"
+        || (result.statement_type == "insert" && !result.result.columns.is_empty())
+}
+
+fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
+    match result.statement_type {
+        "select" => format!("SELECT {}", result.result.records.len()),
+        "insert" => format!("INSERT 0 {}", result.affected_rows),
+        "update" => format!("UPDATE {}", result.affected_rows),
+        "delete" => format!("DELETE {}", result.affected_rows),
+        other => other.to_uppercase(),
+    }
 }
 
 async fn emit_result_rows<S>(

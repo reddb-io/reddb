@@ -196,6 +196,24 @@ impl<'rt> MutationEngine<'rt> {
         collection: &str,
         fields: &[(String, Value)],
     ) -> RedDBResult<()> {
+        if !self.proposed_row_passes_policy(
+            collection,
+            fields,
+            reddb_rql::ast::PolicyAction::Insert,
+        ) {
+            return Err(RedDBError::Query(format!(
+                "insert into collection '{collection}' denied by row-level security"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn proposed_row_passes_policy(
+        &self,
+        collection: &str,
+        fields: &[(String, Value)],
+        action: reddb_rql::ast::PolicyAction,
+    ) -> bool {
         let mut data = RowData::new(Vec::new());
         data.named = Some(fields.iter().cloned().collect());
         let entity = UnifiedEntity::new(
@@ -206,17 +224,12 @@ impl<'rt> MutationEngine<'rt> {
             },
             EntityData::Row(data),
         );
-        if !crate::runtime::rls_injection::entity_passes_rls_action(
+        crate::runtime::rls_injection::entity_passes_rls_action(
             self.runtime,
             collection,
-            reddb_rql::ast::PolicyAction::Insert,
+            action,
             &entity,
-        ) {
-            return Err(RedDBError::Query(format!(
-                "insert into collection '{collection}' denied by row-level security"
-            )));
-        }
-        Ok(())
+        )
     }
 
     fn apply_with_topology(
