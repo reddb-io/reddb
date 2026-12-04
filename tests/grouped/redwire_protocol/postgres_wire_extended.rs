@@ -45,6 +45,112 @@ async fn postgres_extended_query_binds_and_returns_rows() {
 }
 
 #[tokio::test]
+async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
+    let (addr, _server) = start_server().await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
+    write_startup(&mut stream).await;
+    read_until_ready(&mut stream).await;
+
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("CREATE TABLE pg_accounts (id INT PRIMARY KEY, email TEXT UNIQUE)"),
+    )
+    .await;
+    read_until_ready(&mut stream).await;
+
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body(
+            "INSERT INTO pg_accounts (id, email) VALUES (1, 'ada') \
+                    ON CONFLICT (email) DO SELECT RETURNING id",
+        ),
+    )
+    .await;
+    let created = read_until_ready(&mut stream).await;
+
+    write_frontend_frame(
+        &mut stream,
+        b'P',
+        parse_body(
+            "get_or_create",
+            "INSERT INTO pg_accounts (id, email) VALUES (2, $1) \
+             ON CONFLICT (email) DO SELECT RETURNING id",
+            &[PgOid::Text.as_u32()],
+        ),
+    )
+    .await;
+    write_frontend_frame(&mut stream, b'D', describe_body(b'S', "get_or_create")).await;
+    write_frontend_frame(
+        &mut stream,
+        b'B',
+        bind_body(
+            "unused",
+            "get_or_create",
+            &[],
+            &[Some(b"fresh".as_slice())],
+            &[],
+        ),
+    )
+    .await;
+    write_frontend_frame(&mut stream, b'D', describe_body(b'P', "unused")).await;
+    write_frontend_frame(&mut stream, b'S', Vec::new()).await;
+    let described = read_until_ready(&mut stream).await;
+    assert_eq!(
+        described.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"1tT2TZ",
+        "{described:?}"
+    );
+    for frame in [&described[2], &described[4]] {
+        assert_eq!(
+            decode_row_description(&frame.1),
+            vec![("id".to_string(), PgOid::Int4.as_u32())]
+        );
+    }
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("SELECT id FROM pg_accounts WHERE id = 2"),
+    )
+    .await;
+    let after_describe = read_until_ready(&mut stream).await;
+    assert!(
+        after_describe
+            .iter()
+            .all(|(tag, _)| *tag != b'D' && *tag != b'E'),
+        "{after_describe:?}"
+    );
+
+    write_frontend_frame(
+        &mut stream,
+        b'B',
+        bind_body("", "get_or_create", &[], &[Some(b"ada".as_slice())], &[]),
+    )
+    .await;
+    write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
+    write_frontend_frame(&mut stream, b'S', Vec::new()).await;
+    let existing = read_until_ready(&mut stream).await;
+
+    for (mode, frames) in [("simple", created), ("prepared", existing)] {
+        assert!(
+            frames.iter().all(|(tag, _)| *tag != b'E'),
+            "{mode}: {frames:?}"
+        );
+        let (_, row) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'D')
+            .unwrap_or_else(|| panic!("{mode}: missing DataRow in {frames:?}"));
+        assert_eq!(decode_data_row(row), vec![Some(b"1".to_vec())]);
+        let (_, tag) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'C')
+            .expect("CommandComplete");
+        assert_eq!(decode_command_complete(tag), "INSERT 0 1");
+    }
+}
+
+#[tokio::test]
 async fn postgres_extended_describe_statement_emits_parameter_description() {
     let (addr, _server) = start_server().await;
     let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
