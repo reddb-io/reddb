@@ -688,10 +688,7 @@ fn aggregate_rows(
         (scalar_count && indexed.is_none() && reddb_engine::storage::scan_metrics::active())
             .then(reddb_engine::storage::scan_metrics::CountScan::default);
     let mut matched_count = 0u64;
-    let consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
-        if !db.entity_visible_at_read(table_name, entity) {
-            return Ok(true);
-        }
+    let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         // ── Lazy record materialisation ──────────────────────────────────
         // We defer `runtime_table_record_from_entity` until we actually
         // need it (complex filters, GROUP BY exprs or aggregate args that
@@ -943,13 +940,18 @@ fn aggregate_rows(
                     !visible(entity) || visit(entity)
                 })
             },
-            consume,
+            |entity| {
+                if RedDB::entity_visible_in_collection_at_read(table_name, &manager, entity) {
+                    consume(entity)
+                } else {
+                    Ok(true)
+                }
+            },
         )?,
         Some(rows) => {
-            let mut consume = consume;
             let mut wanted = true;
             // Each candidate is resolved to the version this statement sees,
-            // once per row, as an indexed SELECT reads it. `None` is an index
+            // including the TTL check inside indexed_table_records. `None` is an index
             // entry whose row is gone.
             let complete = super::table::indexed_table_records(
                 db,

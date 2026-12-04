@@ -80,6 +80,60 @@ fn row_security_hides_physical_scan_counts() {
 }
 
 #[test]
+fn filtered_count_rechecks_expiry_after_insert_and_reopen() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    for paged in [false, true] {
+        let options = RedDBOptions::persistent(directory.path().join(format!("ttl-{paged}.rdb")))
+            .with_bounded_disk_residency(paged);
+        let count = |rt: &RedDBRuntime| {
+            let result = rt
+                .execute_query("EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE bucket=7")
+                .expect("count");
+            metric(&result, "rows_matched")
+        };
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("create");
+            rt.execute_query("CREATE TABLE events (bucket INT)")
+                .expect("table");
+            rt.execute_query("INSERT INTO events (bucket) VALUES (7),(8)")
+                .expect("rows");
+            assert_eq!(count(&rt), 1);
+            rt.execute_query(
+                "INSERT INTO events (bucket, _expires_at) VALUES (7,1),(7,4102444800000)",
+            )
+            .expect("expired and live rows");
+            assert_eq!(count(&rt), 2);
+            rt.flush().expect("flush");
+        }
+        let rt = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(count(&rt), 2);
+    }
+}
+
+#[test]
+fn indexed_count_skips_expired_candidates() {
+    let rt = RedDBRuntime::memory_only().expect("runtime");
+    for stmt in [
+        "CREATE TABLE events (id INT PRIMARY KEY, bucket INT)",
+        "INSERT INTO events (id,bucket) VALUES (1,7)",
+        "INSERT INTO events (id,bucket,_expires_at) VALUES (2,7,1)",
+    ] {
+        rt.execute_query(stmt).expect(stmt);
+    }
+    for (id, expected) in [(1, 1), (2, 0)] {
+        let result = rt
+            .execute_query(&format!(
+                "SELECT COUNT(*) AS n FROM events WHERE id={id} AND bucket=7"
+            ))
+            .expect("indexed count");
+        assert_eq!(
+            result.result.records[0].get("n"),
+            Some(&Value::Integer(expected))
+        );
+    }
+}
+
+#[test]
 fn reopened_paged_count_reports_decodes_even_on_cache_hits() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let options = RedDBOptions::persistent(directory.path().join("paged.rdb"))

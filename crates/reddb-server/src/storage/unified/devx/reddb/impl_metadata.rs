@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::unified::metadata::MetadataValue;
+use crate::storage::unified::SegmentManager;
 
 const PHYSICAL_METADATA_KEY: &str = "physical";
 
@@ -117,30 +118,26 @@ impl RedDB {
         collection: &str,
         entity: &crate::storage::UnifiedEntity,
     ) -> bool {
-        if self
-            .store
-            .get_collection(collection)
-            .is_some_and(|manager| {
-                manager.metadata_expiry_projection_ready()
-                    && manager.scheduled_metadata_expiry_count() == 0
-            })
+        self.store.get_collection(collection).is_none_or(|manager| {
+            Self::entity_visible_in_collection_at_read(collection, &manager, entity)
+        })
+    }
+
+    pub(crate) fn entity_visible_in_collection_at_read(
+        collection: &str,
+        manager: &SegmentManager,
+        entity: &crate::storage::UnifiedEntity,
+    ) -> bool {
+        if manager.metadata_expiry_projection_ready()
+            && manager.scheduled_metadata_expiry_count() == 0
         {
             return true;
         }
-        !self.entity_expired_at(collection, entity, current_unix_ms())
-    }
-
-    pub(crate) fn entity_expired_at(
-        &self,
-        collection: &str,
-        entity: &crate::storage::UnifiedEntity,
-        now_ms: u64,
-    ) -> bool {
-        match self.try_entity_expired_at(collection, entity, now_ms) {
-            Ok(expired) => expired,
+        match Self::try_entity_expired_in_collection_at(manager, entity, current_unix_ms()) {
+            Ok(expired) => !expired,
             Err(error) => {
                 tracing::warn!(%error, collection, entity_id = entity.id.raw(), "TTL metadata read failed closed");
-                true
+                false
             }
         }
     }
@@ -151,10 +148,18 @@ impl RedDB {
         entity: &crate::storage::UnifiedEntity,
         now_ms: u64,
     ) -> Result<bool, crate::storage::StoreError> {
-        let Some(metadata) = self
-            .store
-            .try_get_metadata(collection, entity.id, usize::MAX)?
-        else {
+        let Some(manager) = self.store.get_collection(collection) else {
+            return Ok(false);
+        };
+        Self::try_entity_expired_in_collection_at(&manager, entity, now_ms)
+    }
+
+    fn try_entity_expired_in_collection_at(
+        manager: &SegmentManager,
+        entity: &crate::storage::UnifiedEntity,
+        now_ms: u64,
+    ) -> Result<bool, crate::storage::StoreError> {
+        let Some(metadata) = manager.try_get_metadata(entity.id, usize::MAX)? else {
             return Ok(false);
         };
 
