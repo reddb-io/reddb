@@ -256,3 +256,71 @@ fn reopening_an_embedded_store_does_not_grow_its_config() {
         assert_eq!(config_rows(&rt), baseline);
     }
 }
+
+#[test]
+fn clean_embedded_reopen_preserves_the_published_snapshot() {
+    let directory = temp_dir("clean_snapshot");
+    let path = directory.path().join("data.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    {
+        let rt = open();
+        for sql in [
+            "CREATE TABLE events (id INT, label TEXT)",
+            "CREATE TABLE notes (id INT)",
+            "INSERT INTO events (id,label) VALUES (9,'nine'),(1,'one'),(5,'five')",
+            "INSERT INTO notes (id) VALUES (3),(2)",
+        ] {
+            rt.execute_query(sql).unwrap();
+        }
+        rt.flush().unwrap();
+    }
+    let published = || {
+        let a = EmbeddedRdbArtifact::open_strict_manifest(&path).unwrap();
+        (
+            a.selected_superblock.generation,
+            a.manifest.snapshot_offset,
+            a.manifest.snapshot_bytes,
+            a.manifest.wal_live_bytes,
+            path.metadata().unwrap().len(),
+        )
+    };
+    let initial = published();
+    let read_only = || {
+        RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_read_only(true)).unwrap()
+    };
+    for _ in 0..3 {
+        let rt = read_only();
+        assert_eq!(
+            rt.execute_query("SELECT id FROM events")
+                .unwrap()
+                .result
+                .records
+                .len(),
+            3
+        );
+        rt.flush().unwrap();
+        drop(rt);
+        assert_eq!(published(), initial);
+    }
+    {
+        let rt = open();
+        rt.execute_query("UPDATE events SET label='FIVE' WHERE id=5")
+            .unwrap();
+        rt.flush().unwrap();
+        let written = published();
+        assert!(written.0 > initial.0);
+        assert_eq!(written.3, 0);
+        rt.flush().unwrap();
+        assert_eq!(published(), written);
+        drop(rt);
+        assert_eq!(published(), written);
+    }
+    let rt = read_only();
+    let result = rt
+        .execute_query("SELECT label FROM events WHERE id=5")
+        .unwrap();
+    assert_eq!(
+        result.result.records[0].get("label"),
+        Some(&Value::text("FIVE"))
+    );
+}

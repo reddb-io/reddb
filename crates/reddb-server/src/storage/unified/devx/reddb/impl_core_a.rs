@@ -1087,7 +1087,7 @@ impl RedDB {
             generation = published.selected_superblock.generation,
             serialize_elapsed = ?serialized.duration_since(started),
             publish_elapsed = ?serialized.elapsed(),
-            "embedded snapshot published"
+            "embedded snapshot checkpoint completed"
         );
         Ok(())
     }

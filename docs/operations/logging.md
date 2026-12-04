@@ -184,9 +184,10 @@ For an embedded single-file database, enable
 `RUST_LOG=info,reddb::storage::startup=debug,reddb::embedded_checkpoint=debug`.
 Startup events time snapshot validation and reading, snapshot decoding, and WAL
 replay. The first event also reports the snapshot length and live WAL bytes.
-After a flush or drop publishes a snapshot, the checkpoint event records its
+After a flush or drop, the checkpoint event records the selected snapshot's
 length, offset and generation, plus the time spent serializing and publishing
-it. Embedded applications that install their own tracing subscriber can enable
+it. An unchanged generation and offset indicate reuse of the published image.
+Embedded applications that install their own tracing subscriber can enable
 the same targets in its filter.
 
 ---
