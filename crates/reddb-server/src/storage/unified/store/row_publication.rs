@@ -352,11 +352,15 @@ impl UnifiedStore {
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(rows, &[], false)
+        self.publish_row_group_with_transients(rows, &[], None)
     }
 
-    pub(super) fn publish_control_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(vec![rows], &[], true)
+    pub(super) fn publish_control_rows(
+        &self,
+        rows: RowPublication,
+        replay_wal: DeferredStoreWalActions,
+    ) -> Result<(), StoreError> {
+        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal))
     }
 
     /// The caller holds the RMW lock and allocated every RID in this chain.
@@ -400,7 +404,7 @@ impl UnifiedStore {
         }
         generation.fetch_add(1, Ordering::AcqRel);
         let _chain = EndChain(generation);
-        self.publish_row_group_with_transients(rows, &ids, false)?;
+        self.publish_row_group_with_transients(rows, &ids, None)?;
         Ok(true)
     }
 
@@ -408,18 +412,22 @@ impl UnifiedStore {
         &self,
         rows: Vec<RowPublication>,
         transients: &[EntityId],
-        durable_control: bool,
+        control_wal: Option<DeferredStoreWalActions>,
     ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
             Self::validate_row_publication(request)?;
         }
-        if rows.iter().all(|rows| {
-            rows.inserts.is_empty()
-                && rows.replacements.is_empty()
-                && rows.deletes.is_empty()
-                && rows.versioned_update.is_none()
-        }) {
+        if control_wal
+            .as_ref()
+            .is_none_or(DeferredStoreWalActions::is_empty)
+            && rows.iter().all(|rows| {
+                rows.inserts.is_empty()
+                    && rows.replacements.is_empty()
+                    && rows.deletes.is_empty()
+                    && rows.versioned_update.is_none()
+            })
+        {
             return Ok(());
         }
         let session = self
@@ -532,7 +540,9 @@ impl UnifiedStore {
             }
             Ok(())
         })();
-        let mut actions = capture.finish();
+        let durable_control = control_wal.is_some();
+        let mut actions = control_wal.unwrap_or_default();
+        actions.extend(capture.finish());
         let committed = staged.and_then(|()| {
             #[cfg(test)]
             if self
