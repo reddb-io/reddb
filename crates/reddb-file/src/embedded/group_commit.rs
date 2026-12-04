@@ -29,6 +29,8 @@ struct GroupState {
     pending: VecDeque<PendingAppend>,
     pending_bytes: u64,
     flushing: bool,
+    // Observed concurrent writers and when that observation expires.
+    recent_writers: Option<(usize, Instant)>,
     failure: Option<RdbFileError>,
 }
 
@@ -84,6 +86,7 @@ struct FlushBatch<'a> {
     group: &'a GroupCommit,
     requests: Vec<PendingAppend>,
     completed: bool,
+    started: Instant,
 }
 
 impl FlushBatch<'_> {
@@ -106,6 +109,16 @@ impl FlushBatch<'_> {
                 Err(error) => Err(copy_error(error)),
             });
         }
+        // Writers already queued behind this publication overlap its members.
+        // Keep the estimate for one publication time so an idle session forgets it.
+        let writers = self.requests.len().saturating_add(state.pending.len());
+        let now = Instant::now();
+        state.recent_writers = if result.is_ok() && writers > 1 {
+            now.checked_add(now - self.started)
+                .map(|until| (writers, until))
+        } else {
+            None
+        };
         state.flushing = false;
         self.completed = true;
         self.group.changed.notify_all();
@@ -213,16 +226,23 @@ impl GroupCommit {
                 .front()
                 .expect("unfinished caller must be queued");
             let options = first.options;
-            let deadline = first.deadline;
+            let started = Instant::now();
+            let target = state
+                .recent_writers
+                .filter(|(_, until)| started <= *until && !first.payloads.is_empty())
+                .map_or(1, |(writers, _)| writers.min(options.max_statements.max(1)));
+            // Time spent waiting for the previous publication cannot gather its
+            // members again: they can submit their next write only after it returns.
+            let deadline = started
+                .checked_add(options.window)
+                .unwrap_or(first.deadline);
             let mut batch = FlushBatch {
                 group: self,
                 requests: Vec::new(),
                 completed: false,
+                started,
             };
-            // Enqueueing wakes the elected caller early when either bound is
-            // reached. A zero window still coalesces already queued requests.
-            while state.pending.len() < options.max_statements.max(1)
-                && state.pending_bytes < options.max_wal_bytes.max(1)
+            while state.pending.len() < target && state.pending_bytes < options.max_wal_bytes.max(1)
             {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
@@ -471,6 +491,121 @@ mod tests {
                 "partial publication at {point}: {payloads:?}"
             );
         }
+    }
+
+    #[test]
+    fn solitary_writer_enters_publication_before_its_coalescing_deadline() {
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("solo.rdb");
+        EmbeddedRdbArtifact::create(&path).expect("artifact");
+        let group = GroupCommit::default();
+        // Even a previously busy but now idle session must flush immediately.
+        lock(&group.state).recent_writers = Some((2, Instant::now() - Duration::from_millis(1)));
+        let limits = EmbeddedGroupCommitOptions {
+            window: Duration::from_secs(60),
+            max_statements: 2,
+            ..options()
+        };
+        let first = group.enqueue(&[vec![1]], limits).expect("enqueue");
+        let (started, observed) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                group
+                    .wait(&first, |payloads| {
+                        started.send(payloads.len()).expect("observer");
+                        EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+                    })
+                    .expect("published");
+            });
+            let published = observed.recv_timeout(Duration::from_secs(5));
+            if published.is_err() {
+                // Wake a regressed leader at the two-statement bound before joining it.
+                group.enqueue(&[vec![2]], limits).expect("wake leader");
+            }
+            assert_eq!(published, Ok(1));
+        });
+        let reopened = EmbeddedRdbArtifact::open(&path).expect("reopen");
+        assert_eq!(
+            EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("replay"),
+            [vec![1]]
+        );
+    }
+
+    #[test]
+    fn queued_writer_can_gather_previous_publisher_after_its_original_deadline() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("handoff.rdb");
+        EmbeddedRdbArtifact::create(&path).expect("artifact");
+        let group = GroupCommit::default();
+        let limits = EmbeddedGroupCommitOptions {
+            window: Duration::from_secs(60),
+            max_statements: 3,
+            ..options()
+        };
+        let first = group.enqueue(&[vec![1]], limits).expect("first");
+        let mut second = None;
+        group
+            .wait(&first, |payloads| {
+                second = Some(group.enqueue(&[vec![2]], limits)?);
+                EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+            })
+            .expect("first publication");
+        let second = second.expect("queued during publication");
+        {
+            let mut state = lock(&group.state);
+            let (writers, until) = state.recent_writers.as_mut().expect("observed overlap");
+            assert_eq!(*writers, 2);
+            // Model a long preceding flush with a still-recent publication.
+            // Control both clocks explicitly so scheduling cannot age out the setup.
+            *until = Instant::now() + Duration::from_secs(10);
+            state.pending.front_mut().unwrap().deadline = Instant::now();
+        }
+        let (published_tx, published_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                group
+                    .wait(&second, |payloads| {
+                        published_tx.send(payloads.len()).unwrap();
+                        EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+                    })
+                    .expect("second publication")
+            });
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !lock(&group.state).flushing && lock(&second).is_none() {
+                assert!(Instant::now() < limit, "leader did not enter publication");
+                std::thread::yield_now();
+            }
+            let third = group.enqueue(&[vec![3]], limits).expect("returning writer");
+            let batch_size = published_rx.recv_timeout(Duration::from_secs(5));
+            if batch_size.is_err() {
+                group
+                    .enqueue(&[vec![4]], limits)
+                    .expect("wake a regressed leader");
+            }
+            assert_eq!(
+                batch_size,
+                Ok(2),
+                "publish immediately at the observed width"
+            );
+            let published = next.join().expect("leader");
+            let shared = group
+                .wait(&third, |payloads| {
+                    EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+                })
+                .expect("returning writer publication");
+            assert_eq!(
+                published.selected_superblock.generation,
+                shared.selected_superblock.generation
+            );
+        });
+        let reopened = EmbeddedRdbArtifact::open(&path).expect("reopen");
+        assert_eq!(
+            EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("WAL"),
+            [vec![1], vec![2], vec![3]]
+        );
     }
 
     #[test]

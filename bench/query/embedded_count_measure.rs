@@ -155,6 +155,17 @@ fn seed_benchmark_snapshot(
     n: usize,
     uniform: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = benchmark_snapshot_bytes(path, n, uniform)?;
+    reddb_server::storage::EmbeddedRdbArtifact::create_with_snapshot(path, &bytes)?;
+    eprintln!("wrote {n} rows to {}", path.display());
+    Ok(())
+}
+
+fn benchmark_snapshot_bytes(
+    path: &Path,
+    n: usize,
+    uniform: bool,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let rt = RedDBRuntime::memory_only()?;
     rt.execute_query("CREATE TABLE events (id INTEGER,uid UUID,addr IPADDR,mac MACADDR,color COLOR,email EMAIL,bucket INTEGER,note TEXT)")?;
     for start in (0..n).step_by(384) {
@@ -165,10 +176,8 @@ fn seed_benchmark_snapshot(
     rt.db().store().save_to_file(&raw)?;
     drop(rt);
     let bytes = std::fs::read(&raw)?;
-    reddb_server::storage::EmbeddedRdbArtifact::create_with_snapshot(path, &bytes)?;
     std::fs::remove_file(raw)?;
-    eprintln!("wrote {n} rows to {}", path.display());
-    Ok(())
+    Ok(bytes)
 }
 
 fn events_insert(start: usize, end: usize, uniform: bool) -> Result<String, std::fmt::Error> {
@@ -324,4 +333,115 @@ fn win_insert_cost() {
         "SELECT COUNT(*) AS n FROM events WHERE id >= 2750000",
         28,
     );
+}
+
+/// Compare durable SQL inserts on a disposable seed copy at GROUP_INSERT_PATH.
+/// Run again with GROUP_INSERT_VERIFY=1 to verify recovery in a fresh process.
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn win_grouped_insert_cost() {
+    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    use reddb_server::storage::EmbeddedRdbArtifact;
+    use std::sync::Barrier;
+
+    const BASE: usize = 2_750_000;
+    const ROWS: usize = 256;
+    let path = std::path::PathBuf::from(std::env::var_os("GROUP_INSERT_PATH").expect("seed copy"));
+    if std::env::var_os("GROUP_INSERT_SEED").is_some() {
+        assert!(!path.exists(), "seed path must be fresh");
+        let bytes = benchmark_snapshot_bytes(&path, BASE, false).expect("snapshot");
+        EmbeddedRdbArtifact::create(&path).expect("new artifact");
+        // Reserve space for all four workloads so none pays for a checkpoint.
+        EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(&path, &bytes, 512 * 1024)
+            .expect("seed with WAL headroom");
+        return;
+    }
+    let verify = std::env::var_os("GROUP_INSERT_VERIFY").is_some();
+    let mut options = RedDBOptions::persistent(&path);
+    options.read_only = verify;
+    let rt = RedDBRuntime::with_options(options).expect("open seed");
+    let writers = [1usize, 2, 4, 8];
+    let added = 4 + writers.len() * ROWS;
+    let count = |sql: &str, expected: usize| {
+        let rows = rt.execute_query(sql).expect("count").result.records;
+        assert_eq!(rows[0].get("n"), Some(&Value::Integer(expected as i64)));
+    };
+    if verify {
+        count("SELECT COUNT(*) AS n FROM events", BASE + added);
+        let records = rt
+            .execute_query("SELECT id FROM events WHERE id >= 2750000 ORDER BY id")
+            .expect("recovered ids")
+            .result
+            .records;
+        assert_eq!(records.len(), added);
+        for (offset, row) in records.iter().enumerate() {
+            assert_eq!(row.get("id"), Some(&Value::Integer((BASE + offset) as i64)));
+        }
+        println!("VERIFIED {added}");
+        return;
+    }
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = true")
+        .expect("cache setting");
+    count("SELECT COUNT(*) AS n FROM events", BASE);
+    let mut next = BASE;
+    for _ in 0..4 {
+        rt.execute_query(&events_insert(next, next + 1, false).expect("warmup SQL"))
+            .expect("warmup");
+        next += 1;
+    }
+    for connections in writers {
+        let statements: Vec<_> = (next..next + ROWS)
+            .map(|id| events_insert(id, id + 1, false).expect("INSERT SQL"))
+            .collect();
+        let before =
+            EmbeddedRdbArtifact::open_strict_manifest(&path).expect("initial published root");
+        let ready = Barrier::new(connections + 1);
+        let start = Barrier::new(connections + 1);
+        let (wall, samples) = std::thread::scope(|scope| {
+            let workers: Vec<_> = statements
+                .chunks_exact(ROWS / connections)
+                .enumerate()
+                .map(|(i, sql)| {
+                    let (rt, ready, start) = (&rt, &ready, &start);
+                    scope.spawn(move || {
+                        set_current_connection_id(41000 + i as u64);
+                        let mut samples = Vec::with_capacity(sql.len());
+                        ready.wait();
+                        start.wait();
+                        for stmt in sql {
+                            let t = Instant::now();
+                            rt.execute_query(stmt).expect("durable INSERT");
+                            samples.push(t.elapsed().as_nanos());
+                        }
+                        clear_current_connection_id();
+                        samples
+                    })
+                })
+                .collect();
+            ready.wait();
+            let t = Instant::now();
+            start.wait();
+            let samples: Vec<_> = workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("writer"))
+                .collect();
+            (t.elapsed(), samples)
+        });
+        let after = EmbeddedRdbArtifact::open_strict_manifest(&path).expect("final published root");
+        assert!(after.manifest.wal_live_bytes > before.manifest.wal_live_bytes);
+        assert_eq!(
+            after.manifest.snapshot_checksum,
+            before.manifest.snapshot_checksum
+        );
+        let groups = after.selected_superblock.generation - before.selected_superblock.generation;
+        assert!((1..=ROWS as u64).contains(&groups));
+        println!(
+            "GROUP {connections} {ROWS} {} {groups} {samples:?}",
+            wall.as_nanos()
+        );
+        next += ROWS;
+    }
+    // A separate process validates the durable WAL, without a shutdown checkpoint.
+    std::mem::forget(rt);
 }
