@@ -11,12 +11,17 @@ struct PendingReplicaRelay {
 }
 
 impl PendingReplicaRelay {
-    fn file_matches(&self) -> RedDBResult<bool> {
+    fn materialize(&self) -> RedDBResult<()> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => Ok(bytes == self.bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
+            Ok(bytes) if bytes == self.bytes => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        self.segment
+            .write_verified_to_path(&self.path)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        Ok(())
     }
 }
 
@@ -83,9 +88,12 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn validate_replica_relay_history(&self, replica_id: &str) -> RedDBResult<()> {
-        self.materialize_pending_replica_relay(replica_id)?;
+        let _relay = self.inner.replica_relay_materialization.lock();
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
+        if let Some(pending) = self.pending_replica_relay(replica_id)? {
+            pending.materialize()?;
+        }
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(());
         };
@@ -105,13 +113,7 @@ impl RedDBRuntime {
         let Some(pending) = self.pending_replica_relay(replica_id)? else {
             return Ok(());
         };
-        if !pending.file_matches()? {
-            pending
-                .segment
-                .write_verified_to_path(&pending.path)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        }
-        Ok(())
+        pending.materialize()
     }
 
     fn pending_replica_relay(&self, replica_id: &str) -> RedDBResult<Option<PendingReplicaRelay>> {
@@ -746,11 +748,7 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         // Replay may have published another WAL-backed segment since validation.
         if let Some(pending) = self.pending_replica_relay(replica_id)? {
-            if !pending.file_matches()? {
-                return Err(RedDBError::InvalidOperation(
-                    "relay segment materialization pending before promotion".into(),
-                ));
-            }
+            pending.materialize()?;
         }
         let Some(history) = self.primary_replica_timeline_history()? else {
             return Ok(reddb_file::TimelineHistory::new(
