@@ -1599,8 +1599,24 @@ impl CausalSession {
     }
 
     pub fn execute_query(&mut self, query: &str) -> RedDBResult<RuntimeQueryResult> {
-        if is_select_query_text(query) {
-            if let Some(bookmark) = self.bookmark {
+        if let Some(bookmark) = self.bookmark {
+            if let Some(read) = causal_select_text(query)? {
+                let connection = crate::runtime::execution_context::current_connection_id();
+                if self
+                    .runtime
+                    .inner
+                    .transaction_state
+                    .context(connection)
+                    .is_some_and(|context| {
+                        context.isolation
+                            != crate::storage::transaction::IsolationLevel::ReadCommitted
+                    })
+                    || impl_core::peek_top_level_as_of_with_table(read).is_some()
+                {
+                    return Err(RedDBError::InvalidOperation(
+                        "causal reads require a fresh snapshot".to_string(),
+                    ));
+                }
                 self.runtime
                     .wait_for_bookmark(&bookmark, self.wait_timeout)?;
             }
@@ -1613,11 +1629,22 @@ impl CausalSession {
     }
 }
 
-fn is_select_query_text(query: &str) -> bool {
-    query
-        .trim_start()
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("select"))
+fn causal_select_text(mut query: &str) -> RedDBResult<Option<&str>> {
+    use reddb_rql::lexer::{Lexer, Spanned, Token};
+
+    while let Some((_, inner)) =
+        within_clause::try_strip_within_prefix(query).map_err(RedDBError::Query)?
+    {
+        query = inner;
+    }
+    let read = matches!(
+        Lexer::new(query).next_token(),
+        Ok(Spanned {
+            token: Token::Select | Token::With,
+            ..
+        })
+    );
+    Ok(read.then_some(query))
 }
 
 pub(crate) mod agent_tools;

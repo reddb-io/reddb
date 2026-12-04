@@ -413,9 +413,21 @@ impl LogicalChangeApplier {
     /// passes the runtime's metrics so a swallowed delete leaves a trail
     /// on `reddb_replica_apply_errors_total{kind="apply_miss"}`.
     pub fn with_metrics(starting_lsn: u64, metrics: std::sync::Arc<ReplicaApplyMetrics>) -> Self {
+        Self::with_watermark(
+            starting_lsn,
+            crate::replication::DEFAULT_REPLICATION_TERM,
+            metrics,
+        )
+    }
+
+    pub(crate) fn with_watermark(
+        starting_lsn: u64,
+        starting_term: u64,
+        metrics: std::sync::Arc<ReplicaApplyMetrics>,
+    ) -> Self {
         Self {
-            last_applied_term: AtomicU64::new(crate::replication::DEFAULT_REPLICATION_TERM),
-            term_fence: TermFence::new(MemoryTermStore::new()),
+            last_applied_term: AtomicU64::new(starting_term),
+            term_fence: TermFence::new(MemoryTermStore::seeded(starting_term)),
             last_applied_lsn: AtomicU64::new(starting_lsn),
             received_frontier_lsn: AtomicU64::new(starting_lsn),
             last_payload_hash: Mutex::new(None),

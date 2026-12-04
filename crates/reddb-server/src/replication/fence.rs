@@ -191,8 +191,7 @@ impl MemoryTermStore {
         }
     }
 
-    /// Seed an initial term — used by tests to simulate a node that already
-    /// adopted a term before a restart.
+    /// Seed a term known before opening this store.
     pub fn seeded(term: u64) -> Self {
         Self {
             inner: std::sync::Mutex::new(term),

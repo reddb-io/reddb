@@ -354,8 +354,12 @@ impl RedDBServer {
             );
         }
 
-        self.runtime
-            .mark_replica_rejoin_rewind_confirmed(target_timeline, rewind_to_lsn);
+        if let Err(error) = self
+            .runtime
+            .mark_replica_rejoin_rewind_confirmed(target_timeline, rewind_to_lsn)
+        {
+            return json_error(500, error.to_string());
+        }
 
         let reply = reddb_wire::replication::RejoinRewindConfirmationReply::confirmed(
             target_timeline,

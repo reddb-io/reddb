@@ -235,6 +235,18 @@ design. Detail: [Operator Runbook §1](../operations/runbook.md#writer-lease-bac
 | Lag | Typically sub-second; `reddb_replica_lag_seconds` exposes per-replica wall-clock lag |
 | SLO budget | `reddb_slo_lag_budget_remaining_seconds` = `RED_SLO_REPLICA_LAG_BUDGET_SECONDS` minus measured lag; negative = SLO breach |
 
+A Rust runtime client can pass the bookmark returned by a write to a
+replica's `CausalSession`. The session waits before opening the snapshot
+for a `SELECT` or `WITH ... SELECT`. It requires a fresh snapshot, as in
+autocommit or a Read Committed transaction.
+
+The replica must have replayed the WAL range containing the bookmark's
+commit LSN in the same term. A cursor restored from a backup or carried
+over from an older RedDB version may lack a verified range. Replaying new
+WAL establishes a range for new bookmarks. After promotion, reads with
+bookmarks from an earlier term fail when the new history cannot establish
+that the old write survived.
+
 ## Docker Compose Example
 
 See [Docker Deployment](/deployment/docker.md) for a complete primary + replica Docker Compose setup.
