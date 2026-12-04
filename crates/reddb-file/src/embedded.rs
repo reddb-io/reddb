@@ -1260,9 +1260,10 @@ fn append_file(
     write_superblock_copy(file, &next_superblock)?;
     crash_inject("wal_after_superblock_write");
     file.sync_all()?;
+    crash_inject("wal_after_superblock_sync");
     // A warm append writes only WAL bytes and the alternate superblock:
-    // it does not change the snapshot. The matching identity/mutation
-    // stamp above proves no intervening file edit since its validation.
+    // it does not change the snapshot. The caller either verified the bytes
+    // under the publication lock or carries a valid proof for this file.
     // Cache misses (including unsupported platforms) retain the full
     // checksum pass. Normal open/read/scrub always verify snapshot bytes;
     // this reuse is not a substitute for detecting bit rot on read.

@@ -175,6 +175,36 @@ pub struct StdVfs;
 #[derive(Debug)]
 pub struct StdFile(std::fs::File);
 
+#[cfg(windows)]
+pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: `file` owns a live handle and `info` is a correctly
+    // sized, writable FILE_ID_INFO buffer for the duration of the call.
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.FileId.Identifier == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file identity is not stable",
+        ));
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
 impl VfsFile for StdFile {
     fn try_clone(&self) -> io::Result<Self> {
         self.0.try_clone().map(Self)
@@ -196,38 +226,7 @@ impl VfsFile for StdFile {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
-            };
-
-            fn identity(file: &std::fs::File) -> io::Result<FILE_ID_INFO> {
-                let mut info = FILE_ID_INFO::default();
-                // SAFETY: `file` owns a live handle and `info` is a correctly
-                // sized, writable FILE_ID_INFO buffer for the duration of the call.
-                let result = unsafe {
-                    GetFileInformationByHandleEx(
-                        file.as_raw_handle() as _,
-                        FileIdInfo,
-                        (&mut info as *mut FILE_ID_INFO).cast(),
-                        std::mem::size_of::<FILE_ID_INFO>() as u32,
-                    )
-                };
-                if result == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(info)
-            }
-            let a = identity(&self.0)?;
-            let b = identity(&other.0)?;
-            if a.FileId.Identifier == [0; 16] || b.FileId.Identifier == [0; 16] {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "file identity is not stable",
-                ));
-            }
-            Ok(a.VolumeSerialNumber == b.VolumeSerialNumber
-                && a.FileId.Identifier == b.FileId.Identifier)
+            Ok(windows_file_id(&self.0)? == windows_file_id(&other.0)?)
         }
         #[cfg(not(any(unix, windows)))]
         {
