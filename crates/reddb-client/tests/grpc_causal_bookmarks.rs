@@ -95,6 +95,145 @@ fn insert(runtime: &RedDBRuntime, id: u64) -> CausalBookmark {
     CausalBookmark::decode(&token).expect("decode commit bookmark")
 }
 
+const RELAY_CRASH_CHILD: &str = "REDDB_SDK_RELAY_CRASH_CHILD";
+
+#[test]
+fn sdk_relay_crash_child() {
+    let Some(path) = std::env::var_os(RELAY_CRASH_CHILD) else {
+        return;
+    };
+    let endpoint = std::env::var("REDDB_SDK_RELAY_CRASH_ENDPOINT").expect("primary endpoint");
+    let mut config = ReplicationConfig::replica(endpoint).with_term(7);
+    config.max_batch_size = 1;
+    config.poll_interval_ms = 10;
+    let _replica = RedDBRuntime::with_options(
+        RedDBOptions::persistent(std::path::PathBuf::from(path)).with_replication(config),
+    )
+    .expect("start replica child");
+    std::thread::sleep(Duration::from_secs(35));
+    panic!("replica did not reach the post-ACK crash point");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
+    let directory = tempfile::tempdir().expect("replica crash fixture");
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.path().join("primary.rdb"))
+            .with_replication(ReplicationConfig::primary().with_term(7)),
+    )
+    .expect("open primary");
+    primary
+        .execute_query("CREATE TABLE causal_items (id INT PRIMARY KEY, label TEXT)")
+        .expect("create table");
+    insert(&primary, 1);
+    let acknowledged = insert(&primary, 2);
+    let primary_address = serve_grpc(primary.clone(), listen());
+    let replica_path = directory.path().join("replica.rdb");
+    let options = RedDBOptions::persistent(&replica_path);
+    RedDBRuntime::with_options(options.clone())
+        .expect("initialize replica file")
+        .flush()
+        .expect("persist empty replica file");
+
+    let child_path = replica_path.clone();
+    let lsn = acknowledged.commit_lsn();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().expect("SDK test executable"))
+            .args(["sdk_relay_crash_child", "--exact", "--nocapture"])
+            .env(RELAY_CRASH_CHILD, child_path)
+            .env(
+                "REDDB_SDK_RELAY_CRASH_ENDPOINT",
+                primary_address.to_string(),
+            )
+            .env("REDDB_REPLICA_LOOP_CRASH_AT", "after_ack_before_relay")
+            .env("REDDB_REPLICA_LOOP_CRASH_LSN", lsn.to_string())
+            .env_remove("REDDB_REPLICATION_USERNAME")
+            .env_remove("REDDB_REPLICATION_API_KEY")
+            .env_remove("REDDB_REPLICATION_USERNAME_FILE")
+            .env_remove("REDDB_REPLICATION_API_KEY_FILE")
+            .status()
+            .expect("run native replica child")
+    })
+    .await
+    .expect("join replica child");
+    assert_eq!(status.code(), Some(177));
+    let slot = primary
+        .primary_replica_snapshots()
+        .into_iter()
+        .find(|slot| slot.last_durable_lsn == lsn)
+        .expect("primary durably received the ACK");
+    let mut plan = primary.primary_replica_file_plan().expect("file plan");
+    plan.root = reddb_server::replication::primary::PrimaryReplication::primary_replica_root_for(
+        &replica_path,
+    );
+    let segment = plan
+        .relay_dir(&slot.id)
+        .join(format!("relay-{lsn:020}-{lsn:020}.redwal"));
+    assert!(!segment.exists(), "ACK preceded relay file creation");
+
+    RedDBRuntime::with_options(options.clone())
+        .expect("open store for checkpoint with its WAL-backed relay")
+        .flush()
+        .expect("checkpoint while relay file is absent");
+    assert!(!segment.exists());
+    let replica = RedDBRuntime::with_options(
+        options
+            .clone()
+            .with_replication(ReplicationConfig::replica(primary_address.to_string()).with_term(7))
+            .with_replica_loop_enabled(false),
+    )
+    .expect("restart replica and reconstruct relay file");
+    assert!(segment.is_file());
+    let listener = listen();
+    let address = listener.local_addr().expect("replica address");
+    let server = RedDBGrpcServer::new(replica.clone());
+    let server = tokio::spawn(async move { server.serve_on(listener).await });
+    let client = Reddb::connect(&format!("grpc://{address}"))
+        .await
+        .expect("connect SDK to recovered replica");
+    let result = client
+        .query_with_options(
+            DELAYED_READ,
+            QueryOptions::causal(acknowledged, CausalReadOptions::with_deadline(DEADLINE)),
+        )
+        .await
+        .expect("read acknowledged row after restart");
+    assert_eq!(result.rows.len(), 1);
+    server.abort();
+    let _ = server.await;
+    replica
+        .record_failover_timeline_promotion(&slot.id, lsn)
+        .expect("promote recovered replica");
+    replica.flush().expect("persist promotion");
+    drop(replica);
+
+    let promoted = RedDBRuntime::with_options(
+        options.with_replication(ReplicationConfig::primary().with_term(8)),
+    )
+    .expect("open promoted primary");
+    let current = insert(&promoted, 3);
+    let address = serve_grpc(promoted, listen());
+    let client = Reddb::connect(&format!("grpc://{address}"))
+        .await
+        .expect("connect SDK after failover");
+    let error = client
+        .query_with_options(
+            DELAYED_READ,
+            QueryOptions::causal(acknowledged, CausalReadOptions::with_deadline(DEADLINE)),
+        )
+        .await
+        .expect_err("promoted primary fences the old term");
+    assert!(error.to_string().contains("term mismatch"), "{error}");
+    let result = client
+        .query_with_options(
+            "SELECT label FROM causal_items WHERE id >= 2",
+            QueryOptions::causal(current, CausalReadOptions::with_deadline(DEADLINE)),
+        )
+        .await
+        .expect("current term sees retained and new rows");
+    assert_eq!(result.rows.len(), 2);
+}
+
 struct ReplicaFixture {
     _directory: tempfile::TempDir,
     primary: RedDBRuntime,

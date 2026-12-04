@@ -82,6 +82,7 @@ fn replica_health_updated_at_unix_ms() -> u64 {
 const REPLICA_LOOP_CRASH_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_AT";
 const REPLICA_LOOP_CRASH_LSN_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_LSN";
 const REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK: &str = "after_cursor_before_ack";
+const REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY: &str = "after_ack_before_relay";
 pub(super) const REPLICA_LOOP_BEFORE_PROGRESS_COMMIT: &str = "before_progress_commit";
 
 pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
@@ -917,6 +918,7 @@ impl RedDBRuntime {
             // applying more WAL, and retain it until the primary accepts the ACK.
             let mut pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
             let mut prefetched = None;
+            let mut relay_files = tokio::task::JoinSet::new();
             let health_writer = ReplicaHealthWriter::start(self.clone());
             let persist_health_with_catchup =
                 |state: &str, message: &str, primary_lsn, oldest_lsn, catchup| {
@@ -1149,10 +1151,18 @@ impl RedDBRuntime {
                             }
                             pending_ack_lsn = None;
                         }
+                        if !chunk.records.is_empty() {
+                            // One durable relay slot per replica. A later commit may
+                            // reuse it only after the prior file has been verified.
+                            if let Some(result) = relay_files.join_next().await {
+                                result.expect("invariant: replica relay worker must complete");
+                            }
+                        }
                         {
                             let mut batch_applied_lsn = None;
                             let mut applied_relay_records: Vec<(u64, &[u8])> = Vec::new();
                             let mut progress_publication = None;
+                            let mut deferred_relay = false;
                             for record in &chunk.records {
                                 let Ok(change) = ChangeRecord::decode(&record.data) else {
                                     self.inner.replica_apply_metrics.record(
@@ -1186,10 +1196,11 @@ impl RedDBRuntime {
                                             change.lsn,
                                             Some(&cursor),
                                             actions,
+                                            true,
                                         )
                                     });
                                     progress_publication = Some(result.is_ok());
-                                    result
+                                    result.map(|pending| deferred_relay = pending)
                                 };
                                 let publisher = combine_publications.then_some(
                                     &mut publish_progress as &mut ReplicaProgressPublisher<'_>,
@@ -1318,8 +1329,9 @@ impl RedDBRuntime {
                                             applied_lsn,
                                             cursor.as_ref(),
                                             DeferredStoreWalActions::default(),
+                                            false,
                                         )
-                                    })
+                                    }).map(|_| ())
                                 };
                                 if let Err(err) = persisted {
                                     persist_health(
@@ -1359,14 +1371,40 @@ impl RedDBRuntime {
                                         .await)
                                     };
                                     let acknowledge = async {
-                                        acknowledge_replica_cursor(
+                                        let acked = acknowledge_replica_cursor(
                                             &mut client,
                                             &request_auth,
                                             self,
                                             &replica_id,
                                             applied_lsn,
                                         )
-                                        .await?;
+                                        .await;
+                                        if deferred_relay {
+                                            assert!(relay_files.is_empty());
+                                            if acked.is_ok() {
+                                                maybe_crash_replica_loop(
+                                                    REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY,
+                                                    applied_lsn,
+                                                );
+                                            }
+                                            let runtime = self.clone();
+                                            let id = replica_id.clone();
+                                            relay_files.spawn(async move {
+                                                loop {
+                                                    let runtime = runtime.clone();
+                                                    let id = id.clone();
+                                                    let result = tokio::task::spawn_blocking(move || {
+                                                        runtime.materialize_pending_replica_relay(&id)
+                                                    }).await.expect("invariant: replica relay file write must complete");
+                                                    match result {
+                                                        Ok(()) => break,
+                                                        Err(error) => tracing::warn!(%error, applied_lsn, "retrying replica relay file"),
+                                                    }
+                                                    tokio::time::sleep(std::time::Duration::from_millis(poll_ms.max(250))).await;
+                                                }
+                                            });
+                                        }
+                                        acked?;
                                         if advanced {
                                             health_writer.publish();
                                         } else {
