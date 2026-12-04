@@ -72,6 +72,15 @@ filter = 'test(=storage::unified::store::commit::storage_apocalypse::checkpoint_
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Each test of a checkpoint deferral starts a child process that builds a
+# 30,000-row store, holds scans across checkpoints and is killed with SIGKILL,
+# then recovers and compares every row, key and index lookup. One stage needs
+# about 40 s of a whole machine in a debug build.
+[[profile.default.overrides]]
+filter = 'test(storage::unified::store::checkpoint_delta::reader_deferral_tests::)'
+threads-required = "num-cpus"
+slow-timeout = { period = "60s", terminate-after = 6 }
+
 # CI profile: fail on the first execution so intermittent regressions stay
 # visible. Keep the hard per-test timeout and the runner's JUnit report.
 [profile.ci]
@@ -111,6 +120,12 @@ retries = 0
 filter = 'test(=storage::unified::store::commit::storage_apocalypse::checkpoint_and_recovery_crash_matrix) | test(=storage::unified::store::commit::storage_apocalypse::cold_checkpoint_and_recovery_crash_matrix)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 5 }
+retries = 0
+
+[[profile.ci.overrides]]
+filter = 'test(storage::unified::store::checkpoint_delta::reader_deferral_tests::)'
+threads-required = "num-cpus"
+slow-timeout = { period = "60s", terminate-after = 6 }
 retries = 0
 
 [profile.ci.junit]

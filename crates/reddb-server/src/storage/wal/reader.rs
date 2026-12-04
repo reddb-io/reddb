@@ -28,6 +28,18 @@ impl WalReader {
         })
     }
 
+    /// Open the WAL positioned at `offset`, a frame boundary this process
+    /// has already read up to. An offset inside the header reads from the
+    /// first frame.
+    pub(crate) fn open_at<P: AsRef<Path>>(path: P, offset: u64) -> io::Result<Self> {
+        let mut wal = Self::open(path)?;
+        if offset > wal.position {
+            wal.reader.seek(SeekFrom::Start(offset))?;
+            wal.position = offset;
+        }
+        Ok(wal)
+    }
+
     /// Iterate over records
     /// Returns iterator that yields (LSn, WalRecord)
     pub fn iter(self) -> WalIterator {

@@ -1003,7 +1003,7 @@ impl RedDB {
             return Ok(());
         }
         let _publication = self.store.vault_publication_lock.lock();
-        self.flush_local_data(false, None)?;
+        self.flush_local_data(false, None, Default::default())?;
         self.finish_local_flush()
     }
 
@@ -1012,6 +1012,7 @@ impl RedDB {
     pub(crate) fn flush_local_after_runtime_snapshots(
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
+        deferral: crate::storage::unified::store::ReaderDeferral,
         finish_cut: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.paged_mode || self.options.read_only {
@@ -1019,7 +1020,7 @@ impl RedDB {
             finish_cut();
             return Ok(());
         }
-        self.flush_local_data(true, prepared)?;
+        self.flush_local_data(true, prepared, deferral)?;
         finish_cut();
         self.finish_local_flush()
     }
@@ -1028,6 +1029,7 @@ impl RedDB {
         &self,
         runtime_snapshots_durable: bool,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
+        deferral: crate::storage::unified::store::ReaderDeferral,
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
@@ -1050,7 +1052,8 @@ impl RedDB {
                     "metadata-publication",
                 );
                 if runtime_snapshots_durable {
-                    self.store.persist_after_runtime_snapshots(prepared)?;
+                    self.store
+                        .persist_after_runtime_snapshots(prepared, deferral)?;
                 } else {
                     self.store.persist()?;
                 }

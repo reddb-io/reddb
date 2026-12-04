@@ -105,7 +105,8 @@ jobs:
         run: |
           mkdir -p target/storage-recovery
           set -o pipefail
-          make test-storage-apocalypse 2>&1 | tee target/storage-recovery/native.log
+          # -k: a failing suite does not keep the ones after it from running.
+          make -k test-storage-apocalypse 2>&1 | tee target/storage-recovery/native.log
       - name: Power cuts, torn writes and failed synchronization
         if: ${{ !cancelled() }}
         run: |
