@@ -28,7 +28,11 @@ struct ResultCacheRowUpdate {
 
 impl ResultCacheRowUpdate {
     fn from_action(action: &StoreWalAction, format_version: u32) -> Option<Self> {
-        let StoreWalAction::BulkUpsertEntityRecords { collection, records } = action else {
+        let StoreWalAction::BulkUpsertEntityRecords {
+            collection,
+            records,
+        } = action
+        else {
             return None;
         };
         let [before, after] = records.as_slice() else {
@@ -535,18 +539,16 @@ impl UnifiedStore {
             changed.insert(collection.clone());
             true
         });
-        let row_updates = if scoped
-            && actions.len() <= 16
-            && state.ranges_enabled.load(Ordering::Relaxed)
-        {
-            let format = self.format_version();
-            actions
-                .iter()
-                .map(|action| ResultCacheRowUpdate::from_action(action, format))
-                .collect()
-        } else {
-            None
-        };
+        let row_updates =
+            if scoped && actions.len() <= 16 && state.ranges_enabled.load(Ordering::Relaxed) {
+                let format = self.format_version();
+                actions
+                    .iter()
+                    .map(|action| ResultCacheRowUpdate::from_action(action, format))
+                    .collect()
+            } else {
+                None
+            };
         history.push_back(CachePublication {
             epoch: next,
             collections: scoped.then_some(changed),

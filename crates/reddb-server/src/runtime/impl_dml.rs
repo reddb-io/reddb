@@ -2581,7 +2581,9 @@ impl RedDBRuntime {
 
         if affected > 0 {
             let native_row_update = query.target == UpdateTarget::Rows
-                && published_mutations.iter().all(|item| item.autocommit_update.is_some());
+                && published_mutations
+                    .iter()
+                    .all(|item| item.autocommit_update.is_some());
             self.note_table_write_with_ranges(&query.table, native_row_update);
         }
         if query.claim_limit.is_some() {
@@ -2795,7 +2797,9 @@ impl RedDBRuntime {
 
         if affected > 0 {
             let native_row_update = query.target == UpdateTarget::Rows
-                && published_mutations.iter().all(|item| item.autocommit_update.is_some());
+                && published_mutations
+                    .iter()
+                    .all(|item| item.autocommit_update.is_some());
             self.note_table_write_with_ranges(&query.table, native_row_update);
         }
 

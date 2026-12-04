@@ -881,7 +881,9 @@ impl RedDBRuntime {
                         if entry.range.as_ref().is_some_and(|range| {
                             range.table == table
                                 && store.result_cache_range_unchanged_since(
-                                    entry.data_epoch, &entry.scopes, Some(range),
+                                    entry.data_epoch,
+                                    &entry.scopes,
+                                    Some(range),
                                 )
                         }) {
                             entry.data_epoch = epoch;
@@ -908,13 +910,19 @@ impl RedDBRuntime {
             let invalidated = |key: &String, entry: &RuntimeResultCacheEntry| {
                 entry.scopes.contains(table) && !retained_ranges.contains(key)
             };
-            let has_match = blob_entries.0.iter().any(|(key, entry)| invalidated(key, entry));
-            let has_durable_match = blob_entries.0.iter().any(|(key, entry)| {
-                !blob_entries.4.contains(key) && invalidated(key, entry)
-            });
+            let has_match = blob_entries
+                .0
+                .iter()
+                .any(|(key, entry)| invalidated(key, entry));
+            let has_durable_match = blob_entries
+                .0
+                .iter()
+                .any(|(key, entry)| !blob_entries.4.contains(key) && invalidated(key, entry));
             let invalidate_namespace = blob_entries.2 || has_durable_match;
             if invalidate_namespace {
-                blob_entries.0.retain(|key, _| retained_ranges.contains(key));
+                blob_entries
+                    .0
+                    .retain(|key, _| retained_ranges.contains(key));
                 blob_entries.2 = self.invalidate_blob_result_namespace();
             } else if has_match {
                 blob_entries.0.retain(|key, entry| !invalidated(key, entry));
