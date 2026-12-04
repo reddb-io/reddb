@@ -476,7 +476,14 @@ impl RedDBRuntime {
                 let version = pager.header().ok()?.version.max(required_version);
                 pager.fence_file_format_version(version).ok()?;
             } else {
-                self.checkpoint_local().ok()?;
+                // Sealing the epoch appends WAL and rotates the alternate root onto
+                // the selected snapshot. An embedded snapshot validated on open
+                // already fences older readers when both roots reference it.
+                if store.config().embedded_wal_path.is_none()
+                    || !store.result_cache_snapshot_format_current()
+                {
+                    self.checkpoint_local().ok()?;
+                }
                 #[cfg(test)]
                 self.index_store_ref().mutation_test_hook(
                     "",

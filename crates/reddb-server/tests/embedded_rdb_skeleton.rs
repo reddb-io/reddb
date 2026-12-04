@@ -324,3 +324,97 @@ fn clean_embedded_reopen_preserves_the_published_snapshot() {
         Some(&Value::text("FIVE"))
     );
 }
+
+#[test]
+fn first_count_reuses_the_validated_embedded_snapshot() {
+    let directory = temp_dir("first_count_snapshot");
+    let path = directory.path().join("data.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    {
+        let rt = open();
+        rt.execute_query("CREATE TABLE events (id INT)").unwrap();
+        rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
+            .unwrap();
+        rt.flush().unwrap();
+    }
+    let snapshot = || {
+        let a = EmbeddedRdbArtifact::open_strict_manifest(&path).unwrap();
+        (
+            a.manifest.snapshot_offset,
+            a.manifest.snapshot_bytes,
+            path.metadata().unwrap().len(),
+        )
+    };
+    let initial = snapshot();
+    let query = "SELECT COUNT(*) AS n FROM events WHERE id > 0";
+    let count = |rt: &RedDBRuntime| {
+        rt.execute_query(query).unwrap().result.records[0]
+            .get("n")
+            .unwrap()
+            .clone()
+    };
+    {
+        let rt = open();
+        assert_eq!(count(&rt), Value::Integer(2));
+        assert_eq!(snapshot(), initial);
+        assert_eq!(count(&rt), Value::Integer(2));
+        rt.execute_query("DELETE FROM events WHERE id = 1").unwrap();
+        assert_eq!(count(&rt), Value::Integer(1));
+    }
+    assert_eq!(count(&open()), Value::Integer(1));
+}
+
+#[test]
+fn interrupted_first_count_preserves_committed_rows() {
+    const CHILD_PATH: &str = "REDDB_FIRST_COUNT_CHILD_PATH";
+    const CRASH_POINT: &str = "REDDB_FIRST_COUNT_CRASH_POINT";
+    let query = "SELECT COUNT(*) AS n FROM events";
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
+        std::env::set_var(
+            "REDDB_EMBEDDED_RDB_CRASH_AT",
+            std::env::var(CRASH_POINT).unwrap(),
+        );
+        rt.execute_query(query).unwrap();
+        panic!("first cache activation missed the injected crash");
+    }
+
+    let dir = temp_dir("interrupted_first_count");
+    let seed = dir.path().join("seed.rdb");
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&seed)).unwrap();
+        rt.execute_query("CREATE TABLE events (id INT)").unwrap();
+        rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
+            .unwrap();
+        rt.flush().unwrap();
+    }
+    for point in [
+        "wal_after_frame_write",
+        "wal_after_frame_sync",
+        "wal_after_superblock_write",
+    ] {
+        let path = dir.path().join(format!("{point}.rdb"));
+        fs::copy(&seed, &path).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "interrupted_first_count_preserves_committed_rows",
+            ])
+            .env(CHILD_PATH, &path)
+            .env(CRASH_POINT, point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(173), "{point}");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let count = || {
+            rt.execute_query(query).unwrap().result.records[0]
+                .get("n")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(count(), Value::Integer(2), "{point}");
+        rt.execute_query("INSERT INTO events (id) VALUES (3)")
+            .unwrap();
+        assert_eq!(count(), Value::Integer(3), "{point}");
+    }
+}
