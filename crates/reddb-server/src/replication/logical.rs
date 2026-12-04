@@ -12,6 +12,7 @@ use crate::replication::cdc::{
 use crate::replication::fence::{FenceVerdict, MemoryTermStore, TermFence};
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
+use reddb_engine::storage::store_wal::StoreWalAction;
 
 pub(crate) type ReplicaProgressPublisher<'a> =
     dyn FnMut(DeferredStoreWalActions) -> RedDBResult<()> + 'a;
@@ -778,6 +779,15 @@ impl LogicalChangeApplier {
                 .get_collection(&record.collection)
                 .map(|manager| manager.query_all(|_| true))
                 .unwrap_or_default(),
+            _ if publish_progress.is_some() => store
+                .try_get(
+                    &record.collection,
+                    EntityId::new(record.entity_id),
+                    usize::MAX,
+                )
+                .map_err(|error| RedDBError::Internal(error.to_string()))?
+                .into_iter()
+                .collect(),
             _ => store
                 .get(&record.collection, EntityId::new(record.entity_id))
                 .into_iter()
@@ -799,6 +809,25 @@ impl LogicalChangeApplier {
                 );
             }
         }
+        // Only stage fresh rows in an existing collection. A failed combined
+        // publication can then remove the insert without restoring preimages.
+        let publish_progress = publish_progress.filter(|_| {
+            record.entity_id != 0
+                && previous.is_empty()
+                && metadata.is_none()
+                && store.get_collection(&record.collection).is_some()
+        });
+        let discard_prepared_insert = || {
+            store
+                .apply_replayed_action(
+                    &StoreWalAction::DeleteEntityRecord {
+                        collection: record.collection.clone(),
+                        entity_id: record.entity_id,
+                    },
+                    true,
+                )
+                .map_err(|error| RedDBError::Internal(error.to_string()))
+        };
         let mut capture = (!UnifiedStore::deferred_store_wal_capture_active())
             .then(|| crate::storage::unified::store::StoreWalCaptureGuard::begin(None));
         let mut replayed_xid = 0;
@@ -1082,6 +1111,10 @@ impl LogicalChangeApplier {
                 for index in indexes.list_indices(&record.collection) {
                     indexes.drop_index(&index.name, &record.collection);
                 }
+                if publish_progress.is_some() {
+                    drop(capture.take());
+                    discard_prepared_insert()?;
+                }
                 return Err(RedDBError::Internal(error));
             }
         }
@@ -1097,6 +1130,7 @@ impl LogicalChangeApplier {
                         indexes.drop_index(&index.name, &record.collection);
                     }
                 }
+                discard_prepared_insert()?;
                 return Err(error);
             }
             observe_committed_xid();
@@ -1722,6 +1756,55 @@ mod tests {
         );
         assert_eq!(applier.last_applied_lsn(), 2);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn replay_publication_error_discards_the_prepared_insert_for_retry() {
+        let directory = tempfile::tempdir().expect("temporary replica directory");
+        let db = RedDB::with_options(crate::RedDBOptions::persistent(
+            directory.path().join("replica.rdb"),
+        ))
+        .expect("open native replica");
+        let store = db.store();
+        store
+            .create_collection("users")
+            .expect("create target table");
+        let applier = LogicalChangeApplier::new(0);
+        let change = record(1, b"row for retry");
+        let id = EntityId::new(change.entity_id);
+        let mut fail = |actions: DeferredStoreWalActions| {
+            assert!(!actions.is_empty());
+            Err(RedDBError::Internal("injected relay write failure".into()))
+        };
+        assert!(applier
+            .apply_fenced_with_progress(&db, &change, ApplyMode::Replica, None, Some(&mut fail))
+            .is_err());
+        assert_eq!(applier.last_applied_lsn(), 0);
+        assert!(store.try_get("users", id, usize::MAX).unwrap().is_none());
+
+        let mut publish = |actions| {
+            store
+                .publish_replica_control_with_wal(
+                    None,
+                    &crate::json!({"last_applied_lsn": 1}),
+                    actions,
+                )
+                .map_err(RedDBError::from)
+        };
+        assert_eq!(
+            applier
+                .apply_fenced_with_progress(
+                    &db,
+                    &change,
+                    ApplyMode::Replica,
+                    None,
+                    Some(&mut publish)
+                )
+                .expect("retry the same WAL record"),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(applier.last_applied_lsn(), 1);
+        assert!(store.try_get("users", id, usize::MAX).unwrap().is_some());
     }
 
     #[test]
