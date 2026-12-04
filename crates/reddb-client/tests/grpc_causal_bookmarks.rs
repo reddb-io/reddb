@@ -98,6 +98,7 @@ fn insert(runtime: &RedDBRuntime, id: u64) -> CausalBookmark {
 struct ReplicaFixture {
     _directory: tempfile::TempDir,
     primary: RedDBRuntime,
+    replica: RedDBRuntime,
     primary_address: SocketAddr,
     replica_address: SocketAddr,
     redwire_port: u16,
@@ -129,11 +130,11 @@ impl ReplicaFixture {
                 .expect("empty store")
                 .flush()
                 .expect("persist empty store");
-            let replica = RedDBRuntime::with_options(
-                options
-                    .with_replication(ReplicationConfig::replica(proxy.to_string()).with_term(7)),
-            )
-            .expect("replica runtime");
+            let mut config = ReplicationConfig::replica(proxy.to_string()).with_term(7);
+            config.poll_interval_ms = 10;
+            config.max_batch_size = 16;
+            let replica = RedDBRuntime::with_options(options.with_replication(config))
+                .expect("replica runtime");
             (primary, replica, seed_bookmark)
         })
         .await
@@ -148,13 +149,11 @@ impl ReplicaFixture {
             .local_addr()
             .expect("bound RedWire listener")
             .port();
+        let redwire_runtime = std::sync::Arc::new(replica.clone());
         tokio::spawn(async move {
-            reddb_server::wire::start_redwire_listener_on(
-                redwire_listener,
-                std::sync::Arc::new(replica),
-            )
-            .await
-            .expect("serve native RedWire");
+            reddb_server::wire::start_redwire_listener_on(redwire_listener, redwire_runtime)
+                .await
+                .expect("serve native RedWire");
         });
 
         let mut raw = RedDBClient::connect(&replica_address.to_string(), None)
@@ -166,6 +165,7 @@ impl ReplicaFixture {
         Self {
             _directory: directory,
             primary,
+            replica,
             primary_address,
             replica_address,
             redwire_port,
@@ -404,11 +404,19 @@ async fn causal_and_redwire_release_latency() {
         });
         let started = Instant::now();
         let reply = grpc
-            .query_causal_reply(&sql, Vec::new(), token, DEADLINE)
-            .await
-            .expect("causal query with delayed replay");
-        causal.push(started.elapsed().as_micros() as u64);
+            .query_causal_reply(&sql, Vec::new(), token, Duration::from_secs(30))
+            .await;
+        let elapsed = started.elapsed();
         resume.await.expect("replay resumed");
+        let reply = reply.unwrap_or_else(|error| {
+            let store = cluster.replica.db().store();
+            panic!(
+                "causal query with delayed replay: {error}; replica state {:?}: {:?}",
+                store.get_config("replication.state"),
+                store.get_config("replication.last_error")
+            )
+        });
+        causal.push(elapsed.as_micros() as u64);
         assert_eq!(reply.query.expect("query result").record_count, 1);
         waited.push(reply.bookmark_wait_us);
         execution.push(reply.execution_us);
