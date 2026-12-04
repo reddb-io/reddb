@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.48.6
+
+### Patch Changes
+
+- [#3155](https://github.com/reddb-io/reddb/pull/3155) [`c0d12e7`](https://github.com/reddb-io/reddb/commit/c0d12e7f64639c3c634e7b9231d3c03e9321be95) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up unfiltered COUNT(\*) on embedded tables using exact collection metadata when the transaction can see all counted rows. Preserve row visibility checks for other snapshots.
+
+- [#3142](https://github.com/reddb-io/reddb/pull/3142) [`7206f49`](https://github.com/reddb-io/reddb/commit/7206f496623484b2d8b4e0d2fa53c6d0cc7a267e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve signed numeric literals across repeated queries on the same connection. Filtered aggregates on declared tables resolve column positions once per statement and create a temporary directory only when a batch spills to disk.
+
+  During an unindexed aggregate scan, discard definite integer equality mismatches before checking row visibility. Matching rows retain the usual visibility checks, and serializable reads and budgeted scans retain their existing visitation order.
+
+  Accumulate ungrouped COUNT(\*) queries in one counter after each row passes its visibility checks and WHERE clause.
+
+  Reuse the physical column positions and proven integer equality result during aggregate scans over rows with the same layout.
+
 ## 1.48.5
 
 ### Patch Changes
