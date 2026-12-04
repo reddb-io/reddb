@@ -1520,8 +1520,14 @@ impl IndexStore {
     pub(crate) fn replace_non_queryable_collections(
         &self,
         collections: impl IntoIterator<Item = String>,
-    ) {
-        *self.non_queryable_collections.write() = collections.into_iter().collect();
+    ) -> bool {
+        let next = collections.into_iter().collect();
+        let mut current = self.non_queryable_collections.write();
+        if *current == next {
+            return false;
+        }
+        *current = next;
+        true
     }
 
     /// The caller exclusively fences collection topology until publication.

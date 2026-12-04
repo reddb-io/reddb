@@ -176,11 +176,16 @@ impl RedDBRuntime {
                     .then_some(status.collection)
                     .flatten()
             });
-        self.inner
+        let changed = self
+            .inner
             .index_store
             .replace_non_queryable_collections(non_queryable);
         self.invalidate_plan_cache();
-        self.invalidate_result_cache();
+        // On reopen the durable result cache is already protected by the data
+        // epoch. Flush it when restoring a gate actually changes visibility.
+        if changed {
+            self.invalidate_result_cache();
+        }
     }
 
     pub(crate) fn close_runtime_index_gate(&self, name: &str) {
