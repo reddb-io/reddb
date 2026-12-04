@@ -197,6 +197,15 @@ pub(crate) fn set_checkpoint_hook(hook: impl FnOnce() + Send + 'static) {
     *CHECKPOINT_HOOK.lock() = Some(Box::new(hook));
 }
 
+impl UnifiedStore {
+    /// Forget what the last checkpoint published of `collection`, as a store
+    /// just opened may not know it: the next checkpoint cannot defer it.
+    #[cfg(test)]
+    pub(crate) fn forget_checkpoint_version_for_test(&self, collection: &str) {
+        self.checkpoint_versions.write().remove(collection);
+    }
+}
+
 #[cfg(test)]
 fn run_checkpoint_hook() {
     let hook = CHECKPOINT_HOOK.lock().take();
@@ -3269,7 +3278,14 @@ impl UnifiedStore {
         // installation does not wait for one with the writers held. A reader
         // that holds the lock past the bounded wait leaves the collection
         // where the previous checkpoint published it.
+        //
+        // A collection that can be neither locked nor deferred (no version of
+        // it was published since the store opened) is installed whatever it
+        // waits for, as without deferral. No base stays locked then: a reader
+        // of that collection may be waiting for another base this loop
+        // locked, and holding that one through the wait would be a cycle.
         if let Some(wait) = backing_wait {
+            let mut install_blocking = false;
             for (name, staged) in std::mem::take(&mut pending_installs) {
                 let manager = collections
                     .get(&name)
@@ -3286,9 +3302,11 @@ impl UnifiedStore {
                 let (Some(previous), Some(published)) =
                     (previous_versions.get(&name), btree_indices.get(&name))
                 else {
+                    install_blocking = true;
                     continue;
                 };
                 if !previous.manager.ptr_eq(&Arc::downgrade(manager)) {
+                    install_blocking = true;
                     continue;
                 }
                 let kept = self.defer_for_reader(
@@ -3310,6 +3328,12 @@ impl UnifiedStore {
                 }
                 checkpoint_versions.insert(name.clone(), kept);
                 deferred_for_readers.push(name);
+            }
+            if install_blocking {
+                tracing::info!(
+                    "checkpoint installs every copy without holding a base: a reader holds a collection it cannot defer"
+                );
+                reservations.clear();
             }
         }
         // Collections whose published tree this checkpoint replaces: their

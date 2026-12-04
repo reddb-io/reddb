@@ -87,10 +87,14 @@ A checkpoint by write volume does it too only with
   made, the base of each copied table is locked, within the same bounded
   wait, until the copy is installed: scans and cursors of that table wait for
   the index rebuild and the publication, not for the copy; a reader then
-  holding the lock gets the copy dropped and the table deferred. A base that
-  only a delta applied in place changed, or a first base of a table that
-  never had one, is left as it is when a reader holds it: the old base (or
-  none) and the resident rows read the same. A table without a base whose
+  holding the lock gets the copy dropped and the table deferred. A copied
+  table that cannot be deferred (nothing of it was published since the store
+  opened) is installed however long its reader takes, as without deferral;
+  the checkpoint first releases every base it locked, since that reader may
+  be waiting for one of them. A base that only a delta applied in place
+  changed, or a first base of a table that never had one, is left as it is
+  when a reader holds it: the old base (or none) and the resident rows read
+  the same. A table without a base whose
   indexes are published is copied by the next checkpoint, never given a
   delta, so its data tree and indexes stay in step.
 - That checkpoint does not cut the WAL, which holds the table's changes

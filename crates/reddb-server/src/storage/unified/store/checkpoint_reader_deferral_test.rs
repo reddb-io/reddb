@@ -1087,7 +1087,9 @@ fn open_profile(path: &Path, profile: Profile) -> RedDBRuntime {
                 crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
             .expect("paged profile")
-            .with_memory_budget(64 * 1024 * 1024),
+            // Every row stays resident without bounded residency, and the
+            // scenario's tables with their WAL replay outgrow 64 MiB.
+            .with_memory_budget(256 * 1024 * 1024),
     )
     .expect("open runtime");
     runtime.stop_background_tasks_for_test();
@@ -1219,7 +1221,10 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
             point.is_none(),
             "the kill at {name}:{point:?} was not reached"
         );
-        if stage.is_none() {
+        // Not with the two transactions of the first deferral still open:
+        // lookups by key are then answered by scans (about 250 ms each in a
+        // debug build), and the check is made once they end instead.
+        if stage.is_none() && name != "first-deferral" {
             check_invariants(
                 scenario.runtime,
                 &scenario.tables(),
@@ -1302,6 +1307,13 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         scenario.sql("ROLLBACK");
         clear_current_connection_id();
         scenario.add_score_model_only("ratings", 5_000..5_010, 7_000);
+    }
+    if stage.is_none() {
+        check_invariants(
+            &runtime,
+            &scenario.tables(),
+            &format!("{profile:?} after the first deferral, transactions ended"),
+        );
     }
     scenario.add_score("ratings", 2_000..2_100, 1_000);
     scenario.delete("ratings", 3_000..3_050);
@@ -2191,5 +2203,110 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         "grp",
         false,
         "after the copy",
+    );
+}
+
+/// A reader that holds one table and then reads another, while a checkpoint
+/// copies both: the checkpoint has locked the second table's base for its
+/// installation, and the first table cannot be deferred (nothing of it was
+/// published since the store opened), so its copy is installed whatever it
+/// waits for. Waiting for that reader with the second base locked would be a
+/// cycle; the checkpoint installs every copy with no base locked instead.
+#[test]
+fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
+    let _deadline = Deadline::new("reader of two tables", Duration::from_secs(600));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let runtime = wide_store(directory.path());
+    let rows = 2 * crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS as usize + 500;
+    for start in (0..rows).step_by(500) {
+        let values = (start..(start + 500).min(rows))
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!("INSERT INTO other (id, grp) VALUES {values}"))
+            .expect("load other");
+    }
+    runtime.checkpoint().expect("other on disk");
+    // More changes than a delta takes: both tables are copied.
+    for table in ["wide", "other"] {
+        runtime
+            .execute_query(&format!("UPDATE {table} SET grp = 1 WHERE id < 6000"))
+            .expect("update");
+    }
+    runtime
+        .db()
+        .store()
+        .forget_checkpoint_version_for_test("other");
+    let wide = runtime.db().store().get_collection("wide").expect("wide");
+    let other = runtime.db().store().get_collection("other").expect("other");
+    assert!(wide.has_backing() && other.has_backing());
+    let mut resident = std::collections::HashSet::new();
+    other.for_each_entity(|entity| {
+        resident.insert(entity.id);
+        true
+    });
+    let (go, go_rx) = mpsc::channel::<()>();
+    let (entered, entered_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut waited = None;
+        other
+            .try_for_each_entity(usize::MAX, |entity| {
+                // Stop on a base row (a resident one is visited under a
+                // segment lock the writers of the checkpoint wait for).
+                if resident.contains(&entity.id) {
+                    return true;
+                }
+                let _ = entered.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(120));
+                // Past the bounded wait for `other`'s base: `wide`'s base is
+                // locked for its installation by now.
+                std::thread::sleep(Duration::from_millis(300));
+                let started = Instant::now();
+                wide.try_for_each_entity(usize::MAX, |_| false)
+                    .expect("read wide");
+                waited = Some(started.elapsed());
+                false
+            })
+            .expect("read other");
+        waited.expect("the reader read wide")
+    });
+    entered_rx.recv().expect("the reader holds other");
+    set_checkpoint_hook(move || {
+        let _ = go.send(());
+    });
+    let started = Instant::now();
+    let deferred = runtime
+        .checkpoint_deferring_read_collections()
+        .expect("checkpoint")
+        .expect("deferral available");
+    let took = started.elapsed();
+    let waited = reader.join().expect("reader");
+    eprintln!("checkpoint {took:?}, deferred {deferred:?}, reader waited for wide {waited:?}");
+    // With `wide`'s base kept locked, the reader waits for the rest of the
+    // checkpoint (7.5 s in a debug build) if `wide` is installed first, and
+    // forever (this test's deadline) if `other` is.
+    assert!(
+        waited < Duration::from_secs(2),
+        "the reader of other waited {waited:?} for wide's base"
+    );
+    assert!(
+        !deferred.contains(&"other".to_string()),
+        "other cannot be deferred: {deferred:?}"
+    );
+    assert_eq!(
+        scalar(&runtime, "SELECT COUNT(*) AS n FROM other WHERE grp = 1"),
+        6_000
+    );
+    assert_eq!(
+        scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+        6_000
+    );
+    check_invariants_on(
+        &runtime,
+        &["wide".to_string(), "other".to_string()],
+        "grp",
+        false,
+        "after the checkpoint",
     );
 }
