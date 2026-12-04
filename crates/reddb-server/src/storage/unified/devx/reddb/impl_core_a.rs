@@ -906,13 +906,14 @@ impl RedDB {
         // loading the snapshot; publish that recovered value before boot writes.
         store.load_result_cache_epoch()?;
         if let Some((snapshot_lsn, replica_id)) = &replica_bootstrap {
-            store.set_config_tree(
+            store.try_set_config_tree(
                 "replication",
                 &crate::json!({
                     "last_applied_lsn": snapshot_lsn,
+                    "replayed_wal": "",
                     "replica_id": replica_id,
                 }),
-            );
+            )?;
         }
         // Initialize primary replication state if configured as primary.
         let replication = match &options.replication.role {

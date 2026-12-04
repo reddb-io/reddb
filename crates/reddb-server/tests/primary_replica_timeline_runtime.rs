@@ -173,9 +173,11 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
             &promoted_path,
         )
         .expect("materialize the future promoted replica");
-    source
+    let divergent_bookmark = source
         .execute_query("INSERT INTO promotion_items (id, name) VALUES (3, 'old-branch-only')")
-        .expect("old primary extends its divergent branch");
+        .expect("old primary extends its divergent branch")
+        .bookmark
+        .expect("bookmark for the divergent commit");
     let divergent_lsn = source.primary_logical_head_lsn();
     assert!(shared_slot_lsn < fork_lsn && fork_lsn < divergent_lsn);
     source.flush().expect("persist old branch");
@@ -212,7 +214,7 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
     candidate.flush().expect("persist promotion");
     drop(candidate);
 
-    for _ in 0..2 {
+    for new_id in [4, 5] {
         let promoted = RedDBRuntime::with_options(
             options(&promoted_path).with_replication(ReplicationConfig::primary().with_term(2)),
         )
@@ -255,12 +257,159 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
                 .expect("cold point read before scan");
             assert_eq!(row.result.len(), usize::from(id != 3));
         }
+        let committed = promoted
+            .execute_query(&format!(
+                "INSERT INTO promotion_items (id, name) VALUES ({new_id}, 'promoted')"
+            ))
+            .expect("write on the new timeline");
+        assert!(promoted.primary_logical_head_lsn() >= divergent_lsn);
+        let mut session = promoted.causal_session();
+        session
+            .inject_bookmark(&divergent_bookmark)
+            .expect("inject old primary's bookmark");
+        let error = session
+            .execute_query("SELECT name FROM promotion_items WHERE id = 3")
+            .expect_err("a matching LSN on the new term cannot satisfy a divergent bookmark");
+        assert!(error.to_string().contains("term"), "{error}");
+        session
+            .inject_bookmark(&committed.bookmark.expect("new primary bookmark"))
+            .expect("inject current bookmark");
+        let row = session
+            .execute_query(&format!(
+                "SELECT name FROM promotion_items WHERE id = {new_id}"
+            ))
+            .expect("new primary can satisfy its own bookmark");
+        assert_eq!(
+            row.result.records[0].get("name").and_then(|v| v.as_text()),
+            Some("promoted")
+        );
         promoted.flush().expect("persist imported slots");
     }
     assert!(
         !catalog_path.exists(),
         "canonical slots must remain inside the database"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
+    use reddb_server::grpc::RedDBGrpcServer;
+    use reddb_server::replication::CausalBookmark;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    // Keep the primary's WAL stream paused until the causal read has started.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test primary");
+    let endpoint = listener.local_addr().expect("bound address").to_string();
+    let (primary, replica, token) = tokio::task::spawn_blocking(move || {
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
+        )
+        .expect("primary");
+        primary
+            .execute_query("CREATE TABLE causal_items (id INT PRIMARY KEY, name TEXT)")
+            .expect("create table");
+        let token = primary
+            .execute_query("INSERT INTO causal_items (id, name) VALUES (1, 'replayed')")
+            .expect("write on primary")
+            .bookmark
+            .expect("write bookmark");
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::in_memory()
+                .with_replication(ReplicationConfig::replica(endpoint).with_term(7)),
+        )
+        .expect("replica");
+        (primary, replica, token)
+    })
+    .await
+    .expect("start test nodes");
+    let bookmark = CausalBookmark::decode(&token).expect("decode bookmark");
+    let timeout = replica
+        .wait_for_bookmark(&bookmark, Duration::from_millis(20))
+        .expect_err("unapplied WAL must time out");
+    assert!(timeout.to_string().contains("timed out"), "{timeout}");
+
+    let (started, start_signal) = tokio::sync::oneshot::channel();
+    let (complete, mut result) = tokio::sync::oneshot::channel();
+    let mut session = replica.causal_session();
+    session
+        .inject_bookmark(&token)
+        .expect("inject primary bookmark");
+    let reader = tokio::task::spawn_blocking(move || {
+        started.send(()).expect("signal reader start");
+        let outcome = session.execute_query(
+            "WITH items AS (SELECT name FROM causal_items WHERE id = 1) SELECT name FROM items",
+        );
+        let _ = complete.send(outcome);
+    });
+    start_signal.await.expect("reader scheduled");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut result)
+            .await
+            .is_err(),
+        "CTE read finished before replay"
+    );
+
+    let service = tokio::spawn(async move {
+        RedDBGrpcServer::new(primary)
+            .serve_on(listener)
+            .await
+            .expect("serve test primary");
+    });
+    let rows = tokio::time::timeout(Duration::from_secs(8), result)
+        .await
+        .expect("replica caught up")
+        .expect("reader responded")
+        .expect("causal CTE read");
+    assert_eq!(rows.result.records.len(), 1);
+    assert_eq!(
+        rows.result.records[0].get("name").and_then(|v| v.as_text()),
+        Some("replayed")
+    );
+    reader.await.expect("join reader");
+
+    let missing_prefix = CausalBookmark::new(bookmark.term(), 0);
+    let error = replica
+        .wait_for_bookmark(&missing_prefix, Duration::ZERO)
+        .expect_err("a newer replay cursor cannot certify an unverified prefix");
+    assert!(
+        error.to_string().contains("precedes verified WAL"),
+        "{error}"
+    );
+    let older_term = CausalBookmark::new(bookmark.term() - 1, bookmark.commit_lsn());
+    let error = replica
+        .wait_for_bookmark(&older_term, Duration::ZERO)
+        .expect_err("replica cannot certify old-term history");
+    assert!(error.to_string().contains("term"), "{error}");
+    service.abort();
+}
+
+#[test]
+fn causal_reads_reject_a_pinned_snapshot_and_allow_read_committed() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let mut session = runtime.causal_session();
+    session
+        .execute_query("INSERT INTO causal_items (id, name) VALUES (1, 'committed')")
+        .expect("commit and record bookmark");
+    assert!(session.bookmark_token().is_some());
+
+    session
+        .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .expect("begin pinned snapshot");
+    let error = session
+        .execute_query("SELECT name FROM causal_items WHERE id = 1")
+        .expect_err("causal guard cannot certify a pinned snapshot");
+    assert!(error.to_string().contains("fresh snapshot"), "{error}");
+    session.execute_query("ROLLBACK").expect("end pinned read");
+
+    session
+        .execute_query("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .expect("begin read committed");
+    let rows = session
+        .execute_query("SELECT name FROM causal_items WHERE id = 1")
+        .expect("causal read with a fresh snapshot");
+    assert_eq!(rows.result.len(), 1);
+    session.execute_query("COMMIT").expect("end read");
 }
 
 #[test]
