@@ -1310,70 +1310,43 @@ impl GrowingSegment {
     }
 
     fn rebuild_sealed_col_zones(&mut self) {
-        let mut values_by_col: HashMap<String, Vec<(CanonicalKey, Value)>> = HashMap::new();
-        let mut family_by_col: HashMap<String, reddb_types::CanonicalKeyFamily> = HashMap::new();
-        let mut mixed_family_cols = HashSet::new();
-        let mut unsupported_cols = HashSet::new();
-
-        let mut observe_row = |row: &super::entity::RowData| {
+        // Borrow values from the segment while building its summaries. Only the
+        // bounds retained by a sealed interval need an owned copy.
+        let mut values_by_col: HashMap<&str, Option<Vec<(CanonicalKey, &Value)>>> = HashMap::new();
+        for entity in self.iter() {
+            let EntityData::Row(row) = &entity.data else {
+                continue;
+            };
             for (col, value) in row.iter_fields() {
                 if matches!(value, Value::Null) {
                     continue;
                 }
+                let column = values_by_col.entry(col).or_insert_with(|| Some(Vec::new()));
+                let Some(entries) = column else { continue };
                 let Some(key) = value_to_canonical_key(value) else {
-                    unsupported_cols.insert(col.to_string());
+                    *column = None;
                     continue;
                 };
-                match family_by_col.get(col).copied() {
-                    Some(existing) if existing != key.family() => {
-                        mixed_family_cols.insert(col.to_string());
-                    }
-                    None => {
-                        family_by_col.insert(col.to_string(), key.family());
-                    }
-                    _ => {}
-                }
-                values_by_col
-                    .entry(col.to_string())
-                    .or_default()
-                    .push((key, value.clone()));
-            }
-        };
-
-        if self.use_flat {
-            for entity in &self.flat_entities {
-                if self.deleted.contains_key(&entity.id) {
-                    continue;
-                }
-                if let EntityData::Row(row) = &entity.data {
-                    observe_row(row);
-                }
-            }
-        } else {
-            for entity in self.entities.values() {
-                if self.deleted.contains_key(&entity.id) {
-                    continue;
-                }
-                if let EntityData::Row(row) = &entity.data {
-                    observe_row(row);
+                if entries
+                    .first()
+                    .is_some_and(|(first, _)| first.family() != key.family())
+                {
+                    *column = None;
+                } else {
+                    entries.push((key, value));
                 }
             }
         }
 
         let mut sealed_col_zones = HashMap::new();
-        for (col, mut entries) in values_by_col {
-            if mixed_family_cols.contains(&col)
-                || unsupported_cols.contains(&col)
-                || entries.is_empty()
-            {
-                continue;
-            }
+        for (col, entries) in values_by_col {
+            let Some(mut entries) = entries else { continue };
             entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             entries.dedup_by(|left, right| left.0 == right.0);
 
             let intervals = build_minmax_multi_intervals(&entries, SEALED_MULTI_ZONE_MAX_INTERVALS);
             if intervals.len() > 1 {
-                sealed_col_zones.insert(col, MultiColZone { intervals });
+                sealed_col_zones.insert(col.to_owned(), MultiColZone { intervals });
             }
         }
 
@@ -2536,7 +2509,7 @@ impl UnifiedSegment for GrowingSegment {
 }
 
 fn build_minmax_multi_intervals(
-    entries: &[(CanonicalKey, Value)],
+    entries: &[(CanonicalKey, &Value)],
     max_intervals: usize,
 ) -> Vec<ColZone> {
     if entries.is_empty() {
@@ -2596,7 +2569,7 @@ fn build_minmax_multi_intervals(
     out
 }
 
-fn select_gap_split_points(entries: &[(CanonicalKey, Value)], max_splits: usize) -> Vec<usize> {
+fn select_gap_split_points(entries: &[(CanonicalKey, &Value)], max_splits: usize) -> Vec<usize> {
     let mut gaps = Vec::new();
     for idx in 1..entries.len() {
         if let Some(score) = canonical_gap_score(&entries[idx - 1].0, &entries[idx].0) {
@@ -3514,6 +3487,17 @@ mod tests {
 
         let in_range = Value::Email("charlie@example.com".to_string());
         assert!(!ZoneColPred::Eq(&in_range).can_skip(&zone));
+    }
+
+    #[test]
+    fn sealed_zone_includes_individual_inserts_after_bulk_load() {
+        let mut segment = GrowingSegment::new(1, "keys");
+        segment
+            .bulk_insert(vec![keyed_row(1, "one", 1, 0), keyed_row(2, "two", 1, 0)])
+            .unwrap();
+        segment.insert(keyed_row(9, "nine", 1, 0)).unwrap();
+        segment.seal().unwrap();
+        assert!(!segment.can_skip_zone_preds(&[("value", ZoneColPred::Eq(&Value::Integer(9)))]));
     }
 
     #[test]
