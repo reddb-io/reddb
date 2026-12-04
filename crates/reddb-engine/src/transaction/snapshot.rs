@@ -739,6 +739,14 @@ impl SnapshotManager {
         }
     }
 
+    /// Whether every transaction in a projection is visible to this snapshot.
+    pub fn snapshot_covers_count(&self, snapshot: &Snapshot, min: Xid, max: Xid) -> bool {
+        let affects_count = |xid: &Xid| (min..=max).contains(xid);
+        max <= snapshot.xid
+            && !snapshot.in_progress.iter().any(affects_count)
+            && !self.state.read().aborted.iter().any(affects_count)
+    }
+
     /// Is this xid known to have rolled back? Called by the read path to
     /// skip tuples whose creator never committed.
     pub fn is_aborted(&self, xid: Xid) -> bool {

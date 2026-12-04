@@ -313,6 +313,7 @@ pub struct SegmentManager {
     /// Replaces stats.total_entities on the write path to eliminate a lock
     /// acquisition per row (from 4 lock ops per insert → 2).
     total_entities_atomic: AtomicU64,
+    row_count: Arc<parking_lot::Mutex<super::segment::CollectionRowCount>>,
     /// Currently active growing segment
     growing: RwLock<Option<Arc<RwLock<GrowingSegment>>>>,
     /// Sealed segments (immutable, queryable)
@@ -385,6 +386,7 @@ impl SegmentManager {
             next_sequence_id: AtomicU64::new(0),
             next_row_id: AtomicU64::new(1),
             total_entities_atomic: AtomicU64::new(0),
+            row_count: Default::default(),
             growing: RwLock::new(None),
             sealed: RwLock::new(Vec::new()),
             retired: RwLock::new(Vec::new()),
@@ -712,7 +714,8 @@ impl SegmentManager {
         }
 
         let id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
-        let segment = GrowingSegment::new(id, &self.collection);
+        let mut segment = GrowingSegment::new(id, &self.collection);
+        segment.attach_count(&self.row_count);
         segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
         let segment_arc = Arc::new(RwLock::new(segment));
         *growing = Some(Arc::clone(&segment_arc));
@@ -2086,6 +2089,36 @@ impl SegmentManager {
         F: FnMut(&UnifiedEntity) -> bool,
     {
         self.for_each_entity_in_segments(|_| true, || true, callback);
+    }
+
+    /// Read the write-maintained collection count for a snapshot that sees all its
+    /// contributing transactions. Historical and scoped readers use the ordinary scan.
+    pub fn resident_row_count(&self, snapshot: Option<&SnapshotContext>) -> Option<u64> {
+        let backing = self.backing.read();
+        if snapshot.is_some_and(|ctx| {
+            ctx.serializable_reader.is_some() || ctx.branch.is_some() || !ctx.own_xids.is_empty()
+        }) || backing.is_some()
+            || !self.archived.read().is_empty()
+            || self.column_schema().is_some_and(|schema| {
+                schema
+                    .iter()
+                    .any(|c| c == super::visibility::MODERATION_STATUS_FIELD)
+            })
+        {
+            return None;
+        }
+        // Hold membership steady across the consolidation swap.
+        let _sealed = self.sealed.read();
+        let count = self.row_count.lock();
+        if count.blocked_segments != 0 {
+            return None;
+        }
+        if let (Some(ctx), Some((min, max))) = (snapshot, count.xid_range) {
+            if !ctx.manager.snapshot_covers_count(&ctx.snapshot, min, max) {
+                return None;
+            }
+        }
+        Some(count.rows)
     }
 
     /// Segment identities and mutation counters, sampled without scanning rows.
@@ -3526,6 +3559,7 @@ impl SegmentManager {
             return;
         }
         let merged_bytes = run.merged.resident_bytes();
+        run.merged.attach_count(&self.row_count);
         let merged_arc = Arc::new(RwLock::new(run.merged));
 
         {
@@ -3533,6 +3567,7 @@ impl SegmentManager {
             retired.retain(|source| source.strong_count() > 0);
             for &index in positions.iter().rev() {
                 let source = sealed.remove(index);
+                source.write().detach_count();
                 if Arc::strong_count(&source) > 1 {
                     retired.push(Arc::downgrade(&source));
                 }
@@ -3591,6 +3626,25 @@ mod tests {
     use crate::storage::entity::{EntityData, EntityKind, RowData};
     use crate::transaction::snapshot::{Snapshot, SnapshotManager};
     use reddb_types::Value;
+
+    #[test]
+    fn resident_count_tracks_replacements_deletes_and_consolidation() {
+        let manager = growing_tombstones_fixture();
+        let expected = || manager.scan(None, |_| true).len() as u64;
+        assert_eq!(manager.resident_row_count(None), Some(expected()));
+        manager.force_seal().unwrap();
+        for _ in 0..8 {
+            manager.run_maintenance().unwrap();
+            assert_eq!(manager.resident_row_count(None), Some(expected()));
+        }
+        let mut row = manager.scan(None, |_| true).pop().unwrap();
+        row.set_xmax(12);
+        manager.update(row.clone()).unwrap();
+        assert_eq!(manager.resident_row_count(None), Some(expected()));
+        row.set_xmax(0);
+        manager.update(row).unwrap();
+        assert_eq!(manager.resident_row_count(None), Some(expected()));
+    }
 
     #[test]
     fn private_restore_accepts_unordered_ids_and_rejects_duplicates_after_sealing() {

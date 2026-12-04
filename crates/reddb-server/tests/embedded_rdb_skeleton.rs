@@ -368,7 +368,7 @@ fn first_count_reuses_the_validated_embedded_snapshot() {
 fn interrupted_first_count_preserves_committed_rows() {
     const CHILD_PATH: &str = "REDDB_FIRST_COUNT_CHILD_PATH";
     const CRASH_POINT: &str = "REDDB_FIRST_COUNT_CRASH_POINT";
-    let query = "SELECT COUNT(*) AS n FROM events";
+    let query = "SELECT COUNT(*) AS n FROM events WHERE id > 0";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
         std::env::set_var(
@@ -416,5 +416,178 @@ fn interrupted_first_count_preserves_committed_rows() {
         rt.execute_query("INSERT INTO events (id) VALUES (3)")
             .unwrap();
         assert_eq!(count(), Value::Integer(3), "{point}");
+    }
+}
+
+#[test]
+fn collection_count_reads_no_data_after_reopen() {
+    use reddb_engine::storage::scan_metrics;
+    let dir = temp_dir("count_projection");
+    let path = dir.path().join("counts.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    {
+        let rt = open();
+        rt.execute_query("CREATE TABLE events (id INT)").unwrap();
+        rt.execute_query("BEGIN").unwrap();
+        rt.execute_query("INSERT INTO events (id) VALUES (1),(2),(3)")
+            .unwrap();
+        rt.execute_query("COMMIT").unwrap();
+        rt.flush().unwrap();
+    }
+    let rt = open();
+    let generation = || {
+        EmbeddedRdbArtifact::open_strict_manifest(&path)
+            .unwrap()
+            .selected_superblock
+            .generation
+    };
+    let before = generation();
+    let hits = rt.result_cache_metrics().0;
+    let (result, metrics) = scan_metrics::capture(|| {
+        rt.execute_query("SELECT COUNT(*) AS n FROM events")
+            .unwrap()
+    });
+    assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(3)));
+    assert_eq!(rt.result_cache_metrics().0, hits);
+    assert_eq!(
+        generation(),
+        before,
+        "the count must not publish a cache WAL frame"
+    );
+    assert_eq!(
+        (metrics.logical_page_reads, metrics.file_page_reads),
+        (0, 0)
+    );
+    let scan = metrics.count_scan.expect("observed count");
+    assert_eq!((scan.resident, scan.decoded, scan.matched), (0, 0, 3));
+}
+
+#[test]
+fn collection_count_follows_transaction_visibility() {
+    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    let dir = temp_dir("transaction_count");
+    let path = dir.path().join("counts.rdb");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .unwrap();
+    rt.execute_query("CREATE TABLE events (id INT)").unwrap();
+    let check = |expected| {
+        let actual = rt
+            .execute_query("SELECT COUNT(*) AS n FROM events")
+            .unwrap();
+        assert_eq!(
+            actual.result.records[0].get("n"),
+            Some(&Value::Integer(expected))
+        );
+        assert_eq!(
+            rt.execute_query("SELECT id FROM events")
+                .unwrap()
+                .result
+                .records
+                .len(),
+            expected as usize
+        );
+    };
+    set_current_connection_id(5011);
+    check(0);
+    rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
+        .unwrap();
+    rt.execute_query("BEGIN").unwrap();
+    rt.execute_query("INSERT INTO events (id) VALUES (3)")
+        .unwrap();
+    check(3);
+    set_current_connection_id(5012);
+    check(2);
+    set_current_connection_id(5011);
+    rt.execute_query("ROLLBACK").unwrap();
+    check(2);
+    rt.execute_query("BEGIN").unwrap();
+    rt.execute_query("DELETE FROM events WHERE id = 1").unwrap();
+    check(1);
+    set_current_connection_id(5012);
+    check(2);
+    set_current_connection_id(5011);
+    rt.execute_query("SAVEPOINT keep_delete").unwrap();
+    rt.execute_query("INSERT INTO events (id) VALUES (4)")
+        .unwrap();
+    rt.execute_query("ROLLBACK TO SAVEPOINT keep_delete")
+        .unwrap();
+    check(1);
+    rt.execute_query("COMMIT").unwrap();
+    set_current_connection_id(5012);
+    check(1);
+    clear_current_connection_id();
+}
+
+#[test]
+fn collection_count_recovers_at_wal_publication() {
+    const CHILD: &str = "REDDB_COUNT_COMMIT_FILE";
+    const POINT: &str = "REDDB_COUNT_COMMIT_POINT";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
+        let point = std::env::var(POINT).unwrap();
+        let transaction = matches!(point.as_str(), "before_commit" | "after_commit");
+        if transaction {
+            rt.execute_query("BEGIN").unwrap();
+        } else if point != "acknowledged" {
+            std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", &point);
+        }
+        rt.execute_query("INSERT INTO events (id) VALUES (3),(4)")
+            .unwrap();
+        if point == "after_commit" {
+            rt.execute_query("COMMIT").unwrap();
+        }
+        assert!(transaction || point == "acknowledged", "missed fault");
+        std::process::exit(174);
+    }
+    let dir = temp_dir("count_commit");
+    let seed = dir.path().join("seed.rdb");
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&seed)).unwrap();
+        rt.execute_query("CREATE TABLE events (id INT)").unwrap();
+        rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
+            .unwrap();
+        rt.flush().unwrap();
+    }
+    for (point, expected) in [
+        ("wal_after_frame_sync", 2),
+        ("wal_after_superblock_write", 4),
+        ("acknowledged", 4),
+        ("before_commit", 2),
+        ("after_commit", 4),
+    ] {
+        let path = dir.path().join(format!("{point}.rdb"));
+        fs::copy(&seed, &path).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "collection_count_recovers_at_wal_publication"])
+            .env(CHILD, &path)
+            .env(POINT, point)
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(if point.starts_with("wal_") { 173 } else { 174 }),
+            "{point}"
+        );
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let actual = rt
+            .execute_query("SELECT COUNT(*) AS n FROM events")
+            .unwrap();
+        let rows = rt
+            .execute_query("SELECT id FROM events ORDER BY id")
+            .unwrap();
+        assert_eq!(rows.result.records.len(), expected, "{point}");
+        for (index, row) in rows.result.records.iter().enumerate() {
+            assert_eq!(
+                row.get("id"),
+                Some(&Value::Integer(index as i64 + 1)),
+                "{point}"
+            );
+        }
+        assert_eq!(
+            actual.result.records[0].get("n"),
+            Some(&Value::Integer(expected as i64)),
+            "{point}"
+        );
     }
 }

@@ -636,6 +636,20 @@ fn aggregate_rows(
         && query.expand.is_none()
         && !crate::runtime::function_budget::active()
     {
+        if declared_table && !sensitive_query && indexed.is_none() {
+            if let Some(count) = db
+                .store()
+                .try_resident_row_count(table_name, snapshot.as_ref())
+            {
+                reddb_engine::storage::scan_metrics::record_count(
+                    reddb_engine::storage::scan_metrics::CountScan {
+                        matched: count,
+                        ..Default::default()
+                    },
+                );
+                return finish_count((count != 0).then_some(count), None);
+            }
+        }
         if let Some(count) = db
             .store()
             .try_count_from_index(table_name, snapshot.as_ref())?

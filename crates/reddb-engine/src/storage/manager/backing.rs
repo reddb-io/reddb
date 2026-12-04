@@ -632,10 +632,12 @@ impl SegmentManager {
         let mut retired = self.retired.write();
         if let Some(source) = growing.take() {
             self.restore_sequence_id_next(source.read().sequence_id_next());
+            source.write().detach_count();
             retired.push(Arc::downgrade(&source));
         }
         for source in sealed.drain(..) {
             self.restore_sequence_id_next(source.read().sequence_id_next());
+            source.write().detach_count();
             retired.push(Arc::downgrade(&source));
         }
         *consolidation = None;
