@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use reddb_client::grpc::GrpcClient;
 use reddb_client::redwire::{ConnectOptions, RedWireClient};
 use reddb_client::{CausalReadOptions, ErrorCode, QueryOptions, Reddb};
-use reddb_grpc_proto::client::RedDBClient;
+use reddb_grpc_proto::RedDBClient;
 use reddb_server::{
     RedDBGrpcServer, RedDBOptions, RedDBRuntime, ReplicationConfig, StorageDeployPreset,
 };
