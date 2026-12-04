@@ -12,8 +12,9 @@ pub(super) struct ReplicaReplayWatermark {
 const REPLICA_LOOP_CRASH_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_AT";
 const REPLICA_LOOP_CRASH_LSN_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_LSN";
 const REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK: &str = "after_cursor_before_ack";
+pub(super) const REPLICA_LOOP_BEFORE_PROGRESS_COMMIT: &str = "before_progress_commit";
 
-fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
+pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
     let target_matches = std::env::var(REPLICA_LOOP_CRASH_LSN_ENV)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -437,11 +438,9 @@ mod tests {
 
 impl RedDBRuntime {
     pub(super) fn replica_replay_watermark(&self) -> RedDBResult<Option<ReplicaReplayWatermark>> {
-        let saved = self
-            .inner
-            .db
-            .store()
-            .try_get_config("replication.replayed_wal")?;
+        let store = self.inner.db.store();
+        let _publication = store.vault_publication_lock.lock();
+        let saved = store.try_get_config("replication.replayed_wal")?;
         let Some(Value::Text(saved)) = saved else {
             return Ok(None);
         };
@@ -451,32 +450,26 @@ impl RedDBRuntime {
         let applied: ReplicaReplayWatermark = ::serde_json::from_str(&saved).map_err(|err| {
             crate::RedDBError::Internal(format!("invalid replica replay watermark: {err}"))
         })?;
-        // A crash between config writes can leave the cursor and watermark
-        // at different points. Only use a watermark at the durable cursor.
+        // Older replicas can have a cursor ahead of the verified watermark.
         Ok(
             (applied.last_lsn == self.config_u64("replication.last_applied_lsn", 0))
                 .then_some(applied),
         )
     }
 
-    fn persist_replica_lsn(
-        &self,
+    fn replica_cursor_config(
         lsn: u64,
         applied: Option<ReplicaReplayWatermark>,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<crate::serde_json::Value> {
         let replayed_wal = match applied {
             Some(applied) => ::serde_json::to_string(&applied)
                 .map_err(|err| crate::RedDBError::Internal(err.to_string()))?,
             None => String::new(),
         };
-        self.inner.db.store().try_set_config_tree(
-            "replication",
-            &crate::json!({
-                "last_applied_lsn": lsn,
-                "replayed_wal": replayed_wal,
-            }),
-        )?;
-        Ok(())
+        Ok(crate::json!({
+            "last_applied_lsn": lsn,
+            "replayed_wal": replayed_wal,
+        }))
     }
 
     /// Resolve this replica's stable identity (issue #812). The primary keys
@@ -1013,7 +1006,6 @@ impl RedDBRuntime {
                         {
                             let mut batch_applied_lsn = None;
                             let mut applied_relay_records: Vec<(u64, &[u8])> = Vec::new();
-                            let mut persistence_failed = false;
                             for record in &chunk.records {
                                 let Ok(change) = ChangeRecord::decode(&record.data) else {
                                     self.inner.replica_apply_metrics.record(
@@ -1127,35 +1119,30 @@ impl RedDBRuntime {
                                 applied_relay_records.push((change.lsn, &record.data));
                             }
                             if let Some(applied_lsn) = batch_applied_lsn {
-                                if let Err(err) = self.record_replica_relay_batch(
-                                    &replica_id,
-                                    &applied_relay_records,
-                                    applied_lsn,
-                                ) {
-                                    persistence_failed = true;
+                                let cursor = (applied_lsn > since_lsn)
+                                    .then(|| {
+                                        let replayed = replayed_wal
+                                            .filter(|applied| applied.last_lsn == applied_lsn);
+                                        Self::replica_cursor_config(applied_lsn, replayed)
+                                    })
+                                    .transpose();
+                                let persisted = cursor.and_then(|cursor| {
+                                    self.record_replica_relay_batch_with_cursor(
+                                        &replica_id,
+                                        &applied_relay_records,
+                                        applied_lsn,
+                                        cursor.as_ref(),
+                                    )
+                                });
+                                if let Err(err) = persisted {
                                     self.persist_replication_health(
                                         "relay_error",
-                                        &format!("failed to persist replica relay manifest: {err}"),
+                                        &format!("failed to persist replica replay progress: {err}"),
                                         current_lsn,
                                         oldest_available_lsn,
                                     );
-                                }
-                                if !persistence_failed && applied_lsn > since_lsn {
-                                    let replayed = replayed_wal
-                                        .filter(|applied| applied.last_lsn == applied_lsn);
-                                    if let Err(err) = self.persist_replica_lsn(applied_lsn, replayed) {
-                                        persistence_failed = true;
-                                        self.persist_replication_health(
-                                            "cursor_error",
-                                            &format!(
-                                                "failed to persist replica apply cursor: {err}"
-                                            ),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                        );
-                                    }
-                                }
-                                if !persistence_failed {
+                                    std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+                                } else {
                                     // On storage failure pull the same records again, even if the
                                     // in-memory applier already accepted them.
                                     since_lsn = applied_lsn;
@@ -1226,11 +1213,7 @@ impl RedDBRuntime {
                                             ));
                                         }
                                     }
-                                    continue;
                                 }
-                            }
-                            if persistence_failed {
-                                std::thread::sleep(std::time::Duration::from_millis(poll_ms));
                                 continue;
                             }
                         }

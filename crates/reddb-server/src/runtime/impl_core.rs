@@ -568,10 +568,17 @@ impl RedDBRuntime {
             self.inner.db.options().replication.role,
             ReplicationRole::Replica { .. }
         );
+        let replica_store = replica.then(|| self.inner.db.store());
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let applied = if replica {
-                self.replica_replay_watermark()?
+            let applied = if let Some(store) = &replica_store {
+                // A long durable commit must not make the bookmark wait
+                // block past the caller's deadline.
+                if let Some(_publication) = store.vault_publication_lock.try_lock() {
+                    self.replica_replay_watermark()?
+                } else {
+                    None
+                }
             } else {
                 Some(ReplicaReplayWatermark {
                     term: self.current_replication_term(),

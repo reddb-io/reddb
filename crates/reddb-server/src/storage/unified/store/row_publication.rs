@@ -352,7 +352,11 @@ impl UnifiedStore {
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(rows, &[])
+        self.publish_row_group_with_transients(rows, &[], false)
+    }
+
+    pub(super) fn publish_control_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
+        self.publish_row_group_with_transients(vec![rows], &[], true)
     }
 
     /// The caller holds the RMW lock and allocated every RID in this chain.
@@ -396,7 +400,7 @@ impl UnifiedStore {
         }
         generation.fetch_add(1, Ordering::AcqRel);
         let _chain = EndChain(generation);
-        self.publish_row_group_with_transients(rows, &ids)?;
+        self.publish_row_group_with_transients(rows, &ids, false)?;
         Ok(true)
     }
 
@@ -404,6 +408,7 @@ impl UnifiedStore {
         &self,
         rows: Vec<RowPublication>,
         transients: &[EntityId],
+        durable_control: bool,
     ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
@@ -539,7 +544,8 @@ impl UnifiedStore {
                 )));
             }
             if let Some(commit) = self.commit.as_ref().filter(|_| {
-                self.config.durability_mode == DurabilityMode::WalDurableGrouped
+                !durable_control
+                    && self.config.durability_mode == DurabilityMode::WalDurableGrouped
                     && !self.is_read_only()
             }) {
                 let track =
@@ -556,7 +562,11 @@ impl UnifiedStore {
                 }
                 Ok(())
             } else {
-                self.finish_paged_write(actions.actions)
+                self.finish_paged_write(actions.actions)?;
+                if durable_control && self.config.durability_mode == DurabilityMode::Async {
+                    self.sync_control_metadata()?;
+                }
+                Ok(())
             }
         });
         if let Err(error) = committed {

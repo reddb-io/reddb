@@ -351,7 +351,7 @@ impl UnifiedStore {
         json: &crate::serde_json::Value,
     ) -> Result<usize, StoreError> {
         super::config_keys::validate_config_key(prefix)?;
-        self.try_set_key_value_tree("red.config", prefix, json)
+        self.try_set_key_value_tree("red.config", prefix, json, None)
     }
 
     /// Storage control documents are isolated from application CONFIG reads.
@@ -360,7 +360,7 @@ impl UnifiedStore {
         key: &str,
         value: &crate::serde_json::Value,
     ) -> Result<usize, StoreError> {
-        self.try_set_key_value_tree("red.storage.metadata", key, value)
+        self.try_set_key_value_tree("red.storage.metadata", key, value, None)
     }
 
     pub(crate) fn try_set_fork_metadata(
@@ -368,7 +368,7 @@ impl UnifiedStore {
         key: &str,
         value: &crate::serde_json::Value,
     ) -> Result<usize, StoreError> {
-        self.try_set_key_value_tree("red.storage.forks", key, value)
+        self.try_set_key_value_tree("red.storage.forks", key, value, None)
     }
 
     pub(crate) fn try_get_fork_metadata(
@@ -378,11 +378,26 @@ impl UnifiedStore {
         self.try_get_key_value("red.storage.forks", key)
     }
 
+    pub(crate) fn publish_replica_progress(
+        &self,
+        manifest: Option<(&str, &crate::serde_json::Value)>,
+        cursor: &crate::serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        let mut rows = RowPublication::default();
+        if let Some((key, value)) = manifest {
+            self.try_set_key_value_tree("red.storage.metadata", key, value, Some(&mut rows))?;
+        }
+        self.try_set_key_value_tree("red.config", "replication", cursor, Some(&mut rows))?;
+        self.publish_control_rows(rows)
+    }
+
     fn try_set_key_value_tree(
         &self,
         collection: &str,
         prefix: &str,
         json: &crate::serde_json::Value,
+        mut publication: Option<&mut RowPublication>,
     ) -> Result<usize, StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let mut pairs = Vec::new();
@@ -452,6 +467,13 @@ impl UnifiedStore {
                     schema: None,
                 }),
             );
+            if let Some(rows) = &mut publication {
+                rows.inserts.push((collection.to_owned(), entity, None));
+                rows.deletes
+                    .extend(stale.into_iter().map(|id| (collection.to_owned(), id)));
+                saved += 1;
+                continue;
+            }
             if batch_system {
                 system_rows.push((entity, stale));
                 saved += 1;
@@ -482,6 +504,12 @@ impl UnifiedStore {
 
     pub fn try_get_config(&self, key: &str) -> Result<Option<reddb_types::Value>, StoreError> {
         super::config_keys::validate_config_key(key)?;
+        // These keys can be staged together before their durable publication.
+        let _progress = matches!(
+            key,
+            "replication.last_applied_lsn" | "replication.replayed_wal"
+        )
+        .then(|| self.vault_publication_lock.lock());
         let Some(manager) = self.get_collection("red.config") else {
             return Ok(None);
         };
