@@ -22,6 +22,7 @@ struct PendingAppend {
     completion: Completion,
     options: EmbeddedGroupCommitOptions,
     deadline: Instant,
+    queued_during_flush: bool,
 }
 
 #[derive(Default)]
@@ -167,12 +168,14 @@ impl GroupCommit {
         state.pending_bytes = state.pending_bytes.checked_add(bytes).ok_or_else(|| {
             RdbFileError::InvalidOperation("embedded group commit byte count overflow".into())
         })?;
+        let queued_during_flush = state.flushing;
         state.pending.push_back(PendingAppend {
             payloads: payloads.to_vec(),
             bytes,
             completion: Arc::clone(&completion),
             options,
             deadline,
+            queued_during_flush,
         });
         self.changed.notify_all();
         Ok(completion)
@@ -214,14 +217,16 @@ impl GroupCommit {
                 .expect("unfinished caller must be queued");
             let options = first.options;
             let deadline = first.deadline;
+            let has_peers = first.queued_during_flush || state.pending.len() > 1;
             let mut batch = FlushBatch {
                 group: self,
                 requests: Vec::new(),
                 completed: false,
             };
-            // Enqueueing wakes the elected caller early when either bound is
-            // reached. A zero window still coalesces already queued requests.
-            while state.pending.len() < options.max_statements.max(1)
+            // Pay the window only after observing another request in the queue
+            // or an overlapping flush. Later arrivals can queue during this write.
+            while has_peers
+                && state.pending.len() < options.max_statements.max(1)
                 && state.pending_bytes < options.max_wal_bytes.max(1)
             {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -471,6 +476,45 @@ mod tests {
                 "partial publication at {point}: {payloads:?}"
             );
         }
+    }
+
+    #[test]
+    fn solitary_writer_enters_publication_before_its_coalescing_deadline() {
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("solo.rdb");
+        EmbeddedRdbArtifact::create(&path).expect("artifact");
+        let group = GroupCommit::default();
+        let limits = EmbeddedGroupCommitOptions {
+            window: Duration::from_secs(60),
+            max_statements: 2,
+            ..options()
+        };
+        let first = group.enqueue(&[vec![1]], limits).expect("enqueue");
+        let (started, observed) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                group
+                    .wait(&first, |payloads| {
+                        started.send(payloads.len()).expect("observer");
+                        EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+                    })
+                    .expect("published");
+            });
+            let published = observed.recv_timeout(Duration::from_secs(5));
+            if published.is_err() {
+                // Wake a regressed leader at the two-statement bound before joining it.
+                group.enqueue(&[vec![2]], limits).expect("wake leader");
+            }
+            assert_eq!(published, Ok(1));
+        });
+        let reopened = EmbeddedRdbArtifact::open(&path).expect("reopen");
+        assert_eq!(
+            EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("replay"),
+            [vec![1]]
+        );
     }
 
     #[test]
