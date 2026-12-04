@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.48.7
+
+### Patch Changes
+
+- [#3158](https://github.com/reddb-io/reddb/pull/3158) [`e108801`](https://github.com/reddb-io/reddb/commit/e108801965fd26898da239a9c7a33664873c729d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - On Windows, a single embedded writer can reuse its validated snapshot across WAL commits while it holds the same file protected from other writes. Opening and recovery still verify the snapshot checksum.
+
 ## 1.48.6
 
 ### Patch Changes
