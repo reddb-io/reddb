@@ -4,6 +4,7 @@ use std::io::{self, Read, Seek, Write};
 struct CountingFile {
     file: std::fs::File,
     bytes_read: u64,
+    discard_superblock: bool,
 }
 
 impl VfsFile for CountingFile {
@@ -17,6 +18,9 @@ impl VfsFile for CountingFile {
         self.file.set_len(len)
     }
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.discard_superblock && bytes.starts_with(SUPERBLOCK_MAGIC) {
+            return Ok(());
+        }
         self.file.write_all(bytes)
     }
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -42,6 +46,7 @@ fn opening_embedded_snapshot_reads_its_bytes_once() {
     let mut file = CountingFile {
         file: std::fs::File::open(&path).unwrap(),
         bytes_read: 0,
+        discard_superblock: false,
     };
     let (_, loaded) = EmbeddedRdbArtifact::open_inner_with_snapshot(&mut file, &path).unwrap();
     assert_eq!(loaded.as_deref(), Some(snapshot.as_slice()));
@@ -68,6 +73,7 @@ fn unchanged_checkpoint_validates_the_published_image_once() {
     let mut file = CountingFile {
         file: std::fs::File::open(&path).unwrap(),
         bytes_read: 0,
+        discard_superblock: false,
     };
     let after = checkpoint_file(&mut file, &path, &snapshot, 0).unwrap();
     assert_eq!(after.selected_superblock, before.selected_superblock);
@@ -77,4 +83,30 @@ fn unchanged_checkpoint_validates_the_published_image_once() {
         file.bytes_read,
         snapshot.len()
     );
+}
+
+#[test]
+fn validated_append_refuses_to_acknowledge_a_lost_root_write() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("lost-root.rdb");
+    let open = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-intact").expect("create");
+    let mut file = CountingFile {
+        file: std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open"),
+        bytes_read: 0,
+        discard_superblock: true,
+    };
+    let scan = WalScan {
+        next_sequence: 1,
+        ..WalScan::default()
+    };
+    let attempt = append_file(&mut file, &path, &[b"lost".to_vec()], open, scan, true);
+    assert!(matches!(attempt, Err(RdbFileError::InvalidOperation(_))));
+    let recovered = EmbeddedRdbArtifact::open(&path).expect("old root");
+    assert!(EmbeddedRdbArtifact::read_wal_payloads(&recovered)
+        .expect("wal")
+        .is_empty());
 }

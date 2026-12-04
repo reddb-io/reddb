@@ -1268,6 +1268,17 @@ fn append_file(
     // checksum pass. Normal open/read/scrub always verify snapshot bytes;
     // this reuse is not a substitute for detecting bit rot on read.
     let next_open = EmbeddedRdbArtifact::open_inner_with_file(file, path, !snapshot_validated)?;
+    // Recovery may select an older readable root. Do not acknowledge it as
+    // this append or bind an existing snapshot proof to that other root.
+    let selected = EmbeddedRdbSuperblock {
+        checksum: 0,
+        ..next_open.selected_superblock
+    };
+    if snapshot_validated && selected != next_superblock {
+        return Err(RdbFileError::InvalidOperation(
+            "published embedded WAL root did not survive read-back".into(),
+        ));
+    }
     Ok(PublishedAppend {
         open: next_open,
         #[cfg(feature = "full")]
