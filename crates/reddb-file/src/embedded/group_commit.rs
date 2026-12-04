@@ -501,6 +501,8 @@ mod tests {
         let path = directory.path().join("solo.rdb");
         EmbeddedRdbArtifact::create(&path).expect("artifact");
         let group = GroupCommit::default();
+        // Even a previously busy but now idle session must flush immediately.
+        lock(&group.state).recent_writers = Some((2, Instant::now() - Duration::from_millis(1)));
         let limits = EmbeddedGroupCommitOptions {
             window: Duration::from_secs(60),
             max_statements: 2,
@@ -529,6 +531,80 @@ mod tests {
         assert_eq!(
             EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("replay"),
             [vec![1]]
+        );
+    }
+
+    #[test]
+    fn queued_writer_can_gather_previous_publisher_after_its_original_deadline() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("handoff.rdb");
+        EmbeddedRdbArtifact::create(&path).expect("artifact");
+        let group = GroupCommit::default();
+        let limits = EmbeddedGroupCommitOptions {
+            window: Duration::from_secs(60),
+            max_statements: 3,
+            ..options()
+        };
+        let first = group.enqueue(&[vec![1]], limits).expect("first");
+        let mut second = None;
+        group
+            .wait(&first, |payloads| {
+                second = Some(group.enqueue(&[vec![2]], limits)?);
+                EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+            })
+            .expect("first publication");
+        let second = second.expect("queued during publication");
+        {
+            let mut state = lock(&group.state);
+            let (writers, until) = state.recent_writers.as_mut().expect("observed overlap");
+            assert_eq!(*writers, 2);
+            // Model a long preceding flush with a still-recent publication.
+            // Control both clocks explicitly so scheduling cannot age out the setup.
+            *until = Instant::now() + Duration::from_secs(10);
+            state.pending.front_mut().unwrap().deadline = Instant::now();
+        }
+        let (published_tx, published_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                group
+                    .wait(&second, |payloads| {
+                        published_tx.send(payloads.len()).unwrap();
+                        EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+                    })
+                    .expect("second publication")
+            });
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !lock(&group.state).flushing && lock(&second).is_none() {
+                assert!(Instant::now() < limit, "leader did not enter publication");
+                std::thread::yield_now();
+            }
+            let third = group.enqueue(&[vec![3]], limits).expect("returning writer");
+            let batch_size = published_rx.recv_timeout(Duration::from_secs(5));
+            if batch_size.is_err() {
+                group
+                    .enqueue(&[vec![4]], limits)
+                    .expect("wake a regressed leader");
+            }
+            assert_eq!(
+                batch_size,
+                Ok(2),
+                "publish immediately at the observed width"
+            );
+            let published = next.join().expect("leader");
+            let shared = group
+                .wait(&third, |payloads| {
+                    EmbeddedRdbArtifact::append_wal_payloads(&path, payloads)
+                })
+                .expect("returning writer publication");
+            assert_eq!(
+                published.selected_superblock.generation,
+                shared.selected_superblock.generation
+            );
+        });
+        let reopened = EmbeddedRdbArtifact::open(&path).expect("reopen");
+        assert_eq!(
+            EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("WAL"),
+            [vec![1], vec![2], vec![3]]
         );
     }
 
