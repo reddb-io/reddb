@@ -752,7 +752,7 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             if let Some(cursor) = cursor {
-                store.publish_replica_progress(None, cursor)?;
+                store.publish_replica_control(None, cursor)?;
             }
             return Ok(());
         };
@@ -805,10 +805,8 @@ impl RedDBRuntime {
                 super::impl_replica_loop::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
                 applied_lsn,
             );
-            store.publish_replica_progress(
-                Some((&key, &crate::json!(hex::encode(bytes)))),
-                cursor,
-            )?;
+            store
+                .publish_replica_control(Some((&key, &crate::json!(hex::encode(bytes)))), cursor)?;
             // Recovery prefers the committed native manifest. A failed cleanup
             // cannot make the already committed cursor pending again.
             if let Err(error) = crate::replication::metadata::retire_legacy(&path) {

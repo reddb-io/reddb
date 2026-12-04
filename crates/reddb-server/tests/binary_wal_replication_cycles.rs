@@ -309,6 +309,11 @@ fn assert_persisted_replica(
         Some(target_lsn),
         "phase {phase} cursor must persist across process restart"
     );
+    let primary_lsn = config_u64(&replica, "replication.last_seen_primary_lsn");
+    assert!(
+        primary_lsn.is_some_and(|lsn| lsn >= target_lsn),
+        "phase {phase} primary frontier {primary_lsn:?} must cover durable cursor {target_lsn}"
+    );
     for lsn in [first_replayed_lsn, target_lsn] {
         replica
             .wait_for_bookmark(
