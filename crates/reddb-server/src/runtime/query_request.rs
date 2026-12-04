@@ -440,6 +440,23 @@ impl PreparedRegistry {
     /// DDL epoch captured when `id` was prepared, or `None` when the entry is
     /// gone. Transports check it themselves to keep the wire's
     /// `prepared_needs_replan` precedence ahead of their arity check.
+    pub(crate) fn insert_on_conflict_do_select(
+        &self,
+        id: PreparedId,
+    ) -> Option<reddb_rql::ast::InsertQuery> {
+        use reddb_rql::ast::OnConflictAction;
+
+        let statements = self.statements.read();
+        let QueryExpr::Insert(insert) = &statements.get(&id)?.shape else {
+            return None;
+        };
+        insert
+            .on_conflict
+            .as_ref()
+            .filter(|clause| matches!(clause.action, OnConflictAction::DoSelect))?;
+        Some(insert.clone())
+    }
+
     pub fn ddl_epoch(&self, id: PreparedId) -> Option<u64> {
         self.statements
             .read()

@@ -81,6 +81,47 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
         ),
     )
     .await;
+    write_frontend_frame(&mut stream, b'D', describe_body(b'S', "get_or_create")).await;
+    write_frontend_frame(
+        &mut stream,
+        b'B',
+        bind_body(
+            "unused",
+            "get_or_create",
+            &[],
+            &[Some(b"fresh".as_slice())],
+            &[],
+        ),
+    )
+    .await;
+    write_frontend_frame(&mut stream, b'D', describe_body(b'P', "unused")).await;
+    write_frontend_frame(&mut stream, b'S', Vec::new()).await;
+    let described = read_until_ready(&mut stream).await;
+    assert_eq!(
+        described.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"1tT2TZ",
+        "{described:?}"
+    );
+    for frame in [&described[2], &described[4]] {
+        assert_eq!(
+            decode_row_description(&frame.1),
+            vec![("id".to_string(), PgOid::Int4.as_u32())]
+        );
+    }
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("SELECT id FROM pg_accounts WHERE id = 2"),
+    )
+    .await;
+    let after_describe = read_until_ready(&mut stream).await;
+    assert!(
+        after_describe
+            .iter()
+            .all(|(tag, _)| *tag != b'D' && *tag != b'E'),
+        "{after_describe:?}"
+    );
+
     write_frontend_frame(
         &mut stream,
         b'B',
@@ -91,12 +132,15 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
     let existing = read_until_ready(&mut stream).await;
 
-    for frames in [created, existing] {
-        assert!(frames.iter().all(|(tag, _)| *tag != b'E'), "{frames:?}");
+    for (mode, frames) in [("simple", created), ("prepared", existing)] {
+        assert!(
+            frames.iter().all(|(tag, _)| *tag != b'E'),
+            "{mode}: {frames:?}"
+        );
         let (_, row) = frames
             .iter()
             .find(|(tag, _)| *tag == b'D')
-            .expect("DataRow");
+            .unwrap_or_else(|| panic!("{mode}: missing DataRow in {frames:?}"));
         assert_eq!(decode_data_row(row), vec![Some(b"1".to_vec())]);
         let (_, tag) = frames
             .iter()

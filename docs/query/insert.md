@@ -48,6 +48,7 @@ This form takes one relational row and requires an explicit conflict target and
 a RETURNING projection. Both outcomes return one row. A conflict leaves the
 existing row unchanged and emits no change event. The caller needs insert and
 read permission, including access to the conflict and returned columns.
+PostgreSQL wire clients use text results for this statement.
 
 If a concurrent transaction still owns the key, retry after it commits or
 rolls back. In an explicit transaction whose snapshot cannot see the

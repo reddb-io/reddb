@@ -527,9 +527,15 @@ impl RedDBRuntime {
             .on_conflict
             .as_ref()
             .filter(|clause| matches!(clause.action, OnConflictAction::DoSelect));
-        if let Some(clause) = select_conflict {
-            self.validate_insert_conflict_select(query, clause)?;
-        }
+        let select_returning = select_conflict
+            .map(|clause| self.validate_insert_conflict_select(query, clause))
+            .transpose()?
+            .map(|columns| {
+                columns
+                    .into_iter()
+                    .map(ReturningItem::Column)
+                    .collect::<Vec<_>>()
+            });
         self.check_insert_column_policy(query)?;
         let resolved_auto_embed = if let Some(ref embed_config) = query.auto_embed {
             // Empty provider → resolve via the embeddings task pointer
@@ -777,8 +783,15 @@ impl RedDBRuntime {
                         &query.table,
                     )
                     .row_uniqueness_conflict_id(&fields, clause.target.as_deref())?;
-                    if let Some(conflict_id) = conflict_id.filter(|_| select_conflict.is_some()) {
-                        return self.return_insert_conflict(raw_query, query, conflict_id);
+                    if let (Some(conflict_id), Some(returning)) =
+                        (conflict_id, select_returning.as_deref())
+                    {
+                        return self.return_insert_conflict(
+                            raw_query,
+                            query,
+                            conflict_id,
+                            returning,
+                        );
                     }
                     let conflict_id = conflict_id.filter(|conflict_id| {
                         store
@@ -1157,9 +1170,8 @@ impl RedDBRuntime {
                 }
             }
 
-            if let (Some(items), Some(snaps)) =
-                (query.returning.as_ref(), returning_snapshots.take())
-            {
+            let returning = select_returning.as_deref().or(query.returning.as_deref());
+            if let (Some(items), Some(snaps)) = (returning, returning_snapshots.take()) {
                 let snaps = row_insert_returning_snapshots(&outputs, snaps);
                 let mut result = build_returning_result(items, &snaps, Some(&outputs));
                 result
@@ -1788,27 +1800,28 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    fn validate_insert_conflict_select(
+    pub(crate) fn validate_insert_conflict_select(
         &self,
         query: &InsertQuery,
         clause: &reddb_rql::ast::OnConflictClause,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<Vec<String>> {
+        use super::authz::policy_columns::push_returning_policy_column;
         use reddb_rql::ast::PolicyAction;
 
         self.check_collection_privilege(PolicyAction::Insert, &query.table)?;
         self.check_collection_privilege(PolicyAction::Select, &query.table)?;
         let db = self.db();
-        if query.entity_type != InsertEntityType::Row
-            || !db
-                .collection_contract_arc(&query.table)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Table
-                })
-        {
-            return Err(RedDBError::InvalidOperation(
-                "ON CONFLICT DO SELECT requires a relational table".into(),
-            ));
-        }
+        let table = db
+            .collection_contract_arc(&query.table)
+            .filter(|contract| {
+                query.entity_type == InsertEntityType::Row
+                    && contract.declared_model == crate::catalog::CollectionModel::Table
+            })
+            .ok_or_else(|| {
+                RedDBError::InvalidOperation(
+                    "ON CONFLICT DO SELECT requires a relational table".into(),
+                )
+            })?;
         let target = clause
             .target
             .as_deref()
@@ -1816,11 +1829,11 @@ impl RedDBRuntime {
             .ok_or_else(|| {
                 RedDBError::Query("ON CONFLICT DO SELECT requires a column target".into())
             })?;
-        if query.returning.as_ref().is_none_or(Vec::is_empty) {
-            return Err(RedDBError::Query(
-                "ON CONFLICT DO SELECT requires RETURNING".into(),
-            ));
-        }
+        let returning = query
+            .returning
+            .as_deref()
+            .filter(|items| !items.is_empty())
+            .ok_or_else(|| RedDBError::Query("ON CONFLICT DO SELECT requires RETURNING".into()))?;
         let contract =
             crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                 self,
@@ -1834,7 +1847,42 @@ impl RedDBRuntime {
                 target.join(", ")
             )));
         }
-        Ok(())
+        let mut columns = Vec::new();
+        if returning
+            .iter()
+            .any(|item| matches!(item, ReturningItem::All))
+        {
+            columns.extend(
+                [
+                    "rid",
+                    "collection",
+                    "kind",
+                    "tenant",
+                    "created_at",
+                    "updated_at",
+                ]
+                .map(str::to_string),
+            );
+            columns.extend(
+                table
+                    .declared_columns
+                    .iter()
+                    .map(|column| column.name.clone()),
+            );
+        } else {
+            columns.extend(returning.iter().filter_map(|item| match item {
+                ReturningItem::Column(name) => Some(name.clone()),
+                ReturningItem::All => None,
+            }));
+        }
+        let mut seen = std::collections::HashSet::new();
+        columns.retain(|column| seen.insert(column.clone()));
+        let mut read_columns = target.to_vec();
+        for column in &columns {
+            push_returning_policy_column(&mut read_columns, column);
+        }
+        self.check_insert_conflict_select_columns(&query.table, read_columns)?;
+        Ok(columns)
     }
 
     fn authorize_insert_conflict_row(
@@ -1845,7 +1893,6 @@ impl RedDBRuntime {
         use reddb_rql::ast::PolicyAction;
 
         super::mutation::enforce_tenant_fields(self, &query.table, fields)?;
-        self.check_conflict_returning_columns(query, fields)?;
         let engine = self.mutation_engine();
         engine.check_insert_row_policy(&query.table, fields)?;
         if !engine.proposed_row_passes_policy(&query.table, fields, PolicyAction::Select) {
@@ -1857,48 +1904,12 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn check_conflict_returning_columns(
-        &self,
-        query: &InsertQuery,
-        fields: &[(String, Value)],
-    ) -> RedDBResult<()> {
-        use super::authz::policy_columns::push_returning_policy_column;
-
-        if super::impl_core::current_auth_identity().is_none() {
-            return Ok(());
-        }
-        let mut columns = query
-            .on_conflict
-            .as_ref()
-            .and_then(|clause| clause.target.clone())
-            .expect("DO SELECT column target was validated");
-        for item in query
-            .returning
-            .as_deref()
-            .expect("DO SELECT RETURNING was validated")
-        {
-            match item {
-                ReturningItem::Column(name) => push_returning_policy_column(&mut columns, name),
-                ReturningItem::All => {
-                    if let Some(contract) = self.db().collection_contract_arc(&query.table) {
-                        for column in &contract.declared_columns {
-                            push_returning_policy_column(&mut columns, &column.name);
-                        }
-                    }
-                    for (name, _) in fields {
-                        push_returning_policy_column(&mut columns, name);
-                    }
-                }
-            }
-        }
-        self.check_insert_conflict_select_columns(&query.table, columns)
-    }
-
     fn return_insert_conflict(
         &self,
         raw_query: &str,
         query: &InsertQuery,
         conflict_id: crate::storage::EntityId,
+        returning: &[ReturningItem],
     ) -> RedDBResult<RuntimeQueryResult> {
         use super::table_row_mvcc_resolver::TableRowMvccReadResolver;
         use reddb_rql::ast::PolicyAction;
@@ -1961,18 +1972,13 @@ impl RedDBRuntime {
         }
 
         let fields = entity_row_fields_snapshot(&entity);
-        self.check_conflict_returning_columns(query, &fields)?;
-        let items = query
-            .returning
-            .as_deref()
-            .expect("DO SELECT RETURNING was validated");
         let outputs = [CreateEntityOutput {
             id: rid,
             entity: Some(entity),
         }];
         let mut result =
             RuntimeQueryResult::dml_result(raw_query.to_string(), 1, "insert", "runtime-dml");
-        result.result = build_returning_result(items, &[fields], Some(&outputs));
+        result.result = build_returning_result(returning, &[fields], Some(&outputs));
         Ok(result)
     }
 
