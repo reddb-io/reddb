@@ -1942,6 +1942,8 @@ pub enum OnConflictAction {
     DoUpdate {
         assignments: Vec<(String, super::Expr)>,
     },
+    /// Return the conflicting row without updating it.
+    DoSelect,
 }
 
 /// INSERT INTO table (columns) VALUES (row1), (row2), ... [WITH TTL duration] [WITH METADATA (k=v)]

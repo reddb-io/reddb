@@ -45,6 +45,68 @@ async fn postgres_extended_query_binds_and_returns_rows() {
 }
 
 #[tokio::test]
+async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
+    let (addr, _server) = start_server().await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
+    write_startup(&mut stream).await;
+    read_until_ready(&mut stream).await;
+
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("CREATE TABLE pg_accounts (id INT PRIMARY KEY, email TEXT UNIQUE)"),
+    )
+    .await;
+    read_until_ready(&mut stream).await;
+
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body(
+            "INSERT INTO pg_accounts (id, email) VALUES (1, 'ada') \
+                    ON CONFLICT (email) DO SELECT RETURNING id",
+        ),
+    )
+    .await;
+    let created = read_until_ready(&mut stream).await;
+
+    write_frontend_frame(
+        &mut stream,
+        b'P',
+        parse_body(
+            "get_or_create",
+            "INSERT INTO pg_accounts (id, email) VALUES (2, $1) \
+             ON CONFLICT (email) DO SELECT RETURNING id",
+            &[PgOid::Text.as_u32()],
+        ),
+    )
+    .await;
+    write_frontend_frame(
+        &mut stream,
+        b'B',
+        bind_body("", "get_or_create", &[], &[Some(b"ada".as_slice())], &[]),
+    )
+    .await;
+    write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
+    write_frontend_frame(&mut stream, b'S', Vec::new()).await;
+    let existing = read_until_ready(&mut stream).await;
+
+    for frames in [created, existing] {
+        assert!(frames.iter().all(|(tag, _)| *tag != b'E'), "{frames:?}");
+        let (_, row) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'D')
+            .expect("DataRow");
+        assert_eq!(decode_data_row(row), vec![Some(b"1".to_vec())]);
+        let (_, tag) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'C')
+            .expect("CommandComplete");
+        assert_eq!(decode_command_complete(tag), "INSERT 0 1");
+    }
+}
+
+#[tokio::test]
 async fn postgres_extended_describe_statement_emits_parameter_description() {
     let (addr, _server) = start_server().await;
     let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");

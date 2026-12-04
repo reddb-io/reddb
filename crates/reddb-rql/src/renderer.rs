@@ -127,6 +127,22 @@ fn render_insert(iq: &InsertQuery) -> String {
         }
         match &clause.action {
             crate::ast::OnConflictAction::DoNothing => sql.push_str(" DO NOTHING"),
+            crate::ast::OnConflictAction::DoSelect => {
+                sql.push_str(" DO SELECT");
+                if let Some(items) = &iq.returning {
+                    sql.push_str(" RETURNING ");
+                    sql.push_str(
+                        &items
+                            .iter()
+                            .map(|item| match item {
+                                crate::ast::ReturningItem::All => "*".to_string(),
+                                crate::ast::ReturningItem::Column(name) => render_identifier(name),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                }
+            }
             crate::ast::OnConflictAction::DoUpdate { assignments } => {
                 sql.push_str(" DO UPDATE SET ");
                 sql.push_str(

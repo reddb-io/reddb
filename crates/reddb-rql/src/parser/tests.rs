@@ -329,6 +329,43 @@ fn test_parse_aggregate_keywords_as_column_identifiers() {
 }
 
 #[test]
+fn insert_on_conflict_do_select_round_trips() {
+    let sql = "INSERT INTO users (email) VALUES ('ada@example.com') ON CONFLICT (email) DO SELECT RETURNING rid, email";
+    let query = parse(sql).expect("parse DO SELECT");
+    let QueryExpr::Insert(insert) = &query else {
+        panic!("expected INSERT");
+    };
+    assert_eq!(
+        insert.on_conflict.as_ref().expect("conflict clause").action,
+        crate::ast::OnConflictAction::DoSelect
+    );
+    let rendered = crate::renderer::render(&query);
+    assert_eq!(rendered, sql);
+    parse(&rendered).expect("reparse DO SELECT");
+}
+
+#[test]
+fn insert_on_conflict_do_select_requires_target_returning_and_single_row() {
+    for (sql, expected) in [
+        (
+            "INSERT INTO users (id) VALUES (1) ON CONFLICT DO SELECT RETURNING id",
+            "requires a column target",
+        ),
+        (
+            "INSERT INTO users (id) VALUES (1) ON CONFLICT (id) DO SELECT",
+            "requires RETURNING",
+        ),
+        (
+            "INSERT INTO users (id) VALUES (1), (2) ON CONFLICT (id) DO SELECT RETURNING id",
+            "requires a single table row",
+        ),
+    ] {
+        let error = parse(sql).expect_err("invalid DO SELECT");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn insert_on_conflict_do_nothing_is_preserved_in_the_ast() {
     let query = parse("INSERT INTO users (email) VALUES ('a@example.com') ON CONFLICT DO NOTHING")
         .expect("ON CONFLICT DO NOTHING should parse");

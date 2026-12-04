@@ -127,24 +127,36 @@ impl RedDBRuntime {
                 )));
             }
         };
-        let request = ColumnAccessRequest::select(table.table.clone(), columns);
-        let principal = UserId::from_parts(frame.effective_scope(), username);
-        let ctx = runtime_iam_context(role, frame.effective_scope());
-        let outcome = auth_store.check_column_projection_authz(&principal, &request, &ctx);
-        if outcome.allowed() || legacy_role_fallback_allows(&auth_store, role, &outcome) {
-            return Ok(());
-        }
+        check_select_columns(
+            &auth_store,
+            username,
+            role,
+            frame.effective_scope(),
+            &table.table,
+            columns,
+        )
+    }
 
-        if let Some(denied) = outcome.first_denied_column() {
-            return Err(RedDBError::Query(format!(
-                "permission denied: principal=`{username}` cannot select column `{}`",
-                denied.resource.name
-            )));
-        }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{username}` cannot select table `{}`",
-            table.table
-        )))
+    pub(crate) fn check_insert_conflict_select_columns(
+        &self,
+        table: &str,
+        columns: Vec<String>,
+    ) -> RedDBResult<()> {
+        let Some((username, role)) = super::super::impl_core::current_auth_identity() else {
+            return Ok(());
+        };
+        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+            return Ok(());
+        };
+        let tenant = super::super::impl_core::current_tenant();
+        check_select_columns(
+            &auth_store,
+            &username,
+            role,
+            tenant.as_deref(),
+            table,
+            columns,
+        )
     }
 
     pub(crate) fn check_join_column_projection_authz(
@@ -264,6 +276,32 @@ impl RedDBRuntime {
             })
             .unwrap_or_default())
     }
+}
+
+fn check_select_columns(
+    auth_store: &crate::auth::store::AuthStore,
+    username: &str,
+    role: crate::auth::Role,
+    tenant: Option<&str>,
+    table: &str,
+    columns: Vec<String>,
+) -> RedDBResult<()> {
+    let request = ColumnAccessRequest::select(table.to_string(), columns);
+    let principal = UserId::from_parts(tenant, username);
+    let ctx = runtime_iam_context(role, tenant);
+    let outcome = auth_store.check_column_projection_authz(&principal, &request, &ctx);
+    if outcome.allowed() || legacy_role_fallback_allows(auth_store, role, &outcome) {
+        return Ok(());
+    }
+    if let Some(denied) = outcome.first_denied_column() {
+        return Err(RedDBError::Query(format!(
+            "permission denied: principal=`{username}` cannot select column `{}`",
+            denied.resource.name
+        )));
+    }
+    Err(RedDBError::Query(format!(
+        "permission denied: principal=`{username}` cannot select table `{table}`"
+    )))
 }
 
 /// In `LegacyRbac` mode the primary privilege gate lets a principal with no

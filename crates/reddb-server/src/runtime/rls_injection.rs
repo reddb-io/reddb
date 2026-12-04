@@ -95,6 +95,32 @@ pub(crate) fn entity_passes_rls_action(
     )
 }
 
+pub(crate) fn table_row_fields_pass_rls(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    action: reddb_rql::ast::PolicyAction,
+    fields: &[(String, Value)],
+) -> bool {
+    use crate::storage::unified::entity::{
+        EntityData, EntityId, EntityKind, RowData, UnifiedEntity,
+    };
+
+    if current_auth_identity().is_none() || !rls_is_enabled(runtime, collection) {
+        return true;
+    }
+    let mut data = RowData::new(Vec::new());
+    data.named = Some(fields.iter().cloned().collect());
+    let entity = UnifiedEntity::new(
+        EntityId::new(0),
+        EntityKind::TableRow {
+            table: Arc::from(collection),
+            row_id: 0,
+        },
+        EntityData::Row(data),
+    );
+    entity_passes_rls_action(runtime, collection, action, &entity)
+}
+
 fn entity_policy_target_kind(
     runtime: &RedDBRuntime,
     collection: &str,

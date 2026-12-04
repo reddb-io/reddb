@@ -185,23 +185,12 @@ impl<'rt> MutationEngine<'rt> {
         {
             return Ok(());
         }
-        let table: Arc<str> = Arc::from(collection);
         for row in rows {
-            let mut data = RowData::new(Vec::new());
-            data.named = Some(row.fields.iter().cloned().collect());
-            let entity = UnifiedEntity::new(
-                EntityId::new(0),
-                EntityKind::TableRow {
-                    table: Arc::clone(&table),
-                    row_id: 0,
-                },
-                EntityData::Row(data),
-            );
-            if !crate::runtime::rls_injection::entity_passes_rls_action(
+            if !crate::runtime::rls_injection::table_row_fields_pass_rls(
                 self.runtime,
                 collection,
                 reddb_rql::ast::PolicyAction::Insert,
-                &entity,
+                &row.fields,
             ) {
                 return Err(RedDBError::Query(format!(
                     "insert into collection '{collection}' denied by row-level security"
