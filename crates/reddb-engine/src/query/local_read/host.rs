@@ -84,14 +84,14 @@ impl<'a> ReadHost<'a> {
             )
         })
     }
-    fn take_error(&self) -> Result<(), LocalReadError> {
+    pub(super) fn take_error(&self) -> Result<(), LocalReadError> {
         match self.error.borrow_mut().take() {
             Some(error) => Err(error.into()),
             None => Ok(()),
         }
     }
 }
-fn plaintext(value: Value) -> Option<Value> {
+pub(super) fn plaintext(value: Value) -> Option<Value> {
     if matches!(value, Value::Secret(_) | Value::Password(_)) {
         None
     } else {
@@ -204,8 +204,15 @@ impl TablePlanHost for ReadHost<'_> {
     fn project_records(
         &self,
         _: &CanonicalLogicalNode,
-        records: Vec<UnifiedRecord>,
+        mut records: Vec<UnifiedRecord>,
     ) -> Result<Vec<UnifiedRecord>, Self::Error> {
+        crate::query::runtime::window_phase::apply_with_host(
+            self,
+            &mut records,
+            self.projections,
+            Some(&self.query.table),
+            self.query.alias.as_deref(),
+        )?;
         let output = records
             .iter()
             .map(|record| {
@@ -232,6 +239,10 @@ impl ProjectionHost for ReadHost<'_> {
     type Error = LocalReadError;
     fn canonical_expression(&self, projection_index: usize) -> Option<&Expr> {
         match self.query.select_items.get(projection_index)? {
+            reddb_rql::ast::SelectItem::Expr {
+                expr: Expr::WindowFunctionCall { .. },
+                ..
+            } => None,
             reddb_rql::ast::SelectItem::Expr { expr, .. } => Some(expr),
             reddb_rql::ast::SelectItem::Wildcard => None,
         }
@@ -282,5 +293,36 @@ impl OrderingHost for ReadHost<'_> {
     }
     fn topk_disabled(&self) -> bool {
         true
+    }
+}
+
+impl crate::query::runtime::window_phase::WindowHost for ReadHost<'_> {
+    type Error = LocalReadError;
+
+    fn guard_materialization(&self, rows: usize) -> Result<(), Self::Error> {
+        if rows > super::LOCAL_READ_ROWS_MAX {
+            return Err(LocalReadError::ResourceLimit);
+        }
+        Ok(())
+    }
+
+    fn evaluate_expression(&self, expr: &Expr, record: &UnifiedRecord) -> Option<Value> {
+        OrderingHost::evaluate_expression(self, expr, record)
+    }
+
+    fn try_evaluate_expression(
+        &self,
+        expr: &Expr,
+        record: &UnifiedRecord,
+    ) -> Result<Option<Value>, Self::Error> {
+        Ok(Some(self.evaluate(expr, record)?))
+    }
+
+    fn secret_query_output(&self, value: Value) -> Result<Value, Self::Error> {
+        ProjectionHost::secret_query_output(self, value)
+    }
+
+    fn query_error(&self, message: String) -> Self::Error {
+        LocalReadError::Query(message)
     }
 }

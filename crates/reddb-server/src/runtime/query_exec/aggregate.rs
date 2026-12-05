@@ -17,7 +17,7 @@ use reddb_engine::query::planning::aggregation::{
 };
 use reddb_engine::query::runtime::aggregation::{
     aggregate_argument_key, aggregate_output_name, build_aggregate_group_key, sum_f64_to_value,
-    AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot, SlottedAggState,
+    AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, SlottedAggState,
 };
 pub(crate) use reddb_engine::query::runtime::aggregation::{
     base_function_name, has_aggregate_projections, is_aggregate_function,
@@ -885,67 +885,52 @@ fn aggregate_rows(
                 }
             }
         };
-        let state = &mut group.state;
-        state.count += 1;
-
-        // Accumulate values — slot-indexed, zero HashMap/String overhead per row.
-        for (proj_idx, proj) in all_aggregate_projections.iter().enumerate() {
-            let Projection::Function(func, args) = proj else {
-                continue;
-            };
-            let func_name = base_function_name(func);
-            if !is_aggregate_function(func_name) {
-                continue;
-            }
-
-            let slot = match agg_plan.proj_slots.get(proj_idx) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            // COUNT(*) is already counted; shared slots are updated by their owner.
-            if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
-                continue;
-            }
-            if let Some(predicate) = aggregate_filters[proj_idx] {
-                let Some(record) = get_or_make_record!() else {
-                    continue;
+        group.state.accumulate_row(
+            &NativeAggregateHost,
+            &agg_plan,
+            |proj_idx| -> RedDBResult<Option<Value>> {
+                let Projection::Function(_, args) = &all_aggregate_projections[proj_idx] else {
+                    unreachable!("only aggregate function inputs own a slot");
                 };
-                if !evaluate_aggregate_filter_with_db(
-                    db,
-                    record,
-                    predicate,
-                    table_name,
-                    table_alias,
-                    &regex_cache,
-                )? {
-                    continue;
+                if let Some(predicate) = aggregate_filters[proj_idx] {
+                    let Some(record) = get_or_make_record!() else {
+                        return Ok(None);
+                    };
+                    if !evaluate_aggregate_filter_with_db(
+                        db,
+                        record,
+                        predicate,
+                        table_name,
+                        table_alias,
+                        &regex_cache,
+                    )? {
+                        return Ok(None);
+                    }
+                    if matches!(args.first(), Some(Projection::All)) {
+                        return Ok(Some(Value::Boolean(true)));
+                    }
                 }
-                if matches!(args.first(), Some(Projection::All)) {
-                    state.accumulate(&NativeAggregateHost, slot, Value::Boolean(true));
-                    continue;
-                }
-            }
 
-            // Resolve argument value: entity fast path first, then record.
-            let val = if let Some(kind) = agg_arg_kinds.get(proj_idx).and_then(|k| k.as_ref()) {
-                match super::filter_compiled::resolve_kind(kind, entity) {
-                    Some(value) => Some(value.into_owned()),
-                    None => match get_or_make_record!() {
-                        Some(record) => resolve_aggregate_argument_value(db, args.first(), record)?,
-                        None => continue,
-                    },
-                }
-            } else {
-                match get_or_make_record!() {
-                    Some(rec) => resolve_aggregate_argument_value(db, args.first(), rec)?,
-                    None => continue,
-                }
-            };
-            let val = val.map(try_secret_runtime_input).transpose()?.flatten();
-            let Some(val) = val else { continue };
-            state.accumulate(&NativeAggregateHost, slot, val);
-        }
+                // Resolve argument value: entity fast path first, then record.
+                let val = if let Some(kind) = agg_arg_kinds.get(proj_idx).and_then(|k| k.as_ref()) {
+                    match super::filter_compiled::resolve_kind(kind, entity) {
+                        Some(value) => Some(value.into_owned()),
+                        None => match get_or_make_record!() {
+                            Some(record) => {
+                                resolve_aggregate_argument_value(db, args.first(), record)?
+                            }
+                            None => return Ok(None),
+                        },
+                    }
+                } else {
+                    match get_or_make_record!() {
+                        Some(rec) => resolve_aggregate_argument_value(db, args.first(), rec)?,
+                        None => return Ok(None),
+                    }
+                };
+                Ok(val.map(try_secret_runtime_input).transpose()?.flatten())
+            },
+        )?;
 
         Ok(true)
     };

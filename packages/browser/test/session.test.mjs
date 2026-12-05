@@ -69,7 +69,14 @@ for (const name of selected) test(`${name}: scoped inspection is read-only and s
           try { await db.readQuery(sql, [], scopes); denied.push(false) } catch { denied.push(true) }
         }
         try { await db.readQuery('SELECT * FROM files', [], []); denied.push(false) } catch { denied.push(true) }
-        return { catalog, result, denied, all: await db.query('SELECT body FROM files ORDER BY id') }
+        return {
+          catalog, result, denied, all: await db.query('SELECT body FROM files ORDER BY id'),
+          count: await db.query('SELECT COUNT(*) AS n FROM files'),
+          groups: await db.query('SELECT tenant_id, COUNT(*) AS n FROM files GROUP BY tenant_id ORDER BY tenant_id'),
+          window: await db.query('SELECT ROW_NUMBER() OVER (ORDER BY id) AS pos FROM files ORDER BY id'),
+          distinct: await db.query('SELECT DISTINCT tenant_id FROM files ORDER BY tenant_id'),
+          scalar: await db.query('SELECT $1 + 2 AS n', [5]),
+        }
       } finally { await db.close() }
     }, prefix)
   }
@@ -88,6 +95,11 @@ for (const name of selected) test(`${name}: scoped inspection is read-only and s
     assert.deepEqual(expected.result.rows, [['my clue']])
     assert.deepEqual(expected.denied, [true, true, true, true])
     assert.deepEqual(expected.all.rows, [['other campaign'], ['my clue']])
+    assert.deepEqual(expected.count.rows, [[2]])
+    assert.deepEqual(expected.groups.rows, [['first', 1], ['second', 1]])
+    assert.deepEqual(expected.window.rows, [[1], [2]])
+    assert.deepEqual(expected.distinct.rows, [['first'], ['second']])
+    assert.deepEqual(expected.scalar.rows, [[7]])
     assert.equal(expected.catalog.rows.length, 3)
     await page.evaluate(async () => { await navigator.serviceWorker.register('/offline.js'); await navigator.serviceWorker.ready })
     await page.waitForFunction(() => navigator.serviceWorker.controller)

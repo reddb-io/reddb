@@ -67,6 +67,7 @@ async function sharedConformance(browserPage) {
     'pager_frame_bounds_and_read_errors', 'pager_superblock_failure_boundaries',
     'pager_recovery_failure_boundaries',
     'mvcc_fallible_version_reads_and_retry',
+    'mvcc_live_head_skips_the_version_walk_only_when_visible',
     'mvcc_snapshot_isolation_and_read_committed', 'mvcc_failed_prepare_aborts_all_writers',
     'mvcc_publication_guard_covers_visibility', 'mvcc_savepoints_and_connection_isolation',
     'mvcc_retention_and_checkpoint_outcomes', 'mvcc_unique_keys_follow_outcomes',
@@ -75,6 +76,7 @@ async function sharedConformance(browserPage) {
     'entity_models_and_metadata', 'entity_document_field_bloom', 'entity_auxiliary_and_timestamps',
     'entity_own_subtransaction_visibility', 'entity_logical_version_selection',
     'entity_serializable_logical_identity',
+    'entity_codec_branch_provenance_v14',
     'entity_codec_native_v1_v12_goldens', 'entity_codec_value_tags_and_truncation',
     'entity_codec_invalid_lengths_and_depth', 'entity_codec_optional_tails_and_truncation',
     'record_native_materialization_goldens', 'record_schema_and_graph_representation',
@@ -85,6 +87,7 @@ async function sharedConformance(browserPage) {
     'metadata_codec_malformed_payloads', 'metadata_codec_depth_boundary',
     'snapshot_native_store_fixture', 'snapshot_native_v1_v12_recovery', 'snapshot_empty_collections_and_legacy_tails',
     'snapshot_corruption_and_callback_errors', 'snapshot_resident_recovery_options', 'snapshot_native_committed_projection',
+    'snapshot_system_aliases_with_empty_peer',
     'manager_models_and_constraint_lock', 'manager_snapshot_key_versions',
     'manager_moderation_and_serializable_reads', 'manager_bounded_scan_and_consolidation',
     'manager_ordered_graph_candidates',
@@ -334,7 +337,9 @@ for (const browser of browsers) {
           result = await database.query('SELECT p.rid AS id, UPPER(name) AS label, total * 2 AS doubled FROM people AS p WHERE nickname IS NULL ORDER BY total DESC LIMIT 4294967296')
           const exact = await database.query('SELECT name FROM people WHERE rid IN (9007199254740993)')
           if (JSON.stringify(exact.rows) !== JSON.stringify([['Ana']])) throw new Error('Unsigned identity IN lost its exact SQL binding')
-          for (const sql of ['INSERT INTO people (name) VALUES (\'x\')', 'SELECT COUNT(*) FROM empty', 'SELECT missing FROM empty', 'SELECT total / 0 FROM people', null]) {
+          const count = await database.query('SELECT COUNT(*) AS n FROM empty')
+          if (JSON.stringify(count.rows) !== '[[0]]') throw new Error('Wrong count for empty table')
+          for (const sql of ['INSERT INTO people (name) VALUES (\'x\')', 'SELECT missing FROM empty', 'SELECT total / 0 FROM people', null]) {
             try { await database.query(sql) } catch (error) { errors.push(error.code) }
           }
           try { await RedDBBrowser.openArtifact({ name: 'public-sql' }) } catch (error) { errors.push(error.code) }
@@ -347,7 +352,7 @@ for (const browser of browsers) {
       }, nativeQueryFixture)
       const expected = { columns: ['id', 'label', 'doubled'], rows: [[2, 'BIA', 44], [{ $uint: '9007199254740993' }, 'ANA', 20]] }
       assert.deepEqual(first.result, expected)
-      assert.deepEqual(first.errors, ['QUERY_UNSUPPORTED', 'QUERY_UNSUPPORTED', 'QUERY_EVALUATION_ERROR', 'QUERY_EVALUATION_ERROR', 'INVALID_ARGUMENT', 'FILE_BUSY', 'FILE_BUSY', 'DATABASE_NOT_FOUND'])
+      assert.deepEqual(first.errors, ['QUERY_UNSUPPORTED', 'QUERY_EVALUATION_ERROR', 'QUERY_EVALUATION_ERROR', 'INVALID_ARGUMENT', 'FILE_BUSY', 'FILE_BUSY', 'DATABASE_NOT_FOUND'])
       assert.equal(first.unchanged, true, 'public SELECT and failed mutations must leave native bytes intact')
       await current.waitForFunction(() => navigator.serviceWorker.controller)
       await current.close()

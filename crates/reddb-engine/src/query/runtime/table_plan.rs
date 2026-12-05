@@ -229,3 +229,58 @@ fn visit_table_plan_at_depth<H: TablePlanHost>(
         other => Err(host.query_error(format!("unsupported canonical table operator {other}"))),
     }
 }
+
+pub fn distinct_scan_query(query: &TableQuery) -> Option<TableQuery> {
+    // The table scan applies its own pagination. Feed DISTINCT the entire
+    // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
+    if query.distinct && query.limit != Some(0) && (query.limit.is_some() || query.offset.is_some())
+    {
+        let mut unpaginated = query.clone();
+        unpaginated.limit = None;
+        unpaginated.offset = None;
+        Some(unpaginated)
+    } else {
+        None
+    }
+}
+
+pub fn finish_distinct(query: &TableQuery, records: &mut Vec<UnifiedRecord>, columns: &[String]) {
+    if query.distinct {
+        dedup_distinct_records(records, columns);
+        if let Some(offset) = query.offset {
+            let offset = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(records.len());
+            records.drain(..offset);
+        }
+        if let Some(limit) = query.limit {
+            records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
+    }
+}
+
+/// Collapse duplicate rows for a `SELECT DISTINCT` projection (issue
+/// #1126). Two rows are duplicates when every projected column holds an
+/// equal value; the first occurrence is kept. Like the UNION DISTINCT
+/// set operator (`storage::query::executors::set_ops`), dedup is keyed on
+/// a row hash — `Value` is not `Hash`/`Eq`, so each cell is folded in via
+/// its deterministic `Debug` rendering, which distinguishes both kind and
+/// payload (`Integer(1)` vs `Float(1.0)` vs `String("1")`).
+pub fn dedup_distinct_records(records: &mut Vec<UnifiedRecord>, columns: &[String]) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+
+    let mut seen: HashSet<u64> = HashSet::with_capacity(records.len());
+    records.retain(|record| {
+        let mut hasher = DefaultHasher::new();
+        for col in columns {
+            col.hash(&mut hasher);
+            match record.get(col) {
+                Some(value) => format!("{value:?}").hash(&mut hasher),
+                None => 0u8.hash(&mut hasher),
+            }
+        }
+        seen.insert(hasher.finish())
+    });
+}
