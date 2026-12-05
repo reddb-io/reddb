@@ -596,26 +596,6 @@ pub struct SlottedAggState {
 }
 
 impl SlottedAggState {
-    /// Fold one admitted row. COUNT(*) counts rows and each distinct input slot
-    /// is evaluated once, including slots shared by SUM, AVG and variance.
-    pub fn accumulate_row<E>(
-        &mut self,
-        host: &impl AggregateHost,
-        plan: &CompiledAggPlan,
-        mut input: impl FnMut(usize) -> Result<Option<Value>, E>,
-    ) -> Result<(), E> {
-        self.count += 1;
-        for (index, slot) in plan.proj_slots.iter().enumerate() {
-            if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
-                continue;
-            }
-            if let Some(value) = input(index)? {
-                self.accumulate(host, slot, value);
-            }
-        }
-        Ok(())
-    }
-
     pub fn new(plan: &CompiledAggPlan) -> Self {
         Self {
             count: 0,

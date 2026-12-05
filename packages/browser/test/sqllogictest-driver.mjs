@@ -6,6 +6,8 @@ import { createInterface } from 'node:readline'
 import { chromium, firefox, webkit } from 'playwright'
 
 const name = process.env.REDDB_CONFORMANCE_BROWSER || 'chromium'
+const storage = process.env.REDDB_CONFORMANCE_STORAGE || 'opfs'
+if (!['opfs', 'memory'].includes(storage)) throw new Error('Expected opfs or memory for REDDB_CONFORMANCE_STORAGE')
 const browser = await ({ chromium, firefox, webkit }[name]).launch()
 const assets = new Map(['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/embedded-host.js', 'wasm/reddb_ffi.wasm']
   .map(path => ['/' + path, new URL('../src/' + path, import.meta.url)]))
@@ -26,10 +28,10 @@ try {
     if (message.type() === 'error') process.stderr.write(message.text() + '\n')
   })
   await page.goto('http://127.0.0.1:' + server.address().port)
-  const db = await page.evaluateHandle(async () => {
+  const db = await page.evaluateHandle(async storage => {
     const { openEmbedded } = await import('/index.js')
-    return openEmbedded({ name: 'corpus', create: true })
-  })
+    return storage === 'memory' ? openEmbedded() : openEmbedded({ name: 'corpus', create: true })
+  }, storage)
   try {
     for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
       const result = await db.evaluate(async (db, sql) => {

@@ -17,28 +17,21 @@ pub(super) fn query(sql: &str) -> Result<TableQuery, LocalReadError> {
 }
 
 pub(crate) fn table(query: TableQuery) -> Result<TableQuery, LocalReadError> {
-    if query.distinct
-        || !query.group_by_exprs.is_empty()
-        || !query.group_by.is_empty()
-        || query.having_expr.is_some()
-        || query.having.is_some()
-    {
-        return Err(Unsupported("query requires materialized owner execution"));
-    }
-    owner_table(query)
-}
-
-pub(crate) fn owner_table(query: TableQuery) -> Result<TableQuery, LocalReadError> {
     if query.select_items.is_empty()
         || crate::query::runtime::is_universal_entity_source(&query.table)
         || query.table.starts_with('_')
         || query.table.starts_with("red.")
         || matches!(&query.source, Some(source) if !matches!(source, TableSource::Name(name) if name == &query.table))
+        || !query.group_by_exprs.is_empty()
+        || !query.group_by.is_empty()
+        || query.having_expr.is_some()
+        || query.having.is_some()
         || query.limit_param.is_some()
         || query.offset_param.is_some()
         || query.expand.is_some()
         || query.as_of.is_some()
         || query.sessionize.is_some()
+        || query.distinct
         || (query.filter.is_some() && query.where_expr.is_none())
     {
         return Err(Unsupported("local SELECT supports a named table, scalar projections, WHERE, ORDER BY and literal LIMIT/OFFSET"));
@@ -52,39 +45,21 @@ pub(crate) fn expressions(
     query: &TableQuery,
     columns: &[ResolvedColumnRule],
 ) -> Result<(), LocalReadError> {
-    select_expressions(query, columns, false)
-}
-
-pub(super) fn select_expressions(
-    query: &TableQuery,
-    columns: &[ResolvedColumnRule],
-    owner: bool,
-) -> Result<(), LocalReadError> {
-    let mut pending = Vec::new();
-    for item in &query.select_items {
-        if let SelectItem::Expr { expr, .. } = item {
-            if let Expr::WindowFunctionCall { name, args, window, .. } = expr {
-                if owner {
-                    push_function_inputs(&mut pending, name, args);
-                    pending.extend(&window.partition_by);
-                    pending.extend(window.order_by.iter().map(|order| &order.expr));
-                    continue;
-                }
-            }
-            pending.push(expr);
-        }
-    }
-    if owner {
-        pending.extend(&query.group_by_exprs);
-        pending.extend(&query.having_expr);
-    }
-    pending.extend(query.where_expr.iter());
-    pending.extend(
-        query
-            .order_by
-            .iter()
-            .filter_map(|order| order.expr.as_ref()),
-    );
+    let mut pending: Vec<&Expr> = query
+        .select_items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard => None,
+        })
+        .chain(query.where_expr.iter())
+        .chain(
+            query
+                .order_by
+                .iter()
+                .filter_map(|order| order.expr.as_ref()),
+        )
+        .collect();
     for order in &query.order_by {
         if matches!(order.expr, Some(Expr::Literal { .. })) {
             return Err(Unsupported(
@@ -127,20 +102,6 @@ pub(super) fn select_expressions(
                 pending.extend([target.as_ref(), low.as_ref(), high.as_ref()]);
             }
             Expr::FunctionCall { name, args, .. } => {
-                if owner
-                    && crate::query::runtime::aggregation::is_aggregate_function(
-                        &name.to_ascii_uppercase(),
-                    )
-                {
-                    let (inputs, filter) =
-                        match reddb_rql::sql_lowering::aggregate_filter_expr(args) {
-                            Some((inputs, predicate)) => (inputs, Some(predicate)),
-                            None => (args.as_slice(), None),
-                        };
-                    pending.extend(filter);
-                    push_function_inputs(&mut pending, name, inputs);
-                    continue;
-                }
                 if !matches!(
                     name.to_ascii_uppercase().as_str(),
                     "UPPER"
@@ -182,17 +143,6 @@ pub(super) fn select_expressions(
         }
     }
     Ok(())
-}
-
-fn push_function_inputs<'a>(pending: &mut Vec<&'a Expr>, name: &str, inputs: &'a [Expr]) {
-    // COUNT(*) counts rows. It has no input column to look up in the catalog.
-    if name.eq_ignore_ascii_case("COUNT") && matches!(
-        inputs, [Expr::Column { field: FieldRef::TableColumn { table, column }, .. }]
-            if table.is_empty() && column == "*"
-    ) {
-        return;
-    }
-    pending.extend(inputs);
 }
 
 fn field(

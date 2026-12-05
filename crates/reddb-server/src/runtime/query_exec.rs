@@ -152,14 +152,36 @@ fn execute_runtime_table_query_materialized_with_exists(
             )?,
             None => true,
         };
-        return reddb_engine::query::runtime::scalar_select::execute_with_host(
-            query,
-            &effective_projections,
-            filter_matches,
-            |expr, projection, label| {
-                evaluate_scalar_projection(Some(db), expr, projection, label, &source)
-            },
-        );
+        let mut records = if filter_matches {
+            vec![project_scalar_via_evaluator(
+                Some(db),
+                &query.select_items,
+                &effective_projections,
+                &source,
+            )?]
+        } else {
+            Vec::new()
+        };
+
+        if let Some(offset) = query.offset {
+            let offset = offset as usize;
+            if offset >= records.len() {
+                records.clear();
+            } else {
+                records.drain(..offset);
+            }
+        }
+        if let Some(limit) = query.limit {
+            records.truncate(limit as usize);
+        }
+
+        let columns = projected_columns(&records, &effective_projections);
+        return Ok(UnifiedResult {
+            columns,
+            records,
+            stats: Default::default(),
+            pre_serialized_json: None,
+        });
     }
 
     // ── AGGREGATE PATH: COUNT, AVG, SUM, MIN, MAX, GROUP BY, HAVING ──
@@ -231,7 +253,19 @@ fn execute_runtime_table_query_materialized_with_exists(
         }
     }
 
-    let unpaginated = distinct_scan_query(query);
+    // The table scan applies its own pagination. Feed DISTINCT the entire
+    // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
+    let unpaginated = if query.distinct
+        && query.limit != Some(0)
+        && (query.limit.is_some() || query.offset.is_some())
+    {
+        let mut unpaginated = query.clone();
+        unpaginated.limit = None;
+        unpaginated.offset = None;
+        Some(unpaginated)
+    } else {
+        None
+    };
     let _ = take_last_segment_scan_stats();
     let mut records = table::execute_runtime_canonical_table_query_current(
         db,
@@ -257,7 +291,18 @@ fn execute_runtime_table_query_materialized_with_exists(
     }
     let columns = projected_columns(&records, &effective_projections);
 
-    finish_distinct(query, &mut records, &columns);
+    if query.distinct {
+        dedup_distinct_records(&mut records, &columns);
+        if let Some(offset) = query.offset {
+            let offset = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(records.len());
+            records.drain(..offset);
+        }
+        if let Some(limit) = query.limit {
+            records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
+    }
 
     Ok(UnifiedResult {
         columns,
@@ -273,13 +318,84 @@ fn execute_runtime_table_query_materialized_with_exists(
 }
 
 fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
-    reddb_engine::query::runtime::scalar_select::validate_projection_functions(items)
-        .map_err(RedDBError::Query)
+    for item in items {
+        let SelectItem::Expr { expr, .. } = item else {
+            continue;
+        };
+        let mut unknown = None;
+        reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
+            if unknown.is_some() {
+                return;
+            }
+            if let Expr::FunctionCall { name, .. } = expr {
+                if !is_projection_function(name) {
+                    unknown = Some(name.to_ascii_lowercase());
+                }
+            }
+        });
+        if let Some(name) = unknown {
+            return Err(RedDBError::Query(format!("function {name} does not exist")));
+        }
+    }
+    Ok(())
 }
 
-use reddb_engine::query::runtime::table_plan::{
-    dedup_distinct_records, distinct_scan_query, finish_distinct,
-};
+fn is_projection_function(name: &str) -> bool {
+    if name == reddb_rql::sql_lowering::AGGREGATE_FILTER
+        || reddb_types::function_catalog::FUNCTION_CATALOG
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+
+    let name = name.to_ascii_uppercase();
+    reddb_engine::query::runtime::aggregation::is_aggregate_function(&name)
+        // Legacy scalar dispatch and native contextual calls outside the signature catalog.
+        || matches!(
+            name.as_str(),
+            "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
+                | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
+                | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
+                | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
+                | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"
+                | "EMBED" | "ML_CLASSIFY" | "ML_PREDICT_PROBA"
+                | "SEMANTIC_CACHE_GET" | "SEMANTIC_CACHE_PUT"
+                | "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY"
+                | "LIST_HYPERTABLES" | "SHOW_HYPERTABLES" | "LIST_MODELS" | "SHOW_MODELS"
+                | "HYPERTABLE_PRUNE_CHUNKS" | "HYPERTABLE_DROP_CHUNKS_BEFORE"
+                | "HYPERTABLE_SWEEP_EXPIRED" | "HYPERTABLE_SHOW_CHUNKS"
+                | "HYPERTABLE_SWEEP_ALL_EXPIRED" | "HYPERTABLE_SET_TTL"
+                | "HYPERTABLE_GET_TTL" | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
+                | "MODEL_REGISTER" | "MODEL_DROP" | "RED.LCA"
+        )
+}
+
+/// Collapse duplicate rows for a `SELECT DISTINCT` projection (issue
+/// #1126). Two rows are duplicates when every projected column holds an
+/// equal value; the first occurrence is kept. Like the UNION DISTINCT
+/// set operator (`storage::query::executors::set_ops`), dedup is keyed on
+/// a row hash — `Value` is not `Hash`/`Eq`, so each cell is folded in via
+/// its deterministic `Debug` rendering, which distinguishes both kind and
+/// payload (`Integer(1)` vs `Float(1.0)` vs `String("1")`).
+fn dedup_distinct_records(records: &mut Vec<UnifiedRecord>, columns: &[String]) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+
+    let mut seen: HashSet<u64> = HashSet::with_capacity(records.len());
+    records.retain(|record| {
+        let mut hasher = DefaultHasher::new();
+        for col in columns {
+            col.hash(&mut hasher);
+            match record.get(col) {
+                Some(value) => format!("{value:?}").hash(&mut hasher),
+                None => 0u8.hash(&mut hasher),
+            }
+        }
+        seen.insert(hasher.finish())
+    });
+}
 
 fn extract_point_entity_id(filter: &Option<Filter>) -> Option<u64> {
     // A point shortcut returns the record without evaluating residual predicates.
@@ -305,9 +421,85 @@ fn resolve_table_row_by_logical_id(
 
 pub(super) use reddb_engine::query::runtime::field_resolution::runtime_record_has_document_capability;
 
-pub(crate) use reddb_engine::query::runtime::scalar_select::{
-    table_query_is_implicit_scalar_select, table_query_is_storage_free,
-};
+/// A source-free scalar SELECT (no `FROM`) parses to the synthetic `any`
+/// table with only source-free scalar projections (literals, session
+/// functions like `CURRENT_USER()`, `CONFIG(...)`, ...). It reads no user
+/// table, so table-read authorization must not gate it — the authz layer
+/// consults this to skip projection checks for such queries.
+pub(crate) fn table_query_is_implicit_scalar_select(query: &TableQuery) -> bool {
+    query.table == "any"
+        && query.alias.is_none()
+        && query.source.is_none()
+        && !query.select_items.is_empty()
+        && query
+            .select_items
+            .iter()
+            .all(select_item_is_source_free_scalar)
+}
+
+/// Exact storage-free branch used by scalar evaluation and authorization.
+pub(crate) fn table_query_is_storage_free(query: &TableQuery) -> bool {
+    table_query_is_implicit_scalar_select(query)
+        && !has_aggregate_projections(&effective_table_projections(query))
+        && effective_table_group_by_exprs(query).is_empty()
+        && effective_table_having_filter(query).is_none()
+}
+
+fn select_item_is_source_free_scalar(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Wildcard => false,
+        SelectItem::Expr { expr, .. } => expr_is_source_free(expr),
+    }
+}
+
+fn expr_is_source_free(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal { .. } | Expr::Parameter { .. } => true,
+        Expr::Column { .. } => false,
+        Expr::UnaryOp { operand, .. } => expr_is_source_free(operand),
+        Expr::BinaryOp { lhs, rhs, .. } => expr_is_source_free(lhs) && expr_is_source_free(rhs),
+        Expr::Cast { inner, .. } => expr_is_source_free(inner),
+        Expr::FunctionCall { name, args, .. } => {
+            if name.eq_ignore_ascii_case("CONFIG") {
+                return (1..=2).contains(&args.len())
+                    && expr_is_path_like(&args[0])
+                    && args.get(1).is_none_or(|expr| {
+                        matches!(expr, Expr::Column { .. }) || expr_is_source_free(expr)
+                    });
+            }
+            if name.eq_ignore_ascii_case("KV") {
+                return (2..=3).contains(&args.len())
+                    && expr_is_path_like(&args[0])
+                    && expr_is_path_like(&args[1])
+                    && args.get(2).is_none_or(|expr| {
+                        matches!(expr, Expr::Column { .. }) || expr_is_source_free(expr)
+                    });
+            }
+            args.iter().all(expr_is_source_free)
+        }
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            branches
+                .iter()
+                .all(|(cond, value)| expr_is_source_free(cond) && expr_is_source_free(value))
+                && else_.as_deref().is_none_or(expr_is_source_free)
+        }
+        Expr::IsNull { operand, .. } => expr_is_source_free(operand),
+        Expr::InList { target, values, .. } => {
+            expr_is_source_free(target) && values.iter().all(expr_is_source_free)
+        }
+        Expr::Between {
+            target, low, high, ..
+        } => expr_is_source_free(target) && expr_is_source_free(low) && expr_is_source_free(high),
+        Expr::Subquery { .. } => false,
+        Expr::WindowFunctionCall { .. } => false,
+    }
+}
+
+fn expr_is_path_like(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal { .. } | Expr::Column { .. })
+}
 
 /// Evaluate a source-free scalar SELECT list via [`evaluator::evaluate`].
 ///
@@ -315,58 +507,65 @@ pub(crate) use reddb_engine::query::runtime::scalar_select::{
 /// column-free (no table scan needed). Falls back to
 /// `join_filter::project_runtime_record_with_db` per-projection for special
 /// functions (CONFIG, KV, ML_*) that the new evaluator doesn't handle yet.
-fn evaluate_scalar_projection(
+fn project_scalar_via_evaluator(
     db: Option<&RedDB>,
-    expr: &Expr,
-    proj: &Projection,
-    col_name: &str,
+    items: &[SelectItem],
+    projections: &[Projection],
     source: &UnifiedRecord,
-) -> RedDBResult<Value> {
+) -> RedDBResult<UnifiedRecord> {
     let empty_row: &dyn evaluator::Row = &|_: &FieldRef| -> Option<Value> { None };
-    let sensitive = super::join_filter::expression_uses_secret(expr, source, None, None);
-    let value = if let Some(value) = session_context_scalar_value(expr) {
-        value
-    } else {
-        match super::expr_eval::evaluate_typed_expr_with_secret_literals(expr, empty_row) {
-            Ok(v) => v,
-            // Fall back for CONFIG, KV, ML_* and any other special-cased
-            // functions the evaluator does not cover yet.
-            Err(evaluator::EvalError::UnknownFunction { .. }) => {
-                super::join_filter::project_runtime_record_with_db(
-                    db,
-                    source,
-                    std::slice::from_ref(proj),
-                    None,
-                    None,
-                    false,
-                    false,
-                )?
-                .get(col_name)
-                .cloned()
-                .unwrap_or(Value::Null)
+    let mut record = UnifiedRecord::new();
+    for (item, proj) in items.iter().zip(projections.iter()) {
+        let SelectItem::Expr { expr, .. } = item else {
+            continue;
+        };
+        let col_name = super::join_filter::projection_name(proj);
+        let sensitive = super::join_filter::expression_uses_secret(expr, source, None, None);
+        let value = if let Some(value) = session_context_scalar_value(expr) {
+            value
+        } else {
+            match super::expr_eval::evaluate_typed_expr_with_secret_literals(expr, empty_row) {
+                Ok(v) => v,
+                // Fall back for CONFIG, KV, ML_* and any other special-cased
+                // functions the evaluator does not cover yet.
+                Err(evaluator::EvalError::UnknownFunction { .. }) => {
+                    super::join_filter::project_runtime_record_with_db(
+                        db,
+                        source,
+                        std::slice::from_ref(proj),
+                        None,
+                        None,
+                        false,
+                        false,
+                    )?
+                    .get(col_name.as_str())
+                    .cloned()
+                    .unwrap_or(Value::Null)
+                }
+                Err(err) => {
+                    return Err(RedDBError::Query(
+                        if sensitive
+                            && !matches!(
+                                &err,
+                                crate::storage::query::evaluator::EvalError::ReadLimitExceeded { .. }
+                            )
+                        {
+                            "secret expression evaluation failed".into()
+                        } else {
+                            err.to_string()
+                        },
+                    ))
+                }
             }
-            Err(err) => {
-                return Err(RedDBError::Query(
-                    if sensitive
-                        && !matches!(
-                            &err,
-                            crate::storage::query::evaluator::EvalError::ReadLimitExceeded { .. }
-                        )
-                    {
-                        "secret expression evaluation failed".into()
-                    } else {
-                        err.to_string()
-                    },
-                ))
-            }
-        }
-    };
-    let value = if sensitive {
-        super::execution_context::secret_query_output(value)?
-    } else {
-        value
-    };
-    Ok(value)
+        };
+        let value = if sensitive {
+            super::execution_context::secret_query_output(value)?
+        } else {
+            value
+        };
+        record.set(&col_name, value);
+    }
+    Ok(record)
 }
 
 /// Resolve the PG session-context functions (`CURRENT_USER`, `CURRENT_ROLE`,

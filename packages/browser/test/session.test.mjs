@@ -10,7 +10,7 @@ import { chromium, firefox } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const prefix = '/packages/browser/src/'
-const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm'].map(name => prefix + name)]
+const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm', 'wasm/embedded-host.js', 'wasm/reddb_ffi.wasm'].map(name => prefix + name)]
 const browsers = { chromium, firefox }
 const selected = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => browsers[name])
 let server, origin, temporary, requests = 0
@@ -62,26 +62,31 @@ for (const name of selected) test(`${name}: scoped inspection is read-only and s
   const port = server.address().port
   async function inspect(page) {
     return page.evaluate(async prefix => {
-      const { openDatabase } = await import(prefix + 'index.js')
+      const { openDatabase, openEmbedded } = await import(prefix + 'index.js')
       const db = await openDatabase({ name: 'inspection' })
       const scopes = [{ table: 'files', field: 'tenant_id', value: 'first' }]
+      let catalog, result, all
+      const denied = []
       try {
-        const catalog = await db.catalog()
-        const result = await db.readQuery("SELECT body FROM files WHERE tenant_id = 'second' OR 1 = 1 ORDER BY id LIMIT 1", [], scopes)
-        const denied = []
+        catalog = await db.catalog()
+        result = await db.readQuery("SELECT body FROM files WHERE tenant_id = 'second' OR 1 = 1 ORDER BY id LIMIT 1", [], scopes)
         for (const sql of ['DELETE FROM files', 'BEGIN', 'SELECT * FROM files; DELETE FROM files']) {
           try { await db.readQuery(sql, [], scopes); denied.push(false) } catch { denied.push(true) }
         }
         try { await db.readQuery('SELECT * FROM files', [], []); denied.push(false) } catch { denied.push(true) }
-        return {
-          catalog, result, denied, all: await db.query('SELECT body FROM files ORDER BY id'),
-          count: await db.query('SELECT COUNT(*) AS n FROM files'),
-          groups: await db.query('SELECT tenant_id, COUNT(*) AS n FROM files GROUP BY tenant_id ORDER BY tenant_id'),
-          window: await db.query('SELECT ROW_NUMBER() OVER (ORDER BY id) AS pos FROM files ORDER BY id'),
-          distinct: await db.query('SELECT DISTINCT tenant_id FROM files ORDER BY tenant_id'),
-          scalar: await db.query('SELECT $1 + 2 AS n', [5]),
-        }
+        all = await db.query('SELECT body FROM files ORDER BY id')
       } finally { await db.close() }
+      const owner = await openEmbedded({ name: 'inspection' })
+      try {
+        return {
+          catalog, result, denied, all,
+          count: await owner.query('SELECT COUNT(*) AS n FROM files'),
+          groups: await owner.query('SELECT tenant_id, COUNT(*) AS n FROM files GROUP BY tenant_id ORDER BY tenant_id'),
+          window: await owner.query('SELECT ROW_NUMBER() OVER (ORDER BY id) AS pos FROM files ORDER BY id'),
+          distinct: await owner.query('SELECT DISTINCT tenant_id FROM files ORDER BY tenant_id'),
+          scalar: await owner.query('SELECT $1 + 2 AS n', [5]),
+        }
+      } finally { await owner.close() }
     }, prefix)
   }
   try {

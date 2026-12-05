@@ -162,11 +162,9 @@ COALESCE, ABS, JSON_PARSE, JSON_EXTRACT/JSON_EXTRACT_TEXT and CONTAINS. Unknown
 fields/functions are rejected even on empty tables. Functions and operators use
 the canonical Rust evaluators; exact values retain `reddb-json-v1` tags.
 
-In source builds, `database.query()` also executes storage-free scalar SELECT,
-DISTINCT, grouped aggregates with HAVING, and window projections through the
-shared Rust engine. For example, `SELECT COUNT(*) FROM notes` also counts staged
-rows in the owner's open transaction. Joins, subqueries, universal/system sources,
-other collection models, TTL and retention still have execution gaps.
+Use `connect` or `openEmbedded` for the embedded engine, including joins,
+grouping, window functions, subqueries and multimodel queries. On the
+scoped local API (`openDatabase`), these operations are unsupported.
 Materialization is capped at 100,000 visible source rows, independently
 of LIMIT. Superseded and moderated rows use the shared committed-scan visibility;
 secret values in `SELECT *` keep the canonical redacted JSON representation.
@@ -263,12 +261,11 @@ cargo test --locked -p reddb-io-file
 cargo test --locked -p reddb-io-engine
 ```
 
-To compare the public `openDatabase().query()` API with the native SQLLogicTest
-expectations, run the following from the repository root after building the SDK.
-The test discovers both RQL corpus directories, opens a fresh browser database
-for each script, and reports every mismatch. It currently fails on the remaining
-embedded-runtime gaps. Chromium is the default. Set `REDDB_CONFORMANCE_BROWSER`
-to `firefox` to run the same corpus there.
+To run the native SQLLogicTest corpora through `openEmbedded().query()` in
+an OPFS database, build the SDK and run the command below. Chromium is the
+default. Set `REDDB_CONFORMANCE_BROWSER` to `firefox` or `webkit` to select
+a different browser. Set `REDDB_CONFORMANCE_STORAGE=memory` to run the same
+corpus in memory on a host without OPFS.
 
 ```sh
 cargo test --locked -p reddb-io --test grouped_surface_contracts public_browser_sdk_matches_embedded_corpora -- --ignored

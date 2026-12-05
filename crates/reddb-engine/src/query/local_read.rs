@@ -26,7 +26,6 @@ use super::{
 };
 
 pub(crate) mod admission;
-mod aggregate;
 pub(crate) mod host;
 pub(crate) mod source;
 
@@ -147,7 +146,7 @@ pub(crate) fn query_resident(
     sql: &str,
 ) -> Result<ScalarResult, LocalReadError> {
     let query = admission::query(sql)?;
-    execute_resident_query(resident, contracts, query, None, false)
+    execute_resident_query(resident, contracts, query, None)
 }
 
 pub(crate) fn query_resident_bound(
@@ -155,52 +154,7 @@ pub(crate) fn query_resident_bound(
     contracts: &HashMap<String, CollectionContract>,
     query: reddb_rql::ast::TableQuery,
 ) -> Result<ScalarResult, LocalReadError> {
-    if query.source.is_none() && query.table == "any" {
-        super::planning::aggregation::validate_aggregate_planning_depth(&query)
-            .map_err(|message| LocalReadError::Query(message.into()))?;
-        if super::runtime::scalar_select::table_query_is_storage_free(&query) {
-            super::runtime::scalar_select::validate_projection_functions(&query.select_items)
-                .map_err(LocalReadError::Query)?;
-            if query.expand.is_some() || query.sessionize.is_some() || query.as_of.is_some() {
-                return Err(LocalReadError::Unsupported(
-                    "query requires a storage-backed source",
-                ));
-            }
-            let empty_row = |_: &reddb_rql::ast::FieldRef| None;
-            let filter_matches = match &query.where_expr {
-                Some(predicate) => match super::evaluator::evaluate(predicate, &empty_row)? {
-                    reddb_types::Value::Boolean(value) => value,
-                    reddb_types::Value::Null => false,
-                    _ => {
-                        return Err(LocalReadError::Query(
-                            "WHERE must evaluate to boolean or NULL".into(),
-                        ))
-                    }
-                },
-                None if query.filter.is_none() => true,
-                None => {
-                    return Err(LocalReadError::Unsupported(
-                        "query requires a storage-backed filter",
-                    ))
-                }
-            };
-            let projections = reddb_rql::sql_lowering::effective_table_projections(&query);
-            let result = super::runtime::scalar_select::execute_with_host(
-                &query,
-                &projections,
-                filter_matches,
-                |expr, _, _| super::evaluator::evaluate(expr, &empty_row),
-            )?;
-            return Ok(scalar_rows(result.columns, &result.records));
-        }
-    }
-    execute_resident_query(
-        resident,
-        contracts,
-        admission::owner_table(query)?,
-        None,
-        true,
-    )
+    execute_resident_query(resident, contracts, admission::table(query)?, None)
 }
 
 #[cfg(feature = "full")]
@@ -210,13 +164,7 @@ pub(crate) fn query_resident_scoped(
     query: reddb_rql::ast::TableQuery,
     scope: &ReadScope,
 ) -> Result<ScalarResult, LocalReadError> {
-    execute_resident_query(
-        resident,
-        contracts,
-        admission::table(query)?,
-        Some(scope),
-        false,
-    )
+    execute_resident_query(resident, contracts, admission::table(query)?, Some(scope))
 }
 
 pub(crate) fn query_store_stream(
@@ -293,7 +241,6 @@ fn execute_resident_query(
     contracts: &HashMap<String, CollectionContract>,
     query: reddb_rql::ast::TableQuery,
     scope: Option<&ReadScope>,
-    owner: bool,
 ) -> Result<ScalarResult, LocalReadError> {
     let contract = contracts.get(&query.table).ok_or_else(|| {
         LocalReadError::Catalog(format!(
@@ -311,7 +258,7 @@ fn execute_resident_query(
     }
     let columns = crate::catalog::schema::resolved_contract_columns(contract)
         .map_err(|error| LocalReadError::Catalog(error.to_string()))?;
-    admission::select_expressions(&query, &columns, owner)?;
+    admission::expressions(&query, &columns)?;
     if scope.is_some_and(|scope| !columns.iter().any(|column| column.name == scope.field)) {
         return Err(LocalReadError::Catalog(
             "inspection scope column is missing".into(),
@@ -366,27 +313,10 @@ fn execute_resident_query(
         }
     }
     let projections = reddb_rql::sql_lowering::effective_table_projections(&query);
-    if super::runtime::aggregation::has_aggregate_projections(&projections)
-        || !query.group_by_exprs.is_empty()
-        || !query.group_by.is_empty()
-        || query.having_expr.is_some()
-        || query.having.is_some()
-    {
-        let host = host::ReadHost::new(&query, &columns, &projections, Vec::new());
-        let result = aggregate::execute(&host, &query, &projections, records)?;
-        return Ok(scalar_rows(result.columns, &result.records));
-    }
     let host = host::ReadHost::new(&query, &columns, &projections, records);
-    let scan_query = super::runtime::table_plan::distinct_scan_query(&query);
-    let scan_query = scan_query.as_ref().unwrap_or(&query);
-    let plan = build_table_plan_with_host(&host, scan_query);
-    let mut records = execute_table_plan_with_host(&host, &plan, scan_query)?;
+    let plan = build_table_plan_with_host(&host, &query);
+    let records = execute_table_plan_with_host(&host, &plan, &query)?;
     let columns = projected_columns(&records, &projections);
-    super::runtime::table_plan::finish_distinct(&query, &mut records, &columns);
-    Ok(scalar_rows(columns, &records))
-}
-
-fn scalar_rows(columns: Vec<String>, records: &[super::unified::UnifiedRecord]) -> ScalarResult {
     let rows = records
         .iter()
         .map(|record| {
@@ -401,5 +331,5 @@ fn scalar_rows(columns: Vec<String>, records: &[super::unified::UnifiedRecord]) 
                 .collect()
         })
         .collect();
-    ScalarResult { columns, rows }
+    Ok(ScalarResult { columns, rows })
 }

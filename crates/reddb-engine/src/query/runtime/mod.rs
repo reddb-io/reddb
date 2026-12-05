@@ -10,7 +10,6 @@ pub mod ordering;
 pub mod projection;
 pub mod projection_value;
 pub mod scalar_functions;
-pub mod scalar_select;
 pub mod table_plan;
 pub mod temporal;
 pub mod text;
