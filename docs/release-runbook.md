@@ -354,15 +354,12 @@ library and observe ABI version 1 before publishing it. Release verification
 requires this archive for every enabled native glibc, Windows, or macOS leg;
 the static musl legs do not publish a shared ABI.
 
-The in-process Node addon is a separate, **optional** asset per platform,
-`reddb-node-<suffix>.node` (e.g. `reddb-node-linux-x86_64.node`). It is built
-only on legs that run on their own architecture and is uploaded only after the
-build job loaded it and got a response to a `version` request; it is covered by
-`checksums.txt` / `SHA256SUMS` like the binaries. `scripts/npm-platform-packages.mjs`
-ships it inside the matching `@reddb-io/red-*` package as `reddb.node`, and
-`@reddb-io/sdk` prefers it over spawning `red`. A missing addon is not a release
-failure: that platform keeps the subprocess path. The `-static` musl variants
-are cross-compiled and therefore do not carry the addon.
+Each enabled native glibc, Windows, or macOS leg must provide a Node addon
+`reddb-node-<suffix>.node`, such as `reddb-node-linux-x86_64.node`. Its runner
+loads the addon, sends a `version` request, and runs the SDK integration tests
+before uploading it. The npm packager verifies its SHA-256 checksum and copies
+it into the matching `@reddb-io/red-*` package as `reddb.node`. The cross-compiled
+`-static` musl packages use the `red` subprocess.
 
 Every stable release also publishes two aggregate SHA-256 manifests for the
 downloadable binaries and SBOMs:
@@ -407,6 +404,11 @@ cosign verify ghcr.io/reddb-io/reddb:vX.Y.Z \
 
 The release workflow enforces the contract automatically:
 
+- Changesets verifies the standalone Node and Python Cargo lockfiles before
+  creating a tag. The release builds test the native addons and shared ABI.
+  The driver test job tests the C ABI consumers, Rust and JavaScript clients,
+  Bun, a locally built Python wheel, and the asyncio driver before GitHub
+  publication. The registry jobs wait for the GitHub release.
 - `.github/workflows/release.yml` → job `verify-release-assets` runs
   `scripts/verify-release-assets.sh "$RELEASE_TAG"` after
   `publish-github` finishes uploading. Every `publish-js-*` job
@@ -414,7 +416,7 @@ The release workflow enforces the contract automatically:
   `publish-npm` (`@reddb-io/cli`) depends on it, so a missing asset
   blocks every Node-side publish at the gate.
 - `scripts/verify-release-assets.sh` queries `gh release view --json
-  assets`, asserts that each required `(bin, suffix)` asset,
+  assets`, asserts that each required binary, native addon, shared ABI archive,
   `checksums.txt`, `SHA256SUMS`, `red-vX.Y.Z.spdx.json`, and
   `red-vX.Y.Z.cyclonedx.json` are present, and exits 1 with the explicit
   missing list on failure. Run it locally against any past tag to audit:
@@ -422,6 +424,10 @@ The release workflow enforces the contract automatically:
   ```bash
   GH_TOKEN="$(gh auth token)" scripts/verify-release-assets.sh v1.0.5
   ```
+
+- After npm publication, each native runner installs the exact SDK version
+  from the registry and checks that the installed addon loads and can execute
+  SQL in-process.
 
 ### Recovering from a missing-asset release (lessons from v1.0.5)
 

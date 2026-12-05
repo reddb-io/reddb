@@ -262,22 +262,27 @@ test("npm platform packages publish before cli/sdk and no package runs an instal
   }
 });
 
-test("the Node addon is only shipped after it loaded on its own runner, and never blocks the release", () => {
+test("each enabled native Node addon must load before publication and after npm installation", () => {
   const workflow = read(".github/workflows/release.yml");
   const buildJob = workflow.slice(workflow.indexOf("\n  build:\n"), workflow.indexOf("\n  artifact-sizes:\n"));
   const step = buildJob.slice(buildJob.indexOf("- name: Build + smoke-test Node addon"));
   const stepBody = step.slice(0, step.indexOf("\n      - name: Strip"));
 
   assert.match(stepBody, /if: "!matrix\.cross"/, "cross/musl legs must not build an addon they cannot load");
-  assert.match(stepBody, /continue-on-error: true/, "an addon failure must not block the release");
+  assert.doesNotMatch(stepBody, /continue-on-error/, "native addon failures must fail the build");
+  assert.match(stepBody, /set -euo pipefail/);
   assert.match(stepBody, /cargo build --locked --release --target \$\{\{ matrix\.target \}\}/);
   assert.match(stepBody, /Engine\.open\(\)/, "the addon must be loaded and opened before it ships");
-  assert.match(stepBody, /rm -f "\$\{OUT\}"/, "an addon that fails to load must be dropped");
+  assert.match(stepBody, /native-engine\.e2e\.test\.mjs/);
   assert.match(buildJob, /reddb-node-\$\{\{ matrix\.asset_name \}\}\*/, "addon is uploaded with the leg's assets");
-  assert.match(buildJob, /timeout-minutes: 60/, "the second engine compile needs the longer timeout");
+  assert.match(buildJob, /timeout-minutes: 90/, "the second engine compile needs the longer timeout");
   assert.match(workflow, /-name 'reddb-node-\*'/, "the addon must be in SHA256SUMS so the platform package can verify it");
   const npmJob = workflow.slice(workflow.indexOf("\n  publish-npm-platforms:\n"), workflow.indexOf("\n  publish-npm:\n"));
   assert.match(npmJob, /gh release download[^\n]*\n[^\n]*--pattern 'reddb-node-\*\.node'/, "the npm builder must receive the released addon");
+  assert.match(read("scripts/verify-release-assets.sh"), /reddb-node-\$\{suffix\}\.node/);
+  const postPublishJob = workflow.slice(workflow.indexOf("\n  verify-published-sdk:\n"), workflow.indexOf("\n  publish-js-client:\n"));
+  assert.match(postPublishJob, /needs: \[plan, platforms, publish-js-driver\]/);
+  assert.match(postPublishJob, /test-published-sdk\.mjs/);
 });
 
 test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
@@ -290,7 +295,7 @@ test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
   assert.match(buildJob, /name: Package shared embedded ABI[\s\S]*reddb_abi_version[\s\S]*reddb_open/);
   assert.match(buildJob, /reddb-ffi-\$\{\{ matrix\.asset_name \}\}\*/);
   assert.match(workflow, /-name 'reddb-ffi-\*'/);
-  assert.match(verifier, /FFI_SUFFIXES=\(\)/);
+  assert.match(verifier, /NATIVE_SUFFIXES=\(\)/);
   assert.match(verifier, /reddb-ffi-\$\{suffix\}\.tar\.gz/);
   assert.match(runbook, /shared embedded ABI archive/);
 });

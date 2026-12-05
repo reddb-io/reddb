@@ -111,6 +111,19 @@ process.stdout.write(JSON.stringify(results));
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
 
+    def test_driver_and_addon_builds_gate_every_registry(self):
+        jobs = RELEASE['jobs']
+        github = jobs['publish-github']
+        self.assertEqual(jobs['driver-tests']['uses'], './.github/workflows/driver-release-tests.yml')
+        self.assertIn('driver-tests', github['needs'])
+        self.assertIn("needs['driver-tests'].result == 'success'", github['if'])
+        self.assertIn("needs.build.result == 'success'", github['if'])
+        for publisher in ('publish-cargo', 'publish-docker', 'publish-client-image',
+                          'publish-npm-platforms', 'publish-python-wheels'):
+            with self.subTest(publisher=publisher):
+                self.assertIn('publish-github', jobs[publisher]['needs'])
+        self.assertIn('publish-js-driver', jobs['verify-published-sdk']['needs'])
+
 
 if __name__ == '__main__':
     unittest.main()
