@@ -4,6 +4,10 @@
 <p>Choose cities across Europe, North America, Central America, the Caribbean and South America. Search by city, country or airport code, then compare the fewest connections with the lowest fare. A direct flight from Lisbon reaches Rome Fiumicino (FCO) for €160. Flying via Madrid reaches Rome Ciampino (CIA) for €95. Try São Paulo (GRU) to Madrid (MAD) for a transatlantic comparison.</p>
 <p>The offline directory includes municipalities served by land airports and seaplane bases in the <a href="https://ourairports.com/data/">OurAirports snapshot</a>. Region codes distinguish places with the same name. Opening the sample installs a complete RedDB database in your browser. The itinerary and graph examples query the same 36,107 airports and 72,220 directed flight legs. Explore the flight tables in the drawer or edit them in the Developer Console. RedDB Wasm reads the directed flights. In the drawer, breadth-first search counts legs and Dijkstra sums fares in cents. The flights, fares and durations are fictional.</p>
 {{example:itinerary}}
+<h2 id="orlando-sao-paulo-rio-london">Orlando → São Paulo → Rio de Janeiro → London</h2>
+<p>Choose a trip to see its route in the graph drawer. The query selects MCO, GRU, GIG and LHR plus two connecting airports, New York (JFK) and Madrid (MAD). For Rio to London, switch from <strong>Fewest connections</strong> to <strong>Lowest fare</strong> to add a stop in New York and save €70 with the sample fares. Open <strong>View query in console</strong> to inspect the SQL and routing time. Use the <a href="#lisbon-to-rome">full network planner</a> for other airports.</p>
+{{example:cityTrips}}
+<p><a href="../types/#orlando-sao-paulo-rio-london">Look up MCO, GRU, GIG and LHR and explore their arrival guides.</a></p>
 <h2 id="find-a-shortest-path">Find a shortest path</h2>
 <p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the airport codes in the data explorer to trace another route, such as LIS to JFK.</p>
 {{example:bfs}}

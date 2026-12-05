@@ -28,6 +28,12 @@ INSERT INTO airport_network EDGE (label, from, to, weight)
 VALUES ('FLIGHT', 'LIS', 'FCO', 16000);
 GRAPH SHORTEST_PATH 'LIS' TO 'FCO' ALGORITHM dijkstra;</code></pre>
 </details>
+<h2 id="orlando-sao-paulo-rio-london">Orlando, São Paulo, Rio de Janeiro and London</h2>
+<p>Look up Orlando International (MCO), Guarulhos (GRU), Galeão (GIG) and Heathrow (LHR). The airport table gives each airport’s city and name. Use the same four codes to read the meeting points and language lists from their fictional JSON guides, then open the complete Galeão document.</p>
+{{example:tripAirports}}
+{{example:tripGuides}}
+{{example:rioGuide}}
+<p><a href="../algorithms/#orlando-sao-paulo-rio-london">Plan the three trips between these cities.</a></p>
 <h2 id="numbers-text-and-booleans">Numbers, text, and booleans</h2>
 <p>The Lisbon–Madrid leg has two text airport codes, an integer duration and a fare in cents. Comparing the duration with 120 minutes produces a boolean.</p>
 {{example:primitives}}

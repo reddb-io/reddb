@@ -16,8 +16,20 @@ const lisbonDistance = '(latitude - 38.781)*(latitude - 38.781) + (longitude + 9
 const madridDistance = '(latitude - 40.493)*(latitude - 40.493) + (longitude + 3.572)*(longitude + 3.572)'
 const routeAirports = "FROM flight_airport_locations\nWHERE code IN ('LIS', 'MAD', 'FCO') ORDER BY code"
 
+const flightQuery = 'SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nORDER BY id'
+const tripNetwork = "('MCO', 'GRU', 'GIG', 'LHR', 'JFK', 'MAD')"
+const tripAirports = "('MCO', 'GRU', 'GIG', 'LHR')"
+
 export const examples = {
-  itinerary: ['Plan a flight itinerary', 'SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nORDER BY id'],
+  itinerary: ['Plan a flight itinerary', flightQuery, [['Run example', 'Lisbon', 'Rome']]],
+  cityTrips: ['Choose a trip', `SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nWHERE origin IN ${tripNetwork}\n  AND destination IN ${tripNetwork}\nORDER BY id`, [
+    ['Orlando → São Paulo', 'Orlando · US-FL', 'São Paulo · BR-SP'],
+    ['São Paulo → Rio', 'São Paulo · BR-SP', 'Rio De Janeiro · BR-RJ'],
+    ['Rio → London', 'Rio De Janeiro · BR-RJ', 'London · GB-ENG'],
+  ]],
+  tripAirports: ['Look up the four airports', `SELECT code, city, name FROM flight_airports\nWHERE code IN ${tripAirports} ORDER BY code`],
+  tripGuides: ['Compare the four arrival guides', `SELECT airport_code, guide.arrival.meeting_point AS meeting_point,\n       guide.arrival.languages AS languages\nFROM flight_airport_guides WHERE airport_code IN ${tripAirports}\nORDER BY airport_code`],
+  rioGuide: ['Open the Galeão arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'GIG'"],
   first: ['First query', "SELECT 'LIS' AS airport_code"],
   airport: ['Look up Lisbon airport', "SELECT code, city, name FROM flight_airports\nWHERE code = 'LIS'"],
   guide: ['Open the Lisbon arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'LIS'"],

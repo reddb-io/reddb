@@ -82,7 +82,7 @@ article > pre { padding: 1rem 1.2rem; margin: 1rem 0; font-size: .84rem; }
 .example small, .example > div > span { font: .72rem var(--mono); color: var(--reddb-color-neutral-300); }
 .example pre { padding: 1.45rem 1.15rem; font-size: .93rem; }
 .example b { color: var(--reddb-color-red-300); font-weight: 500; }
-.example > div { background: var(--reddb-color-neutral-800); }
+.example > div { flex-wrap: wrap; background: var(--reddb-color-neutral-800); }
 .example button { background: var(--reddb-color-neutral-0); color: var(--ink); border-radius: .35rem; padding: .35rem .75rem; font-size: .83rem; font-weight: 600; }
 .example button:hover { background: var(--reddb-color-red-100); }
 .reference-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); column-gap: 1.25rem; border-top: 1px solid var(--line); }
@@ -111,7 +111,6 @@ body.menu-closed { --sidebar: 0rem; }
   .sidebar { position: fixed; z-index: 3; height: calc(100dvh - var(--top) - var(--dock)); }
   .sidebar { width: min(21rem,100%); box-shadow: 1rem 0 2rem #07080a18; }
   h1 { font-size: clamp(2.4rem, 9vw, 3.7rem); }
-  .example > div { flex-wrap: wrap; }
 }
 #docs-search, pagefind-modal {
   --pf-font: var(--reddb-font-family-sans);

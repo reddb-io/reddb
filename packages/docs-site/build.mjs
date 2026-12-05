@@ -31,10 +31,13 @@ for (const [family, slugs] of Object.entries(families)) {
 }
 
 function example(id) {
-  const [name, sql] = examples[id]
+  const [name, sql, trips] = examples[id]
   const code = escape(sql).replace(/\b(SELECT|AS|FROM|WHERE|ORDER BY|LIMIT|CAST|true|false)\b/g, '<b>$1</b>')
   const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
-  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span><button data-run disabled>▷ &nbsp; Run example</button></div></figure>`
+  const buttons = trips ? trips.map(([label, from, to]) =>
+    `<button data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
+    : '<button data-run disabled>▷ &nbsp; Run example</button>'
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span>${buttons}</div></figure>`
 }
 
 const searchPages = []

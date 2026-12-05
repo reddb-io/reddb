@@ -185,6 +185,43 @@ test('Lisbon examples read the local table row, editable JSON guide and graph ed
   } finally { await page.close() }
 })
 
+test('four airport records, arrival guides and three route presets use the local flight sample', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+  const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
+  try {
+    await page.goto(url + 'types/#orlando-sao-paulo-rio-london')
+    await run('tripAirports')
+    await finished(page)
+    assert.deepEqual((await cells(page)).filter((_, i) => i % 3 === 0), ['GIG', 'GRU', 'LHR', 'MCO'])
+    await closeExplorer(page)
+    await run('tripGuides')
+    await finished(page)
+    assert.deepEqual((await cells(page)).filter((_, i) => i % 3 === 1), ['Mosaic wall', 'Yellow desk', 'Clock tower', 'Orange fountain'])
+    await closeExplorer(page)
+    await run('rioGuide')
+    const guide = drawer.getByRole('region', { name: 'Document visualization' }).locator('code')
+    assert.equal(JSON.parse(await guide.innerText()).airport_code, 'GIG')
+    await closeExplorer(page)
+
+    await page.getByRole('link', { name: 'Plan the three trips between these cities.' }).click()
+    for (const [name, route] of [
+      ['Orlando → São Paulo', 'MCO → JFK → GRU · 1 connection · €492.00'],
+      ['São Paulo → Rio', 'GRU → GIG · 0 connections · €114.00'],
+      ['Rio → London', 'GIG → GRU → MAD → LHR · 2 connections · €1,128.00'],
+    ]) {
+      await page.getByRole('button', { name: new RegExp(name) }).click()
+      await drawer.locator('[data-graph-explorer]').waitFor()
+      assert.ok((await drawer.locator('.result-summary').innerText()).includes(route), name)
+      if (name === 'Rio → London') {
+        await drawer.getByLabel('Route criterion').selectOption('flight-fare')
+        await drawer.getByText('GIG → GRU → JFK → MAD → LHR · 3 connections · €1,058.00', { exact: false }).waitFor()
+      }
+      await closeExplorer(page)
+    }
+  } finally { await page.close() }
+})
+
 test('Lisbon to Rome reads local flights, compares city itineraries and records query and routing timings', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   try {
@@ -331,6 +368,27 @@ test('an existing network gains guides once and keeps local changes', async () =
     await db.query("DELETE FROM flight_airport_guides WHERE airport_code = 'MAD'")
     await populateFlights(db, tables, readDirectory)
     assert.deepEqual((await db.query(guides)).rows, [['LIS', 'Gate 7']])
+  })
+})
+
+test('the next guide version preserves an edited guide and an earlier deletion', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    const tables = new Set(['flight_sample_import', 'flight_airports', 'flight_airport_guides'])
+    const readDirectory = () => assert.fail('a guide upgrade should reuse the local airports')
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1'), ('airport-guides-v1')")
+    await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_airports VALUES ('LIS'), ('GRU'), ('GIG'), ('MCO'), ('LHR')")
+    await db.query('CREATE TABLE flight_airport_guides (airport_code TEXT PRIMARY KEY, guide JSON NOT NULL)')
+    await db.query('INSERT INTO flight_airport_guides VALUES ($1, JSON_PARSE($2))', ['GRU', '{"arrival":{"meeting_point":"Gate 7"}}'])
+    await populateFlights(db, tables, readDirectory)
+    const points = 'SELECT airport_code, guide.arrival.meeting_point FROM flight_airport_guides ORDER BY airport_code'
+    assert.deepEqual((await db.query(points)).rows, [
+      ['GIG', 'Mosaic wall'], ['GRU', 'Gate 7'], ['LHR', 'Clock tower'], ['MCO', 'Orange fountain'],
+    ])
+    await db.query("DELETE FROM flight_airport_guides WHERE airport_code = 'MCO'")
+    await populateFlights(db, tables, readDirectory)
+    assert.deepEqual((await db.query(points)).rows.map(row => row[0]), ['GIG', 'GRU', 'LHR'])
   })
 })
 

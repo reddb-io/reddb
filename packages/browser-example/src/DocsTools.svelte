@@ -149,13 +149,13 @@
     await tick()
     toolsEdge.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus()
   }
-  function openExample(figure: HTMLElement) {
+  function openExample(figure: HTMLElement, button: HTMLButtonElement) {
     if (busy) return
     sql = figure.querySelector('code')!.textContent ?? ''
     title = figure.querySelector('figcaption span')?.textContent?.replace('›_', '').trim() || 'Example'
     mode = figure.dataset.graph ? figure.dataset.example! : ''
-    if (figure.dataset.example === 'itinerary') {
-      mode = 'flight-stops'; source = 'Lisbon'; target = 'Rome'
+    if (button.dataset.from && button.dataset.to) {
+      mode = 'flight-stops'; source = button.dataset.from; target = button.dataset.to
     } else { source = 'LIS'; target = 'FCO' }
     void execute()
   }
@@ -163,8 +163,9 @@
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
     const open = () => { drawerOpen = true; if (!result && !busy) void browse() }
     const examples = (event: MouseEvent) => {
-      const figure = (event.target as Element).closest('[data-run]')?.closest<HTMLElement>('[data-example]')
-      if (figure) openExample(figure)
+      const button = (event.target as Element).closest<HTMLButtonElement>('[data-run]')
+      const figure = button?.closest<HTMLElement>('[data-example]')
+      if (figure && button) openExample(figure, button)
     }
     trigger.addEventListener('click', open)
     trigger.disabled = false
