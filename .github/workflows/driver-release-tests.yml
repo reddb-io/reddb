@@ -1,0 +1,80 @@
+name: Driver release tests
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  driver-tests:
+    name: Driver release tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {contents: read}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RED_BIN: ${{ github.workspace }}/target/debug/red
+      REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            drivers/python -> target
+      - name: Build test engine and native driver ABI
+        run: |
+          cargo build --locked --bin red
+          cargo test --locked -p reddb-io-ffi
+          cargo build --locked -p reddb-io-ffi
+      - uses: ./.github/actions/test-native-drivers
+        with:
+          ffi-library: ${{ github.workspace }}/target/debug/libreddb_ffi.so
+      - name: Rust and JavaScript remote driver tests
+        run: |
+          cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
+          npm test --prefix drivers/js-client
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.1'
+      - name: Install Bun workspace dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/client-bun...
+      - name: Bun driver tests
+        working-directory: drivers/bun
+        run: bun run test
+      - name: Build and test the Python wheel
+        working-directory: drivers/python
+        run: |
+          python -m venv "$RUNNER_TEMP/driver-venv"
+          source "$RUNNER_TEMP/driver-venv/bin/activate"
+          python -m pip install 'maturin>=1,<2' pytest
+          cargo check --locked --no-default-features
+          maturin build --locked --compatibility linux --out "$RUNNER_TEMP/python-wheel"
+          python -m pip install "$RUNNER_TEMP"/python-wheel/*.whl
+          python -m pytest -q tests/test_smoke.py
+      - name: Python asyncio driver tests
+        working-directory: drivers/python-asyncio
+        run: |
+          source "$RUNNER_TEMP/driver-venv/bin/activate"
+          python -m pip install '.[test]'
+          python -m pytest -q

@@ -114,6 +114,7 @@ process.stdout.write(JSON.stringify(results));
     def test_driver_and_addon_builds_gate_every_registry(self):
         jobs = RELEASE['jobs']
         github = jobs['publish-github']
+        self.assertEqual(jobs['driver-tests']['uses'], './.github/workflows/driver-release-tests.yml')
         self.assertIn('driver-tests', github['needs'])
         self.assertIn("needs['driver-tests'].result == 'success'", github['if'])
         self.assertIn("needs.build.result == 'success'", github['if'])
