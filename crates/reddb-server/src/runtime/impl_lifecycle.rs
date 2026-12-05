@@ -505,14 +505,14 @@ impl RedDBRuntime {
                     // process-unique temp location even when a data path is
                     // set; only the non-embedded case uses the data dir.
                     let data_path = if embedded_single_file || options.read_only {
-                        crate::utils::temp_dir()
+                        reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
-                            .join(format!("audit-{}", crate::utils::temp_namespace()))
+                            .join(format!("audit-{}", reddb_file::host::instance_id()))
                     } else {
                         options
                             .data_path
                             .clone()
-                            .unwrap_or_else(|| crate::utils::temp_dir().join("reddb"))
+                            .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
                     };
                     let (audit_dest, _) = crate::api::tier_wiring::current_log_destinations();
                     let audit_dest = if options.read_only {
@@ -590,15 +590,15 @@ impl RedDBRuntime {
                     // `.rdb`. Route to a process-unique temp dir when embedded,
                     // regardless of the data path.
                     let fallback_dir = if embedded_single_file || options.read_only {
-                        crate::utils::temp_dir()
+                        reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
-                            .join(format!("slow-{}", crate::utils::temp_namespace()))
+                            .join(format!("slow-{}", reddb_file::host::instance_id()))
                     } else {
                         options
                             .data_path
                             .as_ref()
                             .and_then(|p| p.parent().map(std::path::PathBuf::from))
-                            .unwrap_or_else(|| crate::utils::temp_dir().join("reddb"))
+                            .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
                     };
                     let threshold_ms = std::env::var("RED_SLOW_QUERY_THRESHOLD_MS")
                         .ok()

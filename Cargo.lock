@@ -3011,6 +3011,7 @@ dependencies = [
  "blake3",
  "crc32fast",
  "fs2",
+ "getrandom 0.4.3",
  "hex",
  "libc",
  "lz4_flex",

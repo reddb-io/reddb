@@ -22,6 +22,9 @@ try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const page = await browser.newPage()
+  page.on('console', message => {
+    if (message.type() === 'error') process.stderr.write(message.text() + '\n')
+  })
   await page.goto('http://127.0.0.1:' + server.address().port)
   const db = await page.evaluateHandle(async () => {
     const { openEmbedded } = await import('/index.js')

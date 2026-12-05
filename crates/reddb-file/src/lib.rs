@@ -49,6 +49,7 @@ pub mod graph_label_registry;
 pub mod graph_record;
 pub mod graph_store;
 pub mod graph_table_index;
+pub mod host;
 pub mod layout;
 pub mod local_backend;
 pub mod logical_wal;

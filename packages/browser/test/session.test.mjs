@@ -31,6 +31,10 @@ self.addEventListener('fetch', event => event.respondWith(caches.open('session-t
     if (!path.startsWith(root + sep)) return response.writeHead(403).end()
     try {
       let body = await readFile(path)
+      if (url.pathname === prefix + 'worker.js' && url.searchParams.has('slow-clock')) body = Buffer.from(body.toString() + `
+let elapsed = 0
+Object.defineProperty(performance, 'now', { value: () => elapsed += 1250 })
+`)
       if (url.pathname === prefix + 'worker.js' && url.searchParams.has('faults')) body = Buffer.from(body.toString() + `
 const originalWrite = FileSystemSyncAccessHandle.prototype.write
 const originalClose = FileSystemSyncAccessHandle.prototype.close
@@ -404,3 +408,20 @@ for (const name of selected) test(`${name}: native JS driver helpers and lossles
   } finally { await browser.close() }
 })
 
+for (const name of selected) test(`${name}: a sampled slow query keeps its embedded session usable`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const rows = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const worker = new Worker(prefix + 'worker.js?slow-clock', { type: 'module' })
+      const db = await openEmbedded({ name: 'slow-query', create: true, worker })
+      try {
+        await db.query('CREATE TABLE sample (id INTEGER)')
+        return (await db.query('SELECT COUNT(*) AS n FROM sample')).rows
+      } finally { await db.close() }
+    }, prefix)
+    assert.deepEqual(rows, [[0]])
+  } finally { await browser.close() }
+})

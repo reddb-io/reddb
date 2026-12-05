@@ -114,7 +114,7 @@ impl RemoteBackend for LocalBackend {
         reddb_file::local_backend_atomic_upload(
             local_path,
             &confined_key(remote_key)?,
-            std::process::id(),
+            reddb_file::host::instance_id(),
             unique,
         )
         .map_err(|e| BackendError::Transport(format!("local upload failed: {e}")))

@@ -457,9 +457,9 @@ impl RedDBOptions {
         // test in its own process, frequently under one shared `TMPDIR`)
         // then truncate/remove out from under one another. A per-instance
         // directory keeps each runtime's siblings self-contained.
-        let dir = crate::utils::temp_dir().join(format!(
+        let dir = reddb_file::host::temp_dir().join(format!(
             "reddb-ephemeral-{}-{}-{}",
-            crate::utils::temp_namespace(),
+            reddb_file::host::instance_id(),
             now_nanos,
             unique
         ));
@@ -499,7 +499,7 @@ impl RedDBOptions {
         // would leak in TMPDIR (caught by scripts/check-temp-residue.sh). Remove
         // it now if the previous path was such an eagerly-created ephemeral dir.
         if let Some(old) = self.data_path.take() {
-            let tmp = crate::utils::temp_dir();
+            let tmp = reddb_file::host::temp_dir();
             if let Some(parent) = old.parent() {
                 let orphaned = parent
                     .file_name()

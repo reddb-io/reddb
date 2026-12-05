@@ -19,7 +19,7 @@
 </style>
 <main>
   <h1>RedDB embedded</h1>
-  <p>Console SQL local. O banco <code>preview-embedded.rdb</code> fica neste navegador.</p>
+  <p id="storage">Console SQL local. O banco <code>preview-embedded.rdb</code> fica neste navegador.</p>
   <label for="sql">Consulta</label>
   <textarea id="sql" spellcheck="false">SELECT a.id, b.nome
 FROM exemplo AS a JOIN exemplo AS b ON a.id = b.id
@@ -56,7 +56,12 @@ ORDER BY a.id</textarea>
     finally { run.disabled = false }
   }
   try {
-    db = await openEmbedded({ name: 'preview-embedded', create: true })
+    try { db = await openEmbedded({ name: 'preview-embedded', create: true }) }
+    catch (error) {
+      if (error.code !== 'STORAGE_UNSUPPORTED') throw error
+      db = await openEmbedded()
+      document.querySelector('#storage').textContent = 'Console em memória. Os dados desta sessão se perdem ao fechar a página.'
+    }
     await db.query('CREATE TABLE IF NOT EXISTS exemplo (id INTEGER PRIMARY KEY, nome TEXT)')
     if ((await db.query('SELECT COUNT(*) AS n FROM exemplo')).rows[0][0] === 0) {
       await db.query("INSERT INTO exemplo (id,nome) VALUES (1,'Ada'),(2,'Linus')")

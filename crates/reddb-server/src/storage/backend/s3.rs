@@ -518,7 +518,7 @@ impl S3Backend {
             .unwrap_or_else(|| "download".into());
         local_path.with_file_name(format!(
             ".{name}.download-{}-{}",
-            std::process::id(),
+            reddb_file::host::instance_id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ))
     }

@@ -1392,7 +1392,7 @@ impl StoreCommitCoordinator {
             .to_os_string();
         name.push(format!(
             ".{}.{}.runtime.tmp",
-            std::process::id(),
+            reddb_file::host::instance_id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
         let temporary = self.wal_path.with_file_name(name);

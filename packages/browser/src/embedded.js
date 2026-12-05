@@ -55,7 +55,7 @@ export async function openEmbeddedRuntime(binaryUrl, access, created = false, te
   const host = new WASI(['reddb'], ['TMPDIR=/tmp'], [
     new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.info),
     ConsoleStdout.lineBuffered(console.error), root,
-  ])
+  ], { debug: false })
   let instance
   const locks = descriptorLocks(host)
   const imports = {
