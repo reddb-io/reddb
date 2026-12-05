@@ -26,4 +26,4 @@ uses a Windows file cache across launches. The readiness probe polls every
 reopen, we checked every row ID and the digest of all payloads after replay,
 then repeated the checks after checkpoint and reopen.
 
-[Paired measurements](../../bench/results/wal-replay-row-offsets-2026-12-01/replay.json)
+[Paired measurements](../../../bench/results/wal-replay-row-offsets-2026-12-01/replay.json)

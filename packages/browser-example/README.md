@@ -31,7 +31,7 @@ reloading, closing or updating the application discards changes without COMMIT.
 The SQL database uses `reddb-browser-sql-playground-v1`, exclusively owned by one
 tab. The previous example's `reddb-browser-playground-v1` marker file is preserved
 and is not converted or overwritten. See the
-[JS/TS guide](https://github.com/reddb-io/reddb/blob/main/docs/clients/browser.md)
+[JS/TS guide](https://github.com/reddb-io/reddb/blob/main/docs/legacy/clients/browser.md)
 for integration, supported table SQL and current engine limits.
 
 ## Run locally

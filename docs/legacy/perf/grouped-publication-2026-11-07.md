@@ -89,16 +89,16 @@ does not invalidate that result.
 
 ## Evidence and validation
 
-- [Final raw capture](../../bench/results/grouped-publication-final-2026-11-07/):
+- [Final raw capture](../../../bench/results/grouped-publication-final-2026-11-07/):
   manifests, exact binary hashes, every round, recovery outcomes and resource samples.
-- [Initial raw capture](../../bench/results/grouped-publication-2026-11-07/):
+- [Initial raw capture](../../../bench/results/grouped-publication-2026-11-07/):
   the intermediate `23d4bdcd5` implementation, before removing the second wait.
   This capture also passed all recovery checks. Its first baseline KV cell was
   unusually slow (70.9, 76.0 and 90.7 ops/s), unlike its later baseline cells;
   it is retained and is not used to claim a single-writer speedup. The final
   capture explicitly synced the build filesystem and stopped the build
   container before timing, and used fresh containers and volumes.
-- [Method and reproduction](../../bench/kv/BATCHING.md).
+- [Method and reproduction](../../../bench/kv/BATCHING.md).
 - [Full CI](https://github.com/reddb-io/reddb/actions/runs/42400406529), on the
   final Rust revision `e32f4ed7e`. Subsequent report/evidence commits do not
   change the Rust implementation.

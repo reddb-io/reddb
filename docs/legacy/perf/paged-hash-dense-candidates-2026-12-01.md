@@ -20,7 +20,7 @@ rows and value types. The previous binary also recovered the same rows
 from a copy of the candidate database and WAL. The replay trace showed
 513 physical candidates, including three resident candidates, and an
 estimated 2.73 MiB of retained document input.
-[Raw observations](../../bench/results/paged-hash-dense-candidates-2026-12-01/comparison.json)
+[Raw observations](../../../bench/results/paged-hash-dense-candidates-2026-12-01/comparison.json)
 
 The harness alternated the binaries across six pairs of fresh server
 processes with eight warm queries per process. The first-query timer

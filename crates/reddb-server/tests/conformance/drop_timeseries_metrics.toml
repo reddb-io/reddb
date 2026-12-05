@@ -1,4 +1,4 @@
 input = "DROP TIMESERIES metrics"
 expected_kind = "DropTimeSeries"
-source = "docs/query/ddl.md:159"
+source = "docs/legacy/query/ddl.md:159"
 kind = "positive"

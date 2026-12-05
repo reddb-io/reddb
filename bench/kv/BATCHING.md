@@ -25,7 +25,7 @@ requests. With `--red-ack-batch`, each READ result gets its own atomic ACK BATCH
 and those ACK requests run concurrently. The matrix applies the READ setting to
 both RedDB versions; use `--baseline-red-ack-batch` as well when comparing versions
 that both support batch ACK. RabbitMQ/Kafka adapters retain their native consume
-paths. The [concurrent-publication capture](../../docs/perf/queue-cross-request-batching-2026-11-08.md)
+paths. The [concurrent-publication capture](../../docs/legacy/perf/queue-cross-request-batching-2026-11-08.md)
 records this request pattern separately from the earlier single-READ window.
 
 - Servers: four CPUs pinned to IDs 0–3, 2 GiB process memory, isolated Docker
@@ -77,7 +77,7 @@ The established-topology continuation waits two seconds **after declaration,
 before publishing any payload**, for every product. It adds no wait after the
 last publication confirmation and before SIGKILL. This isolates message-path
 durability from the observed queue-registration window. See the
-[results and qualifications](../../docs/perf/kv-batching-2026-11-07.md).
+[results and qualifications](../../docs/legacy/perf/kv-batching-2026-11-07.md).
 
 ## Reproduction
 

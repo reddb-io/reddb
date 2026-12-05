@@ -8,11 +8,11 @@ describes exactly what the writer emits so the format stays auditable and a
 reader can be implemented from this page alone.
 
 > Source of truth:
-> [`storage/unified/column_block.rs`](../../crates/reddb-server/src/storage/unified/column_block.rs)
+> [`storage/unified/column_block.rs`](../../../crates/reddb-server/src/storage/unified/column_block.rs)
 > (the envelope) and
-> [`storage/unified/segment_codec.rs`](../../crates/reddb-server/src/storage/unified/segment_codec.rs)
+> [`storage/unified/segment_codec.rs`](../../../crates/reddb-server/src/storage/unified/segment_codec.rs)
 > (the per-column codec pipeline). The chunk-level writer/reader live in
-> [`storage/timeseries/chunk.rs`](../../crates/reddb-server/src/storage/timeseries/chunk.rs).
+> [`storage/timeseries/chunk.rs`](../../../crates/reddb-server/src/storage/timeseries/chunk.rs).
 
 An `RDCC` block is **not** a parallel object alongside the chunk — the
 sealed chunk *is* the columnar segment. PRD #850 explicitly rejects a

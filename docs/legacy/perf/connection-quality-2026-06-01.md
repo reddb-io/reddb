@@ -11,11 +11,11 @@ the migration's effect is read in one place.
 
 > Numbering note: PRD #930 calls the connection-model ADR "0035". That number
 > was already taken by the leaderboard-rank ADR, so the connection-model record
-> is **[ADR 0036](../../.red/adr/0036-unified-async-connection-model.md)**.
+> is **[ADR 0036](../../../.red/adr/0036-unified-async-connection-model.md)**.
 
-Harness: [`scripts/connection-quality.mjs`](../../scripts/connection-quality.mjs)
+Harness: [`scripts/connection-quality.mjs`](../../../scripts/connection-quality.mjs)
 (measurement logic covered by
-[`scripts/connection-quality.test.mjs`](../../scripts/connection-quality.test.mjs)).
+[`scripts/connection-quality.test.mjs`](../../../scripts/connection-quality.test.mjs)).
 It drives HTTP over raw TCP sockets (`node:net`) so it is independent of any
 driver version, and drives RedWire-over-TCP and RedWire-over-WSS through the
 local js-client so both binary transports are measured by **identical** code —

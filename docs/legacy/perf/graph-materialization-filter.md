@@ -61,7 +61,7 @@ acceptance signal; optimized, controlled-load timing remains pending.
   the same fixture and `measured_query` helper as the regression below and times
   a loop of 100 calls after warmup; it is not a release benchmark harness.
 
-The checked-in [regression test](../../tests/grouped/graph_analytics/e2e_graph_materialization_allocations.rs)
+The checked-in [regression test](../../../tests/grouped/graph_analytics/e2e_graph_materialization_allocations.rs)
 asserts results and rejects any copied 64-KiB vector payload, with a 512-KiB bound
 on total requests for each fixture query. It failed on the parent for growing
 and sealed MATCH/CALL and passed after the change. A second test checks that CALL

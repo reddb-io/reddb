@@ -162,7 +162,7 @@ rejected at write time.
 
 If your source JSON uses one of those names, rename that field before inserting
 it, for example from `kind` to `event_type`. This is the permanent collision
-rule from [ADR 0066](../../.red/adr/0066-reserved-envelope-fields-user-pays.md):
+rule from [ADR 0066](../../../.red/adr/0066-reserved-envelope-fields-user-pays.md):
 the envelope vocabulary stays unprefixed and user data pays for top-level
 collisions.
 
@@ -171,7 +171,7 @@ collisions.
 RQL folds the case of **identifiers** — collection names, column names, and
 keywords — but never touches **your JSON body keys**. Body keys are user data
 and are matched **exactly**, byte for byte, everywhere they are written or read
-([ADR 0067](../../.red/adr/0067-document-dml-surface-clean-break.md)).
+([ADR 0067](../../../.red/adr/0067-document-dml-surface-clean-break.md)).
 
 ```sql
 -- Identifier folding: these three name the same collection.

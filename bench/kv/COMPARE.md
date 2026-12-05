@@ -78,7 +78,7 @@ not substituted for the less favorable matched result. These scripts record
 local container/image/binary identities; use fresh names and output directories
 when reproducing, rather than overwriting the closed capture. Interpretation,
 latency and unfavorable cells are in the
-[dated report](../../docs/perf/rql-sql-projection-2026-10-20.md#updated-redis--kividb-comparison).
+[dated report](../../docs/legacy/perf/rql-sql-projection-2026-10-20.md#updated-redis--kividb-comparison).
 
 Requires Docker with at least six available CPU IDs and Python 3.10+. Use a clean
 checkout of the recorded engine revision. The run manifest records image digests,

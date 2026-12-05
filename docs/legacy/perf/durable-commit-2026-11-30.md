@@ -50,8 +50,8 @@ coordinator sync counts also include syncs made outside the profiled worker inte
 aggregate counters and timings describe the phases of the workload. Request p99 gives the
 tail end to end.
 
-[Table-level UPDATE lock](../../crates/reddb-server/src/runtime/impl_dml.rs#L2226)
-? [WAL group commit](../../crates/reddb-server/src/storage/unified/store/commit.rs#L1789)
+[Table-level UPDATE lock](../../../crates/reddb-server/src/runtime/impl_dml.rs#L2226)
+? [WAL group commit](../../../crates/reddb-server/src/storage/unified/store/commit.rs#L1789)
 
 ## Recovery and reproduction
 
@@ -70,4 +70,4 @@ Use `REDDB_COMMIT_BENCH_CASE=8-separate` for the focused pair and clear
 `REDDB_GROUP_COMMIT_WINDOW_US` for the default arm. The harness records request latencies,
 counters and verified scenarios. Use `REDDB_COMMIT_BENCH_OPERATIONS=512` for the short run.
 
-[Measurement summaries and raw counters](../../bench/results/durable-commit-2026-11-30/diagnostic.json)
+[Measurement summaries and raw counters](../../../bench/results/durable-commit-2026-11-30/diagnostic.json)

@@ -18,7 +18,7 @@ with eight warm queries per process. Timing began after readiness. Two warm
 reference samples took 617 ms and 677 ms, each with about 72 MiB of process
 reads. Both samples are included. The Windows file cache could persist
 across launches. Process checks around the run confirmed an idle Rust build
-workload. [Raw observations](../../bench/results/paged-hash-join-field-projection-2026-12-01/comparison.json)
+workload. [Raw observations](../../../bench/results/paged-hash-join-field-projection-2026-12-01/comparison.json)
 
 The paired runs returned the same 513 rows, in the same order and with the
 same types, in all 108 timed queries and both live queries. The reference

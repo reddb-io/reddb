@@ -87,7 +87,7 @@ ASK $1::text STRICT OFF LIMIT 5
 The PG listener returns `ASK` as a normal non-streaming, single-row result set.
 Streaming `ASK ... STREAM` is available through HTTP/SSE, not PG-wire. The
 `sources_flat` / `citations` / `validation` contract is
-[ADR 0013](../../.red/adr/0013-ask-grounding-citations.md), created from
+[ADR 0013](../../../.red/adr/0013-ask-grounding-citations.md), created from
 [#392](https://github.com/reddb-io/reddb/issues/392).
 
 ## From a driver
@@ -258,7 +258,7 @@ state isolated per connection:
 RedDB's event-workflow primitives — live queue wait, delayed queue messages,
 queue retry policy, ephemeral notifications, and durable streams — all reach
 through PG-wire. The wire surfaces are split deliberately:
-[ADR 0028](../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
+[ADR 0028](../../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
 keeps queue delivery state separate from ephemeral pub/sub, and PG-wire
 honours that split. See [Event Workflow](../data-models/event-workflow.md)
 for the full transport matrix and the Honker migration boundary.

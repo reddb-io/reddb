@@ -8,7 +8,7 @@ third-party driver that wants to advertise spec-conformant rich helpers.
 GitHub source issue: https://github.com/reddb-io/reddb/issues/546
 Parent PRD: https://github.com/reddb-io/reddb/issues/449
 
-This document supersedes the v0.1 draft at `docs/clients/sdk-helper-spec.md`.
+This document supersedes the v0.1 draft at `docs/legacy/clients/sdk-helper-spec.md`.
 That file is now a historical pointer to this spec.
 
 ## 1. Scope
@@ -569,7 +569,7 @@ Driver minimum versions:
 <!-- contract-matrix:begin -->
 ## Public-surface support
 
-> Generated from [`docs/conformance/public-surface-contract-matrix.json`](/docs/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
+> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
 >
 > The public promises this document makes, and the status of each surface.
 

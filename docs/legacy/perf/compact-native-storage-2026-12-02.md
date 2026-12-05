@@ -112,7 +112,7 @@ Each timing covers the entire batch. The deletion timing ends before the final s
 | 3,276 deletes with rebalancing (ms) | 54.88 | 56.79 | +3.5% |
 | Pages freed | 54.00 | 22.00 | -59.3% |
 
-The measurements include every repetition, per-query times, WAL sizes, the number of dictionary pages, embedded snapshot payload lengths and a seven-run physical cross-check. [Raw measurements](../../bench/results/compact-native-storage-2026-12-02/measurements.json)
+The measurements include every repetition, per-query times, WAL sizes, the number of dictionary pages, embedded snapshot payload lengths and a seven-run physical cross-check. [Raw measurements](../../../bench/results/compact-native-storage-2026-12-02/measurements.json)
 
 ## Reproduction
 

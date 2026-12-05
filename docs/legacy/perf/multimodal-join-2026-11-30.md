@@ -35,7 +35,7 @@ The selective filter cut first-request latency by 64% and peak RSS by 37%.
 Process reads fell by 0.4%. Projecting two fields alone increased both time
 and memory in this workload. An initial capture on checkpoint stack commit
 `83fe2b26f7dfac5cc996574b2501883b136ae7da` showed the same ordering.
-[Measurements and plans](../../bench/results/multimodal-join-2026-11-30/join.json)
+[Measurements and plans](../../../bench/results/multimodal-join-2026-11-30/join.json)
 
 ## Executor behavior
 
@@ -46,9 +46,9 @@ records. The paged hash index supports single-key lookups. Its multi-key
 paged. The standalone document probe's `EXPLAIN` includes an `index_seek`
 estimate. `EXPLAIN ANALYZE` for ordinary SELECT is unavailable on this build,
 so the estimate cannot establish which records were read.
-[Join dispatch](../../crates/reddb-server/src/runtime/query_exec/join.rs)
-· [Indexed join](../../crates/reddb-server/src/runtime/join_filter/joins.rs)
-· [Hash candidate lookup](../../crates/reddb-server/src/storage/unified/hash_index.rs)
+[Join dispatch](../../../crates/reddb-server/src/runtime/query_exec/join.rs)
+· [Indexed join](../../../crates/reddb-server/src/runtime/join_filter/joins.rs)
+· [Hash candidate lookup](../../../crates/reddb-server/src/storage/unified/hash_index.rs)
 
 PGRust can let a columnar access method supply dictionary codes without
 expanding those columns into values, and its batch executor can skip rejected
@@ -74,7 +74,7 @@ can read a checkpointed row and select its visible version. Compound
 predicates go through the usual filter evaluation. The regression test checks
 both RID spellings, a rejecting residual predicate, checkpoint eviction and
 reopen.
-[Regression test](../../crates/reddb-server/src/runtime/query_exec/table.rs)
+[Regression test](../../../crates/reddb-server/src/runtime/query_exec/table.rs)
 
 With the matching RIDs supplied in advance, six fresh runs on the large
 fixture each returned all 16 rows through 16 individual RQL point reads.
@@ -82,7 +82,7 @@ The medians for the complete batch were 11.89 ms, 496 KiB of process reads,
 and 51.44 MiB peak RSS. Candidate discovery is outside this measurement.
 These samples isolate document fetches in a shared-host diagnostic, with a
 local release test build running at the same time.
-[Point-read measurements](../../bench/results/multimodal-join-2026-11-30/rid.json)
+[Point-read measurements](../../../bench/results/multimodal-join-2026-11-30/rid.json)
 
 ## Other multimodal sources
 

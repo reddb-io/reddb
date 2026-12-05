@@ -5,11 +5,11 @@ restore, and emergency invalidation. The normal server uses the single-file
 backend; the standalone pager procedures later in this document exist only for
 direct engine callers using the compatibility backend. Pairs with:
 
-- [ADR 0006 — tiered blob cache](../../.red/adr/0006-tiered-blob-cache.md) — L1/L2
+- [ADR 0006 — tiered blob cache](../../../.red/adr/0006-tiered-blob-cache.md) — L1/L2
   layout, membership synopsis, and recovery contract.
-- [ADR 0009 — performance gate scope](../../.red/adr/0009-performance-gate-scope.md) —
+- [ADR 0009 — performance gate scope](../../../.red/adr/0009-performance-gate-scope.md) —
   scope rules; cache backup is opt-in.
-- [`crates/reddb-server/src/storage/cache/sweeper.rs`](../../crates/reddb-server/src/storage/cache/sweeper.rs)
+- [`crates/reddb-server/src/storage/cache/sweeper.rs`](../../../crates/reddb-server/src/storage/cache/sweeper.rs)
   — sweeper module landed by #148, now driven by the live admin endpoints
   documented in §4.
 - [`docs/operations/blob-cache-dashboards.md`](blob-cache-dashboards.md) —

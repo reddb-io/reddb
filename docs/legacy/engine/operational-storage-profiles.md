@@ -49,7 +49,7 @@ manifest/checkpoint boundaries.
 ## Profile matrix
 
 The profile distinction is the core decision in
-[ADR 0040 — Operational Storage Profiles](../../.red/adr/0040-operational-storage-profiles.md).
+[ADR 0040 — Operational Storage Profiles](../../../.red/adr/0040-operational-storage-profiles.md).
 
 | Profile | Packaging | Notes |
 |---|---|---|
@@ -70,7 +70,7 @@ Two product rules follow from this matrix:
 
 ## Embedded: single-file zoned `.rdb`
 
-[ADR 0038](../../.red/adr/0038-embedded-single-file-zoned-rdb.md) targets a single
+[ADR 0038](../../../.red/adr/0038-embedded-single-file-zoned-rdb.md) targets a single
 `.rdb` file that carries all required durable state, internally zoned for
 superblock copies, manifest/catalog state, a circular WAL region, page/grid
 storage, free-space metadata, and checksums. The design borrows TigerBeetle-style
@@ -84,7 +84,7 @@ that ship today are documented in [`.rdb` File Format](file-format.md#companion-
 
 ## Serverless: derived segment pack
 
-[ADR 0039](../../.red/adr/0039-serverless-rdb-segment-pack.md) keeps `.rdb` as the
+[ADR 0039](../../../.red/adr/0039-serverless-rdb-segment-pack.md) keeps `.rdb` as the
 one canonical database artifact and lets a runtime export it to — and hydrate it
 from — a derived *segment pack*: a manifest plus immutable parts and delta WAL
 segments. The pack exists to support object-storage caching, multipart copy, and
@@ -131,7 +131,7 @@ didactic error that points back to this export path.
 
 ### Collection layouts (ADR 0041)
 
-[ADR 0041](../../.red/adr/0041-operational-collection-layouts.md) gives mutable and
+[ADR 0041](../../../.red/adr/0041-operational-collection-layouts.md) gives mutable and
 append-only collections different physical shapes:
 
 - **Mutable collections** use stable object files such as `collection_id.rdb` and
@@ -152,7 +152,7 @@ append-only collections different physical shapes:
 
 ### Manifest and DDL recovery (ADR 0042)
 
-[ADR 0042](../../.red/adr/0042-operational-manifest-and-ddl-recovery.md) makes
+[ADR 0042](../../../.red/adr/0042-operational-manifest-and-ddl-recovery.md) makes
 `red.manifest` the authoritative map from logical objects (collection, index,
 range, segment) to physical files, plus the checkpoint boundary. Key rules:
 
@@ -168,7 +168,7 @@ range, segment) to physical files, plus the checkpoint boundary. Key rules:
 
 ### Backup and restore boundary (ADR 0043)
 
-[ADR 0043](../../.red/adr/0043-operational-backup-restore-boundary.md) defines a
+[ADR 0043](../../../.red/adr/0043-operational-backup-restore-boundary.md) defines a
 local/primary-replica backup contract: a backup starts from a consistent
 checkpoint, copies the manifest plus covered data/index/segment files, and retains
 WAL from the checkpoint boundary forward. Restore loads the checkpoint, validates
@@ -180,7 +180,7 @@ protocol.
 
 ## Cluster: range file layout
 
-[ADR 0045](../../.red/adr/0045-cluster-range-file-layout.md) organizes cluster
+[ADR 0045](../../../.red/adr/0045-cluster-range-file-layout.md) organizes cluster
 local storage by shard/range so ownership, repair, movement, and recovery share
 one operational unit:
 

@@ -5,7 +5,7 @@ Practical playbook for running RedDB in production. Pairs with:
 - [`docs/spec/admin-api.openapi.yaml`](../spec/admin-api.openapi.yaml) — endpoint reference.
 - [`docs/spec/manifest-format.md`](../spec/manifest-format.md) — backup catalog format.
 - [`docs/spec/wal-format.md`](../spec/wal-format.md) — WAL on-disk + archived format.
-- [`examples/`](../../examples/) — Kubernetes, Docker Compose, Fly Machines, systemd manifests.
+- [`examples/`](../../../examples/) — Kubernetes, Docker Compose, Fly Machines, systemd manifests.
 
 ---
 

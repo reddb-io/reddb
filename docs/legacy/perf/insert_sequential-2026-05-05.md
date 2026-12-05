@@ -352,7 +352,7 @@ Each is bounded so a single PR can land it without sprawling.
 - **Problem.** This document is static analysis. Some of the items
   above may turn out to be ≤2% of CPU once a flamegraph lands; the
   ranking is best-effort.
-- **Tooling (landed).** [`make perf-bench`](../../Makefile) builds
+- **Tooling (landed).** [`make perf-bench`](../../../Makefile) builds
   `red` with `-Cforce-frame-pointers=yes`, starts it on
   `127.0.0.1:5050`, attaches `perf record -F 99 -g` for 30 s, and
   renders `target/perf/insert_sequential.svg` via

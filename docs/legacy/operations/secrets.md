@@ -293,4 +293,4 @@ These are common mistakes. Audit your stack against this list.
 - [`docs/security/overview.md`](../security/overview.md) — RBAC, RLS, multi-tenancy.
 - [`docs/getting-started/docker.md`](../getting-started/docker.md) — production-secure Docker patterns.
 - [`docs/operations/runbook.md`](runbook.md) — day-2 operations.
-- [`charts/reddb/README.md`](../../charts/reddb/README.md) — Helm chart secrets surface.
+- [`charts/reddb/README.md`](../../../charts/reddb/README.md) — Helm chart secrets surface.

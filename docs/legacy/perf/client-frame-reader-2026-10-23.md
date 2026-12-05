@@ -114,4 +114,4 @@ from the timer. HTTP/gRPC transports, query execution, Worker transfer/startup,
 mobile devices and total process memory are outside this measurement.
 
 Reproduce with the frame commands in
-[the benchmark README](../../drivers/js-client/bench/README.md#frame-accumulation).
+[the benchmark README](../../../drivers/js-client/bench/README.md#frame-accumulation).

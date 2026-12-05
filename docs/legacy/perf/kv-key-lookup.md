@@ -20,7 +20,7 @@ the shared resolver handles compact rows and snapshot-visible versions. The
 same port lookup locates entries for non-versioned overwrite/delete operations.
 RQL GET requests entity metadata, so its response path still projects an owned
 entity. The two paths are measured separately by the
-[verified product-path benchmark](../../bench/kv/COMPARE.md); the allocation
+[verified product-path benchmark](../../../bench/kv/COMPARE.md); the allocation
 improvement in `KvAtomicOps::get` must not be generalized to every transport.
 
 Cost sketch: with N collection rows, S segments and V retained versions of the

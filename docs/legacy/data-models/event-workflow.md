@@ -5,7 +5,7 @@ streams**, and **ephemeral notifications** — instead of one overloaded
 abstraction. The split is architectural, not cosmetic: each primitive has its
 own delivery state machine, and forcing them into one shape would force users
 to opt out of behavior they didn't ask for. See
-[ADR 0028](../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
+[ADR 0028](../../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
 for the rationale.
 
 This page is the integration map across the three primitives, the transports
@@ -229,7 +229,7 @@ of an existing primitive.
 - [Events](events.md) — collection mutations that target queues.
 - [Postgres-wire](../api/postgres-wire.md#event-workflow-primitives) — queue
   wait and `LISTEN` / `NOTIFY` mapping.
-- [ADR 0028](../../.red/adr/0028-live-queue-notification-stream-boundaries.md) —
+- [ADR 0028](../../../.red/adr/0028-live-queue-notification-stream-boundaries.md) —
   the architectural boundary.
 - [PRD #718](https://github.com/reddb-io/reddb/issues/718) — the roadmap
   these slices implement.

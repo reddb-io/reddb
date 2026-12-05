@@ -37,8 +37,8 @@ Current authorities:
 
 | Contract | Authority |
 | --- | --- |
-| Public surface support matrix | `docs/conformance/public-surface-contract-matrix.json` |
-| SDK Helper Spec | `docs/spec/sdk-helpers.md` |
+| Public surface support matrix | `docs/legacy/conformance/public-surface-contract-matrix.json` |
+| SDK Helper Spec | `docs/legacy/spec/sdk-helpers.md` |
 | SDK helper reference harness | `crates/reddb-client/tests/conformance.rs` |
 | Standard RQL corpus | `crates/reddb-rql/tests/corpus` |
 | RedDB-only RQL corpus | `crates/reddb-rql/tests/reddb_corpus` |

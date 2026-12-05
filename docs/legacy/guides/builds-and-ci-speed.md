@@ -104,7 +104,7 @@ make release
 
 ## 5. Local fast path
 
-The repo now has a wrapper at [`scripts/cargo-fast.sh`](../../scripts/cargo-fast.sh).
+The repo now has a wrapper at [`scripts/cargo-fast.sh`](../../../scripts/cargo-fast.sh).
 
 The build/test/check/clippy commands in the Makefile and AFK validation use the same wrapper. It:
 

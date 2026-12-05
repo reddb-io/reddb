@@ -101,7 +101,7 @@ bytes, vector, and JSON slices are borrowed for the duration of the call.
 | `memory://`                                    | Embedded in-memory |
 | `grpc(s)://host`                               | Legacy aliases |
 
-Default port for `red://` / `reds://` is **5050** (see [ADR 0001](../../../.red/adr/0001-redwire-tcp-protocol.md)).
+Default port for `red://` / `reds://` is **5050** (see [ADR 0001](../../../../.red/adr/0001-redwire-tcp-protocol.md)).
 
 Embedded mode uses the versioned shared ABI shipped with RedDB releases. Extract
 the ABI bundle so the directory passed to `-Dreddb-ffi-dir` contains

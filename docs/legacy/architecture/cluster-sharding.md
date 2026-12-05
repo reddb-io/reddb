@@ -177,7 +177,7 @@ ownership and topology models. It is not yet wired into a finished cluster
 serving path, and there is still no public `SHARD BY` DDL that lets a user
 declare the shard key — see [Not Yet Promised](#not-yet-promised). The full
 slot-map and cross-shard contract is specified in
-[ADR 0055](../../.red/adr/0055-cluster-slot-map-and-cross-shard-operations.md)
+[ADR 0055](../../../.red/adr/0055-cluster-slot-map-and-cross-shard-operations.md)
 (status: proposed).
 
 ## Who Chooses The Mode

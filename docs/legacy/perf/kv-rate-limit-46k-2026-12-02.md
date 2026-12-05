@@ -15,7 +15,7 @@ Each cell ran three times against a fresh database, with 46,000 requests, 32 con
 
 With synchronous durability enabled, Redis completed 43.6 times as many decisions per second across 256 tokens and 34.8 times as many on one shared token. These ratios apply to the measured end-to-end clients and deployment. RedDB p99 ranged from 345 to 1,696 ms across rounds with 256 tokens and from 408 to 1,062 ms with one token.
 
-If a run takes longer or starts closer to a minute boundary, it can legitimately admit more requests. Every token-minute was checked independently against its actual demand. All returned counts had to form the exact sequence from 1 to the number of attempts, and admissions had to equal the smaller of 100 and the number of attempts. The runner also read back the final value of each counter still safely within its TTL. Per-run timing summaries and counts for every minute are available in the [JSONL results](../../bench/results/kv-rate-limit-46k-2026-12-02.jsonl).
+If a run takes longer or starts closer to a minute boundary, it can legitimately admit more requests. Every token-minute was checked independently against its actual demand. All returned counts had to form the exact sequence from 1 to the number of attempts, and admissions had to equal the smaller of 100 and the number of attempts. The runner also read back the final value of each counter still safely within its TTL. Per-run timing summaries and counts for every minute are available in the [JSONL results](../../../bench/results/kv-rate-limit-46k-2026-12-02.jsonl).
 
 ## Controlled checks
 
@@ -40,7 +40,7 @@ All 552,000 live-clock decisions completed without request errors or quota viola
 
 ## Reproduction
 
-Copy the [benchmark script](../../bench/kv/rate-limit.mjs) into an isolated directory with Node 22 and run `npm install --no-save @reddb-io/client@1.46.0 redis@5.12.4 undici@6.21.3`. Use disposable databases on a private network with the settings above. The RedDB container used an empty `REDDB_BOOTSTRAP_PRESET`, disabled authentication and vault on the isolated network, and ran `server --http --http-bind 0.0.0.0:5000 --path /data/red/bench.rdb --workers 4 --http-max-handlers 64 --no-auth`. The Redis container ran `redis-server --save '' --appendonly yes --appendfsync always --protected-mode no --io-threads 4 --maxmemory 1gb --maxmemory-policy noeviction`. Pass the engine, endpoint, mode, number of tokens, number of attempts and round number.
+Copy the [benchmark script](../../../bench/kv/rate-limit.mjs) into an isolated directory with Node 22 and run `npm install --no-save @reddb-io/client@1.46.0 redis@5.12.4 undici@6.21.3`. Use disposable databases on a private network with the settings above. The RedDB container used an empty `REDDB_BOOTSTRAP_PRESET`, disabled authentication and vault on the isolated network, and ran `server --http --http-bind 0.0.0.0:5000 --path /data/red/bench.rdb --workers 4 --http-max-handlers 64 --no-auth`. The Redis container ran `redis-server --save '' --appendonly yes --appendfsync always --protected-mode no --io-threads 4 --maxmemory 1gb --maxmemory-policy noeviction`. Pass the engine, endpoint, mode, number of tokens, number of attempts and round number.
 
 ```sh
 node rate-limit.mjs reddb http://reddb:5000 load 256 46000 1

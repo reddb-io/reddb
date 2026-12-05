@@ -30,7 +30,7 @@ Each row has two runs of 1,150 increments per arm in reverse order (direct/helpe
 
 The simulated minute stays fixed within a run. Keys include a fresh run prefix, a user identifier and the minute. Every call supplies a two-minute TTL. The hot case sends all calls to one key. The independent case gives each lane a separate key. Warmup calls use other keys. The runner verifies each per-key sequence from 1 through its final count, including the number of decisions at or below the quota of 100. All 46,000 timed responses passed. There are 23,000 per transport, including the control. The test measures the increment and its response. Expired keys are reclaimed separately in the background.
 
-The host was a Windows 11 desktop with an AMD Ryzen 5 3600 (6 cores, 12 threads) and Node 26.13.1. The server reported about 15.6 GB available on the data volume during the HTTP run. A three-second process sampler saw no rustc process during the timed runs. [Individual samples](../../bench/results/sdk-kv-incr-2026-12-01.jsonl)
+The host was a Windows 11 desktop with an AMD Ryzen 5 3600 (6 cores, 12 threads) and Node 26.13.1. The server reported about 15.6 GB available on the data volume during the HTTP run. A three-second process sampler saw no rustc process during the timed runs. [Individual samples](../../../bench/results/sdk-kv-incr-2026-12-01.jsonl)
 
 In a separate HTTP test, the documented limiter admitted exactly 100 of 110 attempts with eight concurrent callers. Another user and the same user in a new minute each got a fresh allowance. A counter with a one-second TTL expired and restarted at 1, while a counter with a two-minute TTL continued to 2. [Rate limiter example](../getting-started/quickstart-key-value.md#limit-each-user-to-100-requests-per-minute)
 
@@ -61,4 +61,4 @@ Use Node with the repository checked out and set `REDDB_DURABILITY=sync` and `RE
 node bench/kv/sdk-incr.mjs
 ```
 
-The runner writes one JSON line per arm and round. `KV_BENCH_OPS` controls increments per arm per round, `KV_BENCH_ROUNDS` controls repetitions, and `KV_BENCH_CLIENTS` takes comma-separated concurrency levels. The recorded run used the defaults. [Benchmark source](../../bench/kv/sdk-incr.mjs)
+The runner writes one JSON line per arm and round. `KV_BENCH_OPS` controls increments per arm per round, `KV_BENCH_ROUNDS` controls repetitions, and `KV_BENCH_CLIENTS` takes comma-separated concurrency levels. The recorded run used the defaults. [Benchmark source](../../../bench/kv/sdk-incr.mjs)

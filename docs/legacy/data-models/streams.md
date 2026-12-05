@@ -4,7 +4,7 @@ RedDB ships three distinct event-flow primitives. The boundary
 between them is intentional — collapsing them into one overloaded
 abstraction would force users to opt out of behavior they didn't
 ask for. See
-[ADR 0028](../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
+[ADR 0028](../../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
 for the architectural rationale.
 
 | Primitive                  | Replay | ACK / DLQ | Consumer offsets | Per-message state              | Typical use                                  |

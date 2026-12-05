@@ -1,9 +1,9 @@
 # RedDB Performance Roadmap — archived May 2026 program
 
-> **Current policy (2026-09-07):** [ADR 0076](../../.red/adr/0076-competitive-leadership-evidence-gate.md)
+> **Current policy (2026-09-07):** [ADR 0076](../../../.red/adr/0076-competitive-leadership-evidence-gate.md)
 > supersedes the selective posture below. The active program covers foundations,
 > product experience and the full comparable multimodel matrix; see the
-> [competitive audit and implementation roadmap](../../.red/researches/2026-09-07-reddb-surrealdb-competitive-audit.md).
+> [competitive audit and implementation roadmap](../../../.red/researches/2026-09-07-reddb-surrealdb-competitive-audit.md).
 > All “shipped”, “in flight”, ratios and non-goals below describe the May snapshot,
 > not current issue state or current competitive results. Universal leadership is
 > now the target; no storage redesign has been preselected. The old runner alone
@@ -25,7 +25,7 @@ remains the dev variant; published numbers must come from
 ## Posture (ADR 0009)
 
 PRD #152 ships against the **scenario-specific** posture chosen in
-[ADR 0009](../../.red/adr/0009-performance-gate-scope.md): RedDB defends the
+[ADR 0009](../../../.red/adr/0009-performance-gate-scope.md): RedDB defends the
 unified-engine wins (`typed_insert`, `disk_usage`, cross-model
 queries) and narrows — not necessarily inverts — the gap scenarios
 where storage-engine specialisation dominates (`concurrent`,
@@ -158,7 +158,7 @@ Server-advertised topology so clients learn the primary endpoint
 and the replica fleet from whichever node they hit first, instead
 of enumerating the cluster in their seed config. Throughput
 motivation is replica-aware read routing. Security model is
-recorded in [ADR 0008](../../.red/adr/0008-topology-advertisement-security.md).
+recorded in [ADR 0008](../../../.red/adr/0008-topology-advertisement-security.md).
 
 ### Slice DAG
 

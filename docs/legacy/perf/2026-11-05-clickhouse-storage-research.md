@@ -35,8 +35,8 @@ The repository already adopted several of these ideas in the time-series path.
 [RDCC](../engine/columnar-chunk-format.md) has column streams, semantic codecs,
 min/max marks and bloom indexes. The current selector uses LZ4 after DoubleDelta
 for timestamps and XOR for gauges; ZSTD streams remain readable. See
-[`select_codecs`](../../crates/reddb-server/src/storage/unified/segment_codec.rs)
-and [`seal_columnar`](../../crates/reddb-server/src/storage/timeseries/chunk.rs).
+[`select_codecs`](../../../crates/reddb-server/src/storage/unified/segment_codec.rs)
+and [`seal_columnar`](../../../crates/reddb-server/src/storage/timeseries/chunk.rs).
 General collections do not automatically acquire this layout. The
 [execution documentation](../engine/columnar-execution.md) says general SQL
 batch routing remains planned; do not assume batch primitives imply an end-to-end
@@ -47,8 +47,8 @@ reader can now skip column decode when a complete timestamp index excludes all
 granules. If any granule survives, it decodes both full column streams before
 filtering rows; bloom equality also decodes full streams. RDCC v1 cannot
 decompress individual surviving granules independently. See
-[`query_column_block_range`](../../crates/reddb-server/src/storage/timeseries/chunk.rs)
-and [`read_column_block_filtered`](../../crates/reddb-server/src/storage/unified/column_block.rs).
+[`query_column_block_range`](../../../crates/reddb-server/src/storage/timeseries/chunk.rs)
+and [`read_column_block_filtered`](../../../crates/reddb-server/src/storage/unified/column_block.rs).
 The RDCC v1 writer compresses one stream per column, and the reader verifies a
 whole-block CRC even for an empty range, so this optimization does not imply
 fewer bytes read from disk.
@@ -62,7 +62,7 @@ query or storage improvements.
 
 [PRD #850](https://github.com/reddb-io/reddb/issues/850) deliberately limits
 columnar storage to Metrics/TimeSeries and defers a standalone merge engine.
-[ADR 0069](../../.red/adr/0069-columnar-analytics-projection.md) describes a
+[ADR 0069](../../../.red/adr/0069-columnar-analytics-projection.md) describes a
 derived columnar projection alongside row storage, while the RDCC document and
 PRD describe the sealed chunk itself as the columnar unit. Resolve the exact
 current ownership and accounting from runtime and recovery code before making
@@ -87,10 +87,10 @@ it does not require changing the collection model.
 | Logs | The public log collection path uses `LogCollection` and `UnifiedStore`; structured events can also use existing tables or documents. | Define and verify a durable, queryable event representation and select useful text and field encodings. The separate `LogPipeline` helper currently routes timestamps and retains recent `LogLine`s in a bounded in-memory buffer; it is not evidence of durable log payload storage. |
 | Analytics over tables / documents | Analytics source profiles name existing collections. `ColumnarProjection` demonstrates a derived append-only projection with snapshot concepts. | Connect and validate the real ingestion, checkpoint, planner and query path; support types and shapes needed by the chosen workload. Mutable collections additionally need update/delete and snapshot visibility handling. |
 
-Evidence: [`seal_hypertable_chunks_internal`](../../crates/reddb-server/src/runtime/impl_timeseries.rs),
-[`LogCollection`](../../crates/reddb-server/src/log/store.rs),
-[`LogPipeline`](../../crates/reddb-server/src/storage/timeseries/log_pipeline.rs),
-and [`ColumnarProjection`](../../crates/reddb-server/src/storage/columnar_projection.rs).
+Evidence: [`seal_hypertable_chunks_internal`](../../../crates/reddb-server/src/runtime/impl_timeseries.rs),
+[`LogCollection`](../../../crates/reddb-server/src/log/store.rs),
+[`LogPipeline`](../../../crates/reddb-server/src/storage/timeseries/log_pipeline.rs),
+and [`ColumnarProjection`](../../../crates/reddb-server/src/storage/columnar_projection.rs).
 The latter explicitly identifies itself as an in-process tracer and says its
 checkpoint and query-executor integration is follow-up work. At the studied
 revision, searches for `emit_at_checkpoint`, `read_bridge_points`, and
@@ -111,7 +111,7 @@ The HTTP log append path previously returned success when a storage write
 failed. A regression test reproduced this with an inaccessible embedded WAL;
 the handler now waits for the write result and returns an error on failure. A
 second test verifies that an acknowledged entry survives closing and reopening
-a paged store. See [`handle_log_append`](../../crates/reddb-server/src/server/handlers_log.rs).
+a paged store. See [`handle_log_append`](../../../crates/reddb-server/src/server/handlers_log.rs).
 The older public buffered `LogCollection::append` API still discards errors in
 `flush_buffer`; it needs a separate compatibility decision before it can offer
 reliable error reporting. A failed storage operation can also have an uncertain

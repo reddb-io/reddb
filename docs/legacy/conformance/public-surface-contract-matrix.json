@@ -1,7 +1,7 @@
 {
   "$schema": "./public-surface-contract-matrix.schema.json",
   "version": "1.0",
-  "description": "Machine-readable public-surface contract matrix. Every public promise is a row; every public surface is a column. A cell marked `supported` or `partial` MUST name at least one automated test that exists on disk; the release gate (scripts/verify-contract-matrix.mjs) fails when it does not. See docs/conformance/public-surface-contract-matrix.md for the prose ledger and the add/remove-a-promise runbook.",
+  "description": "Machine-readable public-surface contract matrix. Every public promise is a row; every public surface is a column. A cell marked `supported` or `partial` MUST name at least one automated test that exists on disk; the release gate (scripts/verify-contract-matrix.mjs) fails when it does not. See docs/legacy/conformance/public-surface-contract-matrix.md for the prose ledger and the add/remove-a-promise runbook.",
   "surfaces": {
     "sql": "SQL / parser+runtime engine reachable from any client.",
     "http": "Public HTTP query surface.",
@@ -29,7 +29,7 @@
     },
     {
       "id": "PSC-002",
-      "source": "docs/query/graph-commands.md",
+      "source": "docs/legacy/query/graph-commands.md",
       "promise": "MATCH supports node, edge, label, property, and LIMIT projections.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/control_feedback/e2e_feedback_regression_pack.rs", "tests/grouped/control_feedback/feedback_regression.rs"] },
@@ -41,7 +41,7 @@
     },
     {
       "id": "PSC-003",
-      "source": "docs/query/graph-commands.md",
+      "source": "docs/legacy/query/graph-commands.md",
       "promise": "GRAPH algorithms accept semantic identifiers, limits, ordering, and return stable rich rows.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/control_feedback/feedback_regression.rs"] },
@@ -53,7 +53,7 @@
     },
     {
       "id": "PSC-004",
-      "source": "docs/query/insert.md",
+      "source": "docs/legacy/query/insert.md",
       "promise": "INSERT creates rows, documents, and native timeseries points.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/docs_kv_queue/e2e_documents_first_class_crud.rs", "tests/grouped/surface_contracts/cross_transport_result_equivalence.rs", "tests/grouped/timeseries_metrics/e2e_create_hypertable.rs"] },
@@ -65,7 +65,7 @@
     },
     {
       "id": "PSC-005",
-      "source": "docs/query/probabilistic-commands.md",
+      "source": "docs/legacy/query/probabilistic-commands.md",
       "promise": "HLL/SKETCH/FILTER expose write and read commands for cardinality, frequency, and membership.",
       "cells": {
         "sql": { "status": "partial", "tests": ["tests/grouped/control_feedback/e2e_feedback_regression_pack.rs"] },
@@ -77,7 +77,7 @@
     },
     {
       "id": "PSC-006",
-      "source": "docs/query/insert.md",
+      "source": "docs/legacy/query/insert.md",
       "promise": "Timeseries stores timestamped metrics with tags and supports query/readback.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/timeseries_metrics/e2e_create_hypertable.rs", "tests/grouped/control_feedback/e2e_feedback_regression_pack.rs", "crates/reddb-server/tests/columnar_activation_e2e.rs", "crates/reddb-server/tests/timeseries_parser.rs"] },
@@ -89,7 +89,7 @@
     },
     {
       "id": "PSC-007",
-      "source": "docs/query/document-commands.md",
+      "source": "docs/legacy/query/document-commands.md",
       "promise": "Documents are first-class: create, read, update, delete, and SQL analytics over JSON.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/docs_kv_queue/e2e_documents_first_class_crud.rs", "tests/grouped/docs_kv_queue/e2e_document_sql_analytics.rs"] },
@@ -101,7 +101,7 @@
     },
     {
       "id": "PSC-008",
-      "source": "docs/spec/sdk-helpers.md",
+      "source": "docs/legacy/spec/sdk-helpers.md",
       "promise": "KV helpers expose get/put/delete; get of a missing key returns null, delete reports affected.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/control_feedback/e2e_feedback_regression_pack.rs"] },
@@ -113,7 +113,7 @@
     },
     {
       "id": "PSC-009",
-      "source": "docs/spec/sdk-helpers.md",
+      "source": "docs/legacy/spec/sdk-helpers.md",
       "promise": "Queue helpers expose create/push/peek/pop/len/purge with FIFO semantics; empty pop is not an error.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/control_feedback/feedback_regression.rs"] },
@@ -125,7 +125,7 @@
     },
     {
       "id": "PSC-010",
-      "source": "docs/spec/sdk-helpers.md",
+      "source": "docs/legacy/spec/sdk-helpers.md",
       "promise": "Transactions are imperative (begin/commit/rollback) plus a run(callback) form; empty SQL rejects with INVALID_ARGUMENT.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/mvcc_transactions/e2e_cross_model_tx.rs", "tests/grouped/mvcc_transactions/docs_transaction_guarantees.rs"] },
@@ -161,7 +161,7 @@
     },
     {
       "id": "PSC-013",
-      "source": "docs/clients/drivers.md",
+      "source": "docs/legacy/clients/drivers.md",
       "promise": "Official drivers implement the SDK Helper Spec v1.0 conformance suite (all 22 §12 case IDs).",
       "cells": {
         "sql": { "status": "unsupported" },
@@ -185,7 +185,7 @@
     },
     {
       "id": "PSC-014",
-      "source": "docs/query/ask-commands.md",
+      "source": "docs/legacy/query/ask-commands.md",
       "promise": "ASK / SEARCH semantic surfaces return ranked results with stable shape.",
       "cells": {
         "sql": { "status": "supported", "tests": ["tests/grouped/ai_search/e2e_ask_search_conformance.rs"] },

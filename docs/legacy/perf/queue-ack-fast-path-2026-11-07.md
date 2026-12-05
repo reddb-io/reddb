@@ -48,7 +48,7 @@ Both baseline and candidate use batch ACK, isolating the runtime change. Both Re
 servers use WalDurableGrouped, a 200 microsecond window and bounded residency.
 Servers have four CPUs/2 GiB and the client has two CPUs/1 GiB.
 
-[Singleton capture](../../bench/results/queue-ack-fast-path-probe-2026-11-07/):
+[Singleton capture](../../../bench/results/queue-ack-fast-path-probe-2026-11-07/):
 
 | Runtime | ACK syntax | Cycles/s | Cycle p99 ms | Publish median ms | READ median ms | ACK median ms |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -68,7 +68,7 @@ This localizes the observed improvement to the changed paths without claiming
 that all remaining latency is fsync or that the tail-latency SLO is established.
 
 
-[Matching-API matrix](../../bench/results/queue-ack-fast-path-v2-2026-11-07/),
+[Matching-API matrix](../../../bench/results/queue-ack-fast-path-v2-2026-11-07/),
 medians of three rounds:
 
 | Engine | Batch | Message cycles/s | Whole-batch p99 ms |
@@ -86,7 +86,7 @@ Batch 1 throughput improves 52.1% against the same ACK API. Batch 16 throughput 
 this run does not support a stable cross-product ranking.
 
 
-The earlier [mixed-API capture](../../bench/results/queue-ack-fast-path-2026-11-07/)
+The earlier [mixed-API capture](../../../bench/results/queue-ack-fast-path-2026-11-07/)
 uses individual ACKs on the baseline and batch ACK on the candidate. It is
 retained as a separate client-migration scenario; its batch-16 ratio must not be
 attributed solely to this patch, since the baseline already supports batch ACK.
@@ -148,7 +148,7 @@ python bench/kv/run_batch_matrix.py \
 
 Use a new output directory and fresh volumes for each repeat. The singleton
 probe manifest records every exact command and its alternating ACK-mode order.
-See [`bench/kv/BATCHING.md`](../../bench/kv/BATCHING.md) for fixture creation and
+See [`bench/kv/BATCHING.md`](../../../bench/kv/BATCHING.md) for fixture creation and
 durability settings.
 
 ## Next concurrency boundary

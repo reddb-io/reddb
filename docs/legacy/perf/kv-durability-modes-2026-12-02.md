@@ -26,7 +26,7 @@ The RedDB direct measurements use the released 1.46.0 server and SDK. Both `REDD
 | Redis AOF always | 1 | 2,724.3 | 100.18 | 1,463 | 31.44 | 0 |
 | Redis AOF always | 256 | 4,944.6 | 33.36 | 1,458 | 31.55 | 0 |
 
-On the same frontend, grouping cut sync calls by 93.6%. The ordered arm completed 46,000 increments with 2,920 SDK writes, an average of 15.75 increments per write and a largest batch of 31. It admitted exactly 100 requests, rejected 45,900 and recovered the full 46,000 after restart. The forwarding relay admitted 100, rejected 45,855 and saw 45 HTTP 503s. Its reopened count of 45,975 included 20 writes without a confirmed reply. Redis passed both quotas and recovered all 46,000 increments in each case. [Raw timing, quota, sync and recovery records](../../bench/results/kv-durability-modes-2026-12-02.jsonl)
+On the same frontend, grouping cut sync calls by 93.6%. The ordered arm completed 46,000 increments with 2,920 SDK writes, an average of 15.75 increments per write and a largest batch of 31. It admitted exactly 100 requests, rejected 45,900 and recovered the full 46,000 after restart. The forwarding relay admitted 100, rejected 45,855 and saw 45 HTTP 503s. Its reopened count of 45,975 included 20 writes without a confirmed reply. Redis passed both quotas and recovered all 46,000 increments in each case. [Raw timing, quota, sync and recovery records](../../../bench/results/kv-durability-modes-2026-12-02.jsonl)
 
 Throughput rose 8.0× and p99 fell 89.6% in this full frontend pair. Other compilations ran on the host during the experiment. The unproxied strict hot-key run earlier in the session recorded a lower p99 than the ordered frontend. The measured sync counts and batch sizes establish how much work the prototype removes. Estimates for a native implementation require a benchmark of the engine itself on a quiet host.
 
@@ -56,7 +56,7 @@ These separate tests killed the server with writes in flight. Every acknowledged
 
 ## Reproduction
 
-Use the disposable volumes, published images, flags and pinned Node packages from the original comparison. Keep `phases/profile.mjs` beside the driver in its `phases` directory. Compile the existing Linux x86-64 probe, create a 24-byte zeroed file writable by the server, mount both in the server, and mount the counter file in the client. Set `LD_PRELOAD` to the library in the server only. Set `KV_BENCH_SYNC_COUNTER` to the same underlying file in both processes. [Probe source](../../bench/kv/phases/sync-count.c) · [Driver](../../bench/kv/rate-limit.mjs)
+Use the disposable volumes, published images, flags and pinned Node packages from the original comparison. Keep `phases/profile.mjs` beside the driver in its `phases` directory. Compile the existing Linux x86-64 probe, create a 24-byte zeroed file writable by the server, mount both in the server, and mount the counter file in the client. Set `LD_PRELOAD` to the library in the server only. Set `KV_BENCH_SYNC_COUNTER` to the same underlying file in both processes. [Probe source](../../../bench/kv/phases/sync-count.c) · [Driver](../../../bench/kv/rate-limit.mjs)
 
 ```sh
 cc -O2 -shared -fPIC phases/sync-count.c -o /probe/count.so

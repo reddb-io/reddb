@@ -47,7 +47,7 @@ fn cache_topology_spike_artifacts_cover_issue_1970_contract() {
 
     let report = std::fs::read_to_string(
         repo_root
-            .join("docs")
+            .join("docs/legacy")
             .join("perf")
             .join("cache-topology-spike-2026-07-10.md"),
     )

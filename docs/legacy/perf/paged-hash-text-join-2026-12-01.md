@@ -19,7 +19,7 @@ separate trace recorded 16 postings for the candidate. The previous binary
 reopened a copy of the text projection checkpoint and produced the same
 results. The process counters include cached reads. The Windows file cache
 could stay warm across RedDB launches.
-[Full observations](../../bench/results/paged-hash-text-join-2026-12-01/comparison.json)
+[Full observations](../../../bench/results/paged-hash-text-join-2026-12-01/comparison.json)
 
 The candidate file was 848 KiB larger after publication. The preparation
 checkpoint requests took 390 ms and 550 ms for the before and after copies,

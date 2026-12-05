@@ -114,10 +114,10 @@ read/write atomicity, cross-key transactions or power-loss recovery.
   Working-set memory is not per-key memory or RSS. Network and block-I/O samples
   are retained alongside CPU and memory.
 
-The [experiment contract and reproduction commands](../../bench/kv/COMPARE.md),
-[complete tables](../../bench/results/kv-compare-2026-10-20/SUMMARY.md),
-[run manifest](../../bench/results/kv-compare-2026-10-20/manifest.json) and
-[round/resource summary and artifact checksums](../../bench/results/kv-compare-2026-10-20/summary.json)
+The [experiment contract and reproduction commands](../../../bench/kv/COMPARE.md),
+[complete tables](../../../bench/results/kv-compare-2026-10-20/SUMMARY.md),
+[run manifest](../../../bench/results/kv-compare-2026-10-20/manifest.json) and
+[round/resource summary and artifact checksums](../../../bench/results/kv-compare-2026-10-20/summary.json)
 make the unsuccessful cells and raw observations reviewable.
 
 The immediate implementation priority is to share the indexed key resolver with

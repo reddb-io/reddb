@@ -2,7 +2,7 @@
 
 > Historical gap inventory from May 2026. The implementation and linked issue
 > states below have not been revalidated as current by this page. Use
-> [ADR 0076](../../.red/adr/0076-competitive-leadership-evidence-gate.md) for
+> [ADR 0076](../../../.red/adr/0076-competitive-leadership-evidence-gate.md) for
 > current competitive targets and remeasure before making adoption claims.
 
 Status: 2026-05-06 — gaps from the canonical `duel-official` lock
@@ -34,7 +34,7 @@ not single-thread CPU.
 (`rdb-benchmark/benchmarks/history.jsonl`, mongo lock window).
 `BASELINE.md` aggregate: RedDB 241 ops/s vs Mongo 11,844 ops/s.
 
-**Closure issue.** [#157 — WAL lock-free append coordinator](../../issues/done/157-wal-lock-free-segqueue.md)
+**Closure issue.** [#157 — WAL lock-free append coordinator](../../../issues/done/157-wal-lock-free-segqueue.md)
 (now shipped on `main`; re-bench expected to compress this gap
 toward 5–10× of Mongo, full closure tracked in
 [`docs/perf/roadmap.md`](roadmap.md) item 2).

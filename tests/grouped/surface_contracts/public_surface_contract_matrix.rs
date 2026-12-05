@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
-const MATRIX: &str = include_str!("../../../docs/conformance/public-surface-contract-matrix.md");
+const MATRIX: &str =
+    include_str!("../../../docs/legacy/conformance/public-surface-contract-matrix.md");
 
 #[derive(Debug)]
 struct PromiseRow<'a> {
@@ -122,8 +123,8 @@ fn parse_promise_row(line: &'static str) -> PromiseRow<'static> {
 fn required_public_sources() -> &'static [&'static str] {
     &[
         "README.md",
-        "docs/query/",
-        "docs/reference/",
+        "docs/legacy/query/",
+        "docs/legacy/reference/",
         "drivers/",
         "crates/reddb-client/README.md",
         "examples/",

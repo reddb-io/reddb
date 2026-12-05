@@ -89,7 +89,7 @@ expression-bearing column schema or add expressions require a future validated
 backfill implementation and currently fail explicitly. Older binaries must not
 write databases carrying these new expressions, because they do not enforce them.
 
-See the [examples](../../examples/collection-expressions/README.md) and
+See the [examples](../../../examples/collection-expressions/README.md) and
 [implementation ledger](../architecture/multimodel-building-block-program.md).
 
 ## Supported Column Types

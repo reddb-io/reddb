@@ -20,7 +20,7 @@ does not replace the remote `@reddb-io/client`.
 
 ## Use from JS/TS
 
-See the [application guide](https://github.com/reddb-io/reddb/blob/main/docs/clients/browser.md) for installation,
+See the [application guide](https://github.com/reddb-io/reddb/blob/main/docs/legacy/clients/browser.md) for installation,
 Vite/React/Vue/Svelte, plain JavaScript, Worker ownership and offline assets.
 
 ```sh

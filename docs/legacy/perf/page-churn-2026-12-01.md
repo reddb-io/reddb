@@ -34,4 +34,4 @@ and the reservation work while the allocator holds its lock.
 python bench/query/page_churn.py --binary target/release/red.exe --out $env:TEMP/reddb-page-churn
 ```
 
-[Raw measurements](../../bench/results/page-churn-2026-12-01/churn.json)
+[Raw measurements](../../../bench/results/page-churn-2026-12-01/churn.json)

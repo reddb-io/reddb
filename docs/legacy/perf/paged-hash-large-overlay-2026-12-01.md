@@ -24,7 +24,7 @@ also opened a copy of the new binary's database and WAL and verified the
 same rows and update count. The new join examined 2,054 resident physical
 versions both live and after replay. After replay it passed 19 physical
 candidates to the executor, including five from the resident rows.
-[Raw observations](../../bench/results/paged-hash-large-overlay-2026-12-01/comparison.json)
+[Raw observations](../../../bench/results/paged-hash-large-overlay-2026-12-01/comparison.json)
 
 The Windows host had no Cargo or rustc processes at the checks before and
 after timing. Each first query was measured after RedDB became ready. The

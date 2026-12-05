@@ -138,9 +138,9 @@ is sufficient. Completed samples were never silently rerun or overwritten.
   verifies one transaction per replacement with TTL/tags. Windows: `cargo check`
   and the concurrent KV process-exit/cold-boot test passed. Harness: 17 tests.
 
-[Method and reproduction](../../bench/kv/BATCHING.md),
-[initial KV and zero-delay raw capture](../../bench/results/kv-batching-2026-11-07/manifest.json),
-[initial capture status](../../bench/results/kv-batching-2026-11-07/capture-status.json),
-[established queue manifest](../../bench/results/queues-batching-established-2026-11-07/manifest.json),
-[derived medians](../../bench/results/queues-batching-established-2026-11-07/summary.json),
-[established recovery completion](../../bench/results/queues-batching-established-2026-11-07/complete.json).
+[Method and reproduction](../../../bench/kv/BATCHING.md),
+[initial KV and zero-delay raw capture](../../../bench/results/kv-batching-2026-11-07/manifest.json),
+[initial capture status](../../../bench/results/kv-batching-2026-11-07/capture-status.json),
+[established queue manifest](../../../bench/results/queues-batching-established-2026-11-07/manifest.json),
+[derived medians](../../../bench/results/queues-batching-established-2026-11-07/summary.json),
+[established recovery completion](../../../bench/results/queues-batching-established-2026-11-07/complete.json).

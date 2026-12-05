@@ -17,7 +17,7 @@ production-secure pattern using Docker secrets + the encrypted vault.
 > require GHCR access.
 
 For deployment to Kubernetes, ECS, App Runner, Cloud Run, or any other
-orchestrator, see the platform-specific manifests in [`examples/`](../../examples/)
+orchestrator, see the platform-specific manifests in [`examples/`](../../../examples/)
 and the secret-management patterns in
 [`docs/security/vault.md`](../security/vault.md).
 
@@ -518,5 +518,5 @@ services:
 - [Encryption at Rest](../security/encryption.md) — at-rest posture; pager vs vault scope.
 - [Auth & Security Overview](../security/overview.md) — RBAC, RLS, multi-tenancy.
 - [Operator Runbook](../operations/runbook.md) — day-2 operations.
-- [Helm Chart README](../../charts/reddb/README.md) — Kubernetes deployment.
-- [`examples/` reference manifests](../../examples/) — ECS, App Runner, Cloud Run, Fly Machines, Nomad, Lambda+EFS.
+- [Helm Chart README](../../../charts/reddb/README.md) — Kubernetes deployment.
+- [`examples/` reference manifests](../../../examples/) — ECS, App Runner, Cloud Run, Fly Machines, Nomad, Lambda+EFS.

@@ -22,7 +22,7 @@ copies started from the same file. After each binary's preparation checkpoint,
 the candidate file was 448 KiB larger. The two preparation checkpoint requests
 took 413 ms and 688 ms in this capture. These are single observations during
 projection publication, with no steady-state checkpoint comparison.
-[Raw observations](../../bench/results/paged-hash-document-join-2026-11-30/comparison.json)
+[Raw observations](../../../bench/results/paged-hash-document-join-2026-11-30/comparison.json)
 
 ## Lookup and coverage
 

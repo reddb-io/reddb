@@ -90,7 +90,7 @@ case also has a much smaller WASM advantage than the other runtimes.
 
 These are encoding CPU gains, not database-query latency or throughput claims.
 The benchmark and reproduction instructions are in
-[drivers/js-client/bench](../../drivers/js-client/bench/README.md). The data-plane
+[drivers/js-client/bench](../../../drivers/js-client/bench/README.md). The data-plane
 sketch there accounts for the avoided typed-vector allocations. Actual transport
 latency, mobile devices, Bun/Deno, total memory and sustained application workloads
 remain unmeasured.

@@ -9,7 +9,7 @@ the median complete-cycle rate at a 16-message window increased from **179.1 to
 This is a shared-host diagnostic, not a production capacity or HA comparison.
 The capture started on November 7 and finished on November 8, UTC-3. All samples,
 recovery results, resource observations, image identities and binary hashes are
-in [the capture directory](../../bench/results/queue-cross-request-2026-11-07/).
+in [the capture directory](../../../bench/results/queue-cross-request-2026-11-07/).
 
 ## What changed
 
@@ -106,7 +106,7 @@ complete-cycle rate. This work does not close that gap.
 Protocol contracts differ: RedDB returns a durable ACK response; RabbitMQ uses
 one-way consumer ACK plus an ordered RPC; Kafka returns a synchronous
 offset-commit response and retains records. These are the single-node profiles described in
-[BATCHING.md](../../bench/kv/BATCHING.md), not equivalent HA guarantees. Kafka
+[BATCHING.md](../../../bench/kv/BATCHING.md), not equivalent HA guarantees. Kafka
 was more variable across previous captures, so no cross-run leadership claim
 is made. Each window-16 round has only 16 latency samples; its p99 is a diagnostic
 maximum, not a tail-latency SLO. Resource samples include setup and recovery and

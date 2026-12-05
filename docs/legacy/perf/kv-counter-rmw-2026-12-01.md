@@ -16,7 +16,7 @@ The source links pin upstream revision `df8a9bb4`. The public image tested ident
 
 ## Final implementation versus RedDB 1.45.0
 
-Builds used the same Ryzen 5 3600 desktop, Rust 1.100.0, the `release-fast` profile with incremental compilation disabled and two Cargo jobs. In each pair the revisions ran sequentially, reversing the order in the next pair. Reported throughput and p99 are medians of per-run measurements for each revision. Each run computes nearest-rank p99 from individual completed requests. The [raw results](../../bench/results/kv-counter-rmw-2026-12-01.jsonl) record the final comparison under `study=resident-only` and the earlier experiments under `study=all-storage-prototype`.
+Builds used the same Ryzen 5 3600 desktop, Rust 1.100.0, the `release-fast` profile with incremental compilation disabled and two Cargo jobs. In each pair the revisions ran sequentially, reversing the order in the next pair. Reported throughput and p99 are medians of per-run measurements for each revision. Each run computes nearest-rank p99 from individual completed requests. The [raw results](../../../bench/results/kv-counter-rmw-2026-12-01.jsonl) record the final comparison under `study=resident-only` and the earlier experiments under `study=all-storage-prototype`.
 
 ### Native engine in RAM
 

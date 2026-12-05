@@ -647,7 +647,7 @@ it requires a full restart (see [section 12](#12-operational-hygiene)).
 ### Helm chart knobs
 
 The official chart (`charts/reddb`) exposes the vault knobs under
-`auth.vault.*`. See [`charts/reddb/README.md`](../../charts/reddb/README.md)
+`auth.vault.*`. See [`charts/reddb/README.md`](../../../charts/reddb/README.md)
 for the full schema. Highlights:
 
 ```yaml
@@ -1183,7 +1183,7 @@ next one to be issued.
 - [Multi-Tenancy](./multi-tenancy.md) — `SET TENANT`, `TENANT BY (col)`, auto-RLS.
 - [Secret Inventory & Operations](../operations/secrets.md) — every secret in the stack, rotation matrix, incident response.
 - [Docker Quickstart & Production](../getting-started/docker.md) — copy-pasteable Docker patterns.
-- [Helm Chart README](../../charts/reddb/README.md) — chart-specific values for the vault.
+- [Helm Chart README](../../../charts/reddb/README.md) — chart-specific values for the vault.
 - [Operator Runbook](../operations/runbook.md) — day-2 operations.
 - [Engine Encryption Notes](../engine/encryption.md) — what's wired today, what's v1.1.
 

@@ -31,11 +31,20 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Verify documentation assets and bookmarks
+        run: node --test scripts/docs-site.test.mjs
+
       - name: Build the self-contained browser example
         run: |
           pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/browser-example...
           pnpm --filter @reddb-io/browser-example build
-          cp -R packages/browser-example/dist docs/browser
+
+      - name: Assemble the static documentation site
+        run: |
+          mkdir -p _site
+          cp -R docs/site/. _site/
+          cp -R packages/browser-example/dist _site/browser
+          cp docs/legacy/llms.txt _site/llms.txt
 
       - name: Setup Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
@@ -43,7 +52,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
-          path: './docs'
+          path: './_site'
 
       - name: Deploy to GitHub Pages
         id: deployment

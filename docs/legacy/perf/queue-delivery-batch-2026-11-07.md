@@ -16,7 +16,7 @@ READ can span multiple publications and is not one atomic operation.
 ## Measured workload
 
 The final capture is
-[`queue-delivery-batch-v2-2026-11-07`](../../bench/results/queue-delivery-batch-v2-2026-11-07/).
+[`queue-delivery-batch-v2-2026-11-07`](../../../bench/results/queue-delivery-batch-v2-2026-11-07/).
 It compares v1.28.28 (`59b3da89`) with runtime commit `a1f12745` over HTTP,
 RabbitMQ 4.1.4 and Kafka 4.1.0. Both RedDB binaries were compiled from verified
 source with the same Linux builder, Rust 1.95.0 and release flags. The manifest
@@ -81,7 +81,7 @@ checks and eight post-ACK restart checks. The raw results include every round;
 ## Earlier captures
 
 The directory named
-[`queue-delivery-batch-final-2026-11-07`](../../bench/results/queue-delivery-batch-final-2026-11-07/)
+[`queue-delivery-batch-final-2026-11-07`](../../../bench/results/queue-delivery-batch-final-2026-11-07/)
 is the first complete capture, before the final ordering-key lookup optimization.
 Its original name is retained for traceability. At batch 16, native throughput
 rose from 95.3 to 378.2 message cycles/s (3.97x); batch 1 fell from 62.6 to 55.7
@@ -91,7 +91,7 @@ entire comparison with fresh volumes. Both captures are retained, including
 their outliers and recovery results.
 
 The initial
-[`queue-delivery-batch-2026-11-07`](../../bench/results/queue-delivery-batch-2026-11-07/)
+[`queue-delivery-batch-2026-11-07`](../../../bench/results/queue-delivery-batch-2026-11-07/)
 contains a setup failure, not a measured sample: the published GNU baseline
 binary required newer glibc symbols than the Debian bookworm fixture supplied.
 The completed captures instead build the exact baseline source in the same
@@ -156,4 +156,4 @@ python bench/kv/run_batch_matrix.py \
 ```
 
 Use a new output directory and fresh volumes for a new capture. See
-[`bench/kv/BATCHING.md`](../../bench/kv/BATCHING.md) for the fixture contract.
+[`bench/kv/BATCHING.md`](../../../bench/kv/BATCHING.md) for the fixture contract.

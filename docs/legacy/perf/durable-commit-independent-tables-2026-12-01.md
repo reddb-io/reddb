@@ -41,4 +41,4 @@ Run the diagnostic with `REDDB_GROUP_COMMIT_WINDOW_US=0` and
 cargo test --release --locked -p reddb-io-server --lib -j 2 persistent_commit_matrix -- --ignored --nocapture
 ```
 
-[Measurements](../../bench/results/durable-commit-independent-tables-2026-12-01/summary.json)
+[Measurements](../../../bench/results/durable-commit-independent-tables-2026-12-01/summary.json)

@@ -115,8 +115,8 @@ is unmeasured. Final status is `completed-with-orchestration-repair`, with all
 32 measured cells valid and all eight full-state recovery checks successful.
 The measured `read_paths.py` workload did not change during capture.
 
-Raw evidence: [projection-only summary](../../bench/results/query-projection-2026-10-20/summary.json)
-and [original failure manifest](../../bench/results/query-projection-2026-10-20/initial-manifest.json).
+Raw evidence: [projection-only summary](../../../bench/results/query-projection-2026-10-20/summary.json)
+and [original failure manifest](../../../bench/results/query-projection-2026-10-20/initial-manifest.json).
 
 ## Catalog fast-path result
 
@@ -149,9 +149,9 @@ retained. Other SQL throughput differences ranged from approximately -3% to
 zero. Presentation allocation savings alone are insufficient to demonstrate
 an end-to-end SQL improvement here.
 
-Raw evidence: [catalog fast-path summary](../../bench/results/query-projection-2026-10-20/catalog-fast/summary.json),
-[manifest](../../bench/results/query-projection-2026-10-20/catalog-fast/manifest.json)
-and [build provenance](../../bench/results/query-projection-2026-10-20/build-provenance.json).
+Raw evidence: [catalog fast-path summary](../../../bench/results/query-projection-2026-10-20/catalog-fast/summary.json),
+[manifest](../../../bench/results/query-projection-2026-10-20/catalog-fast/manifest.json)
+and [build provenance](../../../bench/results/query-projection-2026-10-20/build-provenance.json).
 
 ## Allocation evidence
 
@@ -169,7 +169,7 @@ separate counts, not nanosecond measurements.
 Declared-model validation alone also allocates zero with either zero or 64
 unrelated collections. Output data still allocates; these results do not mean
 the complete request is allocation-free. Counts and command are retained in
-[allocation-evidence.json](../../bench/results/query-projection-2026-10-20/allocation-evidence.json).
+[allocation-evidence.json](../../../bench/results/query-projection-2026-10-20/allocation-evidence.json).
 
 ## Durable-write diagnosis before the architectural follow-up
 
@@ -202,11 +202,11 @@ appends, explaining why selecting `sync` leaves the count unchanged even with
 eight concurrent writers. Both publication barriers currently protect recovery;
 removing them would not be a valid performance fix.
 
-Evidence: [strict profile](../../bench/results/query-projection-2026-10-20/write-profile.json),
-[sync profile](../../bench/results/query-projection-2026-10-20/sync-profile/write-profile.json),
-[userspace stacks](../../bench/results/query-projection-2026-10-20/trace-put-stacks.trace).
-Source: [finish_paged_write](../../crates/reddb-server/src/storage/unified/store/commit.rs)
-and [append_wal_payloads](../../crates/reddb-file/src/embedded.rs).
+Evidence: [strict profile](../../../bench/results/query-projection-2026-10-20/write-profile.json),
+[sync profile](../../../bench/results/query-projection-2026-10-20/sync-profile/write-profile.json),
+[userspace stacks](../../../bench/results/query-projection-2026-10-20/trace-put-stacks.trace).
+Source: [finish_paged_write](../../../crates/reddb-server/src/storage/unified/store/commit.rs)
+and [append_wal_payloads](../../../crates/reddb-file/src/embedded.rs).
 
 The next write change should batch a logical overwrite's WAL actions, then
 implement embedded group commit with explicit durable acknowledgment floors.
@@ -235,7 +235,7 @@ Harness tests verify bad responses cannot count as successes, all multirow
 values are checked, fixed-duration accounting and sync trace completion/failure
 handling. The query and existing KV harness suites have 7 and 12 tests.
 Artifact checksums are generated from LF-normalized files and verified in CI.
-See [bench/query/README.md](../../bench/query/README.md) for workload, matrix,
+See [bench/query/README.md](../../../bench/query/README.md) for workload, matrix,
 verification and profiling commands. Source and evidence CI links are recorded
 on the pull request.
 
@@ -244,7 +244,7 @@ on the pull request.
 Source revision `fae39eb6d07c32f8bc734973f10a9349a8e56a45` follows the merged
 read-path work. The changes address correctness boundaries before measuring
 speed. Evidence is retained separately in
-[kv-architecture-2026-10-20](../../bench/results/kv-architecture-2026-10-20/).
+[kv-architecture-2026-10-20](../../../bench/results/kv-architecture-2026-10-20/).
 
 Catalog cache rebuilds load metadata outside the lock and publish only if the
 generation has not changed. Concurrent replacement, invalidation and removal
@@ -384,7 +384,7 @@ on Unix, while runtime eligibility keeps paged writes on their existing path.
 ### Updated Redis / KiviDB comparison
 
 The untraced repeat at `fae39eb6` is closed under
-[kv-compare-final-2026-10-20](../../bench/results/kv-compare-final-2026-10-20/SUMMARY.md).
+[kv-compare-final-2026-10-20](../../../bench/results/kv-compare-final-2026-10-20/SUMMARY.md).
 It uses the immutable final binary above, Redis 8.4.0 and KiviDB 1.1.0, pinned
 image identities, fresh volumes, four server CPUs and two separate client CPUs.
 Each engine runs alone. GET uses 1,000/10,000 keys, 100-byte values, five
@@ -454,7 +454,7 @@ cannot inherit a preceding request's retryable WAL-full result. Uncertain
 checkpoint failures fence the session until reopen. Both durability barriers
 and the on-disk format remain unchanged.
 
-The separate [WAL-pressure capture](../../bench/results/kv-compare-wal-2026-10-21/summary.json)
+The separate [WAL-pressure capture](../../../bench/results/kv-compare-wal-2026-10-21/summary.json)
 uses the immutable `fae39eb6` before binary and `e0d77577` after binary, whose
 SHA256 is `7770fb790f2d32c4099979c37e0dafb590f3ea9d99329a83bcc4265ad486668c`.
 Each case starts from a byte-identical copy of the stopped 12,000-key artifact:
@@ -488,7 +488,7 @@ background key after SIGKILL. Across all four cases, 200,000 measured requests
 completed without errors. This supports a promising grouped result in this
 diagnostic while preserving the unfavorable Strict maximum and host/order
 limitations. All four cases, resources and round ranges are retained in the
-[capture report](../../bench/results/kv-compare-wal-2026-10-21/SUMMARY.md).
+[capture report](../../../bench/results/kv-compare-wal-2026-10-21/SUMMARY.md).
 
 The exact engine revision passed full Linux CI in
 [run 39592643015](https://github.com/reddb-io/reddb/actions/runs/39592643015),

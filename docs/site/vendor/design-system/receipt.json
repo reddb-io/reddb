@@ -1,0 +1,31 @@
+{
+  "release": "https://github.com/reddb-io/design-system/releases/tag/v2026.12.17",
+  "bundle": "bundle.tar.gz",
+  "sha256": "ec72b326b02e2f27fdcc65c9af133b7c00c7990ebea50a1971003aae1083227b",
+  "files": {
+    "tokens.css": {
+      "source": "packages/tokens/dist/tokens.css",
+      "sha256": "6aace1d406f007d5eedfee904eeef7141ae82effe15b11ff52f6300a43fd7609"
+    },
+    "fonts.css": {
+      "source": "packages/assets/dist/fonts.css",
+      "sha256": "7c4be9cfbb5e717a15c7916fbb6b7ace6ee68e65f93ff7b27bf14f185a06db04"
+    },
+    "fonts/space-grotesk-variable.woff2": {
+      "source": "packages/assets/dist/fonts/space-grotesk-variable.woff2",
+      "sha256": "0640890476fc1198ab4de571fb658de443c4d85b66466ec09534a8737ab1ce9d"
+    },
+    "fonts/jetbrains-mono-variable.woff2": {
+      "source": "packages/assets/dist/fonts/jetbrains-mono-variable.woff2",
+      "sha256": "e190ee6595a3b9bd25278613a6f5d3766ee1a708f300ed44fa63dbe84051498f"
+    },
+    "reddb-horizontal-color.svg": {
+      "source": "kits/base/dist/src/marks/reddb-horizontal-color.svg",
+      "sha256": "b52d4ad87f8ae3d013a571b5296e4962b523c412a059a5ba748e54444c7bf822"
+    },
+    "reddb-symbol-color.svg": {
+      "source": "kits/base/dist/src/marks/reddb-symbol-color.svg",
+      "sha256": "9db3260c82ad389f5343ab01b7468bd7edbadce339a8c2b3b2c0883ffce34c87"
+    }
+  }
+}

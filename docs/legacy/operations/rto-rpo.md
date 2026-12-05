@@ -10,7 +10,7 @@ the deployment shape from
 [`docs/operations/secrets.md`](secrets.md).
 
 If you came here looking for backup configuration, see the
-[backup section in the README](../../README.md#backup--recovery)
+[backup section in the README](../../../README.md#backup--recovery)
 first.
 
 ---
@@ -111,7 +111,7 @@ segment is sized so replay completes in under a second).
 
 For deployments that need sub-minute RTO at large sizes, run a
 replica fleet — promotion is bounded by replication lag, not snapshot
-download. See the [replication section of the README](../../README.md).
+download. See the [replication section of the README](../../../README.md).
 
 RPO is bounded by the archive cadence:
 

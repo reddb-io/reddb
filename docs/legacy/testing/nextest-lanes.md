@@ -9,7 +9,7 @@ gives us two properties the built-in `cargo test` harness does not:
   timeout failure instead of stalling the whole run — the same stall class that
   used to wedge AFK workers.
 
-The timeout lives in [`.config/nextest.toml`](../../.config/nextest.toml):
+The timeout lives in [`.config/nextest.toml`](../../../.config/nextest.toml):
 
 ```toml
 [profile.default]

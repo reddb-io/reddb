@@ -195,7 +195,7 @@ test("main Docker image builds from files present in the repository", () => {
 test("verify-release-assets gates every npm publish on the binary contract (#418)", () => {
   const script = read("scripts/verify-release-assets.sh");
   const workflow = read(".github/workflows/release.yml");
-  const runbook = read("docs/release-runbook.md");
+  const runbook = read("docs/legacy/release-runbook.md");
   const assetName = read("packages/internal-asset-fetcher/src/asset-name.js");
 
   for (const suffix of [
@@ -289,7 +289,7 @@ test("each enabled native Node addon must load before publication and after npm 
 test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
   const workflow = read(".github/workflows/release.yml");
   const verifier = read("scripts/verify-release-assets.sh");
-  const runbook = read("docs/release-runbook.md");
+  const runbook = read("docs/legacy/release-runbook.md");
   const buildJob = workflow.slice(workflow.indexOf("\n  build:\n"), workflow.indexOf("\n  artifact-sizes:\n"));
 
   assert.match(buildJob, /cargo build --locked --release --target \$\{\{ matrix\.target \}\} -p reddb-io-ffi/);

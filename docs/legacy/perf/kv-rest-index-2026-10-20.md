@@ -32,7 +32,7 @@ file-format changes are included.
 ## Experiment
 
 This is a sequential, shared-host before/after diagnostic of RedDB product paths,
-using the [existing benchmark contract](../../bench/kv/COMPARE.md). It is not a
+using the [existing benchmark contract](../../../bench/kv/COMPARE.md). It is not a
 new competitive comparison or a maximum-throughput claim. Both binaries include
 the earlier value-projection change; neither is an unmodified release binary.
 
@@ -54,8 +54,8 @@ the earlier value-projection change; neither is an unmodified release binary.
   SIGKILL. Process-crash checks do not prove power-loss recovery.
 
 Raw artifacts and container/build identities are retained separately for
-[before](../../bench/results/kv-compare-rest-before-2026-10-20/) and
-[after](../../bench/results/kv-compare-rest-index-2026-10-20/). Five rounds reuse
+[before](../../../bench/results/kv-compare-rest-before-2026-10-20/) and
+[after](../../../bench/results/kv-compare-rest-index-2026-10-20/). Five rounds reuse
 one server process; their medians and ranges are descriptive, not independent
 run-level confidence intervals. Fixed run order and the Python client limit
 causal and maximum-capacity conclusions.

@@ -21,7 +21,7 @@ the same 513 rows in order and type. The previous binary also recovered the
 same rows from a copy of the candidate's database and WAL. Timing began
 after readiness. The Windows file cache could persist across launches, and
 read counts came from process counters.
-[Raw observations](../../bench/results/paged-hash-sorted-reads-2026-12-01/comparison.json)
+[Raw observations](../../../bench/results/paged-hash-sorted-reads-2026-12-01/comparison.json)
 
 Neither process check at the start and end of the benchmark found Cargo or
 rustc. Cargo check and the release build had run sequentially with two jobs.

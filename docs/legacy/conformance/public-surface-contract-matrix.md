@@ -6,7 +6,7 @@
 > Every promise is a row; every public surface (`sql`, `http`, `redwire`,
 > `grpc`, `driver_helpers`) is a column. A cell marked `supported` or `partial`
 > **must** name at least one automated test that exists on disk. The release
-> gate [`scripts/verify-contract-matrix.mjs`](../../scripts/verify-contract-matrix.mjs)
+> gate [`scripts/verify-contract-matrix.mjs`](../../../scripts/verify-contract-matrix.mjs)
 > enforces this and **blocks the release** otherwise (wired into both
 > `.github/workflows/ci.yml` and the `plan` job of `.github/workflows/release.yml`).
 > Run it locally with `node scripts/verify-contract-matrix.mjs`.
@@ -32,23 +32,23 @@ Conformance layers: `runtime/parser`, `HTTP`, `persistence`, `transport smoke`,
 | ID | Source | Public promise | Feedback coverage | Status | Minimum conformance layer | Evidence or next action |
 |---|---|---|---|---|---|---|
 | PSC-001 | README.md | RedDB is a single multi-model database with tables, graph, KV, timeseries, probabilistic, vector, queue, and document surfaces. | FB-OLD-40, FB-OLD-41, FB-OLD-42, FB-NEW-33 | missing test coverage | persistence | Add one cross-model reopen smoke that proves every promised model can be created, written, read, and reopened from one file. |
-| PSC-002 | docs/query/graph-commands.md | MATCH supports node, edge, label, property, and LIMIT projections. | FB-OLD-01, FB-OLD-02, FB-OLD-03, FB-NEW-04, FB-NEW-05, FB-NEW-07 | missing test coverage | runtime/parser | Existing regressions cover some MATCH behavior; expand to edge-property projection, case rules, and HTTP parity. |
-| PSC-003 | docs/query/graph-commands.md | GRAPH algorithms accept semantic identifiers, limits, ordering, and return stable rich rows. | FB-OLD-04, FB-OLD-05, FB-OLD-06, FB-OLD-07, FB-NEW-01, FB-NEW-02, FB-NEW-03, FB-NEW-08 | missing test coverage | HTTP | Add embedded plus HTTP conformance for CENTRALITY, PROPERTIES, SHORTEST_PATH, LIMIT, and label lookup. |
-| PSC-004 | docs/query/insert.md | INSERT can create rows, documents, and native timeseries points. | FB-OLD-19, FB-OLD-28, FB-NEW-10, FB-NEW-21 | passing | runtime/parser | Document INSERT/CRUD is covered by `tests/grouped/docs_kv_queue/e2e_documents_first_class_crud.rs`; cross-transport document CRUD parity is covered by `tests/grouped/surface_contracts/cross_transport_result_equivalence.rs`. |
-| PSC-005 | docs/query/probabilistic-commands.md | HLL, SKETCH, and FILTER have write and read commands for cardinality, frequency, and membership. | FB-OLD-24, FB-OLD-25, FB-OLD-26, FB-NEW-20, FB-NEW-21, FB-NEW-22, FB-NEW-32 | failing | runtime/parser | Next slice must reproduce SQL-read forms and command forms for probabilistic collections. |
-| PSC-006 | docs/query/insert.md | Timeseries stores timestamped metrics with tags and supports useful query/readback. | FB-OLD-31, FB-OLD-32, FB-NEW-15, FB-NEW-16 | passing | runtime/parser | Timeseries readback is covered by `tests/grouped/timeseries_metrics/e2e_create_hypertable.rs`; automatic columnar projection, floor behavior, opt-out, and `COLUMNAR` rejection are covered by `crates/reddb-server/tests/columnar_activation_e2e.rs` and `crates/reddb-server/tests/timeseries_parser.rs`. |
-| PSC-007 | docs/reference/metrics.md | Operational metrics and health/readiness surfaces are usable by clients. | FB-NEW-24, FB-NEW-30 | missing test coverage | transport smoke | Add readiness and bind-collision tests that prove one failed transport does not hide healthy query paths. |
+| PSC-002 | docs/legacy/query/graph-commands.md | MATCH supports node, edge, label, property, and LIMIT projections. | FB-OLD-01, FB-OLD-02, FB-OLD-03, FB-NEW-04, FB-NEW-05, FB-NEW-07 | missing test coverage | runtime/parser | Existing regressions cover some MATCH behavior; expand to edge-property projection, case rules, and HTTP parity. |
+| PSC-003 | docs/legacy/query/graph-commands.md | GRAPH algorithms accept semantic identifiers, limits, ordering, and return stable rich rows. | FB-OLD-04, FB-OLD-05, FB-OLD-06, FB-OLD-07, FB-NEW-01, FB-NEW-02, FB-NEW-03, FB-NEW-08 | missing test coverage | HTTP | Add embedded plus HTTP conformance for CENTRALITY, PROPERTIES, SHORTEST_PATH, LIMIT, and label lookup. |
+| PSC-004 | docs/legacy/query/insert.md | INSERT can create rows, documents, and native timeseries points. | FB-OLD-19, FB-OLD-28, FB-NEW-10, FB-NEW-21 | passing | runtime/parser | Document INSERT/CRUD is covered by `tests/grouped/docs_kv_queue/e2e_documents_first_class_crud.rs`; cross-transport document CRUD parity is covered by `tests/grouped/surface_contracts/cross_transport_result_equivalence.rs`. |
+| PSC-005 | docs/legacy/query/probabilistic-commands.md | HLL, SKETCH, and FILTER have write and read commands for cardinality, frequency, and membership. | FB-OLD-24, FB-OLD-25, FB-OLD-26, FB-NEW-20, FB-NEW-21, FB-NEW-22, FB-NEW-32 | failing | runtime/parser | Next slice must reproduce SQL-read forms and command forms for probabilistic collections. |
+| PSC-006 | docs/legacy/query/insert.md | Timeseries stores timestamped metrics with tags and supports useful query/readback. | FB-OLD-31, FB-OLD-32, FB-NEW-15, FB-NEW-16 | passing | runtime/parser | Timeseries readback is covered by `tests/grouped/timeseries_metrics/e2e_create_hypertable.rs`; automatic columnar projection, floor behavior, opt-out, and `COLUMNAR` rejection are covered by `crates/reddb-server/tests/columnar_activation_e2e.rs` and `crates/reddb-server/tests/timeseries_parser.rs`. |
+| PSC-007 | docs/legacy/reference/metrics.md | Operational metrics and health/readiness surfaces are usable by clients. | FB-NEW-24, FB-NEW-30 | missing test coverage | transport smoke | Add readiness and bind-collision tests that prove one failed transport does not hide healthy query paths. |
 | PSC-008 | drivers/ | Official drivers expose usable query, parameter, transport, error, and model helpers. | FB-OLD-14, FB-OLD-35, FB-OLD-36, FB-OLD-37, FB-OLD-38, FB-NEW-24, FB-NEW-25, FB-NEW-26 | missing test coverage | SDK | Define one shared helper spec, then implement driver conformance across JS, Python, Rust, Go, Java, .NET, Dart, and PHP. |
 | PSC-009 | crates/reddb-client/README.md | Rust client supports one connection-string API across embedded, gRPC, HTTP, and RedWire with parameters. | FB-OLD-14, FB-NEW-24, FB-NEW-25, FB-NEW-26, FB-NEW-27 | missing test coverage | SDK | Add local binary contract tests for parameterized query and transport response envelopes. |
 | PSC-010 | examples/ | Example environments demonstrate tested behavior and do not require undocumented workarounds. | FB-OLD-43, FB-OLD-44, FB-NEW-31, FB-NEW-33 | missing test coverage | transport smoke | Update examples only after implementation slices remove or document each workaround. |
 | PSC-011 | ../feedbacks.md | SQL aggregate, projection, expression, and mutation behavior should match ordinary SQL expectations where advertised. | FB-OLD-08, FB-OLD-09, FB-OLD-10, FB-OLD-11, FB-OLD-12, FB-OLD-13, FB-OLD-15, FB-OLD-16, FB-OLD-17 | missing test coverage | runtime/parser | Add focused regressions for COUNT alias, count column collision, CONCAT, CURRENT_TIMESTAMP, affected counts, joins, and subqueries. |
 | PSC-012 | ../feedbacks-new.md | Server transports expose the same query contract as embedded. | FB-NEW-03, FB-NEW-24, FB-NEW-25, FB-NEW-26, FB-NEW-27, FB-NEW-28, FB-NEW-29, FB-NEW-30 | passing | transport smoke | Document CRUD now has embedded, HTTP, gRPC, RedWire, and PG-wire equivalence coverage in `tests/grouped/surface_contracts/cross_transport_result_equivalence.rs`. |
 | PSC-013 | ../feedbacks.md | KV should support natural namespaced keys or reject them clearly, and expose first-class get/list helpers. | FB-OLD-27, FB-OLD-28, FB-OLD-29, FB-OLD-30, FB-NEW-13, FB-NEW-14 | missing test coverage | SDK | Decide support versus rejection for colon keys; add SQL, HTTP, and SDK tests. |
-| PSC-014 | ../feedbacks.md | Queue and cache public APIs should be usable where exposed. | FB-OLD-29, FB-OLD-30 | failing | SDK | Either implement queue push/pop and embedded cache or mark them transport-limited in docs/types. |
+| PSC-014 | ../feedbacks.md | Queue and cache public APIs should be usable where exposed. | FB-OLD-29, FB-OLD-30 | failing | SDK | Either implement queue push/pop and embedded cache or mark them transport-limited in docs/legacy/types. |
 | PSC-015 | ../feedbacks.md | Introspection should expose indexes, schema, kinds, and user/internal columns clearly. | FB-OLD-33, FB-OLD-34, FB-OLD-39, FB-NEW-09, FB-NEW-22 | missing test coverage | runtime/parser | Add SHOW INDEXES, DESCRIBE, SHOW CREATE, graph node/edge view, and probabilistic kind regressions. |
 | PSC-016 | ../feedbacks-new.md | File-backed multi-model rebuilds must be order-independent and durable. | FB-NEW-10, FB-NEW-31 | missing test coverage | persistence | Add persistent Grimms-scale ordering regression: graph first then table, table first then graph, reopen both. |
 | PSC-017 | ../feedbacks-new.md | Server transports must expose the same query contract as embedded. | FB-NEW-03, FB-NEW-24, FB-NEW-25, FB-NEW-26, FB-NEW-27, FB-NEW-28, FB-NEW-29, FB-NEW-30 | missing test coverage | transport smoke | Promote Grimms mini-smoke across HTTP, RedWire, and gRPC with identical result-shape assertions. |
-| PSC-018 | ../feedbacks-new.md | Native statistics, vector, ASK, and SEARCH surfaces should either work or be documented as limited. | FB-OLD-18, FB-NEW-12, FB-NEW-17, FB-NEW-19, FB-NEW-23, FB-NEW-33 | failing | runtime/parser | Close statistics/vector/search issues or remove public promises from docs/examples until supported. |
+| PSC-018 | ../feedbacks-new.md | Native statistics, vector, ASK, and SEARCH surfaces should either work or be documented as limited. | FB-OLD-18, FB-NEW-12, FB-NEW-17, FB-NEW-19, FB-NEW-23, FB-NEW-33 | failing | runtime/parser | Close statistics/vector/search issues or remove public promises from docs/legacy/examples until supported. |
 
 ## Feedback Scenario Coverage
 
@@ -136,10 +136,10 @@ Conformance layers: `runtime/parser`, `HTTP`, `persistence`, `transport smoke`,
 
 ADRs, internal planning notes, and issue files are useful design inputs, but
 they are not public product promises by themselves. This matrix treats only
-README.md, docs/query/, docs/reference/, drivers/, crates/reddb-client/README.md,
+README.md, docs/legacy/query/, docs/legacy/reference/, drivers/, crates/reddb-client/README.md,
 examples/, ../feedbacks.md, and ../feedbacks-new.md as public or feedback-derived
 sources for conformance. Internal ADRs can justify an implementation choice, but
-they cannot downgrade a public promise without a docs/examples update.
+they cannot downgrade a public promise without a docs/legacy/examples update.
 
 ## Minimum Conformance Rule
 
@@ -198,7 +198,7 @@ the same change so the release gate keeps the promise honest:
 ## Generating and checking docs against the matrix
 
 The matrix is also the source of truth for what the **public docs** may claim
-(issue #568). [`scripts/gen-docs-from-matrix.mjs`](../../scripts/gen-docs-from-matrix.mjs)
+(issue #568). [`scripts/gen-docs-from-matrix.mjs`](../../../scripts/gen-docs-from-matrix.mjs)
 projects the matrix into a marker-delimited **"Public-surface support"** block
 inside every public doc, so a doc can never present a surface as more-supported
 than the matrix says — the block content is computed entirely from the JSON.
@@ -206,8 +206,8 @@ than the matrix says — the block content is computed entirely from the JSON.
 Covered docs:
 
 - `README.md` — the umbrella matrix across every surface.
-- Each existing `source` doc (e.g. `docs/query/insert.md`,
-  `docs/query/graph-commands.md`, `docs/spec/sdk-helpers.md`) — its own
+- Each existing `source` doc (e.g. `docs/legacy/query/insert.md`,
+  `docs/legacy/query/graph-commands.md`, `docs/legacy/spec/sdk-helpers.md`) — its own
   promises across every surface.
 - Every driver README (`drivers/*/README.md` and
   `crates/reddb-client/README.md`) — the `driver_helpers` column for every
@@ -221,9 +221,9 @@ Workflow:
   by hand.
 - **Check:** `node scripts/gen-docs-from-matrix.mjs --check` (the default)
   exits non-zero when any doc's block is out of date or missing. It runs in the
-  `docs-matrix` job of [`ci.yml`](../../.github/workflows/ci.yml) and in the
+  `docs-matrix` job of [`ci.yml`](../../../.github/workflows/ci.yml) and in the
   release-blocking `plan` job of
-  [`release.yml`](../../.github/workflows/release.yml), so a doc that drifts
+  [`release.yml`](../../../.github/workflows/release.yml), so a doc that drifts
   from the matrix fails CI and blocks the release.
 - **Contract test:** `node --test scripts/docs_matrix_contract.test.mjs`.
 
@@ -250,6 +250,6 @@ stops GitHub, npm, crates.io, Docker, and PyPI publishing.
 
 Because relaxing this gate (downgrading a cell, deleting the step, weakening
 the rule) changes what "released" guarantees, those files are owned by the
-release-policy owner in [`.github/CODEOWNERS`](../../.github/CODEOWNERS)
-(`@filipeforattini`). Changes under `docs/conformance/` and to the verifier
+release-policy owner in [`.github/CODEOWNERS`](../../../.github/CODEOWNERS)
+(`@filipeforattini`). Changes under `docs/legacy/conformance/` and to the verifier
 require that owner's review — the human sign-off this policy depends on.

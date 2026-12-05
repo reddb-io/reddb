@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Start a local RedDB server and run a SQL query with the red CLI.">
+  <title>Run your first query · RedDB Documentation</title>
+  <link rel="icon" href="../vendor/design-system/reddb-symbol-color.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../docs.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header><nav class="wrap" aria-label="Main navigation">
+    <a class="brand" href="../" aria-label="RedDB documentation home"><img src="../vendor/design-system/reddb-horizontal-color.svg" width="108" alt="RedDB"><span>Docs</span></a>
+    <a href="https://github.com/reddb-io/reddb">GitHub ↗</a>
+  </nav></header>
+  <main id="content" class="wrap guide">
+    <article>
+      <a class="back" href="../">← Documentation</a>
+      <h1>Run your first query</h1>
+      <p class="lead">Start a local database and query it from a terminal. To try SQL without installing RedDB, open the <a href="../browser/">browser playground</a>.</p>
+      <h2 id="install">Install the CLI</h2>
+      <p>Download the <code>red</code> executable for your operating system and architecture from the <a href="https://github.com/reddb-io/reddb/releases">RedDB releases</a>. Put it on your PATH, then check the installed version.</p>
+      <pre><code>red version</code></pre>
+      <h2 id="start">Start the database</h2>
+      <p>From a writable directory, create a folder for your database and start the local server. Leave this terminal open.</p>
+      <pre><code>mkdir data
+red server --path ./data/first-query.rdb --bind 127.0.0.1:5050</code></pre>
+      <h2 id="query">Run a query</h2>
+      <p>In a second terminal, connect to the local router and run a scalar query. The result has one column named <code>answer</code> with the value <code>42</code>.</p>
+      <pre><code>red connect --query "SELECT 42 AS answer" 127.0.0.1:5050</code></pre>
+      <p>To stop the server, press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the first terminal.</p>
+    </article>
+    <aside><nav aria-label="On this page">
+      <strong>On this page</strong>
+      <a href="#install">Install the CLI</a><a href="#start">Start the database</a><a href="#query">Run a query</a>
+    </nav></aside>
+  </main>
+</body>
+</html>

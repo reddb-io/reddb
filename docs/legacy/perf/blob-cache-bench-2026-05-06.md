@@ -15,13 +15,13 @@ cache and Redis"*.
 
 Parent issue: #139.
 
-ADR: [`0006-tiered-blob-cache.md`](../../.red/adr/0006-tiered-blob-cache.md).
+ADR: [`0006-tiered-blob-cache.md`](../../../.red/adr/0006-tiered-blob-cache.md).
 Spike doc: [`blob-cache-l2-spike.md`](blob-cache-l2-spike.md).
 
 Cited session id: `sess-2026-05-11-redis-baseline`.
 
 Rollup:
-[`bench/blob-cache/results/sess-2026-05-11-redis-baseline.md`](../../bench/blob-cache/results/sess-2026-05-11-redis-baseline.md).
+[`bench/blob-cache/results/sess-2026-05-11-redis-baseline.md`](../../../bench/blob-cache/results/sess-2026-05-11-redis-baseline.md).
 
 ## TL;DR (session `sess-2026-05-11-redis-baseline`)
 
@@ -54,7 +54,7 @@ in the session header when the bench runs.
   `crates/reddb-server/src/storage/cache/blob/cache.rs` with the constants
   `DEFAULT_BLOB_L1_BYTES_MAX = 256 MiB` and
   `DEFAULT_BLOB_L2_BYTES_MAX = 4 GiB` left at their defaults unless a
-  scenario in [`scenarios.md`](../../bench/blob-cache/scenarios.md)
+  scenario in [`scenarios.md`](../../../bench/blob-cache/scenarios.md)
   overrides them.
 - Result-cache surface compared against:
   `crates/reddb-server/src/storage/cache/result.rs` (`ResultCache`).
@@ -63,7 +63,7 @@ in the session header when the bench runs.
 
 - Image: `redis:7.4` (single-instance, default config). The exact
   pinned tag and full docker invocation lives in
-  [`bench/blob-cache/redis-setup.md`](../../bench/blob-cache/redis-setup.md).
+  [`bench/blob-cache/redis-setup.md`](../../../bench/blob-cache/redis-setup.md).
 - Two persistence variants are run, both on the same loopback TCP
   socket the bench client uses:
   - `redis-no-persist` — `--save "" --appendonly no` (memory-only,
@@ -90,9 +90,9 @@ harness with the same session-id discipline:
 
 - Working dir: `bench/blob-cache/`.
 - Run discipline: see
-  [`bench/blob-cache/README.md`](../../bench/blob-cache/README.md).
+  [`bench/blob-cache/README.md`](../../../bench/blob-cache/README.md).
 - Per-scenario parameters: see
-  [`bench/blob-cache/scenarios.md`](../../bench/blob-cache/scenarios.md).
+  [`bench/blob-cache/scenarios.md`](../../../bench/blob-cache/scenarios.md).
 - Per-cell run count: 10 (same as `OFFICIAL_RUNS = 10`).
 - Per-run warmup: discarded first 2 iterations (matches the
   `cold-start-baseline.md` discipline).
@@ -103,7 +103,7 @@ The eight scenarios below come straight from the issue #149
 acceptance list, with one addition: **mixed-blob admission**, which
 exists to drive the SIEVE vs W-TinyLFU decision criterion further
 down this doc. Full parameters per scenario are formalised in
-[`bench/blob-cache/scenarios.md`](../../bench/blob-cache/scenarios.md);
+[`bench/blob-cache/scenarios.md`](../../../bench/blob-cache/scenarios.md);
 the rows here are the bench-report summary.
 
 | # | Workload | What it pins | RedDB target | Compared against |
@@ -300,7 +300,7 @@ throughput values.
 ## Reproducing
 
 The full repro recipe lives in
-[`bench/blob-cache/README.md`](../../bench/blob-cache/README.md).
+[`bench/blob-cache/README.md`](../../../bench/blob-cache/README.md).
 The short form is:
 
 ```bash
@@ -323,7 +323,7 @@ docker exec reddb-bench-redis-aof-everysec redis-cli -p 6379 BGREWRITEAOF
 ```
 
 The rollup for the cited session is
-[`bench/blob-cache/results/sess-2026-05-11-redis-baseline.md`](../../bench/blob-cache/results/sess-2026-05-11-redis-baseline.md).
+[`bench/blob-cache/results/sess-2026-05-11-redis-baseline.md`](../../../bench/blob-cache/results/sess-2026-05-11-redis-baseline.md).
 The raw Criterion output from that run is in the adjacent `.raw.log`
 files.
 

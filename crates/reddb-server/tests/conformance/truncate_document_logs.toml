@@ -1,4 +1,4 @@
 input = "TRUNCATE DOCUMENT logs"
 expected_kind = "Truncate"
-source = "docs/query/ddl.md:168"
+source = "docs/legacy/query/ddl.md:168"
 kind = "positive"

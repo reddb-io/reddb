@@ -22,7 +22,7 @@ processes were killed. The previous binary reopened a copy of the database
 and WAL produced by the candidate and returned the same result. A trace
 confirmed five resident candidates during the live join and three of 17
 candidates after replay. The benchmark disabled the result cache and
-background writer. [Raw observations](../../bench/results/paged-hash-dirty-join-2026-12-01/comparison.json)
+background writer. [Raw observations](../../../bench/results/paged-hash-dirty-join-2026-12-01/comparison.json)
 
 The runs shared a Windows workstation with other Rust compilations. One
 candidate first request took 3,053 ms. It remains in the raw samples and in

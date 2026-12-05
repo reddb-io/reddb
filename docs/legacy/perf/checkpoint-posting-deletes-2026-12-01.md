@@ -35,5 +35,5 @@ index probes while live, after an abrupt exit, and after checkpoint and reopen.
 An additional cut in both arms stopped the process after 20,480 removals and
 before the writer hold finished. Each recovered the 2,048 acknowledged updates.
 
-[Paired samples](../../bench/results/checkpoint-posting-deletes-2026-12-01/paired.json)
-· [Interrupted checkpoint](../../bench/results/checkpoint-posting-deletes-2026-12-01/interrupted.json)
+[Paired samples](../../../bench/results/checkpoint-posting-deletes-2026-12-01/paired.json)
+· [Interrupted checkpoint](../../../bench/results/checkpoint-posting-deletes-2026-12-01/interrupted.json)

@@ -19,13 +19,13 @@ Times are medians in milliseconds across 12 processes per build and case. The ch
 
 Taking the median of the six case-level paired changes gives **−9.3% for paged joins** and **−0.8% for embedded reopen**. A descriptive 95% bootstrap interval resampling whole rounds spans −12.5% to −7.7% for joins and −7.5% to +7.8% for reopen. These intervals describe this machine and workload. Including the first full scan, median time to open and read the embedded table was 109.20 ms before and 108.46 ms after across the 72 trials per version.
 
-The separate ARRAY control used the same alternating, identical-file protocol. For small integers, median open times were 51.47 and 52.51 ms, with a paired median change of −8.7% and 7 of 12 pairs faster. For large integers the medians were 61.37 and 53.89 ms, with a paired change of −18.2% and 10 of 12 faster. Both files retained exactly their compact lengths. The three fresh-file ARRAY controls below had a particularly wide spread, including a 352 ms open. They do not establish a consistent penalty for ARRAY. [Paired ARRAY trials](../../bench/results/native-join-reopen-2026-12-02/arrays-paired.json)
+The separate ARRAY control used the same alternating, identical-file protocol. For small integers, median open times were 51.47 and 52.51 ms, with a paired median change of −8.7% and 7 of 12 pairs faster. For large integers the medians were 61.37 and 53.89 ms, with a paired change of −18.2% and 10 of 12 faster. Both files retained exactly their compact lengths. The three fresh-file ARRAY controls below had a particularly wide spread, including a 352 ms open. They do not establish a consistent penalty for ARRAY. [Paired ARRAY trials](../../../bench/results/native-join-reopen-2026-12-02/arrays-paired.json)
 
 ## Where the time went
 
 On disk, a paged reference carries an offset into the same leaf and a repeated snapshot reference carries a collection-local slot. The readers address these entries directly. SQL compares decoded reference values.
 
-An additional startup diagnostic confirmed that all six paged SQL fixtures had restored the items table into resident segments. Warm queries in this profile compare the in-memory records. The test does not measure a join with explicitly bounded disk residency. [Storage diagnostics](../../bench/results/native-join-reopen-2026-12-02/startup.json)
+An additional startup diagnostic confirmed that all six paged SQL fixtures had restored the items table into resident segments. Warm queries in this profile compare the in-memory records. The test does not measure a join with explicitly bounded disk residency. [Storage diagnostics](../../../bench/results/native-join-reopen-2026-12-02/startup.json)
 
 The query executed an indexed nested-loop join. It materialized both inputs, including all 4,096 rows of the large table. In separate trace-enabled runs, preparing the two inputs took a median 38% of the whole query time. Row materialization now shares the table name already owned by the entity and avoids replacing an identical collection field. The storage-backed window scan also borrows ordinary entities during time-series hydration. The measurements cover the changes together.
 
@@ -54,7 +54,7 @@ The original benchmark creates a new database for each sample, checkpoints it, c
 
 Across the six reference cases, the median paired change from the legacy release to the first compact release was +5.9% for paged joins and +1.5% for embedded reopen. The adjusted build improved on that compact release by 13.8% and 8.8%, respectively. Against the legacy release, the adjusted medians were 11.8% and 4.1% faster. Embedded reopen shows different results in the fresh-process comparison above. Its end-to-end speedup depends on how the database is reopened.
 
-The original runner takes the declared column type, 32 collection names and the ID range from environment variables. The documented baseline for the pre-compaction native format is `c6c1ff418`. [Original benchmark and reproduction](compact-native-storage-2026-12-02.md) Ãƒâ€šÃ‚Â· [Reference measurements](../../bench/results/native-join-reopen-2026-12-02/historical.json) Ãƒâ€šÃ‚Â· [Embedded ARRAY measurements](../../bench/results/native-join-reopen-2026-12-02/arrays.json)
+The original runner takes the declared column type, 32 collection names and the ID range from environment variables. The documented baseline for the pre-compaction native format is `c6c1ff418`. [Original benchmark and reproduction](compact-native-storage-2026-12-02.md) Ãƒâ€šÃ‚Â· [Reference measurements](../../../bench/results/native-join-reopen-2026-12-02/historical.json) Ãƒâ€šÃ‚Â· [Embedded ARRAY measurements](../../../bench/results/native-join-reopen-2026-12-02/arrays.json)
 
 ## Reproduction
 
@@ -66,4 +66,4 @@ python bench/query/native_join_reopen.py BEFORE_EXE AFTER_EXE focused.json --rou
 python bench/query/native_join_reopen.py BEFORE_EXE AFTER_EXE arrays-paired.json --embedded-arrays --rounds 12
 ```
 
-The raw data includes timings, file lengths, execution order and the separate phase diagnostics. [Focused trials](../../bench/results/native-join-reopen-2026-12-02/focused.json)
+The raw data includes timings, file lengths, execution order and the separate phase diagnostics. [Focused trials](../../../bench/results/native-join-reopen-2026-12-02/focused.json)
