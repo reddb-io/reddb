@@ -384,18 +384,22 @@ impl UnifiedStore {
         manifest: Option<(&str, &crate::serde_json::Value)>,
         config: &crate::serde_json::Value,
     ) -> Result<(), StoreError> {
-        self.publish_replica_control_with_wal(manifest, config, DeferredStoreWalActions::default())
+        self.publish_replica_control_with_wal(
+            manifest.as_slice(),
+            config,
+            DeferredStoreWalActions::default(),
+        )
     }
 
     pub(crate) fn publish_replica_control_with_wal(
         &self,
-        manifest: Option<(&str, &crate::serde_json::Value)>,
+        metadata: &[(&str, &crate::serde_json::Value)],
         config: &crate::serde_json::Value,
         replay_wal: DeferredStoreWalActions,
     ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let mut rows = RowPublication::default();
-        if let Some((key, value)) = manifest {
+        for &(key, value) in metadata {
             self.try_set_key_value_tree("red.storage.metadata", key, value, Some(&mut rows))?;
         }
         self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
