@@ -4,6 +4,12 @@ Edit the landing page and reader content in [pages/](pages/). The [site builder]
 
 The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) have receipts for the pinned RedDB Design System release. The landing uses spacious density. Reader pages use comfortable density and the developer console and data explorer use tiny density.
 
+## Flight directory
+
+The itinerary example loads a bundled directory on first use. It covers municipalities recorded for small, medium and large airports and seaplane bases in the EU, NA and SA continent groups. The city key combines the municipality and subdivision. The five original city keys remain valid in saved queries. Airport codes come from OurAirports and the capital flag matches nearby capital names in Natural Earth. Both sources are public domain. [OurAirports data dictionary](https://ourairports.com/help/data-dictionary.html) · [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/)
+
+To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. The example installs each selected city's airports and simulated connections once per local file. The four hubs connect the regions. Fares are in euro cents and durations are in minutes.
+
 ## Preview
 
 From the repository root, build the browser tools and serve the assembled site locally.

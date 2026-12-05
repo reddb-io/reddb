@@ -1,19 +1,44 @@
 <script lang="ts">
+  import Input from '../vendor/docs-ds/kits/base/dist/src/Input.svelte'
+  import type { Directory } from './flight-directory'
   import Drawer from '../vendor/docs-ds/kits/base/dist/src/Drawer.svelte'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
   import TableExplorer from '../vendor/docs-ds/kits/data/dist/src/TableExplorer.svelte'
   import type { Result, Rows } from './docs-graph'
   import { isFlightMode } from './docs-flights'
-  let { open = $bindable(false), result, edges, title, error, busy, tables, mode = $bindable(), source = $bindable(), target = $bindable(), airports, browse, inspect, edit, viewQuery, rerun }: {
+  let { open = $bindable(false), result, edges, title, error, busy, tables, mode = $bindable(), source = $bindable(), target = $bindable(), airports, directory, browse, inspect, edit, viewQuery, rerun }: {
     open: boolean; result?: Result; edges?: Rows; title: string; error: string; busy: boolean; tables: string[]
     mode: string; source: string; target: string; airports: ReadonlyMap<string, string>
+    directory?: Directory
     browse: () => void; inspect: (table: string) => void; edit: () => void; viewQuery: () => void; rerun: () => void
   } = $props()
   const flight = $derived(isFlightMode(mode))
-  const cities = $derived([...new Set(airports.values())].sort())
+  let cityFilter = $state('')
+  const fold = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+  const entries = $derived(Object.entries(directory?.cities ?? {}).map(([name, [country, , fields]]) => ({
+    name, text: fold(name + ' ' + directory!.countries[country]), codes: fields.map(airport => fold(airport[0]))
+  })))
+  const localCities = $derived([...new Set(airports.values())].filter(name => !directory || !Object.hasOwn(directory.cities, name)))
+  const cityCount = $derived(entries.length + localCities.length)
+  const matches = $derived.by(() => {
+    const term = fold(cityFilter.trim())
+    const choices = new Set<string>()
+    if (!term) {
+      for (const name of ['Lisbon', 'Rome', 'Madrid', 'Paris', 'Oslo', 'São Paulo · BR-SP', 'Mexico City · MX-DIF', 'New York · US-NY', 'Toronto · CA-ON', 'Havana · CU-03']) choices.add(name)
+    } else {
+      for (const entry of entries) if (entry.codes.includes(term) || fold(entry.name) === term) choices.add(entry.name)
+    }
+    for (const name of localCities) if (fold(name).includes(term)) choices.add(name)
+    for (const entry of entries) {
+      if (choices.size >= 40) break
+      if (entry.text.includes(term) || entry.codes.some(code => code.startsWith(term))) choices.add(entry.name)
+    }
+    return [...choices]
+  })
+  const cityOptions = $derived([...new Set([source, target, ...matches])])
   let wide = $state(false), preferredView = $state('graph'), pathOnly = $state(false)
   const view = $derived(edges ? preferredView : 'table')
-  $effect(() => { if (!open) { wide = false; preferredView = 'graph' } })
+  $effect(() => { if (!open) { wide = false; preferredView = 'graph'; cityFilter = '' } })
   $effect(() => { pathOnly = Boolean(result?.path) })
   const columns = $derived(result?.columns.map((header, index) => ({ key: String(index), header })) ?? [])
   const rows = $derived(result?.rows.slice(0, 100).map(row => Object.fromEntries(row.map((v, i) => [String(i), typeof v === 'object' ? JSON.stringify(v) : v]))) ?? [])
@@ -23,7 +48,9 @@
     if (edges) {
       const from = edges.columns.indexOf('origin'), to = edges.columns.indexOf('destination')
       const path = result?.path ?? []
-      for (const [i, row] of edges.rows.slice(0, 1000).entries()) {
+      const visible = pathOnly && result?.pathEdges ? result.pathEdges : edges.rows.slice(0, 1000).map((_, i) => i)
+      for (const i of visible) {
+        const row = edges.rows[i]
         const source = String(row[from]), target = String(row[to])
         const step = path.indexOf(source)
         const onPath = result?.pathEdges ? result.pathEdges.includes(i) : step >= 0 && path[step + 1] === target
@@ -55,13 +82,18 @@
       {#if flight}<Button variant="secondary" disabled={busy} onclick={viewQuery}>View query in console</Button>{/if}
       <Button variant="ghost" disabled={busy} onclick={edit}>Edit SQL</Button>
     </div>
-    {#if flight && cities.length}
+    {#if flight && cityCount}
+      <label class="city-search">Find a city or airport
+        <Input size="sm" type="search" bind:value={cityFilter} placeholder="City, country or airport code" />
+        <span>{cityCount.toLocaleString('en-US')} cities</span>
+      </label>
+      {#if cityFilter.trim() && !matches.length}<p role="status">No matching city or airport.</p>{/if}
       <div class="tools-row" role="group" aria-label="Flight itinerary">
         <label>From <select aria-label="Departure city" value={source} disabled={busy} onchange={e => { source = e.currentTarget.value; rerun() }}>
-          {#each cities as city}<option value={city}>{city}</option>{/each}
+          {#each cityOptions as city}<option value={city}>{city}</option>{/each}
         </select></label>
         <label>To <select aria-label="Arrival city" value={target} disabled={busy} onchange={e => { target = e.currentTarget.value; rerun() }}>
-          {#each cities as city}<option value={city}>{city}</option>{/each}
+          {#each cityOptions as city}<option value={city}>{city}</option>{/each}
         </select></label>
         <label>Optimize for <select aria-label="Route criterion" value={mode} disabled={busy} onchange={e => { mode = e.currentTarget.value; rerun() }}>
           <option value="flight-stops">Fewest connections</option><option value="flight-fare">Lowest fare</option>
@@ -87,7 +119,7 @@
         {#if result.path && view === 'graph'}<label><input type="checkbox" bind:checked={pathOnly} style="width:auto"> Route only</label>{/if}
       {/if}</div>
       {#if view === 'graph' && edges}
-        {#if edges.rows.length > 1000}<p>Showing the first 1,000 edges.</p>{/if}
+        {#if edges.rows.length > 1000 && !pathOnly}<p>Showing the first 1,000 edges.</p>{/if}
         {#await import('../vendor/docs-ds/kits/data/dist/src/GraphExplorer.svelte')}
           <p>Loading graph…</p>
         {:then module}

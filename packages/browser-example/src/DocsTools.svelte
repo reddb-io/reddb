@@ -9,6 +9,7 @@
   import DocsDatabase from './DocsDatabase.svelte'
   import DocsExplorer from './DocsExplorer.svelte'
   import { analyzeGraph, type Rows, type Result } from './docs-graph'
+  import { flightDirectory, type Directory } from './flight-directory'
   import * as engine from './docs-engine'
   import { isFlightMode, planFlight } from './docs-flights'
 
@@ -41,6 +42,7 @@
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let title = $state('Query result'), error = $state(''), status = $state('')
   let result = $state<Result>(), edges = $state<Rows>(), tables = $state<string[]>([])
+  let directory = $state.raw<Directory>()
   let airports = $state(new Map<string, string>())
   let editor = $state<HTMLTextAreaElement>()
   let panelVersion = $state(0), composing = $state(false), outcome = $state('all')
@@ -82,7 +84,8 @@
     try {
       if (flight) {
         phase = 'Load airport catalog'
-        airports = await engine.flightAirports()
+        directory = await flightDirectory()
+        airports = await engine.flightAirports(directory, start, end)
         finishPhase()
       }
       phase = 'Wasm query'
@@ -228,4 +231,4 @@
   </div>
 {/if}
 </div>
-<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} bind:mode bind:source bind:target {airports} {browse} {inspect} {viewQuery} edit={() => editEntry()} rerun={execute}/>
+<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} bind:mode bind:source bind:target {airports} {directory} {browse} {inspect} {viewQuery} edit={() => editEntry()} rerun={execute}/>

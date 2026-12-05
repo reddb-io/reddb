@@ -160,7 +160,8 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     const criterion = drawer.getByLabel('Route criterion')
     await run.click()
     await finished(page)
-    assert.deepEqual(await from.locator('option').allTextContents(), ['Lisbon', 'Madrid', 'Oslo', 'Paris', 'Rome'])
+    await drawer.getByText('22,653 cities').waitFor()
+    assert.ok(await from.locator('option').count() <= 40)
     assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€160.00'])
     assert.match(await drawer.locator('.result-summary').innerText(), /0 connections · €160.00/)
 
@@ -189,8 +190,44 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await to.selectOption('Lisbon')
     await finished(page)
     assert.match(await drawer.locator('.result-summary').innerText(), /CIA → MAD → LIS · 1 connection · €110.00/)
+    const search = drawer.getByRole('searchbox', { name: /Find a city or airport/ })
+    await search.fill('qqxxxyyzz')
+    await drawer.getByText('No matching city or airport.').waitFor()
+    await search.fill('sao paulo')
+    const saoPaulo = 'São Paulo · BR-SP'
+    await from.selectOption(saoPaulo)
+    await finished(page)
+    await search.fill('MAD')
+    await to.selectOption('Madrid')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /GRU → JFK → MAD · 1 connection · €740.00/)
+    await criterion.selectOption('flight-stops')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['GRU', 'MAD', '640', '€810.00'])
+
+    // A small non-capital airport and a Caribbean destination must work by code.
+    await search.fill('USH')
+    await from.selectOption('Ushuaia · AR-V')
+    await finished(page)
+    await search.fill('HAV')
+    await to.selectOption('Havana · CU-03')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /GRU → MEX/)
+    await search.fill('YYZ')
+    await to.selectOption('Toronto · CA-ON')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /JFK/)
+
+    // An imported city remains disconnected when its local legs are deleted.
+    await search.fill('OSL')
     await to.selectOption('Oslo')
-    await drawer.getByText(/No flight route from Rome to Oslo/).waitFor()
+    await finished(page)
+    await page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.query("DELETE FROM flight_routes WHERE destination = 'OSL'")
+    }, url)
+    await criterion.selectOption('flight-fare')
+    await drawer.getByText(/No flight route from Ushuaia · AR-V to Oslo/).waitFor()
     assert.equal(await drawer.locator('[data-table-explorer], [data-graph-explorer]').count(), 0)
 
     // A saved fare edit must drive planning after reload, without reinstalling the sample.
@@ -204,6 +241,33 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await criterion.selectOption('flight-fare')
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€80.00'])
+  } finally { await page.close() }
+})
+
+test('the expanded directory extends an existing flight database while preserving local fares and cities', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'algorithms/#lisbon-to-rome')
+    await page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      // A pre-expansion database with a locally edited fare and a custom airport.
+      for (const sql of [
+        'CREATE TABLE flight_countries (code TEXT PRIMARY KEY, name TEXT NOT NULL)',
+        'CREATE TABLE flight_cities (name TEXT PRIMARY KEY, country_code TEXT NOT NULL, is_capital BOOLEAN NOT NULL)',
+        'CREATE TABLE flight_airports (code TEXT PRIMARY KEY, city TEXT NOT NULL, name TEXT NOT NULL)',
+        'CREATE TABLE flight_routes (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, destination TEXT NOT NULL, minutes INTEGER NOT NULL, fare_cents INTEGER NOT NULL)',
+        "INSERT INTO flight_airports VALUES ('LIS','Lisbon','Lisbon'),('FCO','Rome','Fiumicino'),('ZZZ','My City','Test Airport')",
+        "INSERT INTO flight_routes VALUES (1,'LIS','FCO',180,8800),(100,'ZZZ','LIS',40,2400)"
+      ]) await engine.query(sql)
+    }, url)
+    await page.locator('[data-example=itinerary] [data-run]').click()
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€88.00'])
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    await drawer.getByRole('searchbox', { name: /Find a city or airport/ }).fill('my city')
+    await drawer.getByLabel('Departure city').selectOption('My City')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /ZZZ → LIS → FCO · 1 connection · €112.00/)
   } finally { await page.close() }
 })
 

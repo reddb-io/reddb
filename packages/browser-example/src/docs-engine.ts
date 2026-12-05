@@ -1,6 +1,8 @@
 import { BrowserError, createRuntime, openDatabase, restoreDatabase, type Database, type Runtime } from '@reddb-io/browser'
 import RedDBWorker from '@reddb-io/browser/worker?worker'
 
+import { loadFlightCities, type Directory } from './flight-directory'
+
 const selectionKey = 'reddb-docs-selected-database'
 const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
 let database: Database | undefined
@@ -65,7 +67,7 @@ export async function openSample() {
 
 export const airportQuery = 'SELECT code, city FROM flight_airports ORDER BY code'
 
-export async function flightAirports(): Promise<Map<string, string>> {
+export async function flightAirports(directory: Directory, from: string, to: string): Promise<Map<string, string>> {
   const db = await current()
   const names = new Set((await db.catalog()).rows.map(row => row[0]))
   const tables = ['flight_countries', 'flight_cities', 'flight_airports', 'flight_routes']
@@ -92,6 +94,7 @@ export async function flightAirports(): Promise<Map<string, string>> {
   } else if (!tables.every(table => names.has(table))) {
     throw new Error('This database has an incomplete flight dataset. Choose another documentation database or restore a complete backup.')
   }
+  await loadFlightCities(db, directory, from, to, names.has('flight_loaded_cities'))
   const airports = new Map<string, string>()
   for (const [code, city] of (await db.query(airportQuery)).rows) {
     if (typeof code !== 'string' || typeof city !== 'string') throw new Error('Airport codes and cities must be text.')
