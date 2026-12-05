@@ -23,11 +23,13 @@ let graphMode
 
 function syncPanels() {
   const showMenu = mobile.matches ? mobileMenu : desktopMenu
-  document.body.classList.toggle('menu-closed', !showMenu)
-  for (const button of document.querySelectorAll('[data-menu]')) button.setAttribute('aria-expanded', String(showMenu))
+  if (sidebar) {
+    document.body.classList.toggle('menu-closed', !showMenu)
+    for (const button of document.querySelectorAll('[data-menu]')) button.setAttribute('aria-expanded', String(showMenu))
+    sidebar.inert = !drawer.hidden && overlay.matches
+  }
   for (const button of document.querySelectorAll('[data-console]')) button.setAttribute('aria-expanded', String(!drawer.hidden))
   main.inert = (!drawer.hidden && overlay.matches) || (mobile.matches && showMenu)
-  sidebar.inert = !drawer.hidden && overlay.matches
 }
 
 function showConsole(show, trigger) {
@@ -51,7 +53,7 @@ function toggleMenu() {
 }
 
 for (const b of document.querySelectorAll('[data-menu]')) b.addEventListener('click', toggleMenu)
-sidebar.addEventListener('click', event => {
+sidebar?.addEventListener('click', event => {
   if (mobileMenu && event.target.closest('a[href^="#"]')) toggleMenu()
 })
 for (const b of document.querySelectorAll('[data-console]')) b.addEventListener('click', () => showConsole(drawer.hidden, b))

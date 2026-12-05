@@ -1,0 +1,56 @@
+.landing { --dock: 0rem; }
+.landing .workspace { margin-left: 0; grid-template-columns: minmax(0, 1fr) auto; }
+.landing main { grid-column: 1; container-type: inline-size; }
+.landing #console { grid-column: 2; }
+.landing-inner { max-width: 84rem; padding: 0 clamp(1.25rem, 5cqi, 5rem) 4rem; margin-inline: auto; }
+.landing-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(2rem, 5cqi, 5rem);
+  padding-block: clamp(2.5rem, 5.5cqi, 5rem);
+}
+.landing-hero h1 { margin: 0; font-size: clamp(2.65rem, 5.6cqi, 5.35rem); line-height: .99; }
+.landing-hero h1 span { display: block; }
+.landing-hero p { max-width: 40ch; margin: 1.35rem 0 1.65rem; color: var(--muted); font-size: 1.13rem; }
+.start-guide { display: inline-flex; align-items: center; gap: 1.5rem; padding: .72rem 1.15rem; border-radius: .4rem; background: var(--ink); color: white; font-weight: 600; text-decoration: none; }
+.start-guide:hover { background: var(--accent); color: white; }
+.query-stage {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 1.25rem;
+  padding: 2rem clamp(1rem, 3cqi, 2.75rem);
+  border-radius: .9rem;
+  background-color: var(--reddb-color-red-50);
+  background-image: radial-gradient(color-mix(in srgb, var(--accent) 24%, transparent) .8px, transparent .8px);
+  background-size: 12px 12px;
+}
+.stage-mark { width: 5.25rem; height: auto; margin: .4rem 0 .7rem; transform: rotate(-12deg) skewY(3deg); filter: drop-shadow(3px 4px 0 var(--reddb-color-red-300)) drop-shadow(2px 3px 0 var(--reddb-color-red-700)); }
+.query-stage .example { width: 100%; min-width: 0; margin: 0; box-shadow: 0 .6rem 1rem -.65rem var(--reddb-color-red-900); }
+.landing-guides { border-top: 1px solid var(--line); padding-top: 2rem; }
+.landing-guides h2 { margin: 0 0 1.1rem; font-size: clamp(1.6rem, 2.5cqi, 2.2rem); }
+.guide-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+.guide-cards a { position: relative; display: grid; align-content: start; padding: 1.35rem; border: 1px solid var(--line); border-radius: .65rem; text-decoration: none; }
+.guide-cards svg { color: var(--accent); }
+.guide-cards a::after { content: '→'; position: absolute; inset: 1rem 1.35rem auto auto; color: var(--muted); }
+.guide-cards strong { margin: 1rem 0 .25rem; font-size: 1.18rem; letter-spacing: -.025em; }
+.guide-cards span { max-width: 34ch; color: var(--muted); font-size: .94rem; }
+.guide-cards a:hover { border-color: var(--accent); background: var(--reddb-color-red-50); }
+@container (max-width: 52rem) {
+  .landing-hero { grid-template-columns: 1fr; gap: 1.7rem; }
+  .query-stage { grid-template-columns: auto minmax(0, 1fr); align-items: center; padding: 1.2rem; }
+  .stage-mark { width: clamp(2.75rem, 11cqi, 5rem); margin: 0; }
+}
+@container (max-width: 40rem) {
+  .guide-cards { grid-template-columns: 1fr; gap: .65rem; }
+  .guide-cards a { grid-template-columns: 1.5rem 1fr; gap: .15rem .8rem; padding: 1rem 2.4rem 1rem 1rem; }
+  .guide-cards svg { grid-row: span 2; margin-top: .2rem; }
+  .guide-cards strong { margin: 0; }
+  .query-stage { grid-template-columns: 1fr; }
+  .stage-mark { display: none; }
+}
+@media (max-width: 48rem) {
+  .landing { --bar: calc(2.25rem + env(safe-area-inset-bottom)); }
+  .landing .devbar { padding-bottom: env(safe-area-inset-bottom); }
+}

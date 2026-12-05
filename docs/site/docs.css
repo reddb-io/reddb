@@ -77,14 +77,11 @@ article > pre { padding: 1rem 1.2rem; margin: 1rem 0; font-size: .84rem; }
 .example > div { background: var(--reddb-color-neutral-800); }
 .example button { background: var(--reddb-color-neutral-0); color: var(--ink); border-radius: .35rem; padding: .35rem .75rem; font-size: .83rem; font-weight: 600; }
 .example button:hover { background: var(--reddb-color-red-100); }
-.directory { padding: 0; list-style: none; }
-.directory, .reference-list { border-top: 1px solid var(--line); }
-.directory a, .reference-list a { position: relative; display: block; border-bottom: 1px solid var(--line); padding: .9rem 2rem .9rem 0; text-decoration: none; }
-.directory a::after, .reference-list a::after { content: '→'; position: absolute; right: .2rem; top: 50%; transform: translateY(-50%); color: var(--accent); }
-.directory strong, .directory span { display: block; }
-.directory span, .companion { color: var(--muted); font-size: .9rem; }
-.reference-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); column-gap: 1.25rem; }
-.archive, footer { font-size: .85rem; }
+.reference-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); column-gap: 1.25rem; border-top: 1px solid var(--line); }
+.reference-list a { position: relative; display: block; border-bottom: 1px solid var(--line); padding: .9rem 2rem .9rem 0; text-decoration: none; }
+.reference-list a::after { content: '→'; position: absolute; right: .2rem; top: 50%; transform: translateY(-50%); color: var(--accent); }
+.companion { color: var(--muted); font-size: .9rem; }
+footer { font-size: .85rem; }
 footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; color: var(--muted); }
 .table-scroll { overflow: auto; }
 table { border-collapse: collapse; font-size: .85rem; text-align: left; }

@@ -7,10 +7,11 @@
   <title>{{title}}</title>
   <link rel="icon" href="{{root}}vendor/design-system/reddb-symbol-color.svg" type="image/svg+xml">
   <link rel="stylesheet" href="{{root}}docs.css">
+  {{pageStyles}}
   {{legacy}}
   <script type="module" src="{{root}}workspace.js"></script>
 </head>
-<body data-root="{{root}}">
+<body class="{{pageClass}}" data-root="{{root}}">
   <a class="skip" href="#content">Skip to content</a>
   <header class="topbar">
     <a class="brand" href="{{root}}" aria-label="RedDB documentation home"><img src="{{root}}vendor/design-system/reddb-horizontal-color.svg" alt="RedDB" width="98"><span>Docs</span></a>
@@ -18,19 +19,8 @@
       <button class="console-toggle" data-console aria-controls="console" aria-expanded="false"><span aria-hidden="true">›_</span> Console</button>
     </div>
   </header>
-  <nav class="rail" aria-label="Documentation sections">{{rail}}</nav>
   <div class="workspace">
-    <nav class="sidebar" id="sidebar" aria-label="Documentation menu">
-      <div class="panel-head"><strong>Contents</strong><button data-menu aria-controls="sidebar" aria-label="Hide contents">×</button></div>
-      {{nav}}
-    </nav>
-    <main id="content" tabindex="-1">
-      <div class="reading">
-        <div class="breadcrumb"><button data-menu aria-expanded="true" aria-controls="sidebar" aria-label="Toggle contents">{{menuIcon}}</button><span>Docs</span><span aria-hidden="true">/</span>{{section}}</div>
-        <article>{{article}}</article>
-        <footer><a href="{{root}}llms.txt">Documentation for agents ↗</a><a href="{{root}}browser/">Full browser playground ↗</a><a class="mobile-repo" href="https://github.com/reddb-io/reddb">GitHub ↗</a></footer>
-      </div>
-    </main>
+    {{content}}
     <aside id="console" aria-labelledby="console-title" hidden>
       <div class="panel-head"><h2 id="console-title">Query console</h2><button data-console aria-label="Close console" aria-controls="console">×</button></div>
       <div class="console-body">

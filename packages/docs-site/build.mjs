@@ -9,6 +9,7 @@ const docs = resolve(repo, 'docs')
 const output = resolve(process.argv[2] ?? resolve(repo, 'dist/docs'))
 const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy/'
 const layout = await readFile(resolve(docs, 'layout.html'), 'utf8')
+const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
 const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
   { path: 'getting-started', file: 'getting-started', title: 'Run your first query', summary: 'Run SQL in your browser and with the RedDB CLI.' },
@@ -50,7 +51,7 @@ for (const page of pages) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
-      .replace('{{archiveTree}}', archive.replace('/blob/', '/tree/'))
+      .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.path === path).icon))
   } else {
     const headings = []
     const slugs = new Set()
@@ -85,8 +86,12 @@ for (const page of pages) {
     if (headings.length) nav = '<div class="nav-group"><h3>On this page</h3>' + headings.join('') + '</div>' + nav
   }
   const rail = sections.map(s => `<a href="${href(s.path)}"${s.path === section.path ? ' class="selected"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
-  const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary), article, section: section.label, rail, nav,
-    menuIcon: icon('M3 4h18v16H3z M9 4v16'), legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
+  const readerParts = { root, article, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
+    content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
+    pageClass: page.path ? 'reader' : 'landing',
+    pageStyles: page.path ? '' : '<link rel="stylesheet" href="./landing.css">',
+    legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
   const dest = resolve(output, page.path, 'index.html')
   await mkdir(dirname(dest), { recursive: true })
   await writeFile(dest, layout.replace(/{{(\w+)}}/g, (_, key) => values[key]))

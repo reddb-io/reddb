@@ -51,6 +51,8 @@ test('published reference pages execute their own examples, including stored and
   page.on('pageerror', e => failures.push(e.message))
   for (const path of paths) {
     await page.goto(url + path)
+    assert.equal(await page.locator('.rail').count(), path ? 1 : 0, path)
+    assert.equal(await page.locator('#sidebar').count(), path ? 1 : 0, path)
     for (const button of await page.locator('[data-run]').all()) {
       await button.click()
       await finished(page)
@@ -64,6 +66,23 @@ test('published reference pages execute their own examples, including stored and
     }
   }
   assert.deepEqual(failures, [])
+  await page.close()
+})
+
+test('landing links enter the reader without requiring JavaScript', async () => {
+  const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
+  await page.goto(url)
+  const links = page.locator('main a')
+  const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
+  assert.deepEqual([...new Set(paths)], ['./getting-started/', './types/', './algorithms/'])
+  for (let i = 0; i < paths.length; i++) {
+    await links.nth(i).click()
+    assert.equal(page.url(), new URL(paths[i], url).href)
+    assert.ok(await page.locator('.rail').isVisible())
+    assert.equal(await page.locator('#sidebar').count(), 1)
+    await page.getByRole('link', { name: 'RedDB documentation home' }).click()
+    assert.equal(await page.locator('.rail, #sidebar, [data-menu]').count(), 0)
+  }
   await page.close()
 })
 
@@ -112,6 +131,12 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
   await page.goto(url)
   const rail = page.getByRole('navigation', { name: 'Documentation sections' })
+  assert.equal(await rail.count(), 0)
+  assert.equal(await page.locator('#sidebar, [data-menu]').count(), 0)
+  await page.getByRole('button', { name: 'Run example' }).click()
+  await finished(page)
+  await page.getByRole('button', { name: 'Close console' }).click()
+  await page.getByRole('link', { name: 'Get started', exact: false }).click()
   assert.equal(await page.locator('#sidebar').isVisible(), false)
   const { y, height } = await rail.boundingBox()
   assert.equal(Math.round(y + height), 780)
