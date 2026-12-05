@@ -63,9 +63,9 @@ pub(super) fn select_expressions(
     let mut pending = Vec::new();
     for item in &query.select_items {
         if let SelectItem::Expr { expr, .. } = item {
-            if let Expr::WindowFunctionCall { args, window, .. } = expr {
+            if let Expr::WindowFunctionCall { name, args, window, .. } = expr {
                 if owner {
-                    pending.extend(args);
+                    push_function_inputs(&mut pending, name, args);
                     pending.extend(&window.partition_by);
                     pending.extend(window.order_by.iter().map(|order| &order.expr));
                     continue;
@@ -138,13 +138,7 @@ pub(super) fn select_expressions(
                             None => (args.as_slice(), None),
                         };
                     pending.extend(filter);
-                    for arg in inputs {
-                        if !matches!(arg, Expr::Column { field: FieldRef::TableColumn { table, column }, .. }
-                            if name.eq_ignore_ascii_case("COUNT") && table.is_empty() && column == "*")
-                        {
-                            pending.push(arg);
-                        }
-                    }
+                    push_function_inputs(&mut pending, name, inputs);
                     continue;
                 }
                 if !matches!(
@@ -188,6 +182,17 @@ pub(super) fn select_expressions(
         }
     }
     Ok(())
+}
+
+fn push_function_inputs<'a>(pending: &mut Vec<&'a Expr>, name: &str, inputs: &'a [Expr]) {
+    // COUNT(*) counts rows. It has no input column to look up in the catalog.
+    if name.eq_ignore_ascii_case("COUNT") && matches!(
+        inputs, [Expr::Column { field: FieldRef::TableColumn { table, column }, .. }]
+            if table.is_empty() && column == "*"
+    ) {
+        return;
+    }
+    pending.extend(inputs);
 }
 
 fn field(

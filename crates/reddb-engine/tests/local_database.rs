@@ -42,6 +42,14 @@ fn owner_queries_share_aggregate_window_and_distinct_semantics() {
     let one = Value::Integer(1);
     let two = Value::Integer(2);
     assert_eq!(
+        rows(&mut db, "SELECT COUNT(*) OVER (PARTITION BY team) AS n, COUNT(amount) OVER (PARTITION BY team) AS present FROM sales ORDER BY id"),
+        [
+            vec![two.clone(), two.clone()],
+            vec![two.clone(), two.clone()],
+            vec![one.clone(), Value::Integer(0)],
+        ]
+    );
+    assert_eq!(
         rows(
             &mut db,
             "SELECT COUNT(*), COUNT(amount), SUM(amount), SUM(DISTINCT amount) FROM sales"
