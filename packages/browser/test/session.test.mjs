@@ -379,3 +379,28 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
     assert.deepEqual(result.recovered.rows, [[1]])
   } finally { await browser.close() }
 })
+
+for (const name of selected) test(`${name}: native JS driver helpers and lossless parameters in each embedded mode`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { connect } = await import(prefix + 'index.js')
+      const rows = []
+      for (const uri of ['memory://', 'tmp://', 'file:///nested/sdk.rdb']) {
+        const db = await connect(uri)
+        try {
+          await db.query('CREATE TABLE items (id INTEGER, name TEXT)')
+          await db.bulkInsert('items', [{ id: 1, name: 'one' }, { id: 2, name: 'two' }])
+          const count = await db.query('SELECT COUNT(*) AS n FROM items')
+          const exact = await db.query('SELECT $1 AS n', 9007199254740993n)
+          rows.push([count.rows[0].n, exact.rows[0].n])
+        } finally { await db.close() }
+      }
+      return rows
+    }, prefix)
+    assert.deepEqual(result, Array.from({ length: 3 }, () => [2, 9007199254740993n]))
+  } finally { await browser.close() }
+})
+

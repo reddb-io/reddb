@@ -94,7 +94,11 @@ async function open(name, kind = 'artifact', create = false, backup, filePath = 
           flush: () => synchronous(access.flush()),
         }
         if (kind === 'embedded') {
-          embedded = await openEmbeddedRuntime(access, created)
+          embedded = await openEmbeddedRuntime({
+            getSize: fileIo.getSize, truncate: fileIo.truncate, flush: fileIo.flush,
+            read: (buffer, { at }) => fileIo.readAt(buffer, at),
+            write: (buffer, { at }) => fileIo.writeAt(buffer, at),
+          }, created)
         } else if (sqlDatabase) database = created && !restoring
           ? wasm.BrowserDatabase.create(fileIo, name, Date.now())
           : wasm.BrowserDatabase.open(fileIo, name)

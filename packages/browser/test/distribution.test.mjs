@@ -34,18 +34,24 @@ before(async () => {
   const source = process.env.REDDB_BROWSER_PACKAGE
   const packed = JSON.parse(execFileSync('npm', ['pack', ...(source ? [source] : []), '--json', '--pack-destination', temporary], { cwd: packageRoot, encoding: 'utf8' }))[0]
   const included = packed.files.map(({ path }) => path)
-  for (const file of ['src/index.js', 'src/index.d.ts', 'src/protocol.js', 'src/worker.js', 'src/wasm/reddb_wasm.js', 'src/wasm/reddb_wasm_bg.wasm', 'LICENSE']) assert.ok(included.includes(file), `package is missing ${file}`)
+  for (const file of ['src/index.js', 'src/index.d.ts', 'src/protocol.js', 'src/worker.js', 'src/wasm/reddb_wasm.js', 'src/wasm/reddb_wasm_bg.wasm', 'src/wasm/reddb_ffi.wasm', 'src/wasm/embedded-driver.js', 'src/wasm/embedded-host.js', 'LICENSE']) assert.ok(included.includes(file), `package is missing ${file}`)
   assert.ok(!included.some((path) => path.startsWith('test/') || path.includes('conformance')), 'test-only engine artifacts must not ship')
   await writeFile(resolve(temporary, 'package.json'), JSON.stringify({ name: 'browser-consumer', private: true, type: 'module' }))
   execFileSync('npm', ['install', '--ignore-scripts', '--package-lock=false', '--no-audit', '--no-fund', resolve(temporary, packed.filename)], { cwd: temporary, stdio: 'pipe' })
   await writeFile(resolve(temporary, 'index.html'), '<!doctype html><meta charset="utf-8"><title>RedDB package consumer</title><script type="module" src="/main.ts"></script>')
   await writeFile(resolve(temporary, 'worker.d.ts'), "declare module '*?worker' { const Constructor: { new(): Worker }; export default Constructor }")
   await writeFile(resolve(temporary, 'main.ts'), `
-import { createRuntime, createInteropRuntime, createDatabaseSession, openArtifact, openDatabase, restoreDatabase, type QueryParameter } from '@reddb-io/browser'
+import { connect, createRuntime, createInteropRuntime, createDatabaseSession, openArtifact, openDatabase, restoreDatabase, type QueryParameter } from '@reddb-io/browser'
 import RedDBWorker from '@reddb-io/browser/worker?worker'
 const parameterText = ${JSON.stringify(parameterText)}
 declare global { interface Window { result: Promise<unknown> } }
 window.result = (async () => {
+  const embedded = await connect('file:///packed/embedded.rdb', { worker: new RedDBWorker() })
+  try {
+    await embedded.query('CREATE TABLE IF NOT EXISTS demo (id INTEGER)')
+    const result = await embedded.query('SELECT COUNT(*) AS n FROM demo a JOIN demo b ON a.id = b.id')
+    if (result.rows[0].n !== 0) throw new Error('Incorrect native embedded JOIN result')
+  } finally { await embedded.close() }
   const runtime = await createRuntime({ worker: new RedDBWorker() })
   try {
     const info = await runtime.info()
