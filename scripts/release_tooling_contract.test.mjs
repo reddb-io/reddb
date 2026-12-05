@@ -228,7 +228,7 @@ test("verify-release-assets gates every npm publish on the binary contract (#418
     "publish-js-client",
     "publish-bun-client",
   ]) {
-    const re = new RegExp(`${job}:[\\s\\S]*?needs: \\[plan, publish-github, verify-release-assets(, publish-npm-platforms)?\\]`);
+    const re = new RegExp(`${job}:[\\s\\S]*?needs: \\[plan, publish-github, verify-release-assets(, publish-(npm-platforms|js-client))?\\]`);
     assert.match(workflow, re, `${job} must depend on verify-release-assets`);
   }
 
