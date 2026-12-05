@@ -15,6 +15,8 @@
 //! caught and reported as `INTERNAL_ERROR` so a buggy query cannot
 //! kill the daemon.
 
+mod cache;
+
 use std::io::{BufRead, BufReader, Stdin, Write};
 use std::panic::AssertUnwindSafe;
 
@@ -87,10 +89,27 @@ const fn stdio_method(
     }
 }
 
+const fn cache_method(method: &'static str) -> StdioMethodCatalogEntry {
+    stdio_method(
+        method,
+        method,
+        StdioRemoteDisposition::Unsupported {
+            error_code: "UNSUPPORTED_TRANSPORT",
+        },
+    )
+}
+
 /// The complete non-auth stdio surface. Keeping the local command binding and
 /// remote disposition in one table makes a silent local-only method impossible:
 /// dispatch rejects any non-auth method absent from this catalog.
-const STDIO_METHOD_CATALOG: [StdioMethodCatalogEntry; 16] = [
+const STDIO_METHOD_CATALOG: &[StdioMethodCatalogEntry] = &[
+    cache_method("cache.get"),
+    cache_method("cache.put"),
+    cache_method("cache.exists"),
+    cache_method("cache.invalidate"),
+    cache_method("cache.invalidate_prefix"),
+    cache_method("cache.invalidate_tags"),
+    cache_method("cache.flush_namespace"),
     stdio_method(
         "tx.begin",
         "query.execute",
@@ -178,7 +197,7 @@ const STDIO_METHOD_CATALOG: [StdioMethodCatalogEntry; 16] = [
 ];
 
 pub(crate) fn stdio_method_catalog() -> &'static [StdioMethodCatalogEntry] {
-    &STDIO_METHOD_CATALOG
+    STDIO_METHOD_CATALOG
 }
 
 /// Stable error codes. Drivers map these to idiomatic exceptions.
@@ -637,6 +656,9 @@ fn dispatch_method(
     params: &Value,
 ) -> Result<Value, (&'static str, String)> {
     match method {
+        method if method.starts_with("cache.") => {
+            cache::dispatch(runtime.result_blob_cache(), method, params)
+        }
         "tx.begin" => {
             let tx_id = session.open_tx()?;
             Ok(Value::Object(
@@ -1827,6 +1849,63 @@ mod tests {
             Value::String(s) => format!("'{}'", s.replace('\'', "''")),
             _ => panic!("unsupported scalar param: {value:?}"),
         }
+    }
+
+    #[test]
+    fn embedded_cache_uses_native_namespaces_and_policy() {
+        let rt = make_runtime();
+        let call = |method: &str, params: Value| {
+            let line =
+                crate::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            json::from_str::<Value>(&handle(&rt, &line.to_string_compact())).expect("RPC JSON")
+        };
+        let key = || crate::json!({ "namespace": "fare", "key": "GIG-LHR" });
+        let put = || crate::json!({ "namespace": "fare", "key": "GIG-LHR", "value": "AP8=", "tags": vec!["route"], "policy": crate::json!({"ttl_ms":30000}) });
+        assert_eq!(
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.get", key())["result"]["value"].as_str(),
+            Some("AP8=")
+        );
+        assert_eq!(
+            call("cache.exists", key())["result"]["status"].as_str(),
+            Some("present")
+        );
+        assert!(rt.result_blob_cache().get("fare", "GIG-LHR").is_none());
+        let invalid = crate::json!({ "namespace":"fare", "key":"GIG-LHR", "value":"", "ttl_ms": 100, "policy":crate::json!({"ttl_ms":200}) });
+        assert_eq!(
+            call("cache.put", invalid)["error"]["code"].as_str(),
+            Some("INVALID_PARAMS")
+        );
+        let tags = crate::json!({ "namespace":"fare", "tags":vec!["route"] });
+        assert_eq!(
+            call("cache.invalidate_tags", tags)["result"]["removed"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(call("cache.get", key())["result"]["value"], Value::Null);
+        assert_eq!(
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        let prefix = crate::json!({ "namespace":"fare", "prefix":"GIG" });
+        assert_eq!(
+            call("cache.invalidate_prefix", prefix)["result"]["removed"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.flush_namespace", key())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.exists", key())["result"]["status"].as_str(),
+            Some("absent")
+        );
     }
 
     #[test]

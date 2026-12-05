@@ -226,11 +226,8 @@ export interface CacheInvalidateResult {
 }
 
 /**
- * Cache client. Requires an HTTP or gRPC / RedWire transport — the
- * underlying `cache.*` RPC methods are not served by the embedded
- * (stdio JSON-RPC) handler. Calls on an unsupported transport throw
- * `RedDBError` with code `UNSUPPORTED_TRANSPORT` before issuing any
- * RPC.
+ * Access the native Blob Cache over an embedded session or the HTTP transport.
+ * Namespaces used by a local database owner are separate from HTTP namespaces.
  */
 export class CacheClient {
   scope(namespace: string): ScopedCacheClient

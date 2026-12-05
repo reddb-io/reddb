@@ -50,9 +50,11 @@ function descriptorLocks(host) {
 }
 
 // One instance per worker. Only the private preopened directory is visible to Rust.
-export async function openEmbeddedRuntime(binaryUrl, access, created = false, temp = false) {
+export async function openEmbeddedRuntime(binaryUrl, access, created = false, temp = false, memoryBudgetBytes) {
   const root = preopen(access, created)
-  const host = new WASI(['reddb'], ['TMPDIR=/tmp'], [
+  const env = ['TMPDIR=/tmp']
+  if (memoryBudgetBytes !== undefined) env.push('REDDB_MEMORY_BUDGET=' + memoryBudgetBytes)
+  const host = new WASI(['reddb'], env, [
     new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.info),
     ConsoleStdout.lineBuffered(console.error), root,
   ], { debug: false })

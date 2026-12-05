@@ -142,6 +142,7 @@ export function openEmbedded(options?: {
   worker?: Worker
   /** Statements to execute only on creation, before returning the new database. */
   initialSql?: readonly string[]
+  memoryBudgetBytes?: number
 }): Promise<{
   invoke(method: string, params?: Record<string, unknown>): Promise<unknown>
   query(sql: string, params?: readonly unknown[]): Promise<{
@@ -151,4 +152,4 @@ export function openEmbedded(options?: {
 }>
 
 /** Open the native JavaScript SDK in a Worker using memory://, tmp:// or a file:// OPFS path. */
-export function connect(uri: string, options?: { worker?: Worker }): Promise<import('./wasm/embedded-driver.js').RedDB>
+export function connect(uri: string, options?: { worker?: Worker; memoryBudgetBytes?: number }): Promise<import('./wasm/embedded-driver.js').RedDB>

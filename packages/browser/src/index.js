@@ -3,6 +3,10 @@ import { BrowserError, RUNTIME_ABI_VERSION, VALUE_ENCODING, MAX_QUERY_PARAMETERS
 export { BrowserError } from './protocol.js'
 
 function createClient(suppliedWorker, embeddedOptions) {
+  const budget = embeddedOptions?.memoryBudgetBytes
+  if (budget !== undefined && (!Number.isSafeInteger(budget) || budget <= 0)) {
+    throw new BrowserError('INVALID_ARGUMENT', 'memoryBudgetBytes must be a positive safe integer')
+  }
   if (!globalThis.Worker) throw new BrowserError('RUNTIME_UNSUPPORTED', 'RedDB requires module Workers and WebAssembly')
   if (suppliedWorker !== undefined && !(suppliedWorker instanceof Worker)) {
     throw new BrowserError('INVALID_ARGUMENT', 'worker must be a dedicated Worker instance')
@@ -188,12 +192,12 @@ export async function openDatabase(options) {
 }
 
 /** Open the same embedded RPC session as native drivers, in memory or a named OPFS file. */
-export async function openEmbedded({ name, create = false, worker, initialSql = [] } = {}) {
+export async function openEmbedded({ name, create = false, worker, initialSql = [], memoryBudgetBytes } = {}) {
   if (name !== undefined) validateFileOptions(name, create)
   if (!Array.isArray(initialSql) || initialSql.some(sql => typeof sql !== 'string')) {
     throw new BrowserError('INVALID_ARGUMENT', 'Expected an array of initial SQL statements')
   }
-  const client = createClient(worker, { name, create, initialSql })
+  const client = createClient(worker, { name, create, initialSql, memoryBudgetBytes })
   await client.ready
   const invoke = (method, params = {}) => client.call('invoke', { method, params })
   return {
@@ -204,7 +208,7 @@ export async function openEmbedded({ name, create = false, worker, initialSql = 
 }
 
 /** Native JavaScript SDK helpers over the embedded WebAssembly transport. */
-export async function connect(uri, { worker, auth } = {}) {
+export async function connect(uri, { worker, auth, memoryBudgetBytes } = {}) {
   const moduleUrl = new URL('./wasm/embedded-driver.js', import.meta.url)
   const { RedDB, RedDBError, parseUri } = await import(/* @vite-ignore */ moduleUrl.href)
   const parsed = parseUri(uri)
@@ -215,7 +219,7 @@ export async function connect(uri, { worker, auth } = {}) {
   const temp = parsed.path === 'tmp://'
   const path = temp ? undefined : parsed.path
   if (path !== undefined) requireStorage()
-  const client = createClient(worker, { path, temp, create: true })
+  const client = createClient(worker, { path, temp, create: true, memoryBudgetBytes })
   await client.ready
   return new RedDB({
     async call(method, params) {

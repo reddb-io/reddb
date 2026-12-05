@@ -27,6 +27,24 @@ columns and positional rows. The existing `openDatabase` API provides local
 Vault and scoped inspection. Native TCP listeners and remote gRPC connections
 require a host outside the browser.
 
+For larger files, pass `{ memoryBudgetBytes }` to `connect` or `openEmbedded` to
+set the native memory budget for the Worker.
+
+For a persisted time series use `connect('file:///fares.rdb')`. Bind timestamps
+as `bigint`. An integer millisecond timestamp converts exactly with
+`BigInt(timestampMs) * 1_000_000n`. The database accepts metric, value, tags
+and timestamp as parameters to `INSERT INTO fare_ticks (metric, value, tags,
+timestamp) VALUES ($1,$2,$3,$4)`. Use `WHERE metric = $1 AND timestamp >= $2
+AND timestamp <= $3 ORDER BY timestamp DESC` for a closed interval.
+
+`db.cache('fares')` uses the native Blob Cache. `get('GIG-LHR')` returns bytes
+on a hit and `null` on a miss. Store the response for 30 seconds with
+`put('GIG-LHR', bytes, { ttl_ms: 30_000 })`. Invalidate the key after editing a
+fare. Expiry uses the Worker's wall clock. The engine's
+`cache.blob.l2_bytes_max` setting controls durable cache storage. To exercise
+L1 alone, set it to zero with `SET CONFIG cache.blob.l2_bytes_max = 0` and
+reopen the database.
+
 To build from source, install the pinned Rust toolchain, the
 `wasm32-unknown-unknown` target and wasm-bindgen 0.2.120. Run
 `pnpm --filter @reddb-io/browser build`. The build adds the WASI target and

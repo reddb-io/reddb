@@ -158,7 +158,10 @@ fn stdio_methods(dispatcher: &str) -> Vec<&'static str> {
 
 /// stdio JSON-RPC methods served by the embedded (`memory://`, `file://`) backend.
 pub(crate) fn stdio_local_methods() -> Vec<&'static str> {
-    stdio_methods("fn dispatch_method(")
+    let mut methods = stdio_methods("fn dispatch_method(");
+    let cache = after(include_str!("../rpc_stdio/cache.rs"), "Ok(match method {");
+    methods.extend(match_arm_literals(cache, "        "));
+    methods
 }
 
 /// stdio JSON-RPC methods with a remote (`grpc://` proxy) disposition.

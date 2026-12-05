@@ -10,7 +10,7 @@ import { chromium, firefox } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const prefix = '/packages/browser/src/'
-const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm', 'wasm/embedded-host.js', 'wasm/reddb_ffi.wasm'].map(name => prefix + name)]
+const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm', 'wasm/embedded-host.js', 'wasm/embedded-driver.js', 'wasm/reddb_ffi.wasm'].map(name => prefix + name)]
 const browsers = { chromium, firefox }
 const selected = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => browsers[name])
 let server, origin, temporary, requests = 0
@@ -462,4 +462,83 @@ for (const name of selected) test(`${name}: embedded initialization runs only wh
     }, prefix)
     assert.deepEqual(result, { rejected: true, missing: 'DATABASE_NOT_FOUND', initial: [[1], [2]], reopened: [] })
   } finally { await browser.close() }
+})
+
+for (const name of selected) test(`${name}: edited fares reopen offline and the native L1 expires during inactivity`, { timeout: 120_000 }, async () => {
+  const profile = await mkdtemp(resolve(temporary, 'fare-series-'))
+  const port = server.address().port
+  let context
+  try {
+    context = await browsers[name].launchPersistentContext(profile, { headless: true })
+    let page = await context.newPage()
+    await page.goto(origin)
+    await page.evaluate(async prefix => {
+      const { connect, openDatabase } = await import(prefix + 'index.js')
+      const legacy = await openDatabase({ name: 'fare-lab', create: true })
+      try {
+        await legacy.query('CREATE TABLE flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT NOT NULL, fare_cents INTEGER NOT NULL)')
+        await legacy.query("INSERT INTO flight_fare_quotes (quoted_at_ms, route, fare_cents) VALUES (1780790400000,'GIG-LHR',112800)")
+        await legacy.query('UPDATE flight_fare_quotes SET fare_cents = 90000 WHERE quoted_at_ms = 1780790400000')
+      } finally { await legacy.close() }
+      const db = await connect('file:///fare-lab.rdb')
+      try {
+        await db.query('SET CONFIG cache.blob.l2_bytes_max = 0')
+        const [quote] = (await db.query('SELECT fare_cents,quoted_at_ms FROM flight_fare_quotes WHERE quoted_at_ms = 1780790400000')).rows
+        const time = BigInt(quote.quoted_at_ms) * 1_000_000n
+        await db.query('CREATE TIMESERIES fare_ticks')
+        for (const [route, price, timestamp] of [['GIG-LHR', 400, time - 1n], ['GIG-LHR', quote.fare_cents, time], ['LHR-GIG', 999, time]]) {
+          await db.query('INSERT INTO fare_ticks (metric, value, tags, timestamp) VALUES ($1,$2,$3,$4)', route, price, { source: 'edited' }, timestamp)
+        }
+      } finally { await db.close() }
+      await navigator.serviceWorker.register('/offline.js')
+      await navigator.serviceWorker.ready
+    }, prefix)
+    await page.waitForFunction(() => navigator.serviceWorker.controller)
+    await context.close()
+    await new Promise(resolve => server.close(resolve))
+    context = await browsers[name].launchPersistentContext(profile, { headless: true, offline: true })
+    page = await context.newPage()
+    const before = requests
+    await page.goto(origin)
+    const sourceReads = []
+    page.on('console', message => {
+      if (message.text().startsWith('GET GIG-LHR ')) sourceReads.push(message.text())
+    })
+    await page.evaluate(async prefix => {
+      const { connect } = await import(prefix + 'index.js')
+      window.fares = await connect('file:///fare-lab.rdb')
+      const cache = fares.cache('fares')
+      window.getFare = async () => {
+        const hit = await cache.get('GIG-LHR')
+        console.info('GET GIG-LHR ' + (hit ? 'HIT' : 'MISS'))
+        if (hit) return JSON.parse(new TextDecoder().decode(hit))
+        const time = 1780790400000000000n
+        const { rows } = await fares.query('SELECT * FROM fare_ticks WHERE metric = $1 AND timestamp >= $2 AND timestamp <= $3 ORDER BY timestamp DESC', 'GIG-LHR', time, time)
+        const result = rows.map(p => [p.metric, p.value, p.timestamp.toString(), p.tags.source])
+        await cache.put('GIG-LHR', JSON.stringify(result), { ttl_ms: 30_000 })
+        return result
+      }
+    }, prefix)
+    const expected = [['GIG-LHR', 90000, '1780790400000000000', 'edited']]
+    assert.deepEqual(await page.evaluate(() => getFare()), expected)
+    assert.deepEqual(await page.evaluate(() => getFare()), expected)
+    const cdp = name === 'chromium' ? await context.newCDPSession(page) : null
+    if (cdp) await cdp.send('Page.setWebLifecycleState', { state: 'frozen' })
+    await new Promise(resolve => setTimeout(resolve, 30_100))
+    if (cdp) await cdp.send('Page.setWebLifecycleState', { state: 'active' })
+    assert.deepEqual(await page.evaluate(() => getFare()), expected)
+    assert.deepEqual(sourceReads, ['GET GIG-LHR MISS', 'GET GIG-LHR HIT', 'GET GIG-LHR MISS'])
+    const afterInvalidation = await page.evaluate(async () => {
+      const cache = fares.cache('fares')
+      await cache.invalidate('GIG-LHR')
+      const value = await cache.get('GIG-LHR')
+      await fares.close()
+      return value
+    })
+    assert.equal(afterInvalidation, null)
+    assert.equal(requests, before)
+  } finally {
+    await context?.close()
+    if (!server.listening) { server.listen(port, '127.0.0.1'); await once(server, 'listening') }
+  }
 })

@@ -38,10 +38,10 @@ function synchronous(value) {
   return value
 }
 
-async function openEmbeddedRuntime(access, created, temp, initialSql = []) {
+async function openEmbeddedRuntime(access, created, { temp, initialSql = [], memoryBudgetBytes } = {}) {
   const host = new URL('./wasm/embedded-host.js', import.meta.url)
   const { openEmbeddedRuntime } = await import(/* @vite-ignore */ host.href)
-  const runtime = await openEmbeddedRuntime(new URL('./wasm/reddb_ffi.wasm', import.meta.url), access, created, temp)
+  const runtime = await openEmbeddedRuntime(new URL('./wasm/reddb_ffi.wasm', import.meta.url), access, created, temp, memoryBudgetBytes)
   try {
     for (const sql of initialSql) runtime.invoke('query', { sql })
     return runtime
@@ -51,7 +51,7 @@ async function openEmbeddedRuntime(access, created, temp, initialSql = []) {
   }
 }
 
-async function open(name, kind = 'artifact', create = false, { backup, filePath = [name + '.rdb'], initialSql } = {}) {
+async function open(name, kind = 'artifact', create = false, { backup, filePath = [name + '.rdb'], initialSql, memoryBudgetBytes } = {}) {
   const sqlDatabase = kind !== 'artifact'
   const restoring = backup !== undefined
   if (kind !== 'embedded') await initialize()
@@ -105,7 +105,7 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
             getSize: fileIo.getSize, truncate: fileIo.truncate, flush: fileIo.flush,
             read: (buffer, { at }) => fileIo.readAt(buffer, at),
             write: (buffer, { at }) => fileIo.writeAt(buffer, at),
-          }, created, false, created ? initialSql : undefined)
+          }, created, { initialSql: created ? initialSql : undefined, memoryBudgetBytes })
         } else if (sqlDatabase) database = created && !restoring
           ? wasm.BrowserDatabase.create(fileIo, name, Date.now())
           : wasm.BrowserDatabase.open(fileIo, name)
@@ -174,15 +174,15 @@ async function execute(method, params) {
   if (method === 'initialize' || method === 'info') return initialize()
   if (method === 'openEmbedded') {
     if (embedded || artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns a database')
-    if (params.name !== undefined) return open(params.name, 'embedded', params.create, { initialSql: params.initialSql })
+    if (params.name !== undefined) return open(params.name, 'embedded', params.create, { initialSql: params.initialSql, memoryBudgetBytes: params.memoryBudgetBytes })
     if (params.path !== undefined) {
       const segments = params.path.replace(/^\/+/, '').split('/')
       if (segments.some(part => !part || part === '.' || part === '..' || part.includes('\\') || part.includes('\0'))) {
         throw error('INVALID_NAME', 'Expected a file path within OPFS')
       }
-      return open(undefined, 'embedded', true, { filePath: segments })
+      return open(undefined, 'embedded', true, { filePath: segments, memoryBudgetBytes: params.memoryBudgetBytes })
     }
-    embedded = await openEmbeddedRuntime(undefined, false, params.temp, params.initialSql)
+    embedded = await openEmbeddedRuntime(undefined, false, params)
     return
   }
   if (method === 'invoke' && embedded) return embedded.invoke(params.method, params.params)

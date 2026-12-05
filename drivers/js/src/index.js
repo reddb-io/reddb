@@ -473,7 +473,7 @@ export class RedDB {
     this.client = client
     this.transport = opts.transport ?? null
     this.helperSpecVersion = HELPER_SPEC_VERSION
-    const cacheClient = new CacheClient(client, this.transport)
+    const cacheClient = new CacheClient(client)
     this.cache = callableClient(cacheClient, (namespace) => cacheClient.scope(namespace))
     const queueClient = new QueueClient(client)
     this.queue = callableClient(queueClient, (queue) => queueClient.scope(queue))
