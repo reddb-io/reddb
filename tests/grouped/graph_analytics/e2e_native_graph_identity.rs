@@ -287,6 +287,20 @@ fn native_graph_uses_transaction_snapshot_for_properties_and_paths() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     set_current_connection_id(74001);
     let rid = fixture(&runtime);
+    let source = node_id(&runtime, "alice");
+    let reverse_path = || {
+        runtime
+            .graph_shortest_path(
+                &rid,
+                &source,
+                RuntimeGraphDirection::Outgoing,
+                RuntimeGraphPathAlgorithm::BidirectionalBfs,
+                None,
+                None,
+            )
+            .expect("return path lookup")
+            .path
+    };
     execute(&runtime, "BEGIN");
     set_current_connection_id(74002);
     execute(&runtime, "BEGIN");
@@ -295,9 +309,21 @@ fn native_graph_uses_transaction_snapshot_for_properties_and_paths() {
         "UPDATE links NODES SET score=2,node_type='UpdatedPerson' WHERE label='bob'",
     );
     assert_native(&runtime, &rid, 2, "UpdatedPerson");
+    execute(
+        &runtime,
+        "INSERT INTO links EDGE (label, from, to) VALUES ('return_step', 'bob', 'alice')",
+    );
+    assert!(
+        reverse_path().is_some(),
+        "transaction sees its inserted edge"
+    );
     execute(&runtime, "COMMIT");
     set_current_connection_id(74001);
     assert_native(&runtime, &rid, 1, "Person");
+    assert!(
+        reverse_path().is_none(),
+        "older snapshot excludes the inserted edge"
+    );
     let projection = RuntimeGraphProjection {
         node_types: Some(vec!["Person".into()]),
         ..Default::default()
@@ -314,6 +340,10 @@ fn native_graph_uses_transaction_snapshot_for_properties_and_paths() {
     assert_eq!(direct.nodes.len(), 2);
     execute(&runtime, "COMMIT");
     assert_native(&runtime, &rid, 2, "UpdatedPerson");
+    assert!(
+        reverse_path().is_some(),
+        "fresh snapshot sees the committed edge"
+    );
 }
 
 #[test]
@@ -417,4 +447,23 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
         .expect("projected route");
     assert_eq!(projected.hop_count, 3);
     assert_eq!(projected.total_weight, 10.0);
+
+    for query in [
+        "CREATE POLICY nodes ON NODES OF links USING (label != 'c')",
+        "CREATE POLICY edges ON EDGES OF links USING (true)",
+        "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
+    ] {
+        execute(&runtime, query);
+    }
+    let without_middle_node = runtime
+        .graph_shortest_path(
+            &a,
+            &d,
+            Outgoing,
+            RuntimeGraphPathAlgorithm::BidirectionalBfs,
+            Some(vec!["step".into()]),
+            None,
+        )
+        .expect("indexed path lookup with a hidden intermediate vertex");
+    assert!(without_middle_node.path.is_none());
 }
