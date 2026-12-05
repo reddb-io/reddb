@@ -1262,11 +1262,12 @@ fn parse_direction(s: &str) -> RedDBResult<RuntimeGraphDirection> {
 fn parse_path_algorithm(s: &str) -> RedDBResult<RuntimeGraphPathAlgorithm> {
     match s.to_lowercase().as_str() {
         "bfs" => Ok(RuntimeGraphPathAlgorithm::Bfs),
+        "bidirectional_bfs" => Ok(RuntimeGraphPathAlgorithm::BidirectionalBfs),
         "dijkstra" => Ok(RuntimeGraphPathAlgorithm::Dijkstra),
         "astar" | "a*" => Ok(RuntimeGraphPathAlgorithm::AStar),
         "bellman_ford" | "bellmanford" => Ok(RuntimeGraphPathAlgorithm::BellmanFord),
         _ => Err(RedDBError::Query(format!(
-            "unknown path algorithm: '{s}', expected bfs|dijkstra|astar|bellman_ford"
+            "unknown path algorithm: '{s}', expected bfs|bidirectional_bfs|dijkstra|astar|bellman_ford"
         ))),
     }
 }

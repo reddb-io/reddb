@@ -5,6 +5,7 @@ use super::*;
 use crate::storage::unified::manager::SegmentManager;
 use crate::storage::unified::segment::GraphEntityKind;
 pub(super) mod memory;
+mod pathfinding;
 use memory::GraphMemory;
 
 struct SearchGraphNodeLocation {
@@ -336,57 +337,63 @@ impl SearchGraphRead<'_> {
         policies: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
     ) -> RedDBResult<&[SearchGraphNeighbor]> {
         if !self.adjacency.contains_key(current) {
-            // Alias copies and manager handles are temporary. Ordered physical
-            // candidates need only the last visible ID for deduplication.
-            let mut candidates_memory = memory.scratch();
             let logical = EntityId::new(current.parse().expect("numeric logical node ID"));
-            let aliases = if let Some(node) = self.node(logical, memory)? {
-                candidates_memory.admit(std::mem::size_of_val(node.aliases.as_slice()))?;
-                node.aliases.clone()
-            } else {
-                Vec::new()
-            };
             let mut last_seen = None;
             let mut selection = SearchGraphSelection::new(max_edges, memory);
-            if !aliases.is_empty() {
-                let mut managers = Vec::new();
-                for (index, collection) in self.collections.iter().enumerate() {
-                    function_budget::charge(1)?;
-                    if let Some(manager) = self.store.get_collection(collection) {
-                        candidates_memory.entry::<(usize, std::sync::Arc<SegmentManager>)>(0)?;
-                        managers.push((index, manager));
-                    }
-                }
-                let mut cursor_memory = memory.scratch();
-                SegmentManager::visit_ordered_graph_index_batches(
-                    &managers,
-                    GraphEntityKind::Edge,
-                    &aliases,
-                    || function_budget::charge(1).is_ok(),
-                    |bytes| cursor_memory.admit(bytes),
-                    |ids| {
-                        self.neighbors_batch(
-                            logical,
-                            ids,
-                            &mut last_seen,
-                            &mut selection,
-                            hydrated,
-                            memory,
-                            policies,
-                        )?;
-                        Ok(true)
-                    },
+            self.visit_incident_edge_candidates(logical, memory, |graph, ids, memory| {
+                graph.neighbors_batch(
+                    logical,
+                    ids,
+                    &mut last_seen,
+                    &mut selection,
+                    hydrated,
+                    memory,
+                    policies,
                 )?;
-                function_budget::charge(0)?;
-            }
+                Ok(true)
+            })?;
             let neighbors = selection.finish(self, hydrated, memory, policies)?;
             memory.entry::<(String, Vec<SearchGraphNeighbor>)>(current.len())?;
             self.adjacency.insert(current.to_string(), neighbors);
-            // Drop temporary owners before their credit scope is refunded.
-            drop(aliases);
         }
         function_budget::charge(0)?;
         Ok(self.adjacency.get(current).expect("adjacency resolved"))
+    }
+
+    fn visit_incident_edge_candidates<'a>(
+        &mut self,
+        logical: EntityId,
+        memory: &mut GraphMemory<'a>,
+        mut consume: impl FnMut(
+            &mut Self,
+            &[(EntityId, usize)],
+            &mut GraphMemory<'a>,
+        ) -> RedDBResult<bool>,
+    ) -> RedDBResult<()> {
+        let mut candidates_memory = memory.scratch();
+        let Some(node) = self.node(logical, memory)? else {
+            return Ok(());
+        };
+        candidates_memory.admit(std::mem::size_of_val(node.aliases.as_slice()))?;
+        let aliases = node.aliases.clone();
+        let mut managers = Vec::new();
+        for (index, collection) in self.collections.iter().enumerate() {
+            function_budget::charge(1)?;
+            if let Some(manager) = self.store.get_collection(collection) {
+                candidates_memory.entry::<(usize, std::sync::Arc<SegmentManager>)>(0)?;
+                managers.push((index, manager));
+            }
+        }
+        let mut cursor_memory = memory.scratch();
+        SegmentManager::visit_ordered_graph_index_batches(
+            &managers,
+            GraphEntityKind::Edge,
+            &aliases,
+            || function_budget::charge(1).is_ok(),
+            |bytes| cursor_memory.admit(bytes),
+            |ids| consume(self, ids, memory),
+        )?;
+        function_budget::charge(0)
     }
 
     fn neighbors_batch<'a>(

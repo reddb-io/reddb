@@ -30,6 +30,7 @@ GRAPH SHORTEST_PATH FROM 'alice' TO 'diana' ALGORITHM dijkstra
 | Algorithm | Uses Weights | Negative Weights | Typical Use |
 |:----------|:-------------|:-----------------|:------------|
 | `bfs` | No | No | Minimum hop count |
+| `bidirectional_bfs` | No | No | Minimum hop count between two known endpoints |
 | `dijkstra` | Yes | No | Weighted shortest path with non-negative costs |
 | `astar` | Yes | No | Heuristic-guided weighted shortest path |
 | `bellman_ford` | Yes | Yes | Weighted shortest path with negative edges |
@@ -37,6 +38,7 @@ GRAPH SHORTEST_PATH FROM 'alice' TO 'diana' ALGORITHM dijkstra
 ### When to Use Each One
 
 - `bfs`: when every edge should count the same and you only care about hop count.
+- `bidirectional_bfs`: searches from both endpoints and returns one minimum-hop path. Use numeric node IDs without a graph projection to read incident edges through the storage index. Labels and graph projections use the materialized graph. Equal-hop routes can differ from `bfs`, and `nodes_visited` counts expansions from both sides.
 - `dijkstra`: when edge weights represent cost, latency, trust distance, or any non-negative metric.
 - `astar`: when you want the `A*` interface and have a domain where heuristics can help. In the current runtime, the generic public path uses a neutral heuristic, so it is correct but may behave similarly to Dijkstra unless a more specific heuristic is introduced.
 - `bellman_ford`: when some edges can be negative and you still want the minimum path. The response includes `negative_cycle_detected`.

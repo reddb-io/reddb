@@ -1,6 +1,6 @@
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::runtime::{RuntimeGraphDirection, RuntimeGraphProjection};
+use reddb::runtime::{RuntimeGraphDirection, RuntimeGraphPathAlgorithm, RuntimeGraphProjection};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -22,8 +22,12 @@ fn fixture(runtime: &RedDBRuntime) -> String {
     VcsUseCases::new(runtime)
         .set_versioned("links", true)
         .expect("versioning");
+    node_id(runtime, "bob")
+}
+
+fn node_id(runtime: &RedDBRuntime, label: &str) -> String {
     let result = runtime
-        .execute_query("GRAPH PROPERTIES 'bob'")
+        .execute_query(&format!("GRAPH PROPERTIES '{label}'"))
         .expect("properties");
     result.result.records[0]
         .get("node_id")
@@ -73,6 +77,25 @@ fn assert_native(runtime: &RedDBRuntime, rid: &str, score: i64, node_type: &str)
         path.result.records[0].get("hop_count"),
         Some(&Value::Integer(1))
     );
+    let source = node_id(runtime, "alice");
+    let indexed_path = runtime
+        .graph_shortest_path(
+            &source,
+            rid,
+            RuntimeGraphDirection::Outgoing,
+            RuntimeGraphPathAlgorithm::BidirectionalBfs,
+            None,
+            None,
+        )
+        .expect("indexed shortest path")
+        .path
+        .expect("visible version");
+    assert_eq!(indexed_path.nodes[1].id, rid);
+    assert_eq!(
+        indexed_path.nodes[1].node_type,
+        node_type.to_ascii_lowercase()
+    );
+    assert_eq!(indexed_path.hop_count, 1);
     let props = runtime
         .execute_query("GRAPH PROPERTIES 'bob'")
         .expect("visible properties");
@@ -176,6 +199,9 @@ fn native_graph_rls_matches_pattern_visibility() {
             .len(),
         1
     );
+    let source = node_id(&runtime, "alice");
+    let query = format!("GRAPH SHORTEST_PATH '{source}' TO '{rid}' ALGORITHM bidirectional_bfs");
+    assert!(runtime.execute_query(&query).is_err(), "denied endpoint");
     execute(&runtime, "DROP POLICY nodes ON links");
     execute(
         &runtime,
@@ -190,6 +216,13 @@ fn native_graph_rls_matches_pattern_visibility() {
     assert_eq!(
         labels(&runtime, "GRAPH NEIGHBORHOOD 'alice' DEPTH 2"),
         ["alice"]
+    );
+    let denied = runtime
+        .execute_query(&query)
+        .expect("denied edge is absent");
+    assert_eq!(
+        denied.result.records[0].get("path_found"),
+        Some(&Value::Boolean(false))
     );
 }
 
@@ -313,4 +346,75 @@ fn native_properties_preserve_id_precedence_and_label_ambiguity() {
         error.to_string().contains("ambiguous graph node reference"),
         "{error}"
     );
+}
+
+#[test]
+fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
+    use RuntimeGraphDirection::{Both, Incoming, Outgoing};
+
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    for label in ["a", "b", "c", "d", "isolated"] {
+        execute(
+            &runtime,
+            &format!("INSERT INTO links NODE (label) VALUES ('{label}')"),
+        );
+    }
+    for (from, to, label, weight) in [
+        ("a", "b", "step", 2),
+        ("b", "c", "step", 3),
+        ("c", "d", "step", 5),
+        ("a", "d", "shortcut", 17),
+    ] {
+        execute(&runtime, &format!(
+            "INSERT INTO links EDGE (label, from, to, weight) VALUES ('{label}', '{from}', '{to}', {weight})"
+        ));
+    }
+
+    let a = node_id(&runtime, "a");
+    let d = node_id(&runtime, "d");
+    let isolated = node_id(&runtime, "isolated");
+    for (source, target, direction, filters, hops) in [
+        (&a, &d, Outgoing, Some(vec!["step".to_string()]), Some(3)),
+        (&d, &a, Incoming, Some(vec!["step".to_string()]), Some(3)),
+        (&d, &a, Both, Some(vec!["step".to_string()]), Some(3)),
+        (&a, &d, Outgoing, None, Some(1)),
+        (&d, &a, Outgoing, None, None),
+        (&a, &isolated, Outgoing, None, None),
+        (&a, &a, Outgoing, None, Some(0)),
+    ] {
+        let path = |algorithm| {
+            runtime
+                .graph_shortest_path(source, target, direction, algorithm, filters.clone(), None)
+                .expect("shortest path lookup")
+                .path
+        };
+        let indexed = path(RuntimeGraphPathAlgorithm::BidirectionalBfs);
+        let baseline = path(RuntimeGraphPathAlgorithm::Bfs);
+        assert_eq!(indexed.as_ref().map(|path| path.hop_count), hops);
+        let edge_values = |path: reddb::RuntimeGraphPath| {
+            path.edges
+                .into_iter()
+                .map(|edge| (edge.source, edge.target, edge.edge_type, edge.weight))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indexed.map(edge_values), baseline.map(edge_values));
+    }
+
+    let projected = runtime
+        .graph_shortest_path(
+            "a",
+            "d",
+            Outgoing,
+            RuntimeGraphPathAlgorithm::BidirectionalBfs,
+            None,
+            Some(RuntimeGraphProjection {
+                edge_labels: Some(vec!["step".into()]),
+                ..Default::default()
+            }),
+        )
+        .expect("label lookup with projection")
+        .path
+        .expect("projected route");
+    assert_eq!(projected.hop_count, 3);
+    assert_eq!(projected.total_weight, 10.0);
 }

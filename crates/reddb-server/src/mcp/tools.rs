@@ -628,13 +628,13 @@ pub fn all_tools() -> Vec<ToolDef> {
             description: "Find the shortest path between two graph nodes.",
             input_schema: schema_with_nested(
                 vec![
-                    ("source", string_field("Source node label")),
-                    ("target", string_field("Target node label")),
+                    ("source", string_field("Source node label or ID")),
+                    ("target", string_field("Target node label or ID")),
                     ("direction", string_field("Edge direction: 'outgoing', 'incoming', or 'both' (default 'outgoing')")),
                     (
                         "algorithm",
                         string_field(
-                            "Path algorithm: 'bfs', 'dijkstra', 'astar', or 'bellman_ford' (default 'bfs')",
+                            "Path algorithm: 'bfs', 'bidirectional_bfs', 'dijkstra', 'astar', or 'bellman_ford' (default 'bfs')",
                         ),
                     ),
                 ],

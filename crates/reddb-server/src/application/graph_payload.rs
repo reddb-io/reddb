@@ -285,6 +285,7 @@ pub(crate) fn parse_graph_traversal_strategy(
 pub(crate) fn parse_graph_path_algorithm(value: Option<&str>) -> Option<RuntimeGraphPathAlgorithm> {
     match value.map(normalize_graph_token).as_deref() {
         Some("bfs") => Some(RuntimeGraphPathAlgorithm::Bfs),
+        Some("bidirectional_bfs") => Some(RuntimeGraphPathAlgorithm::BidirectionalBfs),
         Some("dijkstra") | Some("weighted") => Some(RuntimeGraphPathAlgorithm::Dijkstra),
         Some("astar") | Some("a") => Some(RuntimeGraphPathAlgorithm::AStar),
         Some("bellmanford") | Some("bellman_ford") | Some("negativeweights") => {
@@ -354,6 +355,7 @@ pub(crate) fn graph_traversal_strategy_to_str(
 pub(crate) fn graph_path_algorithm_to_str(value: RuntimeGraphPathAlgorithm) -> &'static str {
     match value {
         RuntimeGraphPathAlgorithm::Bfs => "bfs",
+        RuntimeGraphPathAlgorithm::BidirectionalBfs => "bidirectional_bfs",
         RuntimeGraphPathAlgorithm::Dijkstra => "dijkstra",
         RuntimeGraphPathAlgorithm::AStar => "astar",
         RuntimeGraphPathAlgorithm::BellmanFord => "bellman_ford",
