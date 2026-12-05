@@ -1,6 +1,7 @@
 import init, * as wasm from './wasm/reddb_wasm.js'
 import { RUNTIME_ABI_VERSION, VALUE_ENCODING, MAX_QUERY_PARAMETERS, MAX_DATABASE_BACKUP_BYTES } from './protocol.js'
 
+let embedded
 let artifact
 let database
 let access
@@ -37,12 +38,22 @@ function synchronous(value) {
   return value
 }
 
-async function open(name, sqlDatabase = false, create = false, backup) {
+async function openEmbeddedRuntime(access, created, temp) {
+  const host = new URL('./wasm/embedded-host.js', import.meta.url)
+  const { openEmbeddedRuntime } = await import(/* @vite-ignore */ host.href)
+  return openEmbeddedRuntime(new URL('./wasm/reddb_ffi.wasm', import.meta.url), access, created, temp)
+}
+
+async function open(name, kind = 'artifact', create = false, backup, filePath = [name + '.rdb']) {
+  const sqlDatabase = kind !== 'artifact'
   const restoring = backup !== undefined
-  await initialize()
-  if (artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns an open file')
+  if (kind !== 'embedded') await initialize()
+  if (embedded || artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns an open file')
+  const path = filePath.join('/')
+  const lockName = path.endsWith('.rdb') ? 'reddb-browser:' + path.slice(0, -4) : 'reddb-browser-file:' + path
+  const filename = filePath.at(-1)
   await new Promise((resolve, reject) => {
-    ownership = navigator.locks.request(`reddb-browser:${name}`, { ifAvailable: true }, async (lock) => {
+    ownership = navigator.locks.request(lockName, { ifAvailable: true }, async (lock) => {
       if (!lock) throw error('FILE_BUSY', 'This artifact is already open in another worker or tab')
       let directory
       let created = false
@@ -50,14 +61,15 @@ async function open(name, sqlDatabase = false, create = false, backup) {
       try {
         const root = await navigator.storage.getDirectory()
         directory = await root.getDirectoryHandle('reddb-browser', { create: !sqlDatabase || create || restoring })
+        for (const segment of filePath.slice(0, -1)) directory = await directory.getDirectoryHandle(segment, { create })
         let file
         try {
-          file = await directory.getFileHandle(`${name}.rdb`, { create: !sqlDatabase })
+          file = await directory.getFileHandle(filename, { create: !sqlDatabase })
           if (restoring) throw error('DATABASE_EXISTS', 'Restore requires a new database name; existing files are never overwritten')
         }
         catch (failure) {
           if (!sqlDatabase || (!create && !restoring) || failure.name !== 'NotFoundError') throw failure
-          file = await directory.getFileHandle(`${name}.rdb`, { create: true })
+          file = await directory.getFileHandle(filename, { create: true })
           created = true
         }
         if (typeof file.createSyncAccessHandle !== 'function') {
@@ -81,7 +93,9 @@ async function open(name, sqlDatabase = false, create = false, backup) {
           truncate: (size) => synchronous(access.truncate(size)),
           flush: () => synchronous(access.flush()),
         }
-        if (sqlDatabase) database = created && !restoring
+        if (kind === 'embedded') {
+          embedded = await openEmbeddedRuntime(access, created)
+        } else if (sqlDatabase) database = created && !restoring
           ? wasm.BrowserDatabase.create(fileIo, name, Date.now())
           : wasm.BrowserDatabase.open(fileIo, name)
         else artifact = fileIo.getSize() === 0
@@ -107,7 +121,7 @@ async function open(name, sqlDatabase = false, create = false, backup) {
         // Reject through ownership.catch only after cleanup, before the SDK can
         // terminate this Worker. An interrupted restore may leave a new file;
         // existing destinations are always preserved.
-        if (restoring && created && !opened) await directory.removeEntry(`${name}.rdb`)
+        if ((restoring || kind === 'embedded') && created && !opened) await directory.removeEntry(filename)
       }
     })
     // Observe early lock/open failures, including ifAvailable returning null.
@@ -147,11 +161,25 @@ function exportBackup() {
 
 async function execute(method, params) {
   if (method === 'initialize' || method === 'info') return initialize()
+  if (method === 'openEmbedded') {
+    if (embedded || artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns a database')
+    if (params.name !== undefined) return open(params.name, 'embedded', params.create)
+    if (params.path !== undefined) {
+      const segments = params.path.replace(/^\/+/, '').split('/')
+      if (segments.some(part => !part || part === '.' || part === '..' || part.includes('\\') || part.includes('\0'))) {
+        throw error('INVALID_NAME', 'Expected a file path within OPFS')
+      }
+      return open(undefined, 'embedded', true, undefined, segments)
+    }
+    embedded = await openEmbeddedRuntime(undefined, false, params.temp)
+    return
+  }
+  if (method === 'invoke' && embedded) return embedded.invoke(params.method, params.params)
   if (method === 'open') return open(params.name)
-  if (method === 'restoreDatabase') return open(params.name, true, false, backupBytes(params.backup))
+  if (method === 'restoreDatabase') return open(params.name, 'database', false, backupBytes(params.backup))
   if (method === 'openDatabase') {
     if (typeof params.create !== 'boolean') throw error('INVALID_ARGUMENT', 'Expected a boolean create option')
-    return open(params.name, true, params.create)
+    return open(params.name, 'database', params.create)
   }
   if (method === 'validateQuery' || method === 'executeScalar') {
     await initialize()
@@ -159,6 +187,14 @@ async function execute(method, params) {
     return method === 'validateQuery' ? wasm.validateQuery(params.sql) : wasm.executeScalar(params.sql)
   }
   if (method === 'close') {
+    if (embedded) {
+      try { embedded.close() }
+      finally {
+        embedded = undefined
+        if (access) { release(); await ownership }
+      }
+      return
+    }
     if (artifact || database) {
       release()
       await ownership

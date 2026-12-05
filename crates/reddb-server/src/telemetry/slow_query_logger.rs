@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(target_family = "wasm"))]
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 
 use crate::runtime::EffectiveScope;
@@ -89,8 +90,12 @@ impl QueryKind {
 
 pub struct SlowQueryLogger {
     /// Interior-mutable because `Write::write_all` takes `&mut self`.
+    #[cfg(not(target_family = "wasm"))]
     writer: Mutex<NonBlocking>,
+    #[cfg(target_family = "wasm")]
+    writer: Mutex<Box<dyn Write + Send>>,
     /// Keeps the background writer thread alive for the process lifetime.
+    #[cfg(not(target_family = "wasm"))]
     _guard: WorkerGuard,
     threshold_ms: AtomicU64,
     /// 0..100; 100 means "emit every above-threshold query".
@@ -165,13 +170,17 @@ impl SlowQueryLogger {
         threshold_ms: u64,
         sample_pct: u8,
     ) -> Arc<Self> {
+        #[cfg(not(target_family = "wasm"))]
         let (writer, guard) = NonBlockingBuilder::default()
             .buffered_lines_limit(65_536)
             .lossy(true)
             .finish(sink);
 
+        #[cfg(target_family = "wasm")]
+        let writer: Box<dyn Write + Send> = Box::new(sink);
         Arc::new(Self {
             writer: Mutex::new(writer),
+            #[cfg(not(target_family = "wasm"))]
             _guard: guard,
             threshold_ms: AtomicU64::new(threshold_ms),
             sample_pct: AtomicU8::new(sample_pct.min(100)),

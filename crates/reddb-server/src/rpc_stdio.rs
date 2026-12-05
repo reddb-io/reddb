@@ -28,6 +28,7 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::UnifiedRecord;
+#[cfg(not(target_family = "wasm"))]
 use reddb_grpc_proto::RedDBClient;
 use reddb_types::Value as SchemaValue;
 
@@ -45,9 +46,11 @@ use reddb_types::Value as SchemaValue;
 /// runtimes.
 enum Backend<'a> {
     Local(&'a RedDBRuntime),
+    #[cfg(not(target_family = "wasm"))]
     Remote(Box<RemoteBackend<'a>>),
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct RemoteBackend<'a> {
     client: AsyncMutex<RedDBClient>,
     tokio_rt: &'a tokio::runtime::Runtime,
@@ -419,6 +422,7 @@ pub fn run(runtime: &RedDBRuntime) -> i32 {
 /// `red rpc --stdio --connect grpc://host:port` uses, and it is also
 /// what the JS and Python drivers spawn when the user calls
 /// `connect("grpc://...")`.
+#[cfg(not(target_family = "wasm"))]
 pub fn run_remote(endpoint: &str, token: Option<String>) -> i32 {
     let tokio_rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -586,6 +590,7 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
                 format!("unknown method: {method}"),
             ));
         }
+        #[cfg(not(target_family = "wasm"))]
         if let Some(entry) = entry {
             if crate::server::command_catalog()
                 .command(entry.command_id)
@@ -603,6 +608,7 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
 
         match backend {
             Backend::Local(rt) => dispatch_method(rt, session, &method, &params),
+            #[cfg(not(target_family = "wasm"))]
             Backend::Remote(remote) => match entry.map(|entry| entry.remote) {
                 Some(StdioRemoteDisposition::Unsupported { error_code }) => Err((
                     error_code,
@@ -897,6 +903,9 @@ fn dispatch_method(
                         (error_code::QUERY_ERROR, error.to_string())
                     }
                 })?;
+            if params.get("result_format").and_then(Value::as_str) == Some("table") {
+                return Ok(crate::presentation::query_result::tagged_table(&qr));
+            }
             Ok(query_result_to_json(&qr))
         }
 
@@ -1225,7 +1234,7 @@ fn pending_tx_response(tx_id: u64) -> Value {
 /// path, issue #763). Values go through `value_to_sql_literal`; the
 /// table name has no literal form, so it must be validated instead.
 pub(crate) fn ensure_sql_collection(collection: &str) -> Result<(), String> {
-    if crate::server::handlers_query::is_safe_sql_identifier(collection) {
+    if reddb_wire::redwire::stream::is_safe_sql_identifier(collection) {
         Ok(())
     } else {
         Err(format!(
@@ -1456,6 +1465,7 @@ fn schema_value_to_json(v: &SchemaValue) -> Value {
 /// own `RedDBRuntime` does the actual work — we are just a wire
 /// adapter between the JSON-RPC framing the drivers speak and the
 /// gRPC protobuf framing the server speaks.
+#[cfg(not(target_family = "wasm"))]
 fn dispatch_method_remote(
     client: &AsyncMutex<RedDBClient>,
     tokio_rt: &tokio::runtime::Runtime,

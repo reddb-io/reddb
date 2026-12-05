@@ -748,6 +748,8 @@ impl AuditLogger {
             pending: Arc::clone(&pending),
             handle: Mutex::new(None),
         };
+        // On the browser Worker, record_event uses the existing synchronous sink.
+        #[cfg(not(target_family = "wasm"))]
         if !logger.path.as_os_str().is_empty() {
             logger.start_writer_thread();
         }

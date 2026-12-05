@@ -77,19 +77,17 @@ impl DB for BrowserDb {
         if let Some(message) = reply["error"].as_str() {
             return Err(io::Error::other(message.to_owned()));
         }
+        if reply["statement"].as_str() != Some("select") {
+            let count = reply["affected"]
+                .as_u64()
+                .ok_or_else(|| io::Error::other("missing affected row count"))?;
+            return Ok(DBOutput::StatementComplete(count));
+        }
         let names: Vec<String> =
             json::from_value(reply["columns"].clone()).map_err(io::Error::other)?;
         let rows: Vec<Vec<Json>> =
             json::from_value(reply["rows"].clone()).map_err(io::Error::other)?;
         let types = self.columns.lock().expect("column types").clone();
-        if types.is_empty() && names == ["affectedRows"] {
-            let count = rows
-                .first()
-                .and_then(|r| r.first())
-                .and_then(Json::as_u64)
-                .ok_or_else(|| io::Error::other("invalid affectedRows result"))?;
-            return Ok(DBOutput::StatementComplete(count));
-        }
         let indices: Vec<_> = if self.semantic {
             super::rql_reddb_conformance::KEEP
                 .iter()

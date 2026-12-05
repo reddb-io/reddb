@@ -5,7 +5,6 @@ use super::{
     RemoteBackend,
 };
 use crate::crypto;
-use fs2::FileExt;
 use std::fs;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -225,7 +224,7 @@ impl AtomicRemoteBackend for LocalBackend {
             .open(&lock_path)
             .map_err(|e| BackendError::Transport(format!("open CAS lock failed: {e}")))?;
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| BackendError::Transport(format!("lock CAS file failed: {e}")))?;
 
         let observed = local_version_for(dest)?;
@@ -282,7 +281,7 @@ impl AtomicRemoteBackend for LocalBackend {
             .open(&lock_path)
             .map_err(|e| BackendError::Transport(format!("open CAS lock failed: {e}")))?;
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| BackendError::Transport(format!("lock CAS file failed: {e}")))?;
 
         let observed = local_version_for(dest)?;

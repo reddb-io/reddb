@@ -21,9 +21,10 @@
     "test:interop": "node --test test/interop.test.mjs"
   },
   "devDependencies": {
+    "@bjorn3/browser_wasi_shim": "0.4.2",
     "playwright": "1.61.1",
-    "vite": "8.3.5",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "vite": "8.3.5"
   },
   "license": "BUSL-1.1",
   "repository": {

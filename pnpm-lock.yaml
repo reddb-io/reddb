@@ -19,7 +19,7 @@ importers:
     dependencies:
       '@reddb-io/client':
         specifier: 1.48.10
-        version: link:../js-client
+        version: 1.48.10
 
   drivers/js: {}
 
@@ -27,6 +27,9 @@ importers:
 
   packages/browser:
     devDependencies:
+      '@bjorn3/browser_wasi_shim':
+        specifier: 0.4.2
+        version: 0.4.2
       playwright:
         specifier: 1.61.1
         version: 1.61.1
@@ -138,6 +141,7 @@ packages:
 
   '@aflsolutions/graphology-communities-leiden@1.1.1':
     resolution: {integrity: sha512-kqjUf7oofB2c3RKvUIP3dIqwMzZxtVdDYLtr2Z2DFOmWa9RbNfUeQRns+UeODtWtEfwh6j83UiMRxRMDIdGC5A==}
+    deprecated: Moved to @alessandro-afloarei/graphology-communities-leiden
     peerDependencies:
       graphology-types: '>=0.19.0'
 
@@ -149,6 +153,9 @@ packages:
   '@babel/runtime@7.29.2':
     resolution: {integrity: sha512-JiDShH45zKHWyGe4ZNVRrCjBz8Nh9TMmZG1kh4QTK8hCBTWBi8Da+i7s1fJw7/lYpM4ccepSNfqzZ/QvABBi5g==}
     engines: {node: '>=6.9.0'}
+
+  '@bjorn3/browser_wasi_shim@0.4.2':
+    resolution: {integrity: sha512-/iHkCVUG3VbcbmEHn5iIUpIrh7a7WPiwZ3sHy4HZKZzBdSadwdddYDZAII2zBvQYV0Lfi8naZngPCN7WPHI/hA==}
 
   '@changesets/apply-release-plan@7.1.1':
     resolution: {integrity: sha512-9qPCm/rLx/xoOFXIHGB229+4GOL76S4MC+7tyOuTsR6+1jYlfFDQORdvwR5hDA6y4FL2BPt3qpbcQIS+dW85LA==}
@@ -294,6 +301,10 @@ packages:
 
   '@reddb-io/browser@0.8.0':
     resolution: {integrity: sha512-FZUOvhd3fOA5uIxCx8d8s33hv2fwtV7RNAdYJdY+ISB8aw33F84h02v85goFRkEmYiEenBltsLUJo/X5fn6ZOg==}
+
+  '@reddb-io/client@1.48.10':
+    resolution: {integrity: sha512-0/CV3cpUajxmacwzFE4+7C7+rYKEZl2z2RkxS0Ldf2Ov3C1dpBStZsaFCzZLTcoR3/1NVOm+Jg1criXZx1JT+Q==}
+    engines: {node: '>=18'}
 
   '@rolldown/binding-android-arm-eabi@1.2.15':
     resolution: {integrity: sha512-aLcgK9gIJ3YRvrrtfSBbRa27F5WrpiTaPulnFpsHPxpUHgFlSgnU4854MHwoRGEBhfRJDWCS2WQ7lIjskE9Olw==}
@@ -1603,6 +1614,8 @@ snapshots:
 
   '@babel/runtime@7.29.2': {}
 
+  '@bjorn3/browser_wasi_shim@0.4.2': {}
+
   '@changesets/apply-release-plan@7.1.1':
     dependencies:
       '@changesets/config': 3.1.4
@@ -1864,6 +1877,8 @@ snapshots:
   '@oxc-project/types@0.155.0': {}
 
   '@reddb-io/browser@0.8.0': {}
+
+  '@reddb-io/client@1.48.10': {}
 
   '@rolldown/binding-android-arm-eabi@1.2.15':
     optional: true

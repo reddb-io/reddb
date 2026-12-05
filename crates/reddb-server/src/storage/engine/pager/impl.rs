@@ -205,9 +205,9 @@ impl Pager {
         // locks deny reads/writes through a separately opened handle even in
         // this process. The owned VFS handle holds the fence until it closes.
         if !config.read_only {
-            file.try_lock_exclusive().map_err(|_| PagerError::Locked)?;
+            file.try_lock().map_err(|_| PagerError::Locked)?;
         } else {
-            FileExt::try_lock_shared(&file).map_err(|_| PagerError::Locked)?;
+            file.try_lock_shared().map_err(|_| PagerError::Locked)?;
         }
         // Own lock release across both ordinary close and later open failures.
         let file = NativePagerFile(file);

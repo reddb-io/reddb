@@ -1,5 +1,39 @@
 # RedDB Browser — persistence and query engine
 
+The browser package compiles the embedded Rust driver (`reddb-ffi` and
+`RedDBRuntime`) to WebAssembly. `connect` uses the same JavaScript SDK class
+as Node. The Worker hosts WASI file I/O, clocks and Web Crypto. Named
+databases hold an exclusive OPFS access handle until close.
+
+```js
+import { connect } from '@reddb-io/browser'
+
+const db = await connect('file:///example.rdb')
+try {
+  await db.query('CREATE TABLE IF NOT EXISTS notes (id INTEGER, body TEXT)')
+  await db.query('INSERT INTO notes (id, body) VALUES ($1, $2)', 1, 'hello')
+  const { rows } = await db.query('SELECT body, COUNT(*) AS n FROM notes GROUP BY body')
+  console.log(rows)
+} finally {
+  await db.close()
+}
+```
+
+Use `memory://` for an isolated in-memory session, `tmp://` for a temporary
+file, or `file:///folder/name.rdb` for persistence within this browser origin.
+`openEmbedded({ name, create: true })` exposes the same session as raw JSON-RPC
+through `invoke(method, params)`. Its `query(sql, params)` returns projected
+columns and positional rows. The existing `openDatabase` API provides local
+Vault and scoped inspection. Native TCP listeners and remote gRPC connections
+require a host outside the browser.
+
+To build from source, install the pinned Rust toolchain, the
+`wasm32-unknown-unknown` target and wasm-bindgen 0.2.120. Run
+`pnpm --filter @reddb-io/browser build`. The build adds the WASI target and
+caches checksummed WASI SDK 34 under the Cargo target directory. Set
+`WASI_SDK_PATH` to reuse an installed toolchain. The package includes the Rust
+binaries and their JavaScript host for offline deployment.
+
 The `@reddb-io/browser` package runs the canonical Rust `.rdb` artifact publication/recovery code, RQL parser and shared
 query evaluator in a dedicated WebAssembly worker, persisting through a real
 OPFS sync access handle.
@@ -14,9 +48,8 @@ application cache. Sync is optional and must never gate local reads or writes.
 
 Version `0.7.0` adds persisted catalog inspection and read-only, host-scoped SELECT, retaining local Dart/Flutter Web database sessions and reusable Workers. Native `.rdb` backup export and restore remain available. It exposes local table SELECT, CREATE TABLE, INSERT, UPDATE, DELETE
 and explicit BEGIN/COMMIT/ROLLBACK transactions through `openDatabase`.
-Other models, synchronization, conflict
-resolution and forwarding between tabs remain pending. The browser package
-does not replace the remote `@reddb-io/client`.
+For multimodel owner queries use `connect` or `openEmbedded`. Remote connections
+use `@reddb-io/client`.
 
 ## Use from JS/TS
 

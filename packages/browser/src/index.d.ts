@@ -134,3 +134,15 @@ export interface DatabaseSessionBridge {
 }
 
 export function createInteropDatabaseSession(options?: { worker?: Worker }): DatabaseSessionBridge
+
+/** The Rust embedded driver. Omit name for an isolated in-memory database. */
+export function openEmbedded(options?: { name?: string; create?: boolean; worker?: Worker }): Promise<{
+  invoke(method: string, params?: Record<string, unknown>): Promise<unknown>
+  query(sql: string, params?: readonly unknown[]): Promise<{
+    columns: string[]; rows: unknown[][]; statement: string; affected: number | { $uint: string }
+  }>
+  close(): Promise<void>
+}>
+
+/** Open the native JavaScript SDK in a Worker using memory://, tmp:// or a file:// OPFS path. */
+export function connect(uri: string, options?: { worker?: Worker }): Promise<import('./wasm/embedded-driver.js').RedDB>

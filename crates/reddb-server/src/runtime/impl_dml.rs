@@ -1748,22 +1748,10 @@ impl RedDBRuntime {
                     let batch_client =
                         crate::runtime::ai::batch_client::AiBatchClient::from_runtime(self);
 
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle) => tokio::task::block_in_place(|| {
-                            handle.block_on(batch_client.embed_batch_at(
-                                provider,
-                                model,
-                                api_key,
-                                api_base,
-                                batch_texts,
-                            ))
-                        }),
-                        Err(_) => {
-                            return Err(RedDBError::Query(
-                                "AUTO EMBED requires a Tokio runtime context".to_string(),
-                            ));
-                        }
-                    }
+                    super::ai::block_on_provider(batch_client.embed_batch_at(
+                        provider, model, api_key, api_base, batch_texts,
+                    ))
+                    .ok_or_else(|| RedDBError::Query("AUTO EMBED requires a Tokio runtime context".into()))?
                     .map_err(|e| RedDBError::Query(e.to_string()))?
                 };
 

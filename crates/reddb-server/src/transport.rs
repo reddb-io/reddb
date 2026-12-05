@@ -7,6 +7,20 @@
 pub(crate) mod execution_admission;
 pub(crate) mod overload;
 
+/// Largest gRPC message accepted on the way in or produced on the way
+/// out. Bulk inserts ride on this, so it is generous, but it is no longer
+/// 256 MiB: that let one request pin a quarter gigabyte of decoded
+/// protobuf per stream before any handler ran. Override with
+/// `REDDB_GRPC_MAX_MESSAGE_BYTES`; a malformed value keeps the default.
+pub(crate) fn grpc_max_message_bytes() -> usize {
+    const DEFAULT: usize = 32 * 1024 * 1024;
+    std::env::var("REDDB_GRPC_MAX_MESSAGE_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
     Router,

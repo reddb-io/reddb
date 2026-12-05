@@ -580,21 +580,9 @@ fn extract_tokens_routed(
     ner.timeout_ms = timeout_ms;
 
     let auth = ScopeAuthAdapter(scope);
-    let llm_result = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            // Use `block_on` from a thread that's not driving the
-            // current runtime — the typical caller is an Axum HTTP
-            // handler running on the multi-thread runtime, so we hop
-            // off via `block_in_place`.
-            tokio::task::block_in_place(|| handle.block_on(ner.extract(question, scope, &auth)))
-        }
-        Err(_) => {
-            warn!(
-                target: "ask_pipeline",
-                "ai.ner.backend=llm configured but no Tokio runtime reachable from extract_tokens; using heuristic fallback"
-            );
-            return Ok(extract_tokens(question));
-        }
+    let Some(llm_result) = super::ai::block_on_provider(ner.extract(question, scope, &auth)) else {
+        warn!(target: "ask_pipeline", "no multithreaded provider runtime; using heuristic fallback");
+        return Ok(extract_tokens(question));
     };
 
     match llm_result {

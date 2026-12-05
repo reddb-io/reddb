@@ -346,3 +346,36 @@ for (const name of selected) test(`${name}: native Vault transactions, file-rele
     assert.deepEqual(reopened, { status: { initialized: true, locked: true }, secret: 'private admin credential' })
   } finally { await context?.close() }
 })
+
+for (const name of selected) test(`${name}: native embedded RPC commits survive worker loss and reopen`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const worker = new Worker(prefix + 'worker.js', { type: 'module' })
+      const options = { name: 'direct-embedded' }
+      const db = await openEmbedded({ ...options, create: true, worker })
+      let busy
+      try { await openEmbedded(options) } catch (error) { busy = error.code }
+      await db.query('CREATE TABLE items (id INTEGER, label TEXT)')
+      await db.query('INSERT INTO items (id, label) VALUES ($1,$2)', [7, 'committed'])
+      await db.invoke('tx.begin')
+      await db.invoke('insert', { collection: 'items', payload: { id: 8, label: 'discarded' } })
+      await db.invoke('tx.rollback')
+      const projected = await db.query('SELECT b.label, a.id FROM items a JOIN items b ON a.id = b.id')
+      // Simulate losing the owner before its close-time checkpoint.
+      worker.terminate()
+      await navigator.locks.request('reddb-browser:' + options.name, () => {})
+      const next = await openEmbedded(options)
+      try {
+        return { busy, projected, recovered: await next.query('SELECT COUNT(*) AS n FROM items') }
+      } finally { await next.close() }
+    }, prefix)
+    assert.equal(result.busy, 'FILE_BUSY')
+    assert.deepEqual(result.projected.columns, ['b.label', 'a.id'])
+    assert.deepEqual(result.projected.rows, [['committed', 7]])
+    assert.deepEqual(result.recovered.rows, [[1]])
+  } finally { await browser.close() }
+})

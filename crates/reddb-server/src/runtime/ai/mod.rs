@@ -30,6 +30,7 @@ pub mod mcp_ask_tool;
 pub mod metrics;
 pub mod moderation;
 pub mod ner;
+#[cfg(not(target_family = "wasm"))]
 pub mod pg_wire_ask_row_encoder;
 pub mod prompt_assembler;
 pub mod prompt_template;
@@ -45,11 +46,28 @@ pub mod transport;
 pub mod urn_codec;
 pub mod vision;
 
+/// A synchronous SQL caller may wait for provider work on a multithreaded host.
+pub(super) fn block_on_provider<F: std::future::Future>(future: F) -> Option<F::Output> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        if matches!(
+            handle.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ) {
+            return Some(tokio::task::block_in_place(|| handle.block_on(future)));
+        }
+    }
+    drop(future);
+    None
+}
+
 pub(crate) fn block_on_ai<F, T>(future: F) -> crate::RedDBResult<T>
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    #[cfg(not(target_family = "wasm"))]
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         if matches!(
             handle.runtime_flavor(),
@@ -76,6 +94,12 @@ where
             .map_err(|_| crate::RedDBError::Query("AI runtime thread panicked".to_string()))?;
     }
 
+    #[cfg(target_family = "wasm")]
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(crate::RedDBError::Query(
+            "cannot block an active single-threaded AI runtime".into(),
+        ));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

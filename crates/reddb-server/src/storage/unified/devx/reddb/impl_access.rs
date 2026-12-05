@@ -1560,6 +1560,11 @@ impl RedDB {
         // vector SEARCH/INSERT observes the readiness flag via
         // `wait_until_ready` instead of blocking inline on the
         // synchronous lazy populate.
+        #[cfg(target_family = "wasm")]
+        if inserted_now {
+            crate::runtime::vector_turbo_kind::rebuild_and_publish(&self.store, collection, &handle);
+        }
+        #[cfg(not(target_family = "wasm"))]
         if inserted_now {
             let join = crate::runtime::vector_turbo_kind::spawn_background_rebuild(
                 Arc::clone(&self.store),

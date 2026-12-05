@@ -7,7 +7,7 @@ import { chromium, firefox, webkit } from 'playwright'
 
 const name = process.env.REDDB_CONFORMANCE_BROWSER || 'chromium'
 const browser = await ({ chromium, firefox, webkit }[name]).launch()
-const assets = new Map(['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm']
+const assets = new Map(['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/embedded-host.js', 'wasm/reddb_ffi.wasm']
   .map(path => ['/' + path, new URL('../src/' + path, import.meta.url)]))
 const server = createServer(async (request, response) => {
   if (request.url === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>RedDB conformance</title>')
@@ -24,8 +24,8 @@ try {
   const page = await browser.newPage()
   await page.goto('http://127.0.0.1:' + server.address().port)
   const db = await page.evaluateHandle(async () => {
-    const { openDatabase } = await import('/index.js')
-    return openDatabase({ name: 'corpus', create: true })
+    const { openEmbedded } = await import('/index.js')
+    return openEmbedded({ name: 'corpus', create: true })
   })
   try {
     for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {

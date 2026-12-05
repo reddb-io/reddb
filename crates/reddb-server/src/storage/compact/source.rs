@@ -55,7 +55,7 @@ impl Source {
         // lock on an O_RDONLY descriptor with EBADF. A shared lock is the exact
         // contract needed here: any number of immutable readers are harmless,
         // while the server's lifetime exclusive lock remains excluded.
-        fs2::FileExt::try_lock_shared(&file)?;
+        file.try_lock_shared().map_err(std::io::Error::from)?;
         let bytes = file.metadata()?.len();
         let mut zero = [0; PAGE_SIZE];
         file.read_exact(&mut zero)?;
@@ -335,7 +335,7 @@ impl Source {
 }
 impl Drop for Source {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(self.file.get_mut());
+        let _ = self.file.get_mut().unlock();
     }
 }
 impl PageStore for Source {
@@ -385,12 +385,12 @@ mod tests {
             .open(&path)
             .expect("writer descriptor");
         assert!(
-            fs2::FileExt::try_lock_exclusive(&writer).is_err(),
+            writer.try_lock().is_err(),
             "shared compaction lock must exclude a writer"
         );
 
         drop(source);
-        fs2::FileExt::try_lock_exclusive(&writer).expect("writer after compactor drop");
-        fs2::FileExt::unlock(&writer).expect("unlock writer");
+        writer.try_lock().expect("writer after compactor drop");
+        writer.unlock().expect("unlock writer");
     }
 }
