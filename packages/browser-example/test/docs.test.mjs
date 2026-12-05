@@ -266,6 +266,21 @@ test('a first SQL read opens the complete flight database before a city or graph
   } finally { await page.close() }
 })
 
+test('a remembered sample is populated when its file is missing', async () => {
+  const page = await browser.newPage()
+  try {
+    const sample = 'reddb-docs-samples-v1-3'
+    await page.addInitScript(name => sessionStorage.setItem('reddb-docs-selected-database', name), sample)
+    await page.goto(url + 'getting-started/')
+    const opened = await page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.openSample()
+      return [engine.databaseName(), (await engine.query("SELECT city FROM flight_airports WHERE code = 'LIS'")).rows]
+    }, url)
+    assert.deepEqual(opened, [sample, [['Lisbon']]])
+  } finally { await page.close() }
+})
+
 test('the expanded directory extends an existing flight database while preserving local fares and cities', async () => {
   const page = await browser.newPage()
   try {

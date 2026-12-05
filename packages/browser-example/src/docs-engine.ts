@@ -23,7 +23,13 @@ function remember(name: string) {
 async function openFile(name: string) {
   const worker = new RedDBWorker()
   try { return await openDatabase({ name, worker }) }
-  catch (error) { worker.terminate(); throw error }
+  catch (error) {
+    worker.terminate()
+    if (name.startsWith('reddb-docs-samples-') && error instanceof BrowserError && error.code === 'DATABASE_NOT_FOUND') {
+      return createSample(name)
+    }
+    throw error
+  }
 }
 
 async function prepareFile(db: Database, name: string) {
@@ -55,13 +61,8 @@ async function openExample() {
   for (let slot = 1; ; slot++) {
     const name = selected || 'reddb-docs-samples-v1-' + slot
     let db: Database
-    try {
-      try { db = await openFile(name) }
-      catch (error) {
-        if (selected || !(error instanceof BrowserError && error.code === 'DATABASE_NOT_FOUND')) throw error
-        db = await createSample(name)
-      }
-    } catch (error) {
+    try { db = await openFile(name) }
+    catch (error) {
       if (!selected && error instanceof BrowserError && ['FILE_BUSY', 'DATABASE_EXISTS'].includes(error.code)) continue
       throw error
     }
