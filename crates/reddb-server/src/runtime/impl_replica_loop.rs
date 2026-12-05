@@ -85,12 +85,16 @@ const REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK: &str = "after_cursor_before_ack";
 const REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY: &str = "after_ack_before_relay";
 pub(super) const REPLICA_LOOP_BEFORE_PROGRESS_COMMIT: &str = "before_progress_commit";
 
-pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
+fn replica_loop_crash_matches(point: &str, applied_lsn: u64) -> bool {
     let target_matches = std::env::var(REPLICA_LOOP_CRASH_LSN_ENV)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .is_none_or(|target| target == applied_lsn);
-    if target_matches && std::env::var(REPLICA_LOOP_CRASH_ENV).ok().as_deref() == Some(point) {
+    target_matches && std::env::var(REPLICA_LOOP_CRASH_ENV).ok().as_deref() == Some(point)
+}
+
+pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
+    if replica_loop_crash_matches(point, applied_lsn) {
         std::process::exit(177);
     }
 }
@@ -1350,6 +1354,30 @@ impl RedDBRuntime {
                                         REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK,
                                         applied_lsn,
                                     );
+                                    let hold_relay_for_crash = deferred_relay
+                                        && replica_loop_crash_matches(
+                                            REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY,
+                                            applied_lsn,
+                                        );
+                                    if deferred_relay && !hold_relay_for_crash {
+                                        assert!(relay_files.is_empty());
+                                        let runtime = self.clone();
+                                        let id = replica_id.clone();
+                                        relay_files.spawn(async move {
+                                            loop {
+                                                let runtime = runtime.clone();
+                                                let id = id.clone();
+                                                let result = tokio::task::spawn_blocking(move || {
+                                                    runtime.materialize_pending_replica_relay(&id)
+                                                }).await.expect("invariant: replica relay file write must complete");
+                                                match result {
+                                                    Ok(()) => break,
+                                                    Err(error) => tracing::warn!(%error, applied_lsn, "retrying replica relay file"),
+                                                }
+                                                tokio::time::sleep(std::time::Duration::from_millis(poll_ms.max(250))).await;
+                                            }
+                                        });
+                                    }
                                     let next_open = reddb_wire::replication::WalStreamOpen {
                                         since_lsn,
                                         installed_snapshot_token: installed_snapshot_token.clone(),
@@ -1371,40 +1399,20 @@ impl RedDBRuntime {
                                         .await)
                                     };
                                     let acknowledge = async {
-                                        let acked = acknowledge_replica_cursor(
+                                        acknowledge_replica_cursor(
                                             &mut client,
                                             &request_auth,
                                             self,
                                             &replica_id,
                                             applied_lsn,
                                         )
-                                        .await;
-                                        if deferred_relay {
-                                            assert!(relay_files.is_empty());
-                                            if acked.is_ok() {
-                                                maybe_crash_replica_loop(
-                                                    REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY,
-                                                    applied_lsn,
-                                                );
-                                            }
-                                            let runtime = self.clone();
-                                            let id = replica_id.clone();
-                                            relay_files.spawn(async move {
-                                                loop {
-                                                    let runtime = runtime.clone();
-                                                    let id = id.clone();
-                                                    let result = tokio::task::spawn_blocking(move || {
-                                                        runtime.materialize_pending_replica_relay(&id)
-                                                    }).await.expect("invariant: replica relay file write must complete");
-                                                    match result {
-                                                        Ok(()) => break,
-                                                        Err(error) => tracing::warn!(%error, applied_lsn, "retrying replica relay file"),
-                                                    }
-                                                    tokio::time::sleep(std::time::Duration::from_millis(poll_ms.max(250))).await;
-                                                }
-                                            });
+                                        .await?;
+                                        if hold_relay_for_crash {
+                                            maybe_crash_replica_loop(
+                                                REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY,
+                                                applied_lsn,
+                                            );
                                         }
-                                        acked?;
                                         if advanced {
                                             health_writer.publish();
                                         } else {
