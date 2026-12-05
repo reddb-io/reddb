@@ -9,6 +9,7 @@
   import DocsDatabase from './DocsDatabase.svelte'
   import DocsExplorer from './DocsExplorer.svelte'
   import { analyzeGraph, type Rows, type Result } from './docs-graph'
+  import { fetchFare, priceHistory, serveFareRequests } from './docs-fares'
   import * as engine from './docs-engine'
   import { isFlightMode, planFlight } from './docs-flights'
 
@@ -96,6 +97,10 @@
         phase = algorithm === 'flight-fare' ? 'Dijkstra · lowest fare' : 'BFS · fewest connections'
         result = planFlight(data, airports, start, end, algorithm)
         finishPhase()
+      } else if (algorithm === 'fareHistory') {
+        phase = 'RedDB AVG · three preceding quotes'
+        result = await priceHistory(data)
+        finishPhase()
       } else if (algorithm) {
         phase = 'Graph analysis'
         result = analyzeGraph(algorithm, data, start, end)
@@ -116,6 +121,34 @@
         responseBody: flight && result ? summary + '\n' + result.summary : summary,
         error: error || undefined,
       }])
+      busy = false
+    }
+  }
+  async function requestFare(refresh: boolean) {
+    if (busy) return
+    resetResult(); mode = ''; busy = true; drawerOpen = true
+    sql = engine.latestFareSql; title = 'GET latest fare'
+    const began = performance.now(), time = new Date()
+    const target = new URL('./api/latest-fare', document.baseURI).pathname
+    let responseBody = ''
+    let responseHeaders: [string, string][] = []
+    try {
+      const response = await fetchFare(refresh)
+      responseHeaders = [...response.headers]
+      const body = await response.json()
+      status = String(response.status)
+      title = 'GET latest fare · ' + status + ' · Cache ' + response.headers.get('X-Fare-Cache')
+      responseBody = JSON.stringify(body)
+      if (!response.ok) throw new Error(body.error || status)
+      result = { columns: ['Quote'], rows: [[body]] }
+    } catch (e) { error = e instanceof Error ? e.message : String(e) }
+    finally {
+      const durationMs = performance.now() - began
+      save([...history, { id: crypto.randomUUID(), sql, mode: '', start: '', end: '', method: 'GET', target,
+        source: engine.databaseName() || 'Browser API', timeLabel: time.toLocaleTimeString(),
+        startedAt: performance.timeOrigin + began, durationMs, status: error ? 'Error' : 'OK',
+        phases: [{ label: title, startMs: 0, durationMs }], requestBody: 'GET ' + target,
+        responseHeaders, responseBody, error: error || undefined }])
       busy = false
     }
   }
@@ -153,7 +186,7 @@
     if (busy) return
     sql = figure.querySelector('code')!.textContent ?? ''
     title = figure.querySelector('figcaption span')?.textContent?.replace('›_', '').trim() || 'Example'
-    mode = figure.dataset.graph ? figure.dataset.example! : ''
+    mode = figure.dataset.graph || figure.dataset.example === 'fareHistory' ? figure.dataset.example! : ''
     if (button.dataset.from && button.dataset.to) {
       mode = 'flight-stops'; source = button.dataset.from; target = button.dataset.to
     } else { source = 'LIS'; target = 'FCO' }
@@ -162,7 +195,11 @@
   onMount(() => {
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
     const open = () => { drawerOpen = true; if (!result && !busy) void browse() }
+    const fareLab = Boolean(document.querySelector('[data-fare-request]'))
+    if (fareLab) navigator.serviceWorker?.addEventListener('message', serveFareRequests)
     const examples = (event: MouseEvent) => {
+      const api = (event.target as Element).closest<HTMLButtonElement>('[data-fare-request]')
+      if (api) { void requestFare(api.dataset.fareRequest === 'refresh'); return }
       const button = (event.target as Element).closest<HTMLButtonElement>('[data-run]')
       const figure = button?.closest<HTMLElement>('[data-example]')
       if (figure && button) openExample(figure, button)
@@ -170,10 +207,13 @@
     trigger.addEventListener('click', open)
     trigger.disabled = false
     document.addEventListener('click', examples)
-    return () => { trigger.removeEventListener('click', open); document.removeEventListener('click', examples) }
+    return () => {
+      trigger.removeEventListener('click', open); document.removeEventListener('click', examples)
+      if (fareLab) navigator.serviceWorker?.removeEventListener('message', serveFareRequests)
+    }
   })
   $effect(() => { document.querySelector('[data-explore]')?.setAttribute('aria-expanded', String(drawerOpen)) })
-  $effect(() => { for (const button of document.querySelectorAll<HTMLButtonElement>('[data-run]')) button.disabled = busy })
+  $effect(() => { for (const button of document.querySelectorAll<HTMLButtonElement>('[data-run], [data-fare-request]')) button.disabled = busy })
 </script>
 
 {#snippet outcomeFilter()}

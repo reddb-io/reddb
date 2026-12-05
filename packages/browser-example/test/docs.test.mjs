@@ -77,7 +77,7 @@ test('every indexed result resolves to a published type or algorithm section', a
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['types/', 'algorithms/']
+    const expected = ['types/', 'types/flight-fares/', 'algorithms/']
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
@@ -125,7 +125,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
 
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-  const paths = ['', 'getting-started/', 'types/', 'algorithms/']
+  const paths = ['', 'getting-started/', 'types/', 'types/flight-fares/', 'algorithms/']
   for (const [family, slugs] of Object.entries(families)) {
     for (const slug of slugs) paths.push((family === 'types' ? '' : 'algorithms/') + family + '/' + slug + '/')
   }
@@ -313,6 +313,73 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await criterion.selectOption('flight-fare')
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€80.00'])
+  } finally { await page.close() }
+})
+
+test('fare history fits prior quotes in Wasm and the local GET caches and refreshes the selected file', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  try {
+    await page.clock.install()
+    await page.goto(url + 'types/flight-fares/')
+    const chart = page.locator('[data-example=fareHistory] [data-run]')
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    await chart.click()
+    await finished(page)
+    await drawer.getByRole('region', { name: 'Fare history chart' }).locator('svg').first().waitFor()
+    const dayFour = drawer.locator('tbody tr').nth(3)
+    assert.deepEqual(await dayFour.locator('td').allTextContents().then(cells => cells.slice(1).map(s => s.trim())),
+      ['2026-06-04', '1120', '60', '1080', '40'])
+    await closeExplorer(page)
+
+    const send = page.getByRole('button', { name: 'Send GET' })
+    const endpointResponse = () => page.waitForResponse(response => response.url().endsWith('/api/latest-fare'))
+    const [miss] = await Promise.all([endpointResponse(), send.click()])
+    assert.ok(miss.fromServiceWorker())
+    assert.match(await miss.headerValue('Server-Timing'), /^reddb;dur=[\d.]+$/)
+    await drawer.getByText(/200 · Cache MISS/).waitFor()
+    const json = drawer.getByRole('region', { name: 'Document visualization' }).locator('code')
+    assert.equal(JSON.parse(await json.innerText()).fare_cents, 112800)
+    await closeExplorer(page)
+    await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.query("UPDATE flight_fare_quotes SET fare_cents = 90000 WHERE quoted_at_ms = 1780790400000")
+    }, url)
+    const [hit] = await Promise.all([endpointResponse(), send.click()])
+    assert.equal(await hit.headerValue('Server-Timing'), null)
+    await drawer.getByText(/200 · Cache HIT/).waitFor()
+    assert.equal(JSON.parse(await json.innerText()).fare_cents, 112800)
+    await closeExplorer(page)
+    await page.getByRole('button', { name: 'Refresh from RedDB' }).click()
+    await drawer.getByText(/200 · Cache MISS/).waitFor()
+    assert.equal(JSON.parse(await json.innerText()).fare_cents, 90000)
+    await closeExplorer(page)
+    const check = await page.evaluate(async () => {
+      const response = await fetch('./api/latest-fare', { method: 'POST' })
+      return [response.status, response.headers.get('Allow')]
+    })
+    assert.deepEqual(check, [405, 'GET'])
+    await page.clock.fastForward(31_000)
+    await send.click()
+    await drawer.getByText(/200 · Cache MISS/).waitFor()
+    await drawer.getByRole('button', { name: 'View query in console' }).click()
+    await page.locator('[data-developer-panel]').getByText(/api\/latest-fare/).first().waitFor()
+    await page.reload()
+    await send.click()
+    await drawer.getByText(/200 · Cache MISS/).waitFor()
+    assert.equal(JSON.parse(await json.innerText()).fare_cents, 90000)
+    const switched = await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.selectFile('reddb-docs-samples-v1-2')
+      const get = async cache => {
+        const res = await fetch('./api/latest-fare', { cache })
+        return [res.status, res.headers.get('X-Fare-Cache'), await res.json()]
+      }
+      const fresh = await get('no-store')
+      await e.query("DELETE FROM flight_fare_quotes WHERE route = 'GIG-LHR'")
+      return [fresh, await get('reload')]
+    }, url)
+    assert.deepEqual(switched[0], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ms: 1780790400000, fare_cents: 112800 }])
+    assert.deepEqual(switched[1], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
   } finally { await page.close() }
 })
 

@@ -6,6 +6,8 @@
 @import '../vendor/docs-ds/packages/tokens/dist/density-comfortable.css';
 @import '../vendor/docs-ds/packages/tokens/dist/density-tiny.css';
 @source '../vendor/docs-ds/kits';
+@source '../../../vendor/ds/kits/data/src/TimeSeries.svelte';
+@source '../../../vendor/ds/kits/data/src/chart.variants.ts';
 
 :host { font: 1rem/1.45 var(--reddb-font-family-sans); --tw-border-style: solid; }
 [data-density="tiny"] {
@@ -54,6 +56,10 @@ dialog.explorer::backdrop { background: rgb(16 18 24 / 14%); }
 .city-search span { color: var(--reddb-color-neutral-600); }
 .explorer-controls .tools-row label { max-width: 100%; }
 .result-summary { margin: var(--inset); font: .75rem/1.4 var(--mono); overflow-wrap: anywhere; }
+/* The chart's document-level LayerChart styles cannot cross the explorer's shadow root. */
+[data-chart-kind="time-series"] .lc-path { fill: none; }
+[data-chart-kind="time-series"] .lc-text-svg { overflow: visible; }
+[data-chart-kind="time-series"] .lc-axis-tick-label { font: 10px var(--mono); fill: var(--reddb-color-neutral-600); }
 .json-document { margin: 0; padding: var(--inset); font: .78rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .visualization { margin: var(--inset); border: 1px solid var(--edge); min-width: 0; }
 .view-toolbar { padding: var(--gap) var(--inset); background: var(--surface); }

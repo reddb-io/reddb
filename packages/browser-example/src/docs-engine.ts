@@ -104,6 +104,30 @@ export async function flightCatalog() {
   return { airports, cityCountries }
 }
 
+export const latestFareSql = "SELECT quoted_at_ms, fare_cents FROM flight_fare_quotes WHERE route = 'GIG-LHR' ORDER BY quoted_at_ms DESC LIMIT 1"
+let cachedFare: { db: Database; expires: number; quote: { route: string; quoted_at_ms: number; fare_cents: number } } | undefined
+
+export async function latestFare(refresh: boolean) {
+  const db = await current()
+  if (!refresh && cachedFare?.db === db && performance.now() < cachedFare.expires) {
+    return { status: 200, cache: 'HIT', body: cachedFare.quote }
+  }
+  const began = performance.now()
+  const { rows } = await db.readQuery(latestFareSql, [], [{ table: 'flight_fare_quotes', field: 'route', value: 'GIG-LHR' }])
+  const queryMs = performance.now() - began
+  if (!rows.length) {
+    cachedFare = undefined
+    return { status: 404, cache: 'MISS', queryMs, body: { error: 'No quotes for GIG-LHR' } }
+  }
+  const [timestamp, cents] = rows[0]
+  if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || typeof cents !== 'number' || !Number.isSafeInteger(cents)) {
+    throw new Error('A fare quote requires integer UTC milliseconds and euro cents.')
+  }
+  const quote = { route: 'GIG-LHR', quoted_at_ms: timestamp, fare_cents: cents }
+  cachedFare = { db, expires: performance.now() + 30_000, quote }
+  return { status: 200, cache: 'MISS', queryMs, body: quote }
+}
+
 export async function files(): Promise<string[]> {
   const root = await navigator.storage.getDirectory()
   let directory: FileSystemDirectoryHandle

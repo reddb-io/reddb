@@ -41,3 +41,7 @@ workspace = true
 [[example]]
 name = "browser_conformance"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "docs_fare_stats"
+crate-type = ["cdylib"]

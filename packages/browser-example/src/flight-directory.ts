@@ -18,10 +18,11 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
   const hasMarker = tables.has('flight_sample_import')
   const done = hasMarker ? new Set((await db.query('SELECT step FROM flight_sample_import')).rows.map(row => row[0])) : new Set()
   if (done.has('routes-v1')) {
-    if (done.has('airport-guides-v2')) return
+    if (done.has('airport-guides-v2') && done.has('fare-quotes-v1')) return
     await db.query('BEGIN')
     try {
-      await writeAirportGuides(db, done.has('airport-guides-v1'))
+      if (!done.has('airport-guides-v2')) await writeAirportGuides(db, done.has('airport-guides-v1'))
+      if (!done.has('fare-quotes-v1')) await writeFareQuotes(db)
       await db.query('COMMIT')
     } catch (error) { await db.query('ROLLBACK'); throw error }
     return
@@ -87,8 +88,17 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
     await insertMissing(db, 'flight_routes', 'id', routes)
     await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1')")
     await writeAirportGuides(db, done.has('airport-guides-v1'))
+    await writeFareQuotes(db)
     await db.query('COMMIT')
   } catch (error) { await db.query('ROLLBACK'); throw error }
+}
+
+async function writeFareQuotes(db: SeedDatabase) {
+  await db.query('CREATE TABLE IF NOT EXISTS flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT NOT NULL, fare_cents INTEGER NOT NULL)')
+  const fares = [108000, 110000, 106000, 112000, 105800, 109000, 112800]
+  const quotes = fares.map((cents, i) => [Date.UTC(2026, 5, 1 + i), 'GIG-LHR', cents])
+  await insertMissing(db, 'flight_fare_quotes', 'quoted_at_ms', quotes)
+  await db.query("INSERT INTO flight_sample_import VALUES ('fare-quotes-v1')")
 }
 
 // Fictional passenger guides share airport codes with the directory and the route graph.

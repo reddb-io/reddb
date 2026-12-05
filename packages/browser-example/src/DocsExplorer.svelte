@@ -90,7 +90,7 @@
           <option value="">Choose a table</option>{#each tables as table}<option value={table}>{table}</option>{/each}
         </select></label>
       {/if}
-      {#if flight}<Button variant="secondary" disabled={busy} onclick={viewQuery}>View query in console</Button>{/if}
+      {#if result}<Button variant="secondary" disabled={busy} onclick={viewQuery}>View query in console</Button>{/if}
       <Button variant="ghost" disabled={busy} onclick={edit}>Edit SQL</Button>
     </div>
     {#if flight && cityCount}
@@ -121,6 +121,14 @@
       {#if flight}<p class="result-summary" role="status"><strong>{source} → {target}</strong><br>{result.summary}</p>
       {:else}<p class="result-summary"><strong>{title}</strong> · {result.rows.length} {result.rows.length === 1 ? 'row' : 'rows'}
         {#if result.path} · {result.path.join(' → ')} ({result.path.length - 1} hops){/if}</p>{/if}
+      {#if result.series && result.rows.length}
+        <section class="visualization" aria-label="Fare history chart">
+          {#await import('../../../vendor/ds/kits/data/src/TimeSeries.svelte') then chart}
+            <chart.default label="Rio–London quotes and forecast in euros" data={result.series} curve="linear" height={170}
+              format={n => '€' + n.toFixed(0)} formatX={n => new Date(n).toISOString().slice(5, 10)} />
+          {/await}
+        </section>
+      {/if}
       {#if !flight || result.rows.length}
       <section class="visualization" aria-label={view === 'document' ? 'Document visualization' : view === 'graph' ? 'Graph visualization' : 'Table visualization'}>
       <div class="tools-row view-toolbar"><h3>{view === 'document' ? 'JSON document' : view === 'graph' ? 'Graph canvas' : 'Result table'}</h3>

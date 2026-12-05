@@ -15,6 +15,7 @@ const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
   { path: 'getting-started', file: 'getting-started', title: 'Run your first query', summary: 'Run SQL in your browser and with the RedDB CLI.' },
   { path: 'types', file: 'types', title: 'Data types', summary: 'Explore the RedDB type system and run typed queries.' },
+  { path: 'types/flight-fares', file: 'flight-fares', title: 'Flight fare lab', summary: 'Explore fare history, a moving average, a local API and cache hits.' },
   { path: 'algorithms', file: 'algorithms', title: 'Algorithms', summary: 'Explore graph algorithms and vector search in RedDB.' },
 ]
 const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')

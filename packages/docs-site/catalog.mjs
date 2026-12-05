@@ -27,6 +27,7 @@ export const examples = {
     ['São Paulo → Rio', 'São Paulo · BR-SP', 'Rio De Janeiro · BR-RJ'],
     ['Rio → London', 'Rio De Janeiro · BR-RJ', 'London · GB-ENG'],
   ]],
+  fareHistory: ['Plot the Rio–London quotes', "SELECT quoted_at_ms, fare_cents FROM flight_fare_quotes\nWHERE route = 'GIG-LHR' ORDER BY quoted_at_ms"],
   tripAirports: ['Look up the four airports', `SELECT code, city, name FROM flight_airports\nWHERE code IN ${tripAirports} ORDER BY code`],
   tripGuides: ['Compare the four arrival guides', `SELECT airport_code, guide.arrival.meeting_point AS meeting_point,\n       guide.arrival.languages AS languages\nFROM flight_airport_guides WHERE airport_code IN ${tripAirports}\nORDER BY airport_code`],
   rioGuide: ['Open the Galeão arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'GIG'"],

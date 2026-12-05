@@ -10,6 +10,25 @@ The documentation sample opens a browser-owned RedDB file with the full flight n
 
 To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. During the build, the pinned browser Wasm writes a compressed native database image. On first use the browser restores it into OPFS. Existing documentation files import missing records in two resumable transactions. Browse countries, cities, airports, coordinates and directed connections from the local tables. The four hubs connect the regions. The types guide uses Lisbon for table lookups, JSON arrival guides and graph traversal. Orlando, São Paulo, Rio de Janeiro and London share three itinerary presets and four airport document lookups. The eight fictional passenger guides are versioned so existing files receive only new examples and retain local edits and deletions. Fares are in euro cents and durations are in minutes.
 
+### Flight fare lab
+
+The [flight fare lab](pages/flight-fares.html) keeps seven fictional GIG–LHR quotes in the sample file. Older files add the quotes in one transaction and retain subsequent edits. A service worker scoped to the lab serves a read-only GET from the calling tab’s selected database. Successful responses have a 30-second application cache keyed by the open database handle. The server examples use native time-series collections, REST publications and Blob Cache.
+
+The browser fits a trailing three-quote baseline with RedDB’s Rust `AvgAggregator`. The small, checked-in [Wasm module](../packages/browser-example/src/fare-stats.wasm) exports only `mean_of_three`. To rebuild it after changing the [Rust adapter](../crates/reddb-engine/examples/docs_fare_stats.rs) or the aggregate, run these commands from the repository root with Clang, Rust 1.95 and the Binaryen 123 command-line tools.
+
+```sh
+rustup target add --toolchain 1.95.0 wasm32-unknown-unknown
+CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  RUSTFLAGS="--remap-path-prefix=$HOME=/build" \
+  cargo +1.95.0 build --locked --release --target wasm32-unknown-unknown \
+    --no-default-features -p reddb-io-engine --example docs_fare_stats
+out="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples"
+echo '[{"name":"avg","export":"mean_of_three","root":true}]' > "$out/fare-exports.json"
+wasm-metadce "$out/docs_fare_stats.wasm" --all-features --graph-file "$out/fare-exports.json" -o "$out/fare-slim.wasm"
+wasm-opt "$out/fare-slim.wasm" -Oz --strip-debug --strip-producers -S -o "$out/fare.wat"
+wasm-as "$out/fare.wat" -o packages/browser-example/src/fare-stats.wasm
+```
+
 ## Preview
 
 From the repository root, build the browser tools and serve the assembled site locally.
