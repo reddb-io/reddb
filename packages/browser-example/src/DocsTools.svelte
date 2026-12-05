@@ -10,6 +10,7 @@
   import DocsExplorer from './DocsExplorer.svelte'
   import { analyzeGraph, type Rows, type Result } from './docs-graph'
   import * as engine from './docs-engine'
+  import { isFlightMode, planFlight } from './docs-flights'
 
   import type { TimeInterval } from '../vendor/docs-ds/kits/data/dist/src/intervals'
   import type { RequestPhase } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
@@ -40,6 +41,7 @@
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let title = $state('Query result'), error = $state(''), status = $state('')
   let result = $state<Result>(), edges = $state<Rows>(), tables = $state<string[]>([])
+  let airports = $state(new Map<string, string>())
   let editor = $state<HTMLTextAreaElement>()
   let panelVersion = $state(0), composing = $state(false), outcome = $state('all')
   const shown = $derived(history.filter(entry => outcome === 'all' || entry.status === outcome))
@@ -57,7 +59,10 @@
     try { sessionStorage.setItem(historyKey, JSON.stringify(entries)); storageNote = '' }
     catch { storageNote = 'Session storage is unavailable or full. New queries are kept on this page.' }
   }
-  function resetResult() { result = undefined; edges = undefined; tables = []; error = ''; status = '' }
+  function resetResult() {
+    result = undefined; edges = undefined; tables = []; error = ''; status = ''
+    if (isFlightMode(mode)) { mode = ''; airports = new Map() }
+  }
 
   async function execute() {
     if (busy || !sql.trim()) return
@@ -66,25 +71,47 @@
     const time = new Date(), began = performance.now()
     let summary = ''
     const phases: RequestPhase[] = []
+    let phaseStart = began, phase = 'Wasm query'
+    function finishPhase() {
+      const now = performance.now()
+      phases.push({ label: phase, startMs: phaseStart - began, durationMs: now - phaseStart })
+      phaseStart = now
+    }
+    const flight = isFlightMode(algorithm)
+    const criterion = algorithm === 'flight-fare' ? 'Lowest fare' : 'Fewest connections'
     try {
+      if (flight) {
+        phase = 'Load airport catalog'
+        airports = await engine.flightAirports()
+        finishPhase()
+      }
+      phase = 'Wasm query'
       const data = await engine.query(statement)
-      const queryEnd = performance.now() - began
-      phases.push({ label: 'Wasm query', startMs: 0, durationMs: queryEnd })
+      finishPhase()
       const mutation = /^(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b/i.test(statement.trim()) && data.columns[0] === 'affectedRows'
       summary = mutation ? String(data.rows[0]?.[0] ?? 0) + ' rows affected' : data.rows.length + ' rows returned'
-      result = algorithm ? analyzeGraph(algorithm, data, start, end) : data
-      if (algorithm) phases.push({ label: 'Graph analysis', startMs: queryEnd, durationMs: performance.now() - began - queryEnd })
+      if (flight) {
+        phase = algorithm === 'flight-fare' ? 'Dijkstra · lowest fare' : 'BFS · fewest connections'
+        result = planFlight(data, airports, start, end, algorithm)
+        finishPhase()
+      } else if (algorithm) {
+        phase = 'Graph analysis'
+        result = analyzeGraph(algorithm, data, start, end)
+        finishPhase()
+      } else result = data
       if (data.columns.includes('origin') && data.columns.includes('destination')) edges = data
     } catch (e) {
-      if (!phases.length) phases.push({ label: 'Wasm query', startMs: 0, durationMs: performance.now() - began })
+      finishPhase()
       error = e instanceof Error ? e.message : String(e)
     } finally {
       status = error ? 'Failed' : summary
       save([...history, {
         id: crypto.randomUUID(), sql: statement, mode: algorithm, start, end, method: statement.trim().split(/\s+/)[0].toUpperCase(),
-        target: statement.trim().replace(/^\S+\s*/, ''), source: engine.databaseName() || 'Wasm', timeLabel: time.toLocaleTimeString(),
+        target: flight ? start + ' → ' + end + ' · ' + criterion : statement.trim().replace(/^\S+\s*/, ''),
+        source: engine.databaseName() || 'Wasm', timeLabel: time.toLocaleTimeString(),
         startedAt: performance.timeOrigin + began, durationMs: performance.now() - began, phases,
-        status: error ? 'Error' : 'OK', requestBody: statement, responseBody: summary,
+        status: error ? 'Error' : 'OK', requestBody: flight ? engine.airportQuery + ';\n\n' + statement : statement,
+        responseBody: flight && result ? summary + '\n' + result.summary : summary,
         error: error || undefined,
       }])
       busy = false
@@ -114,12 +141,20 @@
     await tick()
     editor?.focus()
   }
+  async function viewQuery() {
+    panelVersion++
+    outcome = 'all'; composing = false; drawerOpen = false; consoleOpen = true
+    await tick()
+    toolsEdge.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus()
+  }
   function openExample(figure: HTMLElement) {
     if (busy) return
     sql = figure.querySelector('code')!.textContent ?? ''
     title = figure.querySelector('figcaption span')?.textContent?.replace('›_', '').trim() || 'Example'
     mode = figure.dataset.graph ? figure.dataset.example! : ''
-    source = 'Harbor'; target = 'Observatory'
+    if (figure.dataset.example === 'itinerary') {
+      mode = 'flight-stops'; source = 'Lisbon'; target = 'Rome'
+    } else { source = 'Harbor'; target = 'Observatory' }
     void execute()
   }
   onMount(() => {
@@ -193,4 +228,4 @@
   </div>
 {/if}
 </div>
-<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} {mode} bind:source bind:target {browse} {inspect} edit={() => editEntry()} rerun={execute}/>
+<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} bind:mode bind:source bind:target {airports} {browse} {inspect} {viewQuery} edit={() => editEntry()} rerun={execute}/>

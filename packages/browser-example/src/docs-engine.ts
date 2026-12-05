@@ -63,6 +63,43 @@ export async function openSample() {
   return { name: selected, tables: [...new Set((await db.catalog()).rows.map(row => String(row[0])))] }
 }
 
+export const airportQuery = 'SELECT code, city FROM flight_airports ORDER BY code'
+
+export async function flightAirports(): Promise<Map<string, string>> {
+  const db = await current()
+  const names = new Set((await db.catalog()).rows.map(row => row[0]))
+  const tables = ['flight_countries', 'flight_cities', 'flight_airports', 'flight_routes']
+  if (!tables.some(table => names.has(table))) {
+    await db.query('BEGIN')
+    try {
+      await db.query('CREATE TABLE flight_countries (code TEXT PRIMARY KEY, name TEXT NOT NULL)')
+      await db.query("INSERT INTO flight_countries VALUES ('PT','Portugal'), ('ES','Spain'), ('FR','France'), ('IT','Italy'), ('NO','Norway')")
+      await db.query('CREATE TABLE flight_cities (name TEXT PRIMARY KEY, country_code TEXT NOT NULL, is_capital BOOLEAN NOT NULL)')
+      await db.query("INSERT INTO flight_cities VALUES ('Lisbon','PT',true), ('Madrid','ES',true), ('Paris','FR',true), ('Rome','IT',true), ('Oslo','NO',true)")
+      await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY, city TEXT NOT NULL, name TEXT NOT NULL)')
+      await db.query("INSERT INTO flight_airports VALUES ('LIS','Lisbon','Humberto Delgado'), ('MAD','Madrid','Barajas'), ('CDG','Paris','Charles de Gaulle'), ('FCO','Rome','Fiumicino'), ('CIA','Rome','Ciampino'), ('OSL','Oslo','Gardermoen')")
+      await db.query('CREATE TABLE flight_routes (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, destination TEXT NOT NULL, minutes INTEGER NOT NULL, fare_cents INTEGER NOT NULL)')
+      await db.query(`INSERT INTO flight_routes VALUES
+        (1,'LIS','FCO',180,16000), (2,'LIS','MAD',75,4000), (3,'MAD','CIA',145,5500),
+        (4,'LIS','CDG',150,12500), (5,'MAD','CDG',125,7000), (6,'CDG','FCO',125,10000),
+        (7,'FCO','LIS',190,15000), (8,'CIA','MAD',145,6500), (9,'MAD','LIS',85,4500),
+        (10,'CDG','MAD',125,6200)`)
+      await db.query('COMMIT')
+    } catch (error) {
+      await db.query('ROLLBACK')
+      throw error
+    }
+  } else if (!tables.every(table => names.has(table))) {
+    throw new Error('This database has an incomplete flight dataset. Choose another documentation database or restore a complete backup.')
+  }
+  const airports = new Map<string, string>()
+  for (const [code, city] of (await db.query(airportQuery)).rows) {
+    if (typeof code !== 'string' || typeof city !== 'string') throw new Error('Airport codes and cities must be text.')
+    airports.set(code, city)
+  }
+  return airports
+}
+
 export async function files(): Promise<string[]> {
   const root = await navigator.storage.getDirectory()
   let directory: FileSystemDirectoryHandle

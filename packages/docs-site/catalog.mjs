@@ -13,6 +13,7 @@ export const families = {
 }
 
 export const examples = {
+  itinerary: ['Plan a flight itinerary', 'SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nORDER BY id'],
   first: ['First query', 'SELECT 42 AS answer'],
   stations: ['Active stations', 'SELECT id, name, active\nFROM stations\nWHERE active = true\nORDER BY id'],
   bfs: ['Trace a route', 'SELECT origin, destination\nFROM routes\nORDER BY id'],

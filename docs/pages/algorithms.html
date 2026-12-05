@@ -1,5 +1,9 @@
 <h1>Algorithms</h1>
-<p class="lead">Find a route through a graph or rank points by distance. Try both on the same four-station network.</p>
+<p class="lead">Plan a flight between capitals, trace a path across stations, or rank nearby points.</p>
+<h2 id="lisbon-to-rome">Lisbon to Rome</h2>
+<p>Choose two of five European capitals and compare the fewest connections with the lowest fare. A direct flight from Lisbon reaches Rome Fiumicino (FCO) for €160. Flying via Madrid reaches Rome Ciampino (CIA) for €95. Oslo has an airport but no flights in this sample.</p>
+<p>Run the example to load the flight tables into your local documentation database. RedDB Wasm reads the directed flights. In the drawer, breadth-first search counts legs and Dijkstra sums fares in cents. The flights, fares and durations are fictional.</p>
+{{example:itinerary}}
 <h2 id="find-a-shortest-path">Find a shortest path</h2>
 <p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the endpoints in the data explorer to explore another route.</p>
 {{example:bfs}}

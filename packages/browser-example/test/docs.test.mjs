@@ -150,6 +150,63 @@ test('published reference pages execute their own examples, including stored and
   await page.close()
 })
 
+test('Lisbon to Rome reads local flights, compares city itineraries and records query and routing timings', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  try {
+    await page.goto(url + 'algorithms/#lisbon-to-rome')
+    const run = page.locator('[data-example=itinerary] [data-run]')
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    const from = drawer.getByLabel('Departure city'), to = drawer.getByLabel('Arrival city')
+    const criterion = drawer.getByLabel('Route criterion')
+    await run.click()
+    await finished(page)
+    assert.deepEqual(await from.locator('option').allTextContents(), ['Lisbon', 'Madrid', 'Oslo', 'Paris', 'Rome'])
+    assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€160.00'])
+    assert.match(await drawer.locator('.result-summary').innerText(), /0 connections · €160.00/)
+
+    await criterion.selectOption('flight-fare')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'MAD', '75', '€40.00', 'MAD', 'CIA', '145', '€55.00'])
+    assert.match(await drawer.locator('.result-summary').innerText(), /LIS → MAD → CIA · 1 connection · €95.00/)
+    await drawer.getByRole('button', { name: 'Graph view', exact: true }).click()
+    assert.ok(await drawer.getByLabel('Route only').isChecked())
+    await drawer.getByRole('button', { name: 'View query in console' }).click()
+    const panel = page.locator('[data-developer-panel]')
+    assert.match(await panel.innerText(), /Lisbon → Rome · Lowest fare/)
+    await panel.getByText(/SELECT origin, destination, minutes, fare_cents\s+FROM flight_routes/, { exact: false }).first().waitFor()
+    await panel.getByRole('tab', { name: 'Timing', exact: true }).click()
+    const phases = panel.getByRole('table', { name: 'Measured phases' })
+    for (const label of ['Load airport catalog', 'Wasm query', 'Dijkstra · lowest fare']) {
+      const row = phases.getByRole('row', { name: new RegExp(label) })
+      assert.match(await row.innerText(), /ms|\bs\b/)
+    }
+    await panel.getByRole('button', { name: 'Edit query' }).click()
+    await page.getByLabel('SQL editor').press('Control+Enter')
+    await finished(page)
+    assert.equal(await criterion.inputValue(), 'flight-fare')
+    await from.selectOption('Rome')
+    await drawer.getByText(/Already in Rome · 0 flights/).waitFor()
+    await to.selectOption('Lisbon')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /CIA → MAD → LIS · 1 connection · €110.00/)
+    await to.selectOption('Oslo')
+    await drawer.getByText(/No flight route from Rome to Oslo/).waitFor()
+    assert.equal(await drawer.locator('[data-table-explorer], [data-graph-explorer]').count(), 0)
+
+    // A saved fare edit must drive planning after reload, without reinstalling the sample.
+    await page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.query('UPDATE flight_routes SET fare_cents = 8000 WHERE id = 1')
+    }, url)
+    await page.reload()
+    await run.click()
+    await finished(page)
+    await criterion.selectOption('flight-fare')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€80.00'])
+  } finally { await page.close() }
+})
+
 test('landing links enter the reader without requiring JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
   await page.goto(url)
