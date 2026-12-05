@@ -136,7 +136,13 @@ export interface DatabaseSessionBridge {
 export function createInteropDatabaseSession(options?: { worker?: Worker }): DatabaseSessionBridge
 
 /** The Rust embedded driver. Omit name for an isolated in-memory database. */
-export function openEmbedded(options?: { name?: string; create?: boolean; worker?: Worker }): Promise<{
+export function openEmbedded(options?: {
+  name?: string
+  create?: boolean
+  worker?: Worker
+  /** Statements to execute only on creation, before returning the new database. */
+  initialSql?: readonly string[]
+}): Promise<{
   invoke(method: string, params?: Record<string, unknown>): Promise<unknown>
   query(sql: string, params?: readonly unknown[]): Promise<{
     columns: string[]; rows: unknown[][]; statement: string; affected: number | { $uint: string }

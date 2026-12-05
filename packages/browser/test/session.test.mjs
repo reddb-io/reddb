@@ -430,3 +430,36 @@ for (const name of selected) test(`${name}: a sampled slow query keeps its embed
     assert.deepEqual(rows, [[0]])
   } finally { await browser.close() }
 })
+
+for (const name of selected) test(`${name}: embedded initialization runs only when the database is created`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const options = { name: 'seeded', create: true, initialSql: [
+        'CREATE TABLE items (id INTEGER PRIMARY KEY)',
+        'INSERT INTO items (id) VALUES (1), (2)',
+      ] }
+      // A failed initializer must release ownership and let the next open retry.
+      let rejected = false
+      try { await openEmbedded({ ...options, initialSql: [...options.initialSql, 'SELECT FROM WHERE'] }) }
+      catch { rejected = true }
+      let missing
+      try { await (await openEmbedded({ name: options.name })).close() }
+      catch (error) { missing = error.code }
+      let db = await openEmbedded(options)
+      let initial
+      try {
+        initial = (await db.query('SELECT id FROM items ORDER BY id')).rows
+        await db.query('DELETE FROM items')
+      } finally { await db.close() }
+      db = await openEmbedded(options)
+      try {
+        return { rejected, missing, initial, reopened: (await db.query('SELECT id FROM items')).rows }
+      } finally { await db.close() }
+    }, prefix)
+    assert.deepEqual(result, { rejected: true, missing: 'DATABASE_NOT_FOUND', initial: [[1], [2]], reopened: [] })
+  } finally { await browser.close() }
+})

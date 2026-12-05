@@ -188,9 +188,12 @@ export async function openDatabase(options) {
 }
 
 /** Open the same embedded RPC session as native drivers, in memory or a named OPFS file. */
-export async function openEmbedded({ name, create = false, worker } = {}) {
+export async function openEmbedded({ name, create = false, worker, initialSql = [] } = {}) {
   if (name !== undefined) validateFileOptions(name, create)
-  const client = createClient(worker, { name, create })
+  if (!Array.isArray(initialSql) || initialSql.some(sql => typeof sql !== 'string')) {
+    throw new BrowserError('INVALID_ARGUMENT', 'Expected an array of initial SQL statements')
+  }
+  const client = createClient(worker, { name, create, initialSql })
   await client.ready
   const invoke = (method, params = {}) => client.call('invoke', { method, params })
   return {

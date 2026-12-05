@@ -56,15 +56,15 @@ ORDER BY a.id</textarea>
     finally { run.disabled = false }
   }
   try {
-    try { db = await openEmbedded({ name: 'preview-embedded', create: true }) }
+    const initialSql = [
+      'CREATE TABLE exemplo (id INTEGER PRIMARY KEY, nome TEXT)',
+      "INSERT INTO exemplo (id,nome) VALUES (1,'Ada'),(2,'Linus')",
+    ]
+    try { db = await openEmbedded({ name: 'preview-embedded', create: true, initialSql }) }
     catch (error) {
       if (error.code !== 'STORAGE_UNSUPPORTED') throw error
-      db = await openEmbedded()
+      db = await openEmbedded({ initialSql })
       document.querySelector('#storage').textContent = 'Console em memória. Os dados desta sessão se perdem ao fechar a página.'
-    }
-    await db.query('CREATE TABLE IF NOT EXISTS exemplo (id INTEGER PRIMARY KEY, nome TEXT)')
-    if ((await db.query('SELECT COUNT(*) AS n FROM exemplo')).rows[0][0] === 0) {
-      await db.query("INSERT INTO exemplo (id,nome) VALUES (1,'Ada'),(2,'Linus')")
     }
     run.onclick = execute
     await execute()
