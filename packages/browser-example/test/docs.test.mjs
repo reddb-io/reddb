@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { readFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { extname, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { after, before, test } from 'node:test'
+import { chromium } from 'playwright'
+import { families } from '../../docs-site/catalog.mjs'
+
+const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
+let browser, server, url = process.env.REDDB_DOCS_TEST_URL
+before(async () => {
+  if (!url) {
+    const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css', '.svg': 'image/svg+xml' }
+    server = createServer(async (req, res) => {
+      const path = new URL(req.url, 'http://localhost').pathname
+      if (!path.startsWith('/reddb/')) return res.writeHead(404).end()
+      const target = resolve(root, path.slice(7) + (path.endsWith('/') ? 'index.html' : ''))
+      if (!target.startsWith(resolve(root) + sep)) return res.writeHead(404).end()
+      try {
+        const body = await readFile(target)
+        res.writeHead(200, { 'Content-Type': types[extname(target)] || 'application/octet-stream' }).end(body)
+      } catch { res.writeHead(404).end() }
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    url = 'http://127.0.0.1:' + server.address().port + '/reddb/'
+  }
+  browser = await chromium.launch()
+})
+after(async () => {
+  await browser?.close()
+  if (server) await new Promise(resolve => server.close(resolve))
+})
+
+async function finished(page) {
+  await page.waitForFunction(() => !document.querySelector('#execute').disabled && document.querySelector('#result table, #result .error'))
+  const error = page.locator('#result .error')
+  assert.equal(await error.count(), 0, (await error.allTextContents()).join(' '))
+}
+const cells = page => page.locator('#result td').allTextContents()
+
+test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  const paths = ['', 'getting-started/', 'types/', 'algorithms/']
+  for (const [family, slugs] of Object.entries(families)) {
+    for (const slug of slugs) paths.push((family === 'types' ? '' : 'algorithms/') + family + '/' + slug + '/')
+  }
+  const failures = []
+  page.on('pageerror', e => failures.push(e.message))
+  for (const path of paths) {
+    await page.goto(url + path)
+    for (const button of await page.locator('[data-run]').all()) {
+      await button.click()
+      await finished(page)
+      const values = await cells(page)
+      assert.ok(values.length, path)
+      if (!path) assert.deepEqual(values, ['42'])
+      if (path.endsWith('/pathfinding/')) assert.deepEqual(values, ['Harbor → Market → Observatory', '2'])
+      if (path.endsWith('/cycles/')) assert.deepEqual(values, ['false'])
+      if (path.endsWith('/hnsw/')) assert.deepEqual(values, ['Harbor', '5', 'Market', '25'])
+      await page.keyboard.press('Escape')
+    }
+  }
+  assert.deepEqual(failures, [])
+  await page.close()
+})
+
+test('reader controls, editable results, recovery and independent tabs', async () => {
+  const context = await browser.newContext({ viewport: { width: 1366, height: 800 } })
+  const page = await context.newPage()
+  const wasm = []
+  page.on('request', req => { if (req.url().includes('.wasm')) wasm.push(req.url()) })
+  await page.goto(url + 'algorithms/')
+  const menu = page.getByRole('button', { name: 'Toggle contents' })
+  await menu.click()
+  assert.equal(await page.locator('#sidebar').isVisible(), false)
+  await page.reload()
+  assert.equal(await menu.getAttribute('aria-expanded'), 'false')
+  assert.equal(wasm.length, 0)
+  const example = page.locator('[data-example=bfs] [data-run]')
+  await example.click()
+  await finished(page)
+  assert.ok(wasm.length)
+  await page.locator('#target').fill('Garden')
+  await page.locator('#execute').click()
+  await finished(page)
+  assert.deepEqual(await cells(page), ['Harbor → Garden', '1'])
+  await page.getByRole('button', { name: 'Switch to SQL' }).click()
+  await page.locator('#sql').fill('SELECT missing FROM stations')
+  await page.keyboard.press('Control+Enter')
+  await page.locator('#result .error').waitFor()
+  await page.locator('#sql').fill('SELECT 6 * 7 AS edited')
+  await page.keyboard.press('Control+Enter')
+  await finished(page)
+  assert.deepEqual(await cells(page), ['42'])
+  await page.keyboard.press('Escape')
+  assert.ok(await example.evaluate(el => el === document.activeElement))
+  await page.getByRole('button', { name: 'Developer console' }).click()
+  assert.equal(await page.locator('#sql').inputValue(), 'SELECT 6 * 7 AS edited')
+
+  const other = await context.newPage()
+  await other.goto(url + 'types/')
+  await other.locator('[data-run]').click()
+  await finished(other)
+  assert.ok((await cells(other)).includes('Market'))
+  await context.close()
+})
+
+test('mobile dock, menu and console support a narrow viewport', async () => {
+  const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
+  await page.goto(url)
+  const rail = page.getByRole('navigation', { name: 'Documentation sections' })
+  assert.equal(await page.locator('#sidebar').isVisible(), false)
+  const { y, height } = await rail.boundingBox()
+  assert.equal(Math.round(y + height), 780)
+  await rail.getByRole('link', { name: 'Types' }).click()
+  await page.getByRole('button', { name: 'Toggle contents' }).click()
+  await page.getByRole('navigation', { name: 'Documentation menu' }).getByRole('link', { name: 'Geo Types' }).click()
+  await page.locator('[data-run]').click()
+  await finished(page)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  await page.getByRole('button', { name: 'Close console' }).click()
+  assert.equal(await page.locator('#console').isVisible(), false)
+  await page.close()
+})

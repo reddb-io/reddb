@@ -1,0 +1,98 @@
+import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Marked } from 'marked'
+import { sections, families, examples, exampleFor, graphActions } from './catalog.mjs'
+
+const repo = fileURLToPath(new URL('../../', import.meta.url))
+const docs = resolve(repo, 'docs')
+const output = resolve(process.argv[2] ?? resolve(repo, 'dist/docs'))
+const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy/'
+const layout = await readFile(resolve(docs, 'layout.html'), 'utf8')
+const pages = [
+  { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
+  { path: 'getting-started', file: 'getting-started', title: 'Run your first query', summary: 'Run SQL in your browser and with the RedDB CLI.' },
+  { path: 'types', file: 'types', title: 'Data types', summary: 'Explore the RedDB type system and run typed queries.' },
+  { path: 'algorithms', file: 'algorithms', title: 'Algorithms', summary: 'Explore graph algorithms and vector search in RedDB.' },
+]
+const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+const icon = path => `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`
+const referencePaths = new Map()
+for (const [family, slugs] of Object.entries(families)) {
+  for (const slug of slugs) {
+    const source = await readFile(resolve(docs, 'legacy', family, slug + '.md'), 'utf8')
+    const [, title, body] = /^# ([^\r\n]+)\r?\n+([\s\S]*)$/.exec(source)
+    const path = (family === 'types' ? 'types/' : 'algorithms/' + family + '/') + slug
+    referencePaths.set('/' + family + '/' + slug + '.md', path)
+    pages.push({ path, title, summary: title + ' reference for RedDB.', family, slug, body })
+  }
+}
+
+function example(id) {
+  const [name, sql] = examples[id]
+  const code = escape(sql).replace(/\b(SELECT|AS|FROM|WHERE|ORDER BY|LIMIT|CAST|true|false)\b/g, '<b>$1</b>')
+  const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span><button data-run>▷ &nbsp; Run example</button></div></figure>`
+}
+
+for (const page of pages) {
+  const sectionPath = page.path.split('/')[0]
+  const section = sections.find(item => item.path === sectionPath)
+  const root = page.path ? '../'.repeat(page.path.split('/').length) : './'
+  const href = path => root + (path ? path + '/' : '')
+  const link = item => `<a href="${href(item.path)}"${item.path === page.path ? ' aria-current="page"' : ''}>${escape(item.file === 'home' ? 'Overview' : item.title)}</a>`
+  const list = family => pages.filter(item => item.family === family).map(link).join('')
+  let nav = '<div class="nav-group"><h3>Documentation</h3>' + pages.filter(item => item.file).map(link).join('') + '</div>'
+    + Object.keys(families).filter(f => sectionPath === (f === 'types' ? 'types' : 'algorithms')).map(f =>
+      '<div class="nav-group"><h3>' + ({ types: 'Types', graph: 'Graph', vectors: 'Vectors' })[f] + '</h3>' + list(f) + '</div>').join('')
+  let article
+  if (page.file) {
+    article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
+      .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
+      .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
+      .replace('{{archiveTree}}', archive.replace('/blob/', '/tree/'))
+  } else {
+    const headings = []
+    const slugs = new Set()
+    const md = new Marked({ renderer: {
+      heading({ tokens, depth, text }) {
+        const base = text.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim().replace(/\s+/g, '-')
+        let id = base
+        for (let i = 1; slugs.has(id); i++) id = base + '-' + i
+        slugs.add(id)
+        if (depth === 2) headings.push('<a href="#' + id + '">' + escape(text) + '</a>')
+        return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>`
+      },
+    }, walkTokens(token) {
+      if (token.type !== 'link' || !token.href.startsWith('/')) return
+      const [source, anchor] = token.href.split('#')
+      const path = referencePaths.get(source)
+      token.href = (path ? href(path) : archive + source.slice(1)) + (anchor ? '#' + anchor : '')
+    } })
+    // Place the executable companion after the introduction, before the API reference.
+    const start = page.body.search(/^## /m)
+    const introduction = start < 0 ? '' : page.body.slice(0, start)
+    const reference = start < 0 ? page.body : page.body.slice(start)
+    const id = exampleFor(page.family, page.slug)
+    const note = Object.hasOwn(graphActions, id) ? 'Run the edge query in RedDB Wasm. The console computes the graph result in JavaScript. The native graph API is documented below.'
+      : page.family === 'graph' ? 'Inspect the outgoing edges of a sample graph in local SQL. The graph commands below use the RedDB server.'
+      : page.family === 'vectors' ? 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
+      : id === 'secrets' ? 'Try masking a query result. The encrypted column types described below require the RedDB server.'
+      : id === 'temperature' ? 'Try a numerical unit conversion. The native TEMPERATURE type below requires a newer engine than the browser package.'
+      : 'Try this SQL alongside the type reference.'
+    article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + '<p class="companion">' + note + '</p>'
+      + example(id) + md.parse(reference).replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
+    if (headings.length) nav = '<div class="nav-group"><h3>On this page</h3>' + headings.join('') + '</div>' + nav
+  }
+  const rail = sections.map(s => `<a href="${href(s.path)}"${s.path === section.path ? ' class="selected"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
+  const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary), article, section: section.label, rail, nav,
+    menuIcon: icon('M3 4h18v16H3z M9 4v16'), legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
+  const dest = resolve(output, page.path, 'index.html')
+  await mkdir(dirname(dest), { recursive: true })
+  await writeFile(dest, layout.replace(/{{(\w+)}}/g, (_, key) => values[key]))
+}
+
+await cp(resolve(docs, 'site'), output, { recursive: true })
+await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browser'), { recursive: true })
+await cp(resolve(docs, 'legacy/llms.txt'), resolve(output, 'llms.txt'))
+console.log(`Built ${pages.length} documentation pages in ${output}`)

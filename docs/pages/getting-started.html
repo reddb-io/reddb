@@ -1,0 +1,14 @@
+<h1>Run your first query</h1>
+<p class="lead">Run SQL in the browser, then use the same query in a local RedDB database.</p>
+{{example:first}}
+<h2 id="install">Install the CLI</h2>
+<p>Download the <code>red</code> executable for your operating system and architecture from the <a href="https://github.com/reddb-io/reddb/releases">RedDB releases</a>. Put it on your PATH and check the installed version.</p>
+<pre><code>red version</code></pre>
+<h2 id="start">Start the database</h2>
+<p>From a writable directory, create a folder for your database and start the local server. Leave this terminal open.</p>
+<pre><code>mkdir data
+red server --path ./data/first-query.rdb --bind 127.0.0.1:5050</code></pre>
+<h2 id="query">Run a query</h2>
+<p>In a second terminal, connect to the local router. The result has one column named <code>answer</code> with the value <code>42</code>.</p>
+<pre><code>red connect --query "SELECT 42 AS answer" 127.0.0.1:5050</code></pre>
+<p>To stop the server, press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the first terminal.</p>

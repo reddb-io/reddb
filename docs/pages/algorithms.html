@@ -1,0 +1,12 @@
+<h1>Algorithms</h1>
+<p class="lead">Find a route through a graph or rank points by distance. Try both on the same four-station network.</p>
+<h2>Find a shortest path</h2>
+<p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the endpoints in the console to explore another route.</p>
+{{example:bfs}}
+<h2>Rank nearest neighbors</h2>
+<p>For a point at the origin, squared Euclidean distance is <code>x × x + y × y</code>. Sorting by this value gives the same order as sorting by distance. The query examines every station and returns the two closest.</p>
+{{example:nearest}}
+<h2>Graph reference</h2>
+{{list:graph}}
+<h2>Vector reference</h2>
+{{list:vectors}}

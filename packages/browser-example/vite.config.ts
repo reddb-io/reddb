@@ -5,5 +5,15 @@ import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
   plugins: [tailwindcss(), svelte({ configFile: fileURLToPath(new URL('../../svelte.config.js', import.meta.url)) })],
-  build: { assetsInlineLimit: 0 },
+  build: {
+    assetsInlineLimit: 0,
+    rolldownOptions: {
+      input: {
+        playground: fileURLToPath(new URL('./index.html', import.meta.url)),
+        'docs-engine': fileURLToPath(new URL('./src/docs-engine.ts', import.meta.url)),
+      },
+      preserveEntrySignatures: 'strict',
+      output: { entryFileNames: chunk => chunk.name === 'docs-engine' ? 'docs-engine.js' : 'assets/[name]-[hash].js' },
+    },
+  },
 })

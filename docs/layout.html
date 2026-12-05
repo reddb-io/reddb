@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="{{description}}">
+  <title>{{title}}</title>
+  <link rel="icon" href="{{root}}vendor/design-system/reddb-symbol-color.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="{{root}}docs.css">
+  {{legacy}}
+  <script type="module" src="{{root}}workspace.js"></script>
+</head>
+<body data-root="{{root}}">
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="{{root}}" aria-label="RedDB documentation home"><img src="{{root}}vendor/design-system/reddb-horizontal-color.svg" alt="RedDB" width="98"><span>Docs</span></a>
+    <div class="top-actions"><a href="https://github.com/reddb-io/reddb">GitHub ↗</a>
+      <button class="console-toggle" data-console aria-controls="console" aria-expanded="false"><span aria-hidden="true">›_</span> Console</button>
+    </div>
+  </header>
+  <nav class="rail" aria-label="Documentation sections">{{rail}}</nav>
+  <div class="workspace">
+    <nav class="sidebar" id="sidebar" aria-label="Documentation menu">
+      <div class="panel-head"><strong>Contents</strong><button data-menu aria-controls="sidebar" aria-label="Hide contents">×</button></div>
+      {{nav}}
+    </nav>
+    <main id="content" tabindex="-1">
+      <div class="reading">
+        <div class="breadcrumb"><button data-menu aria-expanded="true" aria-controls="sidebar" aria-label="Toggle contents">{{menuIcon}}</button><span>Docs</span><span aria-hidden="true">/</span>{{section}}</div>
+        <article>{{article}}</article>
+        <footer><a href="{{root}}llms.txt">Documentation for agents ↗</a><a href="{{root}}browser/">Full browser playground ↗</a><a class="mobile-repo" href="https://github.com/reddb-io/reddb">GitHub ↗</a></footer>
+      </div>
+    </main>
+    <aside id="console" aria-labelledby="console-title" hidden>
+      <div class="panel-head"><h2 id="console-title">Query console</h2><button data-console aria-label="Close console" aria-controls="console">×</button></div>
+      <div class="console-body">
+        <label for="sql">SQL editor</label>
+        <textarea id="sql" spellcheck="false" autocapitalize="off">SELECT 42 AS answer</textarea>
+        <fieldset id="endpoints" hidden><legend>Breadth-first search</legend>
+          <label>From <input id="source" value="Harbor"></label><label>To <input id="target" value="Observatory"></label>
+        </fieldset>
+        <button id="execute" class="action">▷ &nbsp;Run query</button>
+        <button id="sql-only" hidden>Switch to SQL</button>
+        <p class="hint" id="scope">Runs in a local RedDB WebAssembly worker.</p>
+        <div class="result-head"><h3>Result</h3><span id="row-count"></span></div>
+        <div id="result" tabindex="0" aria-label="Query result"><p>Run a query to see its rows.</p></div>
+      </div>
+    </aside>
+  </div>
+  <div class="devbar"><button data-console aria-controls="console" aria-expanded="false"><span aria-hidden="true">›_</span> Developer console</button><span role="status" id="status">Idle</span></div>
+</body>
+</html>
