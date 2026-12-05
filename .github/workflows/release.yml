@@ -1158,7 +1158,7 @@ jobs:
 
   publish-bun-client:
     name: Publish @reddb-io/client-bun (npm)
-    needs: [plan, publish-github, verify-release-assets]
+    needs: [plan, publish-github, verify-release-assets, publish-js-client]
     runs-on: ubuntu-latest
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
@@ -1176,6 +1176,10 @@ jobs:
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
           node scripts/sync-version.js
           bash scripts/check-versions.sh
+      - name: Verify the version-matched JavaScript client is on npm
+        env:
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: test "$(npm view "@reddb-io/client@$VERSION" version)" = "$VERSION"
       - name: Verify pack
         working-directory: drivers/bun
         run: pnpm pack --pack-destination "$RUNNER_TEMP"

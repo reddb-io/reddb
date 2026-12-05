@@ -123,6 +123,7 @@ process.stdout.write(JSON.stringify(results));
             with self.subTest(publisher=publisher):
                 self.assertIn('publish-github', jobs[publisher]['needs'])
         self.assertIn('publish-js-driver', jobs['verify-published-sdk']['needs'])
+        self.assertIn('publish-js-client', jobs['publish-bun-client']['needs'])
 
 
 if __name__ == '__main__':

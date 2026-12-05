@@ -408,7 +408,8 @@ The release workflow enforces the contract automatically:
   creating a tag. The release builds test the native addons and shared ABI.
   The driver test job tests the C ABI consumers, Rust and JavaScript clients,
   Bun, a locally built Python wheel, and the asyncio driver before GitHub
-  publication. The registry jobs wait for the GitHub release.
+  publication. The registry jobs wait for the GitHub release. Bun publication
+  also waits for the matching JavaScript client to be available on npm.
 - `.github/workflows/release.yml` → job `verify-release-assets` runs
   `scripts/verify-release-assets.sh "$RELEASE_TAG"` after
   `publish-github` finishes uploading. Every `publish-js-*` job
