@@ -282,6 +282,7 @@ test("each enabled native Node addon must load before publication and after npm 
   assert.match(read("scripts/verify-release-assets.sh"), /reddb-node-\$\{suffix\}\.node/);
   const postPublishJob = workflow.slice(workflow.indexOf("\n  verify-published-sdk:\n"), workflow.indexOf("\n  publish-js-client:\n"));
   assert.match(postPublishJob, /needs: \[plan, platforms, publish-js-driver\]/);
+  assert.match(postPublishJob, /wait-for-npm-package\.sh "\$VERSION" @reddb-io\/sdk "\$platform_package"/);
   assert.match(postPublishJob, /test-published-sdk\.mjs/);
 });
 

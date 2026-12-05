@@ -426,9 +426,9 @@ The release workflow enforces the contract automatically:
   GH_TOKEN="$(gh auth token)" scripts/verify-release-assets.sh v1.0.5
   ```
 
-- After npm publication, each native runner installs the exact SDK version
-  from the registry and checks that the installed addon loads and can execute
-  SQL in-process.
+- After npm publication, each native runner waits for the registry to serve
+  the exact SDK and platform package versions, then installs the SDK and
+  checks that the installed addon loads and can execute SQL in-process.
 
 ### Recovering from a missing-asset release (lessons from v1.0.5)
 
