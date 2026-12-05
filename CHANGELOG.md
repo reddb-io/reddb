@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.48.10
+
 ## 1.48.9
 
 ### Patch Changes
