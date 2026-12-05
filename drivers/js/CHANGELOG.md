@@ -1,5 +1,11 @@
 # @reddb-io/sdk
 
+## 1.48.10
+
+### Patch Changes
+
+- [#3168](https://github.com/reddb-io/reddb/pull/3168) [`c7ddf82`](https://github.com/reddb-io/reddb/commit/c7ddf82a48ac64ad58a6ca8382f9522db5150bcf) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Restore the in-process Node addon in supported platform packages by updating its Cargo lockfile.
+
 ## 1.48.9
 
 ## 1.48.8
