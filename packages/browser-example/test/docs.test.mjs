@@ -6,6 +6,7 @@ import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright'
+import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
 import { families } from '../../docs-site/catalog.mjs'
 
 const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
@@ -140,8 +141,9 @@ test('published reference pages execute their own examples, including stored and
       const values = await cells(page)
       assert.ok(values.length, path)
       if (!path) assert.deepEqual(values, ['42'])
-      if (path.endsWith('/pathfinding/')) assert.deepEqual(values, ['Harbor → Market → Observatory', '2'])
-      if (path.endsWith('/cycles/')) assert.deepEqual(values, ['false'])
+      if (path.endsWith('/pathfinding/')) assert.deepEqual(values, ['LIS → FCO', '1'])
+      if (path.endsWith('/cycles/')) assert.deepEqual(values, ['true'])
+      if (path.endsWith('/properties/')) assert.deepEqual(values, ['36107', '72220'])
       if (path.endsWith('/hnsw/')) assert.deepEqual(values, ['Harbor', '5', 'Market', '25'])
       await page.keyboard.press('Escape')
     }
@@ -244,13 +246,32 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
   } finally { await page.close() }
 })
 
+test('a first SQL read opens the complete flight database before a city or graph is selected', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'getting-started/')
+    const counts = root => page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      const counts = []
+      for (const [table, key] of [['flight_countries','code'], ['flight_cities','name'], ['flight_airports','code'], ['flight_airport_locations','code'], ['flight_routes','id']]) {
+        counts.push((await engine.query('SELECT ' + key + ' FROM ' + table)).rows.length)
+      }
+      return counts
+    }, root)
+    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 72220])
+    await page.reload()
+    await page.route('**/flight-directory*.json', route => route.abort())
+    await page.route('**/flight-sample*.gz', route => route.abort())
+    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 72220])
+  } finally { await page.close() }
+})
+
 test('the expanded directory extends an existing flight database while preserving local fares and cities', async () => {
   const page = await browser.newPage()
   try {
     await page.goto(url + 'algorithms/#lisbon-to-rome')
-    await page.evaluate(async root => {
-      const engine = await import(new URL('browser/docs-engine.js', root))
-      // A pre-expansion database with a locally edited fare and a custom airport.
+    const image = await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+      // Restore an actual pre-expansion RedDB file with a local fare and a custom airport.
       for (const sql of [
         'CREATE TABLE flight_countries (code TEXT PRIMARY KEY, name TEXT NOT NULL)',
         'CREATE TABLE flight_cities (name TEXT PRIMARY KEY, country_code TEXT NOT NULL, is_capital BOOLEAN NOT NULL)',
@@ -258,8 +279,12 @@ test('the expanded directory extends an existing flight database while preservin
         'CREATE TABLE flight_routes (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, destination TEXT NOT NULL, minutes INTEGER NOT NULL, fare_cents INTEGER NOT NULL)',
         "INSERT INTO flight_airports VALUES ('LIS','Lisbon','Lisbon'),('FCO','Rome','Fiumicino'),('ZZZ','My City','Test Airport')",
         "INSERT INTO flight_routes VALUES (1,'LIS','FCO',180,8800),(100,'ZZZ','LIS',40,2400)"
-      ]) await engine.query(sql)
-    }, url)
+      ]) await db.query(sql)
+    })
+    await page.evaluate(async ({ root, bytes }) => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.restore(new File([Uint8Array.from(bytes)], 'legacy.rdb'))
+    }, { root: url, bytes: [...image] })
     await page.locator('[data-example=itinerary] [data-run]').click()
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€88.00'])
@@ -304,10 +329,10 @@ test('reader controls, editable results, recovery and independent tabs', async (
   await example.click()
   await finished(page)
   assert.ok(wasm.length)
-  await page.getByLabel('To', { exact: true }).fill('Garden')
+  await page.getByLabel('To', { exact: true }).fill('MAD')
   await page.getByRole('button', { name: 'Find path' }).click()
   await finished(page)
-  assert.deepEqual(await cells(page), ['Harbor → Garden', '1'])
+  assert.deepEqual(await cells(page), ['LIS → MAD', '1'])
   await page.getByRole('button', { name: 'Graph view', exact: true }).click()
   await page.getByRole('button', { name: 'Maximize explorer' }).click()
   const explorer = page.getByRole('dialog', { name: 'Data explorer' })

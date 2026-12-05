@@ -1,11 +1,11 @@
 <h1>Algorithms</h1>
-<p class="lead">Plan a flight between cities, trace a path across stations, or rank nearby points.</p>
+<p class="lead">Plan a flight between cities, trace a path between airports, or rank nearby points.</p>
 <h2 id="lisbon-to-rome">Flight itineraries · Lisbon to Rome and beyond</h2>
 <p>Choose cities across Europe, North America, Central America, the Caribbean and South America. Search by city, country or airport code, then compare the fewest connections with the lowest fare. A direct flight from Lisbon reaches Rome Fiumicino (FCO) for €160. Flying via Madrid reaches Rome Ciampino (CIA) for €95. Try São Paulo (GRU) to Madrid (MAD) for a transatlantic comparison.</p>
-<p>The offline directory includes municipalities served by land airports and seaplane bases in the <a href="https://ourairports.com/data/">OurAirports snapshot</a>. Region codes distinguish places with the same name. Run the example to load the selected cities and connecting hubs into your local documentation database. RedDB Wasm reads the directed flights. In the drawer, breadth-first search counts legs and Dijkstra sums fares in cents. The flights, fares and durations are fictional.</p>
+<p>The offline directory includes municipalities served by land airports and seaplane bases in the <a href="https://ourairports.com/data/">OurAirports snapshot</a>. Region codes distinguish places with the same name. Opening the sample installs a complete RedDB database in your browser. The itinerary and graph examples query the same 36,107 airports and 72,220 directed flight legs. Explore the flight tables in the drawer or edit them in the Developer Console. RedDB Wasm reads the directed flights. In the drawer, breadth-first search counts legs and Dijkstra sums fares in cents. The flights, fares and durations are fictional.</p>
 {{example:itinerary}}
 <h2 id="find-a-shortest-path">Find a shortest path</h2>
-<p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the endpoints in the data explorer to explore another route.</p>
+<p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the airport codes in the data explorer to trace another route, such as LIS to JFK.</p>
 {{example:bfs}}
 <h2 id="rank-nearest-neighbors">Rank nearest neighbors</h2>
 <p>For a point at the origin, squared Euclidean distance is <code>x × x + y × y</code>. Sorting by this value gives the same order as sorting by distance. The query examines every station and returns the two closest.</p>

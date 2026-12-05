@@ -1,7 +1,7 @@
 import { BrowserError, createRuntime, openDatabase, restoreDatabase, type Database, type Runtime } from '@reddb-io/browser'
 import RedDBWorker from '@reddb-io/browser/worker?worker'
 
-import { loadFlightCities, type Directory } from './flight-directory'
+import { populateFlights, seedStations } from './flight-directory'
 
 const selectionKey = 'reddb-docs-selected-database'
 const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
@@ -20,44 +20,65 @@ function remember(name: string) {
   try { sessionStorage.setItem(selectionKey, name) } catch {}
 }
 
-async function openFile(name: string, create = false) {
+async function openFile(name: string) {
   const worker = new RedDBWorker()
-  try { return await openDatabase({ name, create, worker }) }
+  try { return await openDatabase({ name, worker }) }
   catch (error) { worker.terminate(); throw error }
 }
 
-// Reuse the first available documentation database. Each open page exclusively
-// owns its file, so a transaction in one tab cannot affect another tab's query.
-async function openExample(): Promise<Database> {
-  for (let slot = 1; ; slot++) {
-    let db: Database
-    const name = 'reddb-docs-samples-v1-' + slot
-    try { db = await openFile(name, true) }
-    catch (error) {
-      if (error instanceof BrowserError && error.code === 'FILE_BUSY') continue
-      throw error
-    }
-    try {
-      if (!(await db.catalog()).rows.some(row => row[0] === 'stations')) {
-        await db.query('BEGIN')
-        await db.query('CREATE TABLE stations (id INTEGER PRIMARY KEY, name TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, active BOOLEAN NOT NULL)')
-        await db.query("INSERT INTO stations VALUES (1, 'Harbor', 1, 2, true), (2, 'Market', 4, 3, true), (3, 'Observatory', 7, 6, false), (4, 'Garden', 2, 5, true)")
-        await db.query("CREATE TABLE routes (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, destination TEXT NOT NULL, minutes INTEGER NOT NULL)")
-        await db.query("INSERT INTO routes VALUES (1, 'Harbor', 'Market', 4), (2, 'Harbor', 'Garden', 7), (3, 'Market', 'Observatory', 3), (4, 'Garden', 'Observatory', 6)")
-        await db.query('COMMIT')
-      }
-      remember(name)
-      return db
-    } catch (error) {
-      await db.close()
-      throw error
-    }
+async function prepareFile(db: Database, name: string) {
+  const catalog = (await db.catalog()).rows
+  const names = new Set(catalog.map(row => row[0]))
+  const legacyStations = ['id', 'name', 'x', 'y', 'active'].every(column => catalog.some(row => row[0] === 'stations' && row[1] === column))
+    && ['id', 'origin', 'destination', 'minutes'].every(column => catalog.some(row => row[0] === 'routes' && row[1] === column))
+  const legacyFlights = ['flight_countries', 'flight_cities', 'flight_airports', 'flight_routes'].every(table => names.has(table))
+  if (name.startsWith('reddb-docs-samples-') || names.has('flight_sample_import') || legacyFlights || legacyStations) {
+    if (!names.has('stations') && name.startsWith('reddb-docs-samples-')) await seedStations(db)
+    await populateFlights(db, names, async () => {
+      const response = await fetch(new URL('./flight-directory.json', import.meta.url))
+      if (!response.ok) throw new Error('Could not load the flight sample for this database upgrade.')
+      return response.json()
+    })
   }
 }
 
+async function createSample(name: string) {
+  const response = await fetch(new URL('../.generated/flight-sample.rdb.gz', import.meta.url))
+  if (!response.ok || !response.body) throw new Error('Could not download the RedDB sample. Open it again to retry.')
+  const bytes = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+  const worker = new RedDBWorker()
+  try { return await restoreDatabase({ name, backup: new Uint8Array(bytes), worker }) }
+  catch (error) { worker.terminate(); throw error }
+}
+
+async function openExample() {
+  for (let slot = 1; ; slot++) {
+    const name = selected || 'reddb-docs-samples-v1-' + slot
+    let db: Database
+    try {
+      try { db = await openFile(name) }
+      catch (error) {
+        if (selected || !(error instanceof BrowserError && error.code === 'DATABASE_NOT_FOUND')) throw error
+        db = await createSample(name)
+      }
+    } catch (error) {
+      if (!selected && error instanceof BrowserError && ['FILE_BUSY', 'DATABASE_EXISTS'].includes(error.code)) continue
+      throw error
+    }
+    try {
+      await prepareFile(db, name)
+      remember(name)
+      return db
+    } catch (error) { await db.close(); throw error }
+  }
+}
+
+let opening: Promise<Database> | undefined
 async function current() {
-  database ??= selected ? await openFile(selected) : await openExample()
-  return database
+  if (database) return database
+  opening ??= openExample()
+  try { database = await opening; return database }
+  finally { opening = undefined }
 }
 
 export async function openSample() {
@@ -65,42 +86,21 @@ export async function openSample() {
   return { name: selected, tables: [...new Set((await db.catalog()).rows.map(row => String(row[0])))] }
 }
 
-export const airportQuery = 'SELECT code, city FROM flight_airports ORDER BY code'
+const countryQuery = 'SELECT code, name FROM flight_countries'
+const cityQuery = 'SELECT name, country_code FROM flight_cities'
+const airportQuery = 'SELECT code, city FROM flight_airports ORDER BY code'
+export const catalogSql = [countryQuery, cityQuery, airportQuery].join(';\n')
 
-export async function flightAirports(directory: Directory, from: string, to: string): Promise<Map<string, string>> {
+export async function flightCatalog() {
   const db = await current()
-  const names = new Set((await db.catalog()).rows.map(row => row[0]))
-  const tables = ['flight_countries', 'flight_cities', 'flight_airports', 'flight_routes']
-  if (!tables.some(table => names.has(table))) {
-    await db.query('BEGIN')
-    try {
-      await db.query('CREATE TABLE flight_countries (code TEXT PRIMARY KEY, name TEXT NOT NULL)')
-      await db.query("INSERT INTO flight_countries VALUES ('PT','Portugal'), ('ES','Spain'), ('FR','France'), ('IT','Italy'), ('NO','Norway')")
-      await db.query('CREATE TABLE flight_cities (name TEXT PRIMARY KEY, country_code TEXT NOT NULL, is_capital BOOLEAN NOT NULL)')
-      await db.query("INSERT INTO flight_cities VALUES ('Lisbon','PT',true), ('Madrid','ES',true), ('Paris','FR',true), ('Rome','IT',true), ('Oslo','NO',true)")
-      await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY, city TEXT NOT NULL, name TEXT NOT NULL)')
-      await db.query("INSERT INTO flight_airports VALUES ('LIS','Lisbon','Humberto Delgado'), ('MAD','Madrid','Barajas'), ('CDG','Paris','Charles de Gaulle'), ('FCO','Rome','Fiumicino'), ('CIA','Rome','Ciampino'), ('OSL','Oslo','Gardermoen')")
-      await db.query('CREATE TABLE flight_routes (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, destination TEXT NOT NULL, minutes INTEGER NOT NULL, fare_cents INTEGER NOT NULL)')
-      await db.query(`INSERT INTO flight_routes VALUES
-        (1,'LIS','FCO',180,16000), (2,'LIS','MAD',75,4000), (3,'MAD','CIA',145,5500),
-        (4,'LIS','CDG',150,12500), (5,'MAD','CDG',125,7000), (6,'CDG','FCO',125,10000),
-        (7,'FCO','LIS',190,15000), (8,'CIA','MAD',145,6500), (9,'MAD','LIS',85,4500),
-        (10,'CDG','MAD',125,6200)`)
-      await db.query('COMMIT')
-    } catch (error) {
-      await db.query('ROLLBACK')
-      throw error
-    }
-  } else if (!tables.every(table => names.has(table))) {
-    throw new Error('This database has an incomplete flight dataset. Choose another documentation database or restore a complete backup.')
-  }
-  await loadFlightCities(db, directory, from, to, names.has('flight_loaded_cities'))
+  const countries = new Map((await db.query(countryQuery)).rows.map(([code, name]) => [String(code), String(name)]))
+  const cityCountries = new Map((await db.query(cityQuery)).rows.map(([city, code]) => [String(city), countries.get(String(code)) ?? String(code)]))
   const airports = new Map<string, string>()
   for (const [code, city] of (await db.query(airportQuery)).rows) {
     if (typeof code !== 'string' || typeof city !== 'string') throw new Error('Airport codes and cities must be text.')
     airports.set(code, city)
   }
-  return airports
+  return { airports, cityCountries }
 }
 
 export async function files(): Promise<string[]> {
@@ -117,7 +117,7 @@ export async function files(): Promise<string[]> {
 }
 
 async function useFile(db: Database, name: string) {
-  try { await database?.close() }
+  try { await prepareFile(db, name); await database?.close() }
   catch (error) { await db.close(); throw error }
   database = db
   remember(name)

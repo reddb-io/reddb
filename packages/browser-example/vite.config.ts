@@ -1,10 +1,11 @@
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
+import { prepareFlightSample } from './scripts/prepare-flight-sample.ts'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
 import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
-  plugins: [tailwindcss(), svelte({ configFile: fileURLToPath(new URL('../../svelte.config.js', import.meta.url)) })],
+  plugins: [{ name: 'flight-sample', async configResolved(config) { await prepareFlightSample(config.root) } }, tailwindcss(), svelte({ configFile: fileURLToPath(new URL('../../svelte.config.js', import.meta.url)) })],
   build: {
     assetsInlineLimit: 0,
     rolldownOptions: {

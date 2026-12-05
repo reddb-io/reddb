@@ -82,8 +82,9 @@ for (const page of pages) {
     const introduction = start < 0 ? '' : page.body.slice(0, start)
     const reference = start < 0 ? page.body : page.body.slice(start)
     const id = exampleFor(page.family, page.slug)
-    const note = Object.hasOwn(graphActions, id) ? 'Run the edge query in RedDB Wasm. The console computes the graph result in JavaScript. The native graph API is documented below.'
-      : page.family === 'graph' ? 'Inspect the outgoing edges of a sample graph in local SQL. The graph commands below use the RedDB server.'
+    const note = id === 'topology' ? 'Sort the first six outbound flight legs. This directed subgraph admits a topological order. The full flight network contains return flights and cycles.'
+      : Object.hasOwn(graphActions, id) ? 'Query the local flight_routes table in RedDB Wasm. JavaScript computes the graph result from those edges. The native graph API is documented below.'
+      : page.family === 'graph' ? 'Inspect flights leaving Lisbon in the same local RedDB database used by the itinerary planner. The graph commands below use the RedDB server.'
       : page.family === 'vectors' ? 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
       : id === 'secrets' ? 'Try masking a query result. The encrypted column types described below require the RedDB server.'
       : id === 'temperature' ? 'Try a numerical unit conversion. The native TEMPERATURE type below requires a newer engine than the browser package.'

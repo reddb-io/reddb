@@ -6,9 +6,9 @@ The [site assets](site/vendor/design-system/) and [native UI components](../pack
 
 ## Flight directory
 
-The itinerary example loads a bundled directory on first use. It covers municipalities recorded for small, medium and large airports and seaplane bases in the EU, NA and SA continent groups. The city key combines the municipality and subdivision. The five original city keys remain valid in saved queries. Airport codes come from OurAirports and the capital flag matches nearby capital names in Natural Earth. Both sources are public domain. [OurAirports data dictionary](https://ourairports.com/help/data-dictionary.html) · [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/)
+The documentation sample opens a browser-owned RedDB file with the full flight network. The itinerary and graph guides query the same local tables. It covers municipalities recorded for small, medium and large airports and seaplane bases in the EU, NA and SA continent groups. The city key combines the municipality and subdivision. The five original city keys remain valid in saved queries. Airport codes come from OurAirports and the capital flag matches nearby capital names in Natural Earth. Both sources are public domain. [OurAirports data dictionary](https://ourairports.com/help/data-dictionary.html) · [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/)
 
-To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. The example installs each selected city's airports and simulated connections once per local file. The four hubs connect the regions. Fares are in euro cents and durations are in minutes.
+To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. During the build, the pinned browser Wasm writes a compressed native database image. On first use the browser restores it into OPFS. Existing documentation files import missing records in two resumable transactions. Browse countries, cities, airports, coordinates and directed connections from the local tables. The four hubs connect the regions. Fares are in euro cents and durations are in minutes.
 
 ## Preview
 

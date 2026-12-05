@@ -1,3 +1,4 @@
+import Heap from 'mnemonist/heap.js'
 import type { Result, Rows } from './docs-graph'
 
 export type FlightMode = 'flight-stops' | 'flight-fare'
@@ -27,22 +28,25 @@ export function planFlight(data: Rows, airports: ReadonlyMap<string, string>, fr
   }
 
   // Start at every airport serving the departure city. Changing airports mid-trip requires an edge.
-  const pending = new Set<string>()
+  const queue: string[] = []
+  let head = 0, sequence = 0
+  const heap = new Heap<{ code: string; cost: number; order: number }>((a, b) => a.cost - b.cost || a.order - b.order)
+  function enqueue(code: string, cost: number) {
+    if (mode === 'flight-stops') queue.push(code)
+    else heap.push({ code, cost, order: sequence++ })
+  }
   const cost = new Map<string, number>(), previous = new Map<string, Leg>()
   for (const [code, city] of airports) {
-    if (city === from) { pending.add(code); cost.set(code, 0) }
+    if (city === from) { enqueue(code, 0); cost.set(code, 0) }
   }
-  if (!pending.size || ![...airports.values()].includes(to)) throw new Error('Choose cities served by the airport catalog.')
+  if (!cost.size || ![...airports.values()].includes(to)) throw new Error('Choose cities served by the airport catalog.')
   const columns = ['From', 'To', 'Flight (min)', 'Fare']
   if (from === to) return { columns, rows: [], summary: 'Already in ' + to + ' · 0 flights · ' + eur.format(0) }
 
-  while (pending.size) {
-    // Set insertion order is the BFS queue. With fares, settle the least-cost airport first.
-    let current = pending.values().next().value!
-    if (mode === 'flight-fare') {
-      for (const code of pending) if (cost.get(code)! < cost.get(current)!) current = code
-    }
-    pending.delete(current)
+  while (head < queue.length || heap.size) {
+    const cheapest = heap.pop()
+    if (cheapest && cheapest.cost !== cost.get(cheapest.code)) continue
+    const current = cheapest ? cheapest.code : queue[head++]
     if (airports.get(current) === to) {
       const legs: Leg[] = []
       for (let leg = previous.get(current); leg; leg = previous.get(leg.origin)) legs.push(leg)
@@ -59,7 +63,7 @@ export function planFlight(data: Rows, airports: ReadonlyMap<string, string>, fr
       if (nextCost >= (cost.get(leg.destination) ?? Infinity)) continue
       cost.set(leg.destination, nextCost)
       previous.set(leg.destination, leg)
-      pending.add(leg.destination)
+      enqueue(leg.destination, nextCost)
     }
   }
   return { columns, rows: [], summary: 'No flight route from ' + from + ' to ' + to + ' in this dataset.' }

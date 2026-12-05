@@ -9,7 +9,6 @@
   import DocsDatabase from './DocsDatabase.svelte'
   import DocsExplorer from './DocsExplorer.svelte'
   import { analyzeGraph, type Rows, type Result } from './docs-graph'
-  import { flightDirectory, type Directory } from './flight-directory'
   import * as engine from './docs-engine'
   import { isFlightMode, planFlight } from './docs-flights'
 
@@ -41,9 +40,9 @@
   let consoleOpen = $state(false), drawerOpen = $state(false), busy = $state(false)
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let title = $state('Query result'), error = $state(''), status = $state('')
-  let result = $state<Result>(), edges = $state<Rows>(), tables = $state<string[]>([])
-  let directory = $state.raw<Directory>()
-  let airports = $state(new Map<string, string>())
+  let result = $state.raw<Result>(), edges = $state.raw<Rows>(), tables = $state<string[]>([])
+  let cityCountries = $state.raw(new Map<string, string>())
+  let airports = $state.raw(new Map<string, string>())
   let editor = $state<HTMLTextAreaElement>()
   let panelVersion = $state(0), composing = $state(false), outcome = $state('all')
   const shown = $derived(history.filter(entry => outcome === 'all' || entry.status === outcome))
@@ -63,7 +62,7 @@
   }
   function resetResult() {
     result = undefined; edges = undefined; tables = []; error = ''; status = ''
-    if (isFlightMode(mode)) { mode = ''; airports = new Map() }
+    if (isFlightMode(mode)) { mode = ''; airports = new Map(); cityCountries = new Map() }
   }
 
   async function execute() {
@@ -84,8 +83,8 @@
     try {
       if (flight) {
         phase = 'Load airport catalog'
-        directory = await flightDirectory()
-        airports = await engine.flightAirports(directory, start, end)
+        const catalog = await engine.flightCatalog()
+        airports = catalog.airports; cityCountries = catalog.cityCountries
         finishPhase()
       }
       phase = 'Wasm query'
@@ -113,7 +112,7 @@
         target: flight ? start + ' → ' + end + ' · ' + criterion : statement.trim().replace(/^\S+\s*/, ''),
         source: engine.databaseName() || 'Wasm', timeLabel: time.toLocaleTimeString(),
         startedAt: performance.timeOrigin + began, durationMs: performance.now() - began, phases,
-        status: error ? 'Error' : 'OK', requestBody: flight ? engine.airportQuery + ';\n\n' + statement : statement,
+        status: error ? 'Error' : 'OK', requestBody: flight ? engine.catalogSql + ';\n\n' + statement : statement,
         responseBody: flight && result ? summary + '\n' + result.summary : summary,
         error: error || undefined,
       }])
@@ -157,7 +156,7 @@
     mode = figure.dataset.graph ? figure.dataset.example! : ''
     if (figure.dataset.example === 'itinerary') {
       mode = 'flight-stops'; source = 'Lisbon'; target = 'Rome'
-    } else { source = 'Harbor'; target = 'Observatory' }
+    } else { source = 'LIS'; target = 'FCO' }
     void execute()
   }
   onMount(() => {
@@ -231,4 +230,4 @@
   </div>
 {/if}
 </div>
-<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} bind:mode bind:source bind:target {airports} {directory} {browse} {inspect} {viewQuery} edit={() => editEntry()} rerun={execute}/>
+<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} bind:mode bind:source bind:target {airports} {cityCountries} {browse} {inspect} {viewQuery} edit={() => editEntry()} rerun={execute}/>

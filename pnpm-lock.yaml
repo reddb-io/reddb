@@ -60,6 +60,9 @@ importers:
       layerchart:
         specifier: ^2.5.1
         version: 2.9.1(svelte@5.57.1)
+      mnemonist:
+        specifier: 0.39.8
+        version: 0.39.8
       sigma:
         specifier: ^3.0.3
         version: 3.0.3(graphology-types@0.24.8)

@@ -16,9 +16,9 @@ export const examples = {
   itinerary: ['Plan a flight itinerary', 'SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nORDER BY id'],
   first: ['First query', 'SELECT 42 AS answer'],
   stations: ['Active stations', 'SELECT id, name, active\nFROM stations\nWHERE active = true\nORDER BY id'],
-  bfs: ['Trace a route', 'SELECT origin, destination\nFROM routes\nORDER BY id'],
+  bfs: ['Trace an airport route', 'SELECT origin, destination\nFROM flight_routes\nORDER BY id'],
   nearest: ['Nearest stations', 'SELECT name, x*x + y*y AS distance_squared\nFROM stations\nORDER BY x*x + y*y\nLIMIT 2'],
-  neighbors: ['Outgoing edges', "SELECT destination, minutes\nFROM routes\nWHERE origin = 'Harbor'\nORDER BY minutes"],
+  neighbors: ['Flights from Lisbon', "SELECT destination, minutes\nFROM flight_routes\nWHERE origin = 'LIS'\nORDER BY minutes"],
   coordinates: ['Declare a geographic point', 'CREATE TABLE IF NOT EXISTS demo_locations (position GEOPOINT NOT NULL)'],
   primitives: ['Inspect scalar values', "SELECT 42 AS integer_value, 2.5 AS float_value,\n       'Harbor' AS text_value, true AS boolean_value"],
   temporal: ['Declare a date column', 'CREATE TABLE IF NOT EXISTS demo_calendar (day DATE NOT NULL)'],
@@ -40,6 +40,9 @@ export const graphActions = {
 for (const [id, label] of Object.entries(graphActions)) {
   if (id !== 'bfs') examples[id] = [label, examples.bfs[1]]
 }
+
+// The six original outbound legs form a DAG within the bidirectional flight network.
+examples.topology = ['Sort outbound flight legs', 'SELECT origin, destination FROM flight_routes\nWHERE id >= 1 AND id <= 6 ORDER BY id']
 
 export function exampleFor(family, slug) {
   if (family === 'vectors') return Object.hasOwn(examples, slug) ? slug : 'nearest'

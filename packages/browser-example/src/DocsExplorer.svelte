@@ -1,34 +1,39 @@
 <script lang="ts">
   import Input from '../vendor/docs-ds/kits/base/dist/src/Input.svelte'
-  import type { Directory } from './flight-directory'
   import Drawer from '../vendor/docs-ds/kits/base/dist/src/Drawer.svelte'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
   import TableExplorer from '../vendor/docs-ds/kits/data/dist/src/TableExplorer.svelte'
   import type { Result, Rows } from './docs-graph'
   import { isFlightMode } from './docs-flights'
-  let { open = $bindable(false), result, edges, title, error, busy, tables, mode = $bindable(), source = $bindable(), target = $bindable(), airports, directory, browse, inspect, edit, viewQuery, rerun }: {
+  let { open = $bindable(false), result, edges, title, error, busy, tables, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, edit, viewQuery, rerun }: {
     open: boolean; result?: Result; edges?: Rows; title: string; error: string; busy: boolean; tables: string[]
     mode: string; source: string; target: string; airports: ReadonlyMap<string, string>
-    directory?: Directory
+    cityCountries: ReadonlyMap<string, string>
     browse: () => void; inspect: (table: string) => void; edit: () => void; viewQuery: () => void; rerun: () => void
   } = $props()
   const flight = $derived(isFlightMode(mode))
   let cityFilter = $state('')
   const fold = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
-  const entries = $derived(Object.entries(directory?.cities ?? {}).map(([name, [country, , fields]]) => ({
-    name, text: fold(name + ' ' + directory!.countries[country]), codes: fields.map(airport => fold(airport[0]))
-  })))
-  const localCities = $derived([...new Set(airports.values())].filter(name => !directory || !Object.hasOwn(directory.cities, name)))
-  const cityCount = $derived(entries.length + localCities.length)
+  const entries = $derived.by(() => {
+    const codes = new Map<string, string[]>()
+    for (const [code, city] of airports) {
+      const existing = codes.get(city)
+      if (existing) existing.push(fold(code))
+      else codes.set(city, [fold(code)])
+    }
+    return [...codes].map(([name, codes]) => ({ name, codes, text: fold(name + ' ' + (cityCountries.get(name) ?? '')) }))
+  })
+  const cityCount = $derived(entries.length)
+
   const matches = $derived.by(() => {
     const term = fold(cityFilter.trim())
     const choices = new Set<string>()
     if (!term) {
-      for (const name of ['Lisbon', 'Rome', 'Madrid', 'Paris', 'Oslo', 'São Paulo · BR-SP', 'Mexico City · MX-DIF', 'New York · US-NY', 'Toronto · CA-ON', 'Havana · CU-03']) choices.add(name)
+      const available = new Set(entries.map(entry => entry.name))
+      for (const name of ['Lisbon', 'Rome', 'Madrid', 'Paris', 'Oslo', 'São Paulo · BR-SP', 'Mexico City · MX-DIF', 'New York · US-NY', 'Toronto · CA-ON', 'Havana · CU-03']) if (available.has(name)) choices.add(name)
     } else {
       for (const entry of entries) if (entry.codes.includes(term) || fold(entry.name) === term) choices.add(entry.name)
     }
-    for (const name of localCities) if (fold(name).includes(term)) choices.add(name)
     for (const entry of entries) {
       if (choices.size >= 40) break
       if (entry.text.includes(term) || entry.codes.some(code => code.startsWith(term))) choices.add(entry.name)
@@ -36,9 +41,9 @@
     return [...choices]
   })
   const cityOptions = $derived([...new Set([source, target, ...matches])])
-  let wide = $state(false), preferredView = $state('graph'), pathOnly = $state(false)
-  const view = $derived(edges ? preferredView : 'table')
-  $effect(() => { if (!open) { wide = false; preferredView = 'graph'; cityFilter = '' } })
+  let wide = $state(false), preferredView = $state('auto'), pathOnly = $state(false)
+  const view = $derived(!edges ? 'table' : preferredView === 'auto' ? (result?.path ? 'graph' : 'table') : preferredView)
+  $effect(() => { if (!open) { wide = false; preferredView = 'auto'; cityFilter = '' } })
   $effect(() => { pathOnly = Boolean(result?.path) })
   const columns = $derived(result?.columns.map((header, index) => ({ key: String(index), header })) ?? [])
   const rows = $derived(result?.rows.slice(0, 100).map(row => Object.fromEntries(row.map((v, i) => [String(i), typeof v === 'object' ? JSON.stringify(v) : v]))) ?? [])
@@ -55,10 +60,10 @@
         const step = path.indexOf(source)
         const onPath = result?.pathEdges ? result.pathEdges.includes(i) : step >= 0 && path[step + 1] === target
         if (pathOnly && !onPath) continue
-        for (const id of [source, target]) nodes.set(id, { id, label: id, data: flight ? { airport: id, city: airports.get(id) } : { station: id } })
+        for (const id of [source, target]) nodes.set(id, { id, label: id, data: flight ? { airport: id, city: airports.get(id) } : { node: id } })
         links.push({ id: 'edge-' + i, source, target, label: onPath ? 'Route' : 'Connection', data: Object.fromEntries(edges.columns.map((key, j) => [key, row[j]])) })
       }
-      if (pathOnly && path.length === 1) nodes.set(path[0], { id: path[0], label: path[0], data: { station: path[0] } })
+      if (pathOnly && path.length === 1) nodes.set(path[0], { id: path[0], label: path[0], data: { node: path[0] } })
     }
     return { nodes: [...nodes.values()], edges: links }
   })

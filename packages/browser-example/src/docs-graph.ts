@@ -16,10 +16,11 @@ export function analyzeGraph(mode: string, { columns, rows }: Rows, start: strin
   if (mode === 'properties') return { columns: ['nodes', 'directed_edges'], rows: [[nodes.length, rows.length]] }
   if (mode === 'centrality') return {
     columns: ['node', 'in_degree', 'out_degree'],
-    rows: nodes.map(node => [node, incoming.get(node)!.length, outgoing.get(node)!.length]),
+    rows: nodes.map(node => [node, incoming.get(node)!.length, outgoing.get(node)!.length]).sort((a, b) => Number(b[2]) - Number(a[2])),
   }
   if (mode === 'community') {
-    const groups = [], seen = new Set()
+    const groups = [], seen = new Set<string>()
+    let component = 0
     for (const node of nodes) {
       if (seen.has(node)) continue
       const members = [node]
@@ -29,9 +30,10 @@ export function analyzeGraph(mode: string, { columns, rows }: Rows, start: strin
           if (!seen.has(next)) { seen.add(next); members.push(next) }
         }
       }
-      groups.push([groups.length + 1, members.join(', ')])
+      component++
+      for (const airport of members) groups.push([component, airport, members.length])
     }
-    return { columns: ['component', 'members'], rows: groups }
+    return { columns: ['component', 'airport', 'component_size'], rows: groups }
   }
   if (mode === 'cycles' || mode === 'topology') {
     // Kahn's algorithm consumes every edge of a DAG before the queue empties.
@@ -58,8 +60,14 @@ export function analyzeGraph(mode: string, { columns, rows }: Rows, start: strin
     }
   }
   if (!previous.has(end)) throw new Error('No directed path connects these endpoints.')
-  const path = []
+  const path: string[] = []
   for (let node: string | null = end; node !== null; node = previous.get(node)!) path.push(node)
   path.reverse()
-  return { columns: ['path', 'hops'], rows: [[path.join(' → '), path.length - 1]], path }
+  const nextHop = new Map(path.slice(1).map((node, i) => [path[i], node]))
+  const pathEdges: number[] = []
+  for (const [index, row] of rows.entries()) {
+    const origin = row[from] as string
+    if (nextHop.has(origin) && nextHop.get(origin) === row[to]) { pathEdges.push(index); nextHop.delete(origin) }
+  }
+  return { columns: ['path', 'hops'], rows: [[path.join(' → '), path.length - 1]], path, pathEdges }
 }
