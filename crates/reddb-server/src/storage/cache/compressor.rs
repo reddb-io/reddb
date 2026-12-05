@@ -205,22 +205,25 @@ impl L2BlobCompressor {
             Compressed::Zstd {
                 bytes,
                 original_len,
-            } => {
-                let mut out: Vec<u8> = Vec::with_capacity(*original_len as usize);
-                let written = {
-                    let mut decoder = zstd::stream::Decoder::new(bytes.as_slice())
-                        .map_err(|e| CompressError::ZstdDecode(e.to_string()))?;
-                    std::io::copy(&mut decoder, &mut out)
-                        .map_err(|e| CompressError::ZstdDecode(e.to_string()))?
-                };
-                if written as usize != *original_len as usize {
-                    return Err(CompressError::ZstdDecode(format!(
-                        "decoded {written} bytes, expected {original_len}"
-                    )));
-                }
-                Ok(out)
-            }
+            } => Self::decompress_zstd(bytes, *original_len),
         }
+    }
+
+    pub(super) fn decompress_zstd(
+        bytes: &[u8],
+        original_len: u32,
+    ) -> Result<Vec<u8>, CompressError> {
+        let mut out = Vec::with_capacity(original_len as usize);
+        let mut decoder = zstd::stream::Decoder::new(bytes)
+            .map_err(|e| CompressError::ZstdDecode(e.to_string()))?;
+        let written = std::io::copy(&mut decoder, &mut out)
+            .map_err(|e| CompressError::ZstdDecode(e.to_string()))?;
+        if written != u64::from(original_len) {
+            return Err(CompressError::ZstdDecode(format!(
+                "decoded {written} bytes, expected {original_len}"
+            )));
+        }
+        Ok(out)
     }
 }
 

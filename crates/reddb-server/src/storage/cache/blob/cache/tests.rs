@@ -15,6 +15,69 @@ fn small_cache(bytes: usize) -> BlobCache {
 }
 
 #[test]
+fn slow_l2_promotion_preserves_concurrent_mutations() {
+    use std::sync::mpsc::sync_channel;
+
+    let store = Arc::new(crate::storage::UnifiedStore::new());
+    let config = BlobCacheConfig::default().with_l2_promotion_policy(L2PromotionPolicy::Immediate);
+    let cache =
+        Arc::new(BlobCache::open_with_internal_l2(config.clone(), Arc::clone(&store)).unwrap());
+    for key in ["replaced", "expired", "deleted", "flushed"] {
+        let put = |bytes: &[u8]| {
+            BlobCachePut::new(bytes.to_vec())
+                .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never))
+        };
+        cache.put("race", key, put(b"old")).unwrap();
+        let (decoded_tx, decoded_rx) = sync_channel(0);
+        let (resume_tx, resume_rx) = sync_channel(0);
+        std::thread::scope(|scope| {
+            let cache_ref = &cache;
+            let reader = scope.spawn(move || {
+                PROMOTION_DECODED_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        decoded_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }))
+                });
+                cache_ref.get("race", key).unwrap()
+            });
+            decoded_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            match key {
+                "replaced" => cache.put("race", key, put(b"new")).unwrap(),
+                "expired" => assert!(cache.expire_at("race", key, 1).unwrap()),
+                "deleted" => assert_eq!(cache.invalidate_key("race", key), 1),
+                _ => {
+                    assert!(cache.invalidate_namespace("race"));
+                    cache.put("race", key, put(b"new")).unwrap();
+                    // A reader that captured the previous namespace generation
+                    // must not delete this newly published row.
+                    let old = cache.current_generation("race") - 1;
+                    assert!(cache
+                        .l2
+                        .as_ref()
+                        .unwrap()
+                        .get(&BlobCacheKey::new("race", key), unix_now_ms(), old)
+                        .is_none());
+                }
+            }
+            resume_tx.send(()).unwrap();
+            assert_eq!(reader.join().unwrap().value(), b"old");
+        });
+        let expected = matches!(key, "replaced" | "flushed").then_some(b"new".as_slice());
+        assert_eq!(
+            cache.get("race", key).as_ref().map(|hit| hit.value()),
+            expected
+        );
+        let reopened =
+            BlobCache::open_with_internal_l2(config.clone(), Arc::clone(&store)).unwrap();
+        assert_eq!(
+            reopened.get("race", key).as_ref().map(|hit| hit.value()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn hot_hit_does_not_require_exclusive_shard_access() {
     let cache = Arc::new(small_cache(1024));
     cache
