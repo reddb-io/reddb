@@ -1116,8 +1116,10 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.package_version }}
         run: |
+          platform_package="$(node -p '"@reddb-io/red-" + process.platform + "-" + process.arch')"
+          bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package"
           consumer="$(mktemp -d)"
-          npm install --prefix "$consumer" --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION"
+          npm install --prefix "$consumer" --prefer-online --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION"
           cp scripts/test-published-sdk.mjs "$consumer/"
           node "$consumer/test-published-sdk.mjs" "$VERSION"
 
@@ -1179,7 +1181,7 @@ jobs:
       - name: Verify the version-matched JavaScript client is on npm
         env:
           VERSION: ${{ needs.plan.outputs.package_version }}
-        run: test "$(npm view "@reddb-io/client@$VERSION" version)" = "$VERSION"
+        run: bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/client
       - name: Verify pack
         working-directory: drivers/bun
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
