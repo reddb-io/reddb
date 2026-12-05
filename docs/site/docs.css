@@ -102,11 +102,13 @@ body.menu-closed { --sidebar: 0rem; }
   .topbar { padding: 0 .9rem; }
   .top-actions { gap: .7rem; }
   .rail { top: auto; bottom: 0; width: 100%; height: var(--dock); flex-direction: row; padding: .2rem .35rem calc(.2rem + env(safe-area-inset-bottom)); background: white; border: 0; border-top: 1px solid var(--line); }
+  div.rail { display: none; }
   .rail a { flex: 1; min-height: 0; gap: .05rem; font-size: .66rem; }
-  .workspace { display: block; margin-left: 0; padding-bottom: calc(var(--bar) + var(--dock)); }
+  .workspace { display: block; margin-left: 0; }
+  .reader .workspace { padding-bottom: var(--dock); }
   .reading { padding: 1.25rem 1.1rem 2rem; }
   .breadcrumb { margin-bottom: 1.35rem; }
-  .sidebar { position: fixed; z-index: 3; height: calc(100dvh - var(--top) - var(--dock) - var(--bar)); }
+  .sidebar { position: fixed; z-index: 3; height: calc(100dvh - var(--top) - var(--dock)); }
   .sidebar { width: min(21rem,100%); box-shadow: 1rem 0 2rem #07080a18; }
   h1 { font-size: clamp(2.4rem, 9vw, 3.7rem); }
   .example > div { flex-wrap: wrap; }

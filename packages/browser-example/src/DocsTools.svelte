@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, type ComponentProps } from 'svelte'
+  import { Terminal } from '@lucide/svelte'
+  import BottomNavigation from '../vendor/docs-ds/kits/app/dist/src/composites/BottomNavigation.svelte'
   import DeveloperPanel from '../vendor/docs-ds/kits/data/dist/src/DeveloperPanel.svelte'
   import DeveloperRequestInspector from '../vendor/docs-ds/kits/data/dist/src/DeveloperRequestInspector.svelte'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
@@ -11,6 +13,19 @@
 
   import type { TimeInterval } from '../vendor/docs-ds/kits/data/dist/src/intervals'
   import type { RequestPhase } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
+
+  let { navigation }: { navigation?: Pick<ComponentProps<typeof BottomNavigation>, 'items' | 'label' | 'currentId'> } = $props()
+  let toolsEdge: HTMLDivElement
+  async function toggleConsole() {
+    consoleOpen = !consoleOpen
+    if (consoleOpen) {
+      await tick()
+      toolsEdge.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus()
+    }
+  }
+  function restoreDockFocus(open: boolean) {
+    if (!open) toolsEdge.querySelector<HTMLButtonElement>('[data-navigation-item="console"]')?.focus()
+  }
 
   type Entry = DeveloperRequest & { sql: string; mode: string; start: string; end: string; startedAt?: number }
   const historyKey = 'reddb-docs-query-history-v1'
@@ -128,8 +143,10 @@
     <option value="all">All queries</option><option value="OK">Successful</option><option value="Error">Failed</option>
   </select></label>
 {/snippet}
+<div class="tools-edge" class:has-dock={navigation} bind:this={toolsEdge}>
+<div class="panel-space" class:collapsed={!consoleOpen} id="docs-console-space">
 {#key panelVersion}
-<DeveloperPanel label={'Developer console' + (status ? ' · ' + status : '')} bind:open={consoleOpen}
+<DeveloperPanel contained label={'Developer console' + (status ? ' · ' + status : '')} bind:open={consoleOpen} onopenchange={restoreDockFocus}
   contexts={[{ value: 'requests', label: 'Queries' }, { value: 'timings', label: 'Waterfall' }, { value: 'database', label: 'Local database' }]}>
   {#snippet contextContent({ value })}
     {#if value === 'requests'}
@@ -166,4 +183,14 @@
   {/snippet}
 </DeveloperPanel>
 {/key}
+</div>
+{#if navigation}
+  <div class="docs-dock" data-density="comfortable">
+    <BottomNavigation label={navigation.label} currentId={navigation.currentId} items={[
+      ...navigation.items,
+      { id: 'console', label: 'Console', icon: Terminal, expanded: consoleOpen, controls: 'docs-console-space', onselect: toggleConsole },
+    ]}/>
+  </div>
+{/if}
+</div>
 <DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} {mode} bind:source bind:target {browse} {inspect} edit={() => editEntry()} rerun={execute}/>

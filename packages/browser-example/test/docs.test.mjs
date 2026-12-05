@@ -243,9 +243,9 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   await closeExplorer(page)
   await page.getByRole('link', { name: 'Get started', exact: false }).click()
   assert.equal(await page.locator('#sidebar').isVisible(), false)
-  // Wait for the native dock to replace the static navigation before measuring its host.
-  await page.locator('[data-bottom-navigation]').waitFor()
-  const { y, height } = await page.locator('.rail').boundingBox()
+  const dock = page.locator('[data-bottom-navigation]')
+  await dock.waitFor()
+  const { y, height } = await dock.boundingBox()
   assert.equal(Math.round(y + height), 780)
   for (const label of await rail.locator('[data-nav-label]').all()) {
     const rect = await label.boundingBox()
@@ -260,6 +260,50 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   await closeExplorer(page)
   assert.equal(await page.getByRole('dialog', { name: 'Data explorer' }).isVisible(), false)
   await page.close()
+})
+
+test('mobile reader keeps the console and every dock action in separate touch areas', async () => {
+  const page = await browser.newPage({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true })
+  try {
+    await page.goto(url + 'getting-started/')
+    const dock = page.locator('[data-bottom-navigation]')
+    const toggle = dock.getByRole('button', { name: 'Console', exact: true })
+    const panel = page.locator('[data-developer-panel]')
+    await dock.waitFor()
+    assert.equal(await toggle.count(), 1, 'The mobile dock must provide the console toggle')
+    assert.equal(await panel.isVisible(), false)
+    await toggle.tap()
+    async function checkBounds() {
+      const bar = await dock.boundingBox(), console = await panel.boundingBox()
+      assert.ok(Math.abs(console.y + console.height - bar.y) <= 1, 'Console ends at the dock')
+      assert.ok(Math.abs(bar.y + bar.height - page.viewportSize().height) <= 1, 'Dock reaches viewport bottom')
+      for (const action of await dock.locator('a,button').all()) await action.tap({ trial: true })
+    }
+    await checkBounds()
+    await panel.getByRole('button', { name: 'Maximize panel' }).tap()
+    await checkBounds()
+    assert.equal((await panel.boundingBox()).y, 0)
+    await page.setViewportSize({ width: 740, height: 375 })
+    await checkBounds()
+    await panel.getByRole('button', { name: 'Restore panel size' }).tap()
+    await panel.getByRole('separator').press('Home')
+    await checkBounds()
+    await panel.getByRole('button', { name: 'Close', exact: true }).tap()
+    assert.equal(await panel.isVisible(), false)
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+    await toggle.tap()
+    await toggle.tap()
+    assert.equal(await panel.isVisible(), false)
+    await dock.getByRole('link', { name: 'Types' }).tap()
+    await page.waitForURL(url + 'types/')
+    await page.setViewportSize({ width: 1024, height: 768 })
+    await page.getByRole('button', { name: /Developer console/i }).waitFor()
+    assert.equal(await dock.isVisible(), false)
+    await page.setViewportSize({ width: 375, height: 740 })
+    await page.goto(url)
+    await page.getByRole('button', { name: /Developer console/i }).waitFor()
+    assert.equal(await dock.count(), 0)
+  } finally { await page.close() }
 })
 
 test('download, restore into a copy, cancel and confirm deletion of only the chosen file', async () => {

@@ -16,9 +16,11 @@
   --inset: var(--reddb-spatial-inset-sm);
   font-size: .8rem;
 }
-[data-developer-panel] { bottom: var(--dock, 0px); max-height: calc(100dvh - var(--dock, 0px)); z-index: 6; border-top: 1px solid var(--edge); }
+.tools-edge { position: fixed; inset: 0; z-index: 6; display: flex; flex-direction: column; pointer-events: none; }
+.panel-space { position: relative; flex: 1; min-height: 0; }
+[data-developer-panel] { max-height: 100%; pointer-events: auto; border-top: 1px solid var(--edge); }
 [data-developer-panel]:has([role="separator"]) { height: min(42dvh, 22rem); }
-[data-developer-panel][data-maximized="true"] { height: calc(100dvh - var(--dock, 0px)); }
+[data-developer-panel][data-maximized="true"] { height: 100%; }
 [data-developer-toolbar] button { min-height: var(--bar, 2rem); padding-inline: 1rem; color: white; background: var(--reddb-color-neutral-900); border-radius: 0; font-family: var(--mono); }
 [data-developer-panel] [data-tabs-header], .console-controls, .tools-form, .explorer-controls, .view-toolbar { border-bottom: 1px solid var(--edge); }
 .query-console { display: flex; flex-direction: column; height: 100%; min-height: 0; }
@@ -58,10 +60,11 @@ dialog.explorer::backdrop { background: rgb(16 18 24 / 14%); }
 .group-title { margin: 0 0 .4rem; font: 600 .69rem var(--reddb-font-family-mono); text-transform: uppercase; color: var(--reddb-color-neutral-600); }
 .docs-dock { display: none; }
 @media (max-width: 48rem) {
-  .docs-rail { display: none; }
-  .docs-dock { display: block; }
+  .has-dock .panel-space.collapsed { visibility: hidden; }
+  .docs-dock { display: block; flex: none; pointer-events: auto; }
+  .docs-dock nav { min-height: var(--dock); background: var(--reddb-color-paper); }
   .docs-dock ul { padding: 0 var(--reddb-spatial-gap-sm); }
-  .docs-dock a { gap: 0; min-height: max(2.75rem, var(--reddb-spatial-target-min)); padding-block: 0; }
-  :host(.rail) > div { width: 100%; }
+  .docs-dock :is(a,button) { gap: 0; min-height: max(2.75rem, var(--reddb-spatial-target-min)); padding-block: 0; }
+  .docs-dock button[aria-expanded="true"] { background: var(--reddb-color-neutral-200); }
 }
 :focus-visible { outline: 2px solid var(--reddb-color-blue-600); outline-offset: 2px; }
