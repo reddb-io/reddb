@@ -225,7 +225,7 @@ impl ResidentStore {
         let fv = reddb_file::STORE_VERSION_CURRENT;
         let mut compact = false;
         let mut ordered: Vec<_> = collections.iter().collect();
-        ordered.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        ordered.sort_unstable_by_key(|(name, _)| *name);
         for (name, manager) in ordered {
             let name = super::system_collection_names::canonical_or_self(name);
             // Keep the first-use dictionary and record order stable across reconstruction.

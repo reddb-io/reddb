@@ -382,7 +382,7 @@ impl<P: PageStore> BTree<P> {
                 // owned an overflow chain, free it before the new bytes
                 // overwrite the pointer header — otherwise the chain
                 // is unreachable but still allocated (slice F).
-                self.free_chain_if_pointer(&old_value)?;
+                self.free_chain_if_pointer(old_value)?;
                 overwrite_leaf_value(&mut page, pos, &packed)?;
                 let page_id = page.page_id();
                 self.pager.write_page(page_id, page)?;
@@ -512,7 +512,7 @@ impl<P: PageStore> BTree<P> {
                                 // Shrinking overwrite: free the old chain
                                 // before the pointer header is scribbled over
                                 // (slice F).
-                                self.free_chain_if_pointer(&old_value)?;
+                                self.free_chain_if_pointer(old_value)?;
                                 overwrite_leaf_value(page, pos, &packed)?;
                                 *dirty = true;
                                 true
