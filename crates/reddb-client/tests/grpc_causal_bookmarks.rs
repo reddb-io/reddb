@@ -187,11 +187,19 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
     let listener = listen();
     let address = listener.local_addr().expect("replica address");
     let server = RedDBGrpcServer::new(replica.clone());
-    let server = tokio::spawn(async move {
-        server
-            .serve_on(listener)
-            .await
-            .expect("serve recovered replica");
+    let (close, closed) = tokio::sync::oneshot::channel();
+    let server = tokio::task::spawn_blocking(move || {
+        // Dropping this executor also closes accepted gRPC connections.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("start recovered replica server executor");
+        runtime.block_on(async {
+            tokio::select! {
+                result = server.serve_on(listener) => result.expect("serve recovered replica"),
+                _ = closed => {}
+            }
+        });
     });
     let client = Reddb::connect(&format!("grpc://{address}"))
         .await
@@ -204,8 +212,9 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
         .await
         .expect("read acknowledged row after restart");
     assert_eq!(result.rows.len(), 1);
-    server.abort();
-    let _ = server.await;
+    drop(client);
+    close.send(()).expect("close recovered replica server");
+    server.await.expect("join recovered replica server");
     replica
         .record_failover_timeline_promotion(&slot.id, lsn)
         .expect("promote recovered replica");
