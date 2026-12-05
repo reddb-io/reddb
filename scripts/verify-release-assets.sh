@@ -21,8 +21,7 @@
 # packages from these assets. macOS assets are temporarily optional because
 # the hosted macOS runners have been the least stable part of the release
 # path. The `-static` (musl) assets back the `-musl` npm packages.
-# Native glibc/Windows/macOS legs also publish `reddb-ffi-<suffix>.tar.gz`
-# for language drivers that embed the engine through the shared C ABI.
+# Native glibc/Windows/macOS legs also publish the shared C ABI and Node addon.
 #
 # Usage:
 #   GH_TOKEN=...  scripts/verify-release-assets.sh v1.0.8
@@ -47,11 +46,11 @@ SUFFIXES=()
 [[ "${ENABLE_WINDOWS_X64:-true}" != false ]] && SUFFIXES+=(windows-x86_64.exe)
 [[ "${ENABLE_MACOS_ARM64:-false}" == true ]] && SUFFIXES+=(macos-aarch64)
 
-FFI_SUFFIXES=()
-[[ "${ENABLE_LINUX_X64:-true}" != false ]] && FFI_SUFFIXES+=(linux-x86_64)
-[[ "${ENABLE_LINUX_ARM64:-true}" != false ]] && FFI_SUFFIXES+=(linux-aarch64)
-[[ "${ENABLE_WINDOWS_X64:-true}" != false ]] && FFI_SUFFIXES+=(windows-x86_64)
-[[ "${ENABLE_MACOS_ARM64:-false}" == true ]] && FFI_SUFFIXES+=(macos-aarch64)
+NATIVE_SUFFIXES=()
+[[ "${ENABLE_LINUX_X64:-true}" != false ]] && NATIVE_SUFFIXES+=(linux-x86_64)
+[[ "${ENABLE_LINUX_ARM64:-true}" != false ]] && NATIVE_SUFFIXES+=(linux-aarch64)
+[[ "${ENABLE_WINDOWS_X64:-true}" != false ]] && NATIVE_SUFFIXES+=(windows-x86_64)
+[[ "${ENABLE_MACOS_ARM64:-false}" == true ]] && NATIVE_SUFFIXES+=(macos-aarch64)
 
 EXTRA_ASSETS=(
   checksums.txt
@@ -73,11 +72,12 @@ for bin in "${BINS[@]}"; do
     fi
   done
 done
-for suffix in "${FFI_SUFFIXES[@]}"; do
-  name="reddb-ffi-${suffix}.tar.gz"
-  if ! jq -e --arg n "$name" 'index($n)' <<<"$ASSETS_JSON" >/dev/null; then
-    MISSING+=("$name")
-  fi
+for suffix in "${NATIVE_SUFFIXES[@]}"; do
+  for name in "reddb-ffi-${suffix}.tar.gz" "reddb-node-${suffix}.node"; do
+    if ! jq -e --arg n "$name" 'index($n)' <<<"$ASSETS_JSON" >/dev/null; then
+      MISSING+=("$name")
+    fi
+  done
 done
 for name in "${EXTRA_ASSETS[@]}"; do
   if ! jq -e --arg n "$name" 'index($n)' <<<"$ASSETS_JSON" >/dev/null; then
@@ -98,4 +98,4 @@ if (( ${#MISSING[@]} > 0 )); then
   exit 1
 fi
 
-echo "verify-release-assets: all $((${#BINS[@]} * ${#SUFFIXES[@]} + ${#FFI_SUFFIXES[@]})) required platform assets present."
+echo "verify-release-assets: all $((${#BINS[@]} * ${#SUFFIXES[@]} + 2 * ${#NATIVE_SUFFIXES[@]})) required platform assets present."

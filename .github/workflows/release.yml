@@ -70,6 +70,7 @@ jobs:
       any: ${{ steps.select.outputs.any }}
       docker_platforms: ${{ steps.select.outputs.docker_platforms }}
       matrix_build: ${{ steps.select.outputs.matrix_build }}
+      matrix_native: ${{ steps.select.outputs.matrix_native }}
       enabled_build: ${{ steps.select.outputs.enabled_build }}
       matrix_publish-python-wheels: ${{ steps.select.outputs.matrix_publish-python-wheels }}
       enabled_publish-python-wheels: ${{ steps.select.outputs.enabled_publish-python-wheels }}
@@ -135,8 +136,7 @@ jobs:
                     "os": "windows-2025",
                     "target": "x86_64-pc-windows-msvc",
                     "asset_name": "windows-x86_64",
-                    "cross": false,
-                    "optional": true
+                    "cross": false
                   }
                 }
               ],
@@ -197,6 +197,9 @@ jobs:
               output["enabled_" + job] = str(bool(selected)).lower()
               # A placeholder keeps GitHub's matrix schema valid when the job is skipped.
               output["matrix_" + job] = json.dumps({"include": selected or [entries[0]["row"]]}, separators=(",", ":"))
+              if job == "build":
+                  native = [row for row in selected if not row["cross"]]
+                  output["matrix_native"] = json.dumps({"include": native or [entries[0]["row"]]}, separators=(",", ":"))
           docker = [target for key, target in (("linux_x64", "linux/amd64"), ("linux_arm64", "linux/arm64")) if enabled[key]]
           output["docker_platforms"] = ",".join(docker)
           with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
@@ -345,7 +348,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions: {contents: read}
     # The Node addon is a second engine compile on the legs that build it.
-    timeout-minutes: 60
+    timeout-minutes: 90
     continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
@@ -434,39 +437,41 @@ jobs:
         # Only legs that run on their own architecture build it, because an
         # addon is only shipped once it has been LOADED and answered a request
         # on the runner: a cross-compiled or musl `.node` that was never loaded
-        # must not reach users. Legs without one ship the plain package and the
-        # SDK keeps using the `red` subprocess there. Best effort: a failure
-        # here never blocks the release, it only leaves the asset out.
-        # `drivers/node` is outside the workspace (own lockfile/target).
+        # must not reach users. The musl legs ship the subprocess transport.
         if: "!matrix.cross"
-        continue-on-error: true
         shell: bash
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
         run: |
-          set -uo pipefail
+          set -euo pipefail
           case "${{ matrix.target }}" in
             *windows*) LIB=reddb_node.dll ;;
             *apple*)   LIB=libreddb_node.dylib ;;
             *)         LIB=libreddb_node.so ;;
           esac
           OUT="reddb-node-${{ matrix.asset_name }}.node"
-          if ! (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }}); then
-            echo "::warning::Node addon failed to build for ${{ matrix.asset_name }}; shipping without it"
-            exit 0
-          fi
+          (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }})
           cp "drivers/node/target/${{ matrix.target }}/release/${LIB}" "${OUT}"
-          if node -e '
+          node -e '
             const { Engine } = require(require("path").resolve(process.argv[1]))
             const e = Engine.open()
             const r = JSON.parse(e.callSync(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "version", params: {} })))
             e.close()
             if (!r.result) { console.error(JSON.stringify(r)); process.exit(1) }
-          ' "${OUT}"; then
-            shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
-            echo "Node addon ${OUT} loaded and answered a request"
-          else
-            echo "::warning::Node addon ${OUT} built but failed to load/answer; NOT shipping it"
-            rm -f "${OUT}"
-          fi
+          ' "${OUT}"
+          shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
+          echo "Node addon ${OUT} loaded and answered a request"
+
+      - name: SDK integration tests with the release addon
+        if: "!matrix.cross"
+        shell: bash
+        env:
+          REDDB_NATIVE_ADDON: ${{ github.workspace }}/reddb-node-${{ matrix.asset_name }}.node
+        run: |
+          binary="$GITHUB_WORKSPACE/target/${{ matrix.target }}/release/red"
+          [[ "${{ matrix.target }}" != *windows* ]] || binary+='.exe'
+          REDDB_BINARY_PATH="$binary" node --test drivers/js/test/native-engine.e2e.test.mjs
 
       - name: Strip (Linux native)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -626,9 +631,77 @@ jobs:
           name: artifact-sizes
           path: bench/artifact-sizes.md
 
+  driver-tests:
+    name: Driver release tests
+    needs: plan
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {contents: read}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RED_BIN: ${{ github.workspace }}/target/debug/red
+      REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            drivers/python -> target
+      - name: Build test engine and native driver ABI
+        run: |
+          cargo build --locked --bin red
+          cargo test --locked -p reddb-io-ffi
+          cargo build --locked -p reddb-io-ffi
+      - uses: ./.github/actions/test-native-drivers
+        with:
+          ffi-library: ${{ github.workspace }}/target/debug/libreddb_ffi.so
+      - name: Rust and JavaScript remote driver tests
+        run: |
+          cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
+          npm test --prefix drivers/js-client
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.1'
+      - name: Install Bun workspace dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/client-bun...
+      - name: Bun driver tests
+        working-directory: drivers/bun
+        run: bun run test
+      - name: Build and test the Python wheel
+        working-directory: drivers/python
+        run: |
+          python -m venv "$RUNNER_TEMP/driver-venv"
+          source "$RUNNER_TEMP/driver-venv/bin/activate"
+          python -m pip install 'maturin>=1,<2' pytest
+          cargo check --locked --no-default-features
+          maturin build --locked --compatibility linux --out "$RUNNER_TEMP/python-wheel"
+          python -m pip install "$RUNNER_TEMP"/python-wheel/*.whl
+          python -m pytest -q tests/test_smoke.py
+      - name: Python asyncio driver tests
+        working-directory: drivers/python-asyncio
+        run: |
+          source "$RUNNER_TEMP/driver-venv/bin/activate"
+          python -m pip install '.[test]'
+          python -m pytest -q
+
   publish-github:
     name: GitHub Release
-    needs: [plan, build, artifact-sizes, platforms]
+    needs: [plan, build, artifact-sizes, platforms, driver-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -636,7 +709,7 @@ jobs:
       attestations: write
       artifact-metadata: write
     if: |-
-      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && (needs['artifact-sizes'].result == 'success' || (needs.platforms.outputs.linux_x64 == 'false' && needs['artifact-sizes'].result == 'skipped')) }}
+      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs['driver-tests'].result == 'success' && (needs['artifact-sizes'].result == 'success' || (needs.platforms.outputs.linux_x64 == 'false' && needs['artifact-sizes'].result == 'skipped')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -984,11 +1057,7 @@ jobs:
 
   publish-cargo:
     name: Publish crates to crates.io
-    # Only depends on `plan`. Source publishing doesn't need binaries from
-    # the `build` matrix, so let it run in parallel with everything else.
-    # Previously gated behind `publish-github` which forced a ~15-20 min
-    # serial wait on the build matrix.
-    needs: [plan]
+    needs: [plan, publish-github]
     runs-on: ubuntu-24.04
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' && needs.plan.outputs.publish_cargo == 'true') }}
@@ -1089,6 +1158,30 @@ jobs:
           fi
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
           pnpm publish --tag "${TAG}" --access public --no-git-checks
+
+  verify-published-sdk:
+    name: Verify npm addon (${{ matrix.asset_name }})
+    needs: [plan, platforms, publish-js-driver]
+    runs-on: ${{ matrix.os }}
+    permissions: {contents: read}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - name: Install published SDK and execute a native query
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: |
+          consumer="$(mktemp -d)"
+          npm install --prefix "$consumer" --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION"
+          cp scripts/test-published-sdk.mjs "$consumer/"
+          node "$consumer/test-published-sdk.mjs" "$VERSION"
 
   publish-js-client:
     name: Publish @reddb-io/client (npm)
@@ -1197,54 +1290,17 @@ jobs:
 
   publish-docker:
     name: Docker image (GHCR)
-    # The image holds only the two Linux binaries. Depending on `build` made it
-    # wait for every leg of the matrix: on v1.43.18 the Linux legs were done at
-    # 20-24 min and Windows was still building at 40+, which held every
-    # deployment of the release. The first step waits for those two legs only.
     needs:
       - plan
       - platforms
+      - publish-github
     runs-on: ubuntu-24.04
     permissions:
-      actions: read
       contents: read
       id-token: write
       packages: write
-    # Runs exactly when `build` does, plus its own image conditions.
     if: ${{ !inputs.build_only && !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true') && (needs.platforms.outputs.docker_platforms != '')) }}
     steps:
-      - name: Wait for the Linux binaries of this run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          legs=()
-          if [[ "$ENABLE_LINUX_X64" == true ]]; then legs+=("Build linux-x86_64"); fi
-          if [[ "$ENABLE_LINUX_ARM64" == true ]]; then legs+=("Build linux-aarch64"); fi
-          for attempt in $(seq 1 240); do
-            jobs="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
-              --jq '.jobs[] | [.name, .status, (.conclusion // "")] | @tsv')"
-            done_legs=0
-            for leg in "${legs[@]}"; do
-              conclusion="$(printf '%s\n' "${jobs}" | awk -F'\t' -v leg="${leg}" '$1 == leg { print $3 }')"
-              case "${conclusion}" in
-                success) done_legs=$((done_legs + 1)) ;;
-                failure|cancelled|timed_out|skipped)
-                  echo "::error::${leg} ended ${conclusion}; no image without its binary"
-                  exit 1 ;;
-              esac
-            done
-            if [[ "${done_legs}" -eq "${#legs[@]}" ]]; then
-              echo "Linux binaries ready after $((attempt - 1)) polls"
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "::error::the Linux binaries were not built within an hour"
-          exit 1
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -1345,8 +1401,8 @@ jobs:
     name: Docker image — red_client (GHCR)
     needs:
       - plan
-      - build
       - platforms
+      - publish-github
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1461,8 +1517,8 @@ jobs:
     name: Build PyPI wheel (${{ matrix.target }})
     needs:
       - plan
-      - build
       - platforms
+      - publish-github
     if: ${{ !inputs.build_only && !inputs.preview_platforms && ((false) && (needs.platforms.outputs.enabled_publish-python-wheels == 'true')) }} # TODO: enable after creating PYPI_API_TOKEN secret
     strategy:
       fail-fast: false
@@ -1485,7 +1541,7 @@ jobs:
           working-directory: drivers/python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
-          args: --release --out dist
+          args: --locked --release --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: reddb-wheel-${{ matrix.target }}
