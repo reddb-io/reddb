@@ -35,6 +35,16 @@ GRAPH SHORTEST_PATH 'LIS' TO 'FCO' ALGORITHM dijkstra;</code></pre>
 {{example:rioGuide}}
 <p><a href="../algorithms/#orlando-sao-paulo-rio-london">Plan the three trips between these cities.</a></p>
 <p><a href="./flight-fares/">Explore Rio–London fare history, a moving average and a cached browser API.</a></p>
+<h2 id="airport-country-codes">Country codes and local currencies</h2>
+<p>Galeão (<code>GIG</code>) and Guarulhos (<code>GRU</code>) serve different cities in Brazil. Both airports have the same <code>COUNTRY2</code> value (<code>BR</code>), <code>COUNTRY3</code> value (<code>BRA</code>) and local <code>CURRENCY</code> (<code>BRL</code>). Run the query to compare them with Heathrow and Orlando. The fare lab quotes all routes in EUR.</p>
+{{example:locale}}
+<details><summary>Try a typed insert for Galeão</summary>
+<p>Run each statement separately in the SQL editor. RedDB stores the codes in uppercase. Try changing the first country value to <code>'BRA'</code> to see the two-letter column reject it.</p>
+<pre><code>CREATE TABLE demo_airport_codes (airport TEXT, alpha2 COUNTRY2, alpha3 COUNTRY3, local_currency CURRENCY);
+INSERT INTO demo_airport_codes VALUES ('GIG', 'br', 'bra', 'brl');
+SELECT airport, alpha2, alpha3, local_currency FROM demo_airport_codes;</code></pre>
+</details>
+<p>The country types check the number of ASCII letters. Supply both values from the <a href="https://unstats.un.org/unsd/methodology/m49/overview/">ISO country-code list published by the UN</a>. See the <a href="./locale/#country2">locale type reference</a> for each column type.</p>
 <h2 id="numbers-text-and-booleans">Numbers, text, and booleans</h2>
 <p>The Lisbon–Madrid leg has two text airport codes, an integer duration and a fare in cents. Comparing the duration with 120 minutes produces a boolean.</p>
 {{example:primitives}}

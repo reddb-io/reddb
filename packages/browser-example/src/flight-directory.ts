@@ -18,11 +18,12 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
   const hasMarker = tables.has('flight_sample_import')
   const done = hasMarker ? new Set((await db.query('SELECT step FROM flight_sample_import')).rows.map(row => row[0])) : new Set()
   if (done.has('routes-v1')) {
-    if (done.has('airport-guides-v2') && done.has('fare-quotes-v1')) return
+    if (done.has('airport-guides-v2') && done.has('fare-quotes-v1') && done.has('airport-locales-v1')) return
     await db.query('BEGIN')
     try {
       if (!done.has('airport-guides-v2')) await writeAirportGuides(db, done.has('airport-guides-v1'))
       if (!done.has('fare-quotes-v1')) await writeFareQuotes(db)
+      if (!done.has('airport-locales-v1')) await writeAirportLocales(db)
       await db.query('COMMIT')
     } catch (error) { await db.query('ROLLBACK'); throw error }
     return
@@ -89,8 +90,24 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
     await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1')")
     await writeAirportGuides(db, done.has('airport-guides-v1'))
     await writeFareQuotes(db)
+    await writeAirportLocales(db)
     await db.query('COMMIT')
   } catch (error) { await db.query('ROLLBACK'); throw error }
+}
+
+async function writeAirportLocales(db: SeedDatabase) {
+  await db.query('CREATE TABLE IF NOT EXISTS flight_airport_locales (airport_code TEXT PRIMARY KEY, alpha2 COUNTRY2 NOT NULL, alpha3 COUNTRY3 NOT NULL, local_currency CURRENCY NOT NULL)')
+  const rows = [
+    ['GIG', 'br', 'bra', 'brl'], ['GRU', 'br', 'bra', 'brl'],
+    ['LHR', 'gb', 'gbr', 'gbp'], ['MCO', 'us', 'usa', 'usd'],
+  ]
+  const locales = []
+  for (const row of rows) {
+    const airport = await db.query('SELECT code FROM flight_airports WHERE code = $1', [row[0]])
+    if (airport.rows.length) locales.push(row)
+  }
+  await insertMissing(db, 'flight_airport_locales', 'airport_code', locales)
+  await db.query("INSERT INTO flight_sample_import VALUES ('airport-locales-v1')")
 }
 
 async function writeFareQuotes(db: SeedDatabase) {

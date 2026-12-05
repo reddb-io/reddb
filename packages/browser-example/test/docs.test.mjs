@@ -142,6 +142,10 @@ test('published reference pages execute their own examples, including stored and
       const values = await cells(page)
       assert.ok(values.length, path)
       if (!path) assert.deepEqual(values, ['LIS'])
+      if (path === 'types/locale/') assert.deepEqual(values, [
+        'GIG', 'BR', 'BRA', 'BRL', 'GRU', 'BR', 'BRA', 'BRL',
+        'LHR', 'GB', 'GBR', 'GBP', 'MCO', 'US', 'USA', 'USD',
+      ])
       if (path.endsWith('/pathfinding/')) assert.deepEqual(values, ['LIS → FCO', '1'])
       if (path.endsWith('/cycles/')) assert.deepEqual(values, ['true'])
       if (path.endsWith('/properties/')) assert.deepEqual(values, ['36107', '72220'])
@@ -435,6 +439,26 @@ test('an existing network gains guides once and keeps local changes', async () =
     await db.query("DELETE FROM flight_airport_guides WHERE airport_code = 'MAD'")
     await populateFlights(db, tables, readDirectory)
     assert.deepEqual((await db.query(guides)).rows, [['LIS', 'Gate 7']])
+  })
+})
+
+test('an existing network gains typed country codes once for airports it still has', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    const tables = new Set(['flight_sample_import', 'flight_airports'])
+    const readDirectory = () => assert.fail('country codes can be added to the existing network')
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1'), ('airport-guides-v2'), ('fare-quotes-v1')")
+    await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_airports VALUES ('GIG'), ('LHR')")
+    await populateFlights(db, tables, readDirectory)
+    const sql = 'SELECT airport_code, alpha2, alpha3, local_currency FROM flight_airport_locales ORDER BY airport_code'
+    assert.deepEqual((await db.query(sql)).rows, [['GIG', 'BR', 'BRA', 'BRL'], ['LHR', 'GB', 'GBR', 'GBP']])
+    for (const [alpha2, alpha3, error] of [['BRA', 'BRA', /alpha2/], ['BR', 'BR1', /alpha3/]]) {
+      await assert.rejects(db.query('INSERT INTO flight_airport_locales VALUES ($1, $2, $3, $4)', ['TEST', alpha2, alpha3, 'BRL']), error)
+    }
+    await db.query("DELETE FROM flight_airport_locales WHERE airport_code = 'GIG'")
+    await populateFlights(db, tables, readDirectory)
+    assert.deepEqual((await db.query(sql)).rows, [['LHR', 'GB', 'GBR', 'GBP']])
   })
 })
 
