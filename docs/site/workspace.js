@@ -27,9 +27,10 @@ function toggleMenu() {
 }
 
 for (const b of document.querySelectorAll('[data-menu]')) b.addEventListener('click', toggleMenu)
-sidebar?.addEventListener('click', event => {
-  if (mobileMenu && event.composedPath().some(node => node instanceof HTMLAnchorElement && node.pathname === location.pathname && node.hash)) toggleMenu()
-})
+// In-page links from either the menu or search should reveal their target.
+document.addEventListener('click', event => {
+  if (mobileMenu && event.composedPath().some(node => node instanceof HTMLAnchorElement && node.origin === location.origin && node.pathname === location.pathname && node.hash)) toggleMenu()
+}, true)
 mobile.addEventListener('change', () => { mobileMenu = false; syncPanels() })
 syncPanels()
 document.addEventListener('keydown', event => {

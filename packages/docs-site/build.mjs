@@ -2,6 +2,7 @@ import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Marked } from 'marked'
+import { writeSearchIndex } from './search.mjs'
 import { sections, families, examples, exampleFor, graphActions } from './catalog.mjs'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
@@ -35,6 +36,12 @@ function example(id) {
   const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
   return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span><button data-run disabled>▷ &nbsp; Run example</button></div></figure>`
 }
+
+const searchPages = []
+const docsearch = [process.env.DOCSEARCH_APP_ID, process.env.DOCSEARCH_SEARCH_KEY, process.env.DOCSEARCH_INDEX]
+if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set DOCSEARCH_APP_ID, DOCSEARCH_SEARCH_KEY and DOCSEARCH_INDEX together.')
+const searchConfig = docsearch.every(Boolean)
+  ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : ''
 
 for (const page of pages) {
   const sectionPath = page.path.split('/')[0]
@@ -89,14 +96,17 @@ for (const page of pages) {
   const readerParts = { root, article, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
-    pageClass: page.path ? 'reader' : 'landing', density: page.path ? 'comfortable' : 'spacious',
+    pageClass: page.path ? 'reader' : 'landing', density: page.path ? 'comfortable' : 'spacious', searchConfig,
     pageStyles: page.path ? '' : '<link rel="stylesheet" href="./landing.css">',
     legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
   const dest = resolve(output, page.path, 'index.html')
   await mkdir(dirname(dest), { recursive: true })
-  await writeFile(dest, layout.replace(/{{(\w+)}}/g, (_, key) => values[key]))
+  const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
+  await writeFile(dest, html)
+  if (sectionPath === 'types' || sectionPath === 'algorithms') searchPages.push({ path: page.path, title: escape(page.title), article })
 }
 
+await writeSearchIndex(searchPages, output)
 await cp(resolve(docs, 'site'), output, { recursive: true })
 await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browser'), { recursive: true })
 await cp(resolve(docs, 'legacy/llms.txt'), resolve(output, 'llms.txt'))

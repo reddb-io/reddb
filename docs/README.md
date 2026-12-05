@@ -16,3 +16,36 @@ python -m http.server 8000 --bind 127.0.0.1 --directory dist/docs
 ```
 
 Open `http://127.0.0.1:8000/`. The [manual Pages workflow](../.github/workflows/docs.yml) tests the assembled pages and their Wasm examples before deployment.
+
+## Section search
+
+Pagefind builds one record per published heading under `types/` and `algorithms/`. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the playground and the archive are outside the index.
+
+### Enable hosted DocSearch on docs.reddb.io
+
+1. Publish the documentation and apply through the [Algolia DocSearch program](https://docsearch.algolia.com/docs/who-can-apply/). Verify ownership of the domain within seven days of approval.
+2. Create a dedicated documentation index. In the crawler created by onboarding, use the two section URLs as start URLs, set `renderJavaScript: false`, and replace the default discovery patterns and actions with the scope below. Keep the index name assigned by Algolia and the dashboard's index settings.
+
+```js
+const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/']
+const discoveryPatterns = startUrls.map(url => url + '**')
+const actions = [{
+  indexName: 'YOUR_ASSIGNED_INDEX',
+  pathsToMatch: discoveryPatterns,
+  recordExtractor: ({ $, helpers }) => {
+    $('.reference-list, .companion, .example > div').remove()
+    return helpers.docsearch({
+      recordProps: {
+        lvl0: { selectors: '.breadcrumb span:last-child', defaultValue: 'Documentation' },
+        lvl1: 'article h1', lvl2: 'article h2', lvl3: 'article h3',
+        lvl4: 'article h4', lvl5: 'article h5', lvl6: 'article h6',
+        content: 'article p, article li, article td, article pre',
+      },
+      indexHeadings: true, aggregateContent: true, recordVersion: 'v3',
+    })
+  },
+}]
+```
+
+3. Run the crawler. In the dashboard, check that a query for `GeoPoint` returns `/types/geo/#geopoint` and that only the two public path prefixes have records.
+4. Set the GitHub Actions repository variables `DOCSEARCH_APP_ID`, `DOCSEARCH_SEARCH_KEY` (a public, search-only key restricted to this index) and `DOCSEARCH_INDEX`. Run the documentation deployment. On the production hostname the navbar loads the pinned keyword-only DocSearch widget, which includes the required Algolia attribution. Previews continue to search their own build.

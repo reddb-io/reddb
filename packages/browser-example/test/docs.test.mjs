@@ -49,6 +49,78 @@ async function closeExplorer(page) {
   await page.locator('dialog.explorer').waitFor({ state: 'hidden' })
 }
 
+test('every indexed result resolves to a published type or algorithm section', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url)
+    const { paths, failures } = await page.evaluate(async root => {
+      const api = await import(new URL('pagefind/pagefind.js', root))
+      await api.options({ baseUrl: new URL(root).pathname })
+      const { results } = await api.search(null)
+      const records = await Promise.all(results.map(result => result.data()))
+      const paths = new Map(), failures = []
+      for (const record of records) {
+        const target = new URL(record.url, root)
+        if (!target.href.startsWith(root)) { failures.push(target.href); continue }
+        const path = target.pathname.slice(new URL(root).pathname.length)
+        if (!paths.has(path)) paths.set(path, [])
+        paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
+      }
+      for (const [path, anchors] of paths) {
+        if (!/^(types|algorithms)\//.test(path)) { failures.push(path); continue }
+        const response = await fetch(new URL(path, root))
+        const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
+        const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
+        if (!response.ok || JSON.stringify(anchors.sort()) !== JSON.stringify(headings.sort())) failures.push(path)
+      }
+      return { paths: [...paths.keys()].sort(), failures }
+    }, url)
+    const expected = ['types/', 'algorithms/']
+    for (const [family, names] of Object.entries(families)) {
+      expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
+    }
+    assert.deepEqual(paths, expected.sort())
+    assert.deepEqual(failures, [])
+  } finally { await page.close() }
+})
+
+test('navbar search opens the matching heading from the landing, reader and mobile', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url)
+    await page.locator('#docs-search button').waitFor()
+    await page.keyboard.press('Control+k')
+    const input = page.getByRole('searchbox')
+    await input.fill('BFS Traversal')
+    const results = page.locator('pagefind-results a')
+    await results.first().waitFor()
+    assert.equal(await results.first().textContent(), 'BFS Traversal · Pathfinding Algorithms')
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await page.waitForURL(url + 'algorithms/graph/pathfinding/#bfs-traversal')
+    assert.equal(await page.locator(':target').textContent(), 'BFS Traversal')
+
+    await page.setViewportSize({ width: 320, height: 720 })
+    await page.locator('#docs-search button').click()
+    await input.fill('GeoPoint')
+    await page.getByRole('link', { name: 'GeoPoint · Geo Types', exact: true }).click()
+    await page.waitForURL(url + 'types/geo/#geopoint')
+    assert.equal(await page.locator(':target').textContent(), 'GeoPoint')
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    await page.getByRole('button', { name: 'Toggle contents' }).click()
+    await page.locator('#docs-search button').click()
+    await input.fill('Longitude')
+    await page.getByRole('link', { name: 'Longitude · Geo Types', exact: true }).click()
+    await page.waitForURL(url + 'types/geo/#longitude')
+    assert.equal(await page.locator('main').evaluate(main => main.inert), false)
+    await page.locator('#docs-search button').click()
+    await input.fill('qqxxxyyzz')
+    await page.getByText('No results for qqxxxyyzz', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await input.waitFor({ state: 'hidden' })
+  } finally { await page.close() }
+})
+
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const paths = ['', 'getting-started/', 'types/', 'algorithms/']
@@ -171,7 +243,8 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   await closeExplorer(page)
   await page.getByRole('link', { name: 'Get started', exact: false }).click()
   assert.equal(await page.locator('#sidebar').isVisible(), false)
-  await rail.waitFor()
+  // Wait for the native dock to replace the static navigation before measuring its host.
+  await page.locator('[data-bottom-navigation]').waitFor()
   const { y, height } = await page.locator('.rail').boundingBox()
   assert.equal(Math.round(y + height), 780)
   for (const label of await rail.locator('[data-nav-label]').all()) {

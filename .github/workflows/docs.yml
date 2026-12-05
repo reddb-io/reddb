@@ -40,6 +40,10 @@ jobs:
           pnpm --filter @reddb-io/browser-example build
 
       - name: Assemble the static documentation site
+        env:
+          DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
+          DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
+          DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
         run: node packages/docs-site/build.mjs
 
       - name: Exercise the published examples and reader controls

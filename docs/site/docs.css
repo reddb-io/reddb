@@ -69,7 +69,7 @@ h2 { margin: 2.4rem 0 .7rem; font-size: 1.58rem; line-height: 1.2; letter-spacin
 h3 { margin: 1.5rem 0 .4rem; }
 article p { margin: .8rem 0; }
 .lead, article h1 + p { max-width: 60ch; font-size: 1.13rem; color: var(--muted); line-height: 1.55; }
-article h2, article h3 { scroll-margin-top: calc(var(--top) + 1rem); }
+article :is(h1,h2,h3,h4,h5,h6)[id] { scroll-margin-top: calc(var(--top) + 1rem); }
 code, pre, kbd, samp { font-family: var(--mono); }
 article :not(pre) > code { border-radius: .2em; background: var(--reddb-color-neutral-50); padding: .1em .24em; font-size: .86em; }
 pre { overflow: auto; }
@@ -111,6 +111,21 @@ body.menu-closed { --sidebar: 0rem; }
   h1 { font-size: clamp(2.4rem, 9vw, 3.7rem); }
   .example > div { flex-wrap: wrap; }
 }
+#docs-search, pagefind-modal {
+  --pf-font: var(--reddb-font-family-sans);
+  --pf-text: var(--ink);
+  --pf-text-muted: var(--muted);
+  --pf-border: var(--line);
+  --pf-border-focus: var(--accent);
+  --pf-input-height: var(--reddb-spatial-control-height-md);
+}
+body { --docsearch-primary-color: var(--accent); }
+@media (max-width: 32rem) {
+  #docs-search .pf-trigger-shortcut, #docs-search .DocSearch-Button-Keys { display: none !important; }
+  #docs-search .pf-trigger-text { position: absolute !important; clip-path: inset(50%); }
+  #docs-search .pf-trigger-btn { width: max(2.25rem, var(--reddb-spatial-target-min)) !important; padding: 0 !important; justify-content: center; }
+}
+@media (max-width: 23rem) { .brand span { display: none; } }
 .mobile-repo { display: none; }
 @media (max-width: 29rem) {
   .top-actions a { display: none; }

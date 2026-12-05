@@ -10,13 +10,14 @@
   {{pageStyles}}
   {{legacy}}
   <script type="module" src="{{root}}workspace.js"></script>
+  <script type="module" src="{{root}}search.js"></script>
   <script type="module" src="{{root}}browser/docs-ui.js"></script>
 </head>
 <body class="{{pageClass}}" data-density="{{density}}" data-root="{{root}}">
   <a class="skip" href="#content">Skip to content</a>
   <header class="topbar">
     <a class="brand" href="{{root}}" aria-label="RedDB documentation home"><img src="{{root}}vendor/design-system/reddb-horizontal-color.svg" alt="RedDB" width="98"><span>Docs</span></a>
-    <div class="top-actions"><a href="https://github.com/reddb-io/reddb">GitHub ↗</a>
+    <div class="top-actions"><div id="docs-search" {{searchConfig}}></div><a href="https://github.com/reddb-io/reddb">GitHub ↗</a>
       <button class="console-toggle" data-explore disabled aria-haspopup="dialog" aria-expanded="false">Explore data</button>
     </div>
   </header>
