@@ -42,7 +42,13 @@
   })
   const cityOptions = $derived([...new Set([source, target, ...matches])])
   let wide = $state(false), preferredView = $state('auto'), pathOnly = $state(false)
-  const view = $derived(!edges ? 'table' : preferredView === 'auto' ? (result?.path ? 'graph' : 'table') : preferredView)
+  const singleCell = $derived(result?.columns.length === 1 && result.rows.length === 1 ? result.rows[0][0] : undefined)
+  const json = $derived(singleCell !== null && typeof singleCell === 'object' ? JSON.stringify(singleCell, null, 2) : undefined)
+  const view = $derived.by(() => {
+    if (json && preferredView !== 'table') return 'document'
+    if (edges && (preferredView === 'graph' || (preferredView === 'auto' && result?.path))) return 'graph'
+    return 'table'
+  })
   $effect(() => { if (!open) { wide = false; preferredView = 'auto'; cityFilter = '' } })
   $effect(() => { pathOnly = Boolean(result?.path) })
   const columns = $derived(result?.columns.map((header, index) => ({ key: String(index), header })) ?? [])
@@ -116,14 +122,21 @@
       {:else}<p class="result-summary"><strong>{title}</strong> · {result.rows.length} {result.rows.length === 1 ? 'row' : 'rows'}
         {#if result.path} · {result.path.join(' → ')} ({result.path.length - 1} hops){/if}</p>{/if}
       {#if !flight || result.rows.length}
-      <section class="visualization" aria-label={view === 'graph' ? 'Graph visualization' : 'Table visualization'}>
-      <div class="tools-row view-toolbar"><h3>{view === 'graph' ? 'Graph canvas' : 'Result table'}</h3>
-      {#if edges}
+      <section class="visualization" aria-label={view === 'document' ? 'Document visualization' : view === 'graph' ? 'Graph visualization' : 'Table visualization'}>
+      <div class="tools-row view-toolbar"><h3>{view === 'document' ? 'JSON document' : view === 'graph' ? 'Graph canvas' : 'Result table'}</h3>
+      {#if edges || json}
         <Button variant="secondary" aria-pressed={view === 'table'} onclick={() => preferredView = 'table'}>Table view</Button>
+      {/if}
+      {#if json}
+        <Button variant="secondary" aria-pressed={view === 'document'} onclick={() => preferredView = 'document'}>Document view</Button>
+      {/if}
+      {#if edges}
         <Button variant="secondary" aria-pressed={view === 'graph'} onclick={() => preferredView = 'graph'}>Graph view</Button>
         {#if result.path && view === 'graph'}<label><input type="checkbox" bind:checked={pathOnly} style="width:auto"> Route only</label>{/if}
       {/if}</div>
-      {#if view === 'graph' && edges}
+      {#if view === 'document'}
+        <pre class="json-document"><code>{json}</code></pre>
+      {:else if view === 'graph' && edges}
         {#if edges.rows.length > 1000 && !pathOnly}<p>Showing the first 1,000 edges.</p>{/if}
         {#await import('../vendor/docs-ds/kits/data/dist/src/GraphExplorer.svelte')}
           <p>Loading graph…</p>

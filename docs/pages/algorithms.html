@@ -8,7 +8,7 @@
 <p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the airport codes in the data explorer to trace another route, such as LIS to JFK.</p>
 {{example:bfs}}
 <h2 id="rank-nearest-neighbors">Rank nearest neighbors</h2>
-<p>For a point at the origin, squared Euclidean distance is <code>x × x + y × y</code>. Sorting by this value gives the same order as sorting by distance. The query examines every station and returns the two closest.</p>
+<p>Treat latitude and longitude as a two-dimensional vector. Subtract Lisbon airport’s coordinates from each European airport’s coordinates, then sum the squares and sort. Lisbon ranks first with zero distance. The score is in squared degrees and illustrates vector ranking.</p>
 {{example:nearest}}
 <h2 id="graph-reference">Graph reference</h2>
 {{list:graph}}

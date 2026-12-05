@@ -17,7 +17,15 @@ const originalRoutes: Row[] = [
 export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, readDirectory: () => Promise<Directory>) {
   const hasMarker = tables.has('flight_sample_import')
   const done = hasMarker ? new Set((await db.query('SELECT step FROM flight_sample_import')).rows.map(row => row[0])) : new Set()
-  if (done.has('routes-v1')) return
+  if (done.has('routes-v1')) {
+    if (done.has('airport-guides-v1')) return
+    await db.query('BEGIN')
+    try {
+      await writeAirportGuides(db)
+      await db.query('COMMIT')
+    } catch (error) { await db.query('ROLLBACK'); throw error }
+    return
+  }
   const originals = ['flight_countries', 'flight_cities', 'flight_airports', 'flight_routes']
   if (!hasMarker && originals.some(t => tables.has(t)) && !originals.every(t => tables.has(t))) {
     throw new Error('This database has an incomplete flight dataset. Choose another documentation database or restore a complete backup.')
@@ -78,8 +86,31 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
     await db.query('CREATE TABLE IF NOT EXISTS flight_routes (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, destination TEXT NOT NULL, minutes INTEGER NOT NULL, fare_cents INTEGER NOT NULL)')
     await insertMissing(db, 'flight_routes', 'id', routes)
     await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1')")
+    await writeAirportGuides(db)
     await db.query('COMMIT')
   } catch (error) { await db.query('ROLLBACK'); throw error }
+}
+
+// Fictional passenger guides share airport codes with the directory and the route graph.
+async function writeAirportGuides(db: SeedDatabase) {
+  const guides = [
+    { airport_code: 'LIS', arrival: { meeting_point: 'Blue desk', languages: ['pt', 'en'] }, services: ['rail', 'information'] },
+    { airport_code: 'MAD', arrival: { meeting_point: 'Orange desk', languages: ['es', 'en'] }, transfers: { desk: 'B' } },
+    { airport_code: 'FCO', arrival: { meeting_point: 'Green desk', languages: ['it', 'en'] } },
+    { airport_code: 'GRU', arrival: { meeting_point: 'Yellow desk', languages: ['pt', 'es'] } },
+    { airport_code: 'JFK', arrival: { meeting_point: 'Silver desk', languages: ['en', 'es'] } },
+  ]
+  await db.query('CREATE TABLE IF NOT EXISTS flight_airport_guides (airport_code TEXT PRIMARY KEY, guide JSON NOT NULL)')
+  for (const guide of guides) {
+    const code = guide.airport_code
+    const airport = await db.query('SELECT code FROM flight_airports WHERE code = $1', [code])
+    if (!airport.rows.length) continue
+    const existing = await db.query('SELECT airport_code FROM flight_airport_guides WHERE airport_code = $1', [code])
+    if (!existing.rows.length) {
+      await db.query('INSERT INTO flight_airport_guides VALUES ($1, JSON_PARSE($2))', [code, JSON.stringify(guide)])
+    }
+  }
+  await db.query("INSERT INTO flight_sample_import VALUES ('airport-guides-v1')")
 }
 
 async function insertMissing(db: SeedDatabase, table: string, key: string, rows: Row[]) {

@@ -12,25 +12,31 @@ export const families = {
   vectors: ['hnsw', 'ivf', 'quantization', 'simd', 'tiered-search'],
 }
 
+const lisbonDistance = '(latitude - 38.781)*(latitude - 38.781) + (longitude + 9.136)*(longitude + 9.136)'
+const madridDistance = '(latitude - 40.493)*(latitude - 40.493) + (longitude + 3.572)*(longitude + 3.572)'
+const routeAirports = "FROM flight_airport_locations\nWHERE code IN ('LIS', 'MAD', 'FCO') ORDER BY code"
+
 export const examples = {
   itinerary: ['Plan a flight itinerary', 'SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nORDER BY id'],
-  first: ['First query', 'SELECT 42 AS answer'],
-  stations: ['Active stations', 'SELECT id, name, active\nFROM stations\nWHERE active = true\nORDER BY id'],
+  first: ['First query', "SELECT 'LIS' AS airport_code"],
+  airport: ['Look up Lisbon airport', "SELECT code, city, name FROM flight_airports\nWHERE code = 'LIS'"],
+  guide: ['Open the Lisbon arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'LIS'"],
+  meeting: ['Read a field inside the guide', "SELECT airport_code, guide.arrival.meeting_point AS meeting_point\nFROM flight_airport_guides WHERE airport_code = 'LIS'"],
   bfs: ['Trace an airport route', 'SELECT origin, destination\nFROM flight_routes\nORDER BY id'],
-  nearest: ['Nearest stations', 'SELECT name, x*x + y*y AS distance_squared\nFROM stations\nORDER BY x*x + y*y\nLIMIT 2'],
-  neighbors: ['Flights from Lisbon', "SELECT destination, minutes\nFROM flight_routes\nWHERE origin = 'LIS'\nORDER BY minutes"],
+  nearest: ['Rank airports near Lisbon', `SELECT code, ${lisbonDistance} AS squared_degrees\nFROM flight_airport_locations WHERE continent = 'EU'\nORDER BY ${lisbonDistance} LIMIT 2`],
+  neighbors: ['Flights from Lisbon', "SELECT destination, minutes, fare_cents\nFROM flight_routes\nWHERE origin = 'LIS'\nORDER BY minutes"],
   coordinates: ['Declare a geographic point', 'CREATE TABLE IF NOT EXISTS demo_locations (position GEOPOINT NOT NULL)'],
-  primitives: ['Inspect scalar values', "SELECT 42 AS integer_value, 2.5 AS float_value,\n       'Harbor' AS text_value, true AS boolean_value"],
+  primitives: ['Inspect flight values', "SELECT origin, destination, minutes, fare_cents,\n       minutes < 120 AS short_flight\nFROM flight_routes WHERE id = 2"],
   temporal: ['Declare a date column', 'CREATE TABLE IF NOT EXISTS demo_calendar (day DATE NOT NULL)'],
   temperature: ['Convert Celsius to Fahrenheit', 'SELECT 20 * 9.0 / 5.0 + 32 AS fahrenheit'],
   network: ['Declare an IPv4 column', 'CREATE TABLE IF NOT EXISTS demo_peers (peer IPV4 NOT NULL)'],
   locale: ['Declare a country code', 'CREATE TABLE IF NOT EXISTS demo_locale (country COUNTRY2 NOT NULL)'],
   validation: ['Convert an integer to a float', 'SELECT CAST(42 AS FLOAT) AS number'],
   references: ['Declare a node reference', 'CREATE TABLE IF NOT EXISTS demo_links (target NODEREF)'],
-  secrets: ['Mask a projected value', "SELECT CASE WHEN active THEN name ELSE '***' END AS display_name\nFROM stations ORDER BY id"],
-  ivf: ['Assign stations to two centroids', "SELECT name, CASE WHEN x*x+y*y < (x-6)*(x-6)+(y-6)*(y-6)\n  THEN 'origin' ELSE 'uptown' END AS centroid\nFROM stations ORDER BY id"],
-  quantization: ['Encode a binary coordinate', 'SELECT name, CASE WHEN x >= 3 THEN 1 ELSE 0 END AS x_bit\nFROM stations ORDER BY id'],
-  simd: ['Compute a dot product', 'SELECT name, x*2 + y*3 AS dot_product FROM stations ORDER BY id'],
+  secrets: ['Mask a meeting point', "SELECT airport_code, CASE WHEN airport_code = 'LIS'\n  THEN guide.arrival.meeting_point ELSE '***' END AS display_point\nFROM flight_airport_guides ORDER BY airport_code"],
+  ivf: ['Assign airports to two centroids', `SELECT code, CASE WHEN ${lisbonDistance}\n  < ${madridDistance} THEN 'LIS' ELSE 'MAD' END AS centroid\n${routeAirports}`],
+  quantization: ['Encode longitude as one bit', `SELECT code, CASE WHEN longitude >= 0.0 THEN 1 ELSE 0 END AS east_bit\n${routeAirports}`],
+  simd: ['Project airport coordinates', `SELECT code, latitude*2 + longitude*3 AS dot_product\n${routeAirports}`],
 }
 
 export const graphActions = {
@@ -48,5 +54,5 @@ export function exampleFor(family, slug) {
   if (family === 'vectors') return Object.hasOwn(examples, slug) ? slug : 'nearest'
   if (family === 'graph') return slug === 'pathfinding' ? 'bfs' : Object.hasOwn(graphActions, slug) ? slug : 'neighbors'
   if (slug === 'geo') return 'coordinates'
-  return Object.hasOwn(examples, slug) ? slug : 'stations'
+  return Object.hasOwn(examples, slug) ? slug : 'airport'
 }

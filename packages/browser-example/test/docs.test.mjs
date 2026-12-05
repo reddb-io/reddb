@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright'
 import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
+import { populateFlights } from '../src/flight-directory.ts'
 import { families } from '../../docs-site/catalog.mjs'
 
 const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
@@ -38,9 +39,9 @@ after(async () => {
 async function finished(page) {
   const dialog = page.getByRole('dialog', { name: 'Data explorer' })
   await dialog.waitFor()
-  await dialog.locator('[data-table-explorer], [data-graph-explorer], .tool-error').first().waitFor()
+  await dialog.locator('[data-table-explorer], [data-graph-explorer], .json-document, .tool-error').first().waitFor()
   assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
-  if (await dialog.locator('[data-graph-explorer]').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()
+  if (await dialog.locator('[data-graph-explorer], .json-document').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()
   await dialog.locator('[data-table-explorer]').waitFor()
 }
 const cells = page => page.locator('[data-table-explorer] tbody tr').evaluateAll(rows =>
@@ -140,16 +141,48 @@ test('published reference pages execute their own examples, including stored and
       await finished(page)
       const values = await cells(page)
       assert.ok(values.length, path)
-      if (!path) assert.deepEqual(values, ['42'])
+      if (!path) assert.deepEqual(values, ['LIS'])
       if (path.endsWith('/pathfinding/')) assert.deepEqual(values, ['LIS → FCO', '1'])
       if (path.endsWith('/cycles/')) assert.deepEqual(values, ['true'])
       if (path.endsWith('/properties/')) assert.deepEqual(values, ['36107', '72220'])
-      if (path.endsWith('/hnsw/')) assert.deepEqual(values, ['Harbor', '5', 'Market', '25'])
+      if (path.endsWith('/hnsw/')) { assert.deepEqual(values.slice(0, 3), ['LIS', '0', 'LPMT']); assert.ok(Number(values[3]) > 0) }
       await page.keyboard.press('Escape')
     }
   }
   assert.deepEqual(failures, [])
   await page.close()
+})
+
+test('Lisbon examples read the local table row, editable JSON guide and graph edges', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
+  const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+  try {
+    await page.goto(url + 'types/#airport-tables')
+    await run('airport')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'Lisbon', 'Lisbon Humberto Delgado Airport'])
+    await closeExplorer(page)
+    await run('guide')
+    const guide = drawer.getByRole('region', { name: 'Document visualization' }).locator('code')
+    const json = JSON.parse(await guide.innerText())
+    assert.equal(json.airport_code, 'LIS')
+    assert.deepEqual(json.arrival, { languages: ['pt', 'en'], meeting_point: 'Blue desk' })
+    await closeExplorer(page)
+    await run('bfs')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS → FCO', '1'])
+    await closeExplorer(page)
+
+    await page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.query(`UPDATE flight_airport_guides SET guide = JSON_PARSE('{"airport_code":"LIS","arrival":{"meeting_point":"Gate 7"}}') WHERE airport_code = 'LIS'`)
+    }, url)
+    await page.reload()
+    await run('meeting')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'Gate 7'])
+  } finally { await page.close() }
 })
 
 test('Lisbon to Rome reads local flights, compares city itineraries and records query and routing timings', async () => {
@@ -281,6 +314,26 @@ test('a remembered sample is populated when its file is missing', async () => {
   } finally { await page.close() }
 })
 
+test('an existing network gains guides once and keeps local changes', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    const tables = new Set(['flight_sample_import', 'flight_airports', 'flight_airport_guides'])
+    const readDirectory = () => assert.fail('the network has already been imported')
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('places-v1'), ('routes-v1')")
+    await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_airports VALUES ('LIS'), ('MAD')")
+    await db.query('CREATE TABLE flight_airport_guides (airport_code TEXT PRIMARY KEY, guide JSON NOT NULL)')
+    await db.query('INSERT INTO flight_airport_guides VALUES ($1, JSON_PARSE($2))', ['LIS', '{"arrival":{"meeting_point":"Gate 7"}}'])
+
+    const guides = 'SELECT airport_code, guide.arrival.meeting_point FROM flight_airport_guides ORDER BY airport_code'
+    await populateFlights(db, tables, readDirectory)
+    assert.deepEqual((await db.query(guides)).rows, [['LIS', 'Gate 7'], ['MAD', 'Orange desk']])
+    await db.query("DELETE FROM flight_airport_guides WHERE airport_code = 'MAD'")
+    await populateFlights(db, tables, readDirectory)
+    assert.deepEqual((await db.query(guides)).rows, [['LIS', 'Gate 7']])
+  })
+})
+
 test('the expanded directory extends an existing flight database while preserving local fares and cities', async () => {
   const page = await browser.newPage()
   try {
@@ -387,9 +440,9 @@ test('reader controls, editable results, recovery and independent tabs', async (
 
   const other = await context.newPage()
   await other.goto(url + 'types/')
-  await other.locator('[data-run]').click()
+  await other.locator('[data-example=airport] [data-run]').click()
   await finished(other)
-  assert.ok((await cells(other)).includes('Market'))
+  assert.ok((await cells(other)).includes('Lisbon'))
   await context.close()
 })
 

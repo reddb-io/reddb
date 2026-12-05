@@ -54,6 +54,7 @@ dialog.explorer::backdrop { background: rgb(16 18 24 / 14%); }
 .city-search span { color: var(--reddb-color-neutral-600); }
 .explorer-controls .tools-row label { max-width: 100%; }
 .result-summary { margin: var(--inset); font: .75rem/1.4 var(--mono); overflow-wrap: anywhere; }
+.json-document { margin: 0; padding: var(--inset); font: .78rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .visualization { margin: var(--inset); border: 1px solid var(--edge); min-width: 0; }
 .view-toolbar { padding: var(--gap) var(--inset); background: var(--surface); }
 .view-toolbar h3 { margin-right: auto; }
