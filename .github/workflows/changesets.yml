@@ -41,6 +41,9 @@ jobs:
       - name: Verify tag and publisher recovery
         run: python3 scripts/test-changesets-tag-release.py
 
+      - name: Verify the Node addon Cargo lockfile before tagging
+        run: cargo metadata --locked --format-version 1 --manifest-path drivers/node/Cargo.toml > /dev/null
+
       - name: Install
         run: pnpm install --frozen-lockfile
 
