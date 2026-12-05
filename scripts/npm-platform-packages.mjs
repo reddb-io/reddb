@@ -76,6 +76,7 @@ export function platformManifest(p, version, { addon = false } = {}) {
     name: packageName(p),
     version,
     description: `The RedDB \`red\` binary for ${p.os} ${p.cpu}${p.libc ? ` (${p.libc})` : ''}. Installed automatically by @reddb-io/cli and @reddb-io/sdk; do not depend on it directly.`,
+    engines: { node: '>=22' },
     os: [p.os],
     cpu: [p.cpu],
     ...(p.libc ? { libc: [p.libc] } : {}),

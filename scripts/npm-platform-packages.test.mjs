@@ -50,6 +50,7 @@ test('buildPackages emits an installable package per present platform', () => {
   const musl = JSON.parse(readFileSync(path.join(out, 'red-linux-x64-musl', 'package.json'), 'utf8'))
   assert.equal(musl.name, '@reddb-io/red-linux-x64-musl')
   assert.equal(musl.version, '9.9.9')
+  assert.equal(musl.engines.node, '>=22')
   assert.deepEqual([musl.os, musl.cpu, musl.libc], [['linux'], ['x64'], ['musl']])
   assert.deepEqual(musl.files, ['bin/'])
   assert.equal(musl.scripts, undefined, 'platform packages must carry no install scripts')
@@ -122,6 +123,7 @@ test('buildPackages ships a verified addon as reddb.node and lists it in files',
   buildPackages({ version: '1.0.0', assetsDir: assets, outDir: out })
 
   const withAddon = JSON.parse(readFileSync(path.join(out, 'red-linux-x64', 'package.json'), 'utf8'))
+  assert.equal(withAddon.engines.node, '>=22')
   assert.deepEqual(withAddon.files, ['bin/', 'reddb.node'])
   assert.equal(readFileSync(path.join(out, 'red-linux-x64', 'reddb.node'), 'utf8'), 'binary:reddb-node-linux-x86_64.node')
 
