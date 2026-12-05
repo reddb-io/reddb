@@ -2372,16 +2372,17 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<PayloadReply>, Status> {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let projection = resolve_projection_payload(self, &payload)?;
-        let input = crate::application::graph_payload::parse_graph_shortest_path_input(
-            &payload, projection,
-        )
-        .map_err(to_status)?;
+        let (input, bidirectional) =
+            crate::application::graph_payload::parse_graph_shortest_path_input(
+                &payload, projection,
+            )
+            .map_err(to_status)?;
         let result = self
             .graph_use_cases()
-            .shortest_path(input)
+            .shortest_path_for_transport(input, bidirectional)
             .map_err(to_status)?;
         Ok(Response::new(json_payload_reply(
-            crate::presentation::graph_json::graph_path_result_json(&result),
+            crate::presentation::graph_json::graph_path_result_json(&result, bidirectional),
         )))
     }
 

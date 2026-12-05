@@ -111,6 +111,26 @@ pub struct GraphUseCases<'a, P: ?Sized> {
     runtime: &'a P,
 }
 
+impl GraphUseCases<'_, crate::runtime::RedDBRuntime> {
+    pub(crate) fn shortest_path_for_transport(
+        &self,
+        input: GraphShortestPathInput,
+        bidirectional: bool,
+    ) -> RedDBResult<RuntimeGraphPathResult> {
+        if bidirectional {
+            self.runtime.graph_bidirectional_shortest_path(
+                &input.source,
+                &input.target,
+                input.direction,
+                input.edge_labels,
+                input.projection,
+            )
+        } else {
+            self.shortest_path(input)
+        }
+    }
+}
+
 impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
     pub fn new(runtime: &'a P) -> Self {
         Self { runtime }

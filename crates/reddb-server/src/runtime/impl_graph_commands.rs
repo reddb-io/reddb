@@ -65,8 +65,12 @@ impl RedDBRuntime {
                 order_by,
             } => {
                 let dir = parse_direction(direction)?;
-                let alg = parse_path_algorithm(algorithm)?;
-                let res = self.graph_shortest_path(source, target, dir, alg, None, None)?;
+                let res = if algorithm.eq_ignore_ascii_case("bidirectional_bfs") {
+                    self.graph_bidirectional_shortest_path(source, target, dir, None, None)?
+                } else {
+                    let algorithm = parse_path_algorithm(algorithm)?;
+                    self.graph_shortest_path(source, target, dir, algorithm, None, None)?
+                };
                 let mut result = UnifiedResult::with_columns(vec![
                     "source".into(),
                     "target".into(),
@@ -1262,7 +1266,6 @@ fn parse_direction(s: &str) -> RedDBResult<RuntimeGraphDirection> {
 fn parse_path_algorithm(s: &str) -> RedDBResult<RuntimeGraphPathAlgorithm> {
     match s.to_lowercase().as_str() {
         "bfs" => Ok(RuntimeGraphPathAlgorithm::Bfs),
-        "bidirectional_bfs" => Ok(RuntimeGraphPathAlgorithm::BidirectionalBfs),
         "dijkstra" => Ok(RuntimeGraphPathAlgorithm::Dijkstra),
         "astar" | "a*" => Ok(RuntimeGraphPathAlgorithm::AStar),
         "bellman_ford" | "bellmanford" => Ok(RuntimeGraphPathAlgorithm::BellmanFord),

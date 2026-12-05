@@ -8,14 +8,17 @@ use crate::runtime::graph_dsl::{
 use crate::runtime::rls_injection::{edge_passes_rls, node_passes_rls};
 
 impl RedDBRuntime {
-    pub(in crate::runtime) fn graph_bidirectional_shortest_path(
+    /// Finds a minimum-hop path with two BFS frontiers. The result reports the
+    /// BFS algorithm family through [`RuntimeGraphPathResult::algorithm`].
+    pub fn graph_bidirectional_shortest_path(
         &self,
         source: &str,
         target: &str,
         direction: RuntimeGraphDirection,
         edge_labels: Option<Vec<String>>,
-        projection: Option<&RuntimeGraphProjection>,
+        projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphPathResult> {
+        let projection = projection.as_ref();
         let _scope = native_graph_read_scope(self)?;
         let edge_filters = merge_edge_filters(edge_labels, projection);
         let mut memory = GraphMemory::new(self);
@@ -128,7 +131,7 @@ fn path_result(
         source: source.raw().to_string(),
         target: target.raw().to_string(),
         direction,
-        algorithm: RuntimeGraphPathAlgorithm::BidirectionalBfs,
+        algorithm: RuntimeGraphPathAlgorithm::Bfs,
         nodes_visited,
         negative_cycle_detected: None,
         path,

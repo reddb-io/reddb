@@ -641,7 +641,6 @@ pub enum RuntimeGraphTraversalStrategy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeGraphPathAlgorithm {
     Bfs,
-    BidirectionalBfs,
     Dijkstra,
     AStar,
     BellmanFord,
