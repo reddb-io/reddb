@@ -400,6 +400,16 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
         ));
     }
 
+    for leaf in 0..32 {
+        execute(
+            &runtime,
+            &format!("INSERT INTO links NODE (label) VALUES ('leaf{leaf}')"),
+        );
+        execute(
+            &runtime,
+            &format!("INSERT INTO links EDGE (label, from, to) VALUES ('step', 'a', 'leaf{leaf}')"),
+        );
+    }
     let a = node_id(&runtime, "a");
     let d = node_id(&runtime, "d");
     let isolated = node_id(&runtime, "isolated");
@@ -412,14 +422,18 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
         (&a, &isolated, Outgoing, None, None),
         (&a, &a, Outgoing, None, Some(0)),
     ] {
-        let path = |algorithm| {
+        let search = |algorithm| {
             runtime
                 .graph_shortest_path(source, target, direction, algorithm, filters.clone(), None)
                 .expect("shortest path lookup")
-                .path
         };
-        let indexed = path(RuntimeGraphPathAlgorithm::BidirectionalBfs);
-        let baseline = path(RuntimeGraphPathAlgorithm::Bfs);
+        let indexed = search(RuntimeGraphPathAlgorithm::BidirectionalBfs);
+        let baseline = search(RuntimeGraphPathAlgorithm::Bfs);
+        if direction == Outgoing && hops == Some(3) {
+            assert_eq!(indexed.nodes_visited, 3);
+            assert_eq!(baseline.nodes_visited, 36);
+        }
+        let (indexed, baseline) = (indexed.path, baseline.path);
         assert_eq!(indexed.as_ref().map(|path| path.hop_count), hops);
         let edge_values = |path: reddb::RuntimeGraphPath| {
             path.edges
