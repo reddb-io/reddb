@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.48.9
+
+### Patch Changes
+
+- [#3166](https://github.com/reddb-io/reddb/pull/3166) [`a451a97`](https://github.com/reddb-io/reddb/commit/a451a97f41f8e2b81c146024567088d5c3a71ad3) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce shortest-path allocations with predecessor tracking and add opt-in bidirectional BFS for indexed graph searches. The Rust shortest-path algorithm enum keeps its existing variants.
+
 ## 1.48.8
 
 ### Patch Changes
