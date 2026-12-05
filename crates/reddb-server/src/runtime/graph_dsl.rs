@@ -16,7 +16,7 @@ pub(super) fn materialize_graph_with_projection(
 
 /// Native API calls need the same snapshot and transaction-local scope as RQL.
 /// Nested graph reads inherit the enclosing statement instead of resnapshotting.
-fn native_graph_read_scope(
+pub(super) fn native_graph_read_scope(
     runtime: &RedDBRuntime,
 ) -> RedDBResult<Option<super::statement_frame::StatementFrameGuards>> {
     use super::statement_frame::{StatementExecutionFrame, StatementIdentity};
@@ -483,6 +483,9 @@ pub(super) fn shortest_path_runtime(
             }
 
             (rebuild_runtime_path(graph, source, target, &previous), None)
+        }
+        RuntimeGraphPathAlgorithm::BidirectionalBfs => {
+            unreachable!("bidirectional paths use the bidirectional runtime")
         }
         RuntimeGraphPathAlgorithm::Dijkstra | RuntimeGraphPathAlgorithm::AStar => {
             let mut dist: HashMap<String, f64> = HashMap::new();

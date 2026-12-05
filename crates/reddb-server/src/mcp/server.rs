@@ -1073,6 +1073,7 @@ impl McpServer {
             Some("astar") | Some("a*") => RuntimeGraphPathAlgorithm::AStar,
             Some("bellman_ford") | Some("bellmanford") => RuntimeGraphPathAlgorithm::BellmanFord,
             Some("dijkstra") => RuntimeGraphPathAlgorithm::Dijkstra,
+            Some("bidirectional_bfs") => RuntimeGraphPathAlgorithm::BidirectionalBfs,
             _ => RuntimeGraphPathAlgorithm::Bfs,
         };
 
