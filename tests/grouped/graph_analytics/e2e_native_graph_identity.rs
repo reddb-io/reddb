@@ -79,11 +79,10 @@ fn assert_native(runtime: &RedDBRuntime, rid: &str, score: i64, node_type: &str)
     );
     let source = node_id(runtime, "alice");
     let indexed_path = runtime
-        .graph_shortest_path(
+        .graph_bidirectional_shortest_path(
             &source,
             rid,
             RuntimeGraphDirection::Outgoing,
-            RuntimeGraphPathAlgorithm::BidirectionalBfs,
             None,
             None,
         )
@@ -290,11 +289,10 @@ fn native_graph_uses_transaction_snapshot_for_properties_and_paths() {
     let source = node_id(&runtime, "alice");
     let reverse_path = || {
         runtime
-            .graph_shortest_path(
+            .graph_bidirectional_shortest_path(
                 &rid,
                 &source,
                 RuntimeGraphDirection::Outgoing,
-                RuntimeGraphPathAlgorithm::BidirectionalBfs,
                 None,
                 None,
             )
@@ -427,8 +425,16 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
                 .graph_shortest_path(source, target, direction, algorithm, filters.clone(), None)
                 .expect("shortest path lookup")
         };
-        let indexed = search(RuntimeGraphPathAlgorithm::BidirectionalBfs);
+        let indexed = runtime
+            .graph_bidirectional_shortest_path(source, target, direction, filters.clone(), None)
+            .expect("bidirectional shortest path lookup");
         let baseline = search(RuntimeGraphPathAlgorithm::Bfs);
+        match indexed.algorithm {
+            RuntimeGraphPathAlgorithm::Bfs => {}
+            RuntimeGraphPathAlgorithm::Dijkstra
+            | RuntimeGraphPathAlgorithm::AStar
+            | RuntimeGraphPathAlgorithm::BellmanFord => panic!("expected a BFS result"),
+        }
         if direction == Outgoing && hops == Some(3) {
             assert_eq!(indexed.nodes_visited, 3);
             assert_eq!(baseline.nodes_visited, 36);
@@ -445,11 +451,10 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
     }
 
     let projected = runtime
-        .graph_shortest_path(
+        .graph_bidirectional_shortest_path(
             "a",
             "d",
             Outgoing,
-            RuntimeGraphPathAlgorithm::BidirectionalBfs,
             None,
             Some(RuntimeGraphProjection {
                 edge_labels: Some(vec!["step".into()]),
@@ -470,14 +475,7 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
         execute(&runtime, query);
     }
     let without_middle_node = runtime
-        .graph_shortest_path(
-            &a,
-            &d,
-            Outgoing,
-            RuntimeGraphPathAlgorithm::BidirectionalBfs,
-            Some(vec!["step".into()]),
-            None,
-        )
+        .graph_bidirectional_shortest_path(&a, &d, Outgoing, Some(vec!["step".into()]), None)
         .expect("indexed path lookup with a hidden intermediate vertex");
     assert!(without_middle_node.path.is_none());
 }

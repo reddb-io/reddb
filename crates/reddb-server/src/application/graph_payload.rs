@@ -65,17 +65,28 @@ pub(crate) fn parse_graph_traversal_input(
 pub(crate) fn parse_graph_shortest_path_input(
     payload: &JsonValue,
     projection: Option<RuntimeGraphProjection>,
-) -> RedDBResult<GraphShortestPathInput> {
-    Ok(GraphShortestPathInput {
+) -> RedDBResult<(GraphShortestPathInput, bool)> {
+    let token = payload
+        .get("algorithm")
+        .and_then(JsonValue::as_str)
+        .map(normalize_graph_token);
+    let bidirectional = token.as_deref() == Some("bidirectionalbfs");
+    let algorithm = match token.as_deref() {
+        Some("bfs" | "bidirectionalbfs") => RuntimeGraphPathAlgorithm::Bfs,
+        Some("astar" | "a") => RuntimeGraphPathAlgorithm::AStar,
+        Some("bellmanford" | "negativeweights") => RuntimeGraphPathAlgorithm::BellmanFord,
+        _ => RuntimeGraphPathAlgorithm::Dijkstra,
+    };
+    let input = GraphShortestPathInput {
         source: parse_required_string_field(payload, "source")?,
         target: parse_required_string_field(payload, "target")?,
         direction: parse_graph_direction(payload.get("direction").and_then(JsonValue::as_str))
             .unwrap_or(RuntimeGraphDirection::Outgoing),
-        algorithm: parse_graph_path_algorithm(payload.get("algorithm").and_then(JsonValue::as_str))
-            .unwrap_or(RuntimeGraphPathAlgorithm::Dijkstra),
+        algorithm,
         edge_labels: json_string_list_field(payload, "edge_labels"),
         projection,
-    })
+    };
+    Ok((input, bidirectional))
 }
 
 pub(crate) fn parse_graph_components_input(
@@ -282,20 +293,6 @@ pub(crate) fn parse_graph_traversal_strategy(
     }
 }
 
-pub(crate) fn parse_graph_path_algorithm(value: Option<&str>) -> Option<RuntimeGraphPathAlgorithm> {
-    match value.map(normalize_graph_token).as_deref() {
-        Some("bfs") => Some(RuntimeGraphPathAlgorithm::Bfs),
-        Some("bidirectionalbfs") => Some(RuntimeGraphPathAlgorithm::BidirectionalBfs),
-        Some("dijkstra") | Some("weighted") => Some(RuntimeGraphPathAlgorithm::Dijkstra),
-        Some("astar") | Some("a") => Some(RuntimeGraphPathAlgorithm::AStar),
-        Some("bellmanford") | Some("bellman_ford") | Some("negativeweights") => {
-            Some(RuntimeGraphPathAlgorithm::BellmanFord)
-        }
-        Some(_) => None,
-        None => None,
-    }
-}
-
 pub(crate) fn parse_graph_components_mode(
     value: Option<&str>,
 ) -> Option<RuntimeGraphComponentsMode> {
@@ -355,7 +352,6 @@ pub(crate) fn graph_traversal_strategy_to_str(
 pub(crate) fn graph_path_algorithm_to_str(value: RuntimeGraphPathAlgorithm) -> &'static str {
     match value {
         RuntimeGraphPathAlgorithm::Bfs => "bfs",
-        RuntimeGraphPathAlgorithm::BidirectionalBfs => "bidirectional_bfs",
         RuntimeGraphPathAlgorithm::Dijkstra => "dijkstra",
         RuntimeGraphPathAlgorithm::AStar => "astar",
         RuntimeGraphPathAlgorithm::BellmanFord => "bellman_ford",

@@ -484,9 +484,6 @@ pub(super) fn shortest_path_runtime(
 
             (rebuild_runtime_path(graph, source, target, &previous), None)
         }
-        RuntimeGraphPathAlgorithm::BidirectionalBfs => {
-            unreachable!("bidirectional paths use the bidirectional runtime")
-        }
         RuntimeGraphPathAlgorithm::Dijkstra | RuntimeGraphPathAlgorithm::AStar => {
             let mut dist: HashMap<String, f64> = HashMap::new();
             let mut previous: HashMap<String, (String, RuntimeGraphEdge)> = HashMap::new();

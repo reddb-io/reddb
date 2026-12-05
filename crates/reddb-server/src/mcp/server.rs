@@ -1069,24 +1069,27 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .ok_or("missing required field 'target'")?;
         let direction = parse_direction(args.get("direction").and_then(|v| v.as_str()));
-        let algorithm = match args.get("algorithm").and_then(|v| v.as_str()) {
+        let requested_algorithm = args.get("algorithm").and_then(|v| v.as_str());
+        let algorithm = match requested_algorithm {
             Some("astar") | Some("a*") => RuntimeGraphPathAlgorithm::AStar,
             Some("bellman_ford") | Some("bellmanford") => RuntimeGraphPathAlgorithm::BellmanFord,
             Some("dijkstra") => RuntimeGraphPathAlgorithm::Dijkstra,
-            Some("bidirectional_bfs") => RuntimeGraphPathAlgorithm::BidirectionalBfs,
             _ => RuntimeGraphPathAlgorithm::Bfs,
         };
 
         let uc = GraphUseCases::new(&self.runtime);
         let result = uc
-            .shortest_path(GraphShortestPathInput {
-                source: source.to_string(),
-                target: target.to_string(),
-                direction,
-                algorithm,
-                edge_labels: None,
-                projection: None,
-            })
+            .shortest_path_for_transport(
+                GraphShortestPathInput {
+                    source: source.to_string(),
+                    target: target.to_string(),
+                    direction,
+                    algorithm,
+                    edge_labels: None,
+                    projection: None,
+                },
+                requested_algorithm == Some("bidirectional_bfs"),
+            )
             .map_err(|e| format!("{}", e))?;
 
         let mut obj = Map::new();

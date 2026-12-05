@@ -155,16 +155,6 @@ impl RedDBRuntime {
         edge_labels: Option<Vec<String>>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphPathResult> {
-        if algorithm == RuntimeGraphPathAlgorithm::BidirectionalBfs {
-            return self.graph_bidirectional_shortest_path(
-                source,
-                target,
-                direction,
-                edge_labels,
-                projection.as_ref(),
-            );
-        }
-
         let graph = materialize_graph_with_projection(self, projection.as_ref())?;
         let source_owned = resolve_graph_node_id(&graph, source)?;
         let target_owned = resolve_graph_node_id(&graph, target)?;
@@ -185,9 +175,6 @@ impl RedDBRuntime {
                         negative_cycle_detected: None,
                         path: result.path.map(|path| path_to_runtime(&graph, &path)),
                     }
-                }
-                RuntimeGraphPathAlgorithm::BidirectionalBfs => {
-                    unreachable!("bidirectional paths use the bidirectional runtime")
                 }
                 RuntimeGraphPathAlgorithm::Dijkstra => {
                     let result = Dijkstra::shortest_path(&graph, source, target);
