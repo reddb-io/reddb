@@ -3,7 +3,7 @@
 Official RedDB SDK for JavaScript and TypeScript. Speaks JSON-RPC 2.0 over
 stdio to a local `red` binary, which npm installs for your platform automatically
 (no install script, no download).
-Works in **Node 18+**, **Bun** and **Deno** (via `npm:` specifier) — same
+Works in **Node 22+**, **Bun** and **Deno** (via `npm:` specifier) — same
 package, no per-runtime fork.
 
 Use this package when your application should run an embedded local RedDB
