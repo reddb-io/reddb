@@ -129,9 +129,12 @@ COALESCE, ABS, JSON_PARSE, JSON_EXTRACT/JSON_EXTRACT_TEXT and CONTAINS. Unknown
 fields/functions are rejected even on empty tables. Functions and operators use
 the canonical Rust evaluators; exact values retain `reddb-json-v1` tags.
 
-DISTINCT, grouping/aggregates, windows, joins/subqueries,
-universal/system sources, other collection models, TTL and retention are rejected
-explicitly. Materialization is capped at 100,000 visible source rows, independently
+In source builds, `database.query()` also executes storage-free scalar SELECT,
+DISTINCT, grouped aggregates with HAVING, and window projections through the
+shared Rust engine. For example, `SELECT COUNT(*) FROM notes` also counts staged
+rows in the owner's open transaction. Joins, subqueries, universal/system sources,
+other collection models, TTL and retention still have execution gaps.
+Materialization is capped at 100,000 visible source rows, independently
 of LIMIT. Superseded and moderated rows use the shared committed-scan visibility;
 secret values in `SELECT *` keep the canonical redacted JSON representation.
 Writes currently require ordinary table contracts without AI/event policies,
@@ -225,6 +228,17 @@ pnpm --filter @reddb-io/browser exec playwright install --with-deps chromium fir
 pnpm --filter @reddb-io/browser test
 cargo test --locked -p reddb-io-file
 cargo test --locked -p reddb-io-engine
+```
+
+To compare the public `openDatabase().query()` API with the native SQLLogicTest
+expectations, run the following from the repository root after building the SDK.
+The test discovers both RQL corpus directories, opens a fresh browser database
+for each script, and reports every mismatch. It currently fails on the remaining
+embedded-runtime gaps. Chromium is the default. Set `REDDB_CONFORMANCE_BROWSER`
+to `firefox` to run the same corpus there.
+
+```sh
+cargo test --locked -p reddb-io --test grouped_surface_contracts public_browser_sdk_matches_embedded_corpora -- --ignored
 ```
 
 The `WASM_BINDGEN` environment variable can point at the pinned CLI executable.
