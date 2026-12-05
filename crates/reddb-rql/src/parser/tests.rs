@@ -1468,6 +1468,35 @@ fn test_parse_join_vector_query() {
 }
 
 #[test]
+fn test_parse_vector_search_join_graph() {
+    let query = parse(
+        "FROM (VECTOR SEARCH embeddings SIMILAR TO [1, 0] LIMIT 5) AS sim \
+         JOIN GRAPH (n:Person) ON sim.content = n.id RETURN sim.score, n.name",
+    )
+    .expect("vector-to-graph join");
+    let QueryExpr::Join(join) = query else {
+        panic!("expected join");
+    };
+    let QueryExpr::Vector(vector) = join.left.as_ref() else {
+        panic!("expected vector source");
+    };
+    assert_eq!(vector.alias.as_deref(), Some("sim"));
+    assert_eq!(vector.k, 5);
+    assert!(matches!(join.right.as_ref(), QueryExpr::Graph(_)));
+    assert_eq!(join.return_items.len(), 2);
+    assert!(matches!(
+        &join.return_[0],
+        Projection::Field(FieldRef::TableColumn { table, column }, _)
+            if table == "sim" && column == "score"
+    ));
+    assert!(matches!(
+        &join.return_[1],
+        Projection::Field(FieldRef::NodeProperty { alias, property }, _)
+            if alias == "n" && property == "name"
+    ));
+}
+
+#[test]
 fn test_parse_join_vector_query_with_implicit_alias() {
     let query = parse(
         "FROM docs d JOIN VECTOR SEARCH embeddings SIMILAR TO [0.1, 0.2] LIMIT 5 sim ON d.id = sim.entity_id RETURN d.id, sim.score",

@@ -774,6 +774,7 @@ impl RedDBRuntime {
                 continue;
             };
             visit_graph_materialization_entities(
+                &store,
                 &manager,
                 snap_ctx.as_ref(),
                 GraphEntityKind::Node,
@@ -819,6 +820,7 @@ impl RedDBRuntime {
                 continue;
             };
             visit_graph_materialization_entities(
+                &store,
                 &manager,
                 snap_ctx.as_ref(),
                 GraphEntityKind::Edge,
@@ -924,9 +926,33 @@ pub(super) fn resolve_materialized_graph_endpoint<'a>(
         .map(String::as_str))
 }
 
-/// RLS may re-enter storage. Hydrate only one graph batch before releasing
-/// storage locks and delivering owned entities to policy/materialization code.
+/// Capture the paged view under the publication lock, then visit owned rows so
+/// policy evaluation can re-enter storage safely.
 pub(super) fn visit_graph_materialization_entities(
+    store: &UnifiedStore,
+    manager: &crate::storage::unified::manager::SegmentManager,
+    snapshot: Option<&super::impl_core::SnapshotContext>,
+    kind: GraphEntityKind,
+    mut visit: impl FnMut(UnifiedEntity) -> RedDBResult<()>,
+) -> RedDBResult<()> {
+    let cursor = {
+        let _publication = store.vault_publication_lock.lock();
+        manager.try_paged_entity_cursor(snapshot.cloned())?
+    };
+    if let Some(cursor) = cursor {
+        for record in cursor {
+            super::function_budget::charge(1)?;
+            let (entity, _) = record?;
+            if kind.matches(&entity.kind) {
+                visit(entity)?;
+            }
+        }
+        return Ok(());
+    }
+    visit_resident_graph_materialization_entities(manager, snapshot, kind, visit)
+}
+
+fn visit_resident_graph_materialization_entities(
     manager: &crate::storage::unified::manager::SegmentManager,
     snapshot: Option<&super::impl_core::SnapshotContext>,
     kind: GraphEntityKind,
@@ -960,6 +986,44 @@ mod pruning_tests {
     use crate::storage::{EntityId, SegmentManager, UnifiedEntity};
 
     #[test]
+    fn materialized_graph_reads_nodes_from_the_paged_checkpoint() {
+        let directory = tempfile::tempdir().expect("temporary graph database");
+        let path = directory.path().join("graph.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(&path)
+                    .with_storage_profile(crate::StorageDeployPreset::Embedded.selection())
+                    .expect("paged storage profile")
+                    .with_bounded_disk_residency(true)
+                    .with_memory_budget(1 << 30),
+            )
+            .expect("persistent graph runtime")
+        };
+        let read = |runtime: &RedDBRuntime| {
+            let reply = runtime
+                .execute_query("MATCH (n:person) RETURN n.title AS title")
+                .expect("read graph nodes");
+            assert_eq!(reply.result.records.len(), 1);
+            assert_eq!(
+                reply.result.records[0].get("title"),
+                Some(&Value::text("Alice"))
+            );
+        };
+        let runtime = open();
+        runtime.execute_query("CREATE GRAPH people").expect("graph");
+        runtime
+            .execute_query(
+                "INSERT INTO people NODE (label,node_type,title) VALUES ('alice','person','Alice')",
+            )
+            .expect("graph node");
+        read(&runtime);
+        runtime.checkpoint().expect("publish graph");
+        read(&runtime);
+        drop(runtime);
+        read(&open());
+    }
+
+    #[test]
     fn graph_materialization_bounds_temporary_payloads_and_propagates_callback_errors() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
         let manager = SegmentManager::new("graph");
@@ -980,14 +1044,19 @@ mod pruning_tests {
         });
         let mut count = 0;
         let (result, allocations) = measure_allocations(|| {
-            visit_graph_materialization_entities(&manager, None, GraphEntityKind::Node, |entity| {
-                count += 1;
-                assert!(
-                    manager.get(entity.id).is_some(),
-                    "callback may re-enter storage"
-                );
-                Ok(())
-            })
+            visit_resident_graph_materialization_entities(
+                &manager,
+                None,
+                GraphEntityKind::Node,
+                |entity| {
+                    count += 1;
+                    assert!(
+                        manager.get(entity.id).is_some(),
+                        "callback may re-enter storage"
+                    );
+                    Ok(())
+                },
+            )
         });
         result.expect("materialization");
         assert_eq!(count, 1024);
@@ -1002,12 +1071,16 @@ mod pruning_tests {
         );
 
         let mut count = 0;
-        let error =
-            visit_graph_materialization_entities(&manager, None, GraphEntityKind::Node, |_| {
+        let error = visit_resident_graph_materialization_entities(
+            &manager,
+            None,
+            GraphEntityKind::Node,
+            |_| {
                 count += 1;
                 Err(RedDBError::Query("injected materialization failure".into()))
-            })
-            .expect_err("callback failure must stop the scan");
+            },
+        )
+        .expect_err("callback failure must stop the scan");
         assert_eq!(count, 1);
         assert!(error
             .to_string()
@@ -1093,11 +1166,13 @@ mod pruning_tests {
             manager.force_seal().expect("seal vectors");
         }
         let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("budget");
-        let error =
-            visit_graph_materialization_entities(&manager, None, GraphEntityKind::Node, |_| {
-                panic!("vector payload must not be visited")
-            })
-            .expect_err("three segments exceed two work units");
+        let error = visit_resident_graph_materialization_entities(
+            &manager,
+            None,
+            GraphEntityKind::Node,
+            |_| panic!("vector payload must not be visited"),
+        )
+        .expect_err("three segments exceed two work units");
         assert!(
             error.to_string().contains("execution work_max exceeded"),
             "{error}"

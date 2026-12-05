@@ -1,0 +1,63 @@
+{
+  "nodes": 16000,
+  "vectors": 256,
+  "top_k": 32,
+  "samples": [
+    {
+      "arm": "two_filtered_requests",
+      "pair": 1,
+      "elapsed_ms": 315.8545,
+      "process_read_bytes": 37781504,
+      "server_process_peak_rss_bytes": 145580032
+    },
+    {
+      "arm": "direct_rql",
+      "pair": 1,
+      "elapsed_ms": 356.7962,
+      "process_read_bytes": 38076416,
+      "server_process_peak_rss_bytes": 151326720
+    },
+    {
+      "arm": "direct_rql",
+      "pair": 2,
+      "elapsed_ms": 391.885,
+      "process_read_bytes": 38076416,
+      "server_process_peak_rss_bytes": 151101440
+    },
+    {
+      "arm": "two_filtered_requests",
+      "pair": 2,
+      "elapsed_ms": 370.0724,
+      "process_read_bytes": 38060032,
+      "server_process_peak_rss_bytes": 145596416
+    },
+    {
+      "arm": "two_filtered_requests",
+      "pair": 3,
+      "elapsed_ms": 322.0907,
+      "process_read_bytes": 38076416,
+      "server_process_peak_rss_bytes": 145842176
+    },
+    {
+      "arm": "direct_rql",
+      "pair": 3,
+      "elapsed_ms": 350.5744,
+      "process_read_bytes": 38076416,
+      "server_process_peak_rss_bytes": 151134208
+    },
+    {
+      "arm": "direct_rql",
+      "pair": 4,
+      "elapsed_ms": 404.9924,
+      "process_read_bytes": 38076416,
+      "server_process_peak_rss_bytes": 151179264
+    },
+    {
+      "arm": "two_filtered_requests",
+      "pair": 4,
+      "elapsed_ms": 359.3903,
+      "process_read_bytes": 38092800,
+      "server_process_peak_rss_bytes": 145399808
+    }
+  ]
+}
