@@ -33,7 +33,7 @@ function example(id) {
   const [name, sql] = examples[id]
   const code = escape(sql).replace(/\b(SELECT|AS|FROM|WHERE|ORDER BY|LIMIT|CAST|true|false)\b/g, '<b>$1</b>')
   const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
-  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span><button data-run>▷ &nbsp; Run example</button></div></figure>`
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span><button data-run disabled>▷ &nbsp; Run example</button></div></figure>`
 }
 
 for (const page of pages) {
@@ -89,7 +89,7 @@ for (const page of pages) {
   const readerParts = { root, article, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
-    pageClass: page.path ? 'reader' : 'landing',
+    pageClass: page.path ? 'reader' : 'landing', density: page.path ? 'comfortable' : 'spacious',
     pageStyles: page.path ? '' : '<link rel="stylesheet" href="./landing.css">',
     legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
   const dest = resolve(output, page.path, 'index.html')

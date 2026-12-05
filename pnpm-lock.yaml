@@ -39,15 +39,36 @@ importers:
 
   packages/browser-example:
     dependencies:
+      '@aflsolutions/graphology-communities-leiden':
+        specifier: ^1.1.1
+        version: 1.1.1(graphology-types@0.24.8)
+      '@lucide/svelte':
+        specifier: ^1.0.1
+        version: 1.61.0(svelte@5.57.1)
       '@reddb-io/browser':
         specifier: 0.8.0
         version: 0.8.0
       '@reddb-io/design-system':
         specifier: workspace:*
         version: link:../../vendor/ds
+      bits-ui:
+        specifier: ^2.19.5
+        version: 2.20.2(@internationalized/date@3.12.4)(svelte@5.57.1)
+      graphology:
+        specifier: ^0.26.0
+        version: 0.26.0(graphology-types@0.24.8)
+      layerchart:
+        specifier: ^2.5.1
+        version: 2.9.1(svelte@5.57.1)
+      sigma:
+        specifier: ^3.0.3
+        version: 3.0.3(graphology-types@0.24.8)
       svelte:
         specifier: 5.57.1
         version: 5.57.1
+      tailwind-variants:
+        specifier: ^3.1.1
+        version: 3.3.1(tailwind-merge@3.7.0)(tailwindcss@4.3.3)
     devDependencies:
       '@axe-core/playwright':
         specifier: 4.11.1

@@ -1,16 +1,37 @@
-import { BrowserError, createRuntime, openDatabase, type Database, type Runtime } from '@reddb-io/browser'
+import { BrowserError, createRuntime, openDatabase, restoreDatabase, type Database, type Runtime } from '@reddb-io/browser'
 import RedDBWorker from '@reddb-io/browser/worker?worker'
+
+const selectionKey = 'reddb-docs-selected-database'
+const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
+let database: Database | undefined
+let scalar: Runtime | undefined
+let selected = ''
+try {
+  const saved = sessionStorage.getItem(selectionKey) ?? ''
+  if (docsName.test(saved)) selected = saved
+} catch {}
+
+export function databaseName() { return selected }
+
+function remember(name: string) {
+  selected = name
+  try { sessionStorage.setItem(selectionKey, name) } catch {}
+}
+
+async function openFile(name: string, create = false) {
+  const worker = new RedDBWorker()
+  try { return await openDatabase({ name, create, worker }) }
+  catch (error) { worker.terminate(); throw error }
+}
 
 // Reuse the first available documentation database. Each open page exclusively
 // owns its file, so a transaction in one tab cannot affect another tab's query.
 async function openExample(): Promise<Database> {
   for (let slot = 1; ; slot++) {
     let db: Database
-    const worker = new RedDBWorker()
-    try {
-      db = await openDatabase({ name: 'reddb-docs-samples-v1-' + slot, create: true, worker })
-    } catch (error) {
-      worker.terminate()
+    const name = 'reddb-docs-samples-v1-' + slot
+    try { db = await openFile(name, true) }
+    catch (error) {
       if (error instanceof BrowserError && error.code === 'FILE_BUSY') continue
       throw error
     }
@@ -23,6 +44,7 @@ async function openExample(): Promise<Database> {
         await db.query("INSERT INTO routes VALUES (1, 'Harbor', 'Market', 4), (2, 'Harbor', 'Garden', 7), (3, 'Market', 'Observatory', 3), (4, 'Garden', 'Observatory', 6)")
         await db.query('COMMIT')
       }
+      remember(name)
       return db
     } catch (error) {
       await db.close()
@@ -31,8 +53,69 @@ async function openExample(): Promise<Database> {
   }
 }
 
-let database: Database | undefined
-let scalar: Runtime | undefined
+async function current() {
+  database ??= selected ? await openFile(selected) : await openExample()
+  return database
+}
+
+export async function openSample() {
+  const db = await current()
+  return { name: selected, tables: [...new Set((await db.catalog()).rows.map(row => String(row[0])))] }
+}
+
+export async function files(): Promise<string[]> {
+  const root = await navigator.storage.getDirectory()
+  let directory: FileSystemDirectoryHandle
+  try { directory = await root.getDirectoryHandle('reddb-browser') }
+  catch (error) { if (error instanceof DOMException && error.name === 'NotFoundError') return []; throw error }
+  const names: string[] = []
+  for await (const key of (directory as FileSystemDirectoryHandle & { keys(): AsyncIterable<string> }).keys()) {
+    const name = key.replace(/\.rdb$/, '')
+    if (key === name + '.rdb' && docsName.test(name)) names.push(name)
+  }
+  return names.sort()
+}
+
+async function useFile(db: Database, name: string) {
+  try { await database?.close() }
+  catch (error) { await db.close(); throw error }
+  database = db
+  remember(name)
+}
+
+export async function selectFile(name: string) {
+  if (!docsName.test(name)) throw new Error('Unknown documentation database.')
+  if (selected !== name || !database) await useFile(await openFile(name), name)
+}
+
+export async function backup() {
+  return (await current()).exportBackup()
+}
+
+export async function restore(file: File) {
+  if (!file.size || file.size > 256 * 1024 * 1024) throw new Error('Choose an .rdb backup of up to 256 MiB.')
+  const name = 'reddb-docs-restored-' + crypto.randomUUID()
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  const worker = new RedDBWorker()
+  let db: Database
+  try { db = await restoreDatabase({ name, backup: bytes, worker }) }
+  catch (error) { worker.terminate(); throw error }
+  await useFile(db, name)
+}
+
+export async function deleteFile(name: string) {
+  if (!docsName.test(name) || name !== selected) throw new Error('Select the database to delete.')
+  await database?.close()
+  database = undefined
+  // Hold the same exclusive file lock as the SDK across the removal.
+  await navigator.locks.request('reddb-browser:' + name, { ifAvailable: true }, async lock => {
+    if (!lock) throw new Error('This database is open in another tab.')
+    const root = await navigator.storage.getDirectory()
+    const directory = await root.getDirectoryHandle('reddb-browser')
+    await directory.removeEntry(name + '.rdb')
+  })
+  remember('')
+}
 
 export async function query(sql: string) {
   // Scalar queries can run even when a browser denies persistent storage.
@@ -45,7 +128,7 @@ export async function query(sql: string) {
   if (!database) {
     await scalar?.close()
     scalar = undefined
-    database = await openExample()
+    database = await current()
   }
   return database.query(sql)
 }

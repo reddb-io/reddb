@@ -1,14 +1,13 @@
 .landing { --dock: 0rem; }
 .landing .workspace { margin-left: 0; grid-template-columns: minmax(0, 1fr) auto; }
 .landing main { grid-column: 1; container-type: inline-size; }
-.landing #console { grid-column: 2; }
 .landing-inner { max-width: 84rem; padding: 0 clamp(1.25rem, 5cqi, 5rem) 4rem; margin-inline: auto; }
 .landing-hero {
   display: grid;
   grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
   align-items: center;
   gap: clamp(2rem, 5cqi, 5rem);
-  padding-block: clamp(2.5rem, 5.5cqi, 5rem);
+  padding-block: clamp(2.5rem, 5.5cqi, var(--reddb-spatial-section-inset));
 }
 .landing-hero h1 { margin: 0; font-size: clamp(2.65rem, 5.6cqi, 5.35rem); line-height: .99; }
 .landing-hero h1 span { display: block; }
@@ -52,5 +51,4 @@
 }
 @media (max-width: 48rem) {
   .landing { --bar: calc(2.25rem + env(safe-area-inset-bottom)); }
-  .landing .devbar { padding-bottom: env(safe-area-inset-bottom); }
 }

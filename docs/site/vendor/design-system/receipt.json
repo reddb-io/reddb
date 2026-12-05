@@ -26,6 +26,14 @@
     "reddb-symbol-color.svg": {
       "source": "kits/base/dist/src/marks/reddb-symbol-color.svg",
       "sha256": "9db3260c82ad389f5343ab01b7468bd7edbadce339a8c2b3b2c0883ffce34c87"
+    },
+    "density-comfortable.css": {
+      "source": "packages/tokens/dist/density-comfortable.css",
+      "sha256": "84a6890f62f7e602507fce49e61c1856649f5586255e5c60f1bb7a50280fc241"
+    },
+    "density-spacious.css": {
+      "source": "packages/tokens/dist/density-spacious.css",
+      "sha256": "bdb1db4f19647b6964d3c7df1111bbb1f402da77677d6fc0ce459a994e47fe4c"
     }
   }
 }

@@ -10,33 +10,19 @@
   {{pageStyles}}
   {{legacy}}
   <script type="module" src="{{root}}workspace.js"></script>
+  <script type="module" src="{{root}}browser/docs-ui.js"></script>
 </head>
-<body class="{{pageClass}}" data-root="{{root}}">
+<body class="{{pageClass}}" data-density="{{density}}" data-root="{{root}}">
   <a class="skip" href="#content">Skip to content</a>
   <header class="topbar">
     <a class="brand" href="{{root}}" aria-label="RedDB documentation home"><img src="{{root}}vendor/design-system/reddb-horizontal-color.svg" alt="RedDB" width="98"><span>Docs</span></a>
     <div class="top-actions"><a href="https://github.com/reddb-io/reddb">GitHub ↗</a>
-      <button class="console-toggle" data-console aria-controls="console" aria-expanded="false"><span aria-hidden="true">›_</span> Console</button>
+      <button class="console-toggle" data-explore disabled aria-haspopup="dialog" aria-expanded="false">Explore data</button>
     </div>
   </header>
   <div class="workspace">
     {{content}}
-    <aside id="console" aria-labelledby="console-title" hidden>
-      <div class="panel-head"><h2 id="console-title">Query console</h2><button data-console aria-label="Close console" aria-controls="console">×</button></div>
-      <div class="console-body">
-        <label for="sql">SQL editor</label>
-        <textarea id="sql" spellcheck="false" autocapitalize="off">SELECT 42 AS answer</textarea>
-        <fieldset id="endpoints" hidden><legend>Breadth-first search</legend>
-          <label>From <input id="source" value="Harbor"></label><label>To <input id="target" value="Observatory"></label>
-        </fieldset>
-        <button id="execute" class="action">▷ &nbsp;Run query</button>
-        <button id="sql-only" hidden>Switch to SQL</button>
-        <p class="hint" id="scope">Runs in a local RedDB WebAssembly worker.</p>
-        <div class="result-head"><h3>Result</h3><span id="row-count"></span></div>
-        <div id="result" tabindex="0" aria-label="Query result"><p>Run a query to see its rows.</p></div>
-      </div>
-    </aside>
   </div>
-  <div class="devbar"><button data-console aria-controls="console" aria-expanded="false"><span aria-hidden="true">›_</span> Developer console</button><span role="status" id="status">Idle</span></div>
+  <div id="docs-tools"></div>
 </body>
 </html>
