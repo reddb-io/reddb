@@ -3653,6 +3653,11 @@ impl RedDBRuntime {
             ("logical_page_reads", page_count(metrics.logical_page_reads)),
             ("page_cache_hits", page_count(metrics.page_cache_hits)),
             ("file_page_reads", page_count(metrics.file_page_reads)),
+            ("sealed_rows_pruned", page_count(metrics.sealed_rows_pruned)),
+            (
+                "sealed_block_decompressions",
+                page_count(metrics.sealed_block_decompressions),
+            ),
         ];
         let mut record = crate::storage::query::unified::UnifiedRecord::default();
         execution.result.columns = fields.iter().map(|(name, _)| name.to_string()).collect();

@@ -1,7 +1,8 @@
 # ADR 0086 — Hypertables and sealed time-series storage
 
 Status: Native sealed scalar history and append-only row blocks are
-implemented for paged checkpoint trees. Block-level query pruning remains proposed.
+implemented for paged checkpoint trees. Disk-backed dashboard scans can use
+sealed timestamp bounds to skip decompression outside the requested window.
 
 ## Model
 
@@ -144,8 +145,7 @@ capability, so older binaries reject files that use it.
 Logical backup and replication continue to exchange ordinary sample records.
 The backup reads the published tree through the normal entity codec. A
 restored replica can serve those records and replay newer logical writes
-without the original file's page addresses. This slice leaves time-range
-pruning to a later change.
+without the original file's page addresses.
 
 ## Native sealed append-only rows
 
@@ -165,6 +165,26 @@ Backups and the logical WAL still carry complete rows.
 `compact_append_only_history` rewrites an existing paged collection to pack
 eligible rows. Incrementally checkpointed tail writes can stay in ordinary
 row form until a later full checkpoint or explicit compaction.
+
+## Querying sealed time ranges
+
+New packs can carry inclusive minimum and maximum event timestamps before
+the LZ4 payload. Scalar packs use the native sample timestamp. A hypertable
+pack names the declared time column and records its integer nanosecond
+bounds. If the bounds add too much overhead, a smaller pack without bounds
+can still be used. The new reader capability covers only files that emit
+packs with bounds. Existing packs without bounds remain readable.
+
+Disk-backed Prometheus selectors pass their evaluation span, including
+lookback when relevant. SQL uses the bound time predicate for supported
+integer comparisons on registered hypertables. The scanner checks the
+bounds before decoding cold durable rows. It still applies exact query
+predicates and visibility to the overlapping rows and checks the resident
+tail. Page access and the logical WAL protocol are unchanged. Tables without
+a declared time axis and fully resident reads follow their usual scan paths.
+For count scans that expose physical metrics, `EXPLAIN ANALYZE` reports
+`sealed_rows_pruned` and `sealed_block_decompressions`. A block can be
+expanded more than once when multiple decoded records share it.
 
 ## Operational errors
 

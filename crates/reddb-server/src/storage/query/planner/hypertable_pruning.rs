@@ -22,7 +22,8 @@
 //! Timescale / Postgres contract.
 
 use crate::storage::timeseries::{ChunkMeta, HypertableSpec};
-use reddb_rql::ast::{CompareOp, FieldRef, Filter};
+use reddb_engine::storage::metadata_codec::SealedTimeFilter;
+use reddb_rql::ast::{CompareOp, FieldRef, Filter, TableQuery};
 use reddb_types::Value;
 
 use super::partition_pruning::{
@@ -201,6 +202,83 @@ pub fn kept_scan_bounds(kept: &[ChunkMeta]) -> Option<(u64, u64)> {
         hi = hi.max(c.end_ns_exclusive);
     }
     Some((lo, hi))
+}
+
+/// Derive a conservative native block window from exact integer comparisons.
+/// Use the predicate itself so that an old or incomplete chunk registry
+/// cannot exclude a row that actually satisfies WHERE.
+pub(crate) fn sealed_time_filter<'a>(
+    spec: &'a HypertableSpec,
+    query: &TableQuery,
+    filter: &Filter,
+) -> Option<SealedTimeFilter<'a>> {
+    let qualifier = query.alias.as_deref().unwrap_or(&query.table);
+    let (low, high) = integer_time_bounds(filter, &spec.time_column, qualifier)?;
+    if low <= 0 && high >= i128::from(u64::MAX) {
+        return None;
+    }
+    let low = low.max(0);
+    let high = high.min(i128::from(u64::MAX));
+    let (start_ns, end_ns) = if low > high {
+        (1, 0)
+    } else {
+        (u64::try_from(low).ok()?, u64::try_from(high).ok()?)
+    };
+    Some(SealedTimeFilter {
+        column: Some(&spec.time_column),
+        start_ns,
+        end_ns,
+    })
+}
+
+fn integer_time_bounds(filter: &Filter, column: &str, qualifier: &str) -> Option<(i128, i128)> {
+    let any = (i128::MIN, i128::MAX);
+    let is_time_column = |field: &FieldRef| match field {
+        FieldRef::TableColumn {
+            table,
+            column: field,
+        } if table.is_empty() || table == qualifier => Some(field == column),
+        _ => None,
+    };
+    // Only exact numeric variants here. The SQL evaluator can coerce other
+    // things (including floats), so they cannot establish integer bounds.
+    let integer = |value: &Value| match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(i128::from(*n)),
+        Value::UnsignedInteger(n) => Some(i128::from(*n)),
+        _ => None,
+    };
+    match filter {
+        Filter::Compare { field, op, value } => {
+            if !is_time_column(field)? {
+                return Some(any);
+            }
+            let value = integer(value)?;
+            Some(match op {
+                CompareOp::Eq => (value, value),
+                CompareOp::Ne => any,
+                CompareOp::Lt => (any.0, value - 1),
+                CompareOp::Le => (any.0, value),
+                CompareOp::Gt => (value + 1, any.1),
+                CompareOp::Ge => (value, any.1),
+            })
+        }
+        Filter::Between { field, low, high } => {
+            if !is_time_column(field)? {
+                return Some(any);
+            }
+            Some((integer(low)?, integer(high)?))
+        }
+        Filter::And(a, b) | Filter::Or(a, b) => {
+            let (a_low, a_high) = integer_time_bounds(a, column, qualifier)?;
+            let (b_low, b_high) = integer_time_bounds(b, column, qualifier)?;
+            if matches!(filter, Filter::And(..)) {
+                Some((a_low.max(b_low), a_high.min(b_high)))
+            } else {
+                Some((a_low.min(b_low), a_high.max(b_high)))
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

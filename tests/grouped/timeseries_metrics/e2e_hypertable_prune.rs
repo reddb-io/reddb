@@ -2,7 +2,7 @@
 //! exposed over SQL for hypertable chunks.
 
 use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
+use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
@@ -12,6 +12,88 @@ fn rt() -> RedDBRuntime {
 const HOUR_NS: u64 = 3_600_000_000_000;
 const GEOFENCE_POLYGON: &str =
     "POLYGON((38.70 -77.20), (38.82 -77.20), (38.82 -77.05), (38.70 -77.05))";
+
+#[test]
+fn sealed_time_window_prunes_hypertable_after_reopen() {
+    let dir = tempfile::tempdir().expect("temporary database");
+    let options = RedDBOptions::persistent(dir.path().join("events.rdb"))
+        .with_bounded_disk_residency(true)
+        .with_memory_budget(64 << 20)
+        .with_auto_checkpoint(0);
+    let predicate = format!("emitted >= {} AND emitted < {}", HOUR_NS + 2, HOUR_NS + 4);
+    let select = format!("SELECT seq FROM events WHERE {predicate} ORDER BY seq");
+    let before = {
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        rt.execute_query(
+            "CREATE HYPERTABLE events TIME_COLUMN emitted CHUNK_INTERVAL '1h' NO COLUMNAR",
+        )
+        .expect("hypertable");
+        let body = "temperature reading from lab sensor ".repeat(8);
+        let values: Vec<_> = (0..3)
+            .flat_map(|hour| (1..=4).map(move |n| (hour * HOUR_NS + n, hour * 4 + n)))
+            .map(|(time, seq)| format!("({time}, {seq}, '{body}')"))
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO events (emitted, seq, body) VALUES {}",
+            values.join(",")
+        ))
+        .expect("insert events");
+        let before = rt
+            .execute_query(&select)
+            .expect("query before compaction")
+            .result
+            .records;
+        assert_eq!(before.len(), 2);
+        rt.compact_append_only_history("events")
+            .expect("seal events");
+        before
+    };
+    let rt = RedDBRuntime::with_options(options).expect("reopen");
+    let after = rt
+        .execute_query(&select)
+        .expect("query after reopen")
+        .result
+        .records;
+    assert_eq!(after, before);
+    for (where_sql, expected) in [
+        (&predicate, [2, 8, 4]),
+        (&format!("({predicate}) OR seq = 1"), [3, 0, 12]),
+    ] {
+        let result = rt
+            .execute_query(&format!(
+                "EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE {where_sql}"
+            ))
+            .expect("observe filtered scan");
+        let record = &result.result.records[0];
+        for (name, count) in [
+            "rows_matched",
+            "sealed_rows_pruned",
+            "sealed_block_decompressions",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(
+                record.get(name),
+                Some(&Value::UnsignedInteger(count)),
+                "{name}"
+            );
+        }
+    }
+
+    rt.execute_query(&format!(
+        "INSERT INTO events (emitted, seq) VALUES ({}, 13)",
+        HOUR_NS + 2
+    ))
+    .expect("late event");
+    let after = rt
+        .execute_query(&select)
+        .expect("query with late event")
+        .result
+        .records;
+    assert_eq!(after.len(), 3);
+    assert_eq!(&after[..2], &before);
+}
 
 fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {
     rt.execute_query(query)

@@ -111,6 +111,65 @@ fn write_sensors(runtime: &RedDBRuntime, room: &str, samples: Vec<support::prome
     assert_eq!(status, 204, "{body}");
 }
 
+#[test]
+fn prometheus_sealed_time_window_keeps_counter_lookback() {
+    let dir = tempfile::tempdir().expect("temporary metrics database");
+    let options = RedDBOptions::persistent(dir.path().join("sensors.rdb"))
+        .with_bounded_disk_residency(true)
+        .with_memory_budget(64 << 20)
+        .with_auto_checkpoint(0);
+    let rt = RedDBRuntime::with_options(options).expect("open");
+    exec(&rt, "CREATE METRICS sensors");
+    write_sensors(
+        &rt,
+        "lab",
+        (-5..5)
+            .map(|offset| sample((15 + offset) as f64, SENSOR_START_MS + offset * 1_000))
+            .collect(),
+    );
+    let start = (SENSOR_START_MS / 1_000 + 1).to_string();
+    let end = (SENSOR_START_MS / 1_000 + 3).to_string();
+    let queries = [
+        "temperature_c{room=\"lab\"}",
+        "increase(temperature_c{room=\"lab\"}[4s])",
+    ];
+    let before = queries.map(|query| {
+        let (status, result) = query_range(&rt, query, &start, &end, "1");
+        assert_eq!(status, 200);
+        assert_eq!(
+            matrix_results(&result)[0]["values"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        result
+    });
+
+    rt.compact_timeseries_history("sensors")
+        .expect("seal samples");
+    let store = rt.db().store();
+    assert!(store
+        .get_collection("sensors")
+        .expect("sensor manager")
+        .has_backing());
+    let capabilities = store
+        .pager()
+        .expect("pager")
+        .header()
+        .expect("header")
+        .required_capabilities;
+    assert_ne!(
+        capabilities & reddb_file::file_format::FILE_CAPABILITY_SEALED_TIME_BOUNDS,
+        0
+    );
+    for (query, before) in queries.into_iter().zip(before) {
+        let (status, after) = query_range(&rt, query, &start, &end, "1");
+        assert_eq!(status, 200);
+        assert_eq!(after, before, "{query}");
+    }
+}
+
 fn seed_sensors(rt: &RedDBRuntime) {
     exec(rt, "CREATE METRICS sensors");
     write_sensors(
