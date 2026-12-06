@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 
-use super::catalog_views::translate_pg_catalog_query;
+use super::catalog_views::{translate_pg_catalog_query, MetadataQuery};
 use super::protocol::{
     read_frame, read_startup, write_frame, write_raw_byte, BackendMessage, ColumnDescriptor,
     DescribeTarget, FrontendMessage, PgWireError, TransactionStatus,
@@ -66,7 +66,7 @@ pub(super) struct PgAuthContext {
 #[derive(Debug, Clone)]
 struct PgPreparedStatement {
     sql: String,
-    // An empty query can be bound and described, but has no engine plan.
+    metadata: Option<MetadataQuery>,
     prepared_id: Option<PreparedId>,
     param_type_oids: Vec<u32>,
 }
@@ -74,6 +74,7 @@ struct PgPreparedStatement {
 #[derive(Debug, Clone)]
 struct PgPortal {
     sql: String,
+    metadata: Option<MetadataQuery>,
     prepared_id: Option<PreparedId>,
     params: Vec<ParamValue>,
     #[allow(dead_code)]
@@ -868,7 +869,9 @@ where
     let query = expanded.as_deref().unwrap_or(query);
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
     let sql = rewrite_pg_parameter_casts(query);
-    let plan = (!sql.is_empty()).then(|| prepared_registry.prepare(runtime, &sql));
+    let metadata = MetadataQuery::parse(query);
+    let plan =
+        (!sql.is_empty() && metadata.is_none()).then(|| prepared_registry.prepare(runtime, &sql));
     let prepared_query = match plan.transpose() {
         Ok(prepared_query) => prepared_query,
         Err(err) => {
@@ -882,9 +885,19 @@ where
         }
     };
     let mut param_type_oids = msg.param_type_oids;
-    let count = prepared_query.map_or(0, |query| query.parameter_count);
+    let count = metadata.map_or_else(
+        || prepared_query.map_or(0, |query| query.parameter_count),
+        MetadataQuery::arity,
+    );
     if param_type_oids.len() < count {
-        param_type_oids.resize(count, PgOid::Unknown.as_u32());
+        param_type_oids.resize(
+            count,
+            if metadata.is_some() {
+                PgOid::Text.as_u32()
+            } else {
+                PgOid::Unknown.as_u32()
+            },
+        );
     }
     for (idx, oid) in inferred_param_type_oids {
         if let Some(slot) = param_type_oids.get_mut(idx) {
@@ -908,6 +921,7 @@ where
     let replaced = prepared.insert(
         msg.statement,
         PgPreparedStatement {
+            metadata,
             sql,
             prepared_id: prepared_query.map(|query| query.id),
             param_type_oids,
@@ -978,6 +992,7 @@ where
     let replaced = portals.insert(
         msg.portal,
         PgPortal {
+            metadata: stmt.metadata,
             sql: stmt.sql.clone(),
             prepared_id: stmt.prepared_id,
             params,
@@ -1049,6 +1064,20 @@ where
                 .await?;
                 return Ok(false);
             };
+            if let Some(metadata) = portal.metadata {
+                let result = match read_metadata(runtime, auth_context, metadata, portal) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        send_error(stream, classify_sqlstate(&err), &err).await?;
+                        return Ok(false);
+                    }
+                };
+                emit_row_description_for_result(stream, &result).await?;
+                portal.row_description_sent = true;
+                portal.result = Some(result);
+                portal.row_offset = 0;
+                return Ok(true);
+            }
             let Some(prepared_id) = portal.prepared_id else {
                 write_frame(stream, &BackendMessage::NoData).await?;
                 return Ok(true);
@@ -1089,6 +1118,29 @@ where
     Ok(true)
 }
 
+fn read_metadata(
+    runtime: &RedDBRuntime,
+    auth: Option<&PgAuthContext>,
+    query: MetadataQuery,
+    portal: &PgPortal,
+) -> Result<crate::runtime::OwnedQueryResult, String> {
+    execute_with_pg_auth_context(auth, || {
+        let result = query.read(runtime, &portal.params)?;
+        runtime.own_query_result(crate::runtime::RuntimeQueryResult {
+            query: portal.sql.clone(),
+            mode: reddb_rql::modes::QueryMode::Sql,
+            statement: "select",
+            engine: "pg-catalog",
+            result,
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        })
+    })
+    .map_err(|e| e.to_string())
+}
+
 async fn handle_execute<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
@@ -1109,42 +1161,53 @@ where
         .await?;
         return Ok(false);
     };
-    let Some(prepared_id) = portal.prepared_id else {
-        write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
-        return Ok(true);
-    };
-    match prepared_registry.ddl_epoch(prepared_id) {
-        Some(epoch) if epoch != runtime.ddl_epoch() => {
-            send_error(stream, "XX000", "prepared_needs_replan").await?;
-            return Ok(false);
-        }
-        Some(_) => {}
-        None => {
-            send_error(stream, "26000", "prepared statement does not exist").await?;
-            return Ok(false);
-        }
-    }
-    if portal.result.is_none() {
-        match execute_pg_query_result(
-            runtime,
-            auth_context,
-            prepared_registry,
-            prepared_id,
-            &portal.sql,
-            &portal.params,
-        ) {
-            Ok(result) => {
-                portal.result = Some(result);
-                portal.row_offset = 0;
+    if let Some(metadata) = portal.metadata {
+        if portal.result.is_none() {
+            match read_metadata(runtime, auth_context, metadata, portal) {
+                Ok(result) => portal.result = Some(result),
+                Err(err) => {
+                    send_error(stream, classify_sqlstate(&err), &err).await?;
+                    return Ok(false);
+                }
             }
-            Err(err) => {
-                let code = classify_sqlstate(&err);
-                send_error(stream, code, &err).await?;
+        }
+    } else {
+        let Some(prepared_id) = portal.prepared_id else {
+            write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
+            return Ok(true);
+        };
+        match prepared_registry.ddl_epoch(prepared_id) {
+            Some(epoch) if epoch != runtime.ddl_epoch() => {
+                send_error(stream, "XX000", "prepared_needs_replan").await?;
+                return Ok(false);
+            }
+            Some(_) => {}
+            None => {
+                send_error(stream, "26000", "prepared statement does not exist").await?;
                 return Ok(false);
             }
         }
+        if portal.result.is_none() {
+            match execute_pg_query_result(
+                runtime,
+                auth_context,
+                prepared_registry,
+                prepared_id,
+                &portal.sql,
+                &portal.params,
+            ) {
+                Ok(result) => {
+                    portal.result = Some(result);
+                    portal.row_offset = 0;
+                }
+                Err(err) => {
+                    let code = classify_sqlstate(&err);
+                    send_error(stream, code, &err).await?;
+                    return Ok(false);
+                }
+            }
+        }
     }
-
     let result = portal.result.as_ref().expect("portal result populated");
     match emit_portal_execution(
         stream,
@@ -1846,7 +1909,11 @@ where
         return Ok(());
     }
 
-    let query_result = match translate_pg_catalog_query(runtime, sql) {
+    let catalog = execute_with_pg_auth_context(auth_context, || match MetadataQuery::parse(sql) {
+        Some(query) if query.arity() == 0 => query.read(runtime, &[]).map(Some),
+        _ => translate_pg_catalog_query(runtime, sql),
+    });
+    let query_result = match catalog {
         Ok(Some(result)) => runtime.own_query_result(crate::runtime::RuntimeQueryResult {
             query: sql.to_string(),
             mode: reddb_rql::modes::QueryMode::Sql,
