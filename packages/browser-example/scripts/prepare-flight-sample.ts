@@ -6,8 +6,9 @@ import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import type { Database } from '@reddb-io/browser'
-import { flightSampleMemoryBytes, migrateFlightModels } from '../src/flight-models.ts'
 import { populateFlights, seedStations } from '../src/flight-directory.ts'
+import { flightSampleMemoryBytes, migrateFlightModels } from '../src/flight-models.ts'
+import { migrateFareSeries } from '../src/fare-series.ts'
 
 type Seed = (db: Pick<Database, 'query'>) => Promise<void>
 
@@ -32,20 +33,23 @@ export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Se
       db.checkHealthy()
     } finally { db.free() }
     if (upgrade) {
-      const host = new URL('embedded-host.js', wasm)
-      const { openEmbeddedRuntime } = await import(host.href)
-      const module = new Blob([await readFile(new URL('reddb_ffi.wasm', wasm))], { type: 'application/wasm' })
-      const url = URL.createObjectURL(module)
+      // Ship a native checkpoint. Replaying the bulk-import WAL at first open
+      // otherwise reads several gigabytes through the browser's OPFS handle.
+      const { openEmbeddedRuntime } = await import(new URL('embedded-host.js', wasm).href)
+      const bytes = await readFile(new URL('reddb_ffi.wasm', wasm))
+      const binary = URL.createObjectURL(new Blob([bytes], { type: 'application/wasm' }))
       try {
-        const embedded = await openEmbeddedRuntime(url, {
+        const native = await openEmbeddedRuntime(binary, {
           ...handle,
-          read: (bytes: Uint8Array, { at }: { at: number }) => handle.readAt(bytes, at),
-          write: (bytes: Uint8Array, { at }: { at: number }) => handle.writeAt(bytes, at),
+          read: (buffer: Uint8Array, { at }: { at: number }) => handle.readAt(buffer, at),
+          write: (buffer: Uint8Array, { at }: { at: number }) => handle.writeAt(buffer, at),
         }, false, false, flightSampleMemoryBytes)
         try {
-          await upgrade({ query: async (sql, params = []) => embedded.invoke('query', { sql, params, result_format: 'table' }) })
-        } finally { embedded.close() }
-      } finally { URL.revokeObjectURL(url) }
+          await upgrade({
+            query: async (sql, params = []) => native.invoke('query', { sql, params, result_format: 'table' }),
+          })
+        } finally { native.close() }
+      } finally { URL.revokeObjectURL(binary) }
     }
     return await readFile(path)
   } finally {
@@ -59,7 +63,10 @@ export async function prepareFlightSample(root: string) {
   const image = await createDatabaseImage(root, async db => {
     await seedStations(db)
     await populateFlights(db, new Set(), async () => JSON.parse(await readFile(join(root, 'src/flight-directory.json'), 'utf8')))
-  }, migrateFlightModels)
+  }, async db => {
+    await migrateFareSeries(db, new Set(['flight_prices']))
+    await migrateFlightModels(db)
+  })
   const generated = join(root, '.generated')
   await mkdir(generated, { recursive: true })
   const compressed = gzipSync(image)
