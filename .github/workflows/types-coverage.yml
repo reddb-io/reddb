@@ -28,6 +28,17 @@ jobs:
           test "$(uname -m)" = x86_64
           test "$EXECUTION_ENVIRONMENT" = self-hosted
           echo "Worker $RUNNER_NAME, $(uname -sm)"
+          uname -r
+          grep -E '^(Seccomp|Seccomp_filters|NoNewPrivs):' /proc/self/status
+          for field in io_uring_disabled io_uring_group; do
+            path="/proc/sys/kernel/$field"
+            if test -r "$path"; then echo "$path=$(cat "$path")"; else echo "$path unavailable"; fi
+          done
+          for config in "/boot/config-$(uname -r)" "/lib/modules/$(uname -r)/build/.config"; do
+            if test -r "$config"; then grep -E '^(CONFIG_IO_URING=|# CONFIG_IO_URING )' "$config" || true; fi
+          done
+          if test -r /proc/config.gz; then zgrep -E '^(CONFIG_IO_URING=|# CONFIG_IO_URING )' /proc/config.gz || true; fi
+          id
           sha=aa4c7f2c06ebed837be64fd68c57852d9d5b67b9
           git fetch --depth=1 origin "$sha"
           for tool in cargo blaze; do git worktree add --detach "$RUNNER_TEMP/pilot-$tool" "$sha"; done
