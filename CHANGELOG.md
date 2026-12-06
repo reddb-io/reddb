@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.49.4
+
+### Patch Changes
+
+- [#3201](https://github.com/reddb-io/reddb/pull/3201) [`28e25ca`](https://github.com/reddb-io/reddb/commit/28e25ca83a0adb1c9afbeda73a3510ef21552e92) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce grouped SQL COUNT(\*) scan overhead by preparing per-row arguments only for aggregates that read a column.
+
+- [#3203](https://github.com/reddb-io/reddb/pull/3203) [`915d8e7`](https://github.com/reddb-io/reddb/commit/915d8e718fbd2b7420bb5feb7482c8504495bd5c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Make Prometheus remote write honor the configured replica commit policy and safely retry the original batch after an uncertain acknowledgement.
+
 ## 1.49.3
 
 ### Patch Changes
