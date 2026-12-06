@@ -855,7 +855,7 @@ impl RedDBRuntime {
                         mode,
                         statement,
                         engine: "runtime-graph-tvf",
-                        result: self.execute_table_function(&name, &args, &named_args)?,
+                        result: self.execute_table_function(&table, &name, &args, &named_args)?,
                         affected_rows: 0,
                         statement_type: "select",
                         bookmark: None,
@@ -3126,7 +3126,7 @@ impl RedDBRuntime {
                         mode,
                         statement,
                         engine: "runtime-graph-tvf",
-                        result: self.execute_table_function(&name, &args, &named_args)?,
+                        result: self.execute_table_function(&table, &name, &args, &named_args)?,
                         affected_rows: 0,
                         statement_type: "select",
                         bookmark: None,
@@ -3332,12 +3332,13 @@ impl RedDBRuntime {
     /// `dispatch_graph_algorithm` path. Never mutates the catalog or store.
     fn execute_table_function(
         &self,
+        table: &TableQuery,
         name: &str,
         args: &[String],
         named_args: &[(String, f64)],
     ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
         if name.eq_ignore_ascii_case("directed_path_edges") {
-            return self.directed_path_edges(args, named_args);
+            return self.directed_path_edges(table, args, named_args);
         }
         if name.eq_ignore_ascii_case("red.diff") {
             return self.execute_vcs_diff_tvf(args, named_args);

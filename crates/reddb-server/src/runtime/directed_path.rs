@@ -22,12 +22,49 @@ fn labels(input: &str) -> RedDBResult<HashSet<String>> {
         .map_err(|_| RedDBError::Query("expected a JSON array of node labels".into()))
 }
 
+fn validate_path_select(table: &reddb_rql::ast::TableQuery) -> RedDBResult<()> {
+    // Graph TVFs are dispatched before the relational evaluator. Reject
+    // surrounding clauses that would otherwise silently return unfiltered rows.
+    use reddb_rql::ast::{FieldRef, SelectItem};
+    let ordered_by_step = match table.order_by.as_slice() {
+        [] => true,
+        [order] => {
+            order.ascending
+                && order.expr.is_none()
+                && matches!(&order.field,
+                FieldRef::TableColumn { column, .. } if column.eq_ignore_ascii_case("step"))
+        }
+        _ => false,
+    };
+    if !matches!(table.select_items.as_slice(), [SelectItem::Wildcard])
+        || !ordered_by_step
+        || table.where_expr.is_some()
+        || table.filter.is_some()
+        || !table.group_by.is_empty()
+        || !table.group_by_exprs.is_empty()
+        || table.having_expr.is_some()
+        || table.having.is_some()
+        || table.distinct
+        || table.expand.is_some()
+        || table.as_of.is_some()
+        || table.sessionize.is_some()
+    {
+        return Err(RedDBError::Query(
+            "directed_path_edges supports SELECT * with optional ORDER BY step, LIMIT and OFFSET"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl RedDBRuntime {
     pub(super) fn directed_path_edges(
         &self,
+        table: &reddb_rql::ast::TableQuery,
         args: &[String],
         named: &[(String, f64)],
     ) -> RedDBResult<UnifiedResult> {
+        validate_path_select(table)?;
         if !(4..=5).contains(&args.len()) || !named.is_empty() {
             return Err(RedDBError::Query("expected directed_path_edges(graph, algorithm, sources_json, targets_json [, allowed_json])".into()));
         }
@@ -146,49 +183,76 @@ impl RedDBRuntime {
                 Ok(())
             },
         )?;
-        let mut distance = vec![f64::INFINITY; names.len()];
-        let mut previous: Vec<Option<(usize, Leg)>> = vec![None; names.len()];
-        let mut queue = BinaryHeap::new();
-        for (i, label) in names.iter().enumerate() {
-            if sources.contains(label) && allowed.as_ref().is_none_or(|set| set.contains(label)) {
-                distance[i] = 0.0;
-                queue.push(Reverse((0u64, i)));
-            }
-        }
-        // Non-negative finite f64 bit patterns have the same ordering as their costs.
-        while let Some(Reverse((bits, from))) = queue.pop() {
-            super::function_budget::charge(1)?;
-            if bits != distance[from].to_bits() {
+        let steps = shortest_path(
+            &adjacency,
+            &names,
+            &sources,
+            &targets,
+            allowed.as_ref(),
+            weighted,
+        )?;
+        for (i, (src, leg)) in steps.into_iter().enumerate() {
+            let offset = table.offset.unwrap_or_default();
+            if (i as u64) < offset {
                 continue;
             }
-            if targets.contains(&names[from]) {
-                let mut steps = Vec::new();
-                let mut dest = from;
-                while let Some((src, leg)) = previous[dest] {
-                    steps.push((src, leg));
-                    dest = src;
-                }
-                for (i, (src, leg)) in steps.into_iter().rev().enumerate() {
-                    let mut row = UnifiedRecord::new();
-                    row.set("step", Value::Integer(i as i64 + 1));
-                    row.set("edge_rid", Value::UnsignedInteger(leg.rid));
-                    row.set("from_label", Value::text(names[src].clone()));
-                    row.set("to_label", Value::text(names[leg.to].clone()));
-                    row.set("weight", Value::Float(f64::from(leg.weight)));
-                    result.push(row);
-                }
+            if (i as u64) - offset >= table.limit.unwrap_or(u64::MAX) {
                 break;
             }
-            for leg in &adjacency[from] {
-                super::function_budget::charge(1)?;
-                let next = distance[from] + if weighted { f64::from(leg.weight) } else { 1.0 };
-                if next < distance[leg.to] {
-                    previous[leg.to] = Some((from, *leg));
-                    distance[leg.to] = next;
-                    queue.push(Reverse((next.to_bits(), leg.to)));
-                }
-            }
+            let mut row = UnifiedRecord::new();
+            row.set("step", Value::Integer(i as i64 + 1));
+            row.set("edge_rid", Value::UnsignedInteger(leg.rid));
+            row.set("from_label", Value::text(names[src].clone()));
+            row.set("to_label", Value::text(names[leg.to].clone()));
+            row.set("weight", Value::Float(f64::from(leg.weight)));
+            result.push(row);
         }
         Ok(result)
     }
+}
+
+fn shortest_path(
+    adjacency: &[Vec<Leg>],
+    names: &[String],
+    sources: &HashSet<String>,
+    targets: &HashSet<String>,
+    allowed: Option<&HashSet<String>>,
+    weighted: bool,
+) -> RedDBResult<Vec<(usize, Leg)>> {
+    let mut distance = vec![f64::INFINITY; names.len()];
+    let mut previous: Vec<Option<(usize, Leg)>> = vec![None; names.len()];
+    let mut queue = BinaryHeap::new();
+    for (i, label) in names.iter().enumerate() {
+        if sources.contains(label) && allowed.is_none_or(|set| set.contains(label)) {
+            distance[i] = 0.0;
+            queue.push(Reverse((0u64, i)));
+        }
+    }
+    // Non-negative finite f64 bit patterns have the same ordering as their costs.
+    while let Some(Reverse((bits, from))) = queue.pop() {
+        super::function_budget::charge(1)?;
+        if bits != distance[from].to_bits() {
+            continue;
+        }
+        if targets.contains(&names[from]) {
+            let mut steps = Vec::new();
+            let mut dest = from;
+            while let Some((src, leg)) = previous[dest] {
+                steps.push((src, leg));
+                dest = src;
+            }
+            steps.reverse();
+            return Ok(steps);
+        }
+        for leg in &adjacency[from] {
+            super::function_budget::charge(1)?;
+            let next = distance[from] + if weighted { f64::from(leg.weight) } else { 1.0 };
+            if next < distance[leg.to] {
+                previous[leg.to] = Some((from, *leg));
+                distance[leg.to] = next;
+                queue.push(Reverse((next.to_bits(), leg.to)));
+            }
+        }
+    }
+    Ok(Vec::new())
 }
