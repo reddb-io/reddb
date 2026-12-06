@@ -274,9 +274,8 @@
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
     const open = () => { drawerOpen = true; if (!collections && !busy && !setup) void browse() }
     const fareLab = Boolean(document.querySelector('[data-fare-request]'))
-    if (fareLab) {
-      navigator.serviceWorker?.addEventListener('message', serveFareRequests)
-      // Install the offline page even when the first visit only opens the chart.
+    if (fareLab) navigator.serviceWorker?.addEventListener('message', serveFareRequests)
+    if (fareLab || document.querySelector('[data-example=itinerary]')) {
       void prepareFareWorker().catch(() => {})
     }
     const examples = (event: MouseEvent) => {
