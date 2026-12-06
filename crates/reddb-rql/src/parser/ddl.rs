@@ -1284,7 +1284,7 @@ impl<'a> Parser<'a> {
             if self.match_not_null()? {
                 def.not_null = true;
             } else if self.consume(&Token::Default)? {
-                self.expect(Token::Eq)?;
+                self.consume(&Token::Eq)?;
                 def.default = Some(self.parse_literal_string_for_ddl()?);
             } else if self.consume(&Token::Compress)? {
                 self.expect(Token::Colon)?;

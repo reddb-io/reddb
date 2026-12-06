@@ -505,6 +505,16 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::Table(query))
     }
 
+    fn parse_row_count(&mut self) -> Result<u64, ParseError> {
+        let count = match self.peek() {
+            Token::String(text) => text.trim().parse::<u64>().ok(),
+            Token::Integer(n) => u64::try_from(*n).ok(),
+            _ => None,
+        }.ok_or_else(|| ParseError::new("expected a nonnegative row count", self.position()))?;
+        self.advance()?;
+        Ok(count)
+    }
+
     fn bind_select_order_by(
         &self,
         clauses: &mut [OrderByClause],
@@ -846,7 +856,7 @@ impl<'a> Parser<'a> {
                 query.limit_param = Some(self.parse_param_slot("LIMIT")?);
                 query.limit = None;
             } else {
-                query.limit = Some(self.parse_integer()? as u64);
+                query.limit = Some(self.parse_row_count()?);
             }
         }
 
@@ -856,7 +866,7 @@ impl<'a> Parser<'a> {
                 query.offset_param = Some(self.parse_param_slot("OFFSET")?);
                 query.offset = None;
             } else {
-                query.offset = Some(self.parse_integer()? as u64);
+                query.offset = Some(self.parse_row_count()?);
             }
         }
 
