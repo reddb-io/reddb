@@ -5,7 +5,7 @@
 
 [package]
 name = "reddb-io-python"
-version = "1.49.3"
+version = "1.49.4"
 edition = "2021"
 description = "Native Python driver for RedDB (compiled Rust via pyo3)"
 license = "MIT"
