@@ -1,5 +1,5 @@
-//! Checkpoint-only packed scalar records. A leaf owns one compressed stream
-//! and its sample selectors. The logical entity codec and WAL stay portable.
+//! Packed checkpoint records. A leaf owns one compressed stream and its
+//! record selectors. The logical entity codec and WAL stay portable.
 
 use super::{decode_error, deserialize_entity_frame, UnifiedEntity};
 use crate::storage::{entity::EntityData, error::StoreError};
@@ -8,6 +8,8 @@ use reddb_file::native_store::encode_native_record_with_names;
 use reddb_file::native_value::DecodeBudget;
 use reddb_file::vector_value_codec::{self, ValueFlag};
 use reddb_file::{decode_native_entity_record_frame, NativeEntityRecordFrame};
+use reddb_types::Value;
+use std::num::NonZeroU64;
 use std::ops::Range;
 
 const MAX_SAMPLES: usize = 8;
@@ -23,12 +25,51 @@ struct SeriesDay {
     day: u64,
 }
 
+/// Physical grouping for an append-only SQL collection. These bounds leave
+/// the table's access policy and logical row format with its existing readers.
+pub struct AppendOnlyBlockPolicy {
+    pub tenant_column: Option<String>,
+    pub time_partition: Option<(String, NonZeroU64)>,
+}
+
+#[derive(PartialEq, Eq)]
+enum BlockGroup {
+    Series(SeriesDay),
+    Rows {
+        tenant: Option<String>,
+        partition: Option<u64>,
+    },
+}
+
+impl AppendOnlyBlockPolicy {
+    fn group(&self, entity: &UnifiedEntity) -> Option<BlockGroup> {
+        let row = entity.data.as_row()?;
+        let tenant = match &self.tenant_column {
+            Some(column) => Some(row.get_field(column)?.as_text()?.to_owned()),
+            None => None,
+        };
+        let partition = match &self.time_partition {
+            Some((column, width)) => {
+                // Use the same integer nanoseconds accepted by hypertable INSERT routing.
+                let timestamp = match row.get_field(column)? {
+                    Value::Integer(ts) | Value::BigInt(ts) => u64::try_from(*ts).ok()?,
+                    Value::UnsignedInteger(ts) => *ts,
+                    _ => return None,
+                };
+                Some(timestamp / width.get())
+            }
+            None => None,
+        };
+        Some(BlockGroup::Rows { tenant, partition })
+    }
+}
+
 pub(super) fn is_sealed(frame: &NativeEntityRecordFrame<'_>) -> bool {
     frame.entity.len() == 1 && frame.reference_names.starts_with(SEALED_SERIES_MAGIC)
 }
 
 fn invalid() -> StoreError {
-    StoreError::Serialization("invalid packed time-series block".into())
+    StoreError::Serialization("invalid packed checkpoint block".into())
 }
 
 pub(super) fn decompress(
@@ -89,13 +130,20 @@ fn scalar_series(entity: UnifiedEntity) -> Option<SeriesDay> {
     })
 }
 
+fn entity_kind(frame: &NativeEntityRecordFrame<'_>) -> Option<u8> {
+    // The kind byte follows the variable-length entity ID.
+    let id_end = frame.entity.iter().position(|byte| byte & 0x80 == 0)?;
+    frame.entity.get(id_end + 1).copied()
+}
+
 /// Pack a bounded checkpoint write batch without changing its keys or entity
 /// bytes. An incompressible set keeps the ordinary record representation.
-pub fn pack_timeseries_records(
+pub fn pack_checkpoint_records(
     records: &mut [(Vec<u8>, Vec<u8>)],
     version: u32,
+    row_policy: Option<&AppendOnlyBlockPolicy>,
 ) -> Result<bool, StoreError> {
-    let mut groups = Vec::<(SeriesDay, Range<usize>)>::new();
+    let mut groups = Vec::<(BlockGroup, Range<usize>)>::new();
     for (index, (_, bytes)) in records.iter_mut().enumerate() {
         let Some(frame) = decode_native_entity_record_frame(bytes).map_err(decode_error)? else {
             continue;
@@ -105,45 +153,70 @@ pub fn pack_timeseries_records(
         if is_sealed(&frame) {
             let block = decompress(frame, &mut DecodeBudget::new(MAX_DECODED_BYTES))?;
             let selected = select_record(&block, frame.entity[0])?;
+            // Early store recovery can copy an existing row block before
+            // the runtime has loaded its grouping policy.
+            if row_policy.is_none() && entity_kind(&selected) == Some(0) {
+                continue;
+            }
             *bytes = encode_native_record_with_names(
                 selected.entity,
                 Some(selected.metadata),
                 selected.reference_names,
             );
         }
-        if bytes.len() > MAX_RECORD_BYTES {
+        if bytes.len() > MAX_DECODED_BYTES - 2 {
             continue;
         }
         let Some(frame) = decode_native_entity_record_frame(bytes).map_err(decode_error)? else {
             continue;
         };
-        // The kind byte follows the variable-length entity ID.
-        let Some(id_end) = frame.entity.iter().position(|byte| byte & 0x80 == 0) else {
-            continue;
+        let entity = || {
+            deserialize_entity_frame(frame, version)
+                .map(|(entity, _)| entity)
+                .map_err(StoreError::Serialization)
         };
-        if frame.entity.get(id_end + 1) != Some(&4) {
-            continue;
-        }
-        let (entity, _) =
-            deserialize_entity_frame(frame, version).map_err(StoreError::Serialization)?;
-        if let Some(series) = scalar_series(entity) {
+        let group = match (entity_kind(&frame), row_policy) {
+            (Some(4), _) if bytes.len() <= MAX_RECORD_BYTES => {
+                scalar_series(entity()?).map(BlockGroup::Series)
+            }
+            (Some(0), Some(policy)) => policy.group(&entity()?),
+            _ => None,
+        };
+        if let Some(group) = group {
             if let Some((_, run)) = groups
                 .last_mut()
-                .filter(|(previous, run)| *previous == series && run.end == index)
+                .filter(|(previous, run)| *previous == group && run.end == index)
             {
                 run.end += 1;
             } else {
-                groups.push((series, index..index + 1));
+                groups.push((group, index..index + 1));
             }
         }
     }
     let mut packed = false;
     for (_, run) in groups {
-        for samples in records[run]
-            .chunks_mut(MAX_SAMPLES)
-            .filter(|samples| samples.len() >= 2)
-        {
-            let mut raw = Vec::new();
+        let mut remaining = &mut records[run];
+        while remaining.len() >= 2 {
+            let mut raw_size = 0;
+            let count = remaining
+                .iter()
+                .take(MAX_SAMPLES)
+                .take_while(|(_, record)| {
+                    let next = raw_size + 2 + record.len();
+                    if next > MAX_DECODED_BYTES {
+                        return false;
+                    }
+                    raw_size = next;
+                    true
+                })
+                .count();
+            assert!(count > 0, "each eligible record fits the block budget");
+            let (samples, tail) = remaining.split_at_mut(count);
+            remaining = tail;
+            if samples.len() < 2 {
+                continue;
+            }
+            let mut raw = Vec::with_capacity(raw_size);
             for (_, bytes) in samples.iter() {
                 let size = u16::try_from(bytes.len()).expect("bounded packed record");
                 raw.extend_from_slice(&size.to_le_bytes());

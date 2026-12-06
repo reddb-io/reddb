@@ -81,12 +81,36 @@ impl RedDBRuntime {
         self.checkpoint_and_publish(None)
     }
 
-    pub(super) fn checkpoint_and_publish(&self, repack_series: Option<&str>) -> RedDBResult<()> {
+    /// Rewrite a paged append-only SQL collection as native compressed blocks.
+    /// A hypertable additionally groups rows by its declared event-time chunk.
+    pub fn compact_append_only_history(&self, collection: &str) -> RedDBResult<()> {
+        self.check_write(super::write_gate::WriteKind::Maintenance)?;
+        let contract = self
+            .inner
+            .db
+            .collection_contract_arc(collection)
+            .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
+        if !contract.append_only
+            || contract.declared_model != crate::catalog::CollectionModel::Table
+            || crate::runtime::is_system_schema_name(&contract.name)
+            || self.db().store().pager().is_none()
+        {
+            return Err(RedDBError::InvalidOperation(
+                "row compaction requires a paged append-only SQL collection".into(),
+            ));
+        }
+        self.checkpoint_and_publish(Some(&contract.name))
+    }
+
+    pub(super) fn checkpoint_and_publish(
+        &self,
+        repack_collection: Option<&str>,
+    ) -> RedDBResult<()> {
         // Local fsync always allowed — losing the lease shouldn't
         // prevent us from durably persisting what's already in memory.
         // The remote upload is the side-effect that risks clobbering a
         // peer's state, so it's behind the lease gate.
-        self.checkpoint_local_with(Default::default(), repack_series)?;
+        self.checkpoint_local_with(Default::default(), repack_collection)?;
         if let Err(err) = self.assert_remote_write_allowed("checkpoint") {
             tracing::warn!(
                 target: "reddb::serverless::lease",
@@ -141,7 +165,7 @@ impl RedDBRuntime {
     pub(super) fn checkpoint_local_with(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
-        repack_series: Option<&str>,
+        repack_collection: Option<&str>,
     ) -> RedDBResult<()> {
         let started = std::time::Instant::now();
         self.seal_hypertable_chunks_for_checkpoint(
@@ -157,7 +181,9 @@ impl RedDBRuntime {
         // writer of the store for minutes, at about nine fsyncs per 512 rows,
         // and began again after each restart. The checkpoint's own copy is
         // the same wait and many times shorter.
-        let staged = if store.vault_publication_lock.is_owned_by_current_thread() {
+        let staged = if repack_collection.is_some()
+            || store.vault_publication_lock.is_owned_by_current_thread()
+        {
             None
         } else {
             self.try_reserve_query_buffer(staging_budget)
@@ -208,18 +234,23 @@ impl RedDBRuntime {
         let checkpoint_lsn = self.replication_commit_lsn();
         self.inner
             .db
-            .flush_local_after_runtime_snapshots(prepared.as_ref(), deferral, repack_series, || {
-                // Rows the checkpoint deferred keep their resident index
-                // entries: their postings were not published.
-                let deferred = self.inner.db.store().checkpoint_deferred_rows();
-                let retired_btrees = btree_checkpoint.publish(&deferred);
-                self.index_store_ref().hash.clear_paged_retired(&deferred);
-                self.inner.probabilistic.replayed_names.lock().clear();
-                parking_lot::ReentrantMutexGuard::unlock_fair(publication);
-                drop(retired_btrees);
-                #[cfg(test)]
-                checkpoint_cut_test::after_data_cut();
-            })
+            .flush_local_after_runtime_snapshots(
+                prepared.as_ref(),
+                deferral,
+                repack_collection,
+                || {
+                    // Rows the checkpoint deferred keep their resident index
+                    // entries: their postings were not published.
+                    let deferred = self.inner.db.store().checkpoint_deferred_rows();
+                    let retired_btrees = btree_checkpoint.publish(&deferred);
+                    self.index_store_ref().hash.clear_paged_retired(&deferred);
+                    self.inner.probabilistic.replayed_names.lock().clear();
+                    parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                    drop(retired_btrees);
+                    #[cfg(test)]
+                    checkpoint_cut_test::after_data_cut();
+                },
+            )
             .map_err(|err| {
                 // Issue #205 — local flush failure is a CheckpointFailed
                 // operator-grade event. The local-flush path also covers

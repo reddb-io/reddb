@@ -84,16 +84,21 @@ fn shared_alias_resume_matches(
 
 /// Keep encoded payload memory proportional to a small batch, not a collection.
 /// A single large value retains the existing B-tree value-size contract.
-struct CheckpointTreeBuilder {
+struct CheckpointTreeBuilder<'a> {
     tree: Arc<BTree>,
     pager: Arc<Pager>,
     format_version: u32,
+    row_blocks: Option<&'a reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
     records: Vec<(Vec<u8>, Vec<u8>)>,
     bytes: usize,
 }
 
-impl CheckpointTreeBuilder {
-    fn new(pager: &Arc<Pager>, format_version: u32) -> Result<Self, StoreError> {
+impl<'a> CheckpointTreeBuilder<'a> {
+    fn new(
+        pager: &Arc<Pager>,
+        format_version: u32,
+        row_blocks: Option<&'a reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+    ) -> Result<Self, StoreError> {
         pager
             .fence_required_capabilities(
                 reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
@@ -104,6 +109,7 @@ impl CheckpointTreeBuilder {
             tree: UnifiedStore::new_derived_btree(pager)?,
             pager: Arc::clone(pager),
             format_version,
+            row_blocks,
             records: Vec::new(),
             bytes: 0,
         })
@@ -125,9 +131,10 @@ impl CheckpointTreeBuilder {
     }
 
     fn flush(&mut self) -> Result<(), StoreError> {
-        if reddb_engine::storage::metadata_codec::pack_timeseries_records(
+        if reddb_engine::storage::metadata_codec::pack_checkpoint_records(
             &mut self.records,
             self.format_version,
+            self.row_blocks,
         )? {
             self.pager
                 .fence_required_capabilities(reddb_file::file_format::FILE_CAPABILITY_SEALED_SERIES)
@@ -693,6 +700,7 @@ impl UnifiedStore {
         pager: &Arc<Pager>,
         manager: &SegmentManager,
         previous: Option<&Arc<BTree>>,
+        row_blocks: Option<&reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
     ) -> Result<Arc<BTree>, StoreError> {
         let previous = previous.filter(|tree| tree.has_page_proofs());
@@ -700,7 +708,7 @@ impl UnifiedStore {
             use reddb_engine::storage::collection_read::{CollectionRead, MergedCollection};
             let merged = MergedCollection::new(base.as_ref(), overlay);
             let mut cursor = merged.cursor()?;
-            let mut builder = CheckpointTreeBuilder::new(pager, self.format_version())?;
+            let mut builder = CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
             while let Some(record) = cursor.next_record(
                 usize::try_from(self.config.resident_memory_bytes_max.unwrap_or(u64::MAX))
                     .unwrap_or(usize::MAX),
@@ -735,7 +743,8 @@ impl UnifiedStore {
                             return Ok(());
                         }
                     }
-                    let mut replacement = CheckpointTreeBuilder::new(pager, self.format_version())?;
+                    let mut replacement =
+                        CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
                     if let Some(previous) = previous {
                         replacement.copy_prefix(previous, matched)?;
                     }
@@ -765,7 +774,8 @@ impl UnifiedStore {
                     return Ok(Arc::clone(previous));
                 }
             }
-            let mut replacement = CheckpointTreeBuilder::new(pager, self.format_version())?;
+            let mut replacement =
+                CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
             if let Some(previous) = previous {
                 replacement.copy_prefix(previous, matched)?;
             }
@@ -1968,8 +1978,12 @@ impl UnifiedStore {
             }
             let tree = match reusable {
                 Some(tree) => tree,
-                None => {
-                    self.checkpoint_tree(pager, manager, indices.get(name), |entity, metadata| {
+                None => self.checkpoint_tree(
+                    pager,
+                    manager,
+                    indices.get(name),
+                    None,
+                    |entity, metadata| {
                         #[cfg(test)]
                         REPLAY_SERIALIZED_ROWS.with(|count| count.set(count.get() + 1));
                         Some(Self::serialize_entity_record(
@@ -1977,8 +1991,8 @@ impl UnifiedStore {
                             metadata.as_ref(),
                             self.format_version(),
                         ))
-                    })?
-                }
+                    },
+                )?,
             };
             if indices
                 .get(name)
@@ -2978,29 +2992,22 @@ impl UnifiedStore {
     /// Writes all entities to B-tree pages and flushes to disk.
     /// This provides ACID durability guarantees.
     pub fn persist(&self) -> Result<(), StoreError> {
-        self.persist_inner(
+        self.persist_checkpoint(
             false,
             None,
             super::checkpoint_delta::ReaderDeferral::Never,
             None,
+            &HashMap::new(),
         )
     }
 
-    pub(crate) fn persist_after_runtime_snapshots(
-        &self,
-        prepared: Option<&PreparedPrimary>,
-        deferral: super::checkpoint_delta::ReaderDeferral,
-        repack_series: Option<&str>,
-    ) -> Result<(), StoreError> {
-        self.persist_inner(true, prepared, deferral, repack_series)
-    }
-
-    fn persist_inner(
+    pub(crate) fn persist_checkpoint(
         &self,
         runtime_snapshots_durable: bool,
         prepared: Option<&PreparedPrimary>,
         deferral: super::checkpoint_delta::ReaderDeferral,
-        repack_series: Option<&str>,
+        repack_collection: Option<&str>,
+        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
@@ -3134,7 +3141,7 @@ impl UnifiedStore {
         let excluded = Arc::new(excluded);
         for (name, manager) in collections.iter() {
             super::checkpoint_delta::take_declined();
-            let repack = repack_series == Some(name.as_str());
+            let repack = repack_collection == Some(name.as_str());
             let mut version = CheckpointVersion {
                 manager: Arc::downgrade(manager),
                 segments: manager.checkpoint_revisions(),
@@ -3334,6 +3341,7 @@ impl UnifiedStore {
                 pager,
                 manager,
                 btree_indices.get(name).filter(|_| !repack),
+                row_blocks.get(name),
                 |entity, metadata| {
                     #[cfg(test)]
                     CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(count.get() + 1));
