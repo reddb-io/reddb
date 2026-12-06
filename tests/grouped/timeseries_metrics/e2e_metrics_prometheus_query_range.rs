@@ -389,6 +389,11 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         assert_eq!(count, 3);
         let root = manager.backing_root_page().expect("metrics root");
         let pager = store.pager().expect("pager");
+        assert_ne!(
+            pager.header().expect("paged header").required_capabilities
+                & reddb_file::file_format::FILE_CAPABILITY_SEALED_SERIES,
+            0
+        );
         let page = pager.read_page(root).expect("metrics leaf");
         let stored_blocks = page
             .as_bytes()
@@ -411,6 +416,11 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         pager
             .validate_owned_pages(&[row_root])
             .expect("old root starts allocated");
+        let mut old_reader = manager
+            .backing_source()
+            .expect("original row tree")
+            .owned_cursor()
+            .expect("pin the original row tree");
         write_sensors(
             &primary,
             "lab",
@@ -435,6 +445,15 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         assert_ne!(manager.backing_root_page(), Some(row_root));
         assert_packed(&primary);
         assert_eq!(lab_query(&primary), lab_expected("20"));
+        primary.checkpoint().expect("checkpoint with old reader");
+        pager
+            .validate_owned_pages(&[row_root])
+            .expect("reader keeps old root");
+        assert!(old_reader
+            .next_record(4096)
+            .expect("old row remains readable")
+            .is_some());
+        drop(old_reader);
         primary.checkpoint().expect("release retired row root");
         assert!(pager.validate_owned_pages(&[row_root]).is_err());
         assert!(!matches!(
@@ -477,8 +496,11 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
             &replica_path,
         )
         .expect("restore logical backup");
-    let replica = RedDBRuntime::with_options(RedDBOptions::persistent(&replica_path))
-        .expect("open replica snapshot");
+    let replica = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&replica_path)
+            .with_replication(ReplicationConfig::replica("http://127.0.0.1:55055")),
+    )
+    .expect("open replica snapshot");
     assert_eq!(lab_query(&replica), lab_expected("20"));
 
     write_late_sample(&primary);
