@@ -692,10 +692,10 @@ func TestQualifiedWildcardAcrossLeftJoins(t *testing.T) {
 	must(t, err)
 	defer conn.Close(ctx)
 	for _, sql := range []string{
-		"CREATE TABLE wildcard_peers (id TEXT PRIMARY KEY, lookup TEXT)",
+		`CREATE TABLE wildcard_peers (id TEXT PRIMARY KEY, "key" TEXT)`,
 		"CREATE TABLE wildcard_connections (peer_id TEXT PRIMARY KEY, instance_id TEXT, session_started_at BIGINT)",
 		"CREATE TABLE wildcard_instances (id TEXT PRIMARY KEY, last_heartbeat BIGINT)",
-		"INSERT INTO wildcard_peers (id,lookup) VALUES ('p1','key1'),('p2','key2')",
+		`INSERT INTO wildcard_peers (id,"key") VALUES ('p1','key1'),('p2','key2')`,
 		"INSERT INTO wildcard_connections (peer_id,instance_id,session_started_at) VALUES ('p1','i1',42)",
 		"INSERT INTO wildcard_instances (id,last_heartbeat) VALUES ('i1',7)",
 	} {
@@ -704,7 +704,7 @@ func TestQualifiedWildcardAcrossLeftJoins(t *testing.T) {
 	}
 	const queryTemplate = `SELECT p.*, pc.session_started_at AS conn_started, mi.last_heartbeat AS instance_sequence
         FROM wildcard_peers p LEFT JOIN wildcard_connections pc ON %s
-        LEFT JOIN wildcard_instances mi ON %s WHERE p.lookup = $1 LIMIT $2`
+        LEFT JOIN wildcard_instances mi ON %s WHERE p.key = $1 LIMIT $2`
 	for _, first := range []string{"p.id = pc.peer_id", "pc.peer_id = p.id"} {
 		for _, second := range []string{"pc.instance_id = mi.id", "mi.id = pc.instance_id"} {
 			t.Run(first+" AND "+second, func(t *testing.T) {
@@ -727,19 +727,19 @@ func checkWildcardAcrossLeftJoins(t *testing.T, conn *pgx.Conn, query string) {
 		rows, err := conn.Query(ctx, query, tc.key, 1)
 		must(t, err)
 		fields := rows.FieldDescriptions()
-		if len(fields) != 4 || fields[0].Name != "id" || fields[1].Name != "lookup" || fields[2].Name != "conn_started" || fields[3].Name != "instance_sequence" {
+		if len(fields) != 4 || fields[0].Name != "id" || fields[1].Name != "key" || fields[2].Name != "conn_started" || fields[3].Name != "instance_sequence" {
 			t.Fatalf("unexpected wildcard fields: %v", fields)
 		}
 		if !rows.Next() {
 			t.Fatalf("missing peer row: %v", rows.Err())
 		}
-		var gotID, gotLookup string
+		var gotID, gotKey string
 		var started, sequence *int64
-		must(t, rows.Scan(&gotID, &gotLookup, &started, &sequence))
+		must(t, rows.Scan(&gotID, &gotKey, &started, &sequence))
 		rows.Close()
 		must(t, rows.Err())
-		if gotID != tc.id || gotLookup != tc.key {
-			t.Fatalf("unexpected peer: %q %q", gotID, gotLookup)
+		if gotID != tc.id || gotKey != tc.key {
+			t.Fatalf("unexpected peer: %q %q", gotID, gotKey)
 		}
 		if tc.connected {
 			if started == nil || sequence == nil || *started != 42 || *sequence != 7 {

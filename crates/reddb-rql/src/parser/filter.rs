@@ -562,7 +562,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_field_ref_segment(&mut self) -> Result<String, ParseError> {
+    pub(super) fn parse_field_ref_segment(&mut self) -> Result<String, ParseError> {
         match &self.current.token {
             Token::Ident(_) | Token::QuotedIdent(_) => self.expect_ident(),
             Token::Eof

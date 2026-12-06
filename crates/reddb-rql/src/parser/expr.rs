@@ -563,7 +563,7 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Token::Dot) {
                 let mut segments = vec![saved_name];
                 while self.consume(&Token::Dot)? {
-                    segments.push(self.expect_ident_or_keyword()?);
+                    segments.push(self.parse_field_ref_segment()?);
                 }
                 if matches!(self.peek(), Token::LParen) {
                     return self.parse_function_call_expr_with_name(start, segments.join("."));
