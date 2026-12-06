@@ -222,7 +222,7 @@ test('installed package matches the native embedded SDK across collection models
   assert.deepEqual(expected.before, {
     table: [[2], [3], [4], [6]], document: ['GIG-LHR'], graph: [['start', 'Galeao']],
     vector: [['GIG', 0]], hll: [[2]], sketch: [{ estimate: 5 }], filter: [{ exists: true }],
-    kv: 'booked', config: [['region', 'West', 2]], vault: [['ticket', 1, 'sealed']],
+    kv: 'booked', config: [['region', 'West', 2]], vault: [['ticket', 1, 'sealed_unavailable', '***']],
     mixed: [['node', 'origin', null], ['vector', null, 'destination']],
     timeseries: [['GIG-LHR', 218.5, 1704067200000000123n]], queue: 1,
     metrics: [['requests_total', 7.5, 1704067200000000000n]],

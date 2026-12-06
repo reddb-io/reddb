@@ -33,7 +33,7 @@ export async function exerciseEmbedded(open) {
       sketch: (await query("SKETCH COUNT parity_sketch 'GIG'")).rows,
       filter: (await query("FILTER CHECK parity_filter 'GIG'")).rows,
       kv, config: cfg.rows.map(({ key, value, version }) => [key, value, version]),
-      vault: (await db.vault('parity_secrets').get('ticket')).rows.map(({ key, version, status }) => [key, version, status]),
+      vault: (await db.vault('parity_secrets').get('ticket')).rows.map(({ key, version, status, value }) => [key, version, status, value]),
       mixed: await rows('SELECT red_kind, label, content FROM parity_mixed ORDER BY red_kind', ['red_kind', 'label', 'content']),
       timeseries: await rows("SELECT metric, value, timestamp FROM parity_ticks WHERE metric = 'GIG-LHR'", ['metric', 'value', 'timestamp']),
       queue: await db.queues.len('parity_queue'),
