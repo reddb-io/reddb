@@ -2361,6 +2361,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "itoa",
+ "jiff",
  "jsonwebtoken",
  "libc",
  "lru",
