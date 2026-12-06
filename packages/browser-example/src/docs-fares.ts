@@ -58,5 +58,8 @@ export async function prepareFareWorker() {
 
 export async function fetchFare(refresh: boolean) {
   await prepareFareWorker()
-  return fetch(new URL('./api/latest-fare', document.baseURI), { cache: refresh ? 'reload' : 'no-store' })
+  // Firefox bypasses the service worker for no-store/reload requests while offline.
+  return fetch(new URL('./api/latest-fare', document.baseURI), {
+    headers: refresh ? { 'X-Fare-Refresh': '1' } : undefined,
+  })
 }

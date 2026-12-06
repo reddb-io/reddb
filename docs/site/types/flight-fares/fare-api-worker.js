@@ -33,7 +33,8 @@ async function reply(event) {
     const result = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('The database tab did not respond.')), 20000)
       channel.port1.onmessage = e => { clearTimeout(timer); resolve(e.data) }
-      client.postMessage({ type: 'read-latest-fare', refresh: event.request.cache === 'reload' }, [channel.port2])
+      const refresh = event.request.headers.get('X-Fare-Refresh') === '1' || event.request.cache === 'reload'
+      client.postMessage({ type: 'read-latest-fare', refresh }, [channel.port2])
     })
     headers['X-Fare-Cache'] = result.cache
     if (Number.isFinite(result.queryMs)) headers['Server-Timing'] = 'reddb;dur=' + result.queryMs.toFixed(2)
