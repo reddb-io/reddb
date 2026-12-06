@@ -669,7 +669,7 @@ for (const name of selected) test(`${name}: directed paths preserve native paral
           const rows = await query(`SELECT * FROM directed_path_edges(flight_network, '${algorithm}', ${args.join(',')}) ORDER BY step`)
           return rows.map(([step, rid, from, to, weight]) => [step, ids.get(String(rid)), from, to, weight])
         }
-        const best = () => path('dijkstra', ['LIS','CIA'], ['FCO','CIA-X'])
+        const best = () => path('dijkstra', ['CIA','LIS'], ['CIA-X','FCO'])
         const observations = [await best(), await path('bfs',['LIS'],['FCO']), await path('dijkstra',['FCO'],['LIS']), await path('dijkstra',['LIS'],['FCO'],['LIS','FCO'])]
         await query("CREATE POLICY visible_nodes ON NODES OF flight_network USING (label != 'MAD')")
         await query("CREATE POLICY visible_edges ON EDGES OF flight_network USING (true)")
