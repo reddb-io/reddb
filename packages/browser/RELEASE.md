@@ -1,28 +1,3 @@
-RedDB Browser 0.9.0 brings the embedded Rust driver to WebAssembly. Browser
-applications can use the same JavaScript SDK and SQL engine as native embedded
-clients. Open `memory://` for an in-memory session or `file:///example.rdb`
-for a persistent database in the browser's origin-private file system.
+# RedDB Browser 0.9.1-directed-path.1
 
-```js
-import { connect } from '@reddb-io/browser'
-
-const db = await connect('file:///example.rdb')
-try {
-  await db.query('CREATE TABLE IF NOT EXISTS notes (id INTEGER, body TEXT)')
-  await db.query('INSERT INTO notes (id, body) VALUES ($1, $2)', 1, 'hello')
-  console.log((await db.query('SELECT COUNT(*) AS n FROM notes')).rows)
-} finally {
-  await db.close()
-}
-```
-
-The native session supports joins, transactions, graph and vector queries,
-time series with nanosecond timestamps, and the Blob Cache through `db.cache`.
-Use `bigint` for nanosecond query parameters. Remote embedding requests
-require the `allowProviderRequests` option and a configured provider.
-
-`openEmbedded` exposes the embedded JSON-RPC session directly. Its
-`initialSql` option runs when a database is first created. Applications
-using `openDatabase` can continue to use its Vault, scoped inspection and
-backup APIs. Close the current file owner before opening the same database
-through another API.
+The browser Wasm now supports directed_path_edges for directed multi-source BFS and Dijkstra queries. Each returned leg identifies the exact edge, including parallel edges. This preview is published on the npm next channel.
