@@ -11,7 +11,7 @@
   "dependencies": {
     "@aflsolutions/graphology-communities-leiden": "^1.1.1",
     "@lucide/svelte": "^1.0.1",
-    "@reddb-io/browser": "0.9.0",
+    "@reddb-io/browser": "0.9.1-directed-path.0",
     "@reddb-io/design-system": "workspace:*",
     "bits-ui": "^2.19.5",
     "graphology": "^0.26.0",
