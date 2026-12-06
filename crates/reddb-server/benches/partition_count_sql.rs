@@ -136,6 +136,10 @@ fn main() {
         );
         return;
     }
+    if std::env::var_os("REDDB_BENCH_SINGLE").is_some() {
+        run_single();
+        return;
+    }
     for partitioned in [false, true] {
         if partitioned {
             std::env::set_var("REDDB_BENCH_PARTITION_COUNT", "1");
@@ -198,6 +202,28 @@ fn main() {
                 let (_, peak) = run(&rt, groups, partitioned, true);
                 println!("heap,{groups},{round},{partitioned},{peak}");
             }
+        }
+        assert_eq!(rt.result_cache_metrics().0, hits);
+    }
+}
+
+fn run_single() {
+    let reverse = std::env::var_os("REDDB_BENCH_REVERSE").is_some();
+    let mut cardinalities = [64, 1024, 8192, 16_384, 32_768, 131_072, 262_144, 524_288];
+    if reverse {
+        cardinalities.reverse();
+    }
+    for g in cardinalities {
+        let rt = load(g);
+        let hits = rt.result_cache_metrics().0;
+        run(&rt, g, false, false);
+        for i in 0..9 {
+            let (ms, _) = run(&rt, g, false, false);
+            println!("time,{g},{i},false,{ms:.3}");
+        }
+        for i in 0..3 {
+            let (_, peak) = run(&rt, g, false, true);
+            println!("heap,{g},{i},false,{peak}");
         }
         assert_eq!(rt.result_cache_metrics().0, hits);
     }
