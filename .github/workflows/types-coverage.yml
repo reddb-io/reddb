@@ -42,13 +42,21 @@ jobs:
           name=blaze-v0.20261122.0-x86_64-unknown-linux-gnu.tar.xz
           curl -fLsS --retry 3 -o "$name" "https://github.com/indexable-inc/blaze/releases/download/v0.20261122.0/$name"
           echo "c5e2437ab2b6aa40bb4528a290b257547fa632be64ab2a2d3914c2ea2c8e6f31  $name" | sha256sum -c
-          curl -fLsS --retry 3 -o install-blaze.sh "https://raw.githubusercontent.com/indexable-inc/blaze/712bb5204f03a31a9993f6f8e757aaa5511ed920/site/install.sh"
+          curl -fLsS --retry 3 -o install-blaze.sh "https://raw.githubusercontent.com/indexable-inc/blaze/v0.20261122.0/site/install.sh"
+          echo "1c350bf14ec305c4f39b6f24debb59ee1dc341208090324be1a7f34427f66cbc  install-blaze.sh" | sha256sum -c
           BLAZE_ARCHIVE="$PWD/$name" sh install-blaze.sh
           blaze --version
       - name: Run both suites, inject the regression and time five edits
         run: python3 .github/scripts/blaze-native-pilot.py
+      - name: Record observations and Blaze diagnostics in the job log
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/pilot-results"
+          cat observations.json
+          for log in blaze-baseline.log blaze-negative.log; do head -c 8192 "$log"; echo; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
+        continue-on-error: true
         with:
           name: blaze-company-x64-results
           path: ${{ runner.temp }}/pilot-results
