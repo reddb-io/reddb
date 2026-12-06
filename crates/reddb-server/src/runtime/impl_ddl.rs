@@ -2101,6 +2101,9 @@ impl RedDBRuntime {
                 polymorphic_resolver::resolve(name, &self.inner.db.catalog_model_snapshot())
             })?;
         polymorphic_resolver::ensure_model_match(expected_model, actual)?;
+        if expected_model == CollectionModel::Metrics {
+            self.clear_sealed_timeseries(name)?;
+        }
         self.drop_collection_storage(raw_query, name, label)
     }
 

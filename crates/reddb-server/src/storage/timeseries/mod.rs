@@ -14,6 +14,7 @@ pub mod continuous_aggregate;
 pub mod hypertable;
 pub mod log_pipeline;
 pub mod retention;
+pub(crate) mod sealed;
 
 pub use aggregation::{time_bucket, AggregationType, WindowAggregator};
 pub use chunk::{TimeSeriesChunk, TimeSeriesPoint};

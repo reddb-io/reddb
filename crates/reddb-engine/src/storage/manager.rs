@@ -360,6 +360,7 @@ pub struct SegmentManager {
     visibility_map: VisibilityMap,
     physical_root_cache: parking_lot::Mutex<Option<PhysicalRootCacheEntry>>,
     backing: RwLock<Option<backing::BackingRead>>,
+    backing_revision: AtomicU64,
     /// Removals whose WAL record was appended while a reader held the backing.
     /// The next holder of the backing lock folds them into its proof.
     unconfirmed_removals: parking_lot::Mutex<Vec<EntityId>>,
@@ -378,6 +379,7 @@ impl SegmentManager {
             row_update_gate: Arc::new(RwLock::new(())),
             physical_root_cache: parking_lot::Mutex::new(None),
             backing: RwLock::new(None),
+            backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
             collection: collection.into(),
             config,

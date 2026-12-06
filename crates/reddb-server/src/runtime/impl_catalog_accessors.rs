@@ -136,8 +136,13 @@ impl RedDBRuntime {
         deferral: crate::storage::unified::store::ReaderDeferral,
     ) -> RedDBResult<()> {
         let started = std::time::Instant::now();
-        self.seal_hypertable_chunks_for_checkpoint(
+        let sealed = self.seal_hypertable_chunks_for_checkpoint(
             self.inner.checkpoint_columnar_emission_budget_chunks,
+        )?;
+        self.seal_metrics_blocks_for_checkpoint(
+            self.inner
+                .checkpoint_columnar_emission_budget_chunks
+                .saturating_sub(sealed),
         )?;
         let store = self.inner.db.store();
         let staging_budget =

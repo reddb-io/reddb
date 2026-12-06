@@ -1,0 +1,175 @@
+//! Derived scalar time-series blocks. Labels occur once per block and sample
+//! values use the native RDCC timestamp and float codecs.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+
+use super::chunk::{points_from_column_block, TimeSeriesChunk};
+use crate::storage::unified::column_block::ColumnBlockError;
+use crate::storage::TimeSeriesData;
+
+pub(crate) const MAX_SEALED_SAMPLES: usize = 4096;
+pub(crate) const MAX_SEALED_ARCHIVE_BYTES: usize = 256 * 1024;
+const MAX_BLOCK_SAMPLES: usize = 512;
+const SEALED_SERIES_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct SeriesIdentity {
+    metric: String,
+    series_id: Option<u64>,
+    tags: BTreeMap<String, String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SealedSample {
+    series: Arc<SeriesIdentity>,
+    timestamp_ns: u64,
+    value_bits: u64,
+    pub xmin: u64,
+}
+
+impl SealedSample {
+    pub fn from_point(point: &TimeSeriesData, xmin: u64) -> Self {
+        Self {
+            series: Arc::new(SeriesIdentity {
+                metric: point.metric.clone(),
+                series_id: point.series_id,
+                tags: point.tags.clone().into_iter().collect(),
+            }),
+            timestamp_ns: point.timestamp_ns,
+            value_bits: point.value.to_bits(),
+            xmin,
+        }
+    }
+
+    pub fn into_point(self) -> TimeSeriesData {
+        TimeSeriesData {
+            metric: self.series.metric.clone(),
+            series_id: self.series.series_id,
+            tags: self.series.tags.clone().into_iter().collect(),
+            timestamp_ns: self.timestamp_ns,
+            value: f64::from_bits(self.value_bits),
+            fields: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SeriesBlock {
+    series: SeriesIdentity,
+    /// Original read order and MVCC creator, in timestamp order alongside RDCC.
+    rows: Vec<(u16, u64)>,
+    column_block: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SealedSeriesArchive {
+    version: u8,
+    pub collection: String,
+    pub sample_count: usize,
+    blocks: Vec<SeriesBlock>,
+}
+
+impl SealedSeriesArchive {
+    pub fn seal(collection: &str, samples: &[SealedSample]) -> Result<Self, ColumnBlockError> {
+        assert!(samples.len() <= MAX_SEALED_SAMPLES);
+        let mut series = BTreeMap::<&SeriesIdentity, Vec<(u16, &SealedSample)>>::new();
+        for (position, sample) in samples.iter().enumerate() {
+            series.entry(&sample.series).or_default().push((
+                u16::try_from(position).expect("bounded sample ordinal"),
+                sample,
+            ));
+        }
+        let mut blocks = Vec::new();
+        for (identity, mut points) in series {
+            points.sort_by_key(|(_, sample)| sample.timestamp_ns);
+            for points in points.chunks(MAX_BLOCK_SAMPLES) {
+                let mut chunk = TimeSeriesChunk::with_max_points(
+                    &identity.metric,
+                    Default::default(),
+                    points.len(),
+                );
+                for (_, sample) in points {
+                    assert!(chunk.append(sample.timestamp_ns, f64::from_bits(sample.value_bits)));
+                }
+                blocks.push(SeriesBlock {
+                    series: identity.clone(),
+                    rows: points
+                        .iter()
+                        .map(|(position, sample)| (*position, sample.xmin))
+                        .collect(),
+                    column_block: STANDARD.encode(chunk.seal_columnar(blocks.len() as u64, 0)?),
+                });
+            }
+        }
+        Ok(Self {
+            version: SEALED_SERIES_VERSION,
+            collection: collection.to_owned(),
+            sample_count: samples.len(),
+            blocks,
+        })
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn decode(&self) -> Option<Vec<SealedSample>> {
+        let mut samples = Vec::with_capacity(self.sample_count);
+        for block in &self.blocks {
+            let bytes = STANDARD.decode(&block.column_block).ok()?;
+            let points = points_from_column_block(&bytes).ok()?;
+            if points.len() != block.rows.len() || points.len() > MAX_BLOCK_SAMPLES {
+                return None;
+            }
+            let series = Arc::new(block.series.clone());
+            samples.extend(points.into_iter().zip(&block.rows).map(
+                |(point, &(position, xmin))| {
+                    (
+                        position,
+                        SealedSample {
+                            series: Arc::clone(&series),
+                            timestamp_ns: point.timestamp_ns,
+                            value_bits: point.value.to_bits(),
+                            xmin,
+                        },
+                    )
+                },
+            ));
+        }
+        if samples.len() != self.sample_count {
+            return None;
+        }
+        samples.sort_unstable_by_key(|(position, _)| *position);
+        samples
+            .into_iter()
+            .enumerate()
+            .map(|(expected, (position, sample))| {
+                (usize::from(position) == expected).then_some(sample)
+            })
+            .collect()
+    }
+
+    pub fn to_json(&self) -> String {
+        ::serde_json::to_string(self).expect("sealed archive contains only serializable values")
+    }
+
+    pub fn from_json(json: &str) -> Option<Self> {
+        if json.len() > MAX_SEALED_ARCHIVE_BYTES {
+            return None;
+        }
+        let archive: Self = ::serde_json::from_str(json).ok()?;
+        (archive.version == SEALED_SERIES_VERSION
+            && archive.sample_count <= MAX_SEALED_SAMPLES
+            && archive
+                .blocks
+                .iter()
+                .map(|block| block.rows.len())
+                .sum::<usize>()
+                == archive.sample_count)
+            .then_some(archive)
+    }
+}
