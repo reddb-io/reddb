@@ -16,6 +16,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use super::accumulator::GroupAccumulator;
 use super::ast::{AggregateOp, AggregateQueryAst, PlanError};
+use super::integer_counts::IntegerCounts;
 use super::scan::{AggregateRow, AggregateRowStream, ScanIterator, ScanRow};
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
@@ -24,7 +25,7 @@ pub struct AggregateQueryPlanner<'a> {
     ast: &'a AggregateQueryAst,
     groups: HashMap<GroupKey, (Value, GroupAccumulator)>,
     /// Signed integer keys and their counts share a bucket for a lone `COUNT(*)`.
-    integer_counts: Option<HashMap<i64, u64>>,
+    integer_counts: Option<IntegerCounts>,
     groups_max: usize,
 }
 
@@ -36,7 +37,7 @@ impl<'a> AggregateQueryPlanner<'a> {
             groups: HashMap::new(),
             integer_counts:
                 matches!(ast.aggregates.as_slice(), [agg] if agg.op == AggregateOp::CountStar)
-                    .then(HashMap::new),
+                    .then(IntegerCounts::new),
             groups_max,
         })
     }
@@ -49,11 +50,13 @@ impl<'a> AggregateQueryPlanner<'a> {
 
     /// Borrow reusable input slots; only a new group's key and accumulator are retained.
     pub fn push_inputs(&mut self, group_key: Value, inputs: &[Value]) -> Result<(), PlanError> {
-        let count_next = self.group_count().saturating_add(1);
-        if let (Some(counts), Value::Integer(key)) = (&mut self.integer_counts, &group_key) {
-            *admit_group(counts.entry(*key), count_next, self.groups_max)?.or_default() += 1;
-            return Ok(());
+        if let Some(counts) = &mut self.integer_counts {
+            if let Value::Integer(key) = group_key {
+                return counts.push(key, self.groups.len(), self.groups_max);
+            }
+            counts.reserve_other_group(self.groups.len(), self.groups_max);
         }
+        let count_next = self.group_count().saturating_add(1);
         let entry = self.groups.entry(canonical_group_key(&group_key));
         let (_, state) = admit_group(entry, count_next, self.groups_max)?
             .or_insert_with(|| (group_key, GroupAccumulator::new(&self.ast.aggregates)));
@@ -62,19 +65,22 @@ impl<'a> AggregateQueryPlanner<'a> {
     }
 
     fn group_count(&self) -> usize {
-        self.groups.len() + self.integer_counts.as_ref().map_or(0, HashMap::len)
+        self.groups.len() + self.integer_counts.as_ref().map_or(0, IntegerCounts::len)
     }
 
-    pub fn finish(self) -> AggregateRowStream {
+    pub fn finish(mut self) -> AggregateRowStream {
+        if let Some(counts) = &mut self.integer_counts {
+            counts.flush();
+        }
         let mut emitted = Vec::with_capacity(self.group_count());
         if let Some(counts) = self.integer_counts {
-            for (key, count) in counts {
+            counts.for_each(|key, count| {
                 super::accumulator::note_materialized();
                 emitted.push(AggregateRow {
                     group_key: Value::Integer(key),
                     aggregate_values: vec![Value::Integer(count as i64)],
                 });
-            }
+            });
         }
         for (_, (group_value, acc)) in self.groups {
             emitted.push(AggregateRow {
@@ -98,7 +104,7 @@ impl<'a> AggregateQueryPlanner<'a> {
     }
 }
 
-fn admit_group<K, V>(
+pub(super) fn admit_group<K, V>(
     entry: Entry<'_, K, V>,
     current: usize,
     limit: usize,

@@ -179,6 +179,38 @@ fn integer_counts_and_other_keys_share_one_group_limit() {
 }
 
 #[test]
+fn partitioned_counts_preserve_mixed_keys_and_stop_at_the_global_limit() {
+    let plan = ast("g", vec![agg(AggregateOp::CountStar, 0, "n")]);
+    let mut planner = AggregateQueryPlanner::new(&plan, 10_001).expect("valid count");
+    for key in -5000..5000 {
+        planner
+            .push_inputs(Value::Integer(key), &[])
+            .expect("new group");
+        planner
+            .push_inputs(Value::Integer(key), &[])
+            .expect("repeat group");
+        if key == 4000 {
+            planner.push_inputs(Value::Null, &[]).expect("mixed group");
+        }
+    }
+    planner
+        .push_inputs(Value::Null, &[])
+        .expect("existing null at ceiling");
+    assert_eq!(
+        planner.push_inputs(Value::Integer(5000), &[]),
+        Err(PlanError::GroupLimitExceeded {
+            limit: 10_001,
+            current: 10_002
+        })
+    );
+    let rows = planner.finish().into_vec();
+    assert_eq!(rows.len(), 10_001);
+    assert!(rows
+        .iter()
+        .all(|r| r.aggregate_values == [Value::Integer(2)]));
+}
+
+#[test]
 fn integer_count_does_not_allocate_an_accumulator_per_group() {
     use crate::storage::no_malloc_hot_paths::measure_allocations;
     let plan = ast("g", vec![agg(AggregateOp::CountStar, 0, "n")]);
