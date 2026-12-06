@@ -2122,7 +2122,8 @@ where
         )
         .await?;
     } else if result_returns_rows(result) {
-        emit_result_rows(stream, &result.result).await?;
+        emit_result_row_description(stream, result).await?;
+        emit_result_data_rows(stream, &result.result).await?;
         write_frame(
             stream,
             &BackendMessage::CommandComplete(result_command_tag(result)),
@@ -2231,7 +2232,7 @@ where
 {
     // Extended INSERT results are described by Describe, just as in PostgreSQL.
     if !row_description_sent && result.statement_type != "insert" {
-        emit_result_row_description(stream, &result.result)
+        emit_result_row_description(stream, result)
             .await
             .map_err(|err| err.to_string())?;
     }
@@ -2292,7 +2293,7 @@ where
     if result.statement == "ask" {
         emit_ask_row_description(stream).await
     } else if result_returns_rows(result) {
-        emit_result_row_description(stream, &result.result).await
+        emit_result_row_description(stream, result).await
     } else {
         write_frame(stream, &BackendMessage::NoData).await
     }
@@ -2315,24 +2316,14 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
     }
 }
 
-async fn emit_result_rows<S>(
-    stream: &mut S,
-    result: &crate::storage::query::unified::UnifiedResult,
-) -> Result<(), PgWireError>
-where
-    S: AsyncWrite + Unpin,
-{
-    emit_result_row_description(stream, result).await?;
-    emit_result_data_rows(stream, result).await
-}
-
 async fn emit_result_row_description<S>(
     stream: &mut S,
-    result: &crate::storage::query::unified::UnifiedResult,
+    response: &crate::runtime::RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
+    let result = &response.result;
     // RowDescription: derived from the first record's column ordering.
     // When `result.columns` is non-empty we honour that order; otherwise
     // we synthesise one from the record's field order.
@@ -2359,7 +2350,32 @@ where
         })
         .collect();
 
-    let descriptors: Vec<ColumnDescriptor> = columns
+    // Native joined records keep qualified keys to distinguish equal names.
+    // PG clients address the two result columns by position and receive the
+    // unqualified SQL label for each unaliased column reference.
+    let mut labels = columns;
+    if response.statement == "join" && labels.iter().any(|name| name.contains('.')) {
+        if let Ok(reddb_rql::ast::QueryExpr::Join(join)) =
+            reddb_rql::modes::parse_multi(&response.query)
+        {
+            if join.return_items.len() == labels.len() {
+                for (label, item) in labels.iter_mut().zip(&join.return_items) {
+                    if let reddb_rql::ast::SelectItem::Expr {
+                        expr:
+                            reddb_rql::ast::Expr::Column {
+                                field: reddb_rql::ast::FieldRef::TableColumn { column, .. },
+                                ..
+                            },
+                        alias: None,
+                    } = item
+                    {
+                        label.clone_from(column);
+                    }
+                }
+            }
+        }
+    }
+    let descriptors: Vec<ColumnDescriptor> = labels
         .iter()
         .zip(type_oids.iter())
         .map(|(name, oid)| ColumnDescriptor {

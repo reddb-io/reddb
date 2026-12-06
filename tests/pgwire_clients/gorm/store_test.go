@@ -527,3 +527,31 @@ func TestGroupByNameJoin(t *testing.T) {
 	}
 
 }
+
+func TestQualifiedJoinResultLabels(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	for _, sql := range []string{
+		"CREATE TABLE label_parents (id TEXT PRIMARY KEY)",
+		"CREATE TABLE label_children (id TEXT, parent TEXT)",
+		"INSERT INTO label_parents (id) VALUES ('p')",
+		"INSERT INTO label_children (id,parent) VALUES ('c','p')",
+	} {
+		_, err = c.Exec(ctx, sql)
+		must(t, err)
+	}
+	rows, err := c.Query(ctx, `SELECT p.id,c.id,p.id AS "kept_label" FROM label_parents p JOIN label_children c ON c.parent = p.id`)
+	must(t, err)
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatalf("missing joined row: %v", rows.Err())
+	}
+	fields := rows.FieldDescriptions()
+	values, err := rows.Values()
+	must(t, err)
+	if len(fields) != 3 || fields[0].Name != "id" || fields[1].Name != "id" || fields[2].Name != "kept_label" || values[0] != "p" || values[1] != "c" || values[2] != "p" {
+		t.Fatalf("join fields=%v values=%v", fields, values)
+	}
+}
