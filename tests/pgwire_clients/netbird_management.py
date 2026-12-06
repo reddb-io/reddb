@@ -1,19 +1,22 @@
 """Qualify the original NetBird Management against an isolated loopback database.
 
-Run with a Linux red executable or --postgres-control. Requires Docker and
+Pass a Linux red executable with --red or --red-tls, or use --postgres-control. Requires Docker and
 Python cryptography. All test identities and database state are disposable.
 """
 import argparse
 import base64
 from contextlib import ExitStack
+import ipaddress
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import secrets
 import subprocess
 import tempfile
 import time
 
-from cryptography.hazmat.primitives import hashes
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 MANAGEMENT = "netbirdio/management@sha256:608c638914440799bf811bed9642ded3ffbd1f4294b5d70c69e8ac8cf867ef2e"
@@ -85,7 +88,25 @@ print("Management API passed: account read and group created, listed and deleted
 """
 
 
-def qualify(red):
+def tls_credentials(root):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(timezone.utc)
+    certificate = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+                   .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
+                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+                                  critical=False).sign(key, hashes.SHA256()))
+    (root / "root.crt").write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    (root / "server.key").write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                      serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    password = secrets.token_hex(24)
+    (root / "database.env").write_text(f"REDDB_USERNAME=wiretest\nREDDB_PASSWORD={password}\n")
+    dsn = f"postgres://wiretest:{password}@127.0.0.1:15432/reddb?sslmode=verify-full&sslrootcert=/root.crt"
+    (root / "management.env").write_text(f"NETBIRD_STORE_ENGINE_POSTGRES_DSN={dsn}\n")
+
+
+def qualify(red, tls=False):
     with tempfile.TemporaryDirectory(prefix="reddb-netbird-") as tmp, ExitStack() as stack:
         root = Path(tmp)
         identity(root)
@@ -97,12 +118,27 @@ def qualify(red):
                                  "AuthKeysLocation": ISSUER + "/keys"}}
         conf = root / "management.json"
         conf.write_text(json.dumps(config))
+        server_options = []
+        server_auth = ["--no-auth"]
+        app_options = ["-e", "NETBIRD_STORE_ENGINE_POSTGRES_DSN=postgres://reddb@127.0.0.1:15432/reddb"]
+        if tls:
+            tls_credentials(root)
+            server_options = ["--env-file", root / "database.env",
+                              "-e", "REDDB_BOOTSTRAP_PRESET=production",
+                              "-e", "REDDB_PG_AUTH_METHOD=scram-sha-256",
+                              "-e", "REDDB_BOOTSTRAP_CERT_OUT=/data/bootstrap.pem",
+                              "--mount", mount(root / "root.crt", "/root.crt"),
+                              "--mount", mount(root / "server.key", "/server.key")]
+            server_auth = ["--role", "primary", "--require-auth",
+                           "--wire-tls-cert", "/root.crt", "--wire-tls-key", "/server.key"]
+            app_options = ["--env-file", root / "management.env",
+                           "--mount", mount(root / "root.crt", "/root.crt")]
         if red:
             db = start(stack, "--network", "none", "--tmpfs", "/data", "-w", "/data",
-                       "--mount", mount(red.resolve(strict=True), "/red"), "--entrypoint", "/red",
+                       "--mount", mount(red.resolve(strict=True), "/red"), *server_options, "--entrypoint", "/red",
                        POSTGRES, "server", "--pg-bind", "127.0.0.1:15432",
                        "--http-bind", "127.0.0.1:0", "--wire-bind", "127.0.0.1:0",
-                       "--grpc-bind", "127.0.0.1:0", "--no-auth", "--no-log-file",
+                       "--grpc-bind", "127.0.0.1:0", *server_auth, "--no-log-file",
                        "--path", "/data/test.rdb")
         else:
             db = start(stack, "--network", "none", "--tmpfs", "/var/lib/postgresql/data",
@@ -123,14 +159,14 @@ def qualify(red):
         app = start(stack, "--network", network, "--volume", "/var/lib/netbird",
                     "--mount", mount(conf, "/etc/netbird/management.json"),
                     "-e", "NB_DISABLE_GEOLOCATION=true",
-                    "-e", "NETBIRD_STORE_ENGINE_POSTGRES_DSN=postgres://reddb@127.0.0.1:15432/reddb",
+                    *app_options,
                     MANAGEMENT, "--log-file", "console", "--disable-anonymous-metrics",
                     "--disable-legacy-port")
         for restart in (False, True):
             if restart:
                 docker("restart", app)
                 print("Management restarted against the same database", flush=True)
-            for _ in range(90):
+            for _ in range(360 if tls else 90):
                 if docker("inspect", "--format", "{{.State.Running}}", app) != "true":
                     logs = subprocess.run(["docker", "logs", app], stdout=subprocess.PIPE,
                                           stderr=subprocess.STDOUT, text=True).stdout
@@ -155,4 +191,6 @@ if __name__ == "__main__":
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--red", type=Path)
     choice.add_argument("--postgres-control", action="store_true")
-    qualify(parser.parse_args().red)
+    choice.add_argument("--red-tls", type=Path, help="verify TLS and use SCRAM database authentication")
+    args = parser.parse_args()
+    qualify(args.red or args.red_tls, tls=args.red_tls is not None)
