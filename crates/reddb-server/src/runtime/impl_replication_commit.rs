@@ -302,7 +302,7 @@ impl RedDBRuntime {
         self.enforce_commit_policy_for_policy(post_lsn, policy)
     }
 
-    pub(super) fn enforce_commit_policy_for_policy(
+    pub(crate) fn enforce_commit_policy_for_policy(
         &self,
         post_lsn: u64,
         policy: crate::replication::CommitPolicy,

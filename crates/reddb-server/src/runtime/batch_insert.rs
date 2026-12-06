@@ -29,7 +29,47 @@ const DEFAULT_MAX_ROWS: usize = 10_000;
 const DEFAULT_IDEMPOTENCY_WINDOW_SECS: u64 = 300;
 const ENV_MAX_ROWS: &str = "RED_BATCH_MAX_ROWS";
 const ENV_IDEMPOTENCY_WINDOW_SECS: &str = "RED_BATCH_IDEMPOTENCY_WINDOW_SECS";
-const RECEIPT_COLLECTION: &str = "red.batch.idempotency";
+pub(crate) const RECEIPT_COLLECTION: &str = "red.batch.idempotency";
+
+pub(crate) struct BatchTransaction<'a> {
+    runtime: &'a RedDBRuntime,
+    connection_id: u64,
+    previous_connection_id: u64,
+}
+
+impl<'a> BatchTransaction<'a> {
+    pub(crate) fn begin(runtime: &'a RedDBRuntime) -> RedDBResult<Self> {
+        use crate::runtime::execution_context::{current_connection_id, set_current_connection_id};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+        let previous_connection_id = current_connection_id();
+        let connection_id = NEXT_CONNECTION_ID.fetch_sub(1, Ordering::Relaxed);
+        set_current_connection_id(connection_id);
+        if let Err(error) = runtime.execute_query("BEGIN") {
+            set_current_connection_id(previous_connection_id);
+            return Err(error);
+        }
+        Ok(Self {
+            runtime,
+            connection_id,
+            previous_connection_id,
+        })
+    }
+
+    pub(crate) fn commit(self) -> RedDBResult<crate::runtime::RuntimeQueryResult> {
+        self.runtime.execute_query("COMMIT")
+    }
+}
+
+impl Drop for BatchTransaction<'_> {
+    fn drop(&mut self) {
+        if self.runtime.connection_in_transaction(self.connection_id) {
+            let _ = self.runtime.rollback_connection(self.connection_id);
+        }
+        crate::runtime::execution_context::set_current_connection_id(self.previous_connection_id);
+    }
+}
 
 /// Knobs for the batch endpoint. Read from `RED_BATCH_*` env vars at
 /// process start; the `red.batch.*` config keys in the brief route to
@@ -132,6 +172,14 @@ pub fn lookup_durable_receipt(
     idempotency_key: &str,
     now_ms: u64,
 ) -> RedDBResult<Option<DurableReceipt>> {
+    lookup_receipt_by_digest(runtime, &receipt_key(collection, idempotency_key), now_ms)
+}
+
+pub(crate) fn lookup_receipt_by_digest(
+    runtime: &RedDBRuntime,
+    key: &str,
+    now_ms: u64,
+) -> RedDBResult<Option<DurableReceipt>> {
     let store = runtime.db().store();
     let Some(manager) = store.get_collection(RECEIPT_COLLECTION) else {
         return Ok(None);
@@ -139,10 +187,9 @@ pub fn lookup_durable_receipt(
     let _publication = manager
         .has_backing()
         .then(|| store.vault_publication_lock.lock());
-    let key = receipt_key(collection, idempotency_key);
     let mut latest = None;
     manager
-        .try_for_each_key_entity(&key, |entity| {
+        .try_for_each_key_entity(key, |entity| {
             if !receipt_is_committed(runtime, entity) {
                 return true;
             }
@@ -188,10 +235,28 @@ pub fn insert_durable_receipt(
     body: &[u8],
     expires_at_ms: u64,
 ) -> RedDBResult<()> {
+    insert_receipt_by_digest(
+        runtime,
+        collection,
+        receipt_key(collection, idempotency_key),
+        status,
+        body,
+        expires_at_ms,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn insert_receipt_by_digest(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    key: String,
+    status: u16,
+    body: &[u8],
+    expires_at_ms: u64,
+) -> RedDBResult<EntityId> {
     let body = std::str::from_utf8(body)
         .map_err(|_| RedDBError::Internal("batch response is not UTF-8".to_string()))?;
     let store = runtime.db().store();
-    let key = receipt_key(collection, idempotency_key);
     let fields = [
         ("key".to_string(), Value::text(key)),
         ("collection".to_string(), Value::text(collection)),
@@ -225,21 +290,23 @@ pub fn insert_durable_receipt(
     let id = store
         .insert_auto(RECEIPT_COLLECTION, entity)
         .map_err(|error| RedDBError::Internal(error.to_string()))?;
-    store
-        .set_metadata(
-            RECEIPT_COLLECTION,
-            id,
-            Metadata::with_fields(
-                [(
-                    "_expires_at".to_string(),
-                    MetadataValue::Timestamp(expires_at_ms),
-                )]
-                .into_iter()
-                .collect(),
-            ),
-        )
-        .map_err(|error| RedDBError::Internal(error.to_string()))?;
-    Ok(())
+    if expires_at_ms != u64::MAX {
+        store
+            .set_metadata(
+                RECEIPT_COLLECTION,
+                id,
+                Metadata::with_fields(
+                    [(
+                        "_expires_at".to_string(),
+                        MetadataValue::Timestamp(expires_at_ms),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+            )
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    }
+    Ok(id)
 }
 
 #[derive(Debug, Clone, PartialEq)]
