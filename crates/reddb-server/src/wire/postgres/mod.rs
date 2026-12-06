@@ -35,6 +35,7 @@ pub mod server;
 pub mod types;
 
 mod catalog_views;
+mod parameters;
 
 pub use protocol::{BackendMessage, FrontendMessage, PgWireError};
 pub use server::{start_pg_wire_listener, start_pg_wire_listener_on, PgWireConfig};

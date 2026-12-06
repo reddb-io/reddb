@@ -549,6 +549,7 @@ where
                 discard_until_sync = !handle_parse(
                     &mut response,
                     &runtime,
+                    auth_context.as_ref(),
                     &prepared_registry,
                     &mut prepared,
                     &portals,
@@ -654,6 +655,7 @@ where
 async fn handle_parse<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
     prepared_registry: &PreparedRegistry,
     prepared: &mut HashMap<String, PgPreparedStatement>,
     portals: &HashMap<String, PgPortal>,
@@ -690,11 +692,22 @@ where
         param_type_oids.resize(count, PgOid::Unknown.as_u32());
     }
     for (idx, oid) in inferred_param_type_oids {
-        if idx >= param_type_oids.len() {
-            param_type_oids.resize(idx + 1, PgOid::Unknown.as_u32());
+        if let Some(slot) = param_type_oids.get_mut(idx) {
+            if *slot == 0 || *slot == PgOid::Unknown.as_u32() {
+                *slot = oid;
+            }
         }
-        if param_type_oids[idx] == 0 || param_type_oids[idx] == PgOid::Unknown.as_u32() {
-            param_type_oids[idx] = oid;
+    }
+    if let Some(plan) = prepared_query {
+        if param_type_oids
+            .iter()
+            .any(|oid| *oid == 0 || *oid == PgOid::Unknown.as_u32())
+        {
+            execute_with_pg_auth_context(auth_context, || {
+                prepared_registry.with_shape(plan.id, |shape| {
+                    super::parameters::infer_param_oids(runtime, shape, &mut param_type_oids);
+                })
+            });
         }
     }
     let replaced = prepared.insert(
@@ -1232,7 +1245,7 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
     out
 }
 
-fn pg_cast_type_oid(ty: &str) -> Option<u32> {
+pub(super) fn pg_cast_type_oid(ty: &str) -> Option<u32> {
     let lower = ty.to_ascii_lowercase();
     let short = lower.rsplit('.').next().unwrap_or(lower.as_str());
     let oid = match short {
@@ -2414,6 +2427,7 @@ mod tests {
         handle_parse(
             &mut server_io,
             &runtime,
+            None,
             &prepared_registry,
             &mut prepared,
             &portals,

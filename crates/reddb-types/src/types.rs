@@ -1661,7 +1661,17 @@ pub(super) fn read_varint(data: &[u8]) -> Result<(u64, usize), ValueError> {
 
 /// Convert days since Unix epoch back to YYYY-MM-DD (Howard Hinnant's civil_from_days)
 fn format_civil_date(days: i32) -> String {
-    let z = days as i64 + 719468;
+    let (year, month, day) = civil_date_from_days(i64::from(days));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Gregorian date in UTC for a signed Unix timestamp in seconds.
+pub fn unix_seconds_to_civil_date(seconds: i64) -> (i64, u32, u32) {
+    civil_date_from_days(seconds.div_euclid(86_400))
+}
+
+fn civil_date_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
     let doe = (z - era * 146097) as u32;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -1671,7 +1681,7 @@ fn format_civil_date(days: i32) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02}", y, m, d)
+    (y, m, d)
 }
 
 /// A row of values (tuple)
