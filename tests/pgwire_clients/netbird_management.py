@@ -80,6 +80,7 @@ assert accounts, "expected an account for the signed identity"
 group = request("POST", "groups", {"name": "RedDB local qualification", "peers": []})
 assert any(item["id"] == group["id"] for item in request("GET", "groups"))
 request("DELETE", "groups/" + group["id"])
+assert all(item["id"] != group["id"] for item in request("GET", "groups")), "deleted group still listed"
 print("Management API passed: account read and group created, listed and deleted")
 """
 
