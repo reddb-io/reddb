@@ -285,7 +285,7 @@
   </select></label>
 {/snippet}
 <div class="tools-edge" class:has-dock={navigation} bind:this={toolsEdge}>
-<div class="panel-space" class:collapsed={!consoleOpen} id="docs-console-space">
+<div class="panel-space" data-color-scheme="dark" class:collapsed={!consoleOpen} id="docs-console-space">
 {#key panelVersion}
 <DeveloperPanel contained label={'Developer console' + (status ? ' · ' + status : '')} bind:open={consoleOpen} onopenchange={restoreDockFocus}
   contexts={[{ value: 'requests', label: 'Queries' }, { value: 'timings', label: 'Waterfall' }, { value: 'database', label: 'Local database' }]}>

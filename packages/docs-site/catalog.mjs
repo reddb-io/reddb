@@ -18,37 +18,38 @@ const lisbonDistance = '(latitude - 38.781)*(latitude - 38.781) + (longitude + 9
 const madridDistance = '(latitude - 40.493)*(latitude - 40.493) + (longitude + 3.572)*(longitude + 3.572)'
 const routeAirports = "FROM flight_airport_locations\nWHERE code IN ('LIS', 'MAD', 'FCO') ORDER BY code"
 
-const flightQuery = 'SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nORDER BY id'
+const flightQuery = 'SELECT origin, destination, minutes, fare_cents\nFROM flight_network\nWHERE label = \'flight\' ORDER BY route_id'
 const tripNetwork = "('MCO', 'GRU', 'GIG', 'LHR', 'JFK', 'MAD')"
 const tripAirports = "('MCO', 'GRU', 'GIG', 'LHR')"
 
 export const examples = {
   itinerary: ['Plan a flight itinerary', flightQuery, [['Run example', 'Lisbon', 'Rome']]],
-  cityTrips: ['Choose a trip', `SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nWHERE origin IN ${tripNetwork}\n  AND destination IN ${tripNetwork}\nORDER BY id`, [
+  cityTrips: ['Choose a trip', `SELECT origin, destination, minutes, fare_cents\nFROM flight_network\nWHERE label = 'flight' AND origin IN ${tripNetwork}\n  AND destination IN ${tripNetwork}\nORDER BY route_id`, [
     ['Orlando → São Paulo', 'Orlando · US-FL', 'São Paulo · BR-SP'],
     ['São Paulo → Rio', 'São Paulo · BR-SP', 'Rio De Janeiro · BR-RJ'],
     ['Rio → London', 'Rio De Janeiro · BR-RJ', 'London · GB-ENG'],
   ]],
   fareHistory: ['Plot the Rio–London quotes', fareHistorySql],
   tripAirports: ['Look up the four airports', `SELECT code, city, name FROM flight_airports\nWHERE code IN ${tripAirports} ORDER BY code`],
-  tripGuides: ['Compare the four arrival guides', `SELECT airport_code, guide.arrival.meeting_point AS meeting_point,\n       guide.arrival.languages AS languages\nFROM flight_airport_guides WHERE airport_code IN ${tripAirports}\nORDER BY airport_code`],
-  rioGuide: ['Open the Galeão arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'GIG'"],
+  tripGuides: ['Compare the four arrival guides', `SELECT airport_code, guide.arrival.meeting_point AS meeting_point,\n       guide.arrival.languages AS languages\nFROM airport_guides WHERE airport_code IN ${tripAirports}\nORDER BY airport_code`],
+  rioGuide: ['Open the Galeão arrival guide', "SELECT guide FROM airport_guides\nWHERE airport_code = 'GIG'"],
   first: ['First query', "SELECT 'LIS' AS airport_code"],
   airport: ['Look up Lisbon airport', "SELECT code, city, name FROM flight_airports\nWHERE code = 'LIS'"],
-  guide: ['Open the Lisbon arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'LIS'"],
-  meeting: ['Read a field inside the guide', "SELECT airport_code, guide.arrival.meeting_point AS meeting_point\nFROM flight_airport_guides WHERE airport_code = 'LIS'"],
-  bfs: ['Trace an airport route', 'SELECT origin, destination\nFROM flight_routes\nORDER BY id'],
+  guide: ['Open the Lisbon arrival guide', "SELECT guide FROM airport_guides\nWHERE airport_code = 'LIS'"],
+  meeting: ['Read a field inside the guide', "SELECT airport_code, guide.arrival.meeting_point AS meeting_point\nFROM airport_guides WHERE airport_code = 'LIS'"],
+  bfs: ['Trace an airport route', 'SELECT origin, destination\nFROM flight_network\nWHERE label = \'flight\' ORDER BY route_id'],
+  nativePath: ['Count flight legs in Wasm', "GRAPH SHORTEST_PATH FROM 'LIS' TO 'FCO' ALGORITHM bfs"],
   nearest: ['Rank airports near Lisbon', `SELECT code, ${lisbonDistance} AS squared_degrees\nFROM flight_airport_locations WHERE continent = 'EU'\nORDER BY ${lisbonDistance} LIMIT 2`],
-  neighbors: ['Flights from Lisbon', "SELECT destination, minutes, fare_cents\nFROM flight_routes\nWHERE origin = 'LIS'\nORDER BY minutes"],
+  neighbors: ['Flights from Lisbon', "SELECT destination, minutes, fare_cents\nFROM flight_network\nWHERE origin = 'LIS'\nORDER BY minutes"],
   coordinates: ['Map the example airports', "SELECT code, position FROM flight_airport_points\nWHERE code IN ('MCO', 'GRU', 'GIG', 'LHR', 'LIS', 'MAD', 'FCO', 'JFK')\nORDER BY code"],
-  primitives: ['Inspect flight values', "SELECT origin, destination, minutes, fare_cents,\n       minutes < 120 AS short_flight\nFROM flight_routes WHERE id = 2"],
+  primitives: ['Inspect flight values', "SELECT origin, destination, minutes, fare_cents,\n       minutes < 120 AS short_flight\nFROM flight_network WHERE route_id = 2"],
   temporal: ['Declare a date column', 'CREATE TABLE IF NOT EXISTS demo_calendar (day DATE NOT NULL)'],
   temperature: ['Convert Celsius to Fahrenheit', 'SELECT 20 * 9.0 / 5.0 + 32 AS fahrenheit'],
   network: ['Declare an IPv4 column', 'CREATE TABLE IF NOT EXISTS demo_peers (peer IPV4 NOT NULL)'],
   locale: ['Compare airport country codes and currencies', 'SELECT airport_code, alpha2, alpha3, local_currency\nFROM flight_airport_locales ORDER BY airport_code'],
   validation: ['Convert an integer to a float', 'SELECT CAST(42 AS FLOAT) AS number'],
   references: ['Declare a node reference', 'CREATE TABLE IF NOT EXISTS demo_links (target NODEREF)'],
-  secrets: ['Mask a meeting point', "SELECT airport_code, CASE WHEN airport_code = 'LIS'\n  THEN guide.arrival.meeting_point ELSE '***' END AS display_point\nFROM flight_airport_guides ORDER BY airport_code"],
+  secrets: ['Mask a meeting point', "SELECT airport_code, CASE WHEN airport_code = 'LIS'\n  THEN guide.arrival.meeting_point ELSE '***' END AS display_point\nFROM airport_guides ORDER BY airport_code"],
   ivf: ['Assign airports to two centroids', `SELECT code, CASE WHEN ${lisbonDistance}\n  < ${madridDistance} THEN 'LIS' ELSE 'MAD' END AS centroid\n${routeAirports}`],
   quantization: ['Encode longitude as one bit', `SELECT code, CASE WHEN longitude >= 0.0 THEN 1 ELSE 0 END AS east_bit\n${routeAirports}`],
   simd: ['Project airport coordinates', `SELECT code, latitude*2 + longitude*3 AS dot_product\n${routeAirports}`],
@@ -63,7 +64,7 @@ for (const [id, label] of Object.entries(graphActions)) {
 }
 
 // The six original outbound legs form a DAG within the bidirectional flight network.
-examples.topology = ['Sort outbound flight legs', 'SELECT origin, destination FROM flight_routes\nWHERE id >= 1 AND id <= 6 ORDER BY id']
+examples.topology = ['Sort outbound flight legs', 'SELECT origin, destination FROM flight_network\nWHERE route_id >= 1 AND route_id <= 6 ORDER BY route_id']
 
 export function exampleFor(family, slug) {
   if (family === 'vectors') return Object.hasOwn(examples, slug) ? slug : 'nearest'
