@@ -68,11 +68,7 @@ jobs:
           cargo test --locked --test grouped_general_multimodel e2e_reserved_system_fields
           cargo test --locked --test grouped_sql_core e2e_table_foreign_keys
           cargo test --locked -p reddb-io-server --test sql_result_parity
-          cargo test --locked -p reddb-io-server --lib buffered_stream_flushes_replies_before_waiting_for_input
-          cargo test --locked -p reddb-io-server --lib extended_parameter_projection_describes_only_on_request
-          cargo test --locked -p reddb-io-server --lib extended_portal_resumes_at_exact_limit_without_replaying_rows
-          cargo test --locked -p reddb-io-server --lib extended_names_follow_postgres_lifetimes
-          cargo test --locked -p reddb-io-server --lib csv_keeps_null_empty_and_multiline_values_distinct
+          cargo test --locked -p reddb-io-server --lib wire::postgres::
           cargo test --locked -p reddb-io-server --lib concurrent_btree_backfill_admits_sql_writes_and_survives_reopen
 
       - name: Run real-client PG-Wire conformance
