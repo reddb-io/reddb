@@ -46,21 +46,21 @@ native transports use, so a statement executed over PG-Wire flows through the
 identical policy gates — a principal denied `secret:read` by policy gets the
 same denial over PG-Wire as over RedWire.
 
-- **With an auth store configured**, the server requests a password
-  (`AuthenticationCleartextPassword`) after the startup message and verifies
-  the client's `PasswordMessage` against the store. The authenticated identity
-  (user + role + tenant) is installed per-connection and drives IAM on every
-  subsequent statement, so `CURRENT_USER()` / `CURRENT_ROLE()` /
-  `CURRENT_TENANT()` reflect the logged-in principal. Supply the password (and
-  optional `tenant`) in the connection string:
+With an enabled auth store, the default password challenge uses
+`AuthenticationCleartextPassword`. Configure `REDDB_PG_AUTH_METHOD=scram-sha-256`
+to require SCRAM. With TLS and a supported certificate digest the listener also
+offers SCRAM-SHA-256-PLUS. A client can require that channel binding. For a
+server with an existing IAM user and a certificate valid for the connection host:
 
-  ```bash
-  psql "host=127.0.0.1 port=5432 user=alice password=secret dbname=reddb"
-  ```
+```sh
+REDDB_PG_AUTH_METHOD=scram-sha-256 red server --require-auth --pg-bind 127.0.0.1:5432 \
+  --wire-tls-cert server.crt --wire-tls-key server.key
+psql 'postgres://alice@localhost:5432/reddb?sslmode=verify-full&sslrootcert=root.crt&channel_binding=require'
+```
 
-  A wrong password or a missing user both fail with SQLSTATE `28P01`
-  (`password authentication failed`) and the connection is closed — the error
-  is identical for both cases, so there is no user-existence oracle.
+Supply the password through libpq's prompt or password file. An incorrect
+password returns SQLSTATE `28P01`. Each authenticated session has the RedDB
+user, role and tenant of that principal.
 
 - **With no auth store configured**, the listener falls back to *trust* auth
   **for loopback binds only** (`127.0.0.1` / `::1` / `localhost`): any local
@@ -284,30 +284,11 @@ explicit cancellation error, not an empty result. See
 [Queue telemetry](../data-models/queues.md#telemetry--metrics) for the wait
 counters.
 
-### `LISTEN` / `NOTIFY` — ephemeral notifications, not queue wait
+### Notifications
 
-PG-wire `LISTEN <channel>` and `NOTIFY <channel> [, '<payload>']` translate
-onto the [ephemeral notification primitive](../data-models/notifications.md),
-not the queue primitive. The PG-wire handler resolves the session's tenant
-binding, derives a `NotificationScope`, and calls the notification registry's
-`subscribe_authorized` / `publish_authorized` entry points.
-
-This split is deliberate:
-
-- `LISTEN` / `NOTIFY` is **ephemeral**: no replay, no ACK, no DLQ, no
-  consumer offsets. A notification published while no one is listening is
-  gone. If your use case needs durability, use `QUEUE READ ... WAIT`
-  against a real queue, not `LISTEN`.
-- `QUEUE READ ... WAIT` is **queue delivery**: it produces normal pending
-  delivery state and preserves ACK/NACK/DLQ semantics. It is not a
-  re-skinning of `LISTEN`.
-- The two surfaces share no state. A `NOTIFY` does not wake a queue
-  waiter, and a queue commit does not fan out to `LISTEN` subscribers.
-
-The canonical RedDB-native contract for notifications is the runtime API in
-`reddb_server::notifications`. PG-wire `LISTEN` / `NOTIFY` is an
-interoperability layer for existing client libraries, not the source of
-truth.
+The [native notification registry](../data-models/notifications.md) supports
+ephemeral subscriptions. The PG listener does not deliver `NotificationResponse`
+frames to PostgreSQL clients.
 
 ## `EXPLAIN ANALYZE` DML Never Commits
 
@@ -326,8 +307,12 @@ under `EXPLAIN`.
 
 - Binary format output is not yet emitted — everything returns in
   text format.
-- No TLS termination on the PG listener itself; put a TLS proxy in
-  front (Envoy, nginx) or use gRPC which supports TLS natively.
+- Protocol negotiation and client authentication are tested with libpq from
+  PostgreSQL 17, 18 and 19. Versions 18 and 19 also exercise protocol 3.2.
+- PostgreSQL logical replication needs a publisher supporting replication
+  commands, durable logical slots, initial snapshots and `pgoutput` change
+  messages. RedDB's native replication protocol is separate. A PostgreSQL
+  subscriber cannot currently subscribe to a RedDB publication.
 
 ## See also
 
