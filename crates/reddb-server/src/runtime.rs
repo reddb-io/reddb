@@ -1728,6 +1728,7 @@ pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
 mod expr_eval;
 mod graph_dsl;
+mod directed_path;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;

@@ -1638,6 +1638,38 @@ fn graph_shortest_path_resolves_labels_for_both_endpoints() {
 }
 
 #[test]
+fn directed_path_keeps_visible_native_edge_identity_after_a_policy_change() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    rt.execute_query("CREATE GRAPH tales")
+        .expect("create graph");
+    let source = insert_graph_node(&rt, "LIS", "Lisbon");
+    let target = insert_graph_node(&rt, "CIA", "Rome");
+    let mut ids = Vec::new();
+    for (weight, visible) in [(90, true), (10, false)] {
+        let added = rt.execute_query(&format!(
+            "INSERT INTO tales EDGE (label, from, to, weight, visible) VALUES ('flight',{source},{target},{weight},{visible}) RETURNING *"
+        )).expect("insert parallel edge");
+        ids.push(uint_at(&added, 0, "rid"));
+    }
+    let sql = r#"SELECT * FROM directed_path_edges(tales, 'dijkstra', '["LIS"]', '["CIA"]') ORDER BY step"#;
+    assert_eq!(
+        uint_at(&rt.execute_query(sql).expect("initial path"), 0, "edge_rid"),
+        ids[1]
+    );
+    for ddl in [
+        "CREATE POLICY all_nodes ON NODES OF tales USING (true)",
+        "CREATE POLICY visible_edges ON EDGES OF tales USING (properties.visible=true)",
+        "ALTER TABLE tales ENABLE ROW LEVEL SECURITY",
+    ] {
+        rt.execute_query(ddl).expect("configure graph policies");
+    }
+    assert_eq!(
+        uint_at(&rt.execute_query(sql).expect("visible path"), 0, "edge_rid"),
+        ids[0]
+    );
+}
+
+#[test]
 fn graph_shortest_path_no_path_is_explicit() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
