@@ -21,7 +21,7 @@ fn authenticated_shared_logs_stay_tenant_scoped_after_replica_bootstrap_and_repl
     )
     .unwrap();
     primary
-        .execute_query(SCHEMA)
+        .execute_query(SCHEMA.trim_end().trim_end_matches(';'))
         .expect("install shared log schema");
 
     // Carry the catalog through the normal base backup. Every log row is
@@ -51,7 +51,7 @@ fn authenticated_shared_logs_stay_tenant_scoped_after_replica_bootstrap_and_repl
             .unwrap()
             .key
     });
-    let primary_http = RedDBServer::new(primary.clone_runtime()).with_auth(Arc::clone(&auth));
+    let primary_http = RedDBServer::new(primary.clone()).with_auth(Arc::clone(&auth));
     assert_query_status(
         &primary_http,
         &acme,

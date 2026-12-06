@@ -85,10 +85,11 @@ this example. Other applications choose their own columns.
 For a replica that will serve these queries, bootstrap it from a primary
 base backup taken **after** installing the schema. The backup carries the
 tenant policy marker. Logical replay carries subsequent log rows. For an
-existing replica with an older base backup, withhold tenant access to this
-table until the replica has been bootstrapped again from a backup containing
-its tenant policy. Replay alone does not install this table's policy.
-Verify reads with tenant-scoped credentials before enabling routing.
+existing replica with an older base backup, keep tenant traffic for this
+table on the primary until the replica has been bootstrapped again from a
+backup containing its tenant policy. Replay alone does not install this
+table's policy. Verify reads with tenant-scoped credentials before
+enabling replica routing.
 
 ### HTTP access logs
 
