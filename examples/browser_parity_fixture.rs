@@ -1,7 +1,6 @@
 //! Create native data whose ingestion API is outside the embedded SQL/RPC driver.
 #[path = "../tests/support/prometheus.rs"]
-#[allow(dead_code)]
-mod prometheus;
+pub mod prometheus;
 
 use reddb::catalog::CollectionModel;
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
