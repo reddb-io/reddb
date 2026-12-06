@@ -208,7 +208,13 @@ test('installed package matches the native embedded SDK across collection models
   execFileSync('cargo', ['+' + toolchain, 'build', '--locked', '-p', 'reddb-io', '--bin', 'red', '--example', 'browser_parity_fixture'], { cwd: root, stdio: 'inherit' })
   const target = JSON.parse(execFileSync('cargo', ['+' + toolchain, 'metadata', '--no-deps', '--format-version', '1'], { cwd: root, encoding: 'utf8' })).target_directory
   const suffix = process.platform === 'win32' ? '.exe' : ''
-  const binary = resolve(target, 'debug/red' + suffix)
+  let binary = resolve(target, 'debug/red' + suffix)
+  if (process.platform === 'win32') {
+    // A running Windows executable cannot be replaced by another Cargo build.
+    const copy = resolve(temporary, 'red.exe')
+    await copyFile(binary, copy)
+    binary = copy
+  }
   const fixture = resolve(distribution, 'parity.rdb')
   execFileSync(resolve(target, 'debug/examples/browser_parity_fixture' + suffix), [fixture])
   const native = resolve(temporary, 'native-parity.rdb')
