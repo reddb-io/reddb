@@ -82,14 +82,17 @@ Queries using tenant-scoped credentials also stay within the organization
 when the caller omits `WHERE`. The timestamp and payload columns belong to
 this example. Other applications choose their own columns.
 
-For a replica that will serve these queries, bootstrap it from a primary
-base backup taken **after** installing the schema. The backup carries the
-tenant policy marker. Logical replay carries subsequent log rows. For an
-existing replica with an older base backup, keep tenant traffic for this
-table on the primary until the replica has been bootstrapped again from a
-backup containing its tenant policy. Replay alone does not install this
-table's policy. Verify reads with tenant-scoped credentials before
-enabling replica routing.
+Current primaries replicate `CREATE TABLE ... TENANT BY` before subsequent
+log rows. A running replica installs the table and its tenant policy during
+replay, and a base backup taken after creation includes both. Upgrade
+replicas before creating shared tables on an upgraded primary. Older
+replicas stop replay when they encounter the new catalog record.
+
+For a table created on a primary that did not replicate this DDL, serve
+tenant traffic for the table on the primary until each replica restores a
+backup containing the policy. Verify reads with tenant-scoped credentials
+before enabling replica routing. This covers table creation. Changes to
+tenancy on existing tables still require a base backup with the new policy.
 
 ### HTTP access logs
 

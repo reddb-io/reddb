@@ -208,7 +208,7 @@ impl RedDBRuntime {
         self.ensure_tenant_index(table, column);
     }
 
-    pub(super) fn install_tenant_policy(&self, table: &str, column: &str) {
+    pub(crate) fn install_tenant_policy(&self, table: &str, column: &str) {
         use reddb_rql::ast::{CompareOp, CreatePolicyQuery, Expr, FieldRef, Filter, Span};
         self.inner
             .tenant_tables

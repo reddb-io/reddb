@@ -115,7 +115,8 @@ pub fn change_record_from_entity(
         ChangeOperation::Delete
         | ChangeOperation::Refresh
         | ChangeOperation::Transaction
-        | ChangeOperation::CreateKv => None,
+        | ChangeOperation::CreateKv
+        | ChangeOperation::CreateTenantTable => None,
         ChangeOperation::Insert | ChangeOperation::Update => Some(
             crate::storage::UnifiedStore::serialize_entity(entity, format_version),
         ),

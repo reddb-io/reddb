@@ -13,6 +13,15 @@ const SCHEMA: &str = include_str!("../examples/shared-logs.sql");
 
 #[test]
 fn authenticated_shared_logs_stay_tenant_scoped_after_replica_bootstrap_and_replay() {
+    verify_shared_logs(true);
+}
+
+#[test]
+fn authenticated_shared_logs_stay_tenant_scoped_on_an_existing_replica() {
+    verify_shared_logs(false);
+}
+
+fn verify_shared_logs(schema_in_backup: bool) {
     let dir = tempfile::tempdir().unwrap();
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
@@ -20,12 +29,17 @@ fn authenticated_shared_logs_stay_tenant_scoped_after_replica_bootstrap_and_repl
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
     )
     .unwrap();
-    primary
-        .execute_query(SCHEMA.trim_end().trim_end_matches(';'))
-        .expect("install shared log schema");
+    let install_schema = || {
+        primary
+            .execute_query(SCHEMA.trim_end().trim_end_matches(';'))
+            .expect("install shared log schema");
+    };
+    if schema_in_backup {
+        install_schema();
+    }
 
-    // Carry the catalog through the normal base backup. Every log row is
-    // written later, so replica reads exercise logical replay as well.
+    // All rows are written after the base backup. One fixture also creates
+    // the schema after starting the replica, so only replay provides it.
     let manifest = primary
         .create_primary_replica_basebackup(64 * 1024)
         .unwrap()
@@ -38,6 +52,15 @@ fn authenticated_shared_logs_stay_tenant_scoped_after_replica_bootstrap_and_repl
             &replica_path,
         )
         .expect("restore replica base backup");
+    let replica_options = |path: &std::path::Path| {
+        RedDBOptions::persistent(path)
+            .with_replication(ReplicationConfig::replica("http://127.0.0.1:55055"))
+    };
+    let replica = RedDBRuntime::with_options(replica_options(&replica_path)).expect("open replica");
+    if !schema_in_backup {
+        assert!(replica.db().store().get_collection("shared_logs").is_none());
+        install_schema();
+    }
 
     let auth = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -76,15 +99,6 @@ fn authenticated_shared_logs_stay_tenant_scoped_after_replica_bootstrap_and_repl
     assert_isolated(&primary_http, &acme, &globex);
 
     primary.flush().expect("flush primary");
-    let replica = RedDBRuntime::with_options(
-        RedDBOptions::persistent(&replica_path)
-            .with_replication(ReplicationConfig::replica("http://127.0.0.1:55055")),
-    )
-    .expect("open replica");
-    assert_eq!(
-        replica.tenant_column("shared_logs").as_deref(),
-        Some("organization_id")
-    );
     let applier = LogicalChangeApplier::new(checkpoint_lsn);
     for (_, data) in LogicalWalSpool::open(&primary_path)
         .unwrap()
@@ -97,8 +111,25 @@ fn authenticated_shared_logs_stay_tenant_scoped_after_replica_bootstrap_and_repl
             .unwrap();
     }
     assert!(applier.last_applied_lsn() > checkpoint_lsn);
-    let replica_http = RedDBServer::new(replica).with_auth(auth);
+    assert!(
+        replica
+            .db()
+            .collection_contract("shared_logs")
+            .unwrap()
+            .append_only
+    );
+    let replica_http = RedDBServer::new(replica.clone()).with_auth(Arc::clone(&auth));
     assert_isolated(&replica_http, &acme, &globex);
+    if !schema_in_backup {
+        let restored_path = dir.path().join("restored-replica.rdb");
+        // A separate checkpoint copy lets a fresh runtime read the catalog
+        // without contending with HTTP workers still holding the original file.
+        replica.flush().expect("checkpoint replica");
+        std::fs::copy(&replica_path, &restored_path).expect("copy replica checkpoint");
+        let restored = RedDBRuntime::with_options(replica_options(&restored_path))
+            .expect("open replica checkpoint");
+        assert_isolated(&RedDBServer::new(restored).with_auth(auth), &acme, &globex);
+    }
 }
 
 fn assert_isolated(server: &RedDBServer, acme: &str, globex: &str) {

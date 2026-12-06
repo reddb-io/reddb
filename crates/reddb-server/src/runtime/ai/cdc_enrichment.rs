@@ -342,7 +342,8 @@ fn change_touches_embed_fields(
         ChangeOperation::Delete
         | ChangeOperation::Refresh
         | ChangeOperation::Transaction
-        | ChangeOperation::CreateKv => false,
+        | ChangeOperation::CreateKv
+        | ChangeOperation::CreateTenantTable => false,
     }
 }
 
@@ -366,7 +367,8 @@ fn change_touches_vision_field(
         ChangeOperation::Delete
         | ChangeOperation::Refresh
         | ChangeOperation::Transaction
-        | ChangeOperation::CreateKv => false,
+        | ChangeOperation::CreateKv
+        | ChangeOperation::CreateTenantTable => false,
     }
 }
 
@@ -393,7 +395,8 @@ fn change_touches_moderate_fields(
         ChangeOperation::Delete
         | ChangeOperation::Refresh
         | ChangeOperation::Transaction
-        | ChangeOperation::CreateKv => false,
+        | ChangeOperation::CreateKv
+        | ChangeOperation::CreateTenantTable => false,
     }
 }
 
