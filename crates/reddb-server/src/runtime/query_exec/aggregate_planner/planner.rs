@@ -25,18 +25,21 @@ pub struct AggregateQueryPlanner<'a> {
     groups: HashMap<GroupKey, (Value, GroupAccumulator)>,
     /// Signed integer keys and their counts share a bucket for a lone `COUNT(*)`.
     integer_counts: Option<HashMap<i64, u64>>,
+    partitioned: Option<PartitionedCounts>,
     groups_max: usize,
 }
 
 impl<'a> AggregateQueryPlanner<'a> {
     pub fn new(ast: &'a AggregateQueryAst, groups_max: usize) -> Result<Self, PlanError> {
         validate_ast(ast)?;
+        let count_only =
+            matches!(ast.aggregates.as_slice(), [agg] if agg.op == AggregateOp::CountStar);
         Ok(Self {
             ast,
             groups: HashMap::new(),
-            integer_counts:
-                matches!(ast.aggregates.as_slice(), [agg] if agg.op == AggregateOp::CountStar)
-                    .then(HashMap::new),
+            integer_counts: count_only.then(HashMap::new),
+            partitioned: (count_only && std::env::var_os("REDDB_BENCH_PARTITION_COUNT").is_some())
+                .then(PartitionedCounts::new),
             groups_max,
         })
     }
@@ -49,6 +52,12 @@ impl<'a> AggregateQueryPlanner<'a> {
 
     /// Borrow reusable input slots; only a new group's key and accumulator are retained.
     pub fn push_inputs(&mut self, group_key: Value, inputs: &[Value]) -> Result<(), PlanError> {
+        if let Some(partitioned) = &mut self.partitioned {
+            if let Value::Integer(key) = group_key {
+                return partitioned.push(key, self.groups.len(), self.groups_max);
+            }
+            partitioned.flush();
+        }
         let count_next = self.group_count().saturating_add(1);
         if let (Some(counts), Value::Integer(key)) = (&mut self.integer_counts, &group_key) {
             *admit_group(counts.entry(*key), count_next, self.groups_max)?.or_default() += 1;
@@ -62,12 +71,22 @@ impl<'a> AggregateQueryPlanner<'a> {
     }
 
     fn group_count(&self) -> usize {
-        self.groups.len() + self.integer_counts.as_ref().map_or(0, HashMap::len)
+        self.groups.len()
+            + self.integer_counts.as_ref().map_or(0, HashMap::len)
+            + self.partitioned.as_ref().map_or(0, |p| p.distinct)
     }
 
-    pub fn finish(self) -> AggregateRowStream {
+    pub fn finish(mut self) -> AggregateRowStream {
+        if let Some(p) = &mut self.partitioned {
+            p.flush();
+        }
         let mut emitted = Vec::with_capacity(self.group_count());
-        if let Some(counts) = self.integer_counts {
+        let partitions = self
+            .partitioned
+            .into_iter()
+            .flat_map(|p| p.buckets)
+            .map(|b| b.counts);
+        for counts in self.integer_counts.into_iter().chain(partitions) {
             for (key, count) in counts {
                 super::accumulator::note_materialized();
                 emitted.push(AggregateRow {
@@ -95,6 +114,67 @@ impl<'a> AggregateQueryPlanner<'a> {
             planner.push(row)?;
         }
         Ok(planner.finish())
+    }
+}
+
+#[derive(Default)]
+struct CountBucket {
+    keys: Vec<i64>,
+    counts: HashMap<i64, u64>,
+}
+
+struct PartitionedCounts {
+    buckets: Vec<CountBucket>,
+    pending: usize,
+    distinct: usize,
+}
+
+impl PartitionedCounts {
+    fn new() -> Self {
+        Self {
+            buckets: (0..256).map(|_| CountBucket::default()).collect(),
+            pending: 0,
+            distinct: 0,
+        }
+    }
+
+    fn push(&mut self, key: i64, other_groups: usize, limit: usize) -> Result<(), PlanError> {
+        let partition = ((key as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 56) as usize;
+        let bucket = &mut self.buckets[partition];
+        let available = limit - other_groups - self.distinct;
+        if available == 0 {
+            let count = bucket
+                .counts
+                .get_mut(&key)
+                .ok_or(PlanError::GroupLimitExceeded {
+                    limit,
+                    current: limit.saturating_add(1),
+                })?;
+            *count += 1;
+            return Ok(());
+        }
+        bucket.keys.push(key);
+        self.pending += 1;
+        // Even if every pending key is new, the first inadmissible group
+        // must be rejected on the same input row as the streaming operator.
+        if self.pending == available.min(262_144) {
+            self.flush();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        for bucket in &mut self.buckets {
+            let before = bucket.counts.len();
+            for key in bucket.keys.drain(..) {
+                *bucket.counts.entry(key).or_default() += 1;
+            }
+            self.distinct += bucket.counts.len() - before;
+        }
+        self.pending = 0;
     }
 }
 

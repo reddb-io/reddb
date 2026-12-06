@@ -206,6 +206,10 @@ name = "group_count_sql"
 harness = false
 
 [[bench]]
+name = "partition_count_sql"
+harness = false
+
+[[bench]]
 name = "timeseries_ingest_bench"
 harness = false
 
