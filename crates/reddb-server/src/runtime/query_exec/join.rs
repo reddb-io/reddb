@@ -92,14 +92,18 @@ pub(crate) fn execute_runtime_canonical_join_query(
                 continue;
             };
             let name = source.alias.as_deref().unwrap_or(&source.table);
-            let determines_row = contract.constraints.iter().any(|key| {
-                key.constraint_type == reddb_types::ConstraintType::PrimaryKey
-                    && !key.columns.is_empty()
-                    && key
-                        .columns
-                        .iter()
-                        .all(|column| query.group_by.contains(&FieldRef::column(name, column)))
-            });
+            let determines_row = contract
+                .table_def
+                .iter()
+                .flat_map(|table| &table.constraints)
+                .any(|key| {
+                    key.constraint_type == reddb_types::ConstraintType::PrimaryKey
+                        && !key.columns.is_empty()
+                        && key
+                            .columns
+                            .iter()
+                            .all(|column| query.group_by.contains(&FieldRef::column(name, column)))
+                });
             if determines_row {
                 for projection in &projections {
                     if let Projection::Field(field @ FieldRef::TableColumn { table, column }, _) =
