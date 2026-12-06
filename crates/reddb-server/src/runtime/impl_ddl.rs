@@ -97,40 +97,65 @@ impl RedDBRuntime {
                 .fence_contract_capabilities(reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
         }
-        // Make tenancy durable and visible before publishing the collection.
-        if let Some(column) = &query.tenant_by {
-            store.try_set_config_tree(
-                &format!("tenant_tables.{}.column", query.name),
-                &crate::serde_json::Value::String(column.clone()),
-            )?;
-            self.install_tenant_policy(&query.name, column);
+        let replicated_tenant_column = query
+            .tenant_by
+            .as_ref()
+            .filter(|_| self.inner.db.replication.is_some());
+        let partition = query.partition_by.as_ref().map(|spec| {
+            let kind = match spec.kind {
+                reddb_rql::ast::PartitionKind::Range => "range",
+                reddb_rql::ast::PartitionKind::List => "list",
+                reddb_rql::ast::PartitionKind::Hash => "hash",
+            };
+            (kind, &spec.column)
+        });
+        if replicated_tenant_column.is_none() {
+            // Make tenancy durable and visible before publishing the collection.
+            if let Some(column) = &query.tenant_by {
+                store.try_set_config_tree(
+                    &format!("tenant_tables.{}.column", query.name),
+                    &crate::serde_json::Value::String(column.clone()),
+                )?;
+                self.install_tenant_policy(&query.name, column);
+            }
+            store
+                .create_collection(&query.name)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        // Create the collection.
-        store
-            .create_collection(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
         for subscription in &contract.subscriptions {
             ensure_event_target_queue(self, &subscription.target_queue)?;
         }
-        if let Some(default_ttl_ms) = query.default_ttl_ms {
+        let owner = crate::runtime::impl_core::current_tenant();
+        if let Some(column) = replicated_tenant_column {
+            self.create_replicated_tenant_table(
+                contract,
+                crate::replication::logical::CatalogCreateOptions {
+                    owner,
+                    tenant_column: Some(column.clone()),
+                    partition: partition.map(|(kind, column)| (kind.into(), column.clone())),
+                },
+            )?;
+        } else {
+            if let Some(default_ttl_ms) = query.default_ttl_ms {
+                self.inner
+                    .db
+                    .set_collection_default_ttl_ms(&query.name, default_ttl_ms);
+            }
             self.inner
                 .db
-                .set_collection_default_ttl_ms(&query.name, default_ttl_ms);
+                .save_collection_contract(contract)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if let Some(tenant_id) = owner {
+                store.set_config_tree(
+                    &format!("collection_tenants.{}", query.name),
+                    &crate::serde_json::Value::String(tenant_id),
+                );
+            }
+            self.inner
+                .db
+                .persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        self.inner
-            .db
-            .save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
-        }
-        self.inner
-            .db
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
         drop(publication);
         self.refresh_table_planner_stats(&query.name);
         self.invalidate_result_cache();
@@ -152,19 +177,14 @@ impl RedDBRuntime {
         // clause, stamp the partition config into `red.config` under
         // `partition.{table}.{by,column}`. Children are registered separately
         // via `ALTER TABLE parent ATTACH PARTITION child ...`.
-        if let Some(spec) = &query.partition_by {
-            let kind_str = match spec.kind {
-                reddb_rql::ast::PartitionKind::Range => "range",
-                reddb_rql::ast::PartitionKind::List => "list",
-                reddb_rql::ast::PartitionKind::Hash => "hash",
-            };
+        if let Some((kind, column)) = partition.filter(|_| replicated_tenant_column.is_none()) {
             store.set_config_tree(
                 &format!("partition.{}.by", query.name),
-                &crate::serde_json::Value::String(kind_str.to_string()),
+                &crate::serde_json::Value::String(kind.to_string()),
             );
             store.set_config_tree(
                 &format!("partition.{}.column", query.name),
-                &crate::serde_json::Value::String(spec.column.clone()),
+                &crate::serde_json::Value::String(column.clone()),
             );
         }
 

@@ -17,61 +17,143 @@ use reddb_engine::storage::store_wal::StoreWalAction;
 pub(crate) type ReplicaProgressPublisher<'a> =
     dyn FnMut(DeferredStoreWalActions) -> RedDBResult<()> + 'a;
 
-pub(crate) fn apply_create_kv(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
-    let invalid = || RedDBError::InvalidOperation("invalid replicated CREATE KV contract".into());
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct CatalogCreateOptions {
+    pub owner: Option<String>,
+    pub tenant_column: Option<String>,
+    pub partition: Option<(String, String)>,
+}
+
+fn decode_catalog_create(
+    db: &RedDB,
+    record: &ChangeRecord,
+) -> RedDBResult<(crate::physical::CollectionContract, CatalogCreateOptions)> {
+    use crate::catalog::CollectionModel;
+
+    let invalid = || {
+        RedDBError::InvalidOperation(format!(
+            "invalid replicated {} contract",
+            record.operation.as_wire_str()
+        ))
+    };
     if db.options().read_only
         || record.collection.is_empty()
         || crate::runtime::is_system_schema_name(&record.collection)
     {
         return Err(invalid());
     }
+    let (model, options) = match record.operation {
+        ChangeOperation::CreateKv => {
+            let owner = record
+                .metadata
+                .as_ref()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(invalid)
+                })
+                .transpose()?;
+            (
+                CollectionModel::Kv,
+                CatalogCreateOptions {
+                    owner,
+                    ..Default::default()
+                },
+            )
+        }
+        ChangeOperation::CreateTenantTable => {
+            let metadata = record.metadata.clone().ok_or_else(invalid)?;
+            let options: CatalogCreateOptions =
+                ::serde_json::from_value(metadata).map_err(|_| invalid())?;
+            if options.tenant_column.as_deref().is_none_or(str::is_empty)
+                || options.owner.as_deref().is_some_and(str::is_empty)
+                || options.partition.as_ref().is_some_and(|(kind, column)| {
+                    !matches!(kind.as_str(), "range" | "list" | "hash") || column.is_empty()
+                })
+            {
+                return Err(invalid());
+            }
+            (CollectionModel::Table, options)
+        }
+        _ => return Err(invalid()),
+    };
     let bytes = record.entity_bytes.as_deref().ok_or_else(invalid)?;
     let mut contracts =
         crate::physical::deserialize_collection_contracts(bytes).map_err(|_| invalid())?;
     let contract = contracts.pop().ok_or_else(invalid)?;
     if !contracts.is_empty()
         || contract.name != record.collection
-        || contract.declared_model != crate::catalog::CollectionModel::Kv
+        || contract.declared_model != model
     {
         return Err(invalid());
     }
-    let tenant = record
-        .metadata
-        .as_ref()
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|text| !text.is_empty())
-                .ok_or_else(invalid)
-        })
-        .transpose()?;
+    Ok((contract, options))
+}
+
+pub(crate) fn validate_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
+    let (contract, options) = decode_catalog_create(db, record)?;
+    catalog_already_installed(db, &contract, &options)?;
+    Ok(())
+}
+
+pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
+    let (contract, options) = decode_catalog_create(db, record)?;
     let store = db.store();
     let _publication = store.vault_publication_lock.lock();
     let name = &record.collection;
-    if !kv_catalog_already_installed(db, &contract, tenant)? {
+    let exists = catalog_already_installed(db, &contract, &options)?;
+    let runtime = db
+        .runtime
+        .get()
+        .and_then(crate::runtime::WeakRuntime::upgrade);
+    if let Some(column) = &options.tenant_column {
+        // Replay can resume from a crash after the marker became durable.
+        // Publish the live policy before the collection can receive rows.
+        if !exists {
+            store.try_set_config_tree(
+                &format!("tenant_tables.{name}.column"),
+                &crate::json!(column),
+            )?;
+        }
+        if let Some(runtime) = &runtime {
+            runtime.install_tenant_policy(name, column);
+        }
+    }
+    if !exists {
         // Install ownership and the model before exposing the collection.
         // After a crash, either metadata write may already be durable.
-        if let Some(tenant) = tenant {
+        if let Some(owner) = options.owner {
             store
-                .try_set_config_tree(
-                    &format!("collection_tenants.{name}"),
-                    &crate::serde_json::Value::String(tenant.into()),
-                )
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .try_set_config_tree(&format!("collection_tenants.{name}"), &crate::json!(owner))?;
         }
+        if let Some((kind, column)) = options.partition {
+            store.try_set_config_tree(
+                &format!("partition.{name}"),
+                &crate::json!({"by": kind, "column": column}),
+            )?;
+        }
+        let columns: Vec<_> = contract
+            .declared_columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
         db.save_collection_contract(contract)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         store
             .create_collection(name)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        if !columns.is_empty() {
+            store
+                .get_collection(name)
+                .expect("created collection")
+                .set_column_schema_if_empty(columns);
+        }
     }
     db.persist_metadata()
         .map_err(|error| RedDBError::Internal(error.to_string()))?;
-    if let Some(runtime) = db
-        .runtime
-        .get()
-        .and_then(crate::runtime::WeakRuntime::upgrade)
-    {
+    if let Some(runtime) = runtime {
         runtime.invalidate_result_cache_process_only();
     }
     Ok(())
@@ -79,10 +161,10 @@ pub(crate) fn apply_create_kv(db: &RedDB, record: &ChangeRecord) -> RedDBResult<
 
 /// Under the storage publication fence, distinguish an idempotent delivery
 /// from a conflicting name or owner. Check on the primary before outbox admission.
-pub(crate) fn kv_catalog_already_installed(
+fn catalog_already_installed(
     db: &RedDB,
     contract: &crate::physical::CollectionContract,
-    tenant: Option<&str>,
+    options: &CatalogCreateOptions,
 ) -> RedDBResult<bool> {
     use reddb_engine::catalog::codec::collection_contract_to_json;
     let name = &contract.name;
@@ -90,15 +172,25 @@ pub(crate) fn kv_catalog_already_installed(
     let saved = db.collection_contract(name);
     let owner = db
         .store()
-        .try_get_config(&format!("collection_tenants.{name}"))
-        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        .try_get_config(&format!("collection_tenants.{name}"))?;
+    let mut tenant_conflict = false;
+    if let Some(column) = &options.tenant_column {
+        let marker = db
+            .store()
+            .try_get_config(&format!("tenant_tables.{name}.column"))?
+            .filter(|value| !matches!(value, reddb_types::Value::Null));
+        tenant_conflict = (exists || marker.is_some())
+            && marker != Some(reddb_types::Value::text(column.as_str()));
+    }
     if saved.as_ref().is_some_and(|saved| {
         collection_contract_to_json(saved) != collection_contract_to_json(contract)
     }) || (exists && saved.is_none())
-        || ((exists || owner.is_some()) && owner != tenant.map(reddb_types::Value::text))
+        || ((exists || owner.is_some())
+            && owner != options.owner.as_deref().map(reddb_types::Value::text))
+        || tenant_conflict
     {
         return Err(RedDBError::InvalidOperation(format!(
-            "replicated CREATE KV conflicts with {name}"
+            "replicated collection creation conflicts with {name}"
         )));
     }
     Ok(exists)
@@ -694,9 +786,9 @@ impl LogicalChangeApplier {
         if record.operation == ChangeOperation::Transaction {
             return Self::apply_transaction(db, record, mode, metrics);
         }
-        if record.operation == ChangeOperation::CreateKv {
+        if record.operation.is_catalog_create() {
             return Err(RedDBError::InvalidOperation(
-                "CREATE KV requires a transaction envelope".into(),
+                "replicated catalog creation requires a transaction envelope".into(),
             ));
         }
         Self::apply_member(db, record, metrics, None, None)
@@ -730,7 +822,9 @@ impl LogicalChangeApplier {
                 .map(|recs| recs.iter().map(|r| r.len() as u64).sum())
                 .unwrap_or(0),
             ChangeOperation::Delete => 0,
-            ChangeOperation::CreateKv | ChangeOperation::Transaction => {
+            ChangeOperation::CreateKv
+            | ChangeOperation::CreateTenantTable
+            | ChangeOperation::Transaction => {
                 unreachable!("transaction members are validated")
             }
         };
@@ -1063,7 +1157,9 @@ impl LogicalChangeApplier {
                 // batch and metadata have become durable.
                 replayed_xid = entity.max_transaction_id();
             }
-            ChangeOperation::CreateKv | ChangeOperation::Transaction => {
+            ChangeOperation::CreateKv
+            | ChangeOperation::CreateTenantTable
+            | ChangeOperation::Transaction => {
                 unreachable!("transaction members are validated")
             }
         }
@@ -1101,7 +1197,9 @@ impl LogicalChangeApplier {
                         .filter(|entity| entity.xmax == 0)
                         .collect(),
                     ChangeOperation::Delete => Vec::new(),
-                    ChangeOperation::CreateKv | ChangeOperation::Transaction => {
+                    ChangeOperation::CreateKv
+                    | ChangeOperation::CreateTenantTable
+                    | ChangeOperation::Transaction => {
                         unreachable!("transaction members are validated")
                     }
                 };
@@ -1182,8 +1280,8 @@ impl LogicalChangeApplier {
             .collect::<Result<Vec<_>, _>>()
             .map_err(RedDBError::Internal)?;
         if let [member] = members.as_slice() {
-            if member.operation == ChangeOperation::CreateKv {
-                apply_create_kv(db, member)?;
+            if member.operation.is_catalog_create() {
+                apply_catalog_create(db, member)?;
                 metrics.bytes_applied_total.fetch_add(
                     member
                         .entity_bytes

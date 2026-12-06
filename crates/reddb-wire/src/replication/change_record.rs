@@ -22,6 +22,7 @@ pub enum ChangeOperation {
     /// One committed transaction; payload contains encoded member records.
     Transaction,
     CreateKv,
+    CreateTenantTable,
 }
 
 impl ChangeOperation {
@@ -38,6 +39,7 @@ impl ChangeOperation {
             "refresh" => Some(Self::Refresh),
             "transaction" => Some(Self::Transaction),
             "create_kv" => Some(Self::CreateKv),
+            "create_tenant_table" => Some(Self::CreateTenantTable),
             _ => None,
         }
     }
@@ -50,11 +52,16 @@ impl ChangeOperation {
             Self::Refresh => "refresh",
             Self::Transaction => "transaction",
             Self::CreateKv => "create_kv",
+            Self::CreateTenantTable => "create_tenant_table",
         }
     }
 
     pub fn as_str(&self) -> &'static str {
         self.as_wire_str()
+    }
+
+    pub fn is_catalog_create(self) -> bool {
+        matches!(self, Self::CreateKv | Self::CreateTenantTable)
     }
 }
 

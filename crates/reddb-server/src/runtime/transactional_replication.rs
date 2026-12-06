@@ -27,13 +27,17 @@ impl DurableLogicalRecord {
     fn decode(payload: String) -> Result<Self, String> {
         let bytes = payload.into_bytes();
         let record = ChangeRecord::decode(&bytes)?;
-        let is_kv_create = record.operation == ChangeOperation::Transaction
-            && record.metadata.as_ref().and_then(|value| value.as_str())
-                == Some(ChangeOperation::CreateKv.as_wire_str());
+        let is_catalog_create = record.operation == ChangeOperation::Transaction
+            && record
+                .metadata
+                .as_ref()
+                .and_then(|value| value.as_str())
+                .and_then(ChangeOperation::from_wire_str)
+                .is_some_and(ChangeOperation::is_catalog_create);
         Ok(Self {
             lsn: record.lsn,
             bytes,
-            catalog_transaction: is_kv_create.then_some(record),
+            catalog_transaction: is_catalog_create.then_some(record),
         })
     }
 }
@@ -462,21 +466,40 @@ impl RedDBRuntime {
         contract: crate::physical::CollectionContract,
         tenant: Option<String>,
     ) -> RedDBResult<()> {
-        crate::replication::logical::kv_catalog_already_installed(
-            &self.inner.db,
-            &contract,
-            tenant.as_deref(),
-        )?;
+        self.create_replicated_catalog(ChangeOperation::CreateKv, contract, tenant.map(Into::into))
+    }
+
+    pub(super) fn create_replicated_tenant_table(
+        &self,
+        contract: crate::physical::CollectionContract,
+        options: crate::replication::logical::CatalogCreateOptions,
+    ) -> RedDBResult<()> {
+        let metadata = ::serde_json::to_value(options)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.create_replicated_catalog(ChangeOperation::CreateTenantTable, contract, Some(metadata))
+    }
+
+    fn create_replicated_catalog(
+        &self,
+        operation: ChangeOperation,
+        contract: crate::physical::CollectionContract,
+        metadata: Option<reddb_wire::replication::ChangeRecordJsonValue>,
+    ) -> RedDBResult<()> {
+        let entity_kind = if operation == ChangeOperation::CreateKv {
+            "kv"
+        } else {
+            "table_row"
+        };
         let record = ChangeRecord {
             term: self.current_replication_term(),
             lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
-            operation: ChangeOperation::CreateKv,
+            operation,
             collection: contract.name.clone(),
-            entity_kind: "kv".into(),
+            entity_kind: entity_kind.into(),
             entity_id: 0,
             entity_bytes: Some(crate::physical::serialize_collection_contracts(&[contract])),
-            metadata: tenant.map(Into::into),
+            metadata,
             publication: None,
             old_key: None,
             refresh_records: None,
@@ -485,17 +508,19 @@ impl RedDBRuntime {
         };
         // Use the same admission ceiling as an ordinary transaction member.
         if record.encode().len() > MAX_PENDING_BYTES {
-            return Err(RedDBError::InvalidOperation(
-                "CREATE KV exceeds replication size limit".into(),
-            ));
+            return Err(RedDBError::InvalidOperation(format!(
+                "{} exceeds replication size limit",
+                operation.as_wire_str()
+            )));
         }
+        crate::replication::logical::validate_catalog_create(&self.inner.db, &record)?;
         // DDL takes effect immediately. Persist its intent under the caller's
         // storage fence before changing the catalog or exposing the logical LSN.
         // Older replicas reject the unknown member inside this known envelope.
         // Store the exact envelope that will be published, including on retry.
         let mut envelope = ChangeRecord::for_transaction(0, record.timestamp, vec![record.clone()])
             .with_term(record.term);
-        envelope.metadata = Some(ChangeOperation::CreateKv.as_wire_str().into());
+        envelope.metadata = Some(operation.as_wire_str().into());
         self.persist_logical_outbox(vec![envelope], 0, DeferredStoreWalActions::default())?;
         self.recover_transactional_replication()?;
         if self
@@ -506,7 +531,7 @@ impl RedDBRuntime {
             .is_none()
         {
             // An earlier open transaction can temporarily block publication.
-            crate::replication::logical::apply_create_kv(&self.inner.db, &record)?;
+            crate::replication::logical::apply_catalog_create(&self.inner.db, &record)?;
         }
         Ok(())
     }
