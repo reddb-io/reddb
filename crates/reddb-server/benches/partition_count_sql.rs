@@ -79,6 +79,7 @@ fn load(groups: usize) -> RedDBRuntime {
 }
 
 fn run(rt: &RedDBRuntime, groups: usize, partitioned: bool, memory: bool) -> (f64, isize) {
+    let process_sample = memory && std::env::var_os("REDDB_BENCH_RSS_GROUPS").is_some();
     if partitioned {
         std::env::set_var("REDDB_BENCH_PARTITION_COUNT", "1");
     } else {
@@ -86,12 +87,22 @@ fn run(rt: &RedDBRuntime, groups: usize, partitioned: bool, memory: bool) -> (f6
     }
     LIVE.store(0, Relaxed);
     PEAK.store(0, Relaxed);
+    let wall_start = process_sample.then(std::time::SystemTime::now);
     TRACK.store(memory, Relaxed);
     let start = Instant::now();
     let output = rt.execute_query(SQL).expect("SQL group count");
     let ms = start.elapsed().as_secs_f64() * 1000.;
     TRACK.store(false, Relaxed);
     let peak = PEAK.load(Relaxed);
+    if let Some(start) = wall_start {
+        let end = std::time::SystemTime::now();
+        let nanos = |t: std::time::SystemTime| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        };
+        println!("window,{},{}", nanos(start), nanos(end));
+    }
     assert_eq!(output.result.records.len(), groups);
     let mut seen = vec![false; groups];
     for row in &output.result.records {
@@ -110,6 +121,21 @@ fn run(rt: &RedDBRuntime, groups: usize, partitioned: bool, memory: bool) -> (f6
 }
 
 fn main() {
+    if let Ok(raw) = std::env::var("REDDB_BENCH_RSS_GROUPS") {
+        let groups = raw.parse().expect("group count");
+        let rt = load(groups);
+        println!("ready");
+        std::io::stdin()
+            .read_line(&mut String::new())
+            .expect("sampler");
+        run(
+            &rt,
+            groups,
+            std::env::var_os("REDDB_BENCH_PARTITION_COUNT").is_some(),
+            true,
+        );
+        return;
+    }
     for groups in [64, 1024, 8192, 32_768, 131_072, 262_144, 524_288] {
         let rt = load(groups);
         let hits = rt.result_cache_metrics().0;
