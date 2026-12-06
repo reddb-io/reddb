@@ -23,7 +23,7 @@
 
 use crate::storage::timeseries::{ChunkMeta, HypertableSpec};
 use reddb_engine::storage::metadata_codec::SealedTimeFilter;
-use reddb_rql::ast::{CompareOp, FieldRef, Filter, TableQuery};
+use reddb_rql::ast::{CompareOp, FieldRef, Filter};
 use reddb_types::Value;
 
 use super::partition_pruning::{
@@ -209,10 +209,9 @@ pub fn kept_scan_bounds(kept: &[ChunkMeta]) -> Option<(u64, u64)> {
 /// cannot exclude a row that actually satisfies WHERE.
 pub(crate) fn sealed_time_filter<'a>(
     spec: &'a HypertableSpec,
-    query: &TableQuery,
+    qualifier: &str,
     filter: &Filter,
 ) -> Option<SealedTimeFilter<'a>> {
-    let qualifier = query.alias.as_deref().unwrap_or(&query.table);
     let (low, high) = integer_time_bounds(filter, &spec.time_column, qualifier)?;
     if low <= 0 && high >= i128::from(u64::MAX) {
         return None;
@@ -237,8 +236,8 @@ fn integer_time_bounds(filter: &Filter, column: &str, qualifier: &str) -> Option
         FieldRef::TableColumn {
             table,
             column: field,
-        } if table.is_empty() || table == qualifier => Some(field == column),
-        _ => None,
+        } => field == column && (table.is_empty() || table == qualifier),
+        _ => false,
     };
     // Only exact numeric variants here. The SQL evaluator can coerce other
     // things (including floats), so they cannot establish integer bounds.
@@ -249,8 +248,8 @@ fn integer_time_bounds(filter: &Filter, column: &str, qualifier: &str) -> Option
     };
     match filter {
         Filter::Compare { field, op, value } => {
-            if !is_time_column(field)? {
-                return Some(any);
+            if !is_time_column(field) {
+                return None;
             }
             let value = integer(value)?;
             Some(match op {
@@ -263,8 +262,8 @@ fn integer_time_bounds(filter: &Filter, column: &str, qualifier: &str) -> Option
             })
         }
         Filter::Between { field, low, high } => {
-            if !is_time_column(field)? {
-                return Some(any);
+            if !is_time_column(field) {
+                return None;
             }
             Some((integer(low)?, integer(high)?))
         }

@@ -722,22 +722,16 @@ fn aggregate_rows(
         (scalar_count && indexed.is_none() && reddb_engine::storage::scan_metrics::active())
             .then(reddb_engine::storage::scan_metrics::CountScan::default);
     let hypertable = (manager.has_backing()
-        && !crate::runtime::function_budget::active()
         && !sensitive_query
         && snapshot
             .as_ref()
             .is_none_or(|ctx| ctx.serializable_reader.is_none()))
     .then(|| db.hypertables().get(table_name))
     .flatten();
-    let time_filter =
-        effective_filter
-            .as_ref()
-            .zip(hypertable.as_ref())
-            .and_then(|(filter, spec)| {
-                crate::storage::query::planner::hypertable_pruning::sealed_time_filter(
-                    spec, query, filter,
-                )
-            });
+    let time_filter = effective_filter
+        .as_ref()
+        .zip(hypertable.as_ref())
+        .and_then(|(filter, spec)| super::helpers::sealed_time_filter(spec, query, filter));
     let mut matched_count = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         // ── Lazy record materialisation ──────────────────────────────────

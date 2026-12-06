@@ -14,6 +14,27 @@
 use super::json_writers::timeseries_tags_json_value;
 use super::*;
 
+/// A sealed SQL bound describes the physical row column. A runtime field
+/// that resolves to a system field, positional slot, or path can differ.
+pub(super) fn sealed_time_filter<'a>(
+    spec: &'a crate::storage::timeseries::HypertableSpec,
+    query: &TableQuery,
+    filter: &Filter,
+) -> Option<reddb_engine::storage::metadata_codec::SealedTimeFilter<'a>> {
+    if crate::runtime::function_budget::active() {
+        return None;
+    }
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    let field = FieldRef::column("", &spec.time_column);
+    if !matches!(
+        super::filter_compiled::classify_field(&field, &query.table, alias),
+        super::filter_compiled::EntityFieldKind::RowField(_)
+    ) {
+        return None;
+    }
+    crate::storage::query::planner::hypertable_pruning::sealed_time_filter(spec, alias, filter)
+}
+
 /// Extract the first equality condition from an AND filter for fast pre-filtering.
 /// For `WHERE city = 'NYC' AND age > 30`, returns Some(("city", Value::text("NYC"))).
 /// This lets us do a direct HashMap lookup before the full filter evaluation.

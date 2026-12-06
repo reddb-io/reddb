@@ -146,6 +146,7 @@ fn prometheus_sealed_time_window_keeps_counter_lookback() {
         result
     });
 
+    assert_eq!(matrix_results(&before[1])[0]["values"][0][1], "4");
     rt.compact_timeseries_history("sensors")
         .expect("seal samples");
     let store = rt.db().store();

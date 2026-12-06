@@ -22,6 +22,16 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
         .with_auto_checkpoint(0);
     let predicate = format!("emitted >= {} AND emitted < {}", HOUR_NS + 2, HOUR_NS + 4);
     let select = format!("SELECT seq FROM events WHERE {predicate} ORDER BY seq");
+    let selected = |runtime: &RedDBRuntime| -> Vec<Value> {
+        runtime
+            .execute_query(&select)
+            .expect("query events for dashboard")
+            .result
+            .records
+            .iter()
+            .map(|row| row.get("seq").expect("projected sequence").clone())
+            .collect()
+    };
     let before = {
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
         rt.execute_query(
@@ -38,23 +48,14 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
             values.join(",")
         ))
         .expect("insert events");
-        let before = rt
-            .execute_query(&select)
-            .expect("query before compaction")
-            .result
-            .records;
-        assert_eq!(before.len(), 2);
+        let before = selected(&rt);
+        assert_eq!(before, [Value::Integer(6), Value::Integer(7)]);
         rt.compact_append_only_history("events")
             .expect("seal events");
         before
     };
     let rt = RedDBRuntime::with_options(options).expect("reopen");
-    let after = rt
-        .execute_query(&select)
-        .expect("query after reopen")
-        .result
-        .records;
-    assert_eq!(after, before);
+    assert_eq!(selected(&rt), before);
     for (where_sql, expected) in [
         (&predicate, [2, 8, 4]),
         (&format!("({predicate}) OR seq = 1"), [3, 0, 12]),
@@ -86,13 +87,10 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
         HOUR_NS + 2
     ))
     .expect("late event");
-    let after = rt
-        .execute_query(&select)
-        .expect("query with late event")
-        .result
-        .records;
-    assert_eq!(after.len(), 3);
-    assert_eq!(&after[..2], &before);
+    assert_eq!(
+        selected(&rt),
+        [Value::Integer(6), Value::Integer(7), Value::Integer(13)]
+    );
 }
 
 fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {

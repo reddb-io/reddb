@@ -2096,14 +2096,13 @@ fn execute_runtime_canonical_table_query_inner(
         let mut records: Vec<UnifiedRecord> = Vec::new();
         let hydrate_store = store;
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-        let hypertable = (manager.has_backing() && !crate::runtime::function_budget::active())
+        let hypertable = manager
+            .has_backing()
             .then(|| db.hypertables().get(table_name))
             .flatten();
-        let time_filter = hypertable.as_ref().and_then(|spec| {
-            crate::storage::query::planner::hypertable_pruning::sealed_time_filter(
-                spec, query, filter,
-            )
-        });
+        let time_filter = hypertable
+            .as_ref()
+            .and_then(|spec| super::helpers::sealed_time_filter(spec, query, filter));
         if use_parallel {
             let predicate_error = parking_lot::Mutex::new(None);
             let (matching, scan_stats) =
@@ -2661,13 +2660,11 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-                let hypertable = (manager.has_backing() && !crate::runtime::function_budget::active())
+                let hypertable = manager.has_backing()
                     .then(|| db.hypertables().get(table_name))
                     .flatten();
                 let time_filter = hypertable.as_ref().and_then(|spec| {
-                    crate::storage::query::planner::hypertable_pruning::sealed_time_filter(
-                        spec, context.query, filter,
-                    )
+                    super::helpers::sealed_time_filter(spec, context.query, filter)
                 });
                 crate::runtime::function_budget::try_scan_result(
             |visit| manager.try_scan_for_each_in_time_range(snapshot.as_ref(), usize::MAX, time_filter, visit),

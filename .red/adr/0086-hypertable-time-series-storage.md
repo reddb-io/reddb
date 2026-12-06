@@ -177,7 +177,7 @@ packs with bounds. Existing packs without bounds remain readable.
 
 Disk-backed Prometheus selectors pass their evaluation span, including
 lookback when relevant. SQL uses the bound time predicate for supported
-integer comparisons on registered hypertables. The scanner checks the
+integer comparisons on the registered hypertable's time column. The scanner checks the
 bounds before decoding cold durable rows. It still applies exact query
 predicates and visibility to the overlapping rows and checks the resident
 tail. Page access and the logical WAL protocol are unchanged. Tables without
