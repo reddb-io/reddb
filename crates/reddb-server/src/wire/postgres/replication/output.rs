@@ -370,5 +370,11 @@ pub(in crate::wire::postgres) async fn start<S: AsyncRead + AsyncWrite + Unpin>(
         &mut writer,
         &BackendMessage::CommandComplete("COPY 0".into()),
     )
+    .await?;
+    // libpq ends COPY and consumes its result before it reads the result of START_REPLICATION.
+    write_frame(
+        &mut writer,
+        &BackendMessage::CommandComplete("START_REPLICATION".into()),
+    )
     .await
 }
