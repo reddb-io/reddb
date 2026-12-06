@@ -214,12 +214,18 @@ async fn rows<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct SyncSnapshot {
+    pub(super) read_only: bool,
+    fence: Option<u64>,
+}
+
 pub(super) async fn command<S: AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &RedDBRuntime,
     auth: Option<&PgAuthContext>,
     database: &str,
-    snapshot_fence: &mut Option<u64>,
+    snapshot: &mut SyncSnapshot,
     sql: &str,
 ) -> Result<bool, PgWireError> {
     let body = sql.trim_end().strip_suffix(';').unwrap_or(sql).trim_end();
@@ -263,7 +269,8 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
         });
         match result {
             Ok(lsn) => {
-                *snapshot_fence = Some(lsn);
+                snapshot.read_only = true;
+                snapshot.fence = Some(lsn);
                 write_frame(stream, &BackendMessage::CommandComplete("BEGIN".into())).await?;
             }
             Err(err) => send_error(stream, "55000", &err.to_string()).await?,
@@ -271,7 +278,7 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
         return Ok(true);
     }
     if !first.eq_ignore_ascii_case("CREATE_REPLICATION_SLOT") {
-        *snapshot_fence = None;
+        snapshot.fence = None;
     }
     if subscription_catalog::query(stream, runtime, auth, body, &norm).await? {
         return Ok(true);
@@ -382,7 +389,7 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
                 options.trim_matches(['(', ')']).trim(),
                 "snapshot 'use'" | "use_snapshot"
             ) {
-                let Some(fence) = snapshot_fence.take() else {
+                let Some(fence) = snapshot.fence.take() else {
                     send_error(
                         stream,
                         "25001",
@@ -458,6 +465,23 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
         )
         .await?;
         return Ok(true);
+    }
+    if snapshot.read_only {
+        use reddb_rql::ast::QueryExpr;
+        use reddb_rql::stored_function::FunctionEffect;
+        let allowed = reddb_rql::modes::parse_multi(body).is_ok_and(|query| {
+            matches!(query, QueryExpr::TransactionControl(_))
+                || crate::runtime::validate_statement_effect(&query, FunctionEffect::Read).is_ok()
+        });
+        if !allowed {
+            send_error(
+                stream,
+                "25006",
+                "cannot execute a write in a read-only synchronization transaction",
+            )
+            .await?;
+            return Ok(true);
+        }
     }
     Ok(false)
 }

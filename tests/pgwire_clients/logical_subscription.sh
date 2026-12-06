@@ -69,6 +69,11 @@ pub -c "$table"
 sub -c "$table"
 pub -c 'CREATE TABLE private_items (id integer PRIMARY KEY)'
 sub -c 'CREATE TABLE private_items (id integer PRIMARY KEY)'
+if psql -XqAt -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d "$source_uri?replication=database" \
+  -c 'BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ' -c 'UPDATE private_items SET id=7 WHERE id=6' >"$lab/readonly.log" 2>&1; then
+  echo 'replication snapshot accepted a write' >&2; exit 1
+fi
+grep -q '25006' "$lab/readonly.log" || { cat "$lab/readonly.log" >&2; exit 1; }
 pub -c "INSERT INTO wire_items VALUES ('alpha',1,'snapshot'),('beta',1,'same key in other tenant')"
 pub -c 'CREATE PUBLICATION wire_pub FOR TABLE wire_items'
 # The subscriber's worker reads this temporary passfile on reconnect too.

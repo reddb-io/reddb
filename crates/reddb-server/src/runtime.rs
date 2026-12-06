@@ -1781,6 +1781,7 @@ mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;
 mod function_validation;
+pub(crate) use function_validation::validate_statement as validate_statement_effect;
 mod graph_contract;
 mod hybrid_search;
 mod impl_index_integrity;

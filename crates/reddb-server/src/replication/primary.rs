@@ -1198,6 +1198,11 @@ impl PrimaryReplication {
     }
 
     pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
+        // A snapshot slot can claim an earlier retained position until pruning starts.
+        let _publication = self
+            .metadata_store
+            .as_ref()
+            .map(|store| store.vault_publication_lock.lock());
         self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
         let prune_lsn = self
             .retention_floor_lsn()

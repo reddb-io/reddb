@@ -641,6 +641,10 @@ mod receipt_tests {
         let open = || {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path)
+                    .with_storage_profile(
+                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                    )
+                    .unwrap()
                     .with_replication(crate::replication::ReplicationConfig::primary()),
             )
             .unwrap()
@@ -696,9 +700,21 @@ mod receipt_tests {
                 let member = ChangeRecord::decode(&nested).unwrap();
                 if member.collection == "items" {
                     assert_eq!(member.publication.unwrap().names, ["p"]);
-                    keys.push(member.old_key.unwrap());
+                    if matches!(
+                        member.operation,
+                        ChangeOperation::Update | ChangeOperation::Delete
+                    ) {
+                        keys.push(member.old_key.unwrap());
+                    } else {
+                        assert!(member.old_key.is_none());
+                    }
                 } else if member.collection == "private_items" {
-                    private_changes += 1;
+                    if matches!(
+                        member.operation,
+                        ChangeOperation::Update | ChangeOperation::Delete
+                    ) {
+                        private_changes += 1;
+                    }
                     assert!(member.old_key.is_none());
                     assert!(member.publication.is_none());
                 }

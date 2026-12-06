@@ -64,7 +64,7 @@ pub(super) fn error(message: impl std::fmt::Display) -> RedDBError {
     RedDBError::Query(format!("stored function: {message}"))
 }
 
-pub(super) fn validate_statement(statement: &QueryExpr, effect: FunctionEffect) -> RedDBResult<()> {
+pub(crate) fn validate_statement(statement: &QueryExpr, effect: FunctionEffect) -> RedDBResult<()> {
     let mut pending = vec![(statement, 0usize)];
     while let Some((query, depth)) = pending.pop() {
         if depth > 32 {

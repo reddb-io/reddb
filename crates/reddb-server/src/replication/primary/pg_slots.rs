@@ -19,6 +19,7 @@ struct Slot {
 pub(super) struct PgSlots {
     slots: BTreeMap<String, Slot>,
     active: BTreeSet<String>,
+    needs_sync: bool,
 }
 
 impl PgSlots {
@@ -29,11 +30,23 @@ impl PgSlots {
             .unwrap_or_default();
         Ok(Self {
             slots,
-            active: BTreeSet::new(),
+            ..Self::default()
         })
     }
 
+    fn recover_if_needed(&mut self, store: &UnifiedStore) -> io::Result<()> {
+        if self.needs_sync {
+            store.sync_control_metadata().map_err(io::Error::other)?;
+            self.slots = Self::load(store)?.slots;
+            self.needs_sync = false;
+        }
+        Ok(())
+    }
+
     pub(super) fn floor(&self) -> Option<u64> {
+        if self.needs_sync {
+            return Some(0);
+        }
         self.slots.values().map(|slot| slot.confirmed).min()
     }
 }
@@ -49,9 +62,15 @@ impl PrimaryReplication {
             .ok_or_else(|| io::Error::other("PG slots require a persistent primary"))?;
         let _publication = store.vault_publication_lock.lock();
         let mut state = self.pg_slots.lock();
+        state.recover_if_needed(store)?;
         let mut next = state.slots.clone();
         let result = edit(&mut next, &state.active)?;
-        metadata::write(store, KEY, &::serde_json::to_vec(&next)?)?;
+        let bytes = ::serde_json::to_vec(&next)?;
+        if let Err(error) = metadata::write(store, KEY, &bytes) {
+            // The WAL write may have succeeded before the control metadata sync failed.
+            state.needs_sync = true;
+            return Err(error);
+        }
         state.slots = next;
         Ok(result)
     }
@@ -126,7 +145,13 @@ pub(crate) struct ActivePgSlot<'a> {
 
 impl PrimaryReplication {
     pub(crate) fn open_pg_slot(&self, name: &str, database: &str) -> io::Result<ActivePgSlot<'_>> {
+        let store = self
+            .metadata_store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("PG slots require a persistent primary"))?;
+        let _publication = store.vault_publication_lock.lock();
         let mut state = self.pg_slots.lock();
+        state.recover_if_needed(store)?;
         let confirmed = state
             .slots
             .get(name)

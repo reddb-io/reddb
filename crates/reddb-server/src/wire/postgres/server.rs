@@ -617,7 +617,7 @@ where
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
     let prepared_registry = PreparedRegistry::new();
     let mut discard_until_sync = false;
-    let mut snapshot_fence = None;
+    let mut snapshot = super::replication::SyncSnapshot::default();
 
     // Main query loop.
     loop {
@@ -695,6 +695,20 @@ where
                         .is_some_and(|s| s.eq_ignore_ascii_case("START_REPLICATION"))
                 }) {
                     drop(execution_permit.take());
+                    if transaction_status() != TransactionStatus::Idle {
+                        send_error(
+                            &mut stream,
+                            "25001",
+                            "START_REPLICATION cannot run inside a transaction block",
+                        )
+                        .await?;
+                        write_frame(
+                            &mut stream,
+                            &BackendMessage::ReadyForQuery(transaction_status()),
+                        )
+                        .await?;
+                        continue;
+                    }
                     super::replication::output::start(
                         &mut stream,
                         &runtime,
@@ -717,7 +731,7 @@ where
                     &runtime,
                     auth_context.as_ref(),
                     logical_db,
-                    &mut snapshot_fence,
+                    &mut snapshot,
                     &sql,
                 )
                 .await?;
@@ -1690,7 +1704,7 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
     logical_db: Option<&str>,
-    snapshot_fence: &mut Option<u64>,
+    snapshot: &mut super::replication::SyncSnapshot,
     sql: &str,
 ) -> Result<(), PgWireError> {
     let body = sql.trim_end().trim_end_matches(';').trim_end();
@@ -1751,7 +1765,7 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
             runtime,
             auth_context,
             logical_db,
-            snapshot_fence,
+            snapshot,
             statement,
         )
         .await?;
@@ -1778,7 +1792,7 @@ async fn handle_simple_statement<S>(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
     logical_db: Option<&str>,
-    snapshot_fence: &mut Option<u64>,
+    snapshot: &mut super::replication::SyncSnapshot,
     sql: &str,
 ) -> Result<(), PgWireError>
 where
@@ -1820,9 +1834,10 @@ where
         return Ok(());
     }
     if let Some(db) = logical_db {
-        if super::replication::command(stream, runtime, auth_context, db, snapshot_fence, sql)
-            .await?
-        {
+        if transaction_status() == TransactionStatus::Idle {
+            *snapshot = Default::default();
+        }
+        if super::replication::command(stream, runtime, auth_context, db, snapshot, sql).await? {
             return Ok(());
         }
     }
