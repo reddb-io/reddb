@@ -191,6 +191,30 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
         "the first seal keeps its original pages"
     );
     assert_eq!(query(&reopened), with_tail);
+
+    let store = reopened.db().store();
+    let manager = store.get_collection("sensors").expect("sensor collection");
+    let mut deleted = None;
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            if let reddb::storage::EntityData::TimeSeries(point) = &entity.data {
+                if point.timestamp_ns == (start_ms as u64) * 1_000_000
+                    && point.tags.get("room").is_some_and(|room| room == "lab")
+                {
+                    deleted = Some(entity.id);
+                    return false;
+                }
+            }
+            true
+        })
+        .expect("find the sealed sample in the row store");
+    store
+        .delete("sensors", deleted.expect("original sample"))
+        .expect("remove a covered row");
+    assert_eq!(
+        query(&reopened),
+        serde_json::json!([[1704067201, "21.5"], [1704067203, "23"]])
+    );
 }
 
 #[test]
