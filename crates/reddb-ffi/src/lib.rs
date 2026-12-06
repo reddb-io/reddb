@@ -144,8 +144,7 @@ fn open_session(path: Option<&str>) -> Result<SessionState, String> {
             // and syncs it inline without spawning a group-commit thread.
             #[cfg(target_os = "wasi")]
             let options = options.with_durability_mode(reddb_server::api::DurabilityMode::Strict);
-            RedDBRuntime::with_options(options)
-                .map_err(|error| format!("open {path}: {error}"))?
+            RedDBRuntime::with_options(options).map_err(|error| format!("open {path}: {error}"))?
         }
         None => RedDBRuntime::memory_only().map_err(|error| error.to_string())?,
     };
