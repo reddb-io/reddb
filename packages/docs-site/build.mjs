@@ -14,6 +14,10 @@ const layout = await readFile(resolve(docs, 'layout.html'), 'utf8')
 const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
 const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
+  { path: 'reference', file: 'reference', title: 'Reference', summary: 'Look up RedDB contracts, types and algorithms.' },
+  { path: 'reference/directed-path-edges', file: 'directed-path-edges', title: 'Directed path queries', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
+  { path: 'lab', file: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
+  { path: 'lab/route-selection', file: 'route-selection', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
   { path: 'getting-started', file: 'getting-started', title: 'Run your first query', summary: 'Run SQL in your browser and with the RedDB CLI.' },
   { path: 'getting-started/postgresql', file: 'postgresql', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
   { path: 'types', file: 'types', title: 'Data types', summary: 'Explore the RedDB type system and run typed queries.' },
@@ -58,7 +62,8 @@ for (const page of pages) {
   const href = path => root + (path ? path + '/' : '')
   const link = item => `<a href="${href(item.path)}"${item.path === page.path ? ' aria-current="page"' : ''}>${escape(item.file === 'home' ? 'Overview' : item.title)}</a>`
   const list = family => pages.filter(item => item.family === family).map(link).join('')
-  let nav = '<div class="nav-group"><h3>Documentation</h3>' + pages.filter(item => item.file).map(link).join('') + '</div>'
+  const primary = pages.filter(item => item.file && !item.path.startsWith('reference/') && !item.path.startsWith('lab/'))
+  let nav = '<div class="nav-group"><h3>Documentation</h3>' + primary.map(link).join('') + '</div>'
     + Object.keys(families).filter(f => sectionPath === (f === 'types' ? 'types' : 'algorithms')).map(f =>
       '<div class="nav-group"><h3>' + ({ types: 'Types', graph: 'Graph', vectors: 'Vectors' })[f] + '</h3>' + list(f) + '</div>').join('')
   let article
@@ -67,6 +72,13 @@ for (const page of pages) {
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
       .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.path === path).icon))
+    if (sectionPath === 'reference' || sectionPath === 'lab') {
+      const headings = [...article.matchAll(/<h2 id="([^"]+)">([^<]+)<\/h2>/g)]
+      const siblings = pages.filter(item => item.path.startsWith(sectionPath + '/'))
+      nav = '<div class="nav-group"><h3>' + section.label + '</h3>' + siblings.map(link).join('') + '</div>' + nav
+      if (headings.length) nav = '<div class="nav-group"><h3>On this page</h3>'
+        + headings.map(([, id, label]) => '<a href="#' + id + '">' + label + '</a>').join('') + '</div>' + nav
+    }
   } else {
     const headings = []
     const slugs = new Set()
@@ -114,7 +126,7 @@ for (const page of pages) {
   await mkdir(dirname(dest), { recursive: true })
   const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
   await writeFile(dest, html)
-  if (sectionPath === 'types' || sectionPath === 'algorithms' || page.file === 'postgresql') searchPages.push({ path: page.path, title: escape(page.title), article })
+  if (sectionPath === 'types' || sectionPath === 'algorithms' || page.file === 'postgresql' || page.file === 'directed-path-edges') searchPages.push({ path: page.path, title: escape(page.title), article })
 }
 
 await writeSearchIndex(searchPages, output)

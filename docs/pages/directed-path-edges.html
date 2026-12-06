@@ -1,0 +1,27 @@
+<h1>Directed path queries</h1>
+<p class="lead"><code>directed_path_edges</code> returns one row per edge on one directed path from a set of source labels to a set of target labels. BFS minimizes the edge count. Dijkstra minimizes the sum of native edge weights.</p>
+<p>This contract applies to the browser lab’s pinned <code>@reddb-io/browser@0.9.1-directed-path.1</code> build.</p>
+<h2 id="signature">Signature and arguments</h2>
+<pre><code>SELECT * FROM directed_path_edges(
+  graph, algorithm, sources_json, targets_json [, allowed_json]
+) ORDER BY step</code></pre>
+<p><code>graph</code> names a graph collection. Pass <code>'bfs'</code> or <code>'dijkstra'</code> as the algorithm. Each remaining argument is a SQL string containing a JSON array of node labels. The optional fifth array restricts the entire path, including its endpoints, to the listed labels. Repeated input labels count once.</p>
+<pre><code>SELECT * FROM directed_path_edges(
+  flight_network, 'dijkstra', '["LIS"]', '["CIA","FCO"]'
+) ORDER BY step</code></pre>
+<p><a href="../../lab/route-selection/?algorithm=dijkstra&amp;source=LIS&amp;targets=CIA,FCO&amp;direct=16000#experiment">Run this query in the lab</a></p>
+<h2 id="edge-rows">Returned edge rows</h2>
+<div class="table-scroll"><table><thead><tr><th>Column</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>step</code></td><td>One-based traversal position. Adjacent rows join at the previous row’s destination.</td></tr>
+<tr><td><code>edge_rid</code></td><td>Unsigned record ID of the selected edge. Use it to distinguish parallel edges with the same endpoints. The browser driver tags unsigned integers outside JavaScript’s exact integer range.</td></tr>
+<tr><td><code>from_label</code>, <code>to_label</code></td><td>Labels of the traversed source and destination nodes, in edge direction.</td></tr>
+<tr><td><code>weight</code></td><td>Numeric native weight of that single edge. Sum the rows of a complete path for its total weight.</td></tr>
+</tbody></table></div>
+<h2 id="weight">Weight and path selection</h2>
+<p>A directed edge can be traversed from its source to its destination. A reverse trip needs its own directed path. BFS assigns one unit of search cost per edge and still returns the stored weight. Dijkstra uses the stored weight as cost. The engine rejects non-finite weights on eligible edges and rejects negative weights for Dijkstra. Zero is valid.</p>
+<p>With multiple endpoints the search selects one path with minimum cost across the eligible pairs. An application that needs a specific destination must pass only that destination. Equal-cost paths can have different edge IDs. The API has no tie-break argument.</p>
+<h2 id="empty-result">No path and zero-hop results</h2>
+<p>An unreachable target returns the five result columns and zero rows. A source that also qualifies as a target can yield a zero-hop path, which likewise has no edges to return. An empty label set or a source set with no matching eligible nodes also produces zero rows. Use your endpoint inputs and graph membership to distinguish these cases.</p>
+<h2 id="execution">Execution and SQL clauses</h2>
+<p>The native runtime reads eligible nodes and edges from the named graph, builds outgoing adjacency, and searches from the matching sources. It records the predecessor edge when a cheaper path reaches a node and follows those edges back to reconstruct the selected path.</p>
+<p>This build accepts <code>SELECT *</code> with optional ascending <code>ORDER BY step</code>, <code>LIMIT</code> and <code>OFFSET</code>. Slicing is applied after route selection and preserves the original step numbers. A partial result is insufficient to calculate the full route cost. A projection such as <code>SELECT weight</code> or a <code>WHERE</code> clause on the function result raises a query error.</p>

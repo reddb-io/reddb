@@ -13,6 +13,7 @@
   import * as engine from './docs-engine'
   import type { ExplorerCollection } from './docs-collections'
   import { isFlightMode, flightQuery, flightLegs, flightDetailsQuery, flightResult } from './docs-flights'
+  import { bindRouteLab, openRouteLab } from './route-lab'
 
   import type { TimeInterval } from '../vendor/docs-ds/kits/data/dist/src/intervals'
   import type { RequestPhase } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
@@ -31,7 +32,7 @@
     if (!open) toolsEdge.querySelector<HTMLButtonElement>('[data-navigation-item="console"]')?.focus()
   }
 
-  type Entry = DeveloperRequest & { sql: string; mode: string; start: string; end: string; preset?: boolean; startedAt?: number }
+  type Entry = DeveloperRequest & { sql: string; mode: string; start: string; end: string; preset?: boolean; startedAt?: number; directCents?: number }
   const historyKey = 'reddb-docs-query-history-v1'
   function readHistory(): Entry[] {
     try {
@@ -43,6 +44,7 @@
   let consoleOpen = $state(false), drawerOpen = $state(false), busy = $state(false)
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let preset = $state(false)
+  let directCents = $state(16000)
   let title = $state('Query result'), error = $state(''), status = $state('')
   let result = $state.raw<Result>(), edges = $state.raw<Rows>(), collections = $state.raw<ExplorerCollection[]>()
   let setup = $state<{ note: string; resume: () => Promise<void> }>()
@@ -118,11 +120,17 @@
         sql = statement = flightQuery(algorithm, origins, destinations, preset)
         finishPhase()
       }
+      phase = algorithm === 'route-lab' ? 'Prepare private graph' : 'Wasm query'
+      const sandbox = algorithm === 'route-lab' ? await openRouteLab(directCents) : undefined
+      if (sandbox) finishPhase()
       phase = flight ? (algorithm === 'flight-fare' ? 'Dijkstra · lowest fare' : 'BFS · fewest connections') : 'Wasm query'
       statements.push(statement)
-      const data = await engine.query(statement, report)
+      let data: Rows
+      try {
+        data = sandbox ? await sandbox.query(statement) : await engine.query(statement, report)
+        finishPhase()
+      } finally { await sandbox?.close() }
       if (/^(CREATE|DROP|ALTER)\b/i.test(statement.trim())) collections = undefined
-      finishPhase()
       const mutation = /^(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b/i.test(statement.trim()) && data.columns[0] === 'affectedRows'
       summary = mutation ? String(data.rows[0]?.[0] ?? 0) + ' rows affected' : data.rows.length + ' rows returned'
       if (flight) {
@@ -137,6 +145,13 @@
           finishPhase()
         }
         result = flightResult(legs, details, start, end)
+      } else if (algorithm === 'route-lab') {
+        result = data
+        if (data.rows.length && ['step', 'edge_rid', 'from_label', 'to_label', 'weight'].every((key, i) => data.columns[i] === key)) {
+          const path = [String(data.rows[0][2]), ...data.rows.map(row => String(row[3]))]
+          result = { ...data, path }
+          edges = { columns: ['step', 'edge_rid', 'origin', 'destination', 'weight'], rows: data.rows }
+        }
       } else if (algorithm === 'fareHistory') {
         phase = 'Format the quoted fares and SQL averages'
         result = await priceHistory(data)
@@ -175,7 +190,8 @@
     save([...history, {
       id: crypto.randomUUID(), sql: statement, mode: algorithm, start, end, preset: flight && preset, method: statement.trim().split(/\s+/)[0].toUpperCase(),
       target: flight ? start + ' → ' + end + ' · ' + criterion : statement.trim().replace(/^\S+\s*/, ''),
-      source: engine.databaseName() || 'Wasm', timeLabel: time.toLocaleTimeString(),
+      source: algorithm === 'route-lab' ? 'Route lab (memory)' : engine.databaseName() || 'Wasm', timeLabel: time.toLocaleTimeString(),
+      directCents: algorithm === 'route-lab' ? directCents : undefined,
       startedAt: performance.timeOrigin + began, durationMs: performance.now() - began, phases,
       status: error ? 'Error' : 'OK', requestBody: statements.join(';\n\n'),
       responseBody: flight && result ? summary + '\n' + result.summary : summary,
@@ -246,6 +262,7 @@
       const entry = history.find(item => item.id === request.id)
       if (!entry) return
       sql = entry.sql; mode = entry.mode; source = entry.start; target = entry.end; preset = Boolean(entry.preset)
+      if (mode === 'route-lab') directCents = entry.directCents ?? 16000
       if (isFlightMode(mode) && !sql.includes('directed_path_edges(')) mode = ''
     }
     if (!editor?.isConnected) panelVersion++
@@ -271,6 +288,12 @@
     void execute(button.hasAttribute('data-native-load'))
   }
   onMount(() => {
+    const lab = document.querySelector<HTMLFormElement>('[data-route-lab]')
+    const unbindLab = lab && bindRouteLab(lab, (statement, direct) => {
+      if (busy) return
+      setup = undefined; mode = 'route-lab'; directCents = direct; sql = statement; title = 'Directed path edges'
+      void execute()
+    })
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
     const open = () => { drawerOpen = true; if (!collections && !busy && !setup) void browse() }
     const fareLab = Boolean(document.querySelector('[data-fare-request]'))
@@ -289,12 +312,13 @@
     trigger.disabled = false
     document.addEventListener('click', examples)
     return () => {
+      unbindLab?.()
       trigger.removeEventListener('click', open); document.removeEventListener('click', examples)
       if (fareLab) navigator.serviceWorker?.removeEventListener('message', serveFareRequests)
     }
   })
   $effect(() => { document.querySelector('[data-explore]')?.setAttribute('aria-expanded', String(drawerOpen)) })
-  $effect(() => { for (const button of document.querySelectorAll<HTMLButtonElement>('[data-run], [data-fare-request], [data-native-load]')) button.disabled = busy })
+  $effect(() => { for (const button of document.querySelectorAll<HTMLButtonElement>('[data-run], [data-fare-request], [data-native-load], [data-route-lab] button')) button.disabled = busy })
 </script>
 
 {#snippet outcomeFilter()}
@@ -322,7 +346,8 @@
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); title = 'Query result'; void execute() }
             }}></textarea>
             <div class="tools-row"><Button size="sm" disabled={busy || !sql.trim()} onclick={() => { title = 'Query result'; void execute() }}>Run query</Button>
-            {#if mode}<span>{mode}</span><Button size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}</div>
+              {#if mode === 'route-lab'}<span>Private graph · direct fare {directCents} cents</span>
+              {:else if mode}<span>{mode}</span><Button size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}</div>
           </div>
         {/if}
         {#if storageNote}<p role="status">{storageNote}</p>{/if}

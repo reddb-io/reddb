@@ -6,6 +6,8 @@ export const sections = [
   { path: 'getting-started', label: 'Guide', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
   { path: 'types', label: 'Types', icon: 'm12 2 9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5' },
   { path: 'algorithms', label: 'Algorithms', icon: 'M6 6l5 10m2 0 5-10M8 5h8 M7 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M21 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M14 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0' },
+  { path: 'reference', label: 'Reference', icon: 'M3 4h7l2 2 2-2h7v15h-7l-2 2-2-2H3z M12 6v14' },
+  { path: 'lab', label: 'Lab', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
 ]
 
 // Only the reader-facing reference families below are published from the archive.
