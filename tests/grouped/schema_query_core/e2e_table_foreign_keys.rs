@@ -13,7 +13,6 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
                 .expect("paged profile");
         }
         let floor = |rt: &RedDBRuntime| {
-            rt.checkpoint().expect("checkpoint the database");
             let db = rt.db();
             let store = db.store();
             if let Some(pager) = store.pager() {
@@ -24,7 +23,9 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
                     & FILE_CAPABILITY_FOREIGN_KEYS
                     != 0
             } else {
-                let bytes = std::fs::read(&path).expect("read the binary snapshot");
+                let (_, snapshot) = reddb::storage::EmbeddedRdbArtifact::open_with_snapshot(&path)
+                    .expect("open embedded container");
+                let bytes = snapshot.expect("checkpointed embedded snapshot");
                 reddb_file::decode_native_store_header(&bytes).expect("snapshot version")
                     == reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION
             }
@@ -35,6 +36,7 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
                 .expect("parent");
             rt.execute_query("CREATE TABLE invalid (x INT, FOREIGN KEY(x) REFERENCES parent(b))")
                 .expect_err("parent key must be unique");
+            rt.checkpoint().expect("initial snapshot");
             assert!(
                 !floor(&rt),
                 "ordinary and rejected DDL must leave existing readers compatible"
@@ -44,7 +46,11 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
                 .expect("parent data");
             rt.execute_query("INSERT INTO child (x,y) VALUES ('key',2),('optional',NULL)")
                 .expect("MATCH SIMPLE");
-            assert!(floor(&rt));
+            assert!(
+                floor(&rt),
+                "reader floor must already be durable before checkpoint"
+            );
+            rt.checkpoint().expect("checkpoint rows");
         }
         let rt = RedDBRuntime::with_options(options).expect("reopen with compatible reader");
         assert!(floor(&rt));

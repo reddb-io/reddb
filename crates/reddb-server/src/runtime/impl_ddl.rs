@@ -93,9 +93,9 @@ impl RedDBRuntime {
         crate::application::collection_contract_enforcer::validate_contract_expressions(&contract)?;
         validate_event_subscriptions(self, &query.name, &contract.subscriptions)?;
         if !query.foreign_keys.is_empty() {
-            store.fence_required_capabilities(
-                reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS,
-            )?;
+            self.db()
+                .fence_contract_capabilities(reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
         }
         // Make tenancy durable and visible before publishing the collection.
         if let Some(column) = &query.tenant_by {

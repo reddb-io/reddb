@@ -661,22 +661,16 @@ impl UnifiedStore {
                 .fence_required_capabilities(capabilities)
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         }
-        if capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS != 0
-            && !self
-                .resident
-                .foreign_keys_required
-                .swap(true, Ordering::AcqRel)
-            && self.pager.is_none()
-            && self.db_path().is_some()
-        {
-            if let Err(error) = self.persist() {
-                self.resident
-                    .foreign_keys_required
-                    .store(false, Ordering::Release);
-                return Err(error);
-            }
+        if capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS != 0 {
+            self.set_foreign_key_snapshot_floor(true);
         }
         Ok(())
+    }
+
+    pub(crate) fn set_foreign_key_snapshot_floor(&self, value: bool) -> bool {
+        self.resident
+            .foreign_keys_required
+            .swap(value, Ordering::AcqRel)
     }
 
     /// Compare and encode one borrowed row at a time. Begin a new tree only at
