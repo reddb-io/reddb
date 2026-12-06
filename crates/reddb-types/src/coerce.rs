@@ -451,6 +451,32 @@ fn parse_boolean(input: &str) -> Result<Value, String> {
     }
 }
 
+/// PostgreSQL-style text for the SQL timestamp types. Native Display keeps
+/// its ISO representation for other transports and stored values.
+pub fn sql_timestamp_text(value: &Value) -> Option<String> {
+    let (seconds, millis) = match value {
+        Value::Timestamp(seconds) => (*seconds, 0),
+        Value::TimestampMs(ms) => (ms.div_euclid(1000), ms.rem_euclid(1000)),
+        _ => return None,
+    };
+    let (year, month, day) = crate::types::unix_seconds_to_civil_date(seconds);
+    let (year, era) = if year <= 0 {
+        (1 - year, " BC")
+    } else {
+        (year, "")
+    };
+    let daytime = seconds.rem_euclid(86_400);
+    let (h, m, s) = (daytime / 3600, daytime / 60 % 60, daytime % 60);
+    let mut text = format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}");
+    if millis != 0 {
+        let fractional = format!(".{millis:03}");
+        text.push_str(fractional.trim_end_matches('0'));
+    }
+    text.push_str("+00");
+    text.push_str(era);
+    Some(text)
+}
+
 fn parse_timestamp_ms(input: &str) -> Result<Value, String> {
     // Try epoch ms first, then ISO datetime
     if let Ok(ms) = input.parse::<i64>() {

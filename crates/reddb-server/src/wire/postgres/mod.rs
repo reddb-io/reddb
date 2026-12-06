@@ -40,6 +40,7 @@ mod replication;
 mod returning;
 mod scram;
 mod session;
+mod sql_session;
 
 pub(crate) use catalog_views::pg_type_oid;
 pub use protocol::{BackendMessage, FrontendMessage, PgWireError};
