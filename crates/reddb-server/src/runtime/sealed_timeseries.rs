@@ -16,6 +16,9 @@ use crate::storage::{EntityData, SegmentManager, TimeSeriesData};
 use crate::{RedDBError, RedDBResult};
 
 const SEAL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+// Use one fragment width for both encrypted and unencrypted databases.
+const ARCHIVE_PAGE_BYTES: usize =
+    CONTENT_SIZE - crate::storage::encryption::page_encryptor::OVERHEAD;
 
 fn archive_key(collection: &str) -> String {
     format!("timeseries.sealed.{collection}")
@@ -145,7 +148,7 @@ impl RedDBRuntime {
             .load_sealed_archive(collection)
             .map(|(location, _)| location);
         let mut pages = Vec::new();
-        for bytes in document.as_bytes().chunks(CONTENT_SIZE) {
+        for bytes in document.as_bytes().chunks(ARCHIVE_PAGE_BYTES) {
             let page = self
                 .inner
                 .db
@@ -208,7 +211,7 @@ impl RedDBRuntime {
     ) -> Option<SealedSeriesArchive> {
         if location.size == 0
             || location.size > MAX_SEALED_ARCHIVE_BYTES
-            || location.pages.len() != location.size.div_ceil(CONTENT_SIZE)
+            || location.pages.len() != location.size.div_ceil(ARCHIVE_PAGE_BYTES)
         {
             return None;
         }
@@ -218,7 +221,7 @@ impl RedDBRuntime {
             if page == 0 || !seen.insert(page) {
                 return None;
             }
-            let length = (location.size - bytes.len()).min(CONTENT_SIZE) as u32;
+            let length = (location.size - bytes.len()).min(ARCHIVE_PAGE_BYTES) as u32;
             bytes.extend(
                 self.inner
                     .db
