@@ -1478,10 +1478,16 @@ fn entity_wire_value<'a>(
             return Cow::Owned(Value::UnsignedInteger(entity.logical_id().raw()))
         }
         WireColumnSource::CreatedAt => {
-            return Cow::Owned(Value::UnsignedInteger(entity.created_at))
+            if let Some(value) = row.get_field("created_at") {
+                return Cow::Borrowed(value);
+            }
+            return Cow::Owned(Value::UnsignedInteger(entity.created_at));
         }
         WireColumnSource::UpdatedAt => {
-            return Cow::Owned(Value::UnsignedInteger(entity.updated_at))
+            if let Some(value) = row.get_field("updated_at") {
+                return Cow::Borrowed(value);
+            }
+            return Cow::Owned(Value::UnsignedInteger(entity.updated_at));
         }
         WireColumnSource::RowIndexTrusted { index, name } => {
             if row.named.is_none()

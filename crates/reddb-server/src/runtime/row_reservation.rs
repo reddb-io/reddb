@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct RowReservations {
-    owners: Mutex<HashMap<(String, EntityId), Owner>>,
+    owners: Mutex<HashMap<(std::sync::Arc<str>, EntityId), Vec<(Owner, bool)>>>,
     changed: Condvar,
 }
 
@@ -18,7 +18,8 @@ enum Owner {
 
 pub(super) struct StatementRows<'a> {
     locks: &'a RowReservations,
-    transient: Vec<(String, EntityId)>,
+    owner: Owner,
+    transient: Vec<(std::sync::Arc<str>, EntityId)>,
 }
 
 impl Drop for StatementRows<'_> {
@@ -26,7 +27,12 @@ impl Drop for StatementRows<'_> {
         if !self.transient.is_empty() {
             let mut owners = self.locks.owners.lock();
             for key in &self.transient {
-                owners.remove(key);
+                if let Some(held) = owners.get_mut(key) {
+                    held.retain(|(owner, _)| owner != &self.owner);
+                    if held.is_empty() {
+                        owners.remove(key);
+                    }
+                }
             }
             self.locks.changed.notify_all();
         }
@@ -36,9 +42,14 @@ impl Drop for StatementRows<'_> {
 impl RowReservations {
     pub(super) fn release(&self, conn: u64, since: u64) {
         let mut owners = self.owners.lock();
-        let before = owners.len();
-        owners.retain(|_,v| !matches!(*v, Owner::Transaction { connection,xid } if connection == conn && xid >= since));
-        if owners.len() != before {
+        let mut released = false;
+        owners.retain(|_,held| {
+            let before = held.len();
+            held.retain(|(owner,_)| !matches!(owner, Owner::Transaction {connection,xid} if *connection == conn && *xid >= since));
+            released |= before != held.len();
+            !held.is_empty()
+        });
+        if released {
             self.changed.notify_all();
         }
     }
@@ -49,6 +60,7 @@ impl RedDBRuntime {
         &self,
         table: &str,
         ids: Vec<EntityId>,
+        locking_read: bool,
         nowait: bool,
     ) -> RedDBResult<StatementRows<'_>> {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,13 +72,14 @@ impl RedDBRuntime {
             },
             None => Owner::Statement(NEXT.fetch_add(1, Ordering::Relaxed)),
         };
-        let keys: Vec<_> = ids.into_iter().map(|id| (table.to_owned(), id)).collect();
+        let table = std::sync::Arc::<str>::from(table);
+        let keys: Vec<_> = ids.into_iter().map(|id| (table.clone(), id)).collect();
         let locks = &self.inner.row_reservations;
         let mut owners = locks.owners.lock();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let busy = keys.iter().filter_map(|key| owners.get(key)).any(|held| {
-                !matches!((owner,*held),(Owner::Transaction { connection:a,.. },Owner::Transaction { connection:b,.. }) if a == b)
+            let busy = keys.iter().filter_map(|key| owners.get(key)).flatten().any(|(other,locked)| {
+                (locking_read || *locked) && !matches!((owner,*other),(Owner::Transaction {connection:a,..},Owner::Transaction {connection:b,..}) if a==b)
             });
             if !busy {
                 break;
@@ -77,10 +90,14 @@ impl RedDBRuntime {
             locks.changed.wait_until(&mut owners, deadline);
         }
         for key in &keys {
-            owners.entry(key.clone()).or_insert(owner);
+            let held = owners.entry(key.clone()).or_default();
+            if !held.contains(&(owner, locking_read)) {
+                held.push((owner, locking_read));
+            }
         }
         Ok(StatementRows {
             locks,
+            owner,
             transient: if matches!(owner, Owner::Statement(_)) {
                 keys
             } else {
@@ -107,20 +124,39 @@ impl RedDBRuntime {
         let QueryExpr::Table(query) = expr else {
             return Err(unsupported());
         };
-        let Some(Filter::Compare {
-            field: FieldRef::TableColumn { column, .. },
-            op: CompareOp::Eq,
-            ..
-        }) = &query.filter
-        else {
-            return Err(unsupported());
-        };
+        fn primary_predicate(filter: &Filter, key: &str) -> bool {
+            use reddb_rql::ast::Expr;
+            match filter {
+                Filter::Compare {
+                    field: FieldRef::TableColumn { column, .. },
+                    op: CompareOp::Eq,
+                    ..
+                } => column == key,
+                Filter::CompareExpr {
+                    lhs:
+                        Expr::Column {
+                            field: FieldRef::TableColumn { column, .. },
+                            ..
+                        },
+                    op: CompareOp::Eq,
+                    rhs: Expr::Literal { .. },
+                } => column == key,
+                Filter::And(a, b) => primary_predicate(a, key) || primary_predicate(b, key),
+                _ => false,
+            }
+        }
         let contract = self
             .db()
             .collection_contract_arc(&query.table)
             .ok_or_else(unsupported)?;
         let def = contract.table_def.as_ref().ok_or_else(unsupported)?;
-        if def.primary_key.as_slice() != [column.as_str()]
+        let [column] = def.primary_key.as_slice() else {
+            return Err(unsupported());
+        };
+        if !query
+            .filter
+            .as_ref()
+            .is_some_and(|filter| primary_predicate(filter, column))
             || query.as_of.is_some()
             || query.distinct
             || !query.group_by.is_empty()
@@ -161,7 +197,7 @@ impl RedDBRuntime {
         };
         let id = lookup()?;
         let _reservation =
-            self.reserve_table_rows(&query.table, id.into_iter().collect(), nowait)?;
+            self.reserve_table_rows(&query.table, id.into_iter().collect(), true, nowait)?;
         let result = self.execute_query_expr(expr.clone())?;
         if lookup()? != id || result.result.records.is_empty() != id.is_none() {
             return Err(RedDBError::Query(

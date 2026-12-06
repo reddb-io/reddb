@@ -2941,6 +2941,7 @@ impl RedDBRuntime {
             &query.table,
             lock_entries.iter().map(|entry| entry.1).collect(),
             false,
+            false,
         )?;
         lock_entries.sort_by(|left, right| left.0.cmp(&right.0));
         lock_entries.dedup_by(|left, right| left.0 == right.0);

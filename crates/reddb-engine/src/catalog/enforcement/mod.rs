@@ -416,6 +416,8 @@ pub fn normalize_row_fields_for_contract_at(
                         "missing required column '{}' for collection '{}'",
                         column.name, collection
                     )));
+                } else if matches!(column.name.as_str(), "created_at" | "updated_at") {
+                    normalized.push((column.name.clone(), Value::Null));
                 }
             }
         }

@@ -50,7 +50,7 @@ impl RedDBRuntime {
                 logical_ids.push(entity.logical_id());
             }
         }
-        let _row_reservations = self.reserve_table_rows(collection, logical_ids, false)?;
+        let _row_reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
         let row_locks =
             super::delete_publication::lock_delete_rows(self, collection, &manager, ids)?;
         // Lock order remains topology, row RMW, then store publication.

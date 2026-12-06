@@ -466,6 +466,13 @@ pub(crate) fn resolve_entity_field<'a>(
             {
                 return Some(Cow::Owned(value));
             }
+            if let Some(value) = entity
+                .data
+                .as_row()
+                .and_then(|row| row.get_field("created_at"))
+            {
+                return Some(Cow::Borrowed(value));
+            }
             return Some(Cow::Owned(Value::UnsignedInteger(entity.created_at)));
         }
         "updated_at" => {
@@ -473,6 +480,13 @@ pub(crate) fn resolve_entity_field<'a>(
                 crate::runtime::retention_sweeper::maintenance_timestamp(entity, "updated_at")
             {
                 return Some(Cow::Owned(value));
+            }
+            if let Some(value) = entity
+                .data
+                .as_row()
+                .and_then(|row| row.get_field("updated_at"))
+            {
+                return Some(Cow::Borrowed(value));
             }
             return Some(Cow::Owned(Value::UnsignedInteger(entity.updated_at)));
         }

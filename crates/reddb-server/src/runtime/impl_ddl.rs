@@ -57,7 +57,11 @@ impl RedDBRuntime {
             validate_ai_policy_modalities(policy)?;
         }
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
-            query.columns.iter().map(|column| column.name.as_str()),
+            query
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .filter(|name| !crate::reserved_fields::is_sql_timestamp_column(name)),
             &format!("table '{}'", query.name),
         )?;
         // Check if the collection already exists.

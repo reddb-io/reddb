@@ -1,0 +1,122 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"net"
+	"net/url"
+	"os"
+	"testing"
+	"time"
+)
+
+func dsn(t *testing.T) string {
+	t.Helper()
+	raw := os.Getenv("REDDB_TEST_DSN")
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "postgres" || !net.ParseIP(u.Hostname()).IsLoopback() {
+		t.Fatal("set REDDB_TEST_DSN to a fresh loopback postgres:// database")
+	}
+	return raw
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCachedInsertAcrossSavepoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cfg, err := pgxpool.ParseConfig(dsn(t))
+	must(t, err)
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	must(t, err)
+	defer pool.Close()
+	_, err = pool.Exec(ctx, "CREATE TABLE pool_savepoints (id INTEGER PRIMARY KEY)")
+	must(t, err)
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx)
+	const insert = "INSERT INTO pool_savepoints(id) VALUES ($1)"
+	_, err = tx.Exec(ctx, insert, int32(21))
+	must(t, err)
+	nested, err := tx.Begin(ctx)
+	must(t, err)
+	_, err = nested.Exec(ctx, insert, int32(22))
+	must(t, err)
+	must(t, nested.Rollback(ctx))
+	must(t, tx.Commit(ctx))
+	rows, err := pool.Query(ctx, "SELECT id FROM pool_savepoints ORDER BY id")
+	must(t, err)
+	defer rows.Close()
+	var id int
+	if !rows.Next() {
+		t.Fatal("missing committed row")
+	}
+	must(t, rows.Scan(&id))
+	if id != 21 || rows.Next() {
+		t.Fatal("unexpected rows after savepoint rollback")
+	}
+	must(t, rows.Err())
+}
+
+type StoreRecord struct {
+	ID   string `gorm:"type:text;primaryKey"`
+	Name string `gorm:"type:text"`
+}
+
+func TestMigrateAndLock(t *testing.T) {
+	db, err := gorm.Open(postgres.Open(dsn(t)), &gorm.Config{})
+	must(t, err)
+	raw, err := db.DB()
+	must(t, err)
+	defer raw.Close()
+	m := db.Migrator()
+	must(t, db.AutoMigrate(&StoreRecord{}))
+	if !m.HasTable(&StoreRecord{}) {
+		t.Fatal("migrated table absent")
+	}
+	cols, err := m.ColumnTypes(&StoreRecord{})
+	must(t, err)
+	if len(cols) != 2 || cols[0].Name() != "id" || cols[1].Name() != "name" {
+		t.Fatalf("unexpected schema: %v", cols)
+	}
+	if pk, ok := cols[0].PrimaryKey(); !ok || !pk {
+		t.Fatal("id is missing primary-key metadata")
+	}
+	must(t, db.Create(&StoreRecord{"peer", "original"}).Error)
+	must(t, db.AutoMigrate(&StoreRecord{}))
+	a := db.Begin()
+	must(t, a.Error)
+	defer a.Rollback()
+	var record StoreRecord
+	must(t, a.Clauses(clause.Locking{Strength: "UPDATE"}).First(&record, "id = ?", "peer").Error)
+	if record.Name != "original" {
+		t.Fatal("second migration changed stored data")
+	}
+	b := db.Begin()
+	must(t, b.Error)
+	defer b.Rollback()
+	err = b.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).First(&StoreRecord{}, "id = ?", "peer").Error
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "55P03" {
+		t.Fatalf("second session: %v", err)
+	}
+	must(t, b.Rollback().Error)
+	must(t, a.Model(&record).Update("name", "committed").Error)
+	must(t, a.Commit().Error)
+	record = StoreRecord{}
+	must(t, db.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).First(&record, "id = ?", "peer").Error)
+	if record.Name != "committed" {
+		t.Fatal("lock owner update lost")
+	}
+}

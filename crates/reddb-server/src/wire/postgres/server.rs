@@ -1095,12 +1095,15 @@ where
                 emit_ask_row_description(stream).await?;
                 portal.row_description_sent = true;
             } else if is_row_returning_query(&portal.sql) {
+                // Describe needs the output schema. Only Execute may take a row lock.
+                let lock = locking_select(&portal.sql);
+                let sql = lock.map_or(portal.sql.as_str(), |(base, _)| base);
                 let result = match execute_pg_query_result(
                     runtime,
                     auth_context,
                     prepared_registry,
                     prepared_id,
-                    &portal.sql,
+                    sql,
                     &portal.params,
                 ) {
                     Ok(result) => result,
@@ -1112,7 +1115,9 @@ where
                 };
                 emit_row_description_for_result(stream, &result).await?;
                 portal.row_description_sent = true;
-                portal.result = Some(result);
+                if lock.is_none() {
+                    portal.result = Some(result);
+                }
                 portal.row_offset = 0;
             } else {
                 write_frame(stream, &BackendMessage::NoData).await?;
@@ -1128,6 +1133,9 @@ fn read_metadata(
     query: MetadataQuery,
     portal: &PgPortal,
 ) -> Result<crate::runtime::OwnedQueryResult, String> {
+    if transaction_status() == TransactionStatus::Failed {
+        return Err(FAILED_TRANSACTION.to_string());
+    }
     execute_with_pg_auth_context(auth, || {
         let result = query.read(runtime, &portal.params)?;
         runtime.own_query_result(crate::runtime::RuntimeQueryResult {
