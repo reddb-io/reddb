@@ -3336,6 +3336,9 @@ impl RedDBRuntime {
         args: &[String],
         named_args: &[(String, f64)],
     ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
+        if name.eq_ignore_ascii_case("directed_path_edges") {
+            return self.directed_path_edges(args, named_args);
+        }
         if name.eq_ignore_ascii_case("red.diff") {
             return self.execute_vcs_diff_tvf(args, named_args);
         }

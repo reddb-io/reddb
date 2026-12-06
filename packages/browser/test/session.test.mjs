@@ -640,3 +640,45 @@ for (const name of selected) test(`${name}: edited fares reopen offline and the 
     if (!server.listening) { server.listen(port, '127.0.0.1'); await once(server, 'listening') }
   }
 })
+
+for (const name of selected) test(`${name}: directed paths preserve native parallel edge identity and graph policy`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const db = await openEmbedded()
+      const query = async sql => (await db.query(sql)).rows
+      try {
+        for (const graph of ['flight_network', 'foreign_network']) {
+          await query('CREATE GRAPH ' + graph)
+          await query(`INSERT INTO ${graph} NODE (label) VALUES ('LIS'),('MAD'),('FCO'),('CIA')`)
+        }
+        const insert = async (graph, legs) => {
+          const ids = new Map(await query(`SELECT label, rid FROM ${graph}`))
+          for (const [from, to, weight, flight] of legs) {
+            await query(`INSERT INTO ${graph} EDGE (label,from_rid,to_rid,weight,flight) VALUES ('flight',${ids.get(from)},${ids.get(to)},${weight},${flight})`)
+          }
+        }
+        await insert('flight_network', [['LIS','FCO',500,1],['LIS','MAD',80,2],['LIS','MAD',25,3],['MAD','FCO',50,4]])
+        await insert('foreign_network', [['LIS','FCO',1,5],['FCO','LIS',1,6]])
+        const ids = new Map((await query("SELECT rid, flight FROM flight_network WHERE label='flight'")).map(([rid, flight]) => [String(rid), flight]))
+        const path = async (algorithm, sources, targets, allowed) => {
+          const args = [sources, targets, ...(allowed ? [allowed] : [])].map(list => "'" + JSON.stringify(list) + "'")
+          const rows = await query(`SELECT * FROM directed_path_edges(flight_network, '${algorithm}', ${args.join(',')}) ORDER BY step`)
+          return rows.map(([step, rid, from, to, weight]) => [step, ids.get(String(rid)), from, to, weight])
+        }
+        const best = () => path('dijkstra', ['LIS','CIA'], ['FCO','CIA-X'])
+        const observations = [await best(), await path('bfs',['LIS'],['FCO']), await path('dijkstra',['FCO'],['LIS']), await path('dijkstra',['LIS'],['FCO'],['LIS','FCO'])]
+        await query("CREATE POLICY visible_nodes ON NODES OF flight_network USING (label != 'MAD')")
+        await query("CREATE POLICY visible_edges ON EDGES OF flight_network USING (true)")
+        await query('ALTER TABLE flight_network ENABLE ROW LEVEL SECURITY')
+        observations.push(await best())
+        return observations
+      } finally { await db.close() }
+    }, prefix)
+    const direct = [[1, 1, 'LIS', 'FCO', 500]]
+    assert.deepEqual(result, [[[1, 3, 'LIS', 'MAD', 25], [2, 4, 'MAD', 'FCO', 50]], direct, [], direct, direct])
+  } finally { await browser.close() }
+})
