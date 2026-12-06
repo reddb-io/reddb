@@ -3107,4 +3107,22 @@ mod tests {
             assert!(exec.contains("42"), "expected row with n=42 in: {exec}");
         });
     }
+
+    #[test]
+    fn prepare_with_explicit_placeholder_keeps_sql_literals() {
+        let rt = make_runtime();
+        with_session(&rt, |call, _| {
+            let prep = call(
+                r#"{"jsonrpc":"2.0","id":1,"method":"prepare","params":{"sql":"SELECT $1 + 1 AS n"}}"#,
+            );
+            let prep = crate::json::from_str::<crate::json::Value>(&prep).unwrap();
+            assert_eq!(prep["result"]["parameter_count"].as_f64(), Some(1.0));
+            let id = prep["result"]["prepared_id"].as_f64().unwrap() as u64;
+            let exec = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"execute_prepared","params":{{"prepared_id":{id},"binds":[41]}}}}"#
+            ));
+            let exec = crate::json::from_str::<crate::json::Value>(&exec).unwrap();
+            assert_eq!(exec["result"]["rows"][0]["n"].as_f64(), Some(42.0));
+        });
+    }
 }
