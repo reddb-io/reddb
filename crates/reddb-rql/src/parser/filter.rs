@@ -205,7 +205,7 @@ impl<'a> Parser<'a> {
 
         // IN
         if self.consume(&Token::In)? {
-            if let Some(field) = lhs_field.clone() {
+            if lhs_field.is_some() {
                 self.expect(Token::LParen)?;
                 if self.check(&Token::Select) {
                     // Bracket the subquery recursion in the depth counter so a
@@ -240,9 +240,27 @@ impl<'a> Parser<'a> {
                         },
                     ));
                 }
-                let values = self.parse_value_list()?;
+                if self.check(&Token::RParen) {
+                    return Err(ParseError::new(
+                        "IN requires at least one value",
+                        self.position(),
+                    ));
+                }
+                let values = self.parse_filter_expr_list()?;
                 self.expect(Token::RParen)?;
-                return Ok(negate_if(negated, Filter::In { field, values }));
+                // Keep bound placeholders as expressions. With only known
+                // literals the lowering retains the indexed membership path.
+                let typed_not = negated && values.iter().any(|value| !matches!(value, Expr::Literal { value, .. } if !matches!(value, Value::Null)));
+                let expr = Expr::InList {
+                    target: Box::new(lhs),
+                    values,
+                    negated: typed_not,
+                    span: Span::synthetic(),
+                };
+                return Ok(negate_if(
+                    negated && !typed_not,
+                    crate::sql_lowering::expr_to_filter(&expr),
+                ));
             }
 
             self.expect(Token::LParen)?;

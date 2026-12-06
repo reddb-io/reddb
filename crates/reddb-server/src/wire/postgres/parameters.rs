@@ -96,6 +96,29 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
         }
         if let Some(predicate) = predicate {
             infer_comparisons(predicate, table, alias, &mut infer);
+            reddb_engine::query::parameters::visit_expr(predicate, &mut |expr| {
+                let Expr::InList { target, values, .. } = expr else {
+                    return;
+                };
+                if let Expr::Column {
+                    field:
+                        FieldRef::TableColumn {
+                            table: qualifier,
+                            column,
+                        },
+                    ..
+                } = target.as_ref()
+                {
+                    if qualifier.is_empty()
+                        || qualifier == table
+                        || Some(qualifier.as_str()) == alias
+                    {
+                        for value in values {
+                            infer(value, column);
+                        }
+                    }
+                }
+            });
         }
     }
     for (slot, hint) in oids.iter_mut().zip(hints) {

@@ -555,3 +555,37 @@ func TestQualifiedJoinResultLabels(t *testing.T) {
 		t.Fatalf("join fields=%v values=%v", fields, values)
 	}
 }
+
+func TestParameterizedMembership(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	_, err = c.Exec(ctx, "CREATE TABLE memberships (id INTEGER PRIMARY KEY, account_id TEXT)")
+	must(t, err)
+	_, err = c.Exec(ctx, "INSERT INTO memberships (id,account_id) VALUES (1,'a'),(2,'a'),(3,'b')")
+	must(t, err)
+	const lookup = "SELECT id FROM memberships WHERE memberships.id IN ($1,$2) ORDER BY id"
+	d, err := c.Prepare(ctx, "members", lookup)
+	must(t, err)
+	if !slices.Equal(d.ParamOIDs, []uint32{23, 23}) {
+		t.Fatalf("IN parameter types %v", d.ParamOIDs)
+	}
+	rows, err := c.Query(ctx, "members", 2, 3)
+	must(t, err)
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+	must(t, err)
+	if !slices.Equal(ids, []int32{2, 3}) {
+		t.Fatalf("membership ids %v", ids)
+	}
+	tag, err := c.Exec(ctx, "DELETE FROM memberships WHERE id NOT IN ($1,$2)", 1, nil)
+	must(t, err)
+	if tag.RowsAffected() != 0 {
+		t.Fatalf("NOT IN with NULL deleted %d", tag.RowsAffected())
+	}
+	tag, err = c.Exec(ctx, "DELETE FROM memberships WHERE account_id=$1 AND id IN ($2)", "a", 2)
+	must(t, err)
+	if tag.RowsAffected() != 1 {
+		t.Fatalf("scoped membership deleted %d", tag.RowsAffected())
+	}
+}
