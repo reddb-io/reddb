@@ -191,6 +191,12 @@ pub fn auto_generate_cert(dir: &Path) -> Result<WireTlsConfig, Box<dyn std::erro
 pub fn build_tls_acceptor(
     config: &WireTlsConfig,
 ) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    Ok(TlsAcceptor::from(Arc::new(build_server_config(config)?)))
+}
+
+pub(crate) fn build_server_config(
+    config: &WireTlsConfig,
+) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     // Ensure the ring crypto provider is installed
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -206,7 +212,7 @@ pub fn build_tls_acceptor(
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
-    Ok(TlsAcceptor::from(Arc::new(server_config)))
+    Ok(server_config)
 }
 
 #[cfg(test)]

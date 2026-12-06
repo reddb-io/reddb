@@ -34,6 +34,7 @@ pub mod protocol;
 pub mod server;
 pub mod types;
 
+mod cancel;
 mod catalog_views;
 mod parameters;
 

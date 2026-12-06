@@ -6,11 +6,12 @@
 //! `RowDescription` + `DataRow` frames via `types::value_to_pg_wire_bytes`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 
+use super::cancel::{Session, Sessions, SESSION};
 use super::catalog_views::translate_pg_catalog_query;
 use super::protocol::{
     read_frame, read_startup, write_frame, write_raw_byte, BackendMessage, ColumnDescriptor,
@@ -111,6 +112,8 @@ impl Default for PgWireConfig {
 /// `#[tokio::test]` harnesses that drive one connection at a time).
 fn run_runtime_blocking<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
+    let running = SESSION.try_with(Session::begin).ok();
+    let _scope = running.as_ref().map(|query| query.token.install());
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
@@ -319,7 +322,11 @@ pub async fn start_pg_wire_listener_on(
     // to each connection so `SSLRequest` can be answered with `'S'` and
     // the rustls handshake performed before the startup flow resumes.
     let tls_acceptor = match config.tls.as_ref() {
-        Some(tls_cfg) => Some(crate::wire::tls::build_tls_acceptor(tls_cfg)?),
+        Some(tls_cfg) => {
+            let mut tls = crate::wire::tls::build_server_config(tls_cfg)?;
+            tls.alpn_protocols.push(b"postgresql".to_vec());
+            Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+        }
         None => None,
     };
     tracing::info!(
@@ -329,6 +336,7 @@ pub async fn start_pg_wire_listener_on(
         "listener online"
     );
     let cfg = Arc::new(config);
+    let sessions = Arc::new(Mutex::new(Sessions::default()));
     let admission = crate::wire::admission::ConnectionAdmission::new("pg-wire");
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -348,10 +356,11 @@ pub async fn start_pg_wire_listener_on(
         let rt = Arc::clone(&runtime);
         let cfg = Arc::clone(&cfg);
         let acceptor = tls_acceptor.clone();
+        let sessions = Arc::clone(&sessions);
         let peer_str = peer.to_string();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_connection(stream, rt, cfg, acceptor).await {
+            if let Err(e) = handle_connection(stream, rt, cfg, acceptor, sessions).await {
                 tracing::warn!(
                     transport = "pg-wire",
                     peer = %peer_str,
@@ -374,15 +383,31 @@ pub async fn start_pg_wire_listener_on(
 /// stream. Without an acceptor — or for `GSSENCRequest`, which we never
 /// support — the request is declined with `'N'` and the client continues
 /// in plaintext on the same socket.
-pub(crate) async fn handle_connection<S>(
-    mut stream: S,
+async fn handle_connection<S>(
+    stream: S,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    use crate::wire::admission::with_handshake_deadline;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    // Peek one byte without reading past the plaintext/TLS boundary.
+    let mut stream = BufReader::with_capacity(1, stream);
+    if with_handshake_deadline(stream.fill_buf()).await??.first() == Some(&0x16) {
+        let acceptor =
+            tls_acceptor.ok_or_else(|| PgWireError::Protocol("TLS is disabled".into()))?;
+        let tls = with_handshake_deadline(acceptor.accept(stream)).await??;
+        if tls.get_ref().1.alpn_protocol() != Some(b"postgresql") {
+            return Err(PgWireError::Protocol(
+                "direct TLS requires postgresql ALPN".into(),
+            ));
+        }
+        return serve_session_after_tls(tls, runtime, config, sessions).await;
+    }
     // Bound the whole pre-session negotiation. `read_startup` and the rustls
     // handshake both block on the peer, and neither had a deadline: a client
     // that connected and sent nothing (or stalled mid-handshake) pinned a
@@ -403,7 +428,7 @@ where
                     let tls_stream =
                         crate::wire::admission::with_handshake_deadline(acceptor.accept(stream))
                             .await??;
-                    return serve_session_after_tls(tls_stream, runtime, config).await;
+                    return serve_session_after_tls(tls_stream, runtime, config, sessions).await;
                 }
                 // 'N' = not supported — client continues in plaintext and
                 // re-sends a normal Startup on the same socket.
@@ -417,12 +442,16 @@ where
                 continue;
             }
             FrontendMessage::Startup(params) => {
-                return run_pg_session(stream, runtime, config, false, params).await;
+                return run_pg_session(stream, runtime, config, false, params, sessions).await;
             }
-            FrontendMessage::Unknown { .. } => {
-                // CancelRequest: no response expected; drop the socket.
+            FrontendMessage::CancelRequest { pid, key } => {
+                sessions
+                    .lock()
+                    .expect("PG session registry")
+                    .cancel(pid, &key);
                 return Ok(());
             }
+            FrontendMessage::UnsupportedVersion(v) => return reject_version(&mut stream, v).await,
             other => {
                 return Err(PgWireError::Protocol(format!(
                     "unexpected startup frame: {other:?}"
@@ -440,20 +469,28 @@ async fn serve_session_after_tls<S>(
     mut stream: tokio_rustls::server::TlsStream<S>,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
+    sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     loop {
-        match read_startup(&mut stream).await? {
+        match crate::wire::admission::with_handshake_deadline(read_startup(&mut stream)).await?? {
             FrontendMessage::SslRequest | FrontendMessage::GssEncRequest => {
                 write_raw_byte(&mut stream, b'N').await?;
                 continue;
             }
             FrontendMessage::Startup(params) => {
-                return run_pg_session(stream, runtime, config, true, params).await;
+                return run_pg_session(stream, runtime, config, true, params, sessions).await;
             }
-            FrontendMessage::Unknown { .. } => return Ok(()),
+            FrontendMessage::CancelRequest { pid, key } => {
+                sessions
+                    .lock()
+                    .expect("PG session registry")
+                    .cancel(pid, &key);
+                return Ok(());
+            }
+            FrontendMessage::UnsupportedVersion(v) => return reject_version(&mut stream, v).await,
             other => {
                 return Err(PgWireError::Protocol(format!(
                     "unexpected startup frame: {other:?}"
@@ -461,6 +498,22 @@ where
             }
         }
     }
+}
+
+async fn reject_version<S: AsyncWrite + Unpin>(stream: &mut S, v: u32) -> Result<(), PgWireError> {
+    write_frame(
+        stream,
+        &BackendMessage::ErrorResponse {
+            severity: "FATAL".into(),
+            code: "0A000".into(),
+            message: format!(
+                "unsupported frontend protocol {}.{}: server supports 3.0 to 3.2",
+                v >> 16,
+                v & 0xffff
+            ),
+        },
+    )
+    .await
 }
 
 /// Authenticate a `Startup` and drive the query loop over `stream`.
@@ -472,10 +525,25 @@ async fn run_pg_session<S>(
     config: Arc<PgWireConfig>,
     over_tls: bool,
     params: super::protocol::StartupParams,
+    sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let version = params.version.min(super::protocol::PG_PROTOCOL_V3_2);
+    let options: Vec<_> = params
+        .params
+        .iter()
+        .filter(|(key, _)| key.starts_with("_pq_."))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if version != params.version || !options.is_empty() {
+        write_frame(
+            &mut stream,
+            &BackendMessage::NegotiateProtocolVersion { version, options },
+        )
+        .await?;
+    }
     let auth_context =
         match authenticate_startup(&mut stream, &runtime, &config, over_tls, &params).await? {
             Some(context) => context,
@@ -484,6 +552,21 @@ where
             None => return Ok(()),
         };
 
+    let session = Session::register(sessions, version)?;
+    send_startup_ready(&mut stream, &config, &params, &session).await?;
+    SESSION
+        .scope(session, run_commands(stream, runtime, auth_context))
+        .await
+}
+
+async fn run_commands<S>(
+    mut stream: S,
+    runtime: Arc<RedDBRuntime>,
+    auth_context: Option<PgAuthContext>,
+) -> Result<(), PgWireError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
     let prepared_registry = PreparedRegistry::new();
@@ -1324,7 +1407,6 @@ where
     let Some(auth_store) = auth_store else {
         // No credentials configured: trust survives for loopback only.
         if is_loopback_bind(&config.bind_addr) {
-            send_startup_ready(stream, config, params).await?;
             return Ok(Some(None));
         }
         send_error(stream, "28P01", "password authentication failed").await?;
@@ -1368,7 +1450,6 @@ where
         }
     };
 
-    send_startup_ready(stream, config, params).await?;
     Ok(Some(Some(PgAuthContext {
         username: session.username,
         role: session.role,
@@ -1381,6 +1462,7 @@ async fn send_startup_ready<S>(
     stream: &mut S,
     config: &PgWireConfig,
     params: &super::protocol::StartupParams,
+    session: &Session,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
@@ -1412,15 +1494,11 @@ where
         .await?;
     }
 
-    // BackendKeyData: (pid, secret_key). CancelRequest is not honoured
-    // yet, but the key is what a future cancel path authenticates on, so
-    // it is random per connection rather than a constant a client could
-    // learn once and reuse against every session.
     write_frame(
         stream,
         &BackendMessage::BackendKeyData {
-            pid: std::process::id(),
-            key: random_cancel_key(),
+            pid: session.pid,
+            key: session.key().to_vec(),
         },
     )
     .await?;
@@ -1991,6 +2069,9 @@ where
 /// common psql / JDBC paths.
 fn classify_sqlstate(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("duration:query_cancelled:request_deadline") {
+        return "57014";
+    }
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
     if detail == "division by zero" {
         "22012" // division_by_zero
@@ -2051,13 +2132,118 @@ mod tests {
     use reddb_rql::modes::QueryMode;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn negotiated_backend_key_cancels_only_the_running_query() {
+        use super::super::protocol::{PG_CANCEL_REQUEST, PG_PROTOCOL_V3_2};
+        use std::time::Duration;
+
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        runtime
+            .execute_query("CREATE TABLE cancel_test (id INT)")
+            .expect("create");
+        runtime
+            .execute_query("INSERT INTO cancel_test (id) VALUES (1)")
+            .expect("insert");
+        let config = Arc::new(PgWireConfig::default());
+        let sessions = Arc::new(Mutex::new(Sessions::default()));
+        let (io, mut client) = tokio::io::duplex(4096);
+        let server = tokio::spawn(handle_connection(
+            io,
+            runtime.clone(),
+            config.clone(),
+            None,
+            sessions.clone(),
+        ));
+        write_startup_version(
+            &mut client,
+            PG_PROTOCOL_V3_2 + 1,
+            &[("user", "reddb"), ("_pq_.extra", "1")],
+        )
+        .await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(frames[0].0, b'v');
+        assert_eq!(&frames[0].1[..4], &PG_PROTOCOL_V3_2.to_be_bytes());
+        assert_eq!(&frames[0].1[4..], b"\0\0\0\x01_pq_.extra\0");
+        let (_, key_data) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'K')
+            .expect("backend key");
+        assert_eq!(key_data.len(), 4 + 32);
+        let cancel = |key: Vec<u8>| {
+            let (io, mut out) = tokio::io::duplex(512);
+            let handler = tokio::spawn(handle_connection(
+                io,
+                runtime.clone(),
+                config.clone(),
+                None,
+                sessions.clone(),
+            ));
+            async move {
+                out.write_u32(8 + key.len() as u32).await.expect("length");
+                out.write_u32(PG_CANCEL_REQUEST).await.expect("cancel code");
+                out.write_all(&key).await.expect("key");
+                assert_eq!(
+                    out.read(&mut [0u8]).await.expect("cancel closes silently"),
+                    0
+                );
+                handler.await.expect("cancel task").expect("cancel");
+            }
+        };
+        cancel(key_data.clone()).await; // Idle cancellation must not affect the next command.
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let started = Mutex::new(Some(started));
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, _| {
+                if table == "cancel_test" {
+                    if let Some(sender) = started.lock().expect("hook").take() {
+                        sender.send(()).expect("test awaits mutation");
+                        resume
+                            .lock()
+                            .expect("hook")
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("release mutation");
+                    }
+                }
+            })));
+        write_frontend_frame(
+            &mut client,
+            b'Q',
+            cstring_body("DELETE FROM cancel_test WHERE id = 1"),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("query reached engine")
+            .expect("worker");
+        cancel(key_data.clone()).await;
+        release.send(()).expect("resume");
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(frames[0].0, b'E');
+        assert_eq!(error_response_field(&frames[0].1, b'C'), Some("57014"));
+        write_frontend_frame(
+            &mut client,
+            b'Q',
+            cstring_body("SELECT id FROM cancel_test"),
+        )
+        .await;
+        let frames = read_until_ready(&mut client).await;
+        assert!(frames
+            .iter()
+            .any(|(tag, data)| *tag == b'D' && data.ends_with(b"1")));
+        drop(client);
+        server.await.expect("session task").expect("session closed");
+    }
+
     async fn assert_pg_password_rejected(auth: Arc<AuthStore>, username: &str, password: &str) {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         runtime.set_auth_store(auth);
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2108,7 +2294,7 @@ mod tests {
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2189,7 +2375,7 @@ mod tests {
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2233,6 +2419,7 @@ mod tests {
             runtime,
             Arc::new(PgWireConfig::default()),
             None,
+            Default::default(),
         ));
         write_startup(&mut client).await;
         read_until_ready(&mut client).await;
@@ -2276,6 +2463,7 @@ mod tests {
             runtime,
             Arc::new(PgWireConfig::default()),
             None,
+            Default::default(),
         ));
         write_startup(&mut client).await;
         read_until_ready(&mut client).await;
@@ -2318,7 +2506,7 @@ mod tests {
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2499,7 +2687,7 @@ mod tests {
         });
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2697,8 +2885,16 @@ mod tests {
     }
 
     async fn write_startup_params<W: AsyncWrite + Unpin>(stream: &mut W, params: &[(&str, &str)]) {
+        write_startup_version(stream, super::super::protocol::PG_PROTOCOL_V3, params).await;
+    }
+
+    async fn write_startup_version<W: AsyncWrite + Unpin>(
+        stream: &mut W,
+        version: u32,
+        params: &[(&str, &str)],
+    ) {
         let mut payload = Vec::new();
-        payload.extend_from_slice(&crate::wire::postgres::protocol::PG_PROTOCOL_V3.to_be_bytes());
+        payload.extend_from_slice(&version.to_be_bytes());
         for (name, value) in params {
             push_pg_cstring(&mut payload, name);
             push_pg_cstring(&mut payload, value);
@@ -2824,20 +3020,4 @@ mod tests {
         out.extend_from_slice(value.as_bytes());
         out.push(0);
     }
-}
-
-/// A fresh 32-bit cancel key from the OS CSPRNG. Falls back to a
-/// process/time-derived value only if the CSPRNG is unavailable — the
-/// key guards nothing yet, so refusing the connection would be the
-/// wrong trade.
-fn random_cancel_key() -> u32 {
-    let mut bytes = [0u8; 4];
-    if crate::crypto::os_random::fill_bytes(&mut bytes).is_ok() {
-        return u32::from_le_bytes(bytes);
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    std::process::id() ^ nanos
 }
