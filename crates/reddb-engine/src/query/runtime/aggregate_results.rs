@@ -56,20 +56,72 @@ pub fn finish_aggregate_results_with_host<'a, H: AggregateResultHost>(
     context: AggregateResultContext<'_>,
     groups: impl ExactSizeIterator<Item = AggregateGroupRef<'a>>,
 ) -> Result<UnifiedResult, H::Error> {
-    let group_count = groups.len();
-    host.guard_materialization(group_count)?;
+    let mut results = AggregateResults::new(host, context);
+    results.extend(groups)?;
+    results.finish()
+}
+
+/// Builds one result across disjoint partitions of aggregate groups.
+pub struct AggregateResults<'a, H: AggregateResultHost> {
+    host: &'a H,
+    context: AggregateResultContext<'a>,
+    group_count: usize,
+    records: Vec<UnifiedRecord>,
+    columns: Vec<String>,
+}
+
+impl<'a, H: AggregateResultHost> AggregateResults<'a, H> {
+    pub fn new(host: &'a H, context: AggregateResultContext<'a>) -> Self {
+        Self {
+            host,
+            context,
+            group_count: 0,
+            records: Vec::new(),
+            columns: Vec::new(),
+        }
+    }
+
+    pub fn extend<'group>(
+        &mut self,
+        groups: impl ExactSizeIterator<Item = AggregateGroupRef<'group>>,
+    ) -> Result<(), H::Error> {
+        self.group_count = self.group_count.saturating_add(groups.len());
+        self.host.guard_materialization(self.group_count)?;
+        self.records.reserve(groups.len());
+        append_group_records(
+            self.host,
+            &self.context,
+            groups,
+            &mut self.records,
+            &mut self.columns,
+        )
+    }
+
+    pub fn finish(self) -> Result<UnifiedResult, H::Error> {
+        finish_group_records(
+            self.host,
+            self.context,
+            self.group_count,
+            self.records,
+            self.columns,
+        )
+    }
+}
+
+fn append_group_records<'a, H: AggregateResultHost>(
+    host: &H,
+    context: &AggregateResultContext<'_>,
+    groups: impl Iterator<Item = AggregateGroupRef<'a>>,
+    records: &mut Vec<UnifiedRecord>,
+    columns: &mut Vec<String>,
+) -> Result<(), H::Error> {
     let AggregateResultContext {
-        query,
         visible_projections: effective_projections,
         runtime_plan,
         slots: agg_plan,
-        sensitivity_source,
-    } = context;
+        ..
+    } = *context;
     let has_group_by = !runtime_plan.group_bindings.is_empty();
-
-    // Build result records from accumulated groups
-    let mut records = Vec::with_capacity(group_count.max(1));
-    let mut columns = Vec::new();
 
     for group in groups {
         let mut record = UnifiedRecord::new();
@@ -119,6 +171,25 @@ pub fn finish_aggregate_results_with_host<'a, H: AggregateResultHost>(
             records.push(record);
         }
     }
+
+    Ok(())
+}
+
+fn finish_group_records<H: AggregateResultHost>(
+    host: &H,
+    context: AggregateResultContext<'_>,
+    group_count: usize,
+    mut records: Vec<UnifiedRecord>,
+    mut columns: Vec<String>,
+) -> Result<UnifiedResult, H::Error> {
+    let AggregateResultContext {
+        query,
+        visible_projections: effective_projections,
+        runtime_plan,
+        slots: agg_plan,
+        sensitivity_source,
+    } = context;
+    let has_group_by = !runtime_plan.group_bindings.is_empty();
 
     // If no input rows matched, return a single aggregate row.
     let empty_state = SlottedAggState::new(agg_plan);
