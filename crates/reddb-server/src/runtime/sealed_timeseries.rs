@@ -12,18 +12,53 @@ use crate::storage::engine::{page::CONTENT_SIZE, PageLocation};
 use crate::storage::timeseries::sealed::{
     SealedSample, SealedSeriesArchive, MAX_SEALED_ARCHIVE_BYTES, MAX_SEALED_SAMPLES,
 };
+use crate::storage::unified::UnifiedStore;
 use crate::storage::{EntityData, EntityId, SegmentManager, TimeSeriesData};
 use crate::{RedDBError, RedDBResult};
 
 const SEAL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEALED_ARCHIVES: usize = 4;
 const MAX_HYBRID_ROWS: usize = (MAX_SEALED_ARCHIVES + 1) * MAX_SEALED_SAMPLES;
+const ARCHIVE_KEY_PREFIX: &str = "timeseries.sealed.";
 // Use one fragment width for both encrypted and unencrypted databases.
 const ARCHIVE_PAGE_BYTES: usize =
     CONTENT_SIZE - crate::storage::encryption::page_encryptor::OVERHEAD;
 
 fn archive_key(collection: &str) -> String {
-    format!("timeseries.sealed.{collection}")
+    format!("{ARCHIVE_KEY_PREFIX}{collection}")
+}
+
+/// A logical snapshot carries rows and metadata, so its original pager's
+/// block addresses cannot name artifacts in the newly materialized file.
+pub(super) fn discard_snapshot_archive_addresses(store: &UnifiedStore) -> RedDBResult<()> {
+    let Some(metadata) = store.get_collection("red.storage.metadata") else {
+        return Ok(());
+    };
+    let mut ids = Vec::new();
+    metadata.try_for_each_entity(usize::MAX, |entity| {
+        if entity.data.as_row().is_some_and(|row| {
+            matches!(row.get_field("key"), Some(reddb_types::Value::Text(key)) if key.starts_with(ARCHIVE_KEY_PREFIX))
+        }) {
+            ids.push(entity.id);
+        }
+        true
+    })?;
+    if !ids.is_empty() {
+        store.delete_batch("red.storage.metadata", &ids)?;
+    }
+    Ok(())
+}
+
+fn seal_crash_point(point: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var("REDDB_SEALED_TIMESERIES_CRASH_AT")
+        .ok()
+        .as_deref()
+        == Some(point)
+    {
+        std::process::exit(173);
+    }
+    let _ = point;
 }
 
 /// The control catalog carries only addresses and a checksum. The labels
@@ -123,7 +158,7 @@ impl RedDBRuntime {
         let Some(pager) = store.pager() else {
             return Ok(0);
         };
-        if crate::storage::unified::UnifiedStore::deferred_store_wal_capture_active() {
+        if UnifiedStore::deferred_store_wal_capture_active() {
             return Ok(0);
         }
         let _publication = store.vault_publication_lock.lock();
@@ -176,6 +211,7 @@ impl RedDBRuntime {
         pager.flush().map_err(|error| {
             RedDBError::Internal(format!("flush sealed time-series pages: {error}"))
         })?;
+        seal_crash_point("after_pages_before_publish");
         let location = ArchiveLocation {
             pages,
             size: document.len(),
@@ -189,6 +225,7 @@ impl RedDBRuntime {
             &archive_key(collection),
             &crate::serde_json::Value::String(descriptor),
         )?;
+        seal_crash_point("after_publish");
         self.inner.sealed_series.write().insert(
             collection.to_owned(),
             CachedSealedSeries { source, locations },

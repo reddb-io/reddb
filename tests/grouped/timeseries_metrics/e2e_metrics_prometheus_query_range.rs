@@ -1,6 +1,9 @@
 #[path = "../../support/mod.rs"]
 mod support;
 
+use std::path::Path;
+use std::process::{Command, ExitStatus};
+
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use serde_json::Value as JsonValue;
 use support::prometheus::{
@@ -86,68 +89,111 @@ fn result_for_service<'a>(results: &'a [JsonValue], service: &str) -> &'a JsonVa
         .unwrap_or_else(|| panic!("missing service={service} in {results:?}"))
 }
 
+const SENSOR_START_MS: i64 = 1_704_067_200_000;
+const SEALED_WRITER_PATH: &str = "REDDB_SEALED_METRICS_TEST_WRITER_PATH";
+const SEALED_CATALOG_KEY: &str = "timeseries.sealed.sensors";
+
+fn sensor_options(path: &Path) -> RedDBOptions {
+    RedDBOptions::persistent(path)
+        .with_auto_checkpoint(0)
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+        .expect("paged storage profile")
+}
+
+fn write_sensors(runtime: &RedDBRuntime, room: &str, samples: Vec<support::prometheus::Sample>) {
+    let request = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![label("__name__", "temperature_c"), label("room", room)],
+            samples,
+        }],
+    };
+    let (status, body) = post_remote_write(runtime.clone(), "sensors", &request);
+    assert_eq!(status, 204, "{body}");
+}
+
+fn seed_sensors(rt: &RedDBRuntime) {
+    exec(rt, "CREATE METRICS sensors");
+    write_sensors(
+        rt,
+        "lab",
+        vec![
+            sample(20.0, SENSOR_START_MS),
+            sample(
+                f64::from_bits(0x7ff0_0000_0000_0002),
+                SENSOR_START_MS + 2_000,
+            ),
+            sample(23.0, SENSOR_START_MS + 3_000),
+        ],
+    );
+    write_sensors(
+        rt,
+        "hall",
+        vec![
+            sample(19.0, SENSOR_START_MS),
+            sample(18.5, SENSOR_START_MS + 1_000),
+        ],
+    );
+}
+
+fn write_late_sample(rt: &RedDBRuntime) {
+    write_sensors(rt, "lab", vec![sample(21.5, SENSOR_START_MS + 1_000)]);
+}
+
+fn lab_query(runtime: &RedDBRuntime) -> JsonValue {
+    let (status, response) = query_range(
+        runtime,
+        r#"temperature_c{room="lab"}"#,
+        "1704067200",
+        "1704067203",
+        "1s",
+    );
+    assert_eq!(status, 200, "{response}");
+    matrix_results(&response)[0]["values"].clone()
+}
+
+fn lab_expected(middle: &str) -> JsonValue {
+    serde_json::json!([[1704067200, "20"], [1704067201, middle], [1704067203, "23"]])
+}
+
+fn archive_locations(runtime: &RedDBRuntime) -> Vec<JsonValue> {
+    let reddb_types::Value::Text(descriptor) = runtime
+        .db()
+        .store()
+        .try_get_storage_metadata(SEALED_CATALOG_KEY)
+        .expect("archive catalog read")
+        .expect("archive catalog exists")
+    else {
+        panic!("expected an archive catalog document")
+    };
+    serde_json::from_str(&descriptor).expect("archive catalog document")
+}
+
+fn spawn_sealed_writer(path: &Path) -> ExitStatus {
+    Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", "e2e_metrics_prometheus_query_range::prometheus_range_reads_sealed_series_before_and_after_reopening"])
+        .env(SEALED_WRITER_PATH, path)
+        .status()
+        .expect("run writer process")
+}
+
 #[test]
 fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
-    const WRITER_PATH: &str = "REDDB_SEALED_METRICS_TEST_WRITER_PATH";
-    let options = |path: &std::path::Path| {
-        RedDBOptions::persistent(path)
-            .with_auto_checkpoint(0)
-            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("paged storage profile")
-    };
-    let write = |runtime: &RedDBRuntime, room: &str, samples| {
-        let request = WriteRequest {
-            timeseries: vec![TimeSeries {
-                labels: vec![label("__name__", "temperature_c"), label("room", room)],
-                samples,
-            }],
-        };
-        let (status, body) = post_remote_write(runtime.clone(), "sensors", &request);
-        assert_eq!(status, 204, "{body}");
-    };
-    let start_ms = 1_704_067_200_000;
-    let query = |runtime: &RedDBRuntime| {
-        let (status, response) = query_range(
-            runtime,
-            r#"temperature_c{room="lab"}"#,
-            "1704067200",
-            "1704067203",
-            "1s",
-        );
-        assert_eq!(status, 200, "{response}");
-        matrix_results(&response)[0]["values"].clone()
-    };
-    let before = serde_json::json!([[1704067200, "20"], [1704067201, "20"], [1704067203, "23"]]);
-    let with_tail =
-        serde_json::json!([[1704067200, "20"], [1704067201, "21.5"], [1704067203, "23"]]);
-    if let Some(path) = std::env::var_os(WRITER_PATH) {
-        let rt = RedDBRuntime::with_options(options(std::path::Path::new(&path)))
+    let before = lab_expected("20");
+    let with_tail = lab_expected("21.5");
+    if let Some(path) = std::env::var_os(SEALED_WRITER_PATH) {
+        let rt = RedDBRuntime::with_options(sensor_options(Path::new(&path)))
             .expect("open metrics database");
-        exec(&rt, "CREATE METRICS sensors");
-        write(
-            &rt,
-            "lab",
-            vec![
-                sample(20.0, start_ms),
-                sample(f64::from_bits(0x7ff0_0000_0000_0002), start_ms + 2_000),
-                sample(23.0, start_ms + 3_000),
-            ],
-        );
-        write(
-            &rt,
-            "hall",
-            vec![sample(19.0, start_ms), sample(18.5, start_ms + 1_000)],
-        );
-        assert_eq!(query(&rt), before);
+        seed_sensors(&rt);
+        assert_eq!(lab_query(&rt), before);
         assert_eq!(
             rt.seal_timeseries_blocks("sensors")
                 .expect("seal two series"),
             2
         );
-        assert_eq!(query(&rt), before);
+        assert_eq!(lab_query(&rt), before);
         rt.checkpoint().expect("checkpoint sealed metrics");
-        write(&rt, "lab", vec![sample(21.5, start_ms + 1_000)]);
-        assert_eq!(query(&rt), with_tail);
+        write_late_sample(&rt);
+        assert_eq!(lab_query(&rt), with_tail);
         return;
     }
 
@@ -155,28 +201,13 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
     let path = dir.path().join("metrics.rdb");
     // Exit the writer process so the reader opens the exact same paged file
     // with no inherited locks, caches or runtime references.
-    let writer = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", "e2e_metrics_prometheus_query_range::prometheus_range_reads_sealed_series_before_and_after_reopening"])
-        .env(WRITER_PATH, &path)
-        .status()
-        .expect("run writer process");
+    let writer = spawn_sealed_writer(&path);
     assert!(writer.success(), "writer process failed: {writer}");
-    let reopened = RedDBRuntime::with_options(options(&path)).expect("reopen metrics checkpoint");
-    let archive_locations = |runtime: &RedDBRuntime| {
-        let reddb_types::Value::Text(descriptor) = runtime
-            .db()
-            .store()
-            .try_get_storage_metadata("timeseries.sealed.sensors")
-            .expect("archive catalog read")
-            .expect("archive catalog exists")
-        else {
-            panic!("expected an archive catalog document")
-        };
-        serde_json::from_str::<Vec<JsonValue>>(&descriptor).expect("archive catalog document")
-    };
+    let reopened =
+        RedDBRuntime::with_options(sensor_options(&path)).expect("reopen metrics checkpoint");
     let original = archive_locations(&reopened);
     assert_eq!(original.len(), 1);
-    assert_eq!(query(&reopened), with_tail);
+    assert_eq!(lab_query(&reopened), with_tail);
     assert_eq!(archive_locations(&reopened), original);
     assert_eq!(
         reopened
@@ -190,7 +221,7 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
         extended[0], original[0],
         "the first seal keeps its original pages"
     );
-    assert_eq!(query(&reopened), with_tail);
+    assert_eq!(lab_query(&reopened), with_tail);
 
     let store = reopened.db().store();
     let manager = store.get_collection("sensors").expect("sensor collection");
@@ -198,7 +229,7 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
     manager
         .try_for_each_entity(usize::MAX, |entity| {
             if let reddb::storage::EntityData::TimeSeries(point) = &entity.data {
-                if point.timestamp_ns == (start_ms as u64) * 1_000_000
+                if point.timestamp_ns == (SENSOR_START_MS as u64) * 1_000_000
                     && point.tags.get("room").is_some_and(|room| room == "lab")
                 {
                     deleted = Some(entity.id);
@@ -212,9 +243,122 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
         .delete("sensors", deleted.expect("original sample"))
         .expect("remove a covered row");
     assert_eq!(
-        query(&reopened),
+        lab_query(&reopened),
         serde_json::json!([[1704067201, "21.5"], [1704067203, "23"]])
     );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn prometheus_sealed_batches_survive_interrupted_publication() {
+    const CRASH_WRITER_PATH: &str = "REDDB_SEALED_METRICS_TEST_CRASH_WRITER_PATH";
+    let with_tail = lab_expected("21.5");
+    if let Some(path) = std::env::var_os(CRASH_WRITER_PATH) {
+        let rt = RedDBRuntime::with_options(sensor_options(Path::new(&path)))
+            .expect("open metrics database before crash");
+        assert_eq!(archive_locations(&rt).len(), 1);
+        assert_eq!(lab_query(&rt), with_tail);
+        rt.seal_timeseries_blocks("sensors")
+            .expect("seal the late sample");
+        panic!("writer should exit at the requested seal boundary");
+    }
+
+    let dir = tempfile::tempdir().expect("temporary metrics directory");
+    for (point, expected_batches) in [("after_pages_before_publish", 1), ("after_publish", 2)] {
+        let path = dir.path().join(format!("{point}.rdb"));
+        let writer = spawn_sealed_writer(&path);
+        assert!(writer.success(), "writer process failed: {writer}");
+        let crashed = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "e2e_metrics_prometheus_query_range::prometheus_sealed_batches_survive_interrupted_publication",
+            ])
+            .env(CRASH_WRITER_PATH, &path)
+            .env("REDDB_SEALED_TIMESERIES_CRASH_AT", point)
+            .status()
+            .expect("run crash writer process");
+        assert_eq!(crashed.code(), Some(173), "crash point: {point}");
+
+        let reopened =
+            RedDBRuntime::with_options(sensor_options(&path)).expect("reopen after seal crash");
+        assert_eq!(
+            archive_locations(&reopened).len(),
+            expected_batches,
+            "{point}"
+        );
+        assert_eq!(lab_query(&reopened), with_tail, "{point}");
+        assert_eq!(
+            reopened
+                .seal_timeseries_blocks("sensors")
+                .expect("retry seal"),
+            2 - expected_batches,
+            "{point}"
+        );
+        assert_eq!(archive_locations(&reopened).len(), 2, "{point}");
+        assert_eq!(lab_query(&reopened), with_tail, "{point}");
+    }
+}
+
+#[test]
+fn prometheus_replica_restores_rows_and_replays_tail_without_primary_block_addresses() {
+    use reddb::replication::cdc::ChangeRecord;
+    use reddb::replication::logical::{ApplyMode, LogicalChangeApplier};
+    use reddb::replication::primary::LogicalWalSpool;
+    use reddb::replication::ReplicationConfig;
+
+    let dir = tempfile::tempdir().expect("temporary replication directory");
+    let primary_path = dir.path().join("primary.rdb");
+    let replica_path = dir.path().join("replica.rdb");
+    let primary = RedDBRuntime::with_options(
+        sensor_options(&primary_path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("open primary");
+    seed_sensors(&primary);
+    assert_eq!(
+        primary
+            .seal_timeseries_blocks("sensors")
+            .expect("seal primary"),
+        2
+    );
+    assert_eq!(archive_locations(&primary).len(), 1);
+    let manifest = primary
+        .create_primary_replica_basebackup(64 * 1024)
+        .expect("write logical base backup")
+        .expect("primary backup manifest");
+    let plan = primary
+        .primary_replica_file_plan()
+        .expect("primary file plan");
+    let checkpoint_lsn = primary
+        .materialize_primary_replica_basebackup_snapshot(
+            &manifest,
+            plan.basebackup_dir(),
+            &replica_path,
+        )
+        .expect("materialize replica snapshot");
+    assert_eq!(checkpoint_lsn, manifest.checkpoint_lsn);
+
+    let replica = RedDBRuntime::with_options(RedDBOptions::persistent(&replica_path))
+        .expect("open replica snapshot");
+    let descriptor = replica
+        .db()
+        .store()
+        .try_get_storage_metadata(SEALED_CATALOG_KEY)
+        .expect("read replica storage metadata");
+    assert!(descriptor.is_none(), "snapshot has primary page addresses");
+    assert_eq!(lab_query(&replica), lab_expected("20"));
+
+    write_late_sample(&primary);
+    let spool = LogicalWalSpool::open(&primary_path).expect("primary logical WAL");
+    let records = spool.read_since(checkpoint_lsn, 8).expect("read late WAL");
+    assert_eq!(records.len(), 1);
+    let (lsn, bytes) = &records[0];
+    assert!(*lsn > checkpoint_lsn);
+    let change = ChangeRecord::decode(bytes).expect("decode write record");
+    let applier = LogicalChangeApplier::new(checkpoint_lsn);
+    applier
+        .apply(&replica.db(), &change, ApplyMode::Replica)
+        .expect("replay late sample");
+    assert_eq!(lab_query(&replica), lab_expected("21.5"));
 }
 
 #[test]

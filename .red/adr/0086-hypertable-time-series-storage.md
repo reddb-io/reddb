@@ -105,6 +105,13 @@ rebuild the projection. This slice bounds the synchronous hybrid pass to
 Partition pruning and reclamation of covered raw records remain follow-on
 storage changes.
 
+Sealing flushes the block pages before publishing their catalog entry. If
+the process stops before publication, readers recover the previous batches
+and read any uncovered samples from durable rows. Once publication is durable,
+reopen can verify and use the new batch. Replica base backups carry logical
+rows and discard source pager addresses during restore. The replica can
+answer queries from those rows and replay later samples from the logical WAL.
+
 At 10,000 series scraped every ten seconds, a day has 86.4 million samples.
 At eight bytes each for timestamp and float, that is about 1.38 GB of logical
 input before row overhead, labels, WAL, or indexes. Record actual allocated

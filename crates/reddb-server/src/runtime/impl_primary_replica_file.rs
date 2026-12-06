@@ -192,6 +192,7 @@ impl RedDBRuntime {
         loaded
             .normalize_red_config_keys()
             .map_err(RedDBError::from)?;
+        super::sealed_timeseries::discard_snapshot_archive_addresses(&loaded)?;
         loaded.try_set_config_tree(
             "replication",
             &crate::json!({
