@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.49.2
+
+### Patch Changes
+
+- [#3197](https://github.com/reddb-io/reddb/pull/3197) [`689d799`](https://github.com/reddb-io/reddb/commit/689d799d247c32056fb31eb06267e059de43ad28) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce memory used to materialize single-column SQL GROUP BY results by sharing column names across output rows.
+
 ## 1.49.1
 
 ### Patch Changes

@@ -35,6 +35,7 @@ use reddb_rql::sql_lowering::{
     effective_table_projections,
 };
 use reddb_types::Value;
+use std::sync::Arc;
 
 use super::TableQuery;
 
@@ -71,12 +72,12 @@ pub(super) fn try_execute_pushdown_aggregate(
     if group_by.len() != 1 {
         return Ok(None);
     }
-    let Some((group_col_name, group_label)) = simple_column_group_by(&group_by[0]) else {
+    let Some(group_column) = simple_column_group_by(&group_by[0]) else {
         return Ok(None);
     };
 
     let projections = effective_table_projections(query);
-    let Some(plan_pieces) = lower_projections(&projections, &group_label, &group_col_name) else {
+    let Some(plan_pieces) = lower_projections(&projections, group_column) else {
         return Ok(None);
     };
 
@@ -86,7 +87,7 @@ pub(super) fn try_execute_pushdown_aggregate(
 
     let group_field = FieldRef::TableColumn {
         table: String::new(),
-        column: group_col_name.clone(),
+        column: group_column.to_owned(),
     };
     let group_kind = classify_field(&group_field, table_name, table_alias);
     if !is_fast_kind(&group_kind) {
@@ -117,7 +118,7 @@ pub(super) fn try_execute_pushdown_aggregate(
 
     // ── Build the AST the planner consumes ──────────────────────
     let ast = AggregateQueryAst {
-        group_by_output_name: group_label.clone(),
+        group_by_output_name: group_column.to_owned(),
         aggregates: lowered.iter().map(|l| l.expr.clone()).collect(),
     };
 
@@ -176,32 +177,30 @@ pub(super) fn try_execute_pushdown_aggregate(
         },
     )?;
 
-    let stream = planner.finish();
-
     // ── Project planner output back into UnifiedRecord ──────────
     let mut columns: Vec<String> = Vec::with_capacity(1 + ast.aggregates.len());
-    columns.push(group_label.clone());
+    columns.push(group_column.to_owned());
     for agg in &ast.aggregates {
         columns.push(agg.output_name.clone());
     }
 
-    let group_count = stream.len();
-    let mut records: Vec<UnifiedRecord> = Vec::with_capacity(group_count);
-    for row in stream {
-        let mut record = UnifiedRecord::new();
-        record.set(&group_label, row.group_key.clone());
-        // Also set under the original column key so downstream
-        // ordering / projection paths that still reference the
-        // raw column name find the value (matches the legacy
-        // path's two-key insertion).
-        if group_label != group_col_name {
-            record.set(&group_col_name, row.group_key);
+    // An aggregate with the same label overwrites the group key in the record.
+    // Keep the original column list for the SQL result in either case.
+    let key_shadowed = columns[1..].iter().any(|column| column == group_column);
+    let schema = Arc::new(
+        columns[usize::from(key_shadowed)..]
+            .iter()
+            .map(|name| Arc::<str>::from(name.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    let mut records = planner.finish_with(|key, aggregates| {
+        let mut values = Vec::with_capacity(schema.len());
+        if !key_shadowed {
+            values.push(key);
         }
-        for (agg, value) in ast.aggregates.iter().zip(row.aggregate_values) {
-            record.set(&agg.output_name, value);
-        }
-        records.push(record);
-    }
+        values.extend(aggregates);
+        UnifiedRecord::with_schema(Arc::clone(&schema), values)
+    });
 
     // OFFSET / LIMIT applied here so the planner can stay narrow.
     if let Some(offset) = query.offset {
@@ -242,11 +241,7 @@ struct LoweredPlan {
 ///   column reference.
 ///
 /// Anything else returns `None` to signal "not eligible".
-fn lower_projections(
-    projections: &[Projection],
-    group_label: &str,
-    group_col_name: &str,
-) -> Option<LoweredPlan> {
+fn lower_projections(projections: &[Projection], group_column: &str) -> Option<LoweredPlan> {
     let mut aggregates: Vec<LoweredPiece> = Vec::new();
     let mut saw_group_column = false;
 
@@ -254,19 +249,17 @@ fn lower_projections(
         match proj {
             // GROUP BY pass-through — labelled either by the
             // canonical column name or by an explicit alias.
-            Projection::Column(name) if name == group_col_name || name == group_label => {
+            Projection::Column(name) if name == group_column => {
                 saw_group_column = true;
             }
-            Projection::Alias(name, alias)
-                if (name == group_col_name || name == group_label) && alias == group_label =>
-            {
+            Projection::Alias(name, alias) if name == group_column && alias == group_column => {
                 saw_group_column = true;
             }
             Projection::Field(field, alias) => {
                 match field {
                     FieldRef::TableColumn { column, .. }
-                        if column == group_col_name
-                            && alias.as_deref().is_none_or(|a| a == group_label) =>
+                        if column == group_column
+                            && alias.as_deref().is_none_or(|a| a == group_column) =>
                     {
                         saw_group_column = true;
                         continue;
@@ -373,15 +366,13 @@ fn render_aggregate_label(name: &str, args: &[Projection]) -> String {
     format!("{name}({arg_str})")
 }
 
-/// Recognise GROUP BY shapes the planner can lower. Returns
-/// `(canonical_column_name, output_label)` — for now both are the
-/// column name; aliased GROUP BYs fall through to the legacy path.
-fn simple_column_group_by(expr: &Expr) -> Option<(String, String)> {
+/// The column name is also the output label. Other shapes use the legacy path.
+fn simple_column_group_by(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Column {
             field: FieldRef::TableColumn { column, .. },
             ..
-        } => Some((column.clone(), column.clone())),
+        } => Some(column),
         _ => None,
     }
 }
