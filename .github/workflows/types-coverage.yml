@@ -49,8 +49,8 @@ jobs:
           for tool in cargo blaze; do git worktree add --detach "$RUNNER_TEMP/pilot-$tool" "$sha"; done
           rustup toolchain install 1.95.0 --profile minimal
           echo 'RUSTUP_TOOLCHAIN=1.95.0' >> "$GITHUB_ENV"
-          echo "BLAZE_HOME=$RUNNER_TEMP/blaze-home" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/blaze-home/bin" >> "$GITHUB_PATH"
+          echo "BLAZE_HOME=$HOME/.blaze" >> "$GITHUB_ENV"
+          echo "$HOME/.blaze/bin" >> "$GITHUB_PATH"
           rustup run 1.95.0 rustc -Vv
           cc --version
       - name: Install pinned Blaze release
@@ -67,6 +67,7 @@ jobs:
           cp -a "$name"/blaze* "$BLAZE_HOME/bin/"
           cp -a "$name/toolchain" "$BLAZE_HOME/toolchain"
           blaze --version
+          test -f "$HOME/.blaze/toolchain/dd72ba6fe1c711eb3ec1f7cea8ab81303aa8971a5524cdb48c17bdd8c3740c52"
       - name: Compare test cases, mutation detection and edit latency
         run: python3 .github/scripts/blaze-native-pilot.py
       - name: Keep raw test output and timings
