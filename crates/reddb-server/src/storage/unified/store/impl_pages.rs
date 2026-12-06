@@ -812,7 +812,9 @@ impl UnifiedStore {
                 // this outside the isolated recovery test.
                 #[cfg(test)]
                 if std::env::var_os("REDDB_EXPERIMENTAL_RETAIN_RELEASED_ROOT").is_some() {
-                    roots.push(entry.tree.root_page_id());
+                    let root = entry.tree.root_page_id();
+                    eprintln!("experimental retained released root {root}");
+                    roots.push(root);
                 }
                 reclaim.extend(
                     entry
