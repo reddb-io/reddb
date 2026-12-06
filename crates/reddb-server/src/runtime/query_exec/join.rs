@@ -57,23 +57,6 @@ pub(crate) fn execute_runtime_canonical_join_query(
     validate_projection_functions(&query.return_items)?;
     let db = &runtime.inner.db;
     let mut bound = query.clone();
-    if let (
-        QueryExpr::Table(left),
-        QueryExpr::Table(right),
-        FieldRef::TableColumn { table: first, .. },
-        FieldRef::TableColumn { table: second, .. },
-    ) = (
-        query.left.as_ref(),
-        query.right.as_ref(),
-        &query.on.left_field,
-        &query.on.right_field,
-    ) {
-        let left_name = left.alias.as_deref().unwrap_or(&left.table);
-        let right_name = right.alias.as_deref().unwrap_or(&right.table);
-        if left_name != right_name && first == right_name && second == left_name {
-            std::mem::swap(&mut bound.on.left_field, &mut bound.on.right_field);
-        }
-    }
     if !bound.group_by.is_empty() {
         // Every column of a base relation is determined by its full primary
         // key. Adding those projected columns leaves group membership intact.

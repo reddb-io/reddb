@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -701,9 +702,21 @@ func TestQualifiedWildcardAcrossLeftJoins(t *testing.T) {
 		_, err = conn.Exec(ctx, sql)
 		must(t, err)
 	}
-	const query = `SELECT p.*, pc.session_started_at AS conn_started, mi.last_heartbeat AS instance_sequence
-        FROM wildcard_peers p LEFT JOIN wildcard_connections pc ON pc.peer_id = p.id
-        LEFT JOIN wildcard_instances mi ON mi.id = pc.instance_id WHERE p.lookup = $1 LIMIT $2`
+	const queryTemplate = `SELECT p.*, pc.session_started_at AS conn_started, mi.last_heartbeat AS instance_sequence
+        FROM wildcard_peers p LEFT JOIN wildcard_connections pc ON %s
+        LEFT JOIN wildcard_instances mi ON %s WHERE p.lookup = $1 LIMIT $2`
+	for _, first := range []string{"p.id = pc.peer_id", "pc.peer_id = p.id"} {
+		for _, second := range []string{"pc.instance_id = mi.id", "mi.id = pc.instance_id"} {
+			t.Run(first+" AND "+second, func(t *testing.T) {
+				checkWildcardAcrossLeftJoins(t, conn, fmt.Sprintf(queryTemplate, first, second))
+			})
+		}
+	}
+}
+
+func checkWildcardAcrossLeftJoins(t *testing.T, conn *pgx.Conn, query string) {
+	t.Helper()
+	ctx := context.Background()
 	for _, tc := range []struct {
 		key, id   string
 		connected bool
