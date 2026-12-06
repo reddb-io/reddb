@@ -52,9 +52,11 @@ fn verify_shared_logs(schema_in_backup: bool) {
             &replica_path,
         )
         .expect("restore replica base backup");
-    let replica_options = RedDBOptions::persistent(&replica_path)
-        .with_replication(ReplicationConfig::replica("http://127.0.0.1:55055"));
-    let replica = RedDBRuntime::with_options(replica_options.clone()).expect("open replica");
+    let replica_options = |path: &std::path::Path| {
+        RedDBOptions::persistent(path)
+            .with_replication(ReplicationConfig::replica("http://127.0.0.1:55055"))
+    };
+    let replica = RedDBRuntime::with_options(replica_options(&replica_path)).expect("open replica");
     if !schema_in_backup {
         assert!(replica.db().store().get_collection("shared_logs").is_none());
         install_schema();
@@ -116,12 +118,17 @@ fn verify_shared_logs(schema_in_backup: bool) {
             .unwrap()
             .append_only
     );
-    let replica_http = RedDBServer::new(replica).with_auth(Arc::clone(&auth));
+    let replica_http = RedDBServer::new(replica.clone()).with_auth(Arc::clone(&auth));
     assert_isolated(&replica_http, &acme, &globex);
     if !schema_in_backup {
-        drop(replica_http);
-        let replica = RedDBRuntime::with_options(replica_options).expect("reopen replica");
-        assert_isolated(&RedDBServer::new(replica).with_auth(auth), &acme, &globex);
+        let restored_path = dir.path().join("restored-replica.rdb");
+        // A separate checkpoint copy lets a fresh runtime read the catalog
+        // without contending with HTTP workers still holding the original file.
+        replica.flush().expect("checkpoint replica");
+        std::fs::copy(&replica_path, &restored_path).expect("copy replica checkpoint");
+        let restored = RedDBRuntime::with_options(replica_options(&restored_path))
+            .expect("open replica checkpoint");
+        assert_isolated(&RedDBServer::new(restored).with_auth(auth), &acme, &globex);
     }
 }
 
