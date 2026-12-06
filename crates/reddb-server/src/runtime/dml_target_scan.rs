@@ -23,7 +23,7 @@ pub(super) struct DmlTargetScan<'a> {
     filter: Option<&'a Filter>,
     limit: Option<usize>,
     target: Option<UpdateTarget>,
-    delete_exists: Option<&'a super::having_exists::DeleteExists<'a>>,
+    delete_exists: Option<&'a super::having_exists::RowExists<'a>>,
     table_row_resolver: TableRowMvccReadResolver,
     live_table_rows: bool,
     declared_table: bool,
@@ -105,7 +105,7 @@ impl<'a> DmlTargetScan<'a> {
 
     pub(super) fn with_delete_exists(
         mut self,
-        plan: Option<&'a super::having_exists::DeleteExists<'a>>,
+        plan: Option<&'a super::having_exists::RowExists<'a>>,
     ) -> Self {
         self.delete_exists = plan;
         self

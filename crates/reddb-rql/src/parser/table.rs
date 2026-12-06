@@ -822,7 +822,10 @@ impl<'a> Parser<'a> {
 
         // WHERE clause
         if self.consume(&Token::Where)? {
-            let filter = self.parse_filter()?;
+            let previous = std::mem::replace(&mut self.allow_exists, true);
+            let filter = self.parse_filter();
+            self.allow_exists = previous;
+            let filter = filter?;
             query.where_expr = Some(filter_to_expr(&filter));
             query.filter = Some(filter);
         }

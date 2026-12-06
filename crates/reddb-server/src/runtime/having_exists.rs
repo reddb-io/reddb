@@ -28,8 +28,8 @@ fn query_error(message: impl Into<String>) -> RedDBError {
     RedDBError::Query(message.into())
 }
 
-pub(super) fn visit_having_exists(table: &TableQuery, mut visit: impl FnMut(&QueryExpr)) {
-    if let Some(having) = &table.having_expr {
+fn visit_exists(expr: Option<&Expr>, mut visit: impl FnMut(&QueryExpr)) {
+    if let Some(having) = expr {
         visit_expr(having, &mut |expr| {
             if let Expr::FunctionCall { name, args, .. } = expr {
                 if name == EXISTS_EXPR {
@@ -42,15 +42,21 @@ pub(super) fn visit_having_exists(table: &TableQuery, mut visit: impl FnMut(&Que
     }
 }
 
+pub(super) fn visit_table_exists(table: &TableQuery, mut visit: impl FnMut(&QueryExpr)) {
+    visit_exists(table.where_expr.as_ref(), &mut visit);
+    visit_exists(table.having_expr.as_ref(), visit);
+}
+
 impl RedDBRuntime {
-    pub(super) fn execute_table_with_having_exists(
+    pub(super) fn execute_table_with_exists(
         &self,
         mut table: TableQuery,
         frame: &dyn ReadFrame,
         arena: Option<Rc<RefCell<RowBufferArena>>>,
     ) -> RedDBResult<UnifiedResult> {
         let mut has_exists = false;
-        visit_having_exists(&table, |_| has_exists = true);
+        visit_exists(table.having_expr.as_ref(), |_| has_exists = true);
+        let _where_memory = self.resolve_where_exists(&mut table, frame)?;
         let index_store = Some(&self.inner.index_store);
         if !has_exists {
             return execute_runtime_table_query_with_exists(
@@ -116,6 +122,67 @@ impl RedDBRuntime {
             arena,
             Some(&exists),
         )
+    }
+
+    fn resolve_where_exists<'a>(
+        &'a self,
+        table: &mut TableQuery,
+        frame: &dyn ReadFrame,
+    ) -> RedDBResult<Option<super::memory_admission::MutationMemoryReservations<'a>>> {
+        let mut has_exists = false;
+        visit_exists(table.where_expr.as_ref(), |_| has_exists = true);
+        if !has_exists {
+            return Ok(None);
+        }
+        if table.as_of.is_some() || !matches!(table.source, None | Some(TableSource::Name(_))) {
+            return Err(query_error(
+                "WHERE EXISTS requires a current ordinary outer table",
+            ));
+        }
+        let mut filter = reddb_rql::sql_lowering::effective_table_filter(table)
+            .expect("invariant: WHERE EXISTS has a predicate");
+        let mut plan = RowExists::prepare(
+            self,
+            &table.table,
+            table.alias.as_deref(),
+            &mut filter,
+            table.where_expr.as_ref(),
+            frame,
+        )?
+        .expect("invariant: WHERE EXISTS has a bound subquery");
+        let mut ids = Vec::new();
+        scan_runtime_table_source_records_matching(
+            &self.inner.db,
+            &table.table,
+            0,
+            usize::MAX,
+            |record| {
+                if super::join_filter::evaluate_runtime_filter_with_exists(
+                    Some(&self.inner.db),
+                    record,
+                    &filter,
+                    Some(&table.table),
+                    table.alias.as_deref(),
+                    Some(&|query, args| plan.matches(query, args)),
+                )? {
+                    plan.memory
+                        .admit_growth((2 * std::mem::size_of::<Value>()) as u64, "select exists")?;
+                    ids.push(
+                        record.get("rid").cloned().ok_or_else(|| {
+                            query_error("WHERE EXISTS source has no row identity")
+                        })?,
+                    );
+                }
+                Ok(false)
+            },
+        )?;
+        let selected = Filter::In {
+            field: FieldRef::column("", "rid"),
+            values: ids,
+        };
+        table.where_expr = Some(reddb_rql::sql_lowering::filter_to_expr(&selected));
+        table.filter = Some(selected);
+        Ok(Some(plan.memory))
     }
 
     fn having_exists_matches(&self, inner: &TableQuery) -> RedDBResult<bool> {
@@ -192,7 +259,7 @@ impl RedDBRuntime {
         let local = Relation::new(self, inner);
         if groups.is_none() && local.columns.is_empty() {
             return Err(query_error(format!(
-                "DELETE EXISTS requires a declared inner table: {}",
+                "EXISTS requires a declared inner table: {}",
                 inner.table
             )));
         }
@@ -323,7 +390,7 @@ impl RedDBRuntime {
 #[derive(Clone, Copy)]
 pub(crate) struct DeletePredicate<'a> {
     pub(super) filter: &'a Filter,
-    pub(super) exists: Option<&'a DeleteExists<'a>>,
+    pub(super) exists: Option<&'a RowExists<'a>>,
 }
 
 impl DeletePredicate<'_> {
@@ -355,18 +422,20 @@ impl DeletePredicate<'_> {
     }
 }
 
-pub(super) struct DeleteExists<'a> {
+pub(super) struct RowExists<'a> {
     rows: HashMap<String, Vec<UnifiedRecord>>,
     memory: super::memory_admission::MutationMemoryReservations<'a>,
     runtime: &'a RedDBRuntime,
 }
 
-impl<'a> DeleteExists<'a> {
+impl<'a> RowExists<'a> {
     pub(super) fn prepare(
         runtime: &'a RedDBRuntime,
         table: &str,
+        alias: Option<&str>,
         filter: &mut Filter,
         original: Option<&Expr>,
+        scope: &dyn ReadFrame,
     ) -> RedDBResult<Option<Self>> {
         use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
         let mut found = false;
@@ -380,11 +449,10 @@ impl<'a> DeleteExists<'a> {
         if !found {
             return Ok(None);
         }
-        let scope = runtime.ai_scope();
         // Resolve ordinary IN/scalar SELECTs once in the statement snapshot.
         // EXISTS retains its inner scope for correlation against each target.
         let mut predicate =
-            runtime.resolve_expr_subqueries(filter_to_expr(filter), &[table.to_owned()], &scope)?;
+            runtime.resolve_expr_subqueries(filter_to_expr(filter), &[table.to_owned()], scope)?;
         let mut has_exists = false;
         visit_expr(&predicate, &mut |expr| {
             if matches!(expr, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR) {
@@ -396,6 +464,7 @@ impl<'a> DeleteExists<'a> {
             return Ok(None);
         }
         let mut outer_query = TableQuery::new(table);
+        outer_query.alias = alias.map(str::to_owned);
         outer_query.select_items = vec![SelectItem::Expr {
             expr: Expr::lit(Value::Integer(1)),
             alias: None,
@@ -418,11 +487,11 @@ impl<'a> DeleteExists<'a> {
                 return Err(query_error("EXISTS requires a subquery"));
             };
             let QueryExpr::Table(inner) = query.query.as_mut() else {
-                return Err(query_error("DELETE EXISTS requires one inner table"));
+                return Err(query_error("EXISTS requires one inner table"));
             };
-            let bindings = runtime.bind_exists(inner, &outer, None, &scope)?;
+            let bindings = runtime.bind_exists(inner, &outer, None, scope)?;
             for binding in &bindings {
-                collect_expr_columns(binding, table, None, &mut outer_columns);
+                collect_expr_columns(binding, table, alias, &mut outer_columns);
             }
             if inner.limit != Some(0) && !plan.rows.contains_key(&inner.table) {
                 // Materialize the statement snapshot before acquiring target row locks.
@@ -459,7 +528,7 @@ impl<'a> DeleteExists<'a> {
         if !outer_columns.is_empty() {
             runtime.check_table_column_projection_authz_with_columns(
                 &outer_query,
-                &scope,
+                scope,
                 outer_columns,
             )?;
         }
@@ -471,7 +540,7 @@ impl<'a> DeleteExists<'a> {
         let QueryExpr::Table(inner) =
             bind(query, params).map_err(|err| query_error(err.to_string()))?
         else {
-            return Err(query_error("DELETE EXISTS requires one inner table"));
+            return Err(query_error("EXISTS requires one inner table"));
         };
         if inner.limit == Some(0) {
             return Ok(false);

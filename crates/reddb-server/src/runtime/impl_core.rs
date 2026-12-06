@@ -1025,7 +1025,7 @@ impl RedDBRuntime {
                         // fresh per chunk. This is the table-query dispatch
                         // that receives a frame-owned arena; the prepared and
                         // subquery dispatch paths keep `None` for the arena.
-                        result: self.execute_table_with_having_exists(
+                        result: self.execute_table_with_exists(
                             table_with_rls,
                             &frame,
                             Some(frame.row_arena()),
@@ -3230,11 +3230,7 @@ impl RedDBRuntime {
                             mode,
                             statement,
                             engine: "runtime-table",
-                            result: self.execute_table_with_having_exists(
-                                table_with_rls,
-                                &scope,
-                                None,
-                            )?,
+                            result: self.execute_table_with_exists(table_with_rls, &scope, None)?,
                             affected_rows: 0,
                             statement_type: "select",
                             bookmark: None,

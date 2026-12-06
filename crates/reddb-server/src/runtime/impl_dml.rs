@@ -3468,6 +3468,17 @@ impl RedDBRuntime {
         // pragmatic MVP — a future pass can fuse the scan with the
         // delete to avoid the second pass over the heap.
         if let Some(items) = query.returning.clone() {
+            let mut has_subquery = false;
+            if let Some(expr) = &query.where_expr {
+                reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+                    if matches!(part, Expr::Subquery { .. }) {
+                        has_subquery = true;
+                    }
+                });
+            }
+            if has_subquery {
+                return Err(RedDBError::Query("DELETE RETURNING with a predicate subquery requires returning the actual deleted row versions".into()));
+            }
             let select_sql = delete_to_select_sql(raw_query).ok_or_else(|| {
                 RedDBError::Query(
                     "DELETE ... RETURNING: cannot rewrite query for pre-image scan".to_string(),
@@ -3551,11 +3562,13 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let mut effective_filter = effective_delete_filter(query);
         let exists = if let Some(filter) = &mut effective_filter {
-            let plan = super::having_exists::DeleteExists::prepare(
+            let plan = super::having_exists::RowExists::prepare(
                 self,
                 &query.table,
+                None,
                 filter,
                 query.where_expr.as_ref(),
+                &self.ai_scope(),
             )?;
             super::query_exec::bind_typed_filter(&self.db(), &query.table, &query.table, filter);
             plan

@@ -392,6 +392,14 @@ func TestDeleteOrphanedConnections(t *testing.T) {
 	}
 	tx, err := c.Begin(ctx)
 	must(t, err)
+	// An uncommitted parent on another session must not protect a child.
+	other, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer other.Close(ctx)
+	concurrent, err := other.Begin(ctx)
+	must(t, err)
+	_, err = concurrent.Exec(ctx, "INSERT INTO peers (id,account_id) VALUES ('other','a')")
+	must(t, err)
 	tag, err := tx.Exec(ctx, cleanup, "a")
 	must(t, err)
 	if tag.RowsAffected() != 2 {
@@ -399,6 +407,7 @@ func TestDeleteOrphanedConnections(t *testing.T) {
 	}
 	must(t, tx.Rollback(ctx))
 	check([]int32{1, 2, 3, 4})
+	must(t, concurrent.Rollback(ctx))
 	_, err = c.Exec(ctx, cleanup, "a")
 	must(t, err)
 	check([]int32{1, 4})
@@ -448,4 +457,34 @@ func TestLimitedDeleteSubquery(t *testing.T) {
 	if !slices.Equal(ids, []int32{1, 2}) {
 		t.Fatalf("remaining ids %v", ids)
 	}
+}
+
+func TestDistinctAccountsWithoutParent(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	for _, sql := range []string{
+		"CREATE TABLE audit_accounts (id TEXT PRIMARY KEY)",
+		"CREATE TABLE audit_events (account_id TEXT)",
+		"INSERT INTO audit_accounts (id) VALUES ('kept')",
+		"INSERT INTO audit_events (account_id) VALUES ('kept'),('orphan'),('orphan')",
+	} {
+		_, err = c.Exec(ctx, sql)
+		must(t, err)
+	}
+	const query = "SELECT DISTINCT account_id FROM audit_events e WHERE NOT EXISTS (SELECT 1 FROM audit_accounts a WHERE a.id = e.account_id)"
+	read := func(want []string) {
+		rows, err := c.Query(ctx, query)
+		must(t, err)
+		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		must(t, err)
+		if !slices.Equal(got, want) {
+			t.Fatalf("orphan accounts %v, want %v", got, want)
+		}
+	}
+	read([]string{"orphan"})
+	_, err = c.Exec(ctx, "INSERT INTO audit_accounts (id) VALUES ('orphan')")
+	must(t, err)
+	read(nil)
 }
