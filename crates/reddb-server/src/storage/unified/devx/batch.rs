@@ -228,7 +228,7 @@ impl BatchBuilder {
                     entity.set_branch_origin(epoch);
                     guarded = true;
                 }
-                guarded |= runtime.has_graph_contract(collection);
+                guarded |= runtime.needs_constraint_publication(collection);
             }
             if guarded {
                 return runtime
@@ -257,7 +257,7 @@ impl BatchBuilder {
             }
             for (collection, entities) in collections {
                 runtime
-                    .validate_graph_changes(collection, &entities, &[])
+                    .validate_entity_changes(collection, &entities, &[])
                     .map_err(|error| DevXError::Validation(error.to_string()))?;
             }
         }

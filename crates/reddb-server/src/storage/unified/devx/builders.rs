@@ -166,7 +166,7 @@ impl NodeBuilder {
             if runtime
                 .vcs_is_versioned(&self.collection)
                 .map_err(|error| DevXError::Storage(error.to_string()))?
-                || runtime.has_graph_contract(&self.collection)
+                || runtime.needs_constraint_publication(&self.collection)
             {
                 let branch = runtime
                     .vcs_writer_epoch(&self.collection)
@@ -254,7 +254,7 @@ impl NodeBuilder {
             let mut added: Vec<_> = edges.iter().collect();
             added.push(&entity);
             runtime
-                .validate_graph_changes(&self.collection, &added, &[])
+                .validate_entity_changes(&self.collection, &added, &[])
                 .map_err(|error| DevXError::Validation(error.to_string()))?;
         }
         self.store
@@ -378,7 +378,7 @@ impl EdgeBuilder {
             if runtime
                 .vcs_is_versioned(&self.collection)
                 .map_err(|error| DevXError::Storage(error.to_string()))?
-                || runtime.has_graph_contract(&self.collection)
+                || runtime.needs_constraint_publication(&self.collection)
             {
                 let branch = runtime
                     .vcs_writer_epoch(&self.collection)
@@ -442,7 +442,7 @@ impl EdgeBuilder {
 
         if let Some(runtime) = self.runtime.as_ref().and_then(|runtime| runtime.upgrade()) {
             runtime
-                .validate_graph_changes(&self.collection, &[&entity], &[])
+                .validate_entity_changes(&self.collection, &[&entity], &[])
                 .map_err(|error| DevXError::Validation(error.to_string()))?;
         }
         let id = self

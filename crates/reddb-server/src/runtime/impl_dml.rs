@@ -461,7 +461,7 @@ impl RedDBRuntime {
             .then(|| self.index_store_ref().begin_indexed_mutation(&query.table));
         let branch_store = self.db().store();
         let versioned = self.vcs_is_versioned(&query.table)?;
-        let _branch_publication = (versioned || self.has_graph_contract(&query.table))
+        let _branch_publication = (versioned || self.needs_constraint_publication(&query.table))
             .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -2256,7 +2256,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&query.table)?
-            || self.has_graph_contract(&query.table))
+            || self.needs_constraint_publication(&query.table))
         .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -2780,7 +2780,7 @@ impl RedDBRuntime {
                 prepared.push(applied);
             }
         }
-        self.validate_graph_changes(
+        self.validate_entity_changes(
             &query.table,
             &prepared.iter().map(|item| &item.entity).collect::<Vec<_>>(),
             &prepared
@@ -2986,7 +2986,7 @@ impl RedDBRuntime {
             applied_chunk.push(applied);
         }
 
-        self.validate_graph_changes(
+        self.validate_entity_changes(
             &query.table,
             &applied_chunk
                 .iter()
@@ -3412,7 +3412,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&query.table)?
-            || self.has_graph_contract(&query.table))
+            || self.needs_constraint_publication(&query.table))
         .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -3573,7 +3573,7 @@ impl RedDBRuntime {
         // prepared target set. A later timeout must not strand a partial
         // statement merely to stop sooner.
         let _durable_publication = super::query_budget::begin_durable_publication()?;
-        self.validate_graph_changes(&query.table, &[], &ids_to_delete)?;
+        self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
         let mut affected = 0;
         for chunk in ids_to_delete.chunks(batch_size) {
             let deleted = self.delete_entities_batch(

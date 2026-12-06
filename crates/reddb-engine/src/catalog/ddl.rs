@@ -157,6 +157,7 @@ fn build_table_def_from_create_table(
         }
         table.constraints.push(constraint);
     }
+    table.constraints.extend(query.foreign_keys.iter().cloned());
     // WITH timestamps = true: append the two runtime-managed columns
     // to the schema so resolved_contract_columns exposes them to the
     // normalize/validate path. Declared as UnsignedInteger (unix-ms),

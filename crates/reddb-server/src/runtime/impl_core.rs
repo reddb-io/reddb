@@ -1572,8 +1572,23 @@ impl RedDBRuntime {
                             .collection_contracts()
                             .iter()
                             .any(|contract| contract.graph_contract.is_some());
-                        let _vault_guard = (has_vault_writes || has_graph_contracts)
-                            .then(|| store.vault_publication_lock.lock());
+                        let has_foreign_keys = self.db().contract_cache_map().values().any(|c| {
+                            c.table_def
+                                .iter()
+                                .flat_map(|table| &table.constraints)
+                                .any(|key| {
+                                    key.constraint_type == reddb_types::ConstraintType::ForeignKey
+                                })
+                        });
+                        let _vault_guard =
+                            (has_vault_writes || has_graph_contracts || has_foreign_keys)
+                                .then(|| store.vault_publication_lock.lock());
+                        if has_foreign_keys && self.current_xid().is_some() {
+                            if let Err(error) = self.validate_foreign_key_changes(None, &[], &[]) {
+                                self.rollback_connection(conn_id)?;
+                                return Err(error);
+                            }
+                        }
                         if has_graph_contracts && self.current_xid().is_some() {
                             if let Err(error) = self.validate_graph_contracts_at_commit() {
                                 self.rollback_connection(conn_id)?;

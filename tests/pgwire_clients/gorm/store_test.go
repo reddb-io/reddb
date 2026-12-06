@@ -149,3 +149,39 @@ func TestApplicationTimestamps(t *testing.T) {
 		t.Fatalf("updated timestamps: %v %v", got, changed)
 	}
 }
+
+func TestForeignKeyIntegrity(t *testing.T) {
+    ctx,cancel := context.WithTimeout(context.Background(),20*time.Second)
+    defer cancel()
+    pool,err := pgxpool.New(ctx,dsn(t))
+    must(t,err)
+    defer pool.Close()
+    exec := func(query string) { t.Helper(); _,err := pool.Exec(ctx,query); must(t,err) }
+    checkViolation := func(err error) {
+        t.Helper()
+        var pg *pgconn.PgError
+        if !errors.As(err,&pg) || pg.Code != "23503" { t.Fatalf("expected foreign key violation, got %v",err) }
+    }
+    exec("CREATE TABLE fk_accounts (id TEXT PRIMARY KEY)")
+    exec("CREATE TABLE fk_keys (id TEXT PRIMARY KEY, account_id TEXT, CONSTRAINT fk_accounts_setup_keys_g FOREIGN KEY (account_id) REFERENCES fk_accounts(id))")
+    _,err=pool.Exec(ctx,"INSERT INTO fk_keys (id,account_id) VALUES ('invalid','missing')")
+    checkViolation(err)
+    exec("INSERT INTO fk_accounts (id) VALUES ('a')")
+    exec("INSERT INTO fk_keys (id,account_id) VALUES ('one','a'),('optional',NULL)")
+    for _,query := range []string{"DELETE FROM fk_accounts WHERE id='a'", "UPDATE fk_accounts SET id='b' WHERE id='a'", "UPDATE fk_keys SET account_id='missing' WHERE id='one'"} {
+        _,err=pool.Exec(ctx,query)
+        checkViolation(err)
+    }
+    exec("DELETE FROM fk_keys WHERE id='one'")
+    exec("DELETE FROM fk_accounts WHERE id='a'")
+    // The parent may disappear between child insertion and commit.
+    // Either the delete or the child's commit must lose this race.
+    exec("INSERT INTO fk_accounts (id) VALUES ('racing')")
+    tx,err := pool.Begin(ctx)
+    must(t,err)
+    defer tx.Rollback(ctx)
+    _,err=tx.Exec(ctx,"INSERT INTO fk_keys (id,account_id) VALUES ('tentative','racing')")
+    must(t,err)
+    _,err=pool.Exec(ctx,"DELETE FROM fk_accounts WHERE id='racing'")
+    if err == nil {checkViolation(tx.Commit(ctx))} else {checkViolation(err); must(t,tx.Commit(ctx))}
+}

@@ -2533,7 +2533,9 @@ fn classify_sqlstate(msg: &str) -> &'static str {
         return "57014";
     }
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
-    if detail == "division by zero" {
+    if detail.starts_with("foreign key violation:") {
+        "23503"
+    } else if detail == "division by zero" {
         "22012" // division_by_zero
     } else if detail == "arithmetic overflow in div" {
         "22003" // numeric_value_out_of_range

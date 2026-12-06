@@ -2087,6 +2087,7 @@ pub struct CreateTableQuery {
     pub columns: Vec<CreateColumnDef>,
     /// Table-level UNIQUE constraints, including composite keys.
     pub unique_constraints: Vec<CreateUniqueConstraint>,
+    pub foreign_keys: Vec<reddb_types::Constraint>,
     /// IF NOT EXISTS flag
     pub if_not_exists: bool,
     /// Optional default TTL applied to newly inserted items in this collection.

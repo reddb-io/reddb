@@ -67,6 +67,7 @@ impl RuntimeSchemaPort for RedDBRuntime {
             description: None,
             columns: columns.into_iter().map(to_create_column_def).collect(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
             if_not_exists,
             default_ttl_ms,
             metrics_rollup_policies: Vec::new(),

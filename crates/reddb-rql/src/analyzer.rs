@@ -217,6 +217,7 @@ mod tests {
             description: None,
             columns,
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
             if_not_exists: true,
             default_ttl_ms: Some(60_000),
             metrics_rollup_policies: Vec::new(),

@@ -185,7 +185,7 @@ impl RedDB {
     /// Reparses PhysicalMetadataFile JSON only once per invalidation.
     /// Called 3× per insert (ensure_model, enforce_uniqueness, normalize_fields)
     /// so the cache is load-bearing for insert throughput.
-    fn contract_cache_map(
+    pub(crate) fn contract_cache_map(
         &self,
     ) -> std::sync::Arc<
         std::collections::HashMap<String, std::sync::Arc<crate::physical::CollectionContract>>,
