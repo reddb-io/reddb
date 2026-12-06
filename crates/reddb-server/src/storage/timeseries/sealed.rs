@@ -28,7 +28,7 @@ struct SeriesIdentity {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SealedSample {
     series: Arc<SeriesIdentity>,
-    timestamp_ns: u64,
+    pub timestamp_ns: u64,
     value_bits: u64,
     pub entity_id: u64,
     pub xmin: u64,

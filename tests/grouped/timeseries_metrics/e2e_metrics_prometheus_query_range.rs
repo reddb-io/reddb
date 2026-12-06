@@ -362,6 +362,112 @@ fn prometheus_replica_restores_rows_and_replays_tail_without_primary_block_addre
 }
 
 #[test]
+fn prometheus_retention_retires_affected_sealed_batches() {
+    const WRITER_PATH: &str = "REDDB_SEALED_RETENTION_TEST_WRITER_PATH";
+    const CLOCK: &str = "REDDB_SEALED_RETENTION_TEST_CLOCK";
+    const QUERY: &str = r#"temperature_c{room="lab"}"#;
+    let now = if let Ok(clock) = std::env::var(CLOCK) {
+        clock.parse().expect("fixture clock in seconds")
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after Unix epoch")
+            .as_secs() as i64
+    };
+    let expired = now - 7_200;
+    let recent = now - 60;
+    let expired_seconds = expired.to_string();
+    let assert_retained = |rt: &RedDBRuntime| {
+        let (status, response) = query_range(rt, QUERY, &expired_seconds, &expired_seconds, "1s");
+        assert_eq!(status, 200, "{response}");
+        assert!(matrix_results(&response).is_empty(), "{response}");
+
+        let start = recent.to_string();
+        let end = (recent + 1).to_string();
+        let (status, response) = query_range(rt, QUERY, &start, &end, "1s");
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(
+            matrix_results(&response)[0]["values"],
+            serde_json::json!([[recent, "21"], [recent + 1, "22"]])
+        );
+    };
+
+    if let Some(path) = std::env::var_os(WRITER_PATH) {
+        let rt = RedDBRuntime::with_options(sensor_options(Path::new(&path)))
+            .expect("open metrics writer");
+        exec(&rt, "CREATE METRICS sensors RETENTION 1 h");
+        write_sensors(
+            &rt,
+            "lab",
+            vec![sample(20.0, expired * 1_000), sample(21.0, recent * 1_000)],
+        );
+        assert!(
+            rt.seal_timeseries_blocks("sensors")
+                .expect("seal mixed batch")
+                > 0
+        );
+        write_sensors(&rt, "lab", vec![sample(22.0, (recent + 1) * 1_000)]);
+        assert_eq!(
+            rt.seal_timeseries_blocks("sensors")
+                .expect("seal recent batch"),
+            1
+        );
+        let batches = archive_locations(&rt);
+        assert_eq!(batches.len(), 2);
+        let mixed_pages: Vec<u32> =
+            serde_json::from_value(batches[0]["pages"].clone()).expect("mixed batch pages");
+        let store = rt.db().store();
+        let pager = store.pager().expect("metrics pager");
+        pager
+            .validate_owned_pages(&mixed_pages)
+            .expect("mixed batch owns its pages");
+
+        let (status, response) = query_range(&rt, QUERY, &expired_seconds, &expired_seconds, "1s");
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(
+            matrix_results(&response)[0]["values"],
+            serde_json::json!([[expired, "20"]])
+        );
+
+        rt.apply_retention_policy()
+            .expect("apply raw metrics retention");
+        assert_retained(&rt);
+        assert_eq!(archive_locations(&rt), batches[1..]);
+        for page in mixed_pages {
+            assert!(
+                pager.validate_owned_pages(&[page]).is_err(),
+                "page {page} is still allocated"
+            );
+        }
+        rt.apply_retention_policy()
+            .expect("repeat metrics retention");
+        assert_eq!(archive_locations(&rt), batches[1..]);
+        rt.checkpoint().expect("checkpoint retention outcome");
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("temporary metrics directory");
+    let path = dir.path().join("retention.rdb");
+    let writer = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "e2e_metrics_prometheus_query_range::prometheus_retention_retires_affected_sealed_batches",
+        ])
+        .env(WRITER_PATH, &path)
+        .env(CLOCK, now.to_string())
+        .status()
+        .expect("run retention writer process");
+    assert!(
+        writer.success(),
+        "retention writer process failed: {writer}"
+    );
+    let reopened =
+        RedDBRuntime::with_options(sensor_options(&path)).expect("reopen after retention");
+    assert_retained(&reopened);
+    assert_eq!(archive_locations(&reopened).len(), 1);
+}
+
+#[test]
 fn prometheus_query_range_returns_step_aligned_matrix_for_grafana_panel_fixture() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     ingest_fixture(&rt);
