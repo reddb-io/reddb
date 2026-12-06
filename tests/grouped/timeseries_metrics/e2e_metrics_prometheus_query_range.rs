@@ -118,6 +118,8 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
         matrix_results(&response)[0]["values"].clone()
     };
     let before = serde_json::json!([[1704067200, "20"], [1704067201, "20"], [1704067203, "23"]]);
+    let with_tail =
+        serde_json::json!([[1704067200, "20"], [1704067201, "21.5"], [1704067203, "23"]]);
     if let Some(path) = std::env::var_os(WRITER_PATH) {
         let rt = RedDBRuntime::with_options(options(std::path::Path::new(&path)))
             .expect("open metrics database");
@@ -144,6 +146,8 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
         );
         assert_eq!(query(&rt), before);
         rt.checkpoint().expect("checkpoint sealed metrics");
+        write(&rt, "lab", vec![sample(21.5, start_ms + 1_000)]);
+        assert_eq!(query(&rt), with_tail);
         return;
     }
 
@@ -158,18 +162,58 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
         .expect("run writer process");
     assert!(writer.success(), "writer process failed: {writer}");
     let reopened = RedDBRuntime::with_options(options(&path)).expect("reopen metrics checkpoint");
-    assert_eq!(query(&reopened), before);
+    let archive_locations = |runtime: &RedDBRuntime| {
+        let reddb_types::Value::Text(descriptor) = runtime
+            .db()
+            .store()
+            .try_get_storage_metadata("timeseries.sealed.sensors")
+            .expect("archive catalog read")
+            .expect("archive catalog exists")
+        else {
+            panic!("expected an archive catalog document")
+        };
+        serde_json::from_str::<Vec<JsonValue>>(&descriptor).expect("archive catalog document")
+    };
+    let original = archive_locations(&reopened);
+    assert_eq!(original.len(), 1);
+    assert_eq!(query(&reopened), with_tail);
+    assert_eq!(archive_locations(&reopened), original);
     assert_eq!(
         reopened
             .seal_timeseries_blocks("sensors")
-            .expect("projection already validated by query"),
-        0
+            .expect("seal the late sample"),
+        1
     );
+    let extended = archive_locations(&reopened);
+    assert_eq!(extended.len(), 2);
+    assert_eq!(
+        extended[0], original[0],
+        "the first seal keeps its original pages"
+    );
+    assert_eq!(query(&reopened), with_tail);
 
-    write(&reopened, "lab", vec![sample(21.5, start_ms + 1_000)]);
+    let store = reopened.db().store();
+    let manager = store.get_collection("sensors").expect("sensor collection");
+    let mut deleted = None;
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            if let reddb::storage::EntityData::TimeSeries(point) = &entity.data {
+                if point.timestamp_ns == (start_ms as u64) * 1_000_000
+                    && point.tags.get("room").is_some_and(|room| room == "lab")
+                {
+                    deleted = Some(entity.id);
+                    return false;
+                }
+            }
+            true
+        })
+        .expect("find the sealed sample in the row store");
+    store
+        .delete("sensors", deleted.expect("original sample"))
+        .expect("remove a covered row");
     assert_eq!(
         query(&reopened),
-        serde_json::json!([[1704067200, "20"], [1704067201, "21.5"], [1704067203, "23"]])
+        serde_json::json!([[1704067201, "21.5"], [1704067203, "23"]])
     );
 }
 

@@ -85,15 +85,25 @@ row path. Physical entity IDs let a reader match samples after reopen and
 preserve the source scan's tie-breaking order. Creator transaction IDs
 preserve visibility.
 
-The checkpoint flushes the block pages before publishing their addresses.
-It can replace the projection without changing the committed rows. A reader
-uses the projection for an unchanged source generation. After reopen, it
-checks the persisted projection against the raw samples before using it.
-An append, a deletion, a branch change, or a missing projection leaves the
-row reader available. This first version can seal up to 4,096 samples per
-collection and 512 samples per block. It keeps a compressed copy alongside
-the rows. Reclaiming raw rows and merging a sealed prefix with a live tail
-are follow-on storage changes.
+The checkpoint groups new samples by series and daily event-time window.
+It flushes the block pages before publishing their addresses and keeps the
+previous immutable batches in the catalog. The reader walks the physical
+source order and uses the sealed payload when a physical ID matches its
+verified projection. It reads uncovered rows normally under the same MVCC
+snapshot. A late arrival still has its own physical ID, even if its event
+time falls in a window that already has sealed blocks.
+
+The projection records exact physical membership. WAL byte offsets can be
+reused after checkpoint, so a physical ID is used for payload substitution
+and MVCC still determines visibility. An append outside the projected IDs
+does not invalidate the existing blocks. Reopen or a changed source
+generation triggers verification against the corresponding raw records.
+If verification fails, the reader uses raw rows and a later seal can
+rebuild the projection. This slice bounds the synchronous hybrid pass to
+20,480 rows and retains up to four batches of 4,096 samples, with up to
+512 samples per block. The raw rows are still the durable source.
+Partition pruning and reclamation of covered raw records remain follow-on
+storage changes.
 
 At 10,000 series scraped every ten seconds, a day has 86.4 million samples.
 At eight bytes each for timestamp and float, that is about 1.38 GB of logical

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use super::chunk::{points_from_column_block, TimeSeriesChunk};
 use crate::storage::unified::column_block::ColumnBlockError;
-use crate::storage::TimeSeriesData;
+use crate::storage::{EntityData, TimeSeriesData, UnifiedEntity};
+
+use super::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
 
 pub(crate) const MAX_SEALED_SAMPLES: usize = 4096;
 pub(crate) const MAX_SEALED_ARCHIVE_BYTES: usize = 256 * 1024;
@@ -33,7 +35,30 @@ pub(crate) struct SealedSample {
 }
 
 impl SealedSample {
-    pub fn from_point(point: &TimeSeriesData, entity_id: u64, xmin: u64) -> Self {
+    pub fn from_entity(entity: &UnifiedEntity) -> Option<Self> {
+        let point = projectable_point(entity)?;
+        Some(Self::from_point(point, entity.id.raw(), entity.xmin))
+    }
+
+    pub fn matches_entity(&self, entity: &UnifiedEntity) -> bool {
+        let Some(point) = projectable_point(entity) else {
+            return false;
+        };
+        self.entity_id == entity.id.raw()
+            && self.xmin == entity.xmin
+            && self.timestamp_ns == point.timestamp_ns
+            && self.value_bits == point.value.to_bits()
+            && self.series.metric == point.metric
+            && self.series.series_id == point.series_id
+            && self.series.tags.len() == point.tags.len()
+            && self
+                .series
+                .tags
+                .iter()
+                .all(|(key, value)| point.tags.get(key) == Some(value))
+    }
+
+    fn from_point(point: &TimeSeriesData, entity_id: u64, xmin: u64) -> Self {
         Self {
             series: Arc::new(SeriesIdentity {
                 metric: point.metric.clone(),
@@ -59,6 +84,14 @@ impl SealedSample {
     }
 }
 
+fn projectable_point(entity: &UnifiedEntity) -> Option<&TimeSeriesData> {
+    let EntityData::TimeSeries(point) = &entity.data else {
+        return None;
+    };
+    (entity.xmax == 0 && entity.branch_version().is_none() && point.fields.is_empty())
+        .then_some(point)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SeriesBlock {
     series: SeriesIdentity,
@@ -78,12 +111,16 @@ pub(crate) struct SealedSeriesArchive {
 impl SealedSeriesArchive {
     pub fn seal(collection: &str, samples: &[SealedSample]) -> Result<Self, ColumnBlockError> {
         assert!(samples.len() <= MAX_SEALED_SAMPLES);
-        let mut series = BTreeMap::<&SeriesIdentity, Vec<&SealedSample>>::new();
+        let mut series = BTreeMap::<(u64, &SeriesIdentity), Vec<&SealedSample>>::new();
         for sample in samples {
-            series.entry(&sample.series).or_default().push(sample);
+            let partition = sample.timestamp_ns / DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
+            series
+                .entry((partition, &sample.series))
+                .or_default()
+                .push(sample);
         }
         let mut blocks = Vec::new();
-        for (identity, mut points) in series {
+        for ((_, identity), mut points) in series {
             points.sort_by_key(|sample| (sample.timestamp_ns, sample.entity_id));
             for points in points.chunks(MAX_BLOCK_SAMPLES) {
                 let mut chunk = TimeSeriesChunk::with_max_points(
