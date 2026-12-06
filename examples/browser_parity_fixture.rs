@@ -7,6 +7,16 @@ use reddb::catalog::CollectionModel;
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
 fn main() {
+    // Match the native CLI/FFI worker stack when building on Windows.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(create_fixture)
+        .expect("start fixture worker")
+        .join()
+        .expect("fixture worker");
+}
+
+fn create_fixture() {
     let path = std::env::args_os().nth(1).expect("fixture path");
     let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
