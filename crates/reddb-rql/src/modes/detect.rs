@@ -58,7 +58,8 @@ pub fn detect_mode(input: &str) -> QueryMode {
     let first_token = lower.split_whitespace().next().unwrap_or("");
     if matches!(
         first_token,
-        "call"
+        "select"
+            | "call"
             | "begin"
             | "start"
             | "commit"
@@ -95,8 +96,7 @@ pub fn detect_mode(input: &str) -> QueryMode {
     ) {
         return QueryMode::Sql;
     }
-    if lower.starts_with("select ")
-        || lower.starts_with("from ")
+    if lower.starts_with("from ")
         || lower.starts_with("insert ")
         || lower.starts_with("update ")
         || lower.starts_with("delete ")

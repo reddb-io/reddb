@@ -775,13 +775,9 @@ impl RedDBRuntime {
                 let (mut fields, mut metadata) =
                     split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
                 let visitor = super::execution_context::VisitorInsert::active();
-                if select_conflict.is_some()
-                    || visitor
-                    || query
-                        .on_conflict
-                        .as_ref()
-                        .is_some_and(|clause| clause.target.is_none())
-                {
+                // Probe uniqueness with the same declared types used by storage
+                // (e.g. a BIGINT key arriving as a pgwire int64 parameter).
+                if visitor || query.on_conflict.is_some() {
                     fields = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                         self,
                         &self.db(),

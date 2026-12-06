@@ -319,4 +319,10 @@ func TestUpsertReturning(t *testing.T) {
 			t.Fatalf("upsert returned %v %q", id, got)
 		}
 	}
+	var label string
+	must(t, c.QueryRow(ctx, "SELECT\n -- persisted value\n label FROM registration WHERE id = $1", int64(1)).Scan(&label))
+	if label != "second" {
+		t.Fatalf("stored label %q", label)
+	}
+
 }
