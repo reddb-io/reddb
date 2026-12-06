@@ -1725,6 +1725,7 @@ impl RedDBRuntime {
             applied.metadata.as_ref(),
             true,
             changed_columns,
+            &applied.pre_mutation_fields,
         )?;
         Ok(())
     }

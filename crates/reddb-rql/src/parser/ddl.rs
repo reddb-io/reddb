@@ -95,8 +95,11 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            if name.is_some() || self.check(&Token::Unique) {
-                self.expect(Token::Unique)?;
+            let primary_key = self.match_primary_key()?;
+            if primary_key || name.is_some() || self.check(&Token::Unique) {
+                if !primary_key {
+                    self.expect(Token::Unique)?;
+                }
                 self.expect(Token::LParen)?;
                 let mut keys = vec![self.expect_ident()?];
                 while self.consume(&Token::Comma)? {
@@ -104,6 +107,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(Token::RParen)?;
                 unique_constraints.push(CreateUniqueConstraint {
+                    primary_key,
                     name,
                     columns: keys,
                 });
@@ -115,6 +119,17 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
+        for key in unique_constraints.iter().filter(|key| key.primary_key) {
+            for column in &mut columns {
+                if key
+                    .columns
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&column.name))
+                {
+                    column.not_null = true;
+                }
+            }
+        }
         Ok((columns, unique_constraints))
     }
 

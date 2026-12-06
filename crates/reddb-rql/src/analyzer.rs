@@ -83,6 +83,16 @@ fn analyze_unique_constraints(
     query: &CreateTableQuery,
 ) -> Result<Vec<reddb_types::Constraint>, AnalysisError> {
     let invalid = AnalysisError::InvalidUniqueConstraint;
+    if query.columns.iter().filter(|col| col.primary_key).count()
+        + query
+            .unique_constraints
+            .iter()
+            .filter(|key| key.primary_key)
+            .count()
+        > 1
+    {
+        return Err(invalid("a table may have only one primary key".into()));
+    }
     let mut names = HashSet::new();
     for column in &query.columns {
         for (enabled, prefix) in [
@@ -135,7 +145,8 @@ fn analyze_unique_constraints(
         let name = match &constraint.name {
             Some(name) => name.clone(),
             None => {
-                let base = format!("uniq_{}", columns.join("_"));
+                let prefix = if constraint.primary_key { "pk" } else { "uniq" };
+                let base = format!("{prefix}_{}", columns.join("_"));
                 let mut name = base.clone();
                 let mut suffix = 2;
                 while !names.insert(name.to_ascii_lowercase()) {
@@ -146,8 +157,15 @@ fn analyze_unique_constraints(
             }
         };
         resolved.push(
-            reddb_types::Constraint::new(name, reddb_types::ConstraintType::Unique)
-                .on_columns(columns),
+            reddb_types::Constraint::new(
+                name,
+                if constraint.primary_key {
+                    reddb_types::ConstraintType::PrimaryKey
+                } else {
+                    reddb_types::ConstraintType::Unique
+                },
+            )
+            .on_columns(columns),
         );
     }
     Ok(resolved)
@@ -221,10 +239,12 @@ mod tests {
         let mut query = create_table(vec![column("LeftKey", "INT"), column("RightKey", "TEXT")]);
         query.unique_constraints = vec![
             CreateUniqueConstraint {
+                primary_key: false,
                 name: None,
                 columns: vec!["leftkey".into(), "RIGHTKEY".into()],
             },
             CreateUniqueConstraint {
+                primary_key: false,
                 name: Some("uniq_LeftKey_RightKey".into()),
                 columns: vec!["RightKey".into(), "LeftKey".into()],
             },

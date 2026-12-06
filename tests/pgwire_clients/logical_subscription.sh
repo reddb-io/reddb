@@ -11,9 +11,14 @@ cleanup() {
   if [ -f "$lab/sub/postmaster.pid" ]; then pg_ctl -D "$lab/sub" -m immediate -w stop >/dev/null; fi
   if [ -f "$lab/pub/postmaster.pid" ]; then pg_ctl -D "$lab/pub" -m immediate -w stop >/dev/null; fi
   if [ -n "$red_pid" ]; then kill "$red_pid" 2>/dev/null || true; wait "$red_pid" 2>/dev/null || true; fi
+  if [ "${1:-0}" -ne 0 ]; then
+    for log in "$lab/pub.log" "$lab/sub.log"; do
+      if [ -f "$log" ]; then tail -n 30 "$log" >&2; fi
+    done
+  fi
   rm -rf "$lab"
 }
-trap cleanup EXIT
+trap 'cleanup $?' EXIT
 umask 077
 password=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
 printf '%s\n' "$password" >"$lab/password"

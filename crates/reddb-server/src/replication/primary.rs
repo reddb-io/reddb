@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use reddb_file::{ReplicationSlot, ReplicationSlotInvalidationCause};
 use tracing::warn;
 
+mod pg_slots;
 mod slots;
 use slots::{
     load_replication_slot_catalog, load_replication_slots, persist_replication_slot_catalog,
@@ -522,6 +523,7 @@ pub struct PrimaryReplication {
     primary_replica_file_plan: Option<reddb_file::PrimaryReplicaFilePlan>,
     primary_replica_wal_lock: Mutex<()>,
     slots: RwLock<BTreeMap<String, ReplicationSlot>>,
+    pg_slots: parking_lot::Mutex<pg_slots::PgSlots>,
     slot_timeline: reddb_file::TimelineId,
     slot_retention_max_lag_lsn: u64,
     slot_idle_timeout_ms: u64,
@@ -741,6 +743,7 @@ impl PrimaryReplication {
             slot_catalog_path,
             primary_replica_file_plan,
             primary_replica_wal_lock: Mutex::new(()),
+            pg_slots: Default::default(),
             slots: RwLock::new(slots),
             // Legacy JSON cannot encode a timeline. Native catalogs are
             // rebound to authoritative history by new_with_store instead.
@@ -831,6 +834,7 @@ impl PrimaryReplication {
         {
             super::metadata::retire_legacy(path)?;
         }
+        primary.pg_slots = parking_lot::Mutex::new(pg_slots::PgSlots::load(&store)?);
         primary.metadata_store = Some(store);
         Ok(primary)
     }
@@ -1189,6 +1193,7 @@ impl PrimaryReplication {
             .values()
             .filter(|slot| slot.invalidation_reason.is_none())
             .map(|slot| slot.restart_lsn)
+            .chain(self.pg_slots.lock().floor())
             .min()
     }
 

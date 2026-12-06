@@ -2069,6 +2069,7 @@ pub struct DeleteQuery {
 /// A table-level UNIQUE declaration; unnamed constraints receive a stable catalog name.
 #[derive(Debug, Clone)]
 pub struct CreateUniqueConstraint {
+    pub primary_key: bool,
     pub name: Option<String>,
     pub columns: Vec<String>,
 }

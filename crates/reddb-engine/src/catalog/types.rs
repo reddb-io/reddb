@@ -125,6 +125,7 @@ pub struct CollectionContract {
     /// metrics-specific raw sample retention contract.
     pub metrics_raw_retention_ms: Option<u64>,
     /// Metrics rollup tiers declared by `CREATE METRICS ... DOWNSAMPLE`.
+    pub pg_publications: Vec<String>,
     pub metrics_rollup_policies: Vec<String>,
     /// Metrics tenant identity source. Defaults to current tenant context and
     /// can be declared as a stable identity path for future ingestion slices.

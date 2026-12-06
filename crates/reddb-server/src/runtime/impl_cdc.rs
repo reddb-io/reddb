@@ -5,6 +5,43 @@ use crate::runtime::impl_core::current_connection_id;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl RedDBRuntime {
+    pub(super) fn published_old_key(
+        &self,
+        collection: &str,
+        fields: &[(String, reddb_types::Value)],
+    ) -> RedDBResult<Option<Vec<(String, String)>>> {
+        if self.db().replication.is_none() {
+            return Ok(None);
+        }
+        let Some(contract) = self.db().collection_contract_arc(collection) else {
+            return Ok(None);
+        };
+        if contract.pg_publications.is_empty() {
+            return Ok(None);
+        }
+        let table = contract.table_def.as_ref().ok_or_else(|| {
+            RedDBError::InvalidOperation(format!(
+                "published relation {collection} has no table definition"
+            ))
+        })?;
+        let mut key = Vec::with_capacity(table.primary_key.len());
+        for name in &table.primary_key {
+            let value = fields
+                .iter()
+                .find(|(column, _)| column == name)
+                .and_then(|(_, value)| crate::wire::postgres::value_to_pg_wire_bytes(value))
+                .ok_or_else(|| {
+                    RedDBError::InvalidOperation(format!("missing replica identity column {name}"))
+                })?;
+            key.push((
+                name.clone(),
+                String::from_utf8(value)
+                    .map_err(|error| RedDBError::InvalidOperation(error.to_string()))?,
+            ));
+        }
+        Ok(Some(key))
+    }
+
     fn latest_metadata_for(
         &self,
         collection: &str,
@@ -57,6 +94,7 @@ impl RedDBRuntime {
                     .as_ref()
                     .map(|e| UnifiedStore::serialize_entity(e, store.format_version())),
                 metadata: self.latest_metadata_for(collection, entity_id),
+                old_key: None,
                 refresh_records: None,
                 range_id: None,
                 ownership_epoch: None,
@@ -120,6 +158,25 @@ impl RedDBRuntime {
         entity_kind: &str,
         replaced_id: Option<EntityId>,
     ) -> RedDBResult<u64> {
+        self.cdc_emit_with_identity(
+            operation,
+            collection,
+            entity_id,
+            entity_kind,
+            replaced_id,
+            None,
+        )
+    }
+
+    pub(super) fn cdc_emit_with_identity(
+        &self,
+        operation: crate::replication::cdc::ChangeOperation,
+        collection: &str,
+        entity_id: u64,
+        entity_kind: &str,
+        replaced_id: Option<EntityId>,
+        old_key: Option<Vec<(String, String)>>,
+    ) -> RedDBResult<u64> {
         let lsn = self
             .inner
             .cdc
@@ -154,6 +211,7 @@ impl RedDBRuntime {
                     .as_ref()
                     .map(|entity| UnifiedStore::serialize_entity(entity, store.format_version())),
                 metadata: self.latest_metadata_for(collection, entity_id),
+                old_key,
                 refresh_records: None,
                 range_id: None,
                 ownership_epoch: None,
@@ -170,6 +228,7 @@ impl RedDBRuntime {
                     entity_kind: entity_kind.to_owned(),
                     entity_bytes: None,
                     metadata: None,
+                    old_key: None,
                     refresh_records: None,
                     range_id: record.range_id,
                     ownership_epoch: record.ownership_epoch,
@@ -253,6 +312,7 @@ impl RedDBRuntime {
             metadata,
             invalidate_cache,
             None,
+            &[],
         )
     }
 
@@ -271,6 +331,7 @@ impl RedDBRuntime {
         metadata: Option<&crate::storage::Metadata>,
         invalidate_cache: bool,
         changed_columns: Option<Vec<String>>,
+        previous_fields: &[(String, reddb_types::Value)],
     ) -> RedDBResult<u64> {
         if invalidate_cache {
             self.invalidate_result_cache();
@@ -306,6 +367,11 @@ impl RedDBRuntime {
                     .map(metadata_to_json)
                     .map(server_json_to_wire_json)
                     .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
+                old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
+                    self.published_old_key(collection, previous_fields)?
+                } else {
+                    None
+                },
                 refresh_records: None,
                 range_id: None,
                 ownership_epoch: None,

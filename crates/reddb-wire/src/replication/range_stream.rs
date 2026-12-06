@@ -447,6 +447,7 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1]),
             metadata: None,
+            old_key: None,
             refresh_records: None,
             range_id,
             ownership_epoch: epoch,

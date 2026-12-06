@@ -72,6 +72,9 @@ impl PhysicalMetadataFile {
             tree_definitions: previous
                 .map(|previous| previous.tree_definitions.clone())
                 .unwrap_or_default(),
+            pg_publication_names: previous
+                .map(|m| m.pg_publication_names.clone())
+                .unwrap_or_default(),
             collection_ttl_defaults_ms: previous
                 .map(|previous| previous.collection_ttl_defaults_ms.clone())
                 .unwrap_or_default(),
@@ -312,6 +315,7 @@ impl PhysicalMetadataFile {
                 .iter()
                 .map(|definition| tree_definition_to_json(definition).to_string_compact())
                 .collect(),
+            pg_publication_names: self.pg_publication_names.clone(),
             collection_ttl_defaults_ms: self.collection_ttl_defaults_ms.clone(),
             collection_contracts_json: self
                 .collection_contracts
@@ -378,6 +382,7 @@ impl PhysicalMetadataFile {
                 "tree_definitions",
                 tree_definition_from_json,
             )?,
+            pg_publication_names: envelope.pg_publication_names,
             collection_ttl_defaults_ms: envelope.collection_ttl_defaults_ms,
             collection_contracts: parse_document_fragments(
                 &envelope.collection_contracts_json,

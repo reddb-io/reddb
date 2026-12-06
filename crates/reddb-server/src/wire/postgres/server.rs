@@ -1662,6 +1662,11 @@ where
         }
         return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
     }
+    if super::replication::publication_ddl(stream, runtime, auth_context, sql, transaction_status())
+        .await?
+    {
+        return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+    }
     if let Some(db) = logical_db {
         if super::replication::command(stream, runtime, auth_context, db, sql).await? {
             return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;

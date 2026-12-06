@@ -175,6 +175,38 @@ impl RedDBRuntime {
         })
     }
 
+    pub(super) fn stage_published_delete(
+        &self,
+        collection: &str,
+        id: EntityId,
+        key: Vec<(String, String)>,
+    ) -> RedDBResult<()> {
+        let xid = self
+            .current_xid()
+            .expect("transactional delete has a writer");
+        let record = ChangeRecord {
+            term: self.current_replication_term(),
+            lsn: 0,
+            timestamp: crate::utils::now_unix_millis(),
+            operation: ChangeOperation::Delete,
+            collection: collection.to_string(),
+            entity_id: id.raw(),
+            entity_kind: "entity".into(),
+            entity_bytes: None,
+            metadata: None,
+            old_key: Some(key),
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        self.inner
+            .pending_logical_records
+            .lock()
+            .entry(current_connection_id())
+            .or_default()
+            .push(xid, record)
+    }
+
     pub(super) fn commit_transactional_replication(
         &self,
         connection_id: u64,
@@ -196,6 +228,15 @@ impl RedDBRuntime {
             .filter(|(xid, _)| !self.snapshot_manager().is_aborted(*xid))
             .collect();
         let mut outbox_xid = retained.first().map(|(xid, _)| *xid).unwrap_or(0);
+        // Published deletes were staged at the mutation, in statement order. Other
+        // tombstones (including KV and queues) still arrive through the commit list.
+        let staged_deletes: std::collections::HashSet<_> = retained
+            .iter()
+            .filter(|(_, record)| {
+                record.operation == ChangeOperation::Delete && record.old_key.is_some()
+            })
+            .map(|(xid, record)| (*xid, record.collection.clone(), record.entity_id))
+            .collect();
         let mut records: Vec<_> = retained.into_iter().map(|(_, record)| record).collect();
         if self.inner.db.replication.is_some() {
             for (collection, id, xid, _, _) in self
@@ -218,6 +259,9 @@ impl RedDBRuntime {
                     id.raw(),
                     "entity",
                 );
+                if staged_deletes.contains(&(*xid, collection.clone(), id.raw())) {
+                    continue;
+                }
                 records.push(ChangeRecord {
                     term: self.current_replication_term(),
                     lsn: cdc_lsn,
@@ -228,6 +272,7 @@ impl RedDBRuntime {
                     entity_kind: "entity".into(),
                     entity_bytes: None,
                     metadata: None,
+                    old_key: None,
                     refresh_records: None,
                     range_id: None,
                     ownership_epoch: None,
@@ -377,6 +422,7 @@ impl RedDBRuntime {
             entity_id: 0,
             entity_bytes: Some(crate::physical::serialize_collection_contracts(&[contract])),
             metadata: tenant.map(Into::into),
+            old_key: None,
             refresh_records: None,
             range_id: None,
             ownership_epoch: None,

@@ -131,6 +131,7 @@ pub fn change_record_from_entity(
         entity_kind: entity_kind.into(),
         entity_bytes,
         metadata: metadata.map(server_json_to_wire_json),
+        old_key: None,
         refresh_records: None,
         // Issue #991 — range authority is stamped by callers that route the
         // change through the ownership catalog via `with_range_authority`;
@@ -538,6 +539,7 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1, 2, 3]),
             metadata: Some(server_json_to_wire_json(crate::json!({"role": "admin"}))),
+            old_key: None,
             refresh_records: None,
             range_id: None,
             ownership_epoch: None,
