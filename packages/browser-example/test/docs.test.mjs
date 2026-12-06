@@ -400,6 +400,7 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     const switched = await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
       await e.restore(new File([await e.backup()], 'fare-copy.rdb'))
+      const saved = (await e.query(e.latestFareSql)).rows
       await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 81500, 1780876800000000002)")
       const get = async cache => {
         const res = await fetch('./api/latest-fare', { cache })
@@ -408,10 +409,11 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
       const fresh = await get('no-store')
       await e.query("DROP TIMESERIES fare_ticks")
       await e.query("CREATE TIMESERIES fare_ticks")
-      return [fresh, await get('reload')]
+      return [saved, fresh, await get('reload')]
     }, url)
-    assert.deepEqual(switched[0], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ns: '1780876800000000002', quoted_at_ms: 1780876800000, fare_cents: 81500 }])
-    assert.deepEqual(switched[1], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
+    assert.deepEqual(switched[0], [[{ $uint: '1780876800000000001' }, 90000]])
+    assert.deepEqual(switched[1], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ns: '1780876800000000002', quoted_at_ms: 1780876800000, fare_cents: 81500 }])
+    assert.deepEqual(switched[2], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
   } finally { await page.close() }
 })
 
@@ -929,6 +931,13 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.getByText('Backup restored as a separate database.').waitFor()
   const restored = await database.inputValue()
   assert.notEqual(restored, original)
+  const journalNames = () => page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory()
+    const dir = await root.getDirectoryHandle('reddb-browser-journals')
+    const names = []
+    for await (const name of dir.keys()) names.push(name)
+    return names.sort()
+  })
   await page.reload()
   await page.getByRole('button', { name: 'Explore data' }).click()
   await page.getByLabel('Collection', { exact: true }).selectOption('stations')
@@ -941,13 +950,17 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.getByRole('button', { name: 'Delete database' }).click()
   const confirm = page.getByRole('alertdialog')
   assert.ok((await confirm.innerText()).includes(restored + '.rdb'))
+  const beforeDelete = await journalNames()
+  assert.ok(beforeDelete.includes(restored + '.rdb'))
   await confirm.getByRole('button', { name: 'Cancel' }).click()
   await confirm.waitFor({ state: 'hidden' })
   assert.equal(await database.inputValue(), restored)
+  assert.deepEqual(await journalNames(), beforeDelete)
   await page.getByRole('button', { name: 'Delete database' }).click()
   await confirm.getByRole('button', { name: 'Delete file' }).click()
   await page.getByText('Database deleted.').waitFor()
   assert.deepEqual(await database.locator('option').evaluateAll(items => items.map(item => item.value)), ['', original])
+  assert.deepEqual(await journalNames(), beforeDelete.filter(file => file !== restored + '.rdb'))
   await database.selectOption(original)
   await page.getByText('Database opened.').waitFor()
   await page.getByRole('tab', { name: 'Queries' }).click()
@@ -958,9 +971,55 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await confirm.getByRole('button', { name: 'Delete file' }).click()
   await page.getByText('Database deleted.').waitFor()
   await page.getByRole('button', { name: 'Explore data' }).click()
+  assert.deepEqual(await journalNames(), [])
   await page.getByRole('button', { name: 'Create local database' }).waitFor()
   await closeExplorer(page)
   await page.getByRole('tab', { name: 'Queries' }).click()
   await page.getByText('0 queries this session').waitFor()
   await page.close()
+})
+
+test('deleting an older selected file succeeds without a journal directory', async () => {
+  const page = await browser.newPage()
+  try {
+    const name = 'reddb-docs-samples-v1-1'
+    await page.addInitScript(name => sessionStorage.setItem('reddb-docs-selected-database', name), name)
+    await page.goto(url)
+    const remaining = await page.evaluate(async ({ rootUrl, name }) => {
+      const root = await navigator.storage.getDirectory()
+      const files = await root.getDirectoryHandle('reddb-browser', { create: true })
+      await files.getFileHandle(name + '.rdb', { create: true })
+      const engine = await import(new URL('browser/docs-engine.js', rootUrl))
+      await engine.deleteFile(name)
+      return engine.files()
+    }, { rootUrl: url, name })
+    assert.deepEqual(remaining, [])
+  } finally { await page.close() }
+})
+
+test('deleting a closed file removes its residual WAL and preserves a neighboring file and WAL', async () => {
+  const page = await browser.newPage()
+  try {
+    const name = 'reddb-docs-samples-v1-1', other = 'reddb-docs-samples-v1-2'
+    await page.addInitScript(name => sessionStorage.setItem('reddb-docs-selected-database', name), name)
+    await page.goto(url)
+    const remaining = await page.evaluate(async ({ rootUrl, name, other }) => {
+      const root = await navigator.storage.getDirectory()
+      const files = await root.getDirectoryHandle('reddb-browser', { create: true })
+      const logs = await root.getDirectoryHandle('reddb-browser-journals', { create: true })
+      for (const id of [name, other]) {
+        await files.getFileHandle(id + '.rdb', { create: true })
+        const wal = await logs.getFileHandle(id + '.rdb', { create: true })
+        const writer = await wal.createWritable()
+        await writer.write(id)
+        await writer.close()
+      }
+      const engine = await import(new URL('browser/docs-engine.js', rootUrl))
+      await engine.deleteFile(name)
+      const journals = []
+      for await (const [key, file] of logs.entries()) journals.push([key, await (await file.getFile()).text()])
+      return [await engine.files(), journals]
+    }, { rootUrl: url, name, other })
+    assert.deepEqual(remaining, [[other], [[other + '.rdb', other]]])
+  } finally { await page.close() }
 })
