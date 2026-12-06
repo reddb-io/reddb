@@ -58,7 +58,7 @@ def green(row, names, expected):
     return row["exit"] == 0 and row["passed"] == 350 and not row["failed"] and names == expected
 
 
-baseline = {t: run(t, "baseline", ORIGINAL) for t in TREES}
+baseline = {t: run(t, "baseline", ORIGINAL, limit=2400 if t == "blaze" else 480) for t in TREES}
 reference = baseline["cargo"][1]
 eligible = []
 for tool in TREES:
