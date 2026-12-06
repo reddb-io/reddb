@@ -290,6 +290,61 @@ impl RedDB {
         self.collection_contract_cache.insert(contract);
     }
 
+    /// Replace the publication and all of its table memberships in one catalog write.
+    pub(crate) fn change_pg_publication(
+        &self,
+        name: &str,
+        tables: Option<&[String]>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let _publication = self.store.vault_publication_lock.lock();
+        let metadata = self.load_or_bootstrap_physical_metadata(false)?;
+        let exists = metadata
+            .pg_publication_names
+            .iter()
+            .any(|entry| entry == name);
+        if exists == tables.is_some() {
+            return Err(if exists {
+                "publication already exists"
+            } else {
+                "publication does not exist"
+            }
+            .into());
+        }
+        if let Some(tables) = tables {
+            for table in tables {
+                if !metadata.collection_contracts.iter().any(|contract| {
+                    contract.name == *table
+                        && contract
+                            .table_def
+                            .as_ref()
+                            .is_some_and(|def| !def.primary_key.is_empty())
+                }) {
+                    return Err(format!(
+                        "publication requires an existing table with a primary key: {table}"
+                    )
+                    .into());
+                }
+            }
+        }
+        self.update_collection_contract_metadata(|metadata| {
+            if let Some(tables) = tables {
+                metadata.pg_publication_names.push(name.to_owned());
+                for contract in &mut metadata.collection_contracts {
+                    if tables.contains(&contract.name) {
+                        contract.pg_publications.push(name.to_owned());
+                    }
+                }
+            } else {
+                metadata.pg_publication_names.retain(|entry| entry != name);
+                for contract in &mut metadata.collection_contracts {
+                    contract.pg_publications.retain(|entry| entry != name);
+                }
+            }
+        })?;
+        self.invalidate_collection_contract_cache();
+        Ok(())
+    }
+
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,

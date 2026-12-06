@@ -87,6 +87,12 @@ pub fn encode_physical_metadata_document_root_json(
             &document.tree_definitions_json,
         )?,
     );
+    if !document.pg_publication_names.is_empty() {
+        root.insert(
+            "pg_publication_names".into(),
+            string_array_json(&document.pg_publication_names),
+        );
+    }
     root.insert(
         "collection_ttl_defaults_ms".to_string(),
         serde_json::Value::Object(
@@ -154,6 +160,12 @@ pub fn decode_physical_metadata_document_root_json(
         graph_projections_json: optional_json_fragment_array(root, "graph_projections")?,
         analytics_jobs_json: optional_json_fragment_array(root, "analytics_jobs")?,
         tree_definitions_json: optional_json_fragment_array(root, "tree_definitions")?,
+        pg_publication_names: match root.get("pg_publication_names") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|err| {
+                RdbFileError::InvalidOperation(format!("invalid publication catalog: {err}"))
+            })?,
+            None => Vec::new(),
+        },
         collection_ttl_defaults_ms: optional_u64_map(root, "collection_ttl_defaults_ms")?,
         collection_contracts_json: optional_json_fragment_array(root, "collection_contracts")?,
         hypertables_json: optional_json_fragment_array(root, "hypertables")?,
@@ -1221,6 +1233,12 @@ fn collection_contract_json_value(contract: &PhysicalCollectionContract) -> serd
         "metrics_raw_retention_ms".to_string(),
         optional_u64_json(contract.metrics_raw_retention_ms),
     );
+    if !contract.pg_publications.is_empty() {
+        object.insert(
+            "pg_publications".to_string(),
+            string_array_json(&contract.pg_publications),
+        );
+    }
     object.insert(
         "metrics_rollup_policies".to_string(),
         string_array_json(&contract.metrics_rollup_policies),
@@ -1333,6 +1351,12 @@ fn collection_contract_from_json_value(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true),
         metrics_raw_retention_ms: optional_u64_field(object, "metrics_raw_retention_ms")?,
+        pg_publications: match object.get("pg_publications") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|err| {
+                RdbFileError::InvalidOperation(format!("invalid publication membership: {err}"))
+            })?,
+            None => Vec::new(),
+        },
         metrics_rollup_policies: string_array_from_json(object.get("metrics_rollup_policies"))
             .unwrap_or_default(),
         metrics_tenant_identity: optional_string_field(object, "metrics_tenant_identity")?,

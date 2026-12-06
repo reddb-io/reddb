@@ -51,6 +51,12 @@ impl RedDBRuntime {
         let active_xid = self.current_xid();
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
+        let published = self.db().replication.is_some()
+            && self
+                .db()
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| !contract.pg_publications.is_empty());
+        let mut old_keys = HashMap::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         let mut physical_delete_ids = Vec::new();
         let mut index_delete_fields = Vec::new();
@@ -117,6 +123,12 @@ impl RedDBRuntime {
                 if capture_pre_images {
                     pre_images.insert(entity.id.raw(), super::mutation::entity_row_json(&entity));
                 }
+                if published {
+                    let fields = entity_row_fields_snapshot(&entity);
+                    if let Some(key) = self.published_old_key(collection, &fields)? {
+                        old_keys.insert(entity.id, key);
+                    }
+                }
                 preimages.push(entity);
             } else {
                 if !self.delete_candidate_matches_filter(collection, &entity, filter)? {
@@ -130,6 +142,11 @@ impl RedDBRuntime {
                     pre_images.insert(entity.id.raw(), super::mutation::entity_row_json(&entity));
                 }
                 let fields = entity_row_fields_snapshot(&entity);
+                if published {
+                    if let Some(key) = self.published_old_key(collection, &fields)? {
+                        old_keys.insert(entity.id, key);
+                    }
+                }
                 if !fields.is_empty() {
                     index_delete_fields.push((id, fields));
                 }
@@ -167,6 +184,11 @@ impl RedDBRuntime {
             let tombstoned_ids: Vec<_> = entities.into_iter().map(|entity| entity.id).collect();
             if active_xid.is_some() {
                 publication.finish_transaction(conn_id);
+                for id in tombstoned_ids {
+                    if let Some(key) = old_keys.remove(&id) {
+                        self.stage_published_delete(collection, id, key)?;
+                    }
+                }
             } else {
                 // With event capture, visibility and index removal wait for
                 // the outer WAL append. Failure there restores the preimages.
@@ -174,11 +196,13 @@ impl RedDBRuntime {
                 for id in tombstoned_ids {
                     changes.push((
                         id,
-                        self.cdc_emit(
+                        self.cdc_emit_with_identity(
                             crate::replication::cdc::ChangeOperation::Delete,
                             collection,
                             id.raw(),
                             "entity",
+                            None,
+                            old_keys.remove(&id),
                         )?,
                     ));
                 }
@@ -208,11 +232,13 @@ impl RedDBRuntime {
             store.context_index().remove_entity(*id);
             changes.push((
                 *id,
-                self.cdc_emit(
+                self.cdc_emit_with_identity(
                     crate::replication::cdc::ChangeOperation::Delete,
                     collection,
                     id.raw(),
                     "entity",
+                    None,
+                    old_keys.remove(id),
                 )?,
             ));
         }
@@ -286,13 +312,15 @@ impl RedDBRuntime {
         );
         let mut lsns = Vec::with_capacity(applied.len());
         for item in applied {
-            let lsn = self.cdc_emit_prebuilt(
+            let lsn = self.cdc_emit_prebuilt_with_columns(
                 crate::replication::cdc::ChangeOperation::Update,
                 &item.collection,
                 &item.entity,
                 update_cdc_item_kind(self, &item.collection, &item.entity),
                 item.metadata.as_ref(),
                 false,
+                None,
+                &item.pre_mutation_fields,
             )?;
             lsns.push(lsn);
         }

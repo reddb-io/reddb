@@ -272,6 +272,7 @@ pub struct PhysicalMetadataFile {
     pub graph_projections: Vec<PhysicalGraphProjection>,
     pub analytics_jobs: Vec<PhysicalAnalyticsJob>,
     pub tree_definitions: Vec<PhysicalTreeDefinition>,
+    pub pg_publication_names: Vec<String>,
     pub collection_ttl_defaults_ms: BTreeMap<String, u64>,
     pub collection_contracts: Vec<CollectionContract>,
     /// Persisted hypertable chunk spine (issue #866). Empty on legacy

@@ -143,7 +143,36 @@ impl RedDBRuntime {
         self.stage_logical_record(record, defer)
     }
 
-    fn stage_logical_record(&self, record: ChangeRecord, defer: bool) -> RedDBResult<()> {
+    fn capture_publication(&self, record: &mut ChangeRecord) {
+        if self.db().replication.is_none() || record.collection.is_empty() {
+            return;
+        }
+        let Some(contract) = self.db().collection_contract_arc(&record.collection) else {
+            return;
+        };
+        if contract.pg_publications.is_empty() {
+            return;
+        }
+        if let Some(def) = &contract.table_def {
+            record.publication = Some(reddb_wire::replication::change_record::PublishedRelation {
+                names: contract.pg_publications.clone(),
+                columns: contract
+                    .declared_columns
+                    .iter()
+                    .map(|col| {
+                        (
+                            col.name.clone(),
+                            crate::wire::postgres::pg_type_oid(&col.data_type),
+                            def.primary_key.contains(&col.name),
+                        )
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    fn stage_logical_record(&self, mut record: ChangeRecord, defer: bool) -> RedDBResult<()> {
+        self.capture_publication(&mut record);
         if let Some(xid) = self
             .current_xid()
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
@@ -175,6 +204,40 @@ impl RedDBRuntime {
         })
     }
 
+    pub(super) fn stage_published_delete(
+        &self,
+        collection: &str,
+        id: EntityId,
+        key: Vec<(String, String)>,
+    ) -> RedDBResult<()> {
+        let xid = self
+            .current_xid()
+            .expect("transactional delete has a writer");
+        let mut record = ChangeRecord {
+            term: self.current_replication_term(),
+            lsn: 0,
+            timestamp: crate::utils::now_unix_millis(),
+            operation: ChangeOperation::Delete,
+            collection: collection.to_string(),
+            entity_id: id.raw(),
+            entity_kind: "entity".into(),
+            entity_bytes: None,
+            metadata: None,
+            publication: None,
+            old_key: Some(key),
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        self.capture_publication(&mut record);
+        self.inner
+            .pending_logical_records
+            .lock()
+            .entry(current_connection_id())
+            .or_default()
+            .push(xid, record)
+    }
+
     pub(super) fn commit_transactional_replication(
         &self,
         connection_id: u64,
@@ -196,6 +259,15 @@ impl RedDBRuntime {
             .filter(|(xid, _)| !self.snapshot_manager().is_aborted(*xid))
             .collect();
         let mut outbox_xid = retained.first().map(|(xid, _)| *xid).unwrap_or(0);
+        // Published deletes were staged at the mutation, in statement order. Other
+        // tombstones (including KV and queues) still arrive through the commit list.
+        let staged_deletes: std::collections::HashSet<_> = retained
+            .iter()
+            .filter(|(_, record)| {
+                record.operation == ChangeOperation::Delete && record.old_key.is_some()
+            })
+            .map(|(xid, record)| (*xid, record.collection.clone(), record.entity_id))
+            .collect();
         let mut records: Vec<_> = retained.into_iter().map(|(_, record)| record).collect();
         if self.inner.db.replication.is_some() {
             for (collection, id, xid, _, _) in self
@@ -218,6 +290,9 @@ impl RedDBRuntime {
                     id.raw(),
                     "entity",
                 );
+                if staged_deletes.contains(&(*xid, collection.clone(), id.raw())) {
+                    continue;
+                }
                 records.push(ChangeRecord {
                     term: self.current_replication_term(),
                     lsn: cdc_lsn,
@@ -228,6 +303,8 @@ impl RedDBRuntime {
                     entity_kind: "entity".into(),
                     entity_bytes: None,
                     metadata: None,
+                    publication: None,
+                    old_key: None,
                     refresh_records: None,
                     range_id: None,
                     ownership_epoch: None,
@@ -377,6 +454,8 @@ impl RedDBRuntime {
             entity_id: 0,
             entity_bytes: Some(crate::physical::serialize_collection_contracts(&[contract])),
             metadata: tenant.map(Into::into),
+            publication: None,
+            old_key: None,
             refresh_records: None,
             range_id: None,
             ownership_epoch: None,
@@ -455,7 +534,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub(super) fn recover_transactional_replication(&self) -> RedDBResult<()> {
+    pub(crate) fn recover_transactional_replication(&self) -> RedDBResult<()> {
         if self.inner.db.replication.is_none() {
             return Ok(());
         }
@@ -554,6 +633,102 @@ fn replication_crash_point(point: &str) {
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+
+    #[test]
+    fn published_keys_survive_reopen_and_private_updates_keep_the_legacy_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("keys.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_storage_profile(
+                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                    )
+                    .unwrap()
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .unwrap()
+        };
+        {
+            let rt = open();
+            for table in ["items", "private_items"] {
+                rt.execute_query(&format!(
+                    "CREATE TABLE {table} (tenant_id TEXT, id INT, PRIMARY KEY (tenant_id,id))"
+                ))
+                .unwrap();
+            }
+            rt.db()
+                .change_pg_publication("p", Some(&["items".into()]))
+                .unwrap();
+            for table in ["items", "private_items"] {
+                rt.execute_query(&format!(
+                    "INSERT INTO {table} (tenant_id,id) VALUES ('a',1),('b',1)"
+                ))
+                .unwrap();
+            }
+            for sql in [
+                "BEGIN",
+                "SAVEPOINT s",
+                "UPDATE items SET id=9 WHERE tenant_id='a'",
+                "ROLLBACK TO s",
+                "UPDATE items SET id=2 WHERE tenant_id='a'",
+                "UPDATE items SET tenant_id='c' WHERE id=2",
+                "DELETE FROM items WHERE tenant_id='c'",
+                "UPDATE private_items SET id=2 WHERE tenant_id='a'",
+                "DELETE FROM private_items WHERE id=2",
+                "COMMIT",
+            ] {
+                rt.execute_query(sql).unwrap();
+            }
+        }
+        let rt = open();
+        let db = rt.db();
+        assert_eq!(
+            db.collection_contract_arc("items").unwrap().pg_publications,
+            ["p"]
+        );
+        let primary = db.replication.as_ref().unwrap();
+        let spool = primary.logical_wal_spool.as_ref().unwrap();
+        let mut keys = Vec::new();
+        let mut private_changes = 0;
+        for (_, bytes) in spool.read_since(0, 100).unwrap() {
+            let record = ChangeRecord::decode(&bytes).unwrap();
+            if record.operation != ChangeOperation::Transaction {
+                continue;
+            }
+            for nested in record.refresh_records.unwrap() {
+                let member = ChangeRecord::decode(&nested).unwrap();
+                if member.collection == "items" {
+                    assert_eq!(member.publication.unwrap().names, ["p"]);
+                    if matches!(
+                        member.operation,
+                        ChangeOperation::Update | ChangeOperation::Delete
+                    ) {
+                        keys.push(member.old_key.unwrap());
+                    } else {
+                        assert!(member.old_key.is_none());
+                    }
+                } else if member.collection == "private_items" {
+                    if matches!(
+                        member.operation,
+                        ChangeOperation::Update | ChangeOperation::Delete
+                    ) {
+                        private_changes += 1;
+                    }
+                    assert!(member.old_key.is_none());
+                    assert!(member.publication.is_none());
+                }
+            }
+        }
+        let key = |tenant: &str, id: &str| {
+            vec![
+                ("tenant_id".to_string(), tenant.to_string()),
+                ("id".to_string(), id.to_string()),
+            ]
+        };
+        assert_eq!(keys, vec![key("a", "1"), key("a", "2"), key("c", "2")]);
+        assert_eq!(private_changes, 2);
+    }
 
     #[test]
     fn retained_outbox_keeps_the_original_wire_encoding() {

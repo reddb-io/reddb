@@ -15,6 +15,14 @@ PSYCOPG_IMAGE="${PSYCOPG_IMAGE:-python:3.12-slim@sha256:423ed6ab25b1921a47752925
 PGX_IMAGE="${PGX_IMAGE:-golang:1.25@sha256:f188e8c16ea47a8b22d2bdcf6d9bcd07b63ea7876c199749c07bf31e0ab33bad}"
 PGJDBC_IMAGE="${PGJDBC_IMAGE:-maven:3.9-eclipse-temurin-17@sha256:1ed5d1f54416b706707b4f3238f63a20bb06aab27c6d240090a2bb9ad895ed45}"
 
+# Keep RedDB and each real PostgreSQL subscriber in the same loopback-only namespace.
+result=0
+for version in 17.12 18.7 19.0; do
+  docker run --rm -i --network none --user postgres --tmpfs /tmp:rw,mode=1777 \
+    --mount "type=bind,source=$RED_BIN,target=/red,readonly" --entrypoint sh \
+    "postgres:${version}-trixie" -s -- /red < "$ROOT/tests/pgwire_clients/logical_subscription.sh" || result=1
+done
+
 cleanup() {
   if [[ -n "${PROXY_PID:-}" ]]; then kill "$PROXY_PID" 2>/dev/null || true; fi
   if [[ -n "${SERVER_PID:-}" ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi
@@ -80,3 +88,5 @@ run_client "pgjdbc" "$PGJDBC_IMAGE" 'mkdir -p /tmp/pgwire360-classes && mvn -q d
 python3 "$ROOT/tests/pgwire_clients/assert_extended.py" "$LOG_FILE"
 
 RED_BIN="$RED_BIN" bash "$ROOT/tests/pgwire_clients/libpq_versions.sh"
+
+exit "$result"

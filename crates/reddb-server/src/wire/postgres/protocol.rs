@@ -166,6 +166,10 @@ impl StartupParams {
 /// Backend (server → client) messages we emit.
 #[derive(Debug, Clone)]
 pub enum BackendMessage {
+    CopyOut(u16),
+    CopyBoth,
+    CopyData(Vec<u8>),
+    CopyDone,
     /// `R` — AuthenticationOk (subtype 0).
     AuthenticationOk,
     /// `R` — AuthenticationCleartextPassword (subtype 3). Prompts the
@@ -575,6 +579,15 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             buf.push(0);
             (b'N', buf)
         }
+        BackendMessage::CopyOut(columns) => {
+            let mut data = vec![0];
+            data.extend(columns.to_be_bytes());
+            data.resize(3 + 2 * usize::from(*columns), 0);
+            (b'H', data)
+        }
+        BackendMessage::CopyBoth => (b'W', vec![0, 0, 0]),
+        BackendMessage::CopyData(data) => (b'd', data.clone()),
+        BackendMessage::CopyDone => (b'c', vec![]),
         BackendMessage::EmptyQueryResponse => (b'I', Vec::new()),
     }
 }

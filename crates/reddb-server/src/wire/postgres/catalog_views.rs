@@ -436,7 +436,7 @@ fn pg_data_type(red_type: &str) -> String {
     .to_string()
 }
 
-pub(super) fn pg_type_oid(red_type: &str) -> u32 {
+pub(crate) fn pg_type_oid(red_type: &str) -> u32 {
     match pg_data_type(red_type).as_str() {
         "boolean" => 16,
         "bigint" => 20,
@@ -455,7 +455,7 @@ fn namespace_oid(name: &str) -> u32 {
     stable_oid(&format!("namespace:{name}"))
 }
 
-fn relation_oid(name: &str) -> u32 {
+pub(super) fn relation_oid(name: &str) -> u32 {
     stable_oid(&format!("relation:{name}"))
 }
 

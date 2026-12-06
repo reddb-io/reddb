@@ -972,6 +972,9 @@ impl RedDB {
                 updated_at: SystemTime::now(),
             },
             manifest_events,
+            pg_publication_names: previous
+                .map(|m| m.pg_publication_names.clone())
+                .unwrap_or_default(),
             collection_ttl_defaults_ms: previous
                 .map(|metadata| metadata.collection_ttl_defaults_ms.clone())
                 .unwrap_or_default(),
