@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { extname, resolve, sep } from 'node:path'
+import { tmpdir } from 'node:os'
+import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import { chromium, firefox } from 'playwright'
@@ -264,6 +265,41 @@ test('itinerary details follow the exact parallel edges returned by Wasm', () =>
   const result = flightResult(legs, details, 'Origin', 'Destination')
   assert.deepEqual(result.pathEdges, [2, 1])
   assert.deepEqual(result.rows, [['A', "O'Hare", 30, '€9.00'], ["O'Hare", 'B', 8, '€0.00']])
+})
+
+test('Lisbon to Rome reopens offline and routes from the saved local graph', { timeout: 300000 }, async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'reddb-itinerary-'))
+  const engine = browser.browserType()
+  const lab = url + 'algorithms/#lisbon-to-rome'
+  let context
+  try {
+    context = await engine.launchPersistentContext(profile)
+    const first = await context.newPage()
+    await first.goto(lab)
+    await first.locator('[data-example=itinerary] [data-run]').click()
+    await finished(first)
+    assert.deepEqual(await cells(first), ['LIS', 'FCO', '180', '€160.00'])
+    await first.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/algorithms/fare-api-worker.js'), undefined, { timeout: 120000 })
+    await context.close()
+    context = undefined
+
+    context = await engine.launchPersistentContext(profile, { offline: true })
+    const page = await context.newPage()
+    const response = await page.goto(lab)
+    assert.equal(response.fromServiceWorker(), true)
+    assert.equal(await page.evaluate(() => navigator.onLine), false)
+    await page.locator('[data-example=itinerary] [data-run]').click()
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    await drawer.getByText(/0 connections · €160.00/).waitFor({ timeout: 120000 })
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€160.00'])
+    await drawer.getByLabel('Route criterion').selectOption('flight-fare')
+    await drawer.getByText(/LIS → MAD → CIA · 1 connection · €95.00/).waitFor({ timeout: 120000 })
+    assert.deepEqual(await cells(page), ['LIS', 'MAD', '75', '€40.00', 'MAD', 'CIA', '145', '€55.00'])
+  } finally {
+    await context?.close()
+    await rm(profile, { recursive: true, force: true })
+  }
 })
 
 test('Lisbon to Rome reads local flights, compares city itineraries and records query and routing timings', async () => {

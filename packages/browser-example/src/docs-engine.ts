@@ -28,7 +28,7 @@ function remember(name: string) {
 }
 
 function databaseWorker() {
-  if (document.querySelector('[data-fare-request]')) {
+  if (document.querySelector('[data-fare-request], [data-example=itinerary]')) {
     return new Worker(new URL('./fare-db-worker.js', document.baseURI), { type: 'module' })
   }
   return new RedDBWorker()

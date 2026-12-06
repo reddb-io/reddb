@@ -32,9 +32,10 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 })()))
 self.addEventListener('fetch', event => {
   const request = event.request
-  if (request.url === endpoint) { event.respondWith(reply(event)); return }
+  if (__SERVE_FARES__ && request.url === endpoint) { event.respondWith(reply(event)); return }
   if (request.method !== 'GET') return
   const url = new URL(request.url)
+  url.hash = ''
   url.search = ''
   const target = request.mode === 'navigate' && url.href === self.registration.scope ? shell : url.href
   if (assets.has(target)) event.respondWith(caches.open(cacheName).then(async cache => await cache.match(target) || fetch(request)))
