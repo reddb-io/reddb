@@ -332,6 +332,9 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
                 timestamp_ns,
             )))
         }
+        "MAKE_INTERVAL_SECS" if args.len() == 1 => {
+            interval_seconds(&resolve_scalar_arg(args, 0, source)?)
+        }
         "NOW" | "CURRENT_TIMESTAMP" => Some(Value::TimestampMs(host.current_unix_ms())),
         "CURRENT_DATE" => Some(Value::Date((host.current_unix_ms() / 86_400_000) as i32)),
         "CURRENT_TIME" => Some(Value::Time(time_ms_since_midnight(host.current_unix_ms()))),

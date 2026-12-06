@@ -1176,7 +1176,8 @@ fn visit_projection_parameters<F: FnMut(&Expr)>(
     }
 }
 
-fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
+/// Visit the expressions carrying input parameters, including nested calls.
+pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
     match expr {
         QueryExpr::Function(command) => {
             if let reddb_rql::stored_function::FunctionCommand::Call { arguments, .. } =

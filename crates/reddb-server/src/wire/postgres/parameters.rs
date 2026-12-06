@@ -30,6 +30,15 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
     }
     // The prepared registry sized the slots from this same AST.
     let mut hints = vec![0; oids.len()];
+    reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
+        if let Expr::FunctionCall { name, args, .. } = expr {
+            if name == "MAKE_INTERVAL_SECS" {
+                if let [Expr::Parameter { index, .. }] = args.as_slice() {
+                    hints[*index] = PgOid::Float8.as_u32();
+                }
+            }
+        }
+    });
     if let QueryExpr::Table(q) = shape {
         for index in [q.limit_param, q.offset_param].into_iter().flatten() {
             hints[index] = PgOid::Int8.as_u32();

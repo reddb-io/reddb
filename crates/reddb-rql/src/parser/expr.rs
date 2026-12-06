@@ -684,6 +684,23 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, ParseError> {
         self.expect(Token::LParen)?;
 
+        // Keep the field name: the first positional argument of PostgreSQL
+        // make_interval is years, whereas secs measures elapsed time.
+        if function_name.eq_ignore_ascii_case("make_interval")
+            && matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("secs"))
+            && matches!(self.peek_next()?, Token::FatArrow)
+        {
+            self.advance()?;
+            self.expect(Token::FatArrow)?;
+            let seconds = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: "MAKE_INTERVAL_SECS".into(),
+                args: vec![seconds],
+                span: Span::new(start, self.position()),
+            });
+        }
+
         if function_name.eq_ignore_ascii_case("CAST") {
             let inner = self.parse_expr_prec(0)?;
             self.expect(Token::As)?;

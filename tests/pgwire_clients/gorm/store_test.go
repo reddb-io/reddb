@@ -326,3 +326,40 @@ func TestUpsertReturning(t *testing.T) {
 	}
 
 }
+
+func TestStaleInstances(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	_, err = c.Exec(ctx, "CREATE TABLE instance_sweep (id INTEGER PRIMARY KEY, last_seen TIMESTAMPTZ)")
+	must(t, err)
+	tx, err := c.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, "INSERT INTO instance_sweep (id,last_seen) VALUES (1,$1),(2,CURRENT_TIMESTAMP),(3,NULL)", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
+	must(t, err)
+	const q = "SELECT id FROM instance_sweep WHERE last_seen < (now() - make_interval(secs => $1)) ORDER BY id"
+	for _, tc := range []struct {
+		secs float64
+		want int
+	}{{1.25, 1}, {0, 1}, {-1, 2}} {
+		rows, err := tx.Query(ctx, q, tc.secs)
+		must(t, err)
+		n := 0
+		for rows.Next() {
+			var id int32
+			must(t, rows.Scan(&id))
+			n++
+			if int(id) != n {
+				t.Fatalf("unexpected stale ID %d", id)
+			}
+		}
+		must(t, rows.Err())
+		rows.Close()
+		if n != tc.want {
+			t.Fatalf("sweep(%v) returned %d rows, want %d", tc.secs, n, tc.want)
+		}
+	}
+}
