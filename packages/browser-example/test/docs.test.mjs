@@ -689,6 +689,36 @@ test('confirmed setup installs the complete flight database before a city or gra
   } finally { await page.close() }
 })
 
+test('a first-time itinerary recovers from an interrupted sample download after one confirmation', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'algorithms/#lisbon-to-rome')
+    await page.locator('[data-example=itinerary] [data-run]').click()
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    await drawer.getByRole('button', { name: 'Create local database' }).waitFor()
+    await page.evaluate(() => {
+      const fetch = window.fetch
+      window.sampleRequests = []
+      window.fetch = async (input, init) => {
+        const request = new Request(input, init)
+        if (!/flight-sample.*\.gz$/.test(request.url)) return fetch(input, init)
+        window.sampleRequests.push(request.cache)
+        if (window.sampleRequests.length > 1) return fetch(input, init)
+        const transfer = new AbortController()
+        const response = await fetch(request, { signal: transfer.signal })
+        transfer.abort()
+        return response
+      }
+    })
+    await drawer.getByRole('button', { name: 'Create local database' }).click()
+    const result = drawer.getByText(/LIS → FCO · 0 connections · €160.00/)
+    await result.or(drawer.locator('.tool-error')).waitFor({ timeout: 120000 })
+    assert.deepEqual(await drawer.locator('.tool-error').allTextContents(), [])
+    assert.deepEqual(await page.evaluate(() => window.sampleRequests), ['default', 'no-store'])
+    assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), ['reddb-docs-samples-v1-1'])
+  } finally { await page.close() }
+})
+
 test('a missing remembered file requires confirmation, retries a failed download, then reconnects on reload', async () => {
   const page = await browser.newPage()
   try {

@@ -12,7 +12,8 @@ self.addEventListener('install', event => event.waitUntil((async () => {
     // Read each binary completely before handing it to CacheStorage.
     const binaries = requests.filter(request => /\.(wasm|gz)$/.test(request.url))
     for (const request of binaries) {
-      const response = await fetch(request)
+      // Keep precaching from replacing the HTTP cache entry while Firefox reads it for setup.
+      const response = await fetch(request, { cache: 'no-store' })
       if (!response.ok) throw new Error('Could not cache ' + request.url + ' (' + response.status + ')')
       const headers = new Headers(response.headers)
       headers.delete('Content-Encoding')
@@ -33,7 +34,7 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 self.addEventListener('fetch', event => {
   const request = event.request
   if (__SERVE_FARES__ && request.url === endpoint) { event.respondWith(reply(event)); return }
-  if (request.method !== 'GET') return
+  if (request.method !== 'GET' || request.cache === 'no-store') return
   const url = new URL(request.url)
   url.hash = ''
   url.search = ''
