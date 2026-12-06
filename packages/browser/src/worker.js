@@ -64,6 +64,7 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
       if (!lock) throw error('FILE_BUSY', 'This artifact is already open in another worker or tab')
       let directory
       let journalDirectory, journal
+      let emptyJournal = false
       let created = false
       let opened = false
       try {
@@ -130,6 +131,7 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
         const lifetime = new Promise((resolveRelease) => { release = resolveRelease })
         resolve()
         await lifetime
+        if (journal) emptyJournal = synchronous(journal.getSize()) === 0
       } catch (failure) {
         const reported = sqlDatabase && failure.name === 'NotFoundError'
           ? error('DATABASE_NOT_FOUND', 'The local .rdb file does not exist') : failure
@@ -147,8 +149,8 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
         // existing destinations are always preserved.
         if ((restoring || kind === 'embedded') && created && !opened) {
           await directory.removeEntry(filename)
-          if (journal) await journalDirectory.removeEntry(filename)
         }
+        if (journal && (emptyJournal || (created && !opened))) await journalDirectory.removeEntry(filename)
       }
     })
     // Observe early lock/open failures, including ifAvailable returning null.
