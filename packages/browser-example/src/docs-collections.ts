@@ -9,7 +9,9 @@ export type ExplorerCollection = { name: string; view: CollectionView; sql: stri
 
 const identifier = (name: string) => '"' + name.replaceAll('"', '""') + '"'
 
-export function explorerCollections(rows: unknown[][]): ExplorerCollection[] {
+export async function explorerCollections(
+  rows: unknown[][], describe: (table: string) => Promise<{ rows: unknown[][] }>,
+): Promise<ExplorerCollection[]> {
   const collections: ExplorerCollection[] = []
   for (const [name, model] of rows) {
     if (typeof name !== 'string' || typeof model !== 'string') continue
@@ -30,9 +32,13 @@ export function explorerCollections(rows: unknown[][]): ExplorerCollection[] {
     } else if (model === 'time_series' && name === 'fare_ticks') {
       view = 'fareHistory'
       sql = fareHistorySql
-    } else if (model === 'table' && name === 'flight_airport_points') {
-      view = 'coordinates'
-      sql = 'SELECT code, position' + from + ' ORDER BY code LIMIT 100'
+    } else if (model === 'table') {
+      const fields = new Map((await describe(identifier(name))).rows.map(([column, type]) => [String(column), String(type).toLowerCase()]))
+      if (fields.size) sql = 'SELECT ' + [...fields.keys()].map(identifier).join(', ') + from + ' LIMIT 100'
+      if (name === 'flight_airport_points' && fields.has('code') && fields.get('position') === 'geopoint') {
+        view = 'coordinates'
+        sql = 'SELECT code, position' + from + ' ORDER BY code LIMIT 100'
+      }
     }
     collections.push({ name, view, sql })
   }

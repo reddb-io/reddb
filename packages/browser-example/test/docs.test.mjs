@@ -45,7 +45,7 @@ async function finished(page) {
   const create = dialog.getByRole('button', { name: 'Create local database' })
   await ready.or(create).first().waitFor()
   if (await create.isVisible()) await create.click()
-  // The first open restores the 50 MiB sample into the browser's private filesystem.
+  // The first open restores the sample into the browser's private filesystem.
   await ready.waitFor({ timeout: 120000 })
   assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
   if (await dialog.locator('[data-graph-explorer], .json-document').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()

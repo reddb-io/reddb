@@ -147,7 +147,7 @@ export async function openSample(report?: Progress) {
   const db = await connect(report)
   report?.('Reading the collection catalog…')
   const catalog = await db.query('SELECT name, model FROM red.collections WHERE internal=false ORDER BY name')
-  return explorerCollections(catalog.rows)
+  return explorerCollections(catalog.rows, table => db.query('DESCRIBE ' + table))
 }
 
 const countryQuery = 'SELECT key, value FROM country_names'
