@@ -611,3 +611,35 @@ func TestEmptyWildcardSchema(t *testing.T) {
 		rows.Close()
 	}
 }
+
+func TestMigrationCatalogExistence(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	for _, sql := range []string{
+		"CREATE TABLE meta_parent (id TEXT PRIMARY KEY)",
+		"CREATE TABLE meta_child (id TEXT PRIMARY KEY, parent_id TEXT, CONSTRAINT meta_fk FOREIGN KEY (parent_id) REFERENCES meta_parent(id))",
+		"CREATE INDEX meta_lookup ON meta_child (parent_id)",
+	} {
+		_, err = c.Exec(ctx, sql)
+		must(t, err)
+	}
+	for _, tc := range []struct{ sql, name string }{
+		{"SELECT count(*) FROM INFORMATION_SCHEMA.table_constraints WHERE table_schema = CURRENT_SCHEMA() AND table_name = $1 AND constraint_name = $2", "meta_fk"},
+		{"SELECT count(*) FROM pg_indexes WHERE tablename = $1 AND indexname = $2 AND schemaname = CURRENT_SCHEMA()", "meta_lookup"},
+	} {
+		for _, check := range []struct {
+			table, name string
+			want        int
+		}{
+			{"meta_child", tc.name, 1}, {"meta_parent", tc.name, 0}, {"meta_child", "absent", 0},
+		} {
+			var count int
+			must(t, c.QueryRow(ctx, tc.sql, check.table, check.name).Scan(&count))
+			if count != check.want {
+				t.Fatalf("%s.%s: got %d, want %d", check.table, check.name, count, check.want)
+			}
+		}
+	}
+}

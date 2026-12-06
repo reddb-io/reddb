@@ -7,6 +7,8 @@ pub(in crate::wire::postgres) enum MetadataQuery {
     CurrentDatabase,
     Tables,
     HasColumn,
+    HasConstraint,
+    HasIndex,
     Comment,
     Columns,
     UniqueNames,
@@ -34,6 +36,16 @@ impl MetadataQuery {
         if normalized == "SELECT count(*) FROM information_schema.tables WHERE table_schema = CURRENT_SCHEMA() \
             AND table_name = $1 AND table_type = $2" {
             return Some(Self::Tables);
+        }
+        if normalized.eq_ignore_ascii_case("SELECT count(*) FROM information_schema.table_constraints WHERE table_schema = CURRENT_SCHEMA() \
+            AND table_name = $1 AND constraint_name = $2") {
+            return Some(Self::HasConstraint);
+        }
+        if normalized.eq_ignore_ascii_case(
+            "SELECT count(*) FROM pg_indexes WHERE tablename = $1 \
+            AND indexname = $2 AND schemaname = CURRENT_SCHEMA()",
+        ) {
+            return Some(Self::HasIndex);
         }
         if normalized == "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, \
             c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, \
@@ -117,17 +129,42 @@ impl MetadataQuery {
                 vec![record(&["current_database"], vec![Value::text("reddb")])],
             ));
         }
-        if matches!(self, Self::Tables) {
+        if matches!(self, Self::Tables | Self::HasConstraint) {
             let rows = runtime
                 .execute_query("SELECT * FROM red.collections")?
                 .result
                 .records;
+            let table = text(0).filter(|name| {
+                rows.iter().any(|row| {
+                    !bool_value(row, "internal")
+                        && text_value_opt(row, "name").as_deref() == Some(*name)
+                })
+            });
+            let exists = match self {
+                Self::Tables => table.is_some() && text(1) == Some("BASE TABLE"),
+                _ => table
+                    .and_then(|name| runtime.db().collection_contract_arc(name))
+                    .is_some_and(|contract| {
+                        contract.table_def.as_ref().is_some_and(|def| {
+                            def.constraints
+                                .iter()
+                                .any(|c| Some(c.name.as_str()) == text(1))
+                        })
+                    }),
+            };
+            return Ok(count_result(usize::from(exists)));
+        }
+        if matches!(self, Self::HasIndex) {
+            let rows = runtime
+                .execute_query("SELECT * FROM red.indices")?
+                .result
+                .records;
             return Ok(count_result(
                 rows.iter()
-                    .filter(|r| {
-                        !bool_value(r, "internal")
-                            && text(1) == Some("BASE TABLE")
-                            && text_value_opt(r, "name").as_deref() == text(0)
+                    .filter(|row| {
+                        (bool_value(row, "declared") || bool_value(row, "queryable"))
+                            && text_value_opt(row, "collection").as_deref() == text(0)
+                            && text_value_opt(row, "name").as_deref() == text(1)
                     })
                     .count(),
             ));
