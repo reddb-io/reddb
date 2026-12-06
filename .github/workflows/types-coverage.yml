@@ -68,6 +68,30 @@ jobs:
           cp -a "$name/toolchain" "$BLAZE_HOME/toolchain"
           blaze --version
           test -f "$HOME/.blaze/toolchain/dd72ba6fe1c711eb3ec1f7cea8ab81303aa8971a5524cdb48c17bdd8c3740c52"
+      - name: Install the complete pinned Linux libclang chain (Blaze issue 3110)
+        run: |
+          set -euo pipefail
+          archive=LLVM-23.1.4-Linux-ARM64
+          digest=9b27cf263d711aa6ebfd4045ab241d947bd09b3cd19ffa5728f48a80c9eb3a91
+          shelf="$BLAZE_HOME/toolchain/clang/$digest"
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 -o "$archive.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/$archive.tar.xz"
+          echo "$digest  $archive.tar.xz" | sha256sum -c
+          mkdir -p "$shelf"
+          tar -xJf "$archive.tar.xz" --strip-components=1 -C "$shelf" --wildcards \
+            "$archive/bin/clang" "$archive/bin/clang++" "$archive/bin/clang-23" \
+            "$archive/bin/lld" "$archive/bin/llvm-ar" "$archive/bin/llvm-nm" \
+            "$archive/lib/clang" "$archive/lib/libclang.so*"
+          cd "$shelf"
+          sha256sum -c <<'SUMS'
+          c11d7b08bb42599a97e76a20ab358b21925691c298524044cc07ba7e3280ac30  bin/clang-23
+          207c085a4d247bbe42973241b8007c521c21a49f22ad2d7242261f2bf3efb2ca  bin/lld
+          f89e8a0cf2e73c42a0fed2ebd342cea28a3a2bd5e6370a45fff8552833f02743  bin/llvm-ar
+          83fcdd39d3222647b73a7d5c746e9568c0ffc56b4d9aecb97fa8227f50f2a22e  bin/llvm-nm
+          SUMS
+          readlink -e lib/libclang.so
+          cd "$RUNNER_TEMP/pilot-blaze"
+          blaze warm-toolchain
       - name: Compare test cases, mutation detection and edit latency
         run: python3 .github/scripts/blaze-native-pilot.py
       - name: Keep raw test output and timings
