@@ -175,14 +175,20 @@ fn main() {
             })
         ));
     }
-    for groups in [64, 1024, 8192, 32_768, 131_072, 262_144, 524_288] {
+    let reverse = std::env::var_os("REDDB_BENCH_REVERSE").is_some();
+    let mut cardinalities = [64, 1024, 8192, 32_768, 131_072, 262_144, 524_288];
+    if reverse {
+        cardinalities.reverse();
+    }
+    for groups in cardinalities {
         let rt = load(groups);
         let hits = rt.result_cache_metrics().0;
         for mode in [false, true] {
             run(&rt, groups, mode, false);
         }
         for round in 0..12 {
-            for partitioned in [round % 2 != 0, round % 2 == 0] {
+            let first = (round % 2 != 0) ^ reverse;
+            for partitioned in [first, !first] {
                 let (ms, _) = run(&rt, groups, partitioned, false);
                 println!("time,{groups},{round},{partitioned},{ms:.3}");
             }
