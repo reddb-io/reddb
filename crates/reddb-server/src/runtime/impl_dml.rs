@@ -3551,7 +3551,12 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let mut effective_filter = effective_delete_filter(query);
         let exists = if let Some(filter) = &mut effective_filter {
-            let plan = super::having_exists::DeleteExists::prepare(self, &query.table, filter)?;
+            let plan = super::having_exists::DeleteExists::prepare(
+                self,
+                &query.table,
+                filter,
+                query.where_expr.as_ref(),
+            )?;
             super::query_exec::bind_typed_filter(&self.db(), &query.table, &query.table, filter);
             plan
         } else {

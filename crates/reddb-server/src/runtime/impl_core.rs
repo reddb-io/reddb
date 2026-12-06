@@ -2855,7 +2855,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn resolve_expr_subqueries(
+    pub(super) fn resolve_expr_subqueries(
         &self,
         expr: reddb_rql::ast::Expr,
         outer_scopes: &[String],

@@ -29,6 +29,11 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
         return;
     }
     // The prepared registry sized the slots from this same AST.
+    reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
+        if let Expr::Subquery { query, .. } = expr {
+            infer_param_oids(runtime, &query.query, oids);
+        }
+    });
     let mut hints = vec![0; oids.len()];
     reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
         if let Expr::FunctionCall { name, args, .. } = expr {

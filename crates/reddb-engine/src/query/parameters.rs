@@ -138,7 +138,10 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             negated,
             span,
         }),
-        Expr::Subquery { .. } => Ok(expr),
+        Expr::Subquery { mut query, span } => {
+            query.query = Box::new(bind_available_parameters(&query.query, params)?);
+            Ok(Expr::Subquery { query, span })
+        }
         // Window function calls don't appear in INSERT VALUES contexts
         // (the only path that drives substitute_params_in_expr), but
         // forward parameter substitution into the args / partition /
@@ -244,11 +247,7 @@ pub fn scan_parameters(expr: &QueryExpr) -> Vec<ParameterRef> {
             index: *index,
             span: *span,
         }),
-        Expr::FunctionCall { name, args, .. } if name == reddb_rql::ast::EXISTS_EXPR => {
-            if let Some(Expr::Subquery { query, .. }) = args.first() {
-                out.extend(scan_parameters(&query.query));
-            }
-        }
+        Expr::Subquery { query, .. } => out.extend(scan_parameters(&query.query)),
         _ => {}
     });
     out
@@ -275,6 +274,11 @@ pub fn collect_indices(expr: &QueryExpr) -> Vec<usize> {
 // shared shape. Keep the two-level form for symmetry.
 #[allow(clippy::collapsible_match)]
 fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
+    visit_query_expr(expr, &mut |part| {
+        if let Expr::Subquery { query, .. } = part {
+            collect_non_expr_indices(&query.query, out);
+        }
+    });
     match expr {
         QueryExpr::SearchCommand(SearchCommand::Similar {
             vector_param,

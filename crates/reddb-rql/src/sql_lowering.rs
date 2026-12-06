@@ -215,7 +215,27 @@ pub fn effective_table_projections(query: &TableQuery) -> Vec<Projection> {
         return query
             .select_items
             .iter()
-            .filter_map(select_item_to_projection)
+            .filter_map(|item| {
+                // Once the source is bound, a qualified column reads the same
+                // record slot and has the same default label as its bare name.
+                if let SelectItem::Expr {
+                    expr:
+                        Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        },
+                    alias,
+                } = item
+                {
+                    if !table.is_empty() && table == query.alias.as_ref().unwrap_or(&query.table) {
+                        return Some(attach_projection_alias(
+                            Projection::Column(column.clone()),
+                            alias.clone(),
+                        ));
+                    }
+                }
+                select_item_to_projection(item)
+            })
             .collect();
     }
     if query.columns.is_empty() {

@@ -386,16 +386,66 @@ func TestDeleteOrphanedConnections(t *testing.T) {
 		must(t, err)
 		got, err := pgx.CollectRows(rows, pgx.RowTo[int32])
 		must(t, err)
-		if !slices.Equal(got, want) { t.Fatalf("remaining ids %v, want %v", got, want) }
+		if !slices.Equal(got, want) {
+			t.Fatalf("remaining ids %v, want %v", got, want)
+		}
 	}
 	tx, err := c.Begin(ctx)
 	must(t, err)
 	tag, err := tx.Exec(ctx, cleanup, "a")
 	must(t, err)
-	if tag.RowsAffected() != 2 { t.Fatalf("deleted %d, want 2", tag.RowsAffected()) }
+	if tag.RowsAffected() != 2 {
+		t.Fatalf("deleted %d, want 2", tag.RowsAffected())
+	}
 	must(t, tx.Rollback(ctx))
-	check([]int32{1,2,3,4})
+	check([]int32{1, 2, 3, 4})
 	_, err = c.Exec(ctx, cleanup, "a")
 	must(t, err)
-	check([]int32{1,4})
+	check([]int32{1, 4})
+}
+
+func TestQualifiedProjection(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	_, err = c.Exec(ctx, "CREATE TABLE account_settings (id TEXT PRIMARY KEY, settings_enabled BOOLEAN, settings_domain TEXT)")
+	must(t, err)
+	_, err = c.Exec(ctx, "INSERT INTO account_settings (id,settings_enabled,settings_domain) VALUES ('a',true,'example.test')")
+	must(t, err)
+	rows, err := c.Query(ctx, "SELECT account_settings.settings_enabled,account_settings.settings_domain FROM account_settings WHERE id = $1 LIMIT $2", "a", 1)
+	must(t, err)
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatalf("missing row: %v", rows.Err())
+	}
+	fields := rows.FieldDescriptions()
+	values, err := rows.Values()
+	must(t, err)
+	if len(fields) != 2 || fields[0].Name != "settings_enabled" || fields[1].Name != "settings_domain" || values[0] != true || values[1] != "example.test" {
+		t.Fatalf("qualified projection: fields=%v values=%v", fields, values)
+	}
+}
+
+func TestLimitedDeleteSubquery(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	_, err = c.Exec(ctx, "CREATE TABLE access_log_entries (id INTEGER PRIMARY KEY, stamp INTEGER)")
+	must(t, err)
+	_, err = c.Exec(ctx, "INSERT INTO access_log_entries (id,stamp) VALUES (1,21),(2,12),(3,8)")
+	must(t, err)
+	tag, err := c.Exec(ctx, "DELETE FROM access_log_entries WHERE id IN (SELECT id FROM access_log_entries WHERE stamp < $1 ORDER BY stamp LIMIT $2)", 20, 1)
+	must(t, err)
+	if tag.RowsAffected() != 1 {
+		t.Fatalf("deleted %d, want 1", tag.RowsAffected())
+	}
+	rows, err := c.Query(ctx, "SELECT id FROM access_log_entries ORDER BY id")
+	must(t, err)
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+	must(t, err)
+	if !slices.Equal(ids, []int32{1, 2}) {
+		t.Fatalf("remaining ids %v", ids)
+	}
 }

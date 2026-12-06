@@ -366,19 +366,35 @@ impl<'a> DeleteExists<'a> {
         runtime: &'a RedDBRuntime,
         table: &str,
         filter: &mut Filter,
+        original: Option<&Expr>,
     ) -> RedDBResult<Option<Self>> {
         use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
-        let mut predicate = filter_to_expr(filter);
         let mut found = false;
-        visit_expr(&predicate, &mut |expr| {
-            if matches!(expr, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR) {
-                found = true;
-            }
-        });
+        if let Some(expr) = original {
+            visit_expr(expr, &mut |part| {
+                if matches!(part, Expr::Subquery { .. }) {
+                    found = true;
+                }
+            });
+        }
         if !found {
             return Ok(None);
         }
         let scope = runtime.ai_scope();
+        // Resolve ordinary IN/scalar SELECTs once in the statement snapshot.
+        // EXISTS retains its inner scope for correlation against each target.
+        let mut predicate =
+            runtime.resolve_expr_subqueries(filter_to_expr(filter), &[table.to_owned()], &scope)?;
+        let mut has_exists = false;
+        visit_expr(&predicate, &mut |expr| {
+            if matches!(expr, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR) {
+                has_exists = true;
+            }
+        });
+        if !has_exists {
+            *filter = expr_to_filter(&predicate);
+            return Ok(None);
+        }
         let mut outer_query = TableQuery::new(table);
         outer_query.select_items = vec![SelectItem::Expr {
             expr: Expr::lit(Value::Integer(1)),
