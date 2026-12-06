@@ -1,4 +1,4 @@
 input = "TRUNCATE GRAPH identity"
 expected_kind = "Truncate"
-source = "docs/query/ddl.md:166"
+source = "docs/legacy/query/ddl.md:166"
 kind = "positive"

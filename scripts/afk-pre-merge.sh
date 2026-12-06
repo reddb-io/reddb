@@ -24,7 +24,7 @@
 #
 # Checks (all run from the worker's branch vs the merge base):
 #   1. Scope drift       — more than 25 files changed → block.
-#   2. Protected paths   — touches to /docs/conformance/,
+#   2. Protected paths   — touches to /docs/legacy/conformance/,
 #                          /testdata/conformance/, contract matrix
 #                          scripts, or .red/adr/ require a human
 #                          (CODEOWNERS already enforces; this is a
@@ -92,7 +92,7 @@ fi
 #    wants to MODIFY it, a human must. New files (added ADRs, new
 #    conformance fixtures) are legitimate flow — don't blanket-block
 #    those. `--diff-filter=M` keeps just the Modified paths.
-PROTECTED_RE='^(docs/conformance/|testdata/conformance/|\.red/adr/|scripts/check-contract-authorities\.mjs|scripts/verify-contract-matrix\.mjs|scripts/contract_matrix_contract\.test\.mjs|scripts/verify-deployment-mode-matrix\.mjs|scripts/deployment_mode_matrix_contract\.test\.mjs)'
+PROTECTED_RE='^(docs/legacy/conformance/|testdata/conformance/|\.red/adr/|scripts/check-contract-authorities\.mjs|scripts/verify-contract-matrix\.mjs|scripts/contract_matrix_contract\.test\.mjs|scripts/verify-deployment-mode-matrix\.mjs|scripts/deployment_mode_matrix_contract\.test\.mjs)'
 if [ "$NUM_CHANGED" -gt 0 ]; then
     bad_paths=$(git diff --name-only --diff-filter=M "$BASE"..."$HEAD" \
         | grep -E "$PROTECTED_RE" || true)

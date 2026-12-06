@@ -1,0 +1,1025 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { readFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { extname, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { after, before, test } from 'node:test'
+import { chromium, firefox } from 'playwright'
+import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
+import { populateFlights } from '../src/flight-directory.ts'
+import { families } from '../../docs-site/catalog.mjs'
+import { verifyOfflineFares } from './fare-offline.mjs'
+
+const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
+let browser, server, url = process.env.REDDB_DOCS_TEST_URL
+before(async () => {
+  if (!url) {
+    const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css', '.svg': 'image/svg+xml' }
+    server = createServer(async (req, res) => {
+      const path = new URL(req.url, 'http://localhost').pathname
+      if (!path.startsWith('/reddb/')) return res.writeHead(404).end()
+      const target = resolve(root, path.slice(7) + (path.endsWith('/') ? 'index.html' : ''))
+      if (!target.startsWith(resolve(root) + sep)) return res.writeHead(404).end()
+      try {
+        const body = await readFile(target)
+        res.writeHead(200, { 'Content-Type': types[extname(target)] || 'application/octet-stream' }).end(body)
+      } catch { res.writeHead(404).end() }
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    url = 'http://127.0.0.1:' + server.address().port + '/reddb/'
+  }
+  browser = await (process.env.REDDB_DOCS_TEST_BROWSER === 'firefox' ? firefox : chromium).launch()
+})
+after(async () => {
+  await browser?.close()
+  if (server) await new Promise(resolve => server.close(resolve))
+})
+
+async function finished(page) {
+  const dialog = page.getByRole('dialog', { name: 'Data explorer' })
+  await dialog.waitFor()
+  const ready = dialog.locator('[data-table-explorer], [data-graph-explorer], .json-document, .tool-error').first()
+  const create = dialog.getByRole('button', { name: 'Create local database' })
+  await ready.or(create).first().waitFor()
+  if (await create.isVisible()) await create.click()
+  // The first open restores the 50 MiB sample into the browser's private filesystem.
+  await ready.waitFor({ timeout: 120000 })
+  assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
+  if (await dialog.locator('[data-graph-explorer], .json-document').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()
+  await dialog.locator('[data-table-explorer]').waitFor()
+}
+
+test('a saved quote reopens after a full browser restart offline and expires from the native fare cache', { timeout: 300000 }, async () => {
+  await verifyOfflineFares(url, async run => {
+    if (!server) return run()
+    const { port } = server.address()
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    try { await run() }
+    finally {
+      server.listen(port, '127.0.0.1')
+      await once(server, 'listening')
+    }
+  })
+})
+const cells = page => page.locator('[data-table-explorer] tbody tr').evaluateAll(rows =>
+  rows.flatMap(row => [...row.querySelectorAll('td')].slice(1).map(td => td.textContent.trim())))
+async function closeExplorer(page) {
+  await page.getByRole('button', { name: 'Close explorer' }).click()
+  await page.locator('dialog.explorer').waitFor({ state: 'hidden' })
+}
+
+test('every indexed result resolves to a published documentation section', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url)
+    const { paths, failures } = await page.evaluate(async root => {
+      const api = await import(new URL('pagefind/pagefind.js', root))
+      await api.options({ baseUrl: new URL(root).pathname })
+      const { results } = await api.search(null)
+      const records = await Promise.all(results.map(result => result.data()))
+      const paths = new Map(), failures = []
+      for (const record of records) {
+        const target = new URL(record.url, root)
+        if (!target.href.startsWith(root)) { failures.push(target.href); continue }
+        const path = target.pathname.slice(new URL(root).pathname.length)
+        if (!paths.has(path)) paths.set(path, [])
+        paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
+      }
+      for (const [path, anchors] of paths) {
+        if (!/^(types|algorithms)\//.test(path) && path !== 'getting-started/postgresql/') { failures.push(path); continue }
+        const response = await fetch(new URL(path, root))
+        const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
+        const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
+        if (!response.ok || JSON.stringify(anchors.sort()) !== JSON.stringify(headings.sort())) failures.push(path)
+      }
+      return { paths: [...paths.keys()].sort(), failures }
+    }, url)
+    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'getting-started/postgresql/']
+    for (const [family, names] of Object.entries(families)) {
+      expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
+    }
+    assert.deepEqual(paths, expected.sort())
+    assert.deepEqual(failures, [])
+  } finally { await page.close() }
+})
+
+test('navbar search opens the matching heading from the landing, reader and mobile', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url)
+    await page.locator('#docs-search button').waitFor()
+    await page.keyboard.press('Control+k')
+    const input = page.getByRole('searchbox')
+    await input.fill('BFS Traversal')
+    const results = page.locator('pagefind-results a')
+    await results.first().waitFor()
+    assert.equal(await results.first().textContent(), 'BFS Traversal · Pathfinding Algorithms')
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await page.waitForURL(url + 'algorithms/graph/pathfinding/#bfs-traversal')
+    assert.equal(await page.locator(':target').textContent(), 'BFS Traversal')
+
+    await page.setViewportSize({ width: 320, height: 720 })
+    await page.locator('#docs-search button').click()
+    await input.fill('GeoPoint')
+    await page.getByRole('link', { name: 'GeoPoint · Geo Types', exact: true }).click()
+    await page.waitForURL(url + 'types/geo/#geopoint')
+    assert.equal(await page.locator(':target').textContent(), 'GeoPoint')
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    await page.getByRole('button', { name: 'Toggle contents' }).click()
+    await page.locator('#docs-search button').click()
+    await input.fill('Longitude')
+    await page.getByRole('link', { name: 'Longitude · Geo Types', exact: true }).click()
+    await page.waitForURL(url + 'types/geo/#longitude')
+    assert.equal(await page.locator('main').evaluate(main => main.inert), false)
+    await page.locator('#docs-search button').click()
+    await input.fill('pgx')
+    await page.getByRole('link', { name: 'Go with pgx · PostgreSQL connections', exact: true }).click()
+    await page.waitForURL(url + 'getting-started/postgresql/#pgx')
+    await page.locator('#docs-search button').click()
+    await input.fill('qqxxxyyzz')
+    await page.getByLabel('search', { exact: true }).getByText('No results for qqxxxyyzz', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await input.waitFor({ state: 'hidden' })
+  } finally { await page.close() }
+})
+
+test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  const paths = ['', 'getting-started/', 'types/', 'types/flight-fares/', 'algorithms/']
+  for (const [family, slugs] of Object.entries(families)) {
+    for (const slug of slugs) paths.push((family === 'types' ? '' : 'algorithms/') + family + '/' + slug + '/')
+  }
+  const failures = []
+  page.on('pageerror', e => failures.push(e.message))
+  for (const path of paths) {
+    await page.goto(url + path)
+    assert.equal(await page.locator('body').getAttribute('data-density'), path ? 'comfortable' : 'spacious')
+    assert.equal(await page.locator('.rail').count(), path ? 1 : 0, path)
+    assert.equal(await page.locator('#sidebar').count(), path ? 1 : 0, path)
+    for (const button of await page.locator('[data-run]').all()) {
+      await button.click()
+      await finished(page)
+      const values = await cells(page)
+      assert.ok(values.length, path)
+      if (!path) assert.deepEqual(values, ['LIS'])
+      if (path === 'types/locale/') assert.deepEqual(values, [
+        'GIG', 'BR', 'BRA', 'BRL', 'GRU', 'BR', 'BRA', 'BRL',
+        'LHR', 'GB', 'GBR', 'GBP', 'MCO', 'US', 'USA', 'USD',
+      ])
+      if (path.endsWith('/pathfinding/')) assert.deepEqual(values, ['LIS → FCO', '1'])
+      if (path.endsWith('/cycles/')) assert.deepEqual(values, ['true'])
+      if (path.endsWith('/properties/')) assert.deepEqual(values, ['36107', '72220'])
+      if (path.endsWith('/hnsw/')) { assert.deepEqual(values.slice(0, 3), ['LIS', '0', 'LPMT']); assert.ok(Number(values[3]) > 0) }
+      await page.keyboard.press('Escape')
+    }
+  }
+  assert.deepEqual(failures, [])
+  await page.close()
+})
+
+test('Lisbon examples read the local table row, editable JSON guide and graph edges', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
+  const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+  try {
+    await page.goto(url + 'types/#airport-tables')
+    await run('airport')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'Lisbon', 'Lisbon Humberto Delgado Airport'])
+    await closeExplorer(page)
+    await run('guide')
+    const guide = drawer.getByRole('region', { name: 'Document visualization' }).locator('code')
+    const json = JSON.parse(await guide.innerText())
+    assert.equal(json.airport_code, 'LIS')
+    assert.deepEqual(json.arrival, { languages: ['pt', 'en'], meeting_point: 'Blue desk' })
+    await closeExplorer(page)
+    await run('bfs')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS → FCO', '1'])
+    await closeExplorer(page)
+
+    await page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.query(`UPDATE flight_airport_guides SET guide = JSON_PARSE('{"airport_code":"LIS","arrival":{"meeting_point":"Gate 7"}}') WHERE airport_code = 'LIS'`)
+    }, url)
+    await page.reload()
+    await run('meeting')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'Gate 7'])
+  } finally { await page.close() }
+})
+
+test('four airport records, arrival guides and three route presets use the local flight sample', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+  const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
+  try {
+    await page.goto(url + 'types/#orlando-sao-paulo-rio-london')
+    await run('tripAirports')
+    await finished(page)
+    assert.deepEqual((await cells(page)).filter((_, i) => i % 3 === 0), ['GIG', 'GRU', 'LHR', 'MCO'])
+    await closeExplorer(page)
+    await run('tripGuides')
+    await finished(page)
+    assert.deepEqual((await cells(page)).filter((_, i) => i % 3 === 1), ['Mosaic wall', 'Yellow desk', 'Clock tower', 'Orange fountain'])
+    await closeExplorer(page)
+    await run('rioGuide')
+    const guide = drawer.getByRole('region', { name: 'Document visualization' }).locator('code')
+    assert.equal(JSON.parse(await guide.innerText()).airport_code, 'GIG')
+    await closeExplorer(page)
+
+    await page.getByRole('link', { name: 'Plan the three trips between these cities.' }).click()
+    for (const [name, route] of [
+      ['Orlando → São Paulo', 'MCO → JFK → GRU · 1 connection · €492.00'],
+      ['São Paulo → Rio', 'GRU → GIG · 0 connections · €114.00'],
+      ['Rio → London', 'GIG → GRU → MAD → LHR · 2 connections · €1,128.00'],
+    ]) {
+      await page.getByRole('button', { name: new RegExp(name) }).click()
+      await drawer.locator('[data-graph-explorer]').waitFor()
+      assert.ok((await drawer.locator('.result-summary').innerText()).includes(route), name)
+      if (name === 'Rio → London') {
+        await drawer.getByLabel('Route criterion').selectOption('flight-fare')
+        await drawer.getByText('GIG → GRU → JFK → MAD → LHR · 3 connections · €1,058.00', { exact: false }).waitFor()
+      }
+      await closeExplorer(page)
+    }
+  } finally { await page.close() }
+})
+
+test('Lisbon to Rome reads local flights, compares city itineraries and records query and routing timings', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  try {
+    await page.goto(url + 'algorithms/#lisbon-to-rome')
+    const run = page.locator('[data-example=itinerary] [data-run]')
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    const from = drawer.getByLabel('Departure city'), to = drawer.getByLabel('Arrival city')
+    const criterion = drawer.getByLabel('Route criterion')
+    await run.click()
+    await finished(page)
+    await drawer.getByText('22,653 cities').waitFor()
+    assert.ok(await from.locator('option').count() <= 40)
+    assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€160.00'])
+    assert.match(await drawer.locator('.result-summary').innerText(), /0 connections · €160.00/)
+
+    await criterion.selectOption('flight-fare')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'MAD', '75', '€40.00', 'MAD', 'CIA', '145', '€55.00'])
+    assert.match(await drawer.locator('.result-summary').innerText(), /LIS → MAD → CIA · 1 connection · €95.00/)
+    await drawer.getByRole('button', { name: 'Graph view', exact: true }).click()
+    assert.ok(await drawer.getByLabel('Route only').isChecked())
+    await drawer.getByRole('button', { name: 'View query in console' }).click()
+    const panel = page.locator('[data-developer-panel]')
+    assert.match(await panel.innerText(), /Lisbon → Rome · Lowest fare/)
+    await panel.getByText(/SELECT origin, destination, minutes, fare_cents\s+FROM flight_routes/, { exact: false }).first().waitFor()
+    await panel.getByRole('tab', { name: 'Timing', exact: true }).click()
+    const phases = panel.getByRole('table', { name: 'Measured phases' })
+    for (const label of ['Load airport catalog', 'Wasm query', 'Dijkstra · lowest fare']) {
+      const row = phases.getByRole('row', { name: new RegExp(label) })
+      assert.match(await row.innerText(), /ms|\bs\b/)
+    }
+    await panel.getByRole('button', { name: 'Edit query' }).click()
+    await page.getByLabel('SQL editor').press('Control+Enter')
+    await finished(page)
+    assert.equal(await criterion.inputValue(), 'flight-fare')
+    await from.selectOption('Rome')
+    await drawer.getByText(/Already in Rome · 0 flights/).waitFor()
+    await to.selectOption('Lisbon')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /CIA → MAD → LIS · 1 connection · €110.00/)
+    const search = drawer.getByRole('searchbox', { name: /Find a city or airport/ })
+    await search.fill('qqxxxyyzz')
+    await drawer.getByText('No matching city or airport.').waitFor()
+    await search.fill('sao paulo')
+    const saoPaulo = 'São Paulo · BR-SP'
+    await from.selectOption(saoPaulo)
+    await finished(page)
+    await search.fill('MAD')
+    await to.selectOption('Madrid')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /GRU → JFK → MAD · 1 connection · €740.00/)
+    await criterion.selectOption('flight-stops')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['GRU', 'MAD', '640', '€810.00'])
+
+    // A small non-capital airport and a Caribbean destination must work by code.
+    await search.fill('USH')
+    await from.selectOption('Ushuaia · AR-V')
+    await finished(page)
+    await search.fill('HAV')
+    await to.selectOption('Havana · CU-03')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /GRU → MEX/)
+    await search.fill('YYZ')
+    await to.selectOption('Toronto · CA-ON')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /JFK/)
+
+    // An imported city remains disconnected when its local legs are deleted.
+    await search.fill('OSL')
+    await to.selectOption('Oslo')
+    await finished(page)
+    await page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.query("DELETE FROM flight_routes WHERE destination = 'OSL'")
+    }, url)
+    await criterion.selectOption('flight-fare')
+    await drawer.getByText(/No flight route from Ushuaia · AR-V to Oslo/).waitFor()
+    assert.equal(await drawer.locator('[data-table-explorer], [data-graph-explorer]').count(), 0)
+
+    // A saved fare edit must drive planning after reload, without reinstalling the sample.
+    await page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.query('UPDATE flight_routes SET fare_cents = 8000 WHERE id = 1')
+    }, url)
+    await page.reload()
+    await run.click()
+    await finished(page)
+    await criterion.selectOption('flight-fare')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€80.00'])
+  } finally { await page.close() }
+})
+
+test('fare history fits prior quotes in Wasm and the local GET caches and refreshes the selected file', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  try {
+    await page.goto(url + 'types/flight-fares/')
+    const chart = page.locator('[data-example=fareHistory] [data-run]')
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    await chart.click()
+    await finished(page)
+    await drawer.getByRole('region', { name: 'Fare history chart' }).locator('svg').first().waitFor()
+    const dayFour = drawer.locator('tbody tr').nth(3)
+    assert.deepEqual(await dayFour.locator('td').allTextContents().then(cells => cells.slice(1).map(s => s.trim())),
+      ['2026-06-04', '1120', '60', '1080', '40'])
+    await closeExplorer(page)
+
+    const send = page.getByRole('button', { name: 'Send GET' })
+    const endpointResponse = () => page.waitForResponse(response => response.url().endsWith('/api/latest-fare'))
+    const [miss] = await Promise.all([endpointResponse(), send.click()])
+    assert.ok(miss.fromServiceWorker())
+    assert.match(await miss.headerValue('Server-Timing'), /^reddb;dur=[\d.]+$/)
+    await drawer.getByText(/200 · Cache MISS/).waitFor()
+    const json = drawer.getByRole('region', { name: 'Document visualization' }).locator('code')
+    assert.equal(JSON.parse(await json.innerText()).fare_cents, 112800)
+    await closeExplorer(page)
+    await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 90000, 1780876800000000001)")
+    }, url)
+    const [hit] = await Promise.all([endpointResponse(), send.click()])
+    assert.equal(await hit.headerValue('Server-Timing'), null)
+    await drawer.getByText(/200 · Cache HIT/).waitFor()
+    assert.equal(JSON.parse(await json.innerText()).fare_cents, 112800)
+    await closeExplorer(page)
+    await page.getByRole('button', { name: 'Refresh from RedDB' }).click()
+    await drawer.getByText(/200 · Cache MISS/).waitFor()
+    assert.equal(JSON.parse(await json.innerText()).fare_cents, 90000)
+    await closeExplorer(page)
+    const check = await page.evaluate(async () => {
+      const response = await fetch('./api/latest-fare', { method: 'POST' })
+      return [response.status, response.headers.get('Allow')]
+    })
+    assert.deepEqual(check, [405, 'GET'])
+    const cdp = browser.browserType() === chromium ? await page.context().newCDPSession(page) : undefined
+    await cdp?.send('Page.setWebLifecycleState', { state: 'frozen' })
+    await new Promise(resolve => setTimeout(resolve, 30_100))
+    await cdp?.send('Page.setWebLifecycleState', { state: 'active' })
+    await cdp?.detach()
+    await send.click()
+    await drawer.getByText(/200 · Cache MISS/).waitFor()
+    await drawer.getByRole('button', { name: 'View query in console' }).click()
+    await page.locator('[data-developer-panel]').getByText(/api\/latest-fare/).first().waitFor()
+    await page.reload()
+    await send.click()
+    await drawer.getByText(/200 · Cache MISS/).waitFor()
+    assert.equal(JSON.parse(await json.innerText()).fare_cents, 90000)
+    const switched = await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.restore(new File([await e.backup()], 'fare-copy.rdb'))
+      const saved = (await e.query(e.latestFareSql)).rows
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 81500, 1780876800000000002)")
+      const get = async cache => {
+        const res = await fetch('./api/latest-fare', { cache })
+        return [res.status, res.headers.get('X-Fare-Cache'), await res.json()]
+      }
+      const fresh = await get('no-store')
+      await e.query("DROP TIMESERIES fare_ticks")
+      await e.query("CREATE TIMESERIES fare_ticks")
+      return [saved, fresh, await get('reload')]
+    }, url)
+    assert.deepEqual(switched[0], [[{ $uint: '1780876800000000001' }, 90000]])
+    assert.deepEqual(switched[1], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ns: '1780876800000000002', quoted_at_ms: 1780876800000, fare_cents: 81500 }])
+    assert.deepEqual(switched[2], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
+  } finally { await page.close() }
+})
+
+test('restoring fare-only files preserves edits and deletions from both older schemas exactly once', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'types/flight-fares/')
+    for (const money of [false, true]) {
+      const image = await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+        await db.query('CREATE TABLE flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare_cents INTEGER)')
+        await db.query("INSERT INTO flight_fare_quotes VALUES (1780790400123, 'GIG-LHR', 1000), (1780790400124, 'GIG-LHR', 500)")
+        if (money) {
+          await db.query('CREATE TABLE flight_prices (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare MONEY)')
+          await db.query("INSERT INTO flight_prices VALUES (1780790400123, 'GIG-LHR', 'EUR 81.25')")
+        } else {
+          await db.query('UPDATE flight_fare_quotes SET fare_cents = 8125 WHERE quoted_at_ms = 1780790400123')
+          await db.query('DELETE FROM flight_fare_quotes WHERE quoted_at_ms = 1780790400124')
+        }
+      })
+      const expected = [['GIG-LHR', { $uint: '1780790400123000000' }, 8125, { currency: 'EUR' }]]
+      await page.evaluate(async ({ bytes, root }) => {
+        const engine = await import(new URL('browser/docs-engine.js', root))
+        await engine.restore(new File([Uint8Array.from(bytes)], 'edited.rdb'))
+      }, { bytes: Array.from(image), root: url })
+      for (let attempt = 0; attempt < 2; attempt++) {
+        assert.deepEqual(await page.evaluate(async root => {
+          const engine = await import(new URL('browser/docs-engine.js', root))
+          return (await engine.query('SELECT metric, timestamp, value, tags FROM fare_ticks')).rows
+        }, url), expected)
+        assert.deepEqual(await page.evaluate(async root => {
+          const engine = await import(new URL('browser/docs-engine.js', root))
+          return (await Promise.all([engine.latestFare(false), engine.latestFare(false)])).map(reply => reply.cache)
+        }, url), ['MISS', 'HIT'])
+        if (!attempt) await page.reload()
+      }
+    }
+  } finally { await page.close() }
+})
+
+test('clicking a quote or airport in the article reads its current native value into the drawer', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  try {
+    await page.goto(url + 'types/flight-fares/')
+    await page.getByRole('button', { name: 'Load daily quotes' }).click()
+    await page.getByRole('button', { name: 'Create local database' }).click()
+    const quotes = page.locator('[data-native-values=fareHistory]')
+    const price = quotes.getByRole('button', { name: /06-01.*1,080.00/ })
+    await price.waitFor({ timeout: 120000 })
+    await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 108025, 1780272000000000000)")
+    }, url)
+    await price.click()
+    const money = page.getByRole('region', { name: 'Native TIMESERIES value' }).locator('code')
+    assert.deepEqual(JSON.parse(await money.innerText()), { metric: 'GIG-LHR', timestamp: { $uint: '1780272000000000000' }, value: 108025, tags: null })
+    await closeExplorer(page)
+    const slider = quotes.getByRole('slider')
+    await slider.focus()
+    await slider.press('Home')
+    await slider.press('Enter')
+    assert.equal(JSON.parse(await money.innerText()).value, 108025)
+    await closeExplorer(page)
+    await page.getByRole('button', { name: 'Load airport map' }).click()
+    const map = page.locator('[data-native-values=coordinates]')
+    const pin = map.locator('[data-mark-id=LHR]')
+    await pin.waitFor()
+    assert.equal(await map.locator('[data-mark-id]').count(), 8)
+    await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.query("UPDATE flight_airport_points SET position = '51.472,-0.454' WHERE code = 'LHR'")
+    }, url)
+    await pin.press('Enter')
+    const point = page.getByRole('region', { name: 'Native GEOPOINT value' }).locator('code')
+    assert.equal(await point.innerText(), '51.472000,-0.454000')
+    await closeExplorer(page)
+    await map.locator('[data-mark-id=MCO] circle').last().click()
+    assert.equal(await point.innerText(), '28.429000,-81.309000')
+    await page.getByRole('button', { name: 'View query in console' }).click()
+    await page.getByRole('region', { name: 'Request list', exact: true }).getByText(/position FROM flight_airport_points WHERE code = 'MCO'/).first().waitFor()
+  } finally { await page.close() }
+})
+
+test('collection picker opens graph, document, key–value, table, map and time series views from local data', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url)
+    await page.getByRole('button', { name: 'Explore data' }).click()
+    await page.getByRole('button', { name: 'Create local database' }).click()
+    const picker = page.getByLabel('Collection', { exact: true })
+    await picker.waitFor()
+    const group = name => picker.locator('option').evaluateAll((options, name) =>
+      options.find(option => option.value === name)?.parentElement.label, name)
+    for (const [name, view] of [
+      ['flight_routes', 'Graph'], ['flight_airport_guides', 'Documents'], ['flight_countries', 'Key–value'],
+      ['stations', 'Table'], ['flight_airport_points', 'Map'], ['fare_ticks', 'Time series'],
+    ]) assert.equal(await group(name), view + ' view', name)
+
+    await picker.selectOption('flight_routes')
+    await page.locator('[data-graph-explorer]').waitFor()
+    await page.getByRole('button', { name: 'Table view' }).click()
+    assert.ok((await cells(page)).length > 0)
+    await picker.selectOption('flight_airport_guides')
+    await page.getByLabel('Document', { exact: true }).selectOption({ label: 'GIG' })
+    const fields = page.getByRole('tree', { name: 'Document fields' })
+    await fields.getByRole('treeitem', { name: 'arrival', exact: true }).press('ArrowRight')
+    await fields.getByText('meeting_point: "Mosaic wall"', { exact: true }).waitFor()
+    await picker.selectOption('flight_countries')
+    const brazil = page.locator('[data-description-item]').filter({ has: page.getByText('BR', { exact: true }) })
+    assert.equal(await brazil.locator('dd').innerText(), 'Brazil')
+
+    await picker.selectOption('flight_airport_points')
+    await page.getByRole('region', { name: 'Airport map' }).locator('[data-mark-id]').first().waitFor()
+    await picker.selectOption('fare_ticks')
+    await page.getByRole('region', { name: 'Fare history chart' }).getByRole('slider').waitFor()
+
+    await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.query('CREATE TABLE my_pairs ("key" TEXT PRIMARY KEY, "value" TEXT)')
+      await e.query('CREATE TABLE my_notes (id INTEGER PRIMARY KEY, note TEXT)')
+    }, url)
+    await page.getByRole('button', { name: 'Refresh collections' }).click()
+    await picker.locator('option[value=my_pairs]').waitFor({ state: 'attached' })
+    assert.equal(await group('my_notes'), 'Table view')
+    await picker.selectOption('my_pairs')
+    await page.getByRole('region', { name: 'Key–value visualization' }).getByText('This collection is empty.').waitFor()
+    await picker.selectOption('stations')
+    await page.locator('[data-table-explorer]').waitFor()
+    assert.ok((await cells(page)).includes('Harbor'))
+  } finally { await page.close() }
+})
+
+test('confirmed setup installs the complete flight database before a city or graph is selected', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'getting-started/')
+    await page.getByRole('button', { name: 'Explore data' }).click()
+    await page.getByRole('button', { name: 'Create local database' }).click()
+    await page.getByLabel('Collection', { exact: true }).waitFor()
+    const counts = root => page.evaluate(async root => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      const counts = []
+      for (const [table, key] of [['flight_countries','code'], ['flight_cities','name'], ['flight_airports','code'], ['flight_airport_locations','code'], ['flight_airport_points','code'], ['flight_routes','id']]) {
+        counts.push((await engine.query('SELECT ' + key + ' FROM ' + table)).rows.length)
+      }
+      return counts
+    }, root)
+    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 72220])
+    await page.reload()
+    await page.route('**/flight-directory*.json', route => route.abort())
+    await page.route('**/flight-sample*.gz', route => route.abort())
+    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 72220])
+  } finally { await page.close() }
+})
+
+test('a missing remembered file requires confirmation, retries a failed download, then reconnects on reload', async () => {
+  const page = await browser.newPage()
+  try {
+    const sample = 'reddb-docs-samples-v1-3'
+    await page.goto(url + 'getting-started/')
+    await page.evaluate(name => sessionStorage.setItem('reddb-docs-selected-database', name), sample)
+    await page.reload()
+    const downloads = []
+    page.on('request', req => { if (/flight-sample.*\.gz/.test(req.url())) downloads.push(req.url()) })
+    const files = () => page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url)
+    const open = () => page.getByRole('button', { name: 'Explore data' }).click()
+    const create = page.getByRole('button', { name: 'Create local database' })
+    await open()
+    await create.waitFor()
+    assert.deepEqual(await files(), [])
+    assert.equal(downloads.length, 0)
+    await closeExplorer(page)
+    await open()
+    await page.route('**/flight-sample*.gz', route => route.fulfill({ status: 503 }), { times: 1 })
+    await create.click()
+    await page.getByRole('alert').filter({ hasText: 'Could not download' }).waitFor()
+    assert.deepEqual(await files(), [])
+    let release
+    const blocked = new Promise(resolve => { release = resolve })
+    await page.route('**/flight-sample*.gz', async route => { await blocked; await route.continue() }, { times: 1 })
+    await create.click()
+    try { await page.getByRole('progressbar', { name: 'Downloading the airport sample…' }).waitFor() }
+    finally { release() }
+    const collection = page.getByLabel('Collection', { exact: true })
+    await collection.waitFor()
+    const installed = await files()
+    assert.equal(installed.length, 1)
+    await page.reload()
+    // Hold the previous page's file lock until the replacement page starts reconnecting.
+    await page.evaluate(name => new Promise(held => {
+      void navigator.locks.request('reddb-browser:' + name, () => new Promise(resolve => {
+        window.releasePreviousPage = resolve
+        held()
+      }))
+    }), installed[0])
+    await open()
+    await page.getByRole('progressbar', { name: 'Waiting for the previous connection to close…' }).waitFor()
+    await page.evaluate(() => window.releasePreviousPage())
+    await collection.waitFor()
+    assert.deepEqual(await files(), installed)
+    assert.equal(downloads.length, 2)
+  } finally { await page.close() }
+})
+
+test('canceling setup from a stored example leaves the database and the query history empty', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'types/')
+    const run = page.locator('[data-example=airport] [data-run]')
+    await run.click()
+    await page.getByRole('button', { name: 'Create local database' }).waitFor()
+    await closeExplorer(page)
+    await page.getByRole('button', { name: /Developer console/ }).click()
+    await page.getByText('0 queries this session').waitFor()
+    await run.click()
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'Lisbon', 'Lisbon Humberto Delgado Airport'])
+    await closeExplorer(page)
+    await page.getByText('1 query this session').waitFor()
+  } finally { await page.close() }
+})
+
+test('native value migration copies the existing rows once, preserving edits and deletions', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    const tables = new Set(['flight_sample_import', 'flight_airport_locations', 'flight_fare_quotes'])
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1'), ('fare-quotes-v1'), ('airport-guides-v2'), ('airport-locales-v1')")
+    await db.query('CREATE TABLE flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare_cents INTEGER)')
+    await db.query("INSERT INTO flight_fare_quotes VALUES (1, 'GIG-LHR', 12345), (2, 'GIG-LHR', 0)")
+    await db.query('CREATE TABLE flight_airport_locations (code TEXT PRIMARY KEY, latitude FLOAT, longitude FLOAT)')
+    await db.query("INSERT INTO flight_airport_locations VALUES ('MCO', 28.429, -81.309)")
+    const upgrade = () => populateFlights(db, tables, () => assert.fail('must use the local coordinates'))
+    await upgrade()
+    assert.deepEqual((await db.query('SELECT fare FROM flight_prices ORDER BY quoted_at_ms')).rows, [
+      [{ asset_code: 'EUR', minor_units: 12345, scale: 2 }], [{ asset_code: 'EUR', minor_units: 0, scale: 0 }],
+    ])
+    assert.deepEqual((await db.query('SELECT code, position FROM flight_airport_points')).rows, [['MCO', '28.429000,-81.309000']])
+    await db.query("DELETE FROM flight_prices WHERE quoted_at_ms = 1")
+    await db.query("DELETE FROM flight_airport_points WHERE code = 'MCO'")
+    await upgrade()
+    assert.deepEqual((await db.query('SELECT quoted_at_ms FROM flight_prices')).rows, [[2]])
+    assert.deepEqual((await db.query('SELECT code FROM flight_airport_points')).rows, [])
+  })
+})
+
+test('an existing network gains guides once and keeps local changes', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    const tables = new Set(['flight_sample_import', 'flight_airports', 'flight_airport_guides'])
+    const readDirectory = () => assert.fail('the network has already been imported')
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('places-v1'), ('routes-v1')")
+    await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_airports VALUES ('LIS'), ('MAD')")
+    await db.query('CREATE TABLE flight_airport_guides (airport_code TEXT PRIMARY KEY, guide JSON NOT NULL)')
+    await db.query('INSERT INTO flight_airport_guides VALUES ($1, JSON_PARSE($2))', ['LIS', '{"arrival":{"meeting_point":"Gate 7"}}'])
+
+    const guides = 'SELECT airport_code, guide.arrival.meeting_point FROM flight_airport_guides ORDER BY airport_code'
+    await populateFlights(db, tables, readDirectory)
+    assert.deepEqual((await db.query(guides)).rows, [['LIS', 'Gate 7'], ['MAD', 'Orange desk']])
+    await db.query("DELETE FROM flight_airport_guides WHERE airport_code = 'MAD'")
+    await populateFlights(db, tables, readDirectory)
+    assert.deepEqual((await db.query(guides)).rows, [['LIS', 'Gate 7']])
+  })
+})
+
+test('an existing network gains typed country codes once for airports it still has', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    const tables = new Set(['flight_sample_import', 'flight_airports'])
+    const readDirectory = () => assert.fail('country codes can be added to the existing network')
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1'), ('airport-guides-v2'), ('fare-quotes-v1')")
+    await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_airports VALUES ('GIG'), ('LHR')")
+    await populateFlights(db, tables, readDirectory)
+    const sql = 'SELECT airport_code, alpha2, alpha3, local_currency FROM flight_airport_locales ORDER BY airport_code'
+    assert.deepEqual((await db.query(sql)).rows, [['GIG', 'BR', 'BRA', 'BRL'], ['LHR', 'GB', 'GBR', 'GBP']])
+    for (const [alpha2, alpha3, error] of [['BRA', 'BRA', /alpha2/], ['BR', 'BR1', /alpha3/]]) {
+      await assert.rejects(db.query('INSERT INTO flight_airport_locales VALUES ($1, $2, $3, $4)', ['TEST', alpha2, alpha3, 'BRL']), error)
+    }
+    await db.query("DELETE FROM flight_airport_locales WHERE airport_code = 'GIG'")
+    await populateFlights(db, tables, readDirectory)
+    assert.deepEqual((await db.query(sql)).rows, [['LHR', 'GB', 'GBR', 'GBP']])
+  })
+})
+
+test('the next guide version preserves an edited guide and an earlier deletion', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    const tables = new Set(['flight_sample_import', 'flight_airports', 'flight_airport_guides'])
+    const readDirectory = () => assert.fail('a guide upgrade should reuse the local airports')
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1'), ('airport-guides-v1')")
+    await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_airports VALUES ('LIS'), ('GRU'), ('GIG'), ('MCO'), ('LHR')")
+    await db.query('CREATE TABLE flight_airport_guides (airport_code TEXT PRIMARY KEY, guide JSON NOT NULL)')
+    await db.query('INSERT INTO flight_airport_guides VALUES ($1, JSON_PARSE($2))', ['GRU', '{"arrival":{"meeting_point":"Gate 7"}}'])
+    await populateFlights(db, tables, readDirectory)
+    const points = 'SELECT airport_code, guide.arrival.meeting_point FROM flight_airport_guides ORDER BY airport_code'
+    assert.deepEqual((await db.query(points)).rows, [
+      ['GIG', 'Mosaic wall'], ['GRU', 'Gate 7'], ['LHR', 'Clock tower'], ['MCO', 'Orange fountain'],
+    ])
+    await db.query("DELETE FROM flight_airport_guides WHERE airport_code = 'MCO'")
+    await populateFlights(db, tables, readDirectory)
+    assert.deepEqual((await db.query(points)).rows.map(row => row[0]), ['GIG', 'GRU', 'LHR'])
+  })
+})
+
+test('the expanded directory extends an existing flight database while preserving local fares and cities', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'algorithms/#lisbon-to-rome')
+    const image = await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+      // Restore an actual pre-expansion RedDB file with a local fare and a custom airport.
+      for (const sql of [
+        'CREATE TABLE flight_countries (code TEXT PRIMARY KEY, name TEXT NOT NULL)',
+        'CREATE TABLE flight_cities (name TEXT PRIMARY KEY, country_code TEXT NOT NULL, is_capital BOOLEAN NOT NULL)',
+        'CREATE TABLE flight_airports (code TEXT PRIMARY KEY, city TEXT NOT NULL, name TEXT NOT NULL)',
+        'CREATE TABLE flight_routes (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, destination TEXT NOT NULL, minutes INTEGER NOT NULL, fare_cents INTEGER NOT NULL)',
+        "INSERT INTO flight_airports VALUES ('LIS','Lisbon','Lisbon'),('FCO','Rome','Fiumicino'),('ZZZ','My City','Test Airport')",
+        "INSERT INTO flight_routes VALUES (1,'LIS','FCO',180,8800),(100,'ZZZ','LIS',40,2400)"
+      ]) await db.query(sql)
+    })
+    await page.evaluate(async ({ root, bytes }) => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.restore(new File([Uint8Array.from(bytes)], 'legacy.rdb'))
+    }, { root: url, bytes: [...image] })
+    await page.locator('[data-example=itinerary] [data-run]').click()
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€88.00'])
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    await drawer.getByRole('searchbox', { name: /Find a city or airport/ }).fill('my city')
+    await drawer.getByLabel('Departure city').selectOption('My City')
+    await finished(page)
+    assert.match(await drawer.locator('.result-summary').innerText(), /ZZZ → LIS → FCO · 1 connection · €112.00/)
+  } finally { await page.close() }
+})
+
+test('landing links enter the reader without requiring JavaScript', async () => {
+  const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
+  await page.goto(url)
+  const links = page.locator('main a')
+  const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
+  assert.deepEqual([...new Set(paths)], ['./getting-started/', './types/', './algorithms/'])
+  for (let i = 0; i < paths.length; i++) {
+    await links.nth(i).click()
+    assert.equal(page.url(), new URL(paths[i], url).href)
+    assert.ok(await page.locator('.rail').isVisible())
+    assert.equal(await page.locator('#sidebar').count(), 1)
+    await page.getByRole('link', { name: 'RedDB documentation home' }).click()
+    assert.equal(await page.locator('.rail, #sidebar, [data-menu]').count(), 0)
+  }
+  await page.close()
+})
+
+test('reader controls, editable results, recovery and independent tabs', async () => {
+  const context = await browser.newContext({ viewport: { width: 1366, height: 800 } })
+  const page = await context.newPage()
+  const wasm = []
+  page.on('request', req => { if (req.url().includes('.wasm')) wasm.push(req.url()) })
+  await page.goto(url + 'algorithms/')
+  const menu = page.getByRole('button', { name: 'Toggle contents' })
+  await menu.click()
+  assert.equal(await page.locator('#sidebar').isVisible(), false)
+  await page.reload()
+  assert.equal(await menu.getAttribute('aria-expanded'), 'false')
+  assert.equal(wasm.length, 0)
+  const example = page.locator('[data-example=bfs] [data-run]')
+  await example.click()
+  await finished(page)
+  assert.ok(wasm.length)
+  await page.getByLabel('To', { exact: true }).fill('MAD')
+  await page.getByRole('button', { name: 'Find path' }).click()
+  await finished(page)
+  assert.deepEqual(await cells(page), ['LIS → MAD', '1'])
+  await page.getByRole('button', { name: 'Graph view', exact: true }).click()
+  await page.getByRole('button', { name: 'Maximize explorer' }).click()
+  const explorer = page.getByRole('dialog', { name: 'Data explorer' })
+  assert.equal(Math.round((await explorer.boundingBox()).width), 1366)
+  await page.getByRole('button', { name: 'Restore size' }).click()
+  await page.getByRole('button', { name: 'Edit SQL', exact: true }).click()
+  await page.getByRole('button', { name: 'Switch to SQL' }).click()
+  await page.getByLabel('SQL editor').fill('SELECT id FROM missing_collection')
+  await page.keyboard.press('Control+Enter')
+  await explorer.getByRole('alert').waitFor()
+  await closeExplorer(page)
+  await page.getByLabel('SQL editor').fill('SELECT 6 * 7 AS edited')
+  await page.keyboard.press('Control+Enter')
+  await finished(page)
+  assert.deepEqual(await cells(page), ['42'])
+  await closeExplorer(page)
+  await page.goto(url + 'types/')
+  await page.getByRole('button', { name: /Developer console/ }).click()
+  assert.ok((await page.locator('[data-developer-panel]').innerText()).includes('4 queries this session'))
+  const list = page.getByRole('region', { name: 'Request list', exact: true })
+  await page.getByRole('combobox', { name: /Status/ }).selectOption('Error')
+  assert.equal(await list.getByRole('button').count(), 1)
+  assert.match(await list.innerText(), /FROM missing_collection/)
+  await page.getByRole('tab', { name: 'Timing', exact: true }).click()
+  await page.getByRole('table', { name: 'Measured phases' }).waitFor()
+  await page.getByRole('tab', { name: 'Waterfall' }).click()
+  const chart = page.locator('[data-visualization="TraceWaterfall"]')
+  await chart.waitFor()
+  assert.equal(await chart.locator('[data-equivalent-for]').count(), 1)
+  await page.getByRole('combobox', { name: /Status/ }).selectOption('all')
+  assert.equal(await chart.locator('[data-equivalent-for]').count(), 4)
+  await page.getByRole('tab', { name: 'Queries' }).click()
+  await page.getByRole('searchbox', { name: 'Filter requests' }).fill('6 * 7')
+  assert.equal(await list.getByRole('button').count(), 1)
+  await page.getByRole('button', { name: 'Edit query' }).click()
+  assert.equal(await page.getByLabel('SQL editor').inputValue(), 'SELECT 6 * 7 AS edited')
+
+  const other = await context.newPage()
+  await other.goto(url + 'types/')
+  await other.locator('[data-example=airport] [data-run]').click()
+  await finished(other)
+  assert.ok((await cells(other)).includes('Lisbon'))
+  await context.close()
+})
+
+test('mobile dock, menu and console support a narrow viewport', async () => {
+  const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
+  await page.goto(url)
+  const rail = page.getByRole('navigation', { name: 'Documentation sections' })
+  assert.equal(await rail.count(), 0)
+  assert.equal(await page.locator('#sidebar, [data-menu]').count(), 0)
+  await page.getByRole('button', { name: 'Run example' }).click()
+  await finished(page)
+  await closeExplorer(page)
+  await page.getByRole('link', { name: 'Get started', exact: false }).click()
+  assert.equal(await page.locator('#sidebar').isVisible(), false)
+  const dock = page.locator('[data-bottom-navigation]')
+  await dock.waitFor()
+  const { y, height } = await dock.boundingBox()
+  assert.equal(Math.round(y + height), 780)
+  for (const label of await rail.locator('[data-nav-label]').all()) {
+    const rect = await label.boundingBox()
+    assert.ok(rect && rect.y >= y && rect.y + rect.height <= 780)
+  }
+  await rail.getByRole('link', { name: 'Types' }).click()
+  await page.getByRole('button', { name: 'Toggle contents' }).click()
+  await page.getByRole('navigation', { name: 'Documentation menu' }).getByRole('link', { name: 'Geo Types' }).click()
+  await page.locator('[data-run]').click()
+  await finished(page)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  await closeExplorer(page)
+  assert.equal(await page.getByRole('dialog', { name: 'Data explorer' }).isVisible(), false)
+  await page.close()
+})
+
+test('mobile reader keeps the console and every dock action in separate touch areas', async () => {
+  const page = await browser.newPage({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true })
+  try {
+    await page.goto(url + 'getting-started/')
+    const dock = page.locator('[data-bottom-navigation]')
+    const toggle = dock.getByRole('button', { name: 'Console', exact: true })
+    const panel = page.locator('[data-developer-panel]')
+    await dock.waitFor()
+    assert.equal(await toggle.count(), 1, 'The mobile dock must provide the console toggle')
+    assert.equal(await panel.isVisible(), false)
+    await toggle.tap()
+    async function checkBounds() {
+      const bar = await dock.boundingBox(), console = await panel.boundingBox()
+      assert.ok(Math.abs(console.y + console.height - bar.y) <= 1, 'Console ends at the dock')
+      assert.ok(Math.abs(bar.y + bar.height - page.viewportSize().height) <= 1, 'Dock reaches viewport bottom')
+      for (const action of await dock.locator('a,button').all()) await action.tap({ trial: true })
+    }
+    await checkBounds()
+    await panel.getByRole('button', { name: 'Maximize panel' }).tap()
+    await checkBounds()
+    assert.equal((await panel.boundingBox()).y, 0)
+    await page.setViewportSize({ width: 740, height: 375 })
+    await checkBounds()
+    await panel.getByRole('button', { name: 'Restore panel size' }).tap()
+    await panel.getByRole('separator').press('Home')
+    await checkBounds()
+    await panel.getByRole('button', { name: 'Close', exact: true }).tap()
+    assert.equal(await panel.isVisible(), false)
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+    await toggle.tap()
+    await toggle.tap()
+    assert.equal(await panel.isVisible(), false)
+    await dock.getByRole('link', { name: 'Types' }).tap()
+    await page.waitForURL(url + 'types/')
+    await page.setViewportSize({ width: 1024, height: 768 })
+    await page.getByRole('button', { name: /Developer console/i }).waitFor()
+    assert.equal(await dock.isVisible(), false)
+    await page.setViewportSize({ width: 375, height: 740 })
+    await page.goto(url)
+    await page.getByRole('button', { name: /Developer console/i }).waitFor()
+    assert.equal(await dock.count(), 0)
+  } finally { await page.close() }
+})
+
+test('download, restore into a copy, cancel and confirm deletion of only the chosen file', async () => {
+  const page = await browser.newPage()
+  await page.goto(url)
+  await page.getByRole('button', { name: 'Explore data' }).click()
+  await page.getByRole('button', { name: 'Create local database' }).click()
+  await page.getByLabel('Collection', { exact: true }).selectOption('stations')
+  await finished(page)
+  assert.ok((await cells(page)).includes('Harbor'))
+  await closeExplorer(page)
+  await page.getByRole('button', { name: /Developer console/ }).click()
+  await page.getByRole('tab', { name: 'Local database' }).click()
+  const database = page.getByRole('combobox', { name: 'Database', exact: true })
+  const original = await database.inputValue()
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Download backup' }).click()
+  const saved = await download
+  assert.equal(saved.suggestedFilename(), original + '.rdb')
+  const file = await saved.path()
+  const upload = page.getByLabel('Restore backup as a new database')
+  await upload.setInputFiles({ name: 'invalid.rdb', mimeType: 'application/octet-stream', buffer: Buffer.from('invalid') })
+  await page.locator('.db-tools [role=alert]').waitFor()
+  assert.equal(await database.inputValue(), original)
+  await upload.setInputFiles(file)
+  await page.getByText('Backup restored as a separate database.').waitFor()
+  const restored = await database.inputValue()
+  assert.notEqual(restored, original)
+  const journalNames = () => page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory()
+    const dir = await root.getDirectoryHandle('reddb-browser-journals')
+    const names = []
+    for await (const name of dir.keys()) names.push(name)
+    return names.sort()
+  })
+  await page.reload()
+  await page.getByRole('button', { name: 'Explore data' }).click()
+  await page.getByLabel('Collection', { exact: true }).selectOption('stations')
+  await finished(page)
+  assert.ok((await cells(page)).includes('Harbor'))
+  await closeExplorer(page)
+  await page.getByRole('button', { name: /Developer console/ }).click()
+  await page.getByRole('tab', { name: 'Local database' }).click()
+  assert.equal(await database.inputValue(), restored)
+  await page.getByRole('button', { name: 'Delete database' }).click()
+  const confirm = page.getByRole('alertdialog')
+  assert.ok((await confirm.innerText()).includes(restored + '.rdb'))
+  const beforeDelete = await journalNames()
+  assert.ok(beforeDelete.includes(restored + '.rdb'))
+  await confirm.getByRole('button', { name: 'Cancel' }).click()
+  await confirm.waitFor({ state: 'hidden' })
+  assert.equal(await database.inputValue(), restored)
+  assert.deepEqual(await journalNames(), beforeDelete)
+  await page.getByRole('button', { name: 'Delete database' }).click()
+  await confirm.getByRole('button', { name: 'Delete file' }).click()
+  await page.getByText('Database deleted.').waitFor()
+  assert.deepEqual(await database.locator('option').evaluateAll(items => items.map(item => item.value)), ['', original])
+  assert.deepEqual(await journalNames(), beforeDelete.filter(file => file !== restored + '.rdb'))
+  await database.selectOption(original)
+  await page.getByText('Database opened.').waitFor()
+  await page.getByRole('tab', { name: 'Queries' }).click()
+  await page.getByText('1 query this session').waitFor()
+  await page.getByRole('tab', { name: 'Local database' }).click()
+  assert.equal(await database.inputValue(), original)
+  await page.getByRole('button', { name: 'Delete database' }).click()
+  await confirm.getByRole('button', { name: 'Delete file' }).click()
+  await page.getByText('Database deleted.').waitFor()
+  await page.getByRole('button', { name: 'Explore data' }).click()
+  assert.deepEqual(await journalNames(), [])
+  await page.getByRole('button', { name: 'Create local database' }).waitFor()
+  await closeExplorer(page)
+  await page.getByRole('tab', { name: 'Queries' }).click()
+  await page.getByText('0 queries this session').waitFor()
+  await page.close()
+})
+
+test('deleting an older selected file succeeds without a journal directory', async () => {
+  const page = await browser.newPage()
+  try {
+    const name = 'reddb-docs-samples-v1-1'
+    await page.addInitScript(name => sessionStorage.setItem('reddb-docs-selected-database', name), name)
+    await page.goto(url)
+    const remaining = await page.evaluate(async ({ rootUrl, name }) => {
+      const root = await navigator.storage.getDirectory()
+      const files = await root.getDirectoryHandle('reddb-browser', { create: true })
+      await files.getFileHandle(name + '.rdb', { create: true })
+      const engine = await import(new URL('browser/docs-engine.js', rootUrl))
+      await engine.deleteFile(name)
+      return engine.files()
+    }, { rootUrl: url, name })
+    assert.deepEqual(remaining, [])
+  } finally { await page.close() }
+})
+
+test('deleting a closed file removes its residual WAL and preserves a neighboring file and WAL', async () => {
+  const page = await browser.newPage()
+  try {
+    const name = 'reddb-docs-samples-v1-1', other = 'reddb-docs-samples-v1-2'
+    await page.addInitScript(name => sessionStorage.setItem('reddb-docs-selected-database', name), name)
+    await page.goto(url)
+    const remaining = await page.evaluate(async ({ rootUrl, name, other }) => {
+      const root = await navigator.storage.getDirectory()
+      const files = await root.getDirectoryHandle('reddb-browser', { create: true })
+      const logs = await root.getDirectoryHandle('reddb-browser-journals', { create: true })
+      for (const id of [name, other]) {
+        await files.getFileHandle(id + '.rdb', { create: true })
+        const wal = await logs.getFileHandle(id + '.rdb', { create: true })
+        const writer = await wal.createWritable()
+        await writer.write(id)
+        await writer.close()
+      }
+      const engine = await import(new URL('browser/docs-engine.js', rootUrl))
+      await engine.deleteFile(name)
+      const journals = []
+      for await (const [key, file] of logs.entries()) journals.push([key, await (await file.getFile()).text()])
+      return [await engine.files(), journals]
+    }, { rootUrl: url, name, other })
+    assert.deepEqual(remaining, [[other], [[other + '.rdb', other]]])
+  } finally { await page.close() }
+})

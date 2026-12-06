@@ -412,16 +412,16 @@ fn readme_documents_example_runs_end_to_end() {
 fn issue_1706_documents_docs_do_not_teach_reserved_body_field_names() {
     let docs = [
         (
-            "docs/data-models/documents.md",
-            include_str!("../../../docs/data-models/documents.md"),
+            "docs/legacy/data-models/documents.md",
+            include_str!("../../../docs/legacy/data-models/documents.md"),
         ),
         (
-            "docs/getting-started/quickstart-document.md",
-            include_str!("../../../docs/getting-started/quickstart-document.md"),
+            "docs/legacy/getting-started/quickstart-document.md",
+            include_str!("../../../docs/legacy/getting-started/quickstart-document.md"),
         ),
         (
-            "docs/data-models/overview.md",
-            include_str!("../../../docs/data-models/overview.md"),
+            "docs/legacy/data-models/overview.md",
+            include_str!("../../../docs/legacy/data-models/overview.md"),
         ),
     ];
 

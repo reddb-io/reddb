@@ -1,0 +1,143 @@
+import { createHash } from 'node:crypto'
+import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Marked } from 'marked'
+import { writeSearchIndex } from './search.mjs'
+import { sections, families, examples, exampleFor, graphActions } from './catalog.mjs'
+
+const repo = fileURLToPath(new URL('../../', import.meta.url))
+const docs = resolve(repo, 'docs')
+const output = resolve(process.argv[2] ?? resolve(repo, 'dist/docs'))
+const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy/'
+const layout = await readFile(resolve(docs, 'layout.html'), 'utf8')
+const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
+const pages = [
+  { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
+  { path: 'getting-started', file: 'getting-started', title: 'Run your first query', summary: 'Run SQL in your browser and with the RedDB CLI.' },
+  { path: 'getting-started/postgresql', file: 'postgresql', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
+  { path: 'types', file: 'types', title: 'Data types', summary: 'Explore the RedDB type system and run typed queries.' },
+  { path: 'types/flight-fares', file: 'flight-fares', title: 'Flight fare lab', summary: 'Explore fare history, a moving average, a local API and cache hits.' },
+  { path: 'algorithms', file: 'algorithms', title: 'Algorithms', summary: 'Explore graph algorithms and vector search in RedDB.' },
+]
+const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+const icon = path => `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`
+const referencePaths = new Map()
+for (const [family, slugs] of Object.entries(families)) {
+  for (const slug of slugs) {
+    const source = await readFile(resolve(docs, 'legacy', family, slug + '.md'), 'utf8')
+    const [, title, body] = /^# ([^\r\n]+)\r?\n+([\s\S]*)$/.exec(source)
+    const path = (family === 'types' ? 'types/' : 'algorithms/' + family + '/') + slug
+    referencePaths.set('/' + family + '/' + slug + '.md', path)
+    pages.push({ path, title, summary: title + ' reference for RedDB.', family, slug, body })
+  }
+}
+
+function example(id) {
+  const [name, sql, trips] = examples[id]
+  const code = escape(sql).replace(/\b(SELECT|AS|FROM|WHERE|ORDER BY|LIMIT|CAST|true|false)\b/g, '<b>$1</b>')
+  const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
+  const native = id === 'coordinates' ? 'Load airport map' : id === 'fareHistory' ? 'Load daily quotes' : ''
+  const buttons = trips ? trips.map(([label, from, to]) =>
+    `<button data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
+    : '<button data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span>${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
+    + (native ? `<div data-native-values="${id}"></div>` : '')
+}
+
+const searchPages = []
+const docsearch = [process.env.DOCSEARCH_APP_ID, process.env.DOCSEARCH_SEARCH_KEY, process.env.DOCSEARCH_INDEX]
+if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set DOCSEARCH_APP_ID, DOCSEARCH_SEARCH_KEY and DOCSEARCH_INDEX together.')
+const searchConfig = docsearch.every(Boolean)
+  ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : ''
+
+for (const page of pages) {
+  const sectionPath = page.path.split('/')[0]
+  const section = sections.find(item => item.path === sectionPath)
+  const root = page.path ? '../'.repeat(page.path.split('/').length) : './'
+  const href = path => root + (path ? path + '/' : '')
+  const link = item => `<a href="${href(item.path)}"${item.path === page.path ? ' aria-current="page"' : ''}>${escape(item.file === 'home' ? 'Overview' : item.title)}</a>`
+  const list = family => pages.filter(item => item.family === family).map(link).join('')
+  let nav = '<div class="nav-group"><h3>Documentation</h3>' + pages.filter(item => item.file).map(link).join('') + '</div>'
+    + Object.keys(families).filter(f => sectionPath === (f === 'types' ? 'types' : 'algorithms')).map(f =>
+      '<div class="nav-group"><h3>' + ({ types: 'Types', graph: 'Graph', vectors: 'Vectors' })[f] + '</h3>' + list(f) + '</div>').join('')
+  let article
+  if (page.file) {
+    article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
+      .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
+      .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
+      .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.path === path).icon))
+  } else {
+    const headings = []
+    const slugs = new Set()
+    const md = new Marked({ renderer: {
+      heading({ tokens, depth, text }) {
+        const base = text.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim().replace(/\s+/g, '-')
+        let id = base
+        for (let i = 1; slugs.has(id); i++) id = base + '-' + i
+        slugs.add(id)
+        if (depth === 2) headings.push('<a href="#' + id + '">' + escape(text) + '</a>')
+        return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>`
+      },
+    }, walkTokens(token) {
+      if (token.type !== 'link' || !token.href.startsWith('/')) return
+      const [source, anchor] = token.href.split('#')
+      const path = referencePaths.get(source)
+      token.href = (path ? href(path) : archive + source.slice(1)) + (anchor ? '#' + anchor : '')
+    } })
+    // Place the executable companion after the introduction, before the API reference.
+    const start = page.body.search(/^## /m)
+    const introduction = start < 0 ? '' : page.body.slice(0, start)
+    const reference = start < 0 ? page.body : page.body.slice(start)
+    const id = exampleFor(page.family, page.slug)
+    const note = id === 'topology' ? 'Sort the first six outbound flight legs. This directed subgraph admits a topological order. The full flight network contains return flights and cycles.'
+      : Object.hasOwn(graphActions, id) ? 'Query the local flight_routes table in RedDB Wasm. JavaScript computes the graph result from those edges. The native graph API is documented below.'
+      : page.family === 'graph' ? 'Inspect flights leaving Lisbon in the same local RedDB database used by the itinerary planner. The graph commands below use the RedDB server.'
+      : page.family === 'vectors' ? 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
+      : id === 'secrets' ? 'Try masking a query result. The encrypted column types described below require the RedDB server.'
+      : id === 'locale' ? 'Compare the COUNTRY2, COUNTRY3 and CURRENCY columns for four airports. <a href="../#airport-country-codes">Try the typed insert</a> to see how RedDB stores lowercase input.'
+      : id === 'coordinates' ? 'Load the airport map and select a marker to read its native GEOPOINT in the drawer. The first coordinate is latitude and the second is longitude.'
+      : id === 'temperature' ? 'Try a numerical unit conversion. The native TEMPERATURE type below requires a newer engine than the browser package.'
+      : 'Try this SQL alongside the type reference.'
+    article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + '<p class="companion">' + note + '</p>'
+      + example(id) + md.parse(reference).replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
+    if (headings.length) nav = '<div class="nav-group"><h3>On this page</h3>' + headings.join('') + '</div>' + nav
+  }
+  const rail = sections.map(s => `<a href="${href(s.path)}"${s.path === section.path ? ' class="selected"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
+  const readerParts = { root, article, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
+    content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
+    pageClass: page.path ? 'reader' : 'landing', density: page.path ? 'comfortable' : 'spacious', searchConfig,
+    pageStyles: page.path ? '' : '<link rel="stylesheet" href="./landing.css">',
+    legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
+  const dest = resolve(output, page.path, 'index.html')
+  await mkdir(dirname(dest), { recursive: true })
+  const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
+  await writeFile(dest, html)
+  if (sectionPath === 'types' || sectionPath === 'algorithms' || page.file === 'postgresql') searchPages.push({ path: page.path, title: escape(page.title), article })
+}
+
+await writeSearchIndex(searchPages, output)
+await cp(resolve(docs, 'site'), output, { recursive: true })
+await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browser'), { recursive: true })
+// Use this build's assets, even if output still contains files from an older build.
+const lab = 'types/flight-fares/'
+const worker = lab + 'fare-api-worker.js'
+const template = await readFile(resolve(output, worker), 'utf8')
+const revision = createHash('sha256').update(template)
+const assets = [lab + 'index.html', lab + 'fare-db-worker.js', 'docs.css', 'workspace.js', 'search.js',
+  'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
+for (const [source, prefix] of [
+  [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
+  [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],
+]) {
+  for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) assets.push(prefix + relative(source, resolve(entry.parentPath, entry.name)).split(sep).join('/'))
+  }
+}
+assets.sort()
+for (const file of assets) revision.update(file).update(await readFile(resolve(output, file)))
+await writeFile(resolve(output, worker), template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
+  .replace('__FARE_ASSETS__', JSON.stringify(assets.map(file => '../../' + file))))
+await cp(resolve(docs, 'legacy/llms.txt'), resolve(output, 'llms.txt'))
+console.log(`Built ${pages.length} documentation pages in ${output}`)

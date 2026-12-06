@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep generated parts of docs/reference/sql-1-0-x.md in sync."""
+"""Keep generated parts of docs/legacy/reference/sql-1-0-x.md in sync."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DOC = ROOT / "docs/reference/sql-1-0-x.md"
+DOC = ROOT / "docs/legacy/reference/sql-1-0-x.md"
 LEXER = ROOT / "crates/reddb-rql/src/lexer.rs"
 SQL = ROOT / "crates/reddb-rql/src/sql.rs"
 
@@ -87,7 +87,7 @@ def main() -> int:
         DOC.write_text(expected)
         return 0
     if current != expected:
-        print("docs/reference/sql-1-0-x.md generated blocks are stale")
+        print("docs/legacy/reference/sql-1-0-x.md generated blocks are stale")
         print("run: python3 scripts/check-sql-reference.py --write")
         return 1
     return 0

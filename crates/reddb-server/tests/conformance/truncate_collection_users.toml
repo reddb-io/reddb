@@ -1,4 +1,4 @@
 input = "TRUNCATE COLLECTION IF EXISTS users"
 expected_kind = "Truncate"
-source = "docs/query/ddl.md:173"
+source = "docs/legacy/query/ddl.md:173"
 kind = "positive"

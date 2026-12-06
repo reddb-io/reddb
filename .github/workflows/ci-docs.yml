@@ -62,7 +62,7 @@ jobs:
       - run: echo "docs-only — contract matrix unaffected"
 
   docs-matrix:
-    # Issue #1656 — the getting-started quickstarts (docs/getting-started/
+    # Issue #1656 — the getting-started quickstarts (docs/legacy/getting-started/
     # quickstart-*.md) are executable: tests/docs_getting_started_quickstarts.rs
     # runs each page's RQL against an in-memory RedDB so a quickstart cannot
     # rot. On code PRs the workspace Test Suite already runs that target; but a

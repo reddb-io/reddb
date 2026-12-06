@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/hero.svg" alt="RedDB — the AI-first multi-model database. Tables, documents, graphs, vectors, KV, time-series and queues in one engine. Ask it anything." width="100%" />
+<img src="docs/legacy/hero.svg" alt="RedDB — the AI-first multi-model database. Tables, documents, graphs, vectors, KV, time-series and queues in one engine. Ask it anything." width="100%" />
 
 <p>
   <a href="https://github.com/reddb-io/reddb/releases"><img src="https://img.shields.io/github/v/release/reddb-io/reddb?style=for-the-badge&color=ff2056&labelColor=0b0b0d" alt="Release"></a>
@@ -71,8 +71,8 @@ QUEUE POP tasks
 Same file. Same engine. Same query language — everything lives in one `.rdb` file.
 
 Want to use RedDB as your log store? Start with the
-[Logs Quickstart](./docs/guides/logs-quickstart.md) or the full
-[Using RedDB for Logs](./docs/guides/using-reddb-for-logs.md) guide.
+[Logs Quickstart](./docs/legacy/guides/logs-quickstart.md) or the full
+[Using RedDB for Logs](./docs/legacy/guides/using-reddb-for-logs.md) guide.
 
 ---
 
@@ -124,7 +124,7 @@ embeddings API — RedDB rejects embedding calls against it explicitly
 rather than silently re-routing to a different provider. `local`
 requires the `local-models` feature flag at engine build time.
 
-See [`docs/guides/ai-providers.md`](./docs/guides/ai-providers.md)
+See [`docs/legacy/guides/ai-providers.md`](./docs/legacy/guides/ai-providers.md)
 for the routing matrix, the wire shape per provider, and the
 Anthropic-embeddings policy in detail.
 
@@ -266,7 +266,7 @@ EXPLAIN MIGRATION backfill_display_names
 
 Every applied migration creates a **VCS commit** (RedDB's "Git for Data"). Rollback reverts that commit automatically — no rollback scripts to maintain. Dependency ordering is a DAG; RedDB detects cycles at `CREATE` time and auto-infers edges from your SQL body so you rarely need explicit `DEPENDS ON`.
 
-→ [Native Migrations docs](./docs/migrations/overview.md)
+→ [Native Migrations docs](./docs/legacy/migrations/overview.md)
 
 ---
 
@@ -306,7 +306,7 @@ Remote backends: S3, R2, DigitalOcean Spaces, GCS, Turso, Cloudflare D1, local f
 
 For concrete RTO/RPO numbers per failure mode (process crash, disk loss,
 PITR rollback, replica promotion), see
-[`docs/operations/rto-rpo.md`](./docs/operations/rto-rpo.md).
+[`docs/legacy/operations/rto-rpo.md`](./docs/legacy/operations/rto-rpo.md).
 
 ---
 
@@ -360,7 +360,7 @@ Same storage format. Start embedded, scale to server, expose to agents — zero 
 ## ⚡ Performance
 
 > **Performance evidence:** the April/May 2026 results in
-> [`docs/perf/wins.md`](docs/perf/wins.md) are historical and have not been
+> [`docs/legacy/perf/wins.md`](docs/legacy/perf/wins.md) are historical and have not been
 > revalidated against the current SDK paths. In particular, the old
 > `typed_insert` label does not establish sequential single-row latency.
 > [Issue #2270](https://github.com/reddb-io/reddb/issues/2270) and the
@@ -530,7 +530,7 @@ Driver docs live in `crates/reddb-client/README.md`, `drivers/js/README.md`, and
 
 For JavaScript and TypeScript, RedDB ships three packages under the
 `@reddb-io/` scope. Pick the one that matches your scenario — see the
-[JavaScript / TypeScript driver guide](./docs/guides/javascript-typescript-driver.md#package-matrix)
+[JavaScript / TypeScript driver guide](./docs/legacy/guides/javascript-typescript-driver.md#package-matrix)
 for the full matrix and [ADR 0007](./.red/adr/0007-npm-package-matrix.md)
 for the rationale.
 
@@ -605,7 +605,7 @@ docker run --rm -p 5050:5050 -p 55055:55055 -p 5000:5000 \
   ghcr.io/reddb-io/reddb:latest
 ```
 
-→ See [`docs/deployment/docker.md`](./docs/deployment/docker.md) and [`docs/security/vault.md`](./docs/security/vault.md) for production setups.
+→ See [`docs/legacy/deployment/docker.md`](./docs/legacy/deployment/docker.md) and [`docs/legacy/security/vault.md`](./docs/legacy/security/vault.md) for production setups.
 
 ---
 
@@ -632,9 +632,9 @@ RedDB ships as a Cargo workspace:
 | 🐙 [GitHub](https://github.com/reddb-io/reddb) | Source code, issues, discussions |
 | 📦 [npm CLI](https://www.npmjs.com/package/@reddb-io/cli) | Install & run via `npx` |
 | 📤 [npm Drivers](https://www.npmjs.com/package/@reddb-io/sdk) | Node/Bun/Deno SDK |
-| 📋 [Release Notes](./docs/release-policy.md) | Version history & changelog |
+| 📋 [Release Notes](./docs/legacy/release-policy.md) | Version history & changelog |
 | 🛡️ [Security Policy](./SECURITY.md) | Reporting vulnerabilities |
-| ✅ [Contract Matrix](./docs/reference/contract-matrix.md) | Every promise → test or plan |
+| ✅ [Contract Matrix](./docs/legacy/reference/contract-matrix.md) | Every promise → test or plan |
 
 ---
 
@@ -649,7 +649,7 @@ Built by [RedDB.io](https://github.com/reddb-io)
 <!-- contract-matrix:begin -->
 ## Public-surface support
 
-> Generated from [`docs/conformance/public-surface-contract-matrix.json`](/docs/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
+> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
 >
 > Every public RedDB promise and the status of each public surface that offers it.
 

@@ -1,0 +1,73 @@
+import { fareHistorySql } from '../browser-example/src/fare-series.ts'
+
+export const sections = [
+  { path: '', label: 'Overview', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
+  { path: 'getting-started', label: 'Guide', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
+  { path: 'types', label: 'Types', icon: 'm12 2 9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5' },
+  { path: 'algorithms', label: 'Algorithms', icon: 'M6 6l5 10m2 0 5-10M8 5h8 M7 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M21 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M14 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0' },
+]
+
+// Only the reader-facing reference families below are published from the archive.
+export const families = {
+  types: ['overview', 'primitives', 'temporal', 'temperature', 'network', 'geo', 'locale', 'references', 'secrets', 'validation'],
+  graph: ['model', 'pathfinding', 'centrality', 'community', 'cycles', 'properties', 'topology'],
+  vectors: ['hnsw', 'ivf', 'quantization', 'simd', 'tiered-search'],
+}
+
+const lisbonDistance = '(latitude - 38.781)*(latitude - 38.781) + (longitude + 9.136)*(longitude + 9.136)'
+const madridDistance = '(latitude - 40.493)*(latitude - 40.493) + (longitude + 3.572)*(longitude + 3.572)'
+const routeAirports = "FROM flight_airport_locations\nWHERE code IN ('LIS', 'MAD', 'FCO') ORDER BY code"
+
+const flightQuery = 'SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nORDER BY id'
+const tripNetwork = "('MCO', 'GRU', 'GIG', 'LHR', 'JFK', 'MAD')"
+const tripAirports = "('MCO', 'GRU', 'GIG', 'LHR')"
+
+export const examples = {
+  itinerary: ['Plan a flight itinerary', flightQuery, [['Run example', 'Lisbon', 'Rome']]],
+  cityTrips: ['Choose a trip', `SELECT origin, destination, minutes, fare_cents\nFROM flight_routes\nWHERE origin IN ${tripNetwork}\n  AND destination IN ${tripNetwork}\nORDER BY id`, [
+    ['Orlando → São Paulo', 'Orlando · US-FL', 'São Paulo · BR-SP'],
+    ['São Paulo → Rio', 'São Paulo · BR-SP', 'Rio De Janeiro · BR-RJ'],
+    ['Rio → London', 'Rio De Janeiro · BR-RJ', 'London · GB-ENG'],
+  ]],
+  fareHistory: ['Plot the Rio–London quotes', fareHistorySql],
+  tripAirports: ['Look up the four airports', `SELECT code, city, name FROM flight_airports\nWHERE code IN ${tripAirports} ORDER BY code`],
+  tripGuides: ['Compare the four arrival guides', `SELECT airport_code, guide.arrival.meeting_point AS meeting_point,\n       guide.arrival.languages AS languages\nFROM flight_airport_guides WHERE airport_code IN ${tripAirports}\nORDER BY airport_code`],
+  rioGuide: ['Open the Galeão arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'GIG'"],
+  first: ['First query', "SELECT 'LIS' AS airport_code"],
+  airport: ['Look up Lisbon airport', "SELECT code, city, name FROM flight_airports\nWHERE code = 'LIS'"],
+  guide: ['Open the Lisbon arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'LIS'"],
+  meeting: ['Read a field inside the guide', "SELECT airport_code, guide.arrival.meeting_point AS meeting_point\nFROM flight_airport_guides WHERE airport_code = 'LIS'"],
+  bfs: ['Trace an airport route', 'SELECT origin, destination\nFROM flight_routes\nORDER BY id'],
+  nearest: ['Rank airports near Lisbon', `SELECT code, ${lisbonDistance} AS squared_degrees\nFROM flight_airport_locations WHERE continent = 'EU'\nORDER BY ${lisbonDistance} LIMIT 2`],
+  neighbors: ['Flights from Lisbon', "SELECT destination, minutes, fare_cents\nFROM flight_routes\nWHERE origin = 'LIS'\nORDER BY minutes"],
+  coordinates: ['Map the example airports', "SELECT code, position FROM flight_airport_points\nWHERE code IN ('MCO', 'GRU', 'GIG', 'LHR', 'LIS', 'MAD', 'FCO', 'JFK')\nORDER BY code"],
+  primitives: ['Inspect flight values', "SELECT origin, destination, minutes, fare_cents,\n       minutes < 120 AS short_flight\nFROM flight_routes WHERE id = 2"],
+  temporal: ['Declare a date column', 'CREATE TABLE IF NOT EXISTS demo_calendar (day DATE NOT NULL)'],
+  temperature: ['Convert Celsius to Fahrenheit', 'SELECT 20 * 9.0 / 5.0 + 32 AS fahrenheit'],
+  network: ['Declare an IPv4 column', 'CREATE TABLE IF NOT EXISTS demo_peers (peer IPV4 NOT NULL)'],
+  locale: ['Compare airport country codes and currencies', 'SELECT airport_code, alpha2, alpha3, local_currency\nFROM flight_airport_locales ORDER BY airport_code'],
+  validation: ['Convert an integer to a float', 'SELECT CAST(42 AS FLOAT) AS number'],
+  references: ['Declare a node reference', 'CREATE TABLE IF NOT EXISTS demo_links (target NODEREF)'],
+  secrets: ['Mask a meeting point', "SELECT airport_code, CASE WHEN airport_code = 'LIS'\n  THEN guide.arrival.meeting_point ELSE '***' END AS display_point\nFROM flight_airport_guides ORDER BY airport_code"],
+  ivf: ['Assign airports to two centroids', `SELECT code, CASE WHEN ${lisbonDistance}\n  < ${madridDistance} THEN 'LIS' ELSE 'MAD' END AS centroid\n${routeAirports}`],
+  quantization: ['Encode longitude as one bit', `SELECT code, CASE WHEN longitude >= 0.0 THEN 1 ELSE 0 END AS east_bit\n${routeAirports}`],
+  simd: ['Project airport coordinates', `SELECT code, latitude*2 + longitude*3 AS dot_product\n${routeAirports}`],
+}
+
+export const graphActions = {
+  bfs: 'Find path', centrality: 'Count degrees', cycles: 'Check for cycles',
+  topology: 'Sort nodes', community: 'Find weak components', properties: 'Inspect graph',
+}
+for (const [id, label] of Object.entries(graphActions)) {
+  if (id !== 'bfs') examples[id] = [label, examples.bfs[1]]
+}
+
+// The six original outbound legs form a DAG within the bidirectional flight network.
+examples.topology = ['Sort outbound flight legs', 'SELECT origin, destination FROM flight_routes\nWHERE id >= 1 AND id <= 6 ORDER BY id']
+
+export function exampleFor(family, slug) {
+  if (family === 'vectors') return Object.hasOwn(examples, slug) ? slug : 'nearest'
+  if (family === 'graph') return slug === 'pathfinding' ? 'bfs' : Object.hasOwn(graphActions, slug) ? slug : 'neighbors'
+  if (slug === 'geo') return 'coordinates'
+  return Object.hasOwn(examples, slug) ? slug : 'airport'
+}

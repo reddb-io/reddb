@@ -3061,8 +3061,8 @@ fn insert_multi_row_edge_failure_is_atomic() {
 // to `FIRST_USER_ENTITY_ID` after seeding so the first user INSERT always gets
 // that id — stable regardless of how many config defaults the build ships
 // (#1369; previously the offset drifted up by one per config default). The
-// offset is part of the documented contract in `docs/data-models/graphs.md` and
-// `docs/engine/file-format.md`. If you change `FIRST_USER_ENTITY_ID`, update the
+// offset is part of the documented contract in `docs/legacy/data-models/graphs.md` and
+// `docs/legacy/engine/file-format.md`. If you change `FIRST_USER_ENTITY_ID`, update the
 // docs in the same commit — the number IS the contract for users computing ids
 // off-thread.
 
@@ -3079,7 +3079,7 @@ fn first_user_entity_id_is_the_reserved_floor() {
         id, 1024,
         "first user-inserted entity id must be FIRST_USER_ENTITY_ID (1024, the \
          reserved internal-id floor). If you changed FIRST_USER_ENTITY_ID, update \
-         docs/data-models/graphs.md AND docs/engine/file-format.md."
+         docs/legacy/data-models/graphs.md AND docs/legacy/engine/file-format.md."
     );
 }
 

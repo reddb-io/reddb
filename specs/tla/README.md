@@ -6,7 +6,7 @@ CI (`.github/workflows/tla-check.yml`). The models are deliberately small so
 they exhaust their state space in seconds-to-minutes, not hours.
 
 The randomized executable counterpart is the
-[replication Maelstrom-style protocol model](../../docs/testing/replication-maelstrom-model.md).
+[replication Maelstrom-style protocol model](../../docs/legacy/testing/replication-maelstrom-model.md).
 It replays the same safety envelope under deterministic message loss, delay,
 reorder, partition, crash, and restart schedules; it is not the later black-box
 Jepsen-style cluster harness.

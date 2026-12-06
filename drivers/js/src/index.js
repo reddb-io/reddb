@@ -43,7 +43,7 @@ export const EMBEDDED_ONLY_MESSAGE =
 
 /**
  * SDK Helper Spec version this driver implements. See
- * `docs/spec/sdk-helpers.md` §14 — every official driver exposes this so
+ * `docs/legacy/spec/sdk-helpers.md` §14 — every official driver exposes this so
  * cross-driver CI dashboards can assert against it.
  */
 export const HELPER_SPEC_VERSION = '1.0'
