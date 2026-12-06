@@ -21,6 +21,9 @@ test('bookmarks from the Docsify site open the corresponding archived guide', as
   for (const [hash, expected] of [
     ['#/guides/geo-operations', archive + 'guides/geo-operations.md'],
     ['#/query/search-commands.md?id=ask', archive + 'query/search-commands.md#ask'],
+    ['#/api/postgres-wire', './getting-started/postgresql/'],
+    ['#/api/postgres-wire.md?id=authentication', './getting-started/postgresql/#tls'],
+    ['#/api/postgres-wire?id=type-mapping', archive + 'api/postgres-wire.md#type-mapping'],
     ['#/release/v1.25.0', archive + 'release/v1.25.0.md'],
     ['#content', undefined], ['#/', undefined], ['#//other.example/path', undefined],
     ['#/../README', undefined],

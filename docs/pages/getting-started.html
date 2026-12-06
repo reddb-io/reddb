@@ -9,6 +9,7 @@
 <p>From a writable directory, create a folder for your database and start the local server. Leave this terminal open.</p>
 <pre><code>mkdir data
 red server --path ./data/first-query.rdb --bind 127.0.0.1:5050</code></pre>
+<p><a href="./postgresql/">Connect to the PostgreSQL listener with psql or pgx.</a></p>
 <h2 id="query">Run a query</h2>
 <p>In a second terminal, connect to the local router. The result has one column named <code>airport_code</code> with the value <code>LIS</code>.</p>
 <pre><code>red connect --query "SELECT 'LIS' AS airport_code" 127.0.0.1:5050</code></pre>

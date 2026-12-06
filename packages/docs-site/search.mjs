@@ -1,7 +1,7 @@
 import * as pagefind from 'pagefind'
 import { resolve } from 'node:path'
 
-// Only articles supplied by the public types/algorithms catalog enter this index.
+// Only articles supplied by the public documentation catalog enter this index.
 export async function writeSearchIndex(pages, output) {
   const { index, errors } = await pagefind.createIndex({
     rootSelector: 'article', forceLanguage: 'en', writePlayground: false,

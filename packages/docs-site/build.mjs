@@ -14,6 +14,7 @@ const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
 const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
   { path: 'getting-started', file: 'getting-started', title: 'Run your first query', summary: 'Run SQL in your browser and with the RedDB CLI.' },
+  { path: 'getting-started/postgresql', file: 'postgresql', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
   { path: 'types', file: 'types', title: 'Data types', summary: 'Explore the RedDB type system and run typed queries.' },
   { path: 'types/flight-fares', file: 'flight-fares', title: 'Flight fare lab', summary: 'Explore fare history, a moving average, a local API and cache hits.' },
   { path: 'algorithms', file: 'algorithms', title: 'Algorithms', summary: 'Explore graph algorithms and vector search in RedDB.' },
@@ -112,7 +113,7 @@ for (const page of pages) {
   await mkdir(dirname(dest), { recursive: true })
   const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
   await writeFile(dest, html)
-  if (sectionPath === 'types' || sectionPath === 'algorithms') searchPages.push({ path: page.path, title: escape(page.title), article })
+  if (sectionPath === 'types' || sectionPath === 'algorithms' || page.file === 'postgresql') searchPages.push({ path: page.path, title: escape(page.title), article })
 }
 
 await writeSearchIndex(searchPages, output)

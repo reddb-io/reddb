@@ -46,15 +46,15 @@ Open `http://127.0.0.1:8000/`. The [manual Pages workflow](../.github/workflows/
 
 ## Section search
 
-Pagefind builds one record per published heading under `types/` and `algorithms/`. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the playground and the archive are outside the index.
+Pagefind builds one record per published heading under `types/`, `algorithms/` and `getting-started/postgresql/`. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the playground and the archive are outside the index.
 
 ### Enable hosted DocSearch on docs.reddb.io
 
 1. Publish the documentation and apply through the [Algolia DocSearch program](https://docsearch.algolia.com/docs/who-can-apply/). Verify ownership of the domain within seven days of approval.
-2. Create a dedicated documentation index. In the crawler created by onboarding, use the two section URLs as start URLs, set `renderJavaScript: false`, and replace the default discovery patterns and actions with the scope below. Keep the index name assigned by Algolia and the dashboard's index settings.
+2. Create a dedicated documentation index. In the crawler created by onboarding, use the three section URLs as start URLs, set `renderJavaScript: false`, and replace the default discovery patterns and actions with the scope below. Keep the index name assigned by Algolia and the dashboard's index settings.
 
 ```js
-const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/']
+const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/', 'https://docs.reddb.io/getting-started/postgresql/']
 const discoveryPatterns = startUrls.map(url => url + '**')
 const actions = [{
   indexName: 'YOUR_ASSIGNED_INDEX',
@@ -74,5 +74,5 @@ const actions = [{
 }]
 ```
 
-3. Run the crawler. In the dashboard, check that a query for `GeoPoint` returns `/types/geo/#geopoint` and that only the two public path prefixes have records.
+3. Run the crawler. In the dashboard, check that a query for `GeoPoint` returns `/types/geo/#geopoint` and that the PostgreSQL connection guide appears for `pgx`.
 4. Set the GitHub Actions repository variables `DOCSEARCH_APP_ID`, `DOCSEARCH_SEARCH_KEY` (a public, search-only key restricted to this index) and `DOCSEARCH_INDEX`. Run the documentation deployment. On the production hostname the navbar loads the pinned keyword-only DocSearch widget, which includes the required Algolia attribution. Previews continue to search their own build.
