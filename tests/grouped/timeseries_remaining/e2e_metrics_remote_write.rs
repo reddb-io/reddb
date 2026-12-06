@@ -215,7 +215,15 @@ fn prometheus_remote_write_retries_original_replica_commit() {
     let replica_path = support::temp_db_file("metrics-ack-replica");
     let replica = RedDBRuntime::with_options(RedDBOptions::persistent(&*replica_path))
         .expect("replica store");
-    exec(&replica, "CREATE METRICS telemetry");
+    replica
+        .db()
+        .save_collection_contract(
+            primary
+                .db()
+                .collection_contract("telemetry")
+                .expect("metrics contract"),
+        )
+        .expect("seed replica catalog as in snapshot bootstrap");
     let spool = LogicalWalSpool::open(&primary_path).expect("primary logical WAL");
     let records = spool.read_since(0, 20).expect("read logical WAL");
     let applier = LogicalChangeApplier::new(0);
@@ -253,6 +261,20 @@ fn prometheus_remote_write_retries_original_replica_commit() {
             .len(),
         2
     );
+    for (tenant, expected_count) in [("org_a", 1), ("org_b", 1), ("org_c", 0)] {
+        let (status, body) = with_one_request_server(replica.clone(), |addr| {
+            http_request(addr, format!(
+                "GET /api/v1/query?query=queue_depth HTTP/1.1\r\nHost: localhost\r\nX-RedDB-Tenant: {tenant}\r\nConnection: close\r\n\r\n"
+            ).into_bytes())
+        });
+        assert_eq!(status, 200, "{body}");
+        let response: serde_json::Value = serde_json::from_str(&body).expect("query response");
+        assert_eq!(
+            response["data"]["result"].as_array().expect("result").len(),
+            expected_count,
+            "{tenant}: {body}",
+        );
+    }
 }
 
 fn http_get(rt: RedDBRuntime, path: &str) -> (u16, String) {
