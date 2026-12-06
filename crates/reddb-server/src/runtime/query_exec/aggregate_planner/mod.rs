@@ -40,6 +40,7 @@
 
 mod accumulator;
 mod ast;
+mod integer_counts;
 mod planner;
 mod scan;
 

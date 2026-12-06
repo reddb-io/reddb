@@ -3,20 +3,20 @@
 //! Single-column hash GROUP BY. Per-row work is:
 //!
 //! 1. Fetch next [`super::ScanRow`] from the iterator.
-//! 2. Compute the canonical key from `row.group_key`.
-//! 3. Find-or-insert the [`super::GroupAccumulator`].
-//! 4. Fold the row into the accumulator.
+//! 2. Count signed integer keys directly for a lone `COUNT(*)`.
+//! 3. For other keys or aggregates, fold inputs into the accumulator
+//!    indexed by the canonical key.
 //!
 //! The full per-row record is never materialised — only the
 //! aggregate inputs the AST referenced. After the scan ends every
 //! group is finalised (one [`Value::*`] per aggregate slot) and
 //! returned as an [`super::AggregateRowStream`].
 
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use super::accumulator::GroupAccumulator;
 use super::ast::{AggregateOp, AggregateQueryAst, PlanError};
+use super::integer_counts::IntegerCounts;
 use super::scan::{AggregateRow, AggregateRowStream, ScanIterator, ScanRow};
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
@@ -24,6 +24,8 @@ use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 pub struct AggregateQueryPlanner<'a> {
     ast: &'a AggregateQueryAst,
     groups: HashMap<GroupKey, (Value, GroupAccumulator)>,
+    /// Signed integer keys and their counts share a bucket for a lone `COUNT(*)`.
+    integer_counts: Option<IntegerCounts>,
     groups_max: usize,
 }
 
@@ -33,6 +35,9 @@ impl<'a> AggregateQueryPlanner<'a> {
         Ok(Self {
             ast,
             groups: HashMap::new(),
+            integer_counts:
+                matches!(ast.aggregates.as_slice(), [agg] if agg.op == AggregateOp::CountStar)
+                    .then(IntegerCounts::new),
             groups_max,
         })
     }
@@ -45,26 +50,38 @@ impl<'a> AggregateQueryPlanner<'a> {
 
     /// Borrow reusable input slots; only a new group's key and accumulator are retained.
     pub fn push_inputs(&mut self, group_key: Value, inputs: &[Value]) -> Result<(), PlanError> {
-        let key = canonical_group_key(&group_key);
-        let count_next = self.groups.len().saturating_add(1);
-        let entry = match self.groups.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                if count_next > self.groups_max {
-                    return Err(PlanError::GroupLimitExceeded {
-                        limit: self.groups_max,
-                        current: count_next,
-                    });
-                }
-                entry.insert((group_key, GroupAccumulator::new(&self.ast.aggregates)))
+        if let Some(counts) = &mut self.integer_counts {
+            if let Value::Integer(key) = group_key {
+                return counts.push(key, self.groups.len(), self.groups_max);
             }
-        };
-        entry.1.accumulate(&self.ast.aggregates, inputs);
+            counts.reserve_other_group(self.groups.len(), self.groups_max);
+        }
+        let count_next = self.group_count().saturating_add(1);
+        let entry = self.groups.entry(canonical_group_key(&group_key));
+        let (_, state) = admit_group(entry, count_next, self.groups_max)?
+            .or_insert_with(|| (group_key, GroupAccumulator::new(&self.ast.aggregates)));
+        state.accumulate(&self.ast.aggregates, inputs);
         Ok(())
     }
 
-    pub fn finish(self) -> AggregateRowStream {
-        let mut emitted = Vec::with_capacity(self.groups.len());
+    fn group_count(&self) -> usize {
+        self.groups.len() + self.integer_counts.as_ref().map_or(0, IntegerCounts::len)
+    }
+
+    pub fn finish(mut self) -> AggregateRowStream {
+        if let Some(counts) = &mut self.integer_counts {
+            counts.flush();
+        }
+        let mut emitted = Vec::with_capacity(self.group_count());
+        if let Some(counts) = self.integer_counts {
+            counts.for_each(|key, count| {
+                super::accumulator::note_materialized();
+                emitted.push(AggregateRow {
+                    group_key: Value::Integer(key),
+                    aggregate_values: vec![Value::Integer(count as i64)],
+                });
+            });
+        }
         for (_, (group_value, acc)) in self.groups {
             emitted.push(AggregateRow {
                 group_key: group_value,
@@ -85,6 +102,17 @@ impl<'a> AggregateQueryPlanner<'a> {
         }
         Ok(planner.finish())
     }
+}
+
+pub(super) fn admit_group<K, V>(
+    entry: Entry<'_, K, V>,
+    current: usize,
+    limit: usize,
+) -> Result<Entry<'_, K, V>, PlanError> {
+    if current > limit && matches!(entry, Entry::Vacant(_)) {
+        return Err(PlanError::GroupLimitExceeded { limit, current });
+    }
+    Ok(entry)
 }
 
 /// Plan-time validation. Cheap, runs once before the scan.
