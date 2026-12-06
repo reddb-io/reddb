@@ -13,6 +13,10 @@ impl RedDBRuntime {
         Ok(contract.graph_contract)
     }
 
+    pub(crate) fn needs_constraint_publication(&self, collection: &str) -> bool {
+        self.has_graph_contract(collection) || self.participates_in_foreign_key(collection)
+    }
+
     pub(crate) fn has_graph_contract(&self, collection: &str) -> bool {
         self.db()
             .collection_contract_arc(collection)
@@ -91,12 +95,13 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub(crate) fn validate_graph_changes(
+    pub(crate) fn validate_entity_changes(
         &self,
         collection: &str,
         added: &[&UnifiedEntity],
         removed: &[EntityId],
     ) -> RedDBResult<()> {
+        self.validate_foreign_key_changes(Some(collection), added, removed)?;
         let Some(contract) = self.db().collection_contract_arc(collection) else {
             return Ok(());
         };

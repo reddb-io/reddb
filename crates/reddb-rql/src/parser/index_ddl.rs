@@ -16,6 +16,7 @@ impl<'a> Parser<'a> {
         let unique = self.consume(&Token::Unique)?;
 
         self.expect(Token::Index)?;
+        let concurrently = self.consume_ident_ci("CONCURRENTLY")?;
 
         let if_not_exists = self.match_if_not_exists()?;
 
@@ -60,6 +61,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateIndex(CreateIndexQuery {
+            concurrently,
             name,
             table,
             columns,
@@ -226,6 +228,11 @@ mod tests {
     #[test]
     fn parse_create_index_defaults_and_options() {
         let query = parse_create_index("CREATE INDEX IF NOT EXISTS idx ON users (email, type)");
+        assert!(!query.concurrently);
+        assert!(
+            parse_create_index("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON users (email)")
+                .concurrently
+        );
         assert_eq!(query.name, "idx");
         assert_eq!(query.table, "users");
         assert_eq!(query.columns, vec!["email", "type"]);

@@ -42,6 +42,11 @@ impl RedDBRuntime {
                     "schema expressions currently require TABLE collections".to_string(),
                 ));
             }
+            if !query.foreign_keys.is_empty() {
+                return Err(RedDBError::Query(
+                    "foreign keys require a declared SQL table".into(),
+                ));
+            }
             return self.execute_create_keyed_collection(raw_query, query);
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
@@ -57,7 +62,11 @@ impl RedDBRuntime {
             validate_ai_policy_modalities(policy)?;
         }
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
-            query.columns.iter().map(|column| column.name.as_str()),
+            query
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .filter(|name| !crate::reserved_fields::is_sql_timestamp_column(name)),
             &format!("table '{}'", query.name),
         )?;
         // Check if the collection already exists.
@@ -80,8 +89,14 @@ impl RedDBRuntime {
         // Build and validate the contract before mutating storage so invalid
         // SQL types / duplicate columns do not leave partial side effects.
         let contract = collection_contract_from_create_table(query)?;
+        self.validate_foreign_key_definition(&contract, query.tenant_by.as_deref())?;
         crate::application::collection_contract_enforcer::validate_contract_expressions(&contract)?;
         validate_event_subscriptions(self, &query.name, &contract.subscriptions)?;
+        if !query.foreign_keys.is_empty() {
+            self.db()
+                .fence_contract_capabilities(reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
         // Make tenancy durable and visible before publishing the collection.
         if let Some(column) = &query.tenant_by {
             store.try_set_config_tree(
@@ -451,6 +466,7 @@ impl RedDBRuntime {
             description: query.description.clone(),
             columns: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
             if_not_exists: query.if_not_exists,
             default_ttl_ms: None,
             metrics_rollup_policies: Vec::new(),
@@ -647,6 +663,7 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
+        self.refuse_referenced_table_ddl(&query.name)?;
 
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -804,6 +821,7 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
+        self.refuse_referenced_table_ddl(&query.name)?;
         if store.get_collection(&query.name).is_none() {
             if query.if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -960,6 +978,31 @@ impl RedDBRuntime {
         query: &AlterTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let ddl_store = self.db().store();
+        let _publication = ddl_store.vault_publication_lock.lock();
+        if self.participates_in_foreign_key(&query.name) {
+            for op in &query.operations {
+                match op {
+                    AlterOperation::DropColumn(col)
+                    | AlterOperation::RenameColumn { from: col, .. }
+                        if self.column_in_foreign_key(&query.name, col) =>
+                    {
+                        return Err(RedDBError::Query(format!(
+                            "column '{col}' is used by a foreign key"
+                        )))
+                    }
+                    AlterOperation::SetRetention { .. } => {
+                        self.refuse_referenced_table_ddl(&query.name)?;
+                    }
+                    AlterOperation::SetVersioned(true) => {
+                        return Err(RedDBError::Query(
+                            "versioned branches cannot enforce a cross-table foreign key".into(),
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
         let expression_contract =
             self.db()
                 .collection_contract(&query.name)
@@ -983,11 +1026,29 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
 
         // Verify the table exists.
-        if store.get_collection(&query.name).is_none() {
-            return Err(RedDBError::NotFound(format!(
-                "table '{}' not found",
-                query.name
-            )));
+        let manager = store
+            .get_collection(&query.name)
+            .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.name)))?;
+        // This ALTER path changes only metadata. Existing rows keep their field
+        // layout, so adding a shadowing column would expose envelope values and
+        // dropping one would continue exposing the old application values.
+        if manager.count() != 0
+            && query.operations.iter().any(|operation| {
+                use crate::reserved_fields::is_sql_timestamp_column;
+                match operation {
+                    AlterOperation::AddColumn(column) => is_sql_timestamp_column(&column.name),
+                    AlterOperation::DropColumn(name) => is_sql_timestamp_column(name),
+                    AlterOperation::RenameColumn { from, to } => {
+                        is_sql_timestamp_column(from) || is_sql_timestamp_column(to)
+                    }
+                    _ => false,
+                }
+            })
+        {
+            return Err(RedDBError::Query(
+                "changing declared timestamp columns on populated tables requires a row migration"
+                    .into(),
+            ));
         }
 
         let mut messages = Vec::new();
@@ -1557,6 +1618,20 @@ impl RedDBRuntime {
 
         // The column-diff planner cannot emit ADD/DROP CONSTRAINT. Do not
         // silently report a complete migration when table-level UNIQUE changes.
+        let current_keys: Vec<_> = current_contract
+            .iter()
+            .flat_map(|c| &c.table_def)
+            .flat_map(|t| &t.constraints)
+            .filter(|c| c.constraint_type.is_foreign_key())
+            .collect();
+        if !current_keys
+            .into_iter()
+            .eq(query.target.foreign_keys.iter())
+        {
+            return Err(RedDBError::Query(
+                "EXPLAIN ALTER cannot plan changes to foreign keys".into(),
+            ));
+        }
         let current_unique = current_contract
             .as_ref()
             .map(|contract| {
@@ -1635,6 +1710,9 @@ impl RedDBRuntime {
         query: &CreateIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        if query.concurrently {
+            return self.create_concurrent_btree(raw_query, query);
+        }
         let topology_lock = self
             .inner
             .index_store
@@ -1981,6 +2059,7 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
+        self.refuse_referenced_table_ddl(name)?;
         if store.get_collection(name).is_none() {
             if if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -2071,6 +2150,7 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
+        self.refuse_referenced_table_ddl(name)?;
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(name);
         let store = self.inner.db.store();
         let Some(manager) = store.get_collection(name) else {
@@ -2108,6 +2188,7 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
+        self.refuse_referenced_table_ddl(name)?;
 
         // Emit 1 collection_dropped event before storage is wiped.
         // Queue is preserved; subscription is removed with the contract below.

@@ -288,18 +288,6 @@ fn parse_uuid_text(text: &str) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
-fn pg_timestamp_text(seconds: i64, millis: i64) -> Vec<u8> {
-    let (year, month, day) = reddb_types::types::unix_seconds_to_civil_date(seconds);
-    let (year, era) = if year <= 0 {
-        (1 - year, " BC")
-    } else {
-        (year, "")
-    };
-    let daytime = seconds.rem_euclid(86_400);
-    let (h, m, s) = (daytime / 3600, daytime / 60 % 60, daytime % 60);
-    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}.{millis:03}+00{era}").into_bytes()
-}
-
 /// Encode a `Value` as the UTF-8 text representation PG's text-mode
 /// protocol expects. Binary format is opt-in via a flag in the client's
 /// `Bind` message — we don't advertise binary support yet, so simple
@@ -325,8 +313,9 @@ pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
             Some(out)
         }
         Value::Json(bytes) => Some(bytes.clone()),
-        Value::Timestamp(seconds) => Some(pg_timestamp_text(*seconds, 0)),
-        Value::TimestampMs(ms) => Some(pg_timestamp_text(ms.div_euclid(1000), ms.rem_euclid(1000))),
+        Value::Timestamp(_) | Value::TimestampMs(_) => {
+            reddb_types::coerce::sql_timestamp_text(value).map(String::into_bytes)
+        }
         // Other values use their RedDB display representation.
         other => Some(other.to_string().into_bytes()),
     }

@@ -30,7 +30,7 @@ impl RedDBRuntime {
         collection: &str,
         ids: &[EntityId],
         _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
-        filter: Option<&Filter>,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
     ) -> RedDBResult<DeleteBatchResult> {
         if ids.is_empty() {
@@ -44,6 +44,13 @@ impl RedDBRuntime {
             return Ok(DeleteBatchResult::default());
         };
 
+        let mut logical_ids = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(entity) = store.try_get(collection, *id, usize::MAX)? {
+                logical_ids.push(entity.logical_id());
+            }
+        }
+        let _row_reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
         let row_locks =
             super::delete_publication::lock_delete_rows(self, collection, &manager, ids)?;
         // Lock order remains topology, row RMW, then store publication.
@@ -255,7 +262,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         entity: &UnifiedEntity,
-        filter: Option<&Filter>,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
     ) -> RedDBResult<bool> {
         if let Some(now_ms) = super::retention_sweeper::ttl_expiry_now_ms() {
             if !self
@@ -269,13 +276,7 @@ impl RedDBRuntime {
         let Some(filter) = filter else {
             return Ok(true);
         };
-        crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
-            Some(self.db().as_ref()),
-            entity,
-            filter,
-            collection,
-            collection,
-        )
+        filter.matches(self, collection, entity)
     }
 
     /// Flushes context-index updates and CDC for each applied mutation.

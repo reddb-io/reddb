@@ -227,6 +227,25 @@ impl RedDBRuntime {
         &self,
         index: super::index_store::RegisteredIndex,
     ) -> RedDBResult<()> {
+        self.append_runtime_index_descriptor(&index)?;
+        if self.inner.db.store().config().resident_memory_bytes_max.is_some() {
+            match index.method {
+                super::index_store::IndexMethodKind::BTree if !index.columns.is_empty() => {
+                    self.prepare_paged_btree(&index, self.index_store_ref())?;
+                }
+                super::index_store::IndexMethodKind::Hash => {
+                    self.prepare_paged_hash(&index, self.index_store_ref())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_runtime_index_descriptor(
+        &self,
+        index: &super::index_store::RegisteredIndex,
+    ) -> RedDBResult<()> {
         let store = self.inner.db.store();
         let _ = store.get_or_create_collection(RUNTIME_INDEX_REGISTRY_COLLECTION);
         let entity = crate::storage::UnifiedEntity::new(
@@ -277,17 +296,6 @@ impl RedDBRuntime {
             .insert_auto(RUNTIME_INDEX_REGISTRY_COLLECTION, entity)
             .map(|_| ())
             .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
-        if store.config().resident_memory_bytes_max.is_some() {
-            match index.method {
-                super::index_store::IndexMethodKind::BTree if !index.columns.is_empty() => {
-                    self.prepare_paged_btree(&index, self.index_store_ref())?;
-                }
-                super::index_store::IndexMethodKind::Hash => {
-                    self.prepare_paged_hash(&index, self.index_store_ref())?;
-                }
-                _ => {}
-            }
-        }
         Ok(())
     }
 

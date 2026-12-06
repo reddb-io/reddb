@@ -185,16 +185,24 @@ impl RedDB {
     /// Reparses PhysicalMetadataFile JSON only once per invalidation.
     /// Called 3× per insert (ensure_model, enforce_uniqueness, normalize_fields)
     /// so the cache is load-bearing for insert throughput.
-    fn contract_cache_map(
+    pub(crate) fn contract_cache_map(
         &self,
     ) -> std::sync::Arc<
         std::collections::HashMap<String, std::sync::Arc<crate::physical::CollectionContract>>,
     > {
-        self.collection_contract_cache.get_or_load(|| {
-            self.physical_metadata()
-                .map(|metadata| metadata.collection_contracts)
-                .unwrap_or_default()
-        })
+        self.collection_contract_cache
+            .get_or_load(|| self.load_collection_contracts())
+    }
+
+    fn load_collection_contracts(&self) -> Vec<crate::physical::CollectionContract> {
+        self.physical_metadata()
+            .map(|metadata| metadata.collection_contracts)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn has_foreign_keys(&self, table: Option<&str>) -> bool {
+        self.collection_contract_cache
+            .has_foreign_keys(table, || self.load_collection_contracts())
     }
 
     pub(crate) fn invalidate_collection_contract_cache(&self) {
@@ -345,14 +353,45 @@ impl RedDB {
         Ok(())
     }
 
+    /// Fence the actual embedded container before a WAL batch can refer to the new schema.
+    pub(crate) fn fence_contract_capabilities(
+        &self,
+        required: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.paged_mode || required & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS == 0
+        {
+            self.store.fence_required_capabilities(required)?;
+            return Ok(());
+        }
+        let _publication = self.store.vault_publication_lock.lock();
+        if !self.store.set_foreign_key_snapshot_floor(true) {
+            if let Some(path) = &self.path {
+                let result = if self.options.storage_profile.deploy_profile
+                    == crate::storage::DeployProfile::Embedded
+                    && self.options.storage_profile.packaging
+                        == crate::storage::StoragePackaging::SingleFile
+                {
+                    self.write_embedded_snapshot(path, "foreign_key_reader_floor")
+                        .map_err(Box::<dyn std::error::Error>::from)
+                } else {
+                    self.store.save_to_file(path)
+                };
+                if let Err(error) = result {
+                    self.store.set_foreign_key_snapshot_floor(false);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,
     ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
         let required_capabilities =
             reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(&contract);
-        self.store()
-            .fence_required_capabilities(required_capabilities)?;
+        self.fence_contract_capabilities(required_capabilities)?;
         let _publication = self.store.vault_publication_lock.lock();
         self.save_collection_contract_locked(contract)
     }

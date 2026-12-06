@@ -104,10 +104,9 @@ impl<'rt> MutationEngine<'rt> {
         collection: String,
         mut rows: Vec<MutationRow>,
     ) -> RedDBResult<MutationResult> {
-        let _branch_publication = self
-            .runtime
-            .vcs_is_versioned(&collection)?
-            .then(|| self.store.vault_publication_lock.lock());
+        let _branch_publication = (self.runtime.vcs_is_versioned(&collection)?
+            || self.runtime.participates_in_foreign_key(&collection))
+        .then(|| self.store.vault_publication_lock.lock());
         // Public-mutation gate (PLAN.md W1). Every public path that
         // creates rows funnels through `apply`, so a single check here
         // covers SQL `INSERT`, gRPC `Insert`/`BulkInsert`, HTTP
@@ -330,6 +329,14 @@ impl<'rt> MutationEngine<'rt> {
         entity.set_xmin(writer_xid);
         self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
 
+        if self.runtime.participates_in_foreign_key(&collection) {
+            self.runtime.validate_foreign_key_changes(
+                Some(&collection),
+                &[&entity],
+                self.keyed_previous.flatten().as_slice(),
+            )?;
+        }
+
         // Write. `insert_auto` internally runs preprocessors, context index,
         // and cross-ref indexing — no need to repeat them here.
         let previous_fields = self
@@ -521,6 +528,13 @@ impl<'rt> MutationEngine<'rt> {
             entities.push(entity);
         }
 
+        if self.runtime.participates_in_foreign_key(&collection) {
+            self.runtime.validate_foreign_key_changes(
+                Some(&collection),
+                &entities.iter().collect::<Vec<_>>(),
+                &[],
+            )?;
+        }
         let publication = self
             .runtime
             .index_store_ref()
@@ -710,10 +724,8 @@ impl<'rt> MutationEngine<'rt> {
             return;
         }
         index_store.register(descriptor);
-        // Plan-cache invalidation so subsequent SELECT/UPDATE/DELETE
-        // pickers see the new index when planning. Mirrors the explicit
-        // `CREATE INDEX` path in `impl_ddl::execute_create_index`.
-        self.runtime.invalidate_plan_cache();
+        // An optional access path changes planning cost, but leaves prepared SQL valid.
+        self.runtime.clear_cached_query_plans();
     }
 }
 

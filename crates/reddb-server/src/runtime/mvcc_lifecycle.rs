@@ -1291,6 +1291,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn release_pending_claim_locks(&self, conn_id: u64) {
+        self.inner.row_reservations.release(conn_id, 0);
         self.inner
             .pending_claim_locks
             .write()

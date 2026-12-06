@@ -47,6 +47,8 @@ pub const FILE_CAPABILITY_DWB_PUBLICATION: u64 = 1 << 5;
 pub const FILE_CAPABILITY_CRON: u64 = 1 << 6;
 /// Packed integer arrays and leaf-local reference vocabularies in paged records.
 pub const FILE_CAPABILITY_COMPACT_VALUES: u64 = 1 << 7;
+/// Schema constraints require a writer that enforces foreign keys.
+pub const FILE_CAPABILITY_FOREIGN_KEYS: u64 = 1 << 8;
 // Freeze the old entry point's reader contract. An older engine may link a
 // newer compatible codec crate without implementing its new recovery rules.
 const FILE_CAPABILITIES_LEGACY_HEADER: u64 =
@@ -59,7 +61,8 @@ pub const FILE_CAPABILITIES_SUPPORTED: u64 = FILE_CAPABILITY_TEMPERATURE
     | FILE_CAPABILITY_TREE_PROOFS
     | FILE_CAPABILITY_DWB_PUBLICATION
     | FILE_CAPABILITY_CRON
-    | FILE_CAPABILITY_COMPACT_VALUES;
+    | FILE_CAPABILITY_COMPACT_VALUES
+    | FILE_CAPABILITY_FOREIGN_KEYS;
 
 /// Whether a pre-capability format version implies disk residency.
 /// Capability-aware callers must use [`DatabaseHeader::requires_disk_residency`].

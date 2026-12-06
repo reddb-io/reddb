@@ -67,7 +67,7 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
     match expr {
         QueryExpr::Table(query) => {
             collect_table_source_scopes(scopes, query);
-            super::having_exists::visit_having_exists(query, |inner| {
+            super::having_exists::visit_table_exists(query, |inner| {
                 collect_query_expr_result_cache_scopes(scopes, inner);
             });
         }

@@ -8,13 +8,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::catalog_views::translate_pg_catalog_query;
+use super::catalog_views::{translate_pg_catalog_query, MetadataQuery};
 use super::protocol::{
-    read_frame, read_startup, write_frame, write_raw_byte, BackendMessage, ColumnDescriptor,
-    DescribeTarget, FrontendMessage, PgWireError, TransactionStatus,
+    read_frame, read_frame_after_tag, read_startup, write_frame, write_raw_byte, BackendMessage,
+    ColumnDescriptor, DescribeTarget, FrontendMessage, PgWireError, TransactionStatus,
 };
 use super::session::{Session, Sessions, SESSION};
 use super::types::{pg_param_to_param_value, value_to_pg_wire_bytes, PgOid};
@@ -66,21 +66,23 @@ pub(super) struct PgAuthContext {
 #[derive(Debug, Clone)]
 struct PgPreparedStatement {
     sql: String,
-    // An empty query can be bound and described, but has no engine plan.
+    metadata: Option<MetadataQuery>,
     prepared_id: Option<PreparedId>,
     param_type_oids: Vec<u32>,
+    result_columns: Option<Vec<ColumnDescriptor>>,
 }
 
 #[derive(Debug, Clone)]
 struct PgPortal {
     sql: String,
+    metadata: Option<MetadataQuery>,
     prepared_id: Option<PreparedId>,
     params: Vec<ParamValue>,
-    #[allow(dead_code)]
-    result_format_codes: Vec<i16>,
+    result_columns: Option<Vec<ColumnDescriptor>>,
     row_description_sent: bool,
     result: Option<crate::runtime::OwnedQueryResult>,
     row_offset: usize,
+    completed_rows: Option<RowPortalCommand>,
 }
 
 impl Default for PgWireConfig {
@@ -174,6 +176,17 @@ impl<'a, S> ExecutionResponseWriter<'a, S> {
         permit: Option<crate::transport::execution_admission::ExecutionPermit>,
     ) -> Self {
         Self { inner, permit }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ExecutionResponseWriter<'_, S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        drop(self.permit.take());
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
     }
 }
 
@@ -589,7 +602,15 @@ where
             return Ok(());
         }
     };
-    let session = Session::register(sessions, version, Arc::clone(&runtime))?;
+    let session = Session::register(
+        sessions,
+        version,
+        Arc::clone(&runtime),
+        params.get("application_name").unwrap_or(""),
+        auth_context
+            .as_ref()
+            .and_then(|context| context.tenant.clone()),
+    )?;
     send_startup_ready(&mut stream, &config, &params, &session).await?;
     use std::future::{poll_fn, Future};
     let mut commands = std::pin::pin!(run_commands(stream, runtime, auth_context, logical_db));
@@ -618,10 +639,29 @@ where
     let prepared_registry = PreparedRegistry::new();
     let mut discard_until_sync = false;
     let mut snapshot = super::replication::SyncSnapshot::default();
+    let notification_signal = SESSION.with(Session::notification_signal);
 
-    // Main query loop.
+    // A TLS write may accept plaintext while its ciphertext is still buffered.
+    // Finish pending replies before waiting for the client's next message.
     loop {
-        let frame = match read_frame(&mut stream).await {
+        let frame = if transaction_status() == TransactionStatus::Idle && !discard_until_sync {
+            super::sql_session::send_notifications(&mut stream).await?;
+            stream.flush().await?;
+            let mut tag = [0];
+            tokio::select! {
+                read = stream.read(&mut tag) => {
+                    if read? == 0 {
+                        return Ok(());
+                    }
+                    read_frame_after_tag(&mut stream, tag[0]).await
+                }
+                _ = notification_signal.notified() => continue,
+            }
+        } else {
+            stream.flush().await?;
+            read_frame(&mut stream).await
+        };
+        let frame = match frame {
             Ok(f) => f,
             Err(PgWireError::Eof) => return Ok(()),
             Err(e) => return Err(e),
@@ -689,6 +729,11 @@ where
 
         match frame {
             FrontendMessage::Query(sql) => {
+                let statement_id = prepared.remove("").and_then(|stmt| stmt.prepared_id);
+                let portal_id = portals.remove("").and_then(|portal| portal.prepared_id);
+                for id in [statement_id, portal_id] {
+                    release_prepared_if_unreferenced(&prepared_registry, id, &prepared, &portals);
+                }
                 if let Some(db) = logical_db.filter(|_| {
                     sql.split_ascii_whitespace()
                         .next()
@@ -732,6 +777,11 @@ where
                     auth_context.as_ref(),
                     logical_db,
                     &mut snapshot,
+                    SimplePrepared {
+                        registry: &prepared_registry,
+                        statements: &mut prepared,
+                        portals: &portals,
+                    },
                     &sql,
                 )
                 .await?;
@@ -786,6 +836,9 @@ where
                     msg,
                 )
                 .await?;
+                if transaction_status() == TransactionStatus::Idle {
+                    super::sql_session::clear_cursors();
+                }
             }
             FrontendMessage::Close(msg) => {
                 handle_close(
@@ -799,17 +852,23 @@ where
             }
             FrontendMessage::Terminate => return Ok(()),
             FrontendMessage::Flush => {
-                // Frames are written immediately; no additional marker is
-                // needed. ReadyForQuery belongs to Sync, not Flush.
+                // The loop flushes pending replies without sending ReadyForQuery.
                 continue;
             }
             FrontendMessage::Sync => {
                 discard_until_sync = false;
-                write_frame(
-                    &mut stream,
-                    &BackendMessage::ReadyForQuery(transaction_status()),
-                )
-                .await?;
+                let status = transaction_status();
+                if status == TransactionStatus::Idle {
+                    for portal in std::mem::take(&mut portals).into_values() {
+                        release_prepared_if_unreferenced(
+                            &prepared_registry,
+                            portal.prepared_id,
+                            &prepared,
+                            &portals,
+                        );
+                    }
+                }
+                write_frame(&mut stream, &BackendMessage::ReadyForQuery(status)).await?;
             }
             FrontendMessage::PasswordMessage(_) => {
                 // Should only arrive during auth. Ignore post-auth.
@@ -857,18 +916,60 @@ async fn handle_parse<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    match prepare_statement(
+        runtime,
+        auth_context,
+        prepared_registry,
+        prepared,
+        portals,
+        msg,
+    ) {
+        Ok(()) => {
+            write_frame(stream, &BackendMessage::ParseComplete).await?;
+            Ok(true)
+        }
+        Err((code, message)) => {
+            send_error(stream, code, &message).await?;
+            Ok(false)
+        }
+    }
+}
+
+fn prepare_statement(
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
+    prepared_registry: &PreparedRegistry,
+    prepared: &mut HashMap<String, PgPreparedStatement>,
+    portals: &HashMap<String, PgPortal>,
+    msg: super::protocol::ParseMessage,
+) -> Result<(), (&'static str, String)> {
+    if msg.statement.is_empty() {
+        let id = prepared.remove("").and_then(|stmt| stmt.prepared_id);
+        release_prepared_if_unreferenced(prepared_registry, id, prepared, portals);
+    }
     let query = match pg_query_body(&msg.query) {
         Ok(body) => body,
         Err(message) => {
-            send_error(stream, "42601", message).await?;
-            return Ok(false);
+            return Err(("42601", message.into()));
         }
     };
+    if query.contains(';') && pg_query_statements(query).len() > 1 {
+        return Err((
+            "42601",
+            "cannot insert multiple commands into a prepared statement".into(),
+        ));
+    }
     let expanded = pg_insert_columns(runtime, query);
     let query = expanded.as_deref().unwrap_or(query);
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
     let sql = rewrite_pg_parameter_casts(query);
-    let plan = (!sql.is_empty()).then(|| prepared_registry.prepare(runtime, &sql));
+    let metadata = MetadataQuery::parse(query);
+    let plan = (!sql.is_empty() && metadata.is_none()).then(|| {
+        prepared_registry.prepare(
+            runtime,
+            locking_select(&sql).map_or(sql.as_str(), |(base, _)| base),
+        )
+    });
     let prepared_query = match plan.transpose() {
         Ok(prepared_query) => prepared_query,
         Err(err) => {
@@ -877,14 +978,32 @@ where
                 "42P10" => "42P10",
                 _ => "42601",
             };
-            send_error(stream, code, &message).await?;
-            return Ok(false);
+            return Err((code, message));
         }
     };
+    if prepared.contains_key(&msg.statement) {
+        if let Some(plan) = prepared_query {
+            prepared_registry.release(plan.id);
+        }
+        return Err((
+            "42P05",
+            format!("prepared statement {:?} already exists", msg.statement),
+        ));
+    }
     let mut param_type_oids = msg.param_type_oids;
-    let count = prepared_query.map_or(0, |query| query.parameter_count);
+    let count = metadata.map_or_else(
+        || prepared_query.map_or(0, |query| query.parameter_count),
+        MetadataQuery::arity,
+    );
     if param_type_oids.len() < count {
-        param_type_oids.resize(count, PgOid::Unknown.as_u32());
+        param_type_oids.resize(
+            count,
+            if metadata.is_some() {
+                PgOid::Text.as_u32()
+            } else {
+                PgOid::Unknown.as_u32()
+            },
+        );
     }
     for (idx, oid) in inferred_param_type_oids {
         if let Some(slot) = param_type_oids.get_mut(idx) {
@@ -893,36 +1012,41 @@ where
             }
         }
     }
+    let mut result_columns = None;
     if let Some(plan) = prepared_query {
-        if param_type_oids
-            .iter()
-            .any(|oid| *oid == 0 || *oid == PgOid::Unknown.as_u32())
-        {
-            execute_with_pg_auth_context(auth_context, || {
-                prepared_registry.with_shape(plan.id, |shape| {
+        execute_with_pg_auth_context(auth_context, || {
+            prepared_registry.with_shape(plan.id, |shape| {
+                if param_type_oids
+                    .iter()
+                    .any(|oid| *oid == 0 || *oid == PgOid::Unknown.as_u32())
+                {
                     super::parameters::infer_param_oids(runtime, shape, &mut param_type_oids);
-                })
-            });
-        }
+                }
+                result_columns = super::returning::describe(runtime, shape).or_else(|| {
+                    super::returning::describe_parameter_projection(shape, &param_type_oids)
+                });
+            })
+        });
     }
-    let replaced = prepared.insert(
+    prepared.insert(
         msg.statement,
         PgPreparedStatement {
+            metadata,
             sql,
             prepared_id: prepared_query.map(|query| query.id),
             param_type_oids,
+            result_columns,
         },
     );
-    if let Some(replaced) = replaced {
-        release_prepared_if_unreferenced(
-            prepared_registry,
-            replaced.prepared_id,
-            prepared,
-            portals,
-        );
+    Ok(())
+}
+
+fn missing_prepared_statement(name: &str) -> String {
+    if name.is_empty() {
+        "unnamed prepared statement does not exist".to_owned()
+    } else {
+        format!("prepared statement {name:?} does not exist")
     }
-    write_frame(stream, &BackendMessage::ParseComplete).await?;
-    Ok(true)
 }
 
 async fn handle_bind<S>(
@@ -936,12 +1060,7 @@ where
     S: AsyncWrite + Unpin,
 {
     let Some(stmt) = prepared.get(&msg.statement) else {
-        send_error(
-            stream,
-            "26000",
-            &format!("prepared statement {:?} does not exist", msg.statement),
-        )
-        .await?;
+        send_error(stream, "26000", &missing_prepared_statement(&msg.statement)).await?;
         return Ok(false);
     };
     if msg.params.len() != stmt.param_type_oids.len() {
@@ -949,6 +1068,15 @@ where
             stream,
             "08P01",
             "Bind parameter count differs from prepared statement",
+        )
+        .await?;
+        return Ok(false);
+    }
+    if !msg.portal.is_empty() && portals.contains_key(&msg.portal) {
+        send_error(
+            stream,
+            "42P03",
+            &format!("cursor {:?} already exists", msg.portal),
         )
         .await?;
         return Ok(false);
@@ -968,6 +1096,15 @@ where
         return Ok(false);
     }
 
+    let mut result_columns = stmt.result_columns.clone();
+    if let Some(columns) = &mut result_columns {
+        if let Err((code, message)) =
+            super::returning::bind_formats(columns, &msg.result_format_codes)
+        {
+            send_error(stream, code, message).await?;
+            return Ok(false);
+        }
+    }
     let params = match bind_pg_params(stmt, &msg) {
         Ok(params) => params,
         Err(err) => {
@@ -978,13 +1115,15 @@ where
     let replaced = portals.insert(
         msg.portal,
         PgPortal {
+            metadata: stmt.metadata,
             sql: stmt.sql.clone(),
             prepared_id: stmt.prepared_id,
             params,
-            result_format_codes: msg.result_format_codes,
+            result_columns,
             row_description_sent: false,
             result: None,
             row_offset: 0,
+            completed_rows: None,
         },
     );
     if let Some(replaced) = replaced {
@@ -1014,12 +1153,7 @@ where
     match msg.target {
         DescribeTarget::Statement => {
             let Some(stmt) = prepared.get(&msg.name) else {
-                send_error(
-                    stream,
-                    "26000",
-                    &format!("prepared statement {:?} does not exist", msg.name),
-                )
-                .await?;
+                send_error(stream, "26000", &missing_prepared_statement(&msg.name)).await?;
                 return Ok(false);
             };
             write_frame(
@@ -1033,6 +1167,8 @@ where
             {
                 return emit_insert_conflict_description(stream, runtime, auth_context, &insert)
                     .await;
+            } else if let Some(columns) = &stmt.result_columns {
+                write_frame(stream, &BackendMessage::RowDescription(columns.clone())).await?;
             } else if is_ask_query(&stmt.sql) {
                 emit_ask_row_description(stream).await?;
             } else {
@@ -1049,6 +1185,25 @@ where
                 .await?;
                 return Ok(false);
             };
+            if let (None, Some(result)) = (&portal.result_columns, &portal.result) {
+                emit_row_description_for_result(stream, (runtime, auth_context), result).await?;
+                portal.row_description_sent = true;
+                return Ok(true);
+            }
+            if let Some(metadata) = portal.metadata {
+                let result = match read_metadata(runtime, auth_context, metadata, portal) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        send_error(stream, classify_sqlstate(&err), &err).await?;
+                        return Ok(false);
+                    }
+                };
+                emit_row_description_for_result(stream, (runtime, auth_context), &result).await?;
+                portal.row_description_sent = true;
+                portal.result = Some(result);
+                portal.row_offset = 0;
+                return Ok(true);
+            }
             let Some(prepared_id) = portal.prepared_id else {
                 write_frame(stream, &BackendMessage::NoData).await?;
                 return Ok(true);
@@ -1058,16 +1213,22 @@ where
                     emit_insert_conflict_description(stream, runtime, auth_context, &insert)
                         .await?;
                 return Ok(portal.row_description_sent);
+            } else if let Some(columns) = &portal.result_columns {
+                write_frame(stream, &BackendMessage::RowDescription(columns.clone())).await?;
+                portal.row_description_sent = true;
             } else if is_ask_query(&portal.sql) {
                 emit_ask_row_description(stream).await?;
                 portal.row_description_sent = true;
             } else if is_row_returning_query(&portal.sql) {
+                // Describe needs the output schema. Only Execute may take a row lock.
+                let lock = locking_select(&portal.sql);
+                let sql = lock.map_or(portal.sql.as_str(), |(base, _)| base);
                 let result = match execute_pg_query_result(
                     runtime,
                     auth_context,
                     prepared_registry,
                     prepared_id,
-                    &portal.sql,
+                    sql,
                     &portal.params,
                 ) {
                     Ok(result) => result,
@@ -1077,9 +1238,11 @@ where
                         return Ok(false);
                     }
                 };
-                emit_row_description_for_result(stream, &result).await?;
+                emit_row_description_for_result(stream, (runtime, auth_context), &result).await?;
                 portal.row_description_sent = true;
-                portal.result = Some(result);
+                if lock.is_none() {
+                    portal.result = Some(result);
+                }
                 portal.row_offset = 0;
             } else {
                 write_frame(stream, &BackendMessage::NoData).await?;
@@ -1087,6 +1250,32 @@ where
         }
     }
     Ok(true)
+}
+
+fn read_metadata(
+    runtime: &RedDBRuntime,
+    auth: Option<&PgAuthContext>,
+    query: MetadataQuery,
+    portal: &PgPortal,
+) -> Result<crate::runtime::OwnedQueryResult, String> {
+    if transaction_status() == TransactionStatus::Failed {
+        return Err(FAILED_TRANSACTION.to_string());
+    }
+    execute_with_pg_auth_context(auth, || {
+        let result = query.read(runtime, &portal.params)?;
+        runtime.own_query_result(crate::runtime::RuntimeQueryResult {
+            query: portal.sql.clone(),
+            mode: reddb_rql::modes::QueryMode::Sql,
+            statement: "select",
+            engine: "pg-catalog",
+            result,
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        })
+    })
+    .map_err(|e| e.to_string())
 }
 
 async fn handle_execute<S>(
@@ -1109,53 +1298,77 @@ where
         .await?;
         return Ok(false);
     };
-    let Some(prepared_id) = portal.prepared_id else {
-        write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
-        return Ok(true);
-    };
-    match prepared_registry.ddl_epoch(prepared_id) {
-        Some(epoch) if epoch != runtime.ddl_epoch() => {
-            send_error(stream, "XX000", "prepared_needs_replan").await?;
-            return Ok(false);
-        }
-        Some(_) => {}
-        None => {
-            send_error(stream, "26000", "prepared statement does not exist").await?;
-            return Ok(false);
-        }
+    if (portal.completed_rows.is_some() || portal.result.is_some())
+        && transaction_status() == TransactionStatus::Failed
+    {
+        send_error(stream, "25P02", FAILED_TRANSACTION).await?;
+        return Ok(false);
     }
-    if portal.result.is_none() {
-        match execute_pg_query_result(
-            runtime,
-            auth_context,
-            prepared_registry,
-            prepared_id,
-            &portal.sql,
-            &portal.params,
-        ) {
-            Ok(result) => {
-                portal.result = Some(result);
-                portal.row_offset = 0;
+    if let Some(command) = portal.completed_rows {
+        write_frame(stream, &BackendMessage::CommandComplete(command.tag(0))).await?;
+        return Ok(true);
+    }
+    if let Some(metadata) = portal.metadata {
+        if portal.result.is_none() {
+            match read_metadata(runtime, auth_context, metadata, portal) {
+                Ok(result) => portal.result = Some(result),
+                Err(err) => {
+                    send_error(stream, classify_sqlstate(&err), &err).await?;
+                    return Ok(false);
+                }
             }
-            Err(err) => {
-                let code = classify_sqlstate(&err);
-                send_error(stream, code, &err).await?;
+        }
+    } else {
+        let Some(prepared_id) = portal.prepared_id else {
+            write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
+            return Ok(true);
+        };
+        match prepared_registry.ddl_epoch(prepared_id) {
+            Some(epoch) if epoch != runtime.ddl_epoch() => {
+                send_error(stream, "XX000", "prepared_needs_replan").await?;
+                return Ok(false);
+            }
+            Some(_) => {}
+            None => {
+                send_error(stream, "26000", "prepared statement does not exist").await?;
                 return Ok(false);
             }
         }
+        if portal.result.is_none() {
+            match execute_pg_query_result(
+                runtime,
+                auth_context,
+                prepared_registry,
+                prepared_id,
+                &portal.sql,
+                &portal.params,
+            ) {
+                Ok(result) => {
+                    portal.result = Some(result);
+                    portal.row_offset = 0;
+                }
+                Err(err) => {
+                    let code = classify_sqlstate(&err);
+                    send_error(stream, code, &err).await?;
+                    return Ok(false);
+                }
+            }
+        }
     }
-
     let result = portal.result.as_ref().expect("portal result populated");
     match emit_portal_execution(
         stream,
+        (runtime, auth_context),
         result,
         portal.row_description_sent,
         portal.row_offset,
         msg.max_rows,
+        portal.result_columns.as_deref(),
     )
     .await
     {
-        Ok(PortalExecution::Complete) => {
+        Ok(PortalExecution::Complete { rows }) => {
+            portal.completed_rows = rows;
             portal.result = None;
             portal.row_offset = 0;
             portal.row_description_sent = false;
@@ -1240,6 +1453,35 @@ fn bind_pg_params(
         .collect()
 }
 
+fn locking_select(sql: &str) -> Option<(&str, bool)> {
+    use reddb_rql::lexer::{Lexer, Token};
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    if !sql.get(..6)?.eq_ignore_ascii_case("select")
+        || !(sql
+            .get(sql.len().saturating_sub(6)..)?
+            .eq_ignore_ascii_case("update")
+            || sql
+                .get(sql.len().saturating_sub(6)..)?
+                .eq_ignore_ascii_case("nowait"))
+    {
+        return None;
+    }
+    let tokens = Lexer::new(sql).tokenize().ok()?;
+    let (_, tokens) = tokens.split_last()?;
+    let nowait =
+        matches!(&tokens.last()?.token, Token::Ident(word) if word.eq_ignore_ascii_case("NOWAIT"));
+    let tokens = if nowait {
+        &tokens[..tokens.len() - 1]
+    } else {
+        tokens
+    };
+    let [.., prefix, strength] = tokens else {
+        return None;
+    };
+    (prefix.token == Token::For && strength.token == Token::Update)
+        .then(|| (&sql[..prefix.start.offset as usize], nowait))
+}
+
 fn execute_pg_query_result(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
@@ -1255,6 +1497,17 @@ fn execute_pg_query_result(
     let bound = executor
         .bind(QueryRequest::prepared(prepared_id, params.to_vec()))
         .map_err(|err| err.to_string())?;
+    if let Some((_, nowait)) = locking_select(sql) {
+        let expr = bound.prepared_expr().ok_or("missing locking query plan")?;
+        return run_runtime_blocking(|| {
+            execute_with_pg_auth_context(auth_context, || {
+                runtime
+                    .select_for_update(expr, nowait)
+                    .and_then(|result| runtime.own_query_result(result))
+            })
+        })
+        .map_err(|error| error.to_string());
+    }
     if pg_scalar_select_param_index(sql).is_some() {
         let values = params.iter().cloned().map(Value::from).collect::<Vec<_>>();
         if let Some(result) = try_execute_pg_scalar_select(sql, &values) {
@@ -1349,10 +1602,9 @@ fn pg_scalar_select_param_index(sql: &str) -> Option<usize> {
     let lower = trimmed.to_ascii_lowercase();
     let body = lower.strip_prefix("select ")?;
     let param = if let Some(inner) = body.strip_prefix("cast(") {
-        let end = inner.find(" as ")?;
-        &inner[..end]
+        inner.strip_suffix(')')?.split_once(" as ")?.0
     } else {
-        body.split_whitespace().next()?
+        body.trim()
     };
     let digits = param.strip_prefix('$')?;
     let n = digits.parse::<usize>().ok()?;
@@ -1699,15 +1951,7 @@ fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
     }
 }
 
-async fn handle_simple_query<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    runtime: &RedDBRuntime,
-    auth_context: Option<&PgAuthContext>,
-    logical_db: Option<&str>,
-    snapshot: &mut super::replication::SyncSnapshot,
-    sql: &str,
-) -> Result<(), PgWireError> {
-    let body = sql.trim_end().trim_end_matches(';').trim_end();
+fn pg_query_statements(body: &str) -> Vec<&str> {
     let mut statements = Vec::new();
     if body.contains(';') {
         // Use byte offsets from the SQL lexer so separators inside literals and comments stay data.
@@ -1716,13 +1960,19 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
             for token in tokens {
                 if token.token == reddb_rql::Token::Semi {
                     let end = token.start.offset as usize;
-                    if let Some(stmt) = body.get(start..end).filter(|s| !s.trim().is_empty()) {
+                    if let Some(stmt) = body
+                        .get(start..end)
+                        .filter(|s| !pg_query_body(s).is_ok_and(str::is_empty))
+                    {
                         statements.push(stmt);
                     }
                     start = end + 1;
                 }
             }
-            if let Some(stmt) = body.get(start..).filter(|s| !s.trim().is_empty()) {
+            if let Some(stmt) = body
+                .get(start..)
+                .filter(|s| !pg_query_body(s).is_ok_and(str::is_empty))
+            {
                 statements.push(stmt);
             }
         }
@@ -1730,6 +1980,25 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
     if statements.is_empty() {
         statements.push(body);
     }
+    statements
+}
+
+struct SimplePrepared<'a> {
+    registry: &'a PreparedRegistry,
+    statements: &'a mut HashMap<String, PgPreparedStatement>,
+    portals: &'a HashMap<String, PgPortal>,
+}
+
+async fn handle_simple_query<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
+    logical_db: Option<&str>,
+    snapshot: &mut super::replication::SyncSnapshot,
+    mut prepared: SimplePrepared<'_>,
+    sql: &str,
+) -> Result<(), PgWireError> {
+    let statements = pg_query_statements(sql.trim_end().trim_end_matches(';').trim_end());
     let multi = statements.len() > 1;
     let mut implicit = false;
     let control = |sql| {
@@ -1766,6 +2035,7 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
             auth_context,
             logical_db,
             snapshot,
+            &mut prepared,
             statement,
         )
         .await?;
@@ -1776,6 +2046,7 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
             break;
         }
         if transaction_status() == TransactionStatus::Idle {
+            super::sql_session::clear_cursors();
             implicit = false;
         }
     }
@@ -1783,6 +2054,9 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
         if let Err(e) = control("COMMIT") {
             send_error(stream, "55000", &e.to_string()).await?;
         }
+    }
+    if transaction_status() == TransactionStatus::Idle {
+        super::sql_session::send_notifications(stream).await?;
     }
     write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await
 }
@@ -1793,10 +2067,11 @@ async fn handle_simple_statement<S>(
     auth_context: Option<&PgAuthContext>,
     logical_db: Option<&str>,
     snapshot: &mut super::replication::SyncSnapshot,
+    prepared: &mut SimplePrepared<'_>,
     sql: &str,
 ) -> Result<(), PgWireError>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     // Empty query convention: PG emits EmptyQueryResponse instead of a
     // CommandComplete. Some clients (psql `\;`) rely on this.
@@ -1816,7 +2091,7 @@ where
     let sql = expanded.as_deref().unwrap_or(sql);
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         match result {
-            Ok(result) => emit_success_result(stream, &result).await?,
+            Ok(result) => emit_success_result(stream, (runtime, auth_context), &result).await?,
             Err(error) => {
                 send_error(
                     stream,
@@ -1841,12 +2116,50 @@ where
             return Ok(());
         }
     }
+    if super::copy_csv::handle(stream, runtime, auth_context, sql).await? {
+        return Ok(());
+    }
+    if sql_prepared_command(stream, runtime, auth_context, prepared, sql).await? {
+        return Ok(());
+    }
+    if super::sql_session::cursors(stream, runtime, auth_context, sql).await? {
+        return Ok(());
+    }
+    if super::sql_session::notifications(stream, sql).await? {
+        return Ok(());
+    }
+    if super::sql_session::settings(stream, sql).await? {
+        return Ok(());
+    }
     if let Some(tag) = pg_session_compat_command_tag(sql) {
         write_frame(stream, &BackendMessage::CommandComplete(tag.to_string())).await?;
         return Ok(());
     }
 
-    let query_result = match translate_pg_catalog_query(runtime, sql) {
+    if let Some((base, nowait)) = locking_select(sql) {
+        let result = run_runtime_blocking(|| {
+            execute_with_pg_auth_context(auth_context, || {
+                reddb_rql::modes::parse_multi(base)
+                    .map_err(|err| err.to_string())
+                    .and_then(|expr| {
+                        runtime
+                            .select_for_update(&expr, nowait)
+                            .and_then(|res| runtime.own_query_result(res))
+                            .map_err(|err| err.to_string())
+                    })
+            })
+        });
+        match result {
+            Ok(result) => emit_success_result(stream, (runtime, auth_context), &result).await?,
+            Err(err) => send_error(stream, classify_sqlstate(&err), &err).await?,
+        }
+        return Ok(());
+    }
+    let catalog = execute_with_pg_auth_context(auth_context, || match MetadataQuery::parse(sql) {
+        Some(query) if query.arity() == 0 => query.read(runtime, &[]).map(Some),
+        _ => translate_pg_catalog_query(runtime, sql),
+    });
+    let query_result = match catalog {
         Ok(Some(result)) => runtime.own_query_result(crate::runtime::RuntimeQueryResult {
             query: sql.to_string(),
             mode: reddb_rql::modes::QueryMode::Sql,
@@ -1870,7 +2183,7 @@ where
 
     match query_result {
         Ok(result) => {
-            emit_success_result(stream, &result).await?;
+            emit_success_result(stream, (runtime, auth_context), &result).await?;
         }
         Err(err) => {
             // PG SQLSTATE class 42 covers syntax / binding errors; we use
@@ -1882,6 +2195,217 @@ where
     }
 
     Ok(())
+}
+
+async fn sql_prepared_command<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    runtime: &RedDBRuntime,
+    auth: Option<&PgAuthContext>,
+    prepared: &mut SimplePrepared<'_>,
+    sql: &str,
+) -> Result<bool, PgWireError> {
+    use reddb_rql::{Lexer, Token};
+    let command = sql
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if !matches!(command.as_str(), "PREPARE" | "EXECUTE" | "DEALLOCATE") {
+        return Ok(false);
+    }
+    let request = (|| -> Result<_, (&'static str, String)> {
+        let invalid = || ("42601", format!("invalid {command} syntax"));
+        let tokens = Lexer::new(sql)
+            .tokenize()
+            .map_err(|e| ("42601", e.to_string()))?;
+        let (_, tokens) = tokens.split_last().ok_or_else(invalid)?;
+        let [_, rest @ ..] = tokens else {
+            return Err(invalid());
+        };
+        let rest = match rest {
+            [token, rest @ ..]
+                if command == "DEALLOCATE"
+                    && matches!(&token.token, Token::Ident(word) if word.eq_ignore_ascii_case("PREPARE")) =>
+            {
+                rest
+            }
+            _ => rest,
+        };
+        let [name, rest @ ..] = rest else {
+            return Err(invalid());
+        };
+        let name = match &name.token {
+            Token::Ident(name) => name.to_ascii_lowercase(),
+            Token::QuotedIdent(name) => name.clone(),
+            Token::All if command == "DEALLOCATE" && rest.is_empty() => {
+                for statement in std::mem::take(prepared.statements).into_values() {
+                    release_prepared_if_unreferenced(
+                        prepared.registry,
+                        statement.prepared_id,
+                        prepared.statements,
+                        prepared.portals,
+                    );
+                }
+                return Ok(None);
+            }
+            _ => return Err(invalid()),
+        };
+        match command.as_str() {
+            "PREPARE" => {
+                let as_index = rest
+                    .iter()
+                    .position(|token| token.token == Token::As)
+                    .ok_or_else(invalid)?;
+                let [first, ..] = &rest[as_index + 1..] else {
+                    return Err(invalid());
+                };
+                let types = match &rest[..as_index] {
+                    [] => Vec::new(),
+                    [open, types @ .., close]
+                        if open.token == Token::LParen
+                            && close.token == Token::RParen
+                            && !types.is_empty()
+                            && types.len() % 2 == 1 =>
+                    {
+                        let mut oids = Vec::new();
+                        for (i, token) in types.iter().enumerate() {
+                            if i % 2 == 1 {
+                                if token.token != Token::Comma {
+                                    return Err(invalid());
+                                }
+                            } else {
+                                let name = token.token.to_string();
+                                let oid = super::parameters::declared_type_oid(&name).ok_or_else(
+                                    || ("42704", format!("type {name:?} does not exist")),
+                                )?;
+                                oids.push(oid);
+                            }
+                        }
+                        oids
+                    }
+                    _ => return Err(invalid()),
+                };
+                prepare_statement(
+                    runtime,
+                    auth,
+                    prepared.registry,
+                    prepared.statements,
+                    prepared.portals,
+                    super::protocol::ParseMessage {
+                        statement: name,
+                        query: sql[first.start.offset as usize..].to_owned(),
+                        param_type_oids: types,
+                    },
+                )?;
+                Ok(None)
+            }
+            "DEALLOCATE" if rest.is_empty() => {
+                let statement = prepared
+                    .statements
+                    .remove(&name)
+                    .ok_or_else(|| ("26000", missing_prepared_statement(&name)))?;
+                release_prepared_if_unreferenced(
+                    prepared.registry,
+                    statement.prepared_id,
+                    prepared.statements,
+                    prepared.portals,
+                );
+                Ok(None)
+            }
+            "EXECUTE" => {
+                let statement = prepared
+                    .statements
+                    .get(&name)
+                    .ok_or_else(|| ("26000", missing_prepared_statement(&name)))?;
+                let params = match rest {
+                    [] if statement.param_type_oids.is_empty() => Vec::new(),
+                    [open, first, .., close]
+                        if open.token == Token::LParen && close.token == Token::RParen =>
+                    {
+                        sql_execute_params(
+                            runtime,
+                            auth,
+                            &sql[first.start.offset as usize..close.start.offset as usize],
+                            &statement.param_type_oids,
+                        )?
+                    }
+                    _ => return Err(invalid()),
+                };
+                let id = statement
+                    .prepared_id
+                    .ok_or_else(|| ("0A000", "EXECUTE requires a native SQL statement".into()))?;
+                let result = execute_pg_query_result(
+                    runtime,
+                    auth,
+                    prepared.registry,
+                    id,
+                    &statement.sql,
+                    &params,
+                )
+                .map_err(|message| (classify_sqlstate(&message), message))?;
+                Ok(Some(result))
+            }
+            _ => Err(invalid()),
+        }
+    })();
+    match request {
+        Ok(Some(result)) => emit_success_result(stream, (runtime, auth), &result).await?,
+        Ok(None) => write_frame(stream, &BackendMessage::CommandComplete(command)).await?,
+        Err((code, message)) => send_error(stream, code, &message).await?,
+    }
+    Ok(true)
+}
+
+fn sql_execute_params(
+    runtime: &RedDBRuntime,
+    auth: Option<&PgAuthContext>,
+    expressions: &str,
+    oids: &[u32],
+) -> Result<Vec<ParamValue>, (&'static str, String)> {
+    use reddb_rql::ast::SelectItem;
+    let expression = reddb_rql::modes::parse_multi(&format!("SELECT {expressions}"))
+        .map_err(|error| ("42601", error.to_string()))?;
+    let QueryExpr::Table(mut query) = expression else {
+        return Err(("42601", "EXECUTE requires scalar arguments".into()));
+    };
+    if !crate::runtime::query_exec::table_query_is_storage_free(&query)
+        || query.select_items.len() != oids.len()
+        || query.where_expr.is_some()
+        || query.limit.is_some()
+        || query.offset.is_some()
+    {
+        return Err((
+            "42601",
+            "EXECUTE arguments must match the prepared parameters".into(),
+        ));
+    }
+    let labels: Vec<_> = (0..oids.len())
+        .map(|index| format!("arg_{index}"))
+        .collect();
+    for (item, label) in query.select_items.iter_mut().zip(&labels) {
+        let SelectItem::Expr { alias, .. } = item else {
+            return Err(("42601", "EXECUTE requires scalar arguments".into()));
+        };
+        *alias = Some(label.clone());
+    }
+    let result = run_runtime_blocking(|| {
+        execute_with_pg_auth_context(auth, || runtime.execute_query_expr(QueryExpr::Table(query)))
+    })
+    .map_err(|err| {
+        let message = err.to_string();
+        (classify_sqlstate(&message), message)
+    })?;
+    let [row] = result.result.records.as_slice() else {
+        return Err(("22023", "EXECUTE arguments must produce one row".into()));
+    };
+    labels
+        .iter()
+        .zip(oids)
+        .map(|(label, oid)| {
+            let bytes = row.get(label).and_then(value_to_pg_wire_bytes);
+            pg_param_to_param_value(*oid, 0, bytes.as_deref()).map_err(|message| ("22023", message))
+        })
+        .collect()
 }
 
 fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
@@ -1953,6 +2477,7 @@ where
 
 async fn emit_success_result<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
@@ -1966,7 +2491,8 @@ where
         )
         .await?;
     } else if result_returns_rows(result) {
-        emit_result_rows(stream, &result.result).await?;
+        emit_result_row_description(stream, catalog, result).await?;
+        emit_result_data_rows(stream, &result.result).await?;
         write_frame(
             stream,
             &BackendMessage::CommandComplete(result_command_tag(result)),
@@ -2013,17 +2539,34 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RowPortalCommand {
+    Select,
+    Insert,
+}
+
+impl RowPortalCommand {
+    fn tag(self, rows: usize) -> String {
+        match self {
+            Self::Select => format!("SELECT {rows}"),
+            Self::Insert => format!("INSERT 0 {rows}"),
+        }
+    }
+}
+
 enum PortalExecution {
-    Complete,
+    Complete { rows: Option<RowPortalCommand> },
     Suspended { next_row_offset: usize },
 }
 
 async fn emit_portal_execution<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
     row_description_sent: bool,
     row_offset: usize,
     max_rows: u32,
+    result_columns: Option<&[ColumnDescriptor]>,
 ) -> Result<PortalExecution, String>
 where
     S: AsyncWrite + Unpin,
@@ -2032,47 +2575,51 @@ where
         emit_success_result_without_row_description(stream, result)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete { rows: None })
     } else if result.statement == "ask" {
-        emit_success_result(stream, result)
+        emit_success_result(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete { rows: None })
     } else if result_returns_rows(result) {
         emit_row_returning_portal_execution(
             stream,
+            catalog,
             result,
             row_description_sent,
             row_offset,
             max_rows,
+            result_columns,
         )
         .await
     } else if row_description_sent {
         emit_success_result_without_row_description(stream, result)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete { rows: None })
     } else {
-        emit_success_result(stream, result)
+        emit_success_result(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete { rows: None })
     }
 }
 
 async fn emit_row_returning_portal_execution<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
     row_description_sent: bool,
     row_offset: usize,
     max_rows: u32,
+    result_columns: Option<&[ColumnDescriptor]>,
 ) -> Result<PortalExecution, String>
 where
     S: AsyncWrite + Unpin,
 {
-    // Extended INSERT results are described by Describe, just as in PostgreSQL.
-    if !row_description_sent && result.statement_type != "insert" {
-        emit_result_row_description(stream, &result.result)
+    // When Parse already knows the result schema, only Describe sends it.
+    if !row_description_sent && result_columns.is_none() && result.statement_type != "insert" {
+        emit_result_row_description(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
     }
@@ -2084,29 +2631,57 @@ where
     } else {
         remaining_rows.min(max_rows as usize)
     };
-    emit_result_data_rows_range(stream, &result.result, row_offset, rows_to_emit)
-        .await
-        .map_err(|err| err.to_string())?;
+    if let Some(columns) = result_columns {
+        for row in result
+            .result
+            .records
+            .iter()
+            .skip(row_offset)
+            .take(rows_to_emit)
+        {
+            let fields = columns
+                .iter()
+                .map(|col| super::returning::encode(col, record_get(row, &col.name)))
+                .collect::<Result<Vec<_>, _>>()?;
+            write_frame(stream, &BackendMessage::DataRow(fields))
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+    } else {
+        emit_result_data_rows_range(stream, &result.result, row_offset, rows_to_emit)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
 
     let next_row_offset = row_offset + rows_to_emit;
-    if next_row_offset < total_rows {
+    // Reaching the requested count suspends the portal. A subsequent Execute
+    // observes exhaustion even if the last row was exactly at that boundary.
+    if max_rows > 0 && rows_to_emit == max_rows as usize {
         write_frame(stream, &BackendMessage::PortalSuspended)
             .await
             .map_err(|err| err.to_string())?;
         Ok(PortalExecution::Suspended { next_row_offset })
     } else {
+        let command = if result.statement_type == "insert" {
+            RowPortalCommand::Insert
+        } else {
+            RowPortalCommand::Select
+        };
         write_frame(
             stream,
-            &BackendMessage::CommandComplete(result_command_tag(result)),
+            &BackendMessage::CommandComplete(command.tag(rows_to_emit)),
         )
         .await
         .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete {
+            rows: Some(command),
+        })
     }
 }
 
 async fn emit_row_description_for_result<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
@@ -2115,7 +2690,7 @@ where
     if result.statement == "ask" {
         emit_ask_row_description(stream).await
     } else if result_returns_rows(result) {
-        emit_result_row_description(stream, &result.result).await
+        emit_result_row_description(stream, catalog, result).await
     } else {
         write_frame(stream, &BackendMessage::NoData).await
     }
@@ -2138,24 +2713,51 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
     }
 }
 
-async fn emit_result_rows<S>(
+pub(super) async fn emit_result_row_description<S>(
     stream: &mut S,
-    result: &crate::storage::query::unified::UnifiedResult,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
+    response: &crate::runtime::RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
-    emit_result_row_description(stream, result).await?;
-    emit_result_data_rows(stream, result).await
-}
-
-async fn emit_result_row_description<S>(
-    stream: &mut S,
-    result: &crate::storage::query::unified::UnifiedResult,
-) -> Result<(), PgWireError>
-where
-    S: AsyncWrite + Unpin,
-{
+    let result = &response.result;
+    if result.records.is_empty() && result.columns.is_empty() {
+        let (runtime, auth) = catalog;
+        let columns = execute_with_pg_auth_context(auth, || {
+            let shape = reddb_rql::modes::parse_multi(&response.query).ok()?;
+            let reddb_rql::ast::QueryExpr::Table(q) = &shape else {
+                return None;
+            };
+            if !matches!(q.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+                || !matches!(
+                    reddb_rql::sql_lowering::effective_table_projections(q).as_slice(),
+                    [reddb_rql::ast::Projection::All]
+                )
+                || runtime.check_query_privilege(&shape).is_err()
+            {
+                return None;
+            }
+            let contract = runtime.db().collection_contract_arc(&q.table)?;
+            if contract.declared_columns.is_empty() {
+                return None;
+            }
+            Some(
+                contract
+                    .declared_columns
+                    .iter()
+                    .map(|column| {
+                        let oid = super::parameters::declared_type_oid(&column.data_type)
+                            .unwrap_or(PgOid::Text.as_u32());
+                        super::returning::column_descriptor(&column.name, oid)
+                    })
+                    .collect(),
+            )
+        });
+        if let Some(columns) = columns {
+            return write_frame(stream, &BackendMessage::RowDescription(columns)).await;
+        }
+    }
     // RowDescription: derived from the first record's column ordering.
     // When `result.columns` is non-empty we honour that order; otherwise
     // we synthesise one from the record's field order.
@@ -2182,7 +2784,32 @@ where
         })
         .collect();
 
-    let descriptors: Vec<ColumnDescriptor> = columns
+    // Native joined records keep qualified keys to distinguish equal names.
+    // PG clients address the two result columns by position and receive the
+    // unqualified SQL label for each unaliased column reference.
+    let mut labels = columns;
+    if response.statement == "join" && labels.iter().any(|name| name.contains('.')) {
+        if let Ok(reddb_rql::ast::QueryExpr::Join(join)) =
+            reddb_rql::modes::parse_multi(&response.query)
+        {
+            if join.return_items.len() == labels.len() {
+                for (label, item) in labels.iter_mut().zip(&join.return_items) {
+                    if let reddb_rql::ast::SelectItem::Expr {
+                        expr:
+                            reddb_rql::ast::Expr::Column {
+                                field: reddb_rql::ast::FieldRef::TableColumn { column, .. },
+                                ..
+                            },
+                        alias: None,
+                    } = item
+                    {
+                        label.clone_from(column);
+                    }
+                }
+            }
+        }
+    }
+    let descriptors: Vec<ColumnDescriptor> = labels
         .iter()
         .zip(type_oids.iter())
         .map(|(name, oid)| ColumnDescriptor {
@@ -2209,7 +2836,7 @@ where
     emit_result_data_rows_range(stream, result, 0, result.records.len()).await
 }
 
-async fn emit_result_data_rows_range<S>(
+pub(super) async fn emit_result_data_rows_range<S>(
     stream: &mut S,
     result: &crate::storage::query::unified::UnifiedResult,
     row_offset: usize,
@@ -2376,7 +3003,26 @@ where
 /// Heuristically map a runtime error message onto a PG SQLSTATE. Full
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
-fn classify_sqlstate(msg: &str) -> &'static str {
+pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
+    if msg.ends_with("CREATE INDEX CONCURRENTLY cannot run inside a transaction block") {
+        return "25001";
+    }
+    if msg.ends_with("retry CREATE INDEX CONCURRENTLY") {
+        return "40001";
+    }
+    if msg.contains("CREATE INDEX CONCURRENTLY supports only") {
+        return "0A000";
+    }
+    if msg.ends_with("could not obtain row lock") {
+        return "55P03";
+    }
+    if msg.ends_with("concurrent row change during locking lookup") {
+        return "40001";
+    }
+    if msg.ends_with("FOR UPDATE requires SELECT * on one declared table") {
+        return "0A000";
+    }
+
     let lower = msg.to_ascii_lowercase();
     if msg.contains(FAILED_TRANSACTION) {
         return "25P02";
@@ -2385,7 +3031,14 @@ fn classify_sqlstate(msg: &str) -> &'static str {
         return "57014";
     }
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
-    if detail == "division by zero" {
+    if detail.starts_with("foreign key violation:") {
+        "23503"
+    } else if detail.starts_with("batch insert violates uniqueness rule '")
+        || ((detail.starts_with("primary key '") || detail.starts_with("unique constraint '"))
+            && detail.contains("' violated on collection '"))
+    {
+        "23505"
+    } else if detail == "division by zero" {
         "22012" // division_by_zero
     } else if detail == "arithmetic overflow in div" {
         "22003" // numeric_value_out_of_range
@@ -2777,6 +3430,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffered_stream_flushes_replies_before_waiting_for_input() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let (io, mut client) = tokio::io::duplex(8192);
+        let server = tokio::spawn(handle_connection(
+            tokio::io::BufStream::new(io),
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            write_startup(&mut client).await;
+            read_until_ready(&mut client).await;
+            write_frontend_frame(&mut client, b'P', parse_body("n", "SELECT 42", &[])).await;
+            write_frontend_frame(&mut client, b'H', vec![]).await;
+            assert_eq!(read_backend_frame(&mut client).await, (b'1', vec![]));
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            assert_eq!(read_backend_frame(&mut client).await, (b'Z', b"I".to_vec()));
+            write_frontend_frame(&mut client, b'X', vec![]).await;
+        })
+        .await
+        .expect("buffered replies must reach a client waiting for them");
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn extended_query_errors_discard_the_batch_until_sync() {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
@@ -2864,6 +3543,236 @@ mod tests {
         );
         write_frontend_frame(&mut client, b'X', vec![]).await;
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn extended_names_follow_postgres_lifetimes() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let (server_io, mut client) = tokio::io::duplex(8192);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        let original = parse_body("known", "SELECT $1", &[23]);
+        let replacement = parse_body("known", "SELECT $1 AS replacement", &[23]);
+        write_frontend_frame(&mut client, b'P', original.clone()).await;
+        write_frontend_frame(&mut client, b'P', replacement.clone()).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"1EZ"
+        );
+        assert_eq!(error_response_field(&frames[1].1, b'C'), Some("42P05"));
+        write_frontend_frame(&mut client, b'D', describe_body(b'S', "known")).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            decode_row_description(&frames[1].1),
+            vec![("?column?".into(), 23)]
+        );
+
+        let bind = bind_body("p", "known", &[], &[Some(b"42")], &[]);
+        write_frontend_frame(&mut client, b'B', bind.clone()).await;
+        write_frontend_frame(&mut client, b'B', bind).await;
+        write_frontend_frame(&mut client, b'E', execute_body("p", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"2EZ"
+        );
+        assert_eq!(error_response_field(&frames[1].1, b'C'), Some("42P03"));
+
+        write_frontend_frame(&mut client, b'C', describe_body(b'S', "known")).await;
+        write_frontend_frame(&mut client, b'P', replacement).await;
+        write_frontend_frame(
+            &mut client,
+            b'B',
+            bind_body("", "known", &[], &[Some(b"7")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'P', "")).await;
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"312TDCZ"
+        );
+        assert_eq!(
+            decode_row_description(&frames[3].1),
+            vec![("replacement".into(), 23)]
+        );
+        assert_eq!(decode_data_row(&frames[4].1), vec![Some(b"7".to_vec())]);
+
+        for reset in [b'P', b'Q'] {
+            write_frontend_frame(&mut client, b'P', parse_body("", "SELECT $1", &[23])).await;
+            if reset == b'P' {
+                let invalid = parse_body("", "SELECT 1; SELECT 2", &[]);
+                write_frontend_frame(&mut client, b'P', invalid).await;
+                write_frontend_frame(&mut client, b'S', vec![]).await;
+                let frames = read_until_ready(&mut client).await;
+                assert_eq!(error_response_field(&frames[1].1, b'C'), Some("42601"));
+                assert_eq!(
+                    error_response_field(&frames[1].1, b'M'),
+                    Some("cannot insert multiple commands into a prepared statement")
+                );
+            } else {
+                write_frontend_frame(&mut client, b'Q', cstring_body("SELECT 1")).await;
+                read_until_ready(&mut client).await;
+            }
+            write_frontend_frame(
+                &mut client,
+                b'B',
+                bind_body("", "", &[], &[Some(b"7")], &[]),
+            )
+            .await;
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            let frames = read_until_ready(&mut client).await;
+            assert_eq!(error_response_field(&frames[0].1, b'C'), Some("26000"));
+        }
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.expect("server task").expect("connection");
+    }
+
+    #[tokio::test]
+    async fn extended_portal_resumes_at_exact_limit_without_replaying_rows() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let (server_io, mut client) = tokio::io::duplex(8192);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        for explicit in [false, true] {
+            if explicit {
+                write_frontend_frame(&mut client, b'Q', cstring_body("BEGIN")).await;
+                assert_eq!(
+                    read_until_ready(&mut client)
+                        .await
+                        .last()
+                        .map(|f| f.1.as_slice()),
+                    Some(b"T".as_slice())
+                );
+            }
+            write_frontend_frame(&mut client, b'P', parse_body("", "SELECT $1", &[23])).await;
+            write_frontend_frame(
+                &mut client,
+                b'B',
+                bind_body("", "", &[], &[Some(b"42")], &[]),
+            )
+            .await;
+            write_frontend_frame(&mut client, b'E', execute_body("", 1)).await;
+            assert_eq!(read_backend_frame(&mut client).await, (b'1', vec![]));
+            assert_eq!(read_backend_frame(&mut client).await, (b'2', vec![]));
+            let (tag, body) = read_backend_frame(&mut client).await;
+            assert_eq!(tag, b'D');
+            assert_eq!(decode_data_row(&body), vec![Some(b"42".to_vec())]);
+            assert_eq!(read_backend_frame(&mut client).await, (b's', vec![]));
+
+            if explicit {
+                write_frontend_frame(&mut client, b'S', vec![]).await;
+                assert_eq!(read_backend_frame(&mut client).await, (b'Z', b"T".to_vec()));
+            }
+            for _ in 0..2 {
+                write_frontend_frame(&mut client, b'E', execute_body("", 1)).await;
+                assert_eq!(
+                    read_backend_frame(&mut client).await,
+                    (b'C', b"SELECT 0\0".to_vec())
+                );
+            }
+            if explicit {
+                write_frontend_frame(&mut client, b'Q', cstring_body("ROLLBACK")).await;
+                read_until_ready(&mut client).await;
+            }
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            assert_eq!(read_backend_frame(&mut client).await, (b'Z', b"I".to_vec()));
+            write_frontend_frame(&mut client, b'E', execute_body("", 1)).await;
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            let frames = read_until_ready(&mut client).await;
+            assert_eq!(
+                frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+                b"EZ"
+            );
+            assert_eq!(error_response_field(&frames[0].1, b'C'), Some("34000"));
+        }
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.expect("server task").expect("connection");
+    }
+
+    #[tokio::test]
+    async fn extended_parameter_projection_describes_only_on_request() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let (server_io, mut client) = tokio::io::duplex(8192);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        write_frontend_frame(&mut client, b'P', parse_body("", "SELECT $1", &[23])).await;
+        write_frontend_frame(
+            &mut client,
+            b'B',
+            bind_body("", "", &[], &[Some(b"42")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"12DCZ"
+        );
+        assert_eq!(decode_data_row(&frames[2].1), vec![Some(b"42".to_vec())]);
+        assert_eq!(decode_command_complete(&frames[3].1), "SELECT 1");
+
+        write_frontend_frame(&mut client, b'D', describe_body(b'S', "")).await;
+        write_frontend_frame(
+            &mut client,
+            b'B',
+            bind_body("", "", &[1], &[Some(&42i32.to_be_bytes())], &[1]),
+        )
+        .await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'P', "")).await;
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"tT2TDCZ"
+        );
+        assert_eq!(frames[0].1, [0, 1, 0, 0, 0, 23]);
+        for (index, format) in [(1, [0, 0]), (3, [0, 1])] {
+            let body = &frames[index].1;
+            assert_eq!(
+                decode_row_description(body),
+                vec![("?column?".to_owned(), 23)]
+            );
+            assert!(body.ends_with(&format));
+        }
+        assert_eq!(
+            decode_data_row(&frames[4].1),
+            vec![Some(42i32.to_be_bytes().to_vec())]
+        );
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.expect("server task").expect("connection");
     }
 
     #[tokio::test]
@@ -3144,7 +4053,10 @@ mod tests {
         };
 
         let mut out = Vec::new();
-        emit_success_result(&mut out, &qr).await.unwrap();
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        emit_success_result(&mut out, (&runtime, None), &qr)
+            .await
+            .unwrap();
         let frames = decode_frames(&out);
 
         assert_eq!(

@@ -141,7 +141,9 @@ pub fn value_as_number(v: &Value) -> Option<NumOperand> {
 pub fn cast_value_to(src: &Value, target: reddb_types::DataType) -> Value {
     use reddb_types::types::DataType as DT;
     match (src, target) {
-        (v, DT::Text) => Value::text(v.display_string()),
+        (v, DT::Text) => Value::text(
+            reddb_types::coerce::sql_timestamp_text(v).unwrap_or_else(|| v.display_string()),
+        ),
         (Value::Integer(n), DT::Float) => Value::Float(*n as f64),
         (Value::Integer(n), DT::BigInt) => Value::BigInt(*n),
         (Value::Integer(n), DT::UnsignedInteger) if *n >= 0 => Value::UnsignedInteger(*n as u64),

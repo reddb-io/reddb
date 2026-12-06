@@ -5,6 +5,24 @@ use reddb_types::Value;
 
 pub use crate::clock::current_unix_ms;
 
+/// Fixed elapsed seconds projected into the native millisecond duration.
+pub(super) fn interval_seconds(value: &Value) -> Option<Value> {
+    let millis = match value {
+        Value::Null => return Some(Value::Null),
+        Value::Integer(n) | Value::BigInt(n) => n.checked_mul(1000)?,
+        Value::UnsignedInteger(n) => i64::try_from(*n).ok()?.checked_mul(1000)?,
+        Value::Float(seconds) => {
+            let millis = (seconds * 1000.0).round();
+            if !((i64::MIN as f64)..-(i64::MIN as f64)).contains(&millis) {
+                return None;
+            }
+            millis as i64
+        }
+        _ => return None,
+    };
+    Some(Value::Duration(millis))
+}
+
 pub fn time_ms_since_midnight(unix_ms: i64) -> u32 {
     unix_ms.rem_euclid(86_400_000) as u32
 }

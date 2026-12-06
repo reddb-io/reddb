@@ -383,6 +383,8 @@ fn test_join_query_execution() {
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        limit_param: None,
+        offset_param: None,
         return_items: Vec::new(),
         return_: Vec::new(),
     });

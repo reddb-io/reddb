@@ -157,6 +157,7 @@ fn build_table_def_from_create_table(
         }
         table.constraints.push(constraint);
     }
+    table.constraints.extend(query.foreign_keys.iter().cloned());
     // WITH timestamps = true: append the two runtime-managed columns
     // to the schema so resolved_contract_columns exposes them to the
     // normalize/validate path. Declared as UnsignedInteger (unix-ms),
@@ -202,6 +203,15 @@ pub fn column_def_from_ddl(column: &CreateColumnDef) -> Result<reddb_types::Colu
     let mut column_def = reddb_types::ColumnDef::new(column.name.clone(), data_type);
     if column.not_null {
         column_def = column_def.not_null();
+    }
+    if column.default_current_timestamp {
+        if !matches!(
+            data_type,
+            reddb_types::DataType::Timestamp | reddb_types::DataType::TimestampMs
+        ) {
+            return Err("DEFAULT CURRENT_TIMESTAMP requires a timestamp column".into());
+        }
+        column_def = column_def.with_metadata("default_expression", "CURRENT_TIMESTAMP");
     }
     if let Some(default) = &column.default {
         column_def = column_def.with_default(default.as_bytes().to_vec());

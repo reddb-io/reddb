@@ -22,7 +22,8 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
 
-        let (columns, unique_constraints) = self.parse_create_table_elements()?;
+        let (columns, unique_constraints, foreign_keys) =
+            self.parse_create_table_elements(&name)?;
 
         let mut default_ttl_ms = None;
         let mut context_index_fields = Vec::new();
@@ -67,6 +68,7 @@ impl<'a> Parser<'a> {
             description: None,
             columns,
             unique_constraints,
+            foreign_keys,
             if_not_exists,
             default_ttl_ms,
             metrics_rollup_policies: Vec::new(),
@@ -85,10 +87,19 @@ impl<'a> Parser<'a> {
 
     fn parse_create_table_elements(
         &mut self,
-    ) -> Result<(Vec<CreateColumnDef>, Vec<CreateUniqueConstraint>), ParseError> {
+        table: &str,
+    ) -> Result<
+        (
+            Vec<CreateColumnDef>,
+            Vec<CreateUniqueConstraint>,
+            Vec<reddb_types::Constraint>,
+        ),
+        ParseError,
+    > {
         self.expect(Token::LParen)?;
         let mut columns = Vec::new();
         let mut unique_constraints = Vec::new();
+        let mut foreign_keys = Vec::new();
         loop {
             let name = if self.consume_ident_ci("CONSTRAINT")? {
                 Some(self.expect_ident()?)
@@ -96,16 +107,37 @@ impl<'a> Parser<'a> {
                 None
             };
             let primary_key = self.match_primary_key()?;
-            if primary_key || name.is_some() || self.check(&Token::Unique) {
+            if !primary_key && self.consume(&Token::Foreign)? {
+                self.expect(Token::Key)?;
+                let columns = self.parse_constraint_columns()?;
+                if !self.consume_ident_ci("REFERENCES")? {
+                    return Err(ParseError::expected(
+                        vec!["REFERENCES"],
+                        self.peek(),
+                        self.position(),
+                    ));
+                }
+                let parent = self.parse_collection_name()?;
+                let parent_columns = self.parse_constraint_columns()?;
+                let action = if self.consume(&Token::On)? {
+                    self.expect(Token::Delete)?;
+                    self.expect(Token::Cascade)?;
+                    reddb_types::ConstraintType::ForeignKeyOnDeleteCascade
+                } else {
+                    reddb_types::ConstraintType::ForeignKey
+                };
+
+                let name = name.unwrap_or_else(|| format!("{table}_{}_fkey", columns.join("_")));
+                foreign_keys.push(
+                    reddb_types::Constraint::new(name, action)
+                        .on_columns(columns)
+                        .references(parent, parent_columns),
+                );
+            } else if primary_key || name.is_some() || self.check(&Token::Unique) {
                 if !primary_key {
                     self.expect(Token::Unique)?;
                 }
-                self.expect(Token::LParen)?;
-                let mut keys = vec![self.expect_ident()?];
-                while self.consume(&Token::Comma)? {
-                    keys.push(self.expect_ident()?);
-                }
-                self.expect(Token::RParen)?;
+                let keys = self.parse_constraint_columns()?;
                 unique_constraints.push(CreateUniqueConstraint {
                     primary_key,
                     name,
@@ -130,7 +162,17 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok((columns, unique_constraints))
+        Ok((columns, unique_constraints, foreign_keys))
+    }
+
+    fn parse_constraint_columns(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect(Token::LParen)?;
+        let mut columns = vec![self.expect_ident()?];
+        while self.consume(&Token::Comma)? {
+            columns.push(self.expect_ident()?);
+        }
+        self.expect(Token::RParen)?;
+        Ok(columns)
     }
 
     /// Parse: DROP TABLE [IF EXISTS] name
@@ -182,7 +224,8 @@ impl<'a> Parser<'a> {
             return Err(ParseError::document_create_table(self.position()));
         }
 
-        let (columns, unique_constraints) = self.parse_create_table_elements()?;
+        let (columns, unique_constraints, foreign_keys) =
+            self.parse_create_table_elements(&name)?;
 
         let mut default_ttl_ms = None;
         let mut context_index_fields = Vec::new();
@@ -356,6 +399,7 @@ impl<'a> Parser<'a> {
             description,
             columns,
             unique_constraints,
+            foreign_keys,
             if_not_exists,
             default_ttl_ms,
             metrics_rollup_policies: Vec::new(),
@@ -505,6 +549,7 @@ impl<'a> Parser<'a> {
             description,
             columns: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
             if_not_exists,
             default_ttl_ms: None,
             metrics_rollup_policies: Vec::new(),
@@ -1269,6 +1314,7 @@ impl<'a> Parser<'a> {
             sql_type: sql_type.clone(),
             not_null: false,
             default: None,
+            default_current_timestamp: false,
             generated: None,
             check: None,
             compress: None,
@@ -1284,8 +1330,13 @@ impl<'a> Parser<'a> {
             if self.match_not_null()? {
                 def.not_null = true;
             } else if self.consume(&Token::Default)? {
-                self.expect(Token::Eq)?;
-                def.default = Some(self.parse_literal_string_for_ddl()?);
+                self.consume(&Token::Eq)?;
+                def.default_current_timestamp = self.consume_ident_ci("CURRENT_TIMESTAMP")?;
+                def.default = if def.default_current_timestamp {
+                    Some("CURRENT_TIMESTAMP".into())
+                } else {
+                    Some(self.parse_literal_string_for_ddl()?)
+                };
             } else if self.consume(&Token::Compress)? {
                 self.expect(Token::Colon)?;
                 def.compress = Some(self.parse_integer()? as u8);

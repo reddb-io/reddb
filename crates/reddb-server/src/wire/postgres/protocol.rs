@@ -166,7 +166,13 @@ impl StartupParams {
 /// Backend (server → client) messages we emit.
 #[derive(Debug, Clone)]
 pub enum BackendMessage {
+    NotificationResponse {
+        pid: u32,
+        channel: String,
+        payload: String,
+    },
     CopyOut(u16),
+    CopyIn(u16),
     CopyBoth,
     CopyData(Vec<u8>),
     CopyDone,
@@ -337,8 +343,14 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(PgWireError::Eof),
         Err(e) => return Err(PgWireError::Io(e)),
     }
-    let tag = tag_buf[0];
+    read_frame_after_tag(stream, tag_buf[0]).await
+}
 
+/// Continue a frame after the caller read its tag with a cancel-safe read.
+pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    tag: u8,
+) -> Result<FrontendMessage, PgWireError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf);
@@ -579,11 +591,26 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             buf.push(0);
             (b'N', buf)
         }
-        BackendMessage::CopyOut(columns) => {
+        BackendMessage::NotificationResponse {
+            pid,
+            channel,
+            payload,
+        } => {
+            let mut data = pid.to_be_bytes().to_vec();
+            push_cstring(&mut data, channel);
+            push_cstring(&mut data, payload);
+            (b'A', data)
+        }
+        BackendMessage::CopyOut(columns) | BackendMessage::CopyIn(columns) => {
             let mut data = vec![0];
             data.extend(columns.to_be_bytes());
             data.resize(3 + 2 * usize::from(*columns), 0);
-            (b'H', data)
+            let tag = if matches!(msg, BackendMessage::CopyIn(_)) {
+                b'G'
+            } else {
+                b'H'
+            };
+            (tag, data)
         }
         BackendMessage::CopyBoth => (b'W', vec![0, 0, 0]),
         BackendMessage::CopyData(data) => (b'd', data.clone()),

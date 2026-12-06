@@ -1,7 +1,7 @@
 pub(crate) use reddb_engine::catalog::enforcement::contract_enforces_model;
 use reddb_engine::catalog::enforcement::{
     build_row_update_contract_plan_for_contract, collection_model_allows, collection_model_name,
-    find_row_uniqueness_conflict_for_contract, normalize_row_fields_for_contract_at,
+    find_row_uniqueness_conflict_for_contract, normalize_row_fields_for_contract_with_default_time,
     resolved_uniqueness_rules, row_uniqueness_error, uniqueness_columns_match, value_signature,
     CollectionContractEnforcer, ContractRow, DefaultTtlPlan, NormalizeMode, UniquenessConflict,
 };
@@ -334,12 +334,13 @@ fn normalize_row_fields_for_contract_with_mode(
     let Some(contract) = db.collection_contract(collection) else {
         return Ok(fields);
     };
-    Ok(normalize_row_fields_for_contract_at(
+    Ok(normalize_row_fields_for_contract_with_default_time(
         &contract,
         collection,
         fields,
         mode,
         current_unix_ms_u64(),
+        crate::runtime::sql_transaction_timestamp_ms(),
     )?)
 }
 

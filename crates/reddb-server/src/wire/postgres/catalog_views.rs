@@ -6,6 +6,9 @@
 //! familiar PostgreSQL shapes without teaching the SQL parser every driver
 //! metadata query.
 
+mod driver_metadata;
+pub(super) use driver_metadata::MetadataQuery;
+
 use std::collections::HashMap;
 
 use crate::api::RedDBResult;

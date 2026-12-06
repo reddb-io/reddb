@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,26 @@ pub(super) struct Sessions {
 struct Backend {
     key: Vec<u8>,
     running: Mutex<Option<RequestCancellation>>,
+    tenant: Option<String>,
+    listening: Mutex<Listening>,
+    signal: Arc<tokio::sync::Notify>,
 }
+
+#[derive(Default)]
+struct Listening {
+    channels: HashSet<String>,
+    pending: VecDeque<Notification>,
+}
+
+#[derive(Clone)]
+pub(super) struct Notification {
+    pub pid: u32,
+    pub channel: String,
+    pub payload: String,
+}
+
+const MAX_CHANNELS: usize = 64;
+const MAX_PENDING_NOTIFICATIONS: usize = 64;
 
 pub(super) struct Session {
     sessions: Arc<Mutex<Sessions>>,
@@ -26,6 +45,9 @@ pub(super) struct Session {
     pub failed: AtomicBool,
     connection_id: u64,
     pub pid: u32,
+    initial_application_name: String,
+    application_name: Mutex<String>,
+    pub cursors: Mutex<HashMap<String, super::sql_session::SqlCursor>>,
 }
 
 tokio::task_local! { pub(super) static SESSION: Session; }
@@ -47,6 +69,8 @@ impl Session {
         sessions: Arc<Mutex<Sessions>>,
         version: u32,
         runtime: Arc<RedDBRuntime>,
+        application_name: &str,
+        tenant: Option<String>,
     ) -> Result<Self, PgWireError> {
         // Runtime transaction IDs are process-wide. Backend PIDs are listener-local.
         static NEXT_PG_CONNECTION: AtomicU64 = AtomicU64::new(0x5047_0000_0000_0000);
@@ -54,6 +78,7 @@ impl Session {
         os_random::fill_bytes(&mut key).map_err(|e| PgWireError::Io(std::io::Error::other(e)))?;
         let backend = Arc::new(Backend {
             key,
+            tenant,
             ..Backend::default()
         });
         let mut state = sessions.lock().expect("PG session registry");
@@ -72,6 +97,9 @@ impl Session {
             runtime,
             failed: AtomicBool::new(false),
             connection_id: NEXT_PG_CONNECTION.fetch_add(1, Ordering::Relaxed),
+            initial_application_name: application_name.to_owned(),
+            application_name: Mutex::new(application_name.to_owned()),
+            cursors: Mutex::default(),
         })
     }
 
@@ -91,6 +119,84 @@ impl Session {
         let previous = execution_context::current_connection_id();
         execution_context::set_current_connection_id(self.connection_id);
         ConnectionScope(previous)
+    }
+
+    pub fn application_name(&self, change: Option<Option<&str>>) -> String {
+        let mut name = self.application_name.lock().expect("PG session settings");
+        if let Some(change) = change {
+            *name = change.unwrap_or(&self.initial_application_name).to_owned();
+        }
+        name.clone()
+    }
+
+    pub fn listen(&self, channel: String) -> bool {
+        let mut state = self
+            .backend
+            .listening
+            .lock()
+            .expect("PG notification state");
+        if state.channels.len() >= MAX_CHANNELS && !state.channels.contains(&channel) {
+            return false;
+        }
+        state.channels.insert(channel);
+        true
+    }
+
+    pub fn unlisten(&self, channel: Option<&str>) {
+        let mut state = self
+            .backend
+            .listening
+            .lock()
+            .expect("PG notification state");
+        if let Some(channel) = channel {
+            state.channels.remove(channel);
+        } else {
+            state.channels.clear();
+        }
+    }
+
+    pub fn publish(&self, channel: &str, payload: &str) -> bool {
+        // Serialize publishers across the preflight and enqueue steps so a
+        // queue limit can reject a notification before anyone receives it.
+        let sessions = self.sessions.lock().expect("PG session registry");
+        let mut targets = Vec::new();
+        for backend in sessions
+            .backends
+            .values()
+            .filter(|b| b.tenant == self.backend.tenant)
+        {
+            let state = backend.listening.lock().expect("PG notification state");
+            if state.channels.contains(channel) {
+                if state.pending.len() >= MAX_PENDING_NOTIFICATIONS {
+                    return false;
+                }
+                targets.push((backend, state));
+            }
+        }
+        for (backend, mut state) in targets {
+            state.pending.push_back(Notification {
+                pid: self.pid,
+                channel: channel.into(),
+                payload: payload.into(),
+            });
+            backend.signal.notify_one();
+        }
+        true
+    }
+
+    pub fn take_notifications(&self) -> VecDeque<Notification> {
+        std::mem::take(
+            &mut self
+                .backend
+                .listening
+                .lock()
+                .expect("PG notification state")
+                .pending,
+        )
+    }
+
+    pub fn notification_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.backend.signal)
     }
 
     pub fn key(&self) -> &[u8] {
