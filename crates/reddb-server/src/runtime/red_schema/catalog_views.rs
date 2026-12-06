@@ -324,11 +324,18 @@ fn render_show_create_table_ddl(
                     (&constraint.ref_table, &constraint.ref_columns)
                 {
                     elements.push(format!(
-                        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}",
                         render_sql_identifier(&constraint.name),
                         columns(&constraint.columns),
                         render_sql_identifier(parent),
-                        columns(remote)
+                        columns(remote),
+                        if constraint.constraint_type
+                            == reddb_types::ConstraintType::ForeignKeyOnDeleteCascade
+                        {
+                            " ON DELETE CASCADE"
+                        } else {
+                            ""
+                        }
                     ));
                 }
                 continue;

@@ -119,9 +119,17 @@ impl<'a> Parser<'a> {
                 }
                 let parent = self.parse_collection_name()?;
                 let parent_columns = self.parse_constraint_columns()?;
+                let action = if self.consume(&Token::On)? {
+                    self.expect(Token::Delete)?;
+                    self.expect(Token::Cascade)?;
+                    reddb_types::ConstraintType::ForeignKeyOnDeleteCascade
+                } else {
+                    reddb_types::ConstraintType::ForeignKey
+                };
+
                 let name = name.unwrap_or_else(|| format!("{table}_{}_fkey", columns.join("_")));
                 foreign_keys.push(
-                    reddb_types::Constraint::new(name, reddb_types::ConstraintType::ForeignKey)
+                    reddb_types::Constraint::new(name, action)
                         .on_columns(columns)
                         .references(parent, parent_columns),
                 );

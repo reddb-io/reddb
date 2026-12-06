@@ -1126,10 +1126,7 @@ impl RedDBRuntime {
                 .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
                     self.execute_update(query, update)
                 }),
-            QueryExpr::Delete(ref delete) => self
-                .with_deferred_store_wal_for_dml(self.delete_may_emit_events(delete), || {
-                    self.execute_delete(query, delete)
-                }),
+            QueryExpr::Delete(ref delete) => self.execute_delete_statement(query, delete),
             // DDL execution
             QueryExpr::CreateTable(ref create) => self.execute_create_table(query, create),
             QueryExpr::CreateCollection(ref create) => {
@@ -3317,10 +3314,7 @@ impl RedDBRuntime {
                 .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
                     self.execute_update(query_str, update)
                 }),
-            QueryExpr::Delete(ref delete) => self
-                .with_deferred_store_wal_for_dml(self.delete_may_emit_events(delete), || {
-                    self.execute_delete(query_str, delete)
-                }),
+            QueryExpr::Delete(ref delete) => self.execute_delete_statement(query_str, delete),
             QueryExpr::QueueCommand(ref cmd) => self.with_deferred_store_wal_if_transaction(|| {
                 self.execute_queue_command(query_str, cmd)
             }),

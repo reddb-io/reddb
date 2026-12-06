@@ -90,7 +90,7 @@ impl CollectionContractCache {
                     .iter()
                     .flat_map(|table| &table.constraints)
                 {
-                    if key.constraint_type == reddb_types::ConstraintType::ForeignKey {
+                    if key.constraint_type.is_foreign_key() {
                         tables.insert(contract.name.clone());
                         if let Some(parent) = &key.ref_table {
                             tables.insert(parent.clone());

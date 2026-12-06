@@ -203,3 +203,52 @@ func TestForeignKeyIntegrity(t *testing.T) {
 		checkViolation(<-deleted)
 	}
 }
+
+func TestDeleteCascade(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn(t))
+	must(t, err)
+	defer pool.Close()
+	exec := func(q string) { t.Helper(); _, err := pool.Exec(ctx, q); must(t, err) }
+	count := func(table string, expected int) {
+		t.Helper()
+		var n int
+		must(t, pool.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n))
+		if n != expected {
+			t.Fatalf("%s contains %d rows, expected %d", table, n, expected)
+		}
+	}
+	exec("CREATE TABLE cascade_parent (id TEXT PRIMARY KEY)")
+	exec("CREATE TABLE cascade_child (id TEXT PRIMARY KEY, ref TEXT, FOREIGN KEY(ref) REFERENCES cascade_parent(id) ON DELETE CASCADE)")
+	exec("CREATE TABLE cascade_leaf (id TEXT PRIMARY KEY, ref TEXT, FOREIGN KEY(ref) REFERENCES cascade_child(id) ON DELETE CASCADE)")
+	exec("CREATE TABLE cascade_guard (id TEXT PRIMARY KEY, ref TEXT, FOREIGN KEY(ref) REFERENCES cascade_leaf(id))")
+	exec("INSERT INTO cascade_parent (id) VALUES ('one'),('keep')")
+	exec("INSERT INTO cascade_child (id,ref) VALUES ('a','one'),('b','keep'),('c',NULL)")
+	exec("INSERT INTO cascade_leaf (id,ref) VALUES ('z','a')")
+	exec("INSERT INTO cascade_guard (id,ref) VALUES ('restrict','z')")
+	_, err = pool.Exec(ctx, "DELETE FROM cascade_parent WHERE id='one'")
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "23503" {
+		t.Fatalf("restricted cascade returned %v", err)
+	}
+	count("cascade_child", 3)
+	count("cascade_leaf", 1)
+	exec("DELETE FROM cascade_guard WHERE id='restrict'")
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, "DELETE FROM cascade_parent WHERE id='one'")
+	must(t, err)
+	must(t, tx.Rollback(ctx))
+	count("cascade_child", 3)
+	count("cascade_leaf", 1)
+	result, err := pool.Exec(ctx, "DELETE FROM cascade_parent WHERE id='one'")
+	must(t, err)
+	if result.RowsAffected() != 1 {
+		t.Fatalf("parent affected %d rows", result.RowsAffected())
+	}
+	count("cascade_parent", 1)
+	count("cascade_child", 2)
+	count("cascade_leaf", 0)
+}

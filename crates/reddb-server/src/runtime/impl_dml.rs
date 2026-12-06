@@ -3573,44 +3573,57 @@ impl RedDBRuntime {
         // prepared target set. A later timeout must not strand a partial
         // statement merely to stop sooner.
         let _durable_publication = super::query_budget::begin_durable_publication()?;
+        self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
         self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
-        let mut affected = 0;
-        for chunk in ids_to_delete.chunks(batch_size) {
-            let deleted = self.delete_entities_batch(
-                &query.table,
-                chunk,
-                topology_lock.read(),
-                effective_filter.as_ref(),
-                needs_delete_events,
-            )?;
-            #[cfg(test)]
-            self.index_store_ref().mutation_test_hook(
-                &query.table,
-                super::index_store::MutationTestPhase::BeforeEvents,
-            );
-            affected += deleted.affected;
-            if needs_delete_events && !deleted.changes.is_empty() {
-                let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
-                let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
-                self.emit_delete_events_for_collection(
-                    &query.table,
-                    &ids,
-                    &lsns,
-                    &deleted.pre_images,
-                )?;
-            }
-        }
-
-        if affected > 0 {
-            self.note_table_write(&query.table);
-        }
-
+        let affected = self.delete_target_rows(
+            &query.table,
+            &ids_to_delete,
+            batch_size,
+            effective_filter.as_ref(),
+            needs_delete_events,
+        )?;
         Ok(RuntimeQueryResult::dml_result(
             raw_query.to_string(),
             affected,
             "delete",
             "runtime-dml",
         ))
+    }
+
+    pub(super) fn delete_target_rows(
+        &self,
+        table: &str,
+        ids: &[EntityId],
+        batch_size: usize,
+        filter: Option<&Filter>,
+        needs_delete_events: bool,
+    ) -> RedDBResult<u64> {
+        let topology_lock = self.index_store_ref().collection_topology_lock(table);
+        let mut affected = 0;
+        for chunk in ids.chunks(batch_size.max(1)) {
+            let deleted = self.delete_entities_batch(
+                table,
+                chunk,
+                topology_lock.read(),
+                filter,
+                needs_delete_events,
+            )?;
+            #[cfg(test)]
+            self.index_store_ref()
+                .mutation_test_hook(table, super::index_store::MutationTestPhase::BeforeEvents);
+            affected += deleted.affected;
+            if needs_delete_events && !deleted.changes.is_empty() {
+                let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
+                let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
+                self.emit_delete_events_for_collection(table, &ids, &lsns, &deleted.pre_images)?;
+            }
+        }
+
+        if affected > 0 {
+            self.note_table_write(table);
+        }
+
+        Ok(affected)
     }
 }
 
