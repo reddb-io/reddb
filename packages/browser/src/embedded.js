@@ -3,19 +3,27 @@ import { WASI, File, OpenFile, Directory, PreopenDirectory, ConsoleStdout, SyncO
 // All other files are private to this instance. A mounted file must already
 // have an exclusive OPFS SyncAccessHandle for the entire instance lifetime.
 const DATABASE = 'database.rdb'
-function preopen(access, created) {
+function preopen(access, created, journal) {
   const root = new PreopenDirectory('/', [['tmp', new Directory([])]])
   if (!access) return root
-  const inode = new SyncOPFSFile(access)
-  if (!created) root.dir.contents.set(DATABASE, inode)
+  const mounts = new Map([[DATABASE, new SyncOPFSFile(access)]])
+  if (!created) root.dir.contents.set(DATABASE, mounts.get(DATABASE))
+  if (journal) {
+    const path = DATABASE + '-uwal'
+    const inode = new SyncOPFSFile(journal)
+    mounts.set(path, inode)
+    if (journal.getSize()) root.dir.contents.set(path, inode)
+  }
   const create = root.dir.create_entry_for_path.bind(root.dir)
   root.dir.create_entry_for_path = (path, directory) => {
-    if (path !== DATABASE || directory) return create(path, directory)
-    root.dir.contents.set(DATABASE, inode)
+    const inode = mounts.get(path)
+    if (!inode || directory) return create(path, directory)
+    root.dir.contents.set(path, inode)
     return { ret: 0, entry: inode }
   }
   // An unlink or rename must not replace the mounted durable inode with RAM.
-  const mounted = path => root.path_lookup(path, 0).inode_obj === inode
+  const durable = new Set(mounts.values())
+  const mounted = path => durable.has(root.path_lookup(path, 0).inode_obj)
   const unlinkFile = root.path_unlink_file.bind(root)
   root.path_unlink_file = path => mounted(path) ? wasi.ERRNO_PERM : unlinkFile(path)
   const unlink = root.path_unlink.bind(root)
@@ -87,8 +95,8 @@ function providerImports(memory, enabled) {
 }
 
 // One instance per worker. Only the private preopened directory is visible to Rust.
-export async function openEmbeddedRuntime(binaryUrl, access, created = false, temp = false, memoryBudgetBytes, allowProviderRequests = false) {
-  const root = preopen(access, created)
+export async function openEmbeddedRuntime(binaryUrl, access, created = false, temp = false, memoryBudgetBytes, allowProviderRequests = false, journal) {
+  const root = preopen(access, created, journal)
   const env = ['TMPDIR=/tmp']
   if (allowProviderRequests === true) env.push('REDDB_BROWSER_PROVIDER_REQUESTS=1')
   if (memoryBudgetBytes !== undefined) env.push('REDDB_MEMORY_BUDGET=' + memoryBudgetBytes)

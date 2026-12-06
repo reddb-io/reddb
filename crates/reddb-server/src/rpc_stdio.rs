@@ -111,6 +111,13 @@ const STDIO_METHOD_CATALOG: &[StdioMethodCatalogEntry] = &[
     cache_method("cache.invalidate_tags"),
     cache_method("cache.flush_namespace"),
     stdio_method(
+        "checkpoint",
+        "physical.checkpoint",
+        StdioRemoteDisposition::Unsupported {
+            error_code: "UNSUPPORTED_TRANSPORT",
+        },
+    ),
+    stdio_method(
         "tx.begin",
         "query.execute",
         StdioRemoteDisposition::Unsupported {
@@ -861,6 +868,13 @@ fn dispatch_method(
                 .into_iter()
                 .collect(),
             ))
+        }
+
+        "checkpoint" => {
+            runtime
+                .checkpoint()
+                .map_err(|error| (error_code::INTERNAL_ERROR, error.to_string()))?;
+            Ok(Value::Null)
         }
 
         "version" => Ok(Value::Object(

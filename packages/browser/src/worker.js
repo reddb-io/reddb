@@ -38,10 +38,10 @@ function synchronous(value) {
   return value
 }
 
-async function openEmbeddedRuntime(access, created, { temp, initialSql = [], memoryBudgetBytes, allowProviderRequests } = {}) {
+async function openEmbeddedRuntime(access, created, { temp, initialSql = [], memoryBudgetBytes, allowProviderRequests, journal } = {}) {
   const host = new URL('./wasm/embedded-host.js', import.meta.url)
   const { openEmbeddedRuntime } = await import(/* @vite-ignore */ host.href)
-  const runtime = await openEmbeddedRuntime(new URL('./wasm/reddb_ffi.wasm', import.meta.url), access, created, temp, memoryBudgetBytes, allowProviderRequests)
+  const runtime = await openEmbeddedRuntime(new URL('./wasm/reddb_ffi.wasm', import.meta.url), access, created, temp, memoryBudgetBytes, allowProviderRequests, journal)
   try {
     for (const sql of initialSql) runtime.invoke('query', { sql })
     return runtime
@@ -63,6 +63,7 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
     ownership = navigator.locks.request(lockName, { ifAvailable: true }, async (lock) => {
       if (!lock) throw error('FILE_BUSY', 'This artifact is already open in another worker or tab')
       let directory
+      let journalDirectory, journal
       let created = false
       let opened = false
       try {
@@ -83,6 +84,18 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
           throw error('STORAGE_UNSUPPORTED', 'This browser does not support synchronous OPFS access in a dedicated worker')
         }
         access = await file.createSyncAccessHandle()
+        if (kind === 'embedded') {
+          // Keep the paged engine's native WAL in a separate OPFS namespace.
+          // It shares the database Web Lock, including restore and recovery.
+          journalDirectory = await root.getDirectoryHandle('reddb-browser-journals', { create: true })
+          for (const segment of filePath.slice(0, -1)) journalDirectory = await journalDirectory.getDirectoryHandle(segment, { create: true })
+          const journalFile = await journalDirectory.getFileHandle(filename, { create: true })
+          journal = await journalFile.createSyncAccessHandle()
+          if (created && synchronous(journal.getSize())) {
+            synchronous(journal.truncate(0))
+            synchronous(journal.flush())
+          }
+        }
         if (restoring) {
           let offset = 0
           while (offset < backup.byteLength) {
@@ -105,7 +118,7 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
             getSize: fileIo.getSize, truncate: fileIo.truncate, flush: fileIo.flush,
             read: (buffer, { at }) => fileIo.readAt(buffer, at),
             write: (buffer, { at }) => fileIo.writeAt(buffer, at),
-          }, created && !restoring, { initialSql: created && !restoring ? initialSql : undefined, memoryBudgetBytes, allowProviderRequests })
+          }, created && !restoring, { initialSql: created && !restoring ? initialSql : undefined, memoryBudgetBytes, allowProviderRequests, journal })
         } else if (sqlDatabase) database = created && !restoring
           ? wasm.BrowserDatabase.create(fileIo, name, Date.now())
           : wasm.BrowserDatabase.open(fileIo, name)
@@ -127,12 +140,15 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
         database?.free()
         database = undefined
         databaseName = undefined
-        if (access) synchronous(access.close())
-        access = undefined
+        try { if (journal) synchronous(journal.close()) }
+        finally { try { if (access) synchronous(access.close()) } finally { access = undefined } }
         // Reject through ownership.catch only after cleanup, before the SDK can
         // terminate this Worker. An interrupted restore may leave a new file;
         // existing destinations are always preserved.
-        if ((restoring || kind === 'embedded') && created && !opened) await directory.removeEntry(filename)
+        if ((restoring || kind === 'embedded') && created && !opened) {
+          await directory.removeEntry(filename)
+          if (journal) await journalDirectory.removeEntry(filename)
+        }
       }
     })
     // Observe early lock/open failures, including ifAvailable returning null.
@@ -190,9 +206,9 @@ async function execute(method, params) {
   if (method === 'invoke' && embedded) return embedded.invoke(params.method, params.params)
   if (method === 'exportBackup' && embedded) {
     if (!access) throw error('INVALID_ARGUMENT', 'Export requires a named OPFS database')
-    // All acknowledged commits are in the canonical file, including its WAL.
-    // The worker serializes this copy with every operation on the exclusive owner.
-    try { return exportBackup() }
+    // Paged files may still have committed frames in their journal. The worker
+    // serializes checkpoint and copy with every operation on the exclusive owner.
+    try { embedded.invoke('checkpoint', {}); return exportBackup() }
     catch (failure) {
       if (failure.code === 'BACKUP_SIZE_LIMIT') throw failure
       throw error('EMBEDDED_FAILED', failure.message)

@@ -138,8 +138,15 @@ fn open_session(path: Option<&str>) -> Result<SessionState, String> {
     let runtime = match path {
         Some("tmp://") => RedDBRuntime::with_options(RedDBOptions::temporary())
             .map_err(|error| error.to_string())?,
-        Some(path) => RedDBRuntime::with_options(RedDBOptions::persistent(path))
-            .map_err(|error| format!("open {path}: {error}"))?,
+        Some(path) => {
+            let options = RedDBOptions::persistent(path);
+            // A browser worker is the sole writer. Strict uses the same WAL
+            // and syncs it inline without spawning a group-commit thread.
+            #[cfg(target_os = "wasi")]
+            let options = options.with_durability_mode(reddb_server::api::DurabilityMode::Strict);
+            RedDBRuntime::with_options(options)
+                .map_err(|error| format!("open {path}: {error}"))?
+        }
         None => RedDBRuntime::memory_only().map_err(|error| error.to_string())?,
     };
     let runtime = Arc::new(runtime);

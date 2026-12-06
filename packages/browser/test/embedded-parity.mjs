@@ -42,6 +42,7 @@ export async function exerciseEmbedded(open) {
   }
   try {
     observations.health = (await rpc('health')).ok
+    await rpc('checkpoint')
     observations.protocol = (await rpc('version')).protocol
     await query('CREATE TABLE parity_rows (n INTEGER)')
     await db.transaction(async tx => { await tx.query('INSERT INTO parity_rows (n) VALUES (2)') })

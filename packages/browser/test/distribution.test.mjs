@@ -274,14 +274,21 @@ test('installed package matches the native embedded SDK across collection models
         try {
           const recovered = await reopened.query('SELECT n FROM crash_rows ORDER BY n')
           await reopened.query('INSERT INTO crash_rows (n) VALUES (23)')
+          await reopened.query('BEGIN')
+          await reopened.query('INSERT INTO crash_rows (n) VALUES (99)')
           const copy = await reopened.exportBackup()
           const restored = await openEmbedded({ name: 'page-live-copy', backup: copy })
           try {
-            return { recovered: recovered.rows, restored: (await restored.query('SELECT n FROM crash_rows ORDER BY n')).rows }
+            const visible = await reopened.query('SELECT n FROM crash_rows ORDER BY n')
+            await reopened.query('ROLLBACK')
+            return {
+              recovered: recovered.rows, visible: visible.rows,
+              restored: (await restored.query('SELECT n FROM crash_rows ORDER BY n')).rows,
+            }
           } finally { await restored.close() }
         } finally { await reopened.close() }
       })
-      assert.deepEqual(recovery, { recovered: [[17]], restored: [[17], [23]] })
+      assert.deepEqual(recovery, { recovered: [[17]], visible: [[17], [23], [99]], restored: [[17], [23]] })
     } finally { await browser.close() }
   })
 })
