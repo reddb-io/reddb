@@ -1,9 +1,9 @@
 {
   "name": "@reddb-io/browser",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": false,
   "type": "module",
-  "description": "RedDB local browser table SQL, transactions and offline OPFS persistence through a shared Rust/WASM engine.",
+  "description": "The RedDB embedded Rust engine for browser applications, with local SQL, multimodel queries and offline OPFS persistence.",
   "exports": {
     ".": {
       "types": "./src/index.d.ts",
