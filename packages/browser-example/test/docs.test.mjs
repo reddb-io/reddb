@@ -70,7 +70,7 @@ async function closeExplorer(page) {
   await page.locator('dialog.explorer').waitFor({ state: 'hidden' })
 }
 
-test('every indexed result resolves to a published type or algorithm section', async () => {
+test('every indexed result resolves to a published documentation section', async () => {
   const page = await browser.newPage()
   try {
     await page.goto(url)
@@ -88,7 +88,7 @@ test('every indexed result resolves to a published type or algorithm section', a
         paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
       }
       for (const [path, anchors] of paths) {
-        if (!/^(types|algorithms)\//.test(path)) { failures.push(path); continue }
+        if (!/^(types|algorithms)\//.test(path) && path !== 'getting-started/postgresql/') { failures.push(path); continue }
         const response = await fetch(new URL(path, root))
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
         const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
@@ -96,7 +96,7 @@ test('every indexed result resolves to a published type or algorithm section', a
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['types/', 'types/flight-fares/', 'algorithms/']
+    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'getting-started/postgresql/']
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
@@ -140,7 +140,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await page.waitForURL(url + 'getting-started/postgresql/#pgx')
     await page.locator('#docs-search button').click()
     await input.fill('qqxxxyyzz')
-    await page.getByText('No results for qqxxxyyzz', { exact: true }).waitFor()
+    await page.getByLabel('search', { exact: true }).getByText('No results for qqxxxyyzz', { exact: true }).waitFor()
     await page.keyboard.press('Escape')
     await input.waitFor({ state: 'hidden' })
   } finally { await page.close() }
@@ -441,6 +441,10 @@ test('restoring fare-only files preserves edits and deletions from both older sc
           const engine = await import(new URL('browser/docs-engine.js', root))
           return (await engine.query('SELECT metric, timestamp, value, tags FROM fare_ticks')).rows
         }, url), expected)
+        assert.deepEqual(await page.evaluate(async root => {
+          const engine = await import(new URL('browser/docs-engine.js', root))
+          return (await Promise.all([engine.latestFare(false), engine.latestFare(false)])).map(reply => reply.cache)
+        }, url), ['MISS', 'HIT'])
         if (!attempt) await page.reload()
       }
     }
@@ -787,7 +791,7 @@ test('reader controls, editable results, recovery and independent tabs', async (
   await page.getByRole('button', { name: 'Restore size' }).click()
   await page.getByRole('button', { name: 'Edit SQL', exact: true }).click()
   await page.getByRole('button', { name: 'Switch to SQL' }).click()
-  await page.getByLabel('SQL editor').fill('SELECT missing FROM stations')
+  await page.getByLabel('SQL editor').fill('SELECT id FROM missing_collection')
   await page.keyboard.press('Control+Enter')
   await explorer.getByRole('alert').waitFor()
   await closeExplorer(page)
@@ -802,7 +806,7 @@ test('reader controls, editable results, recovery and independent tabs', async (
   const list = page.getByRole('region', { name: 'Request list', exact: true })
   await page.getByRole('combobox', { name: /Status/ }).selectOption('Error')
   assert.equal(await list.getByRole('button').count(), 1)
-  assert.match(await list.innerText(), /missing FROM stations/)
+  assert.match(await list.innerText(), /FROM missing_collection/)
   await page.getByRole('tab', { name: 'Timing', exact: true }).click()
   await page.getByRole('table', { name: 'Measured phases' }).waitFor()
   await page.getByRole('tab', { name: 'Waterfall' }).click()

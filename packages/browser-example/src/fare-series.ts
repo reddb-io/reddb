@@ -4,7 +4,7 @@ export const fareHistorySql = `SELECT timestamp, value,
   AVG(value) OVER (ORDER BY timestamp, rid ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS trailing_cents
 FROM fare_ticks WHERE metric = 'GIG-LHR' ORDER BY timestamp, rid LIMIT 100`
 
-type Database = Awaited<ReturnType<typeof openEmbedded>>
+type Database = Pick<Awaited<ReturnType<typeof openEmbedded>>, 'query'>
 
 export function timestampNs(value: unknown): bigint {
   if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value)
@@ -42,10 +42,18 @@ export async function migrateFareSeries(db: Database, collections: Set<unknown>)
   await db.query('CREATE TIMESERIES IF NOT EXISTS fare_ticks')
   // Model DDL and point writes can survive a rolled-back SQL transaction.
   // Under the file's exclusive lock, a retry resumes past committed points.
-  for (const { route, cents, ns } of points) {
-    const existing = await db.query('SELECT value FROM fare_ticks WHERE metric = $1 AND timestamp = $2 LIMIT 1', [route, ns])
-    if (!existing.rows.length) await db.query('INSERT INTO fare_ticks (metric, value, tags, timestamp) VALUES ($1,$2,$3,$4)',
-      [route, cents, { currency: 'EUR' }, ns])
+  for (let offset = 0; offset < points.length; offset += 100) {
+    const params: unknown[] = [], values = []
+    for (const { route, cents, ns } of points.slice(offset, offset + 100)) {
+      if (collections.has('fare_ticks')) {
+        const existing = await db.query('SELECT value FROM fare_ticks WHERE metric = $1 AND timestamp = $2 LIMIT 1', [route, ns])
+        if (existing.rows.length) continue
+      }
+      const first = params.length + 1
+      values.push('($' + first + ',$' + (first + 1) + ',$' + (first + 2) + ',$' + (first + 3) + ')')
+      params.push(route, cents, { currency: 'EUR' }, ns)
+    }
+    if (values.length) await db.query('INSERT INTO fare_ticks (metric, value, tags, timestamp) VALUES ' + values.join(','), params)
   }
   await db.query("INSERT INTO flight_fare_migrations (name) VALUES ('native-series-v1')")
 }
