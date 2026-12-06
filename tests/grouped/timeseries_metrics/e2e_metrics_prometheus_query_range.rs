@@ -367,7 +367,7 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
     use reddb::replication::logical::{ApplyMode, LogicalChangeApplier};
     use reddb::replication::primary::LogicalWalSpool;
     use reddb::replication::ReplicationConfig;
-    use reddb::storage::engine::BTree;
+    use reddb::storage::engine::{BTree, PageType};
     use reddb_file::btree_value_layout::SEALED_SERIES_MAGIC;
 
     const WRITER_PATH: &str = "REDDB_NATIVE_METRICS_TEST_WRITER_PATH";
@@ -433,6 +433,14 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         let store = primary.db().store();
         let row_root = published_root(&primary);
         let pager = store.pager().expect("pager");
+        assert_eq!(
+            pager
+                .read_page(row_root)
+                .expect("original page")
+                .page_type()
+                .expect("page type"),
+            PageType::BTreeLeaf
+        );
         pager
             .validate_owned_pages(&[row_root])
             .expect("old root starts allocated");
@@ -463,7 +471,15 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         assert_packed(&primary);
         assert_eq!(lab_query(&primary), lab_expected("20"));
         primary.checkpoint().expect("release retired row root");
-        assert!(pager.validate_owned_pages(&[row_root]).is_err());
+        if pager.validate_owned_pages(&[row_root]).is_ok() {
+            // Checkpoint metadata can consume the page again after retirement.
+            let reclaimed = pager.read_page(row_root).expect("reused page");
+            let kind = reclaimed.page_type().expect("reused page type");
+            assert!(
+                matches!(kind, PageType::NativeMeta | PageType::FreelistTrunk),
+                "old row root {row_root} must be free or reused, got {kind:?}"
+            );
+        }
         assert!(!matches!(
             store
                 .try_get_storage_metadata(SEALED_CATALOG_KEY)
