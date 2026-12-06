@@ -1,12 +1,39 @@
 """Compare two release builds of group_output_probe.rs. Requires psutil."""
 
 import argparse
+from contextlib import ExitStack
 import csv
 import subprocess
+import sys
 import threading
 import time
 
 import psutil
+
+
+def paired_small(before, after, cpu, writer):
+    """Keep both small-group fixtures resident to compare adjacent warm calls."""
+    with ExitStack() as stack:
+        children = {}
+        for revision, binary in [("before", before), ("after", after)]:
+            child = stack.enter_context(subprocess.Popen(
+                [binary, "64"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+            ))
+            stack.callback(child.stdin.close)
+            if child.stdout.readline().strip() != "ready":
+                raise RuntimeError("paired fixture failed")
+            psutil.Process(child.pid).cpu_affinity([cpu])
+            children[revision] = child
+        for iteration in range(25):
+            order = ("after", "before") if iteration % 2 else ("before", "after")
+            for revision in order:
+                child = children[revision]
+                child.stdin.write("time\n")
+                child.stdin.flush()
+                _, _, ms, _, _ = child.stdout.readline().strip().split(",")
+                if iteration:
+                    writer.writerow([revision, 64, iteration, "paired_time", ms,
+                                     "", "", "", "", ""])
 
 
 def measure(binary, groups, cpu, revision, run, writer):
@@ -76,11 +103,30 @@ def main():
             groups = [64, 32768, 524288]
             for i, cardinality in enumerate(groups[run:] + groups[:run]):
                 cases = [("before", args.before), ("after", args.after)]
-                for revision, binary in cases[::(-1 if (run + i) % 2 else 1)]:
+                if (run + i) % 2:
+                    cases.reverse()
+                for revision, binary in cases:
                     measure(binary, cardinality, args.cpu, revision, run, writer)
                     out.flush()
                     print(f"{revision} groups={cardinality} run={run + 1}", flush=True)
+        # Rotation puts the control first in all three largest-cardinality
+        # pairs. Check that case once more with the candidate first.
+        for revision, binary in [("after", args.after), ("before", args.before)]:
+            measure(binary, 524288, args.cpu, revision, 3, writer)
+            out.flush()
+        paired_small(args.before, args.after, args.cpu, writer)
 
 
 if __name__ == "__main__":
-    main()
+    if sys.platform == "win32":
+        import ctypes
+
+        timer = ctypes.WinDLL("winmm")
+        if timer.timeBeginPeriod(1):
+            raise RuntimeError("cannot request millisecond RSS sampling")
+        try:
+            main()
+        finally:
+            timer.timeEndPeriod(1)
+    else:
+        main()
