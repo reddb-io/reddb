@@ -91,7 +91,7 @@ for (const page of pages) {
     const reference = start < 0 ? page.body : page.body.slice(start)
     const id = exampleFor(page.family, page.slug)
     const note = id === 'topology' ? 'Sort the first six outbound flight legs. This directed subgraph admits a topological order. The full flight network contains return flights and cycles.'
-      : Object.hasOwn(graphActions, id) ? 'Query the local flight_routes table in RedDB Wasm. JavaScript computes the graph result from those edges. The native graph API is documented below.'
+      : Object.hasOwn(graphActions, id) ? 'The query reads directed edges from the local flight_network graph. The explorer computes this visualization from those edges.'
       : page.family === 'graph' ? 'Inspect flights leaving Lisbon in the same local RedDB database used by the itinerary planner. The graph commands below use the RedDB server.'
       : page.family === 'vectors' ? 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
       : id === 'secrets' ? 'Try masking a query result. The encrypted column types described below require the RedDB server.'
@@ -122,10 +122,9 @@ await cp(resolve(docs, 'site'), output, { recursive: true })
 await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browser'), { recursive: true })
 // Use this build's assets, even if output still contains files from an older build.
 const lab = 'types/flight-fares/'
-const worker = lab + 'fare-api-worker.js'
-const template = await readFile(resolve(output, worker), 'utf8')
-const revision = createHash('sha256').update(template)
-const assets = [lab + 'index.html', lab + 'fare-db-worker.js', 'docs.css', 'workspace.js', 'search.js',
+const worker = 'fare-api-worker.js'
+const template = await readFile(resolve(output, lab, worker), 'utf8')
+const assets = ['docs.css', 'workspace.js', 'search.js',
   'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
 for (const [source, prefix] of [
   [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
@@ -138,9 +137,18 @@ for (const [source, prefix] of [
     if (parts.every(part => !part.startsWith('.'))) assets.push(prefix + parts.join('/'))
   }
 }
-assets.sort()
-for (const file of assets) revision.update(file).update(await readFile(resolve(output, file)))
-await writeFile(resolve(output, worker), template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
-  .replace('__FARE_ASSETS__', JSON.stringify(assets.map(file => '../../' + file))))
+const sharedRevision = createHash('sha256').update(template)
+for (const file of assets.sort()) sharedRevision.update(file).update(await readFile(resolve(output, file)))
+for (const scope of [lab, 'algorithms/']) {
+  const root = relative(resolve(output, scope), output).split(sep).join('/') + '/'
+  const entry = scope + 'fare-db-worker.js'
+  if (scope !== lab) await writeFile(resolve(output, entry), `import '${root}browser/fare-db-worker.js'\n`)
+  const revision = sharedRevision.copy()
+  const pageFiles = [scope + 'index.html', entry]
+  for (const file of pageFiles) revision.update(file).update(await readFile(resolve(output, file)))
+  await writeFile(resolve(output, scope, worker), template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
+    .replace('__FARE_ASSETS__', JSON.stringify([...pageFiles, ...assets].map(file => root + file)))
+    .replace('__SERVE_FARES__', JSON.stringify(scope === lab)))
+}
 await cp(resolve(docs, 'legacy/llms.txt'), resolve(output, 'llms.txt'))
 console.log(`Built ${pages.length} documentation pages in ${output}`)
