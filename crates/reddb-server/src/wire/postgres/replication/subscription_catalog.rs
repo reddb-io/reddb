@@ -25,7 +25,9 @@ pub(super) async fn query<S: AsyncWrite + Unpin>(
         return copy(stream, runtime, auth, sql).await;
     }
     let membership = norm.starts_with("select t.pubname from ");
-    let relations = norm.starts_with("select distinct n.nspname, c.relname,");
+    let publication_view = norm.starts_with("select distinct t.schemaname, t.tablename")
+        && norm.contains(" from pg_catalog.pg_publication_tables t ");
+    let relations = publication_view || norm.starts_with("select distinct n.nspname, c.relname,");
     let relation = norm.starts_with("select c.oid, c.relreplident, c.relkind ");
     let attributes = norm.starts_with("select a.attnum, a.attname, a.atttypid,");
     let column_filter = norm.starts_with("select distinct (case when (array_length(gpt.attrs,");
@@ -76,20 +78,29 @@ pub(super) async fn query<S: AsyncWrite + Unpin>(
             }
         }
     } else {
+        let attnames = publication_view && norm.contains("t.attnames");
         let kind = relations
-            && norm
-                .split_once(" from ")
-                .is_some_and(|(fields, _)| fields.contains("c.relkind"));
+            && norm.split_once(" from ").is_some_and(|(fields, _)| {
+                fields.contains("c.relkind") || fields.contains(" as relkind")
+            });
         let generated = attributes
             && norm
                 .split_once(" from ")
                 .is_some_and(|(fields, _)| fields.contains("a.attgenerated"));
         if relations {
-            fields.extend(["nspname", "relname"]);
+            fields.extend(if publication_view {
+                ["schemaname", "tablename"]
+            } else {
+                ["nspname", "relname"]
+            });
             if kind {
                 fields.push("relkind");
             }
-            fields.push("attrs");
+            if attnames {
+                fields.push("attnames");
+            } else if !publication_view {
+                fields.push("attrs");
+            }
         } else if relation {
             fields.extend(["oid", "relreplident", "relkind"]);
         } else if attributes {
@@ -117,7 +128,21 @@ pub(super) async fn query<S: AsyncWrite + Unpin>(
                 if kind {
                     row.push(Some("r".into()));
                 }
-                row.push(None);
+                if attnames {
+                    let names = contract
+                        .declared_columns
+                        .iter()
+                        .map(|column| {
+                            format!(
+                                "\"{}\"",
+                                column.name.replace('\\', "\\\\").replace('"', "\\\"")
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    row.push(Some(format!("{{{}}}", names.join(","))));
+                } else if !publication_view {
+                    row.push(None);
+                }
                 data.push(row);
             } else if relation
                 && table.as_ref() == Some(&contract.name)
