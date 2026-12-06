@@ -123,3 +123,29 @@ func TestMigrateAndLock(t *testing.T) {
 		t.Fatal("lock owner update lost")
 	}
 }
+
+func TestApplicationTimestamps(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn(t))
+	must(t, err)
+	defer pool.Close()
+	_, err = pool.Exec(ctx, "CREATE TABLE app_times (id INTEGER PRIMARY KEY, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ)")
+	must(t, err)
+	created := time.Date(2001, 2, 3, 4, 5, 6, 123000000, time.UTC)
+	updated := created.Add(24 * time.Hour)
+	_, err = pool.Exec(ctx, "INSERT INTO app_times (id,created_at) VALUES ($1,$2)", int32(1), created)
+	must(t, err)
+	var got time.Time
+	var changed *time.Time
+	must(t, pool.QueryRow(ctx, "SELECT created_at,updated_at FROM app_times WHERE id=$1", int32(1)).Scan(&got, &changed))
+	if !got.Equal(created) || changed != nil {
+		t.Fatalf("insert timestamps: %v %v", got, changed)
+	}
+	_, err = pool.Exec(ctx, "UPDATE app_times SET updated_at=$1 WHERE id=$2", updated, int32(1))
+	must(t, err)
+	must(t, pool.QueryRow(ctx, "SELECT created_at,updated_at FROM app_times WHERE id=$1", int32(1)).Scan(&got, &changed))
+	if !got.Equal(created) || changed == nil || !changed.Equal(updated) {
+		t.Fatalf("updated timestamps: %v %v", got, changed)
+	}
+}
