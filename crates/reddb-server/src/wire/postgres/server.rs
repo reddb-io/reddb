@@ -113,7 +113,7 @@ impl Default for PgWireConfig {
 /// to a direct call there: a single-threaded runtime has no sibling
 /// worker to hand work to and nothing else to starve (e.g. the
 /// `#[tokio::test]` harnesses that drive one connection at a time).
-fn run_runtime_blocking<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn run_runtime_blocking<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     let running = SESSION.try_with(Session::begin).ok();
     let _scope = running.as_ref().map(|query| query.token.install());
@@ -574,10 +574,25 @@ where
             None => return Ok(()),
         };
 
+    let logical_db = match super::replication::database(&params, &runtime, auth_context.as_ref()) {
+        Ok(db) => db,
+        Err((code, message)) => {
+            write_frame(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".into(),
+                    code: code.into(),
+                    message: message.into(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     let session = Session::register(sessions, version, Arc::clone(&runtime))?;
     send_startup_ready(&mut stream, &config, &params, &session).await?;
     use std::future::{poll_fn, Future};
-    let mut commands = std::pin::pin!(run_commands(stream, runtime, auth_context));
+    let mut commands = std::pin::pin!(run_commands(stream, runtime, auth_context, logical_db));
     SESSION
         .scope(
             session,
@@ -593,6 +608,7 @@ async fn run_commands<S>(
     mut stream: S,
     runtime: Arc<RedDBRuntime>,
     auth_context: Option<PgAuthContext>,
+    logical_db: Option<&str>,
 ) -> Result<(), PgWireError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -613,6 +629,26 @@ where
         if discard_until_sync
             && !matches!(&frame, FrontendMessage::Sync | FrontendMessage::Terminate)
         {
+            continue;
+        }
+
+        if logical_db.is_some()
+            && matches!(
+                &frame,
+                FrontendMessage::Parse(_)
+                    | FrontendMessage::Bind(_)
+                    | FrontendMessage::Describe(_)
+                    | FrontendMessage::Execute(_)
+                    | FrontendMessage::Close(_)
+            )
+        {
+            send_error(
+                &mut stream,
+                "08P01",
+                "extended query protocol not supported in a replication connection",
+            )
+            .await?;
+            discard_until_sync = true;
             continue;
         }
 
@@ -654,7 +690,14 @@ where
             FrontendMessage::Query(sql) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_simple_query(&mut response, &runtime, auth_context.as_ref(), &sql).await?;
+                handle_simple_query(
+                    &mut response,
+                    &runtime,
+                    auth_context.as_ref(),
+                    logical_db,
+                    &sql,
+                )
+                .await?;
             }
             FrontendMessage::Parse(msg) => {
                 let mut response =
@@ -1584,6 +1627,7 @@ async fn handle_simple_query<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
+    logical_db: Option<&str>,
     sql: &str,
 ) -> Result<(), PgWireError>
 where
@@ -1617,6 +1661,11 @@ where
             }
         }
         return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+    }
+    if let Some(db) = logical_db {
+        if super::replication::command(stream, runtime, auth_context, db, sql).await? {
+            return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+        }
     }
     if let Some(tag) = pg_session_compat_command_tag(sql) {
         write_frame(stream, &BackendMessage::CommandComplete(tag.to_string())).await?;

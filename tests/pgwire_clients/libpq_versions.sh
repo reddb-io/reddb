@@ -19,7 +19,7 @@ export PGPASSWORD
 PGPASSWORD=$(openssl rand -hex 24)
 REDDB_BOOTSTRAP_PRESET=production REDDB_PG_AUTH_METHOD=scram-sha-256 REDDB_USERNAME=wiretest REDDB_PASSWORD="$PGPASSWORD" \
   REDDB_BOOTSTRAP_CERT_OUT="$lab/bootstrap.pem" \
-  "${RED_BIN:-$root/target/debug/red}" server --require-auth --no-log-file --path "$lab/test.rdb" \
+  "${RED_BIN:-$root/target/debug/red}" server --role primary --require-auth --no-log-file --path "$lab/test.rdb" \
   --pg-bind "127.0.0.1:$port" --wire-bind 127.0.0.1:0 --http-bind 127.0.0.1:0 \
   --grpc-bind 127.0.0.1:0 --wire-tls-cert "$lab/root.crt" --wire-tls-key "$lab/key.pem" \
   >"$lab/server.log" 2>&1 &
@@ -46,6 +46,10 @@ do
     [[ "$result" == 1 ]]
     echo "passed ${image%%@*} $mode"
   done
+  publisher=$(docker run --rm --network host -e PGPASSWORD -v "$lab/root.crt:/root.crt:ro" \
+    "$image" psql -XqAt --set=ON_ERROR_STOP=1 --dbname="$dsn&replication=database" -c 'IDENTIFY_SYSTEM')
+  [[ "$publisher" =~ ^[0-9]+\|[1-9][0-9]*\|[0-9A-F]+/[0-9A-F]+\|reddb$ ]]
+  echo "passed ${image%%@*} logical publisher identification"
   if PGPASSWORD=invalid docker run --rm --network host -e PGPASSWORD -v "$lab/root.crt:/root.crt:ro" \
       "$image" psql -XqAt --dbname="$dsn" -c 'SELECT 1' >"$lab/refusal.log" 2>&1; then
     echo "accepted incorrect SCRAM password" >&2; exit 1

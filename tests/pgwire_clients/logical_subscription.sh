@@ -29,7 +29,7 @@ if [ "$#" -eq 0 ]; then
 else
   REDDB_BOOTSTRAP_PRESET=production REDDB_USERNAME=postgres REDDB_PASSWORD="$password" \
     REDDB_BOOTSTRAP_CERT_OUT="$lab/bootstrap.pem" REDDB_PG_AUTH_METHOD=scram-sha-256 \
-    "$1" server --require-auth --no-log-file --path "$lab/test.rdb" --pg-bind "127.0.0.1:$pub_port" \
+    "$1" server --role primary --require-auth --no-log-file --path "$lab/test.rdb" --pg-bind "127.0.0.1:$pub_port" \
     --http-bind 127.0.0.1:0 --grpc-bind 127.0.0.1:0 --wire-bind 127.0.0.1:0 >"$lab/pub.log" 2>&1 &
   red_pid=$!
   pub_db=reddb

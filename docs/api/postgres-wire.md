@@ -174,16 +174,17 @@ shape:
 | ReadyForQuery (`Z`) | ✅ |
 | ErrorResponse (`E`) | ✅ |
 | Cleartext password auth | ✅ |
-| SSL request (rejected with `N`) | ✅ |
+| TLS negotiation | SSLRequest and direct TLS with ALPN `postgresql` |
 | Extended query (Parse / Bind / Describe / Execute / Close / Sync) | ✅ |
 | Prepared statements and portals | ✅ |
 | ParameterDescription (`t`) on Describe-statement | ✅ |
 | Row-limited Execute + PortalSuspended (`s`) | ✅ |
-| SCRAM-SHA-256 auth | 🟡 Planned |
-| TLS-wrapped connection | 🟡 Planned |
+| SCRAM-SHA-256 / SCRAM-SHA-256-PLUS | Available when SCRAM is enabled |
+| CancelRequest | Protocol 3.0 and 3.2 backend keys, cancellation at engine checkpoints |
 | GSSAPI encryption | 🟡 Out of scope |
 | COPY protocol | 🟡 Use `COPY FROM 'file'` instead |
-| LISTEN / NOTIFY | 🟡 Out of scope |
+| LISTEN / NOTIFY | PG asynchronous notification delivery is unimplemented |
+| Logical replication | `IDENTIFY_SYSTEM` on a primary. Logical slots and `pgoutput` streaming are unimplemented. |
 
 ## Type mapping
 
@@ -309,9 +310,11 @@ under `EXPLAIN`.
   text format.
 - Protocol negotiation and client authentication are tested with libpq from
   PostgreSQL 17, 18 and 19. Versions 18 and 19 also exercise protocol 3.2.
-- PostgreSQL logical replication needs a publisher supporting replication
-  commands, durable logical slots, initial snapshots and `pgoutput` change
-  messages. RedDB's native replication protocol is separate. A PostgreSQL
+- On a RedDB primary, a user granted `cluster:replication:stream` can open a
+  `replication=database` connection and run `IDENTIFY_SYSTEM`. It returns the
+  publisher ID, native timeline, native logical log position and database name.
+  Durable logical slots, initial snapshots and `pgoutput` are still required
+  for a PostgreSQL subscription. RedDB's native replication protocol is separate. A PostgreSQL
   subscriber cannot currently subscribe to a RedDB publication.
 
 ## See also

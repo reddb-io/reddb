@@ -20,7 +20,11 @@ the URL or via the `options.tls` object.
 | `ws://host` / `red+ws://host`                                        | RedWire WebSocket  | WS binary frames            | bearer / anonymous       |
 | `wss://host` / `red+wss://host`                                      | RedWire WebSocket + TLS | WSS binary frames       | bearer / login           |
 | `red://host:5443?tls=true&cert=/c.pem&key=/k.pem&ca=/ca.pem`             | RedWire + mTLS     | TLS + client cert           | mTLS (CN→user) + bearer  |
-| `red://host:5432?proto=pg`                                              | PostgreSQL wire    | PG F+B v3 (via psql / node-pg) | SCRAM/MD5/cleartext   |
+| `red://host:5432?proto=pg`                                              | PostgreSQL wire    | PG F+B v3 (via psql / node-pg) | SCRAM or password   |
+
+PostgreSQL clients connect directly to the PG listener with a URI such as
+`postgres://alice@localhost:5432/reddb?sslmode=verify-full`. See the
+[PG listener guide](../api/postgres-wire.md) for TLS and channel binding.
 
 ## Examples
 
