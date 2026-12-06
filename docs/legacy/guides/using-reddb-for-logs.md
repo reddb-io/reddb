@@ -59,6 +59,39 @@ Prometheus / Timescale / Influx — that's 80% of log workloads. Use
 
 ## 2. A realistic schema
 
+### Shared log table for multiple organizations
+
+Install [the shared log schema](../../../crates/reddb-server/examples/shared-logs.sql) on the
+primary as an administrator. It uses a regular append-only table with
+`TENANT BY (organization_id)`. Give each organization credentials scoped
+to its tenant. SQL inserts can omit `organization_id` because RedDB fills
+it from the authenticated tenant. `database_id` is a dimension within an
+organization and can have the same value in different organizations.
+
+```sql
+INSERT INTO shared_logs (database_id, ts_ns, message)
+VALUES ('db-42', 1767225600000000000, 'checkpoint completed');
+
+SELECT ts_ns, database_id, message
+FROM shared_logs
+WHERE database_id = 'db-42' AND ts_ns >= 1767225600000000000
+ORDER BY ts_ns DESC LIMIT 100;
+```
+
+Queries using tenant-scoped credentials also stay within the organization
+when the caller omits `WHERE`. The timestamp and payload columns belong to
+this example. Other applications choose their own columns.
+
+For a replica that will serve these queries, bootstrap it from a primary
+base backup taken **after** installing the schema. The backup carries the
+tenant policy marker. Logical replay carries subsequent log rows. For an
+existing replica with an older base backup, withhold tenant access to this
+table until the replica has been bootstrapped again from a backup containing
+its tenant policy. Replay alone does not install this table's policy.
+Verify reads with tenant-scoped credentials before enabling routing.
+
+### HTTP access logs
+
 Let's model an HTTP access log with traces:
 
 ```sql
