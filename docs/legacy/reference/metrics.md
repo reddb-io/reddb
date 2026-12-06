@@ -20,8 +20,14 @@ Counter functions use strict v0 window semantics. RedDB evaluates only samples
 inside `[evaluation_time - window, evaluation_time]`; if fewer than two samples
 exist in that window, the series is absent from the result. Counter resets are
 handled by treating a lower value as a reset to zero and adding the post-reset
-value to the increase. RedDB does not extrapolate to the full window and does
-not emit Prometheus stale markers in v0.
+value to the increase. RedDB does not extrapolate to the full window.
+
+`remote_write` accepts the [Prometheus staleness marker](https://prometheus.io/docs/specs/prw/remote_write_spec/#stale-markers).
+An instant selector with an explicit `time` uses samples up to that time.
+Raw selectors omit a series after a staleness marker until a new sample
+arrives. Counter functions ignore markers when evaluating their window.
+Downsampled tiers contain numeric aggregates, so use raw resolution when the
+dashboard needs to show exact gaps.
 
 Cardinality admission can be capped with
 `REDDB_METRICS_MAX_SERIES_PER_METRIC`. The v0 budget is enforced per

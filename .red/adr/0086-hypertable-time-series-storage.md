@@ -1,0 +1,86 @@
+# ADR 0086 — Hypertables and sealed time-series storage
+
+Status: Proposed for native sealed storage. The first Prometheus slice uses the
+existing row-backed storage contract.
+
+## Model
+
+A hypertable partitions records by collection and event time. Its catalog
+owns partition bounds, read pruning, and retention. A partition can contain
+several independently readable blocks. Sealing a block and expiring a
+partition have separate schedules.
+
+A time-series collection gives those records a series identity and a sample
+encoding. A Metrics collection adds Prometheus admission and query semantics
+over that model. An append-only log hypertable uses the same partition
+lifecycle with a different block layout for complete log events.
+
+For a sealed metrics partition, store a directory keyed by series ID and
+time range. Each stream restarts timestamp delta-of-delta and value XOR
+at a block boundary. Keep the metric name and canonical labels in the series
+catalog, with tenant and namespace enforced by the collection's access
+rules. Keep each observed timestamp and the exact float bits. A flat reading,
+a missing reading, a staleness marker, and a counter reset remain distinct.
+SQL can join stable IDs to ordinary RedDB collections for dashboard names and
+other mutable metadata.
+
+## WAL and publication
+
+1. Validate and scope a write batch before publication. The normal durable
+   RedDB commit path records accepted samples in the WAL and exposes them to
+   reads through the committed tail. The configured durability mode determines
+   when the server may acknowledge.
+2. At checkpoint, seal a bounded prefix of committed writes. Persist the
+   checksummed block and its series dictionary references before publishing a
+   catalog entry with the block's commit boundary. Use commit position for
+   that boundary because a late sample can have an old event timestamp.
+3. A read pins one snapshot. It prunes the requested partitions and series
+   ranges, reads the visible blocks and the committed tail, and includes each
+   visible write once. It applies the same tenant and visibility rules on both
+   paths. A failure before catalog publication leaves the prior representation
+   and its replay available. Recovery loads the published catalog and replays
+   commits beyond the published checkpoint.
+4. Once the catalog and its blocks are durable and visible to recovery, older
+   WAL ranges or superseded pages can be reclaimed subject to snapshots,
+   replicas, and backup retention. Event-time expiration retires a partition
+   through the catalog. Late writes must observe the same retention cutoff.
+
+[ADR 0069](0069-columnar-analytics-projection.md) currently treats a columnar
+block as a rebuildable projection of durable rows. A future append-only
+storage contract can make published sealed blocks the durable historical copy
+and reclaim the covered row pages. That transition requires recovery,
+replication, and reader-pinning tests before old rows can be reclaimed. The
+active representation and the WAL have to remain readable until the
+replacement is recoverable.
+
+## First Prometheus slice
+
+The current `remote_write` path persists samples through RedDB's existing
+durable bulk insert. The first slice keeps the wire endpoints and file format.
+It stores the Prometheus staleness marker in the existing eight-byte float
+field. Raw instant and range selectors omit the stale series until a later
+sample, and counter functions and numeric rollups exclude markers from
+arithmetic. Downsampled tiers remain numeric approximations.
+
+The dashboard scan consumes visible samples directly and retains only its
+matching output state. Unbounded ingest skips the history scan used by
+cardinality admission. This slice establishes the raw sample and query
+semantics for a later sealed-block reader. Metrics still use row-backed
+storage, so it makes no compressed disk-footprint claim.
+
+At 10,000 series scraped every ten seconds, a day has 86.4 million samples.
+At eight bytes each for timestamp and float, that is about 1.38 GB of logical
+input before row overhead, labels, WAL, or indexes. Record actual allocated
+bytes across checkpoint and expiry when implementing sealing. Keep the
+functional fixture small. Check a gauge gap, a counter reset, and instant and
+range queries across reopen.
+
+## Operational errors
+
+Keep client validation errors actionable and bounded in scope, with the sample
+timestamp when it identifies a bad value. Aggregate predictable rejections in
+metrics. For an unexpected HTTP 500 on ingestion, give operators one structured
+event with the operation, status, request byte count, and error. Return a short
+explanation to the client and keep sample bodies and labels out of the log
+event. A raw log hypertable can use the same partition lifecycle to retain and
+query those events.

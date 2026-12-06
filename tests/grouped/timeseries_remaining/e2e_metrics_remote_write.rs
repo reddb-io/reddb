@@ -244,6 +244,80 @@ fn prometheus_remote_write_ingests_counters_gauges_and_survives_reopen() {
 }
 
 #[test]
+fn prometheus_remote_write_preserves_dashboard_gaps_after_reopen() {
+    const START_MS: i64 = 1_704_067_200_000;
+    let path = PersistentDbPath::new("metrics_remote_write_staleness");
+    let rt = path.open_runtime();
+    exec(&rt, "CREATE METRICS sre");
+    let request = WriteRequest {
+        timeseries: vec![
+            TimeSeries {
+                labels: vec![label("__name__", "queue_depth"), label("queue", "billing")],
+                samples: vec![
+                    sample(3.0, START_MS),
+                    sample(f64::from_bits(0x7ff0_0000_0000_0002), START_MS + 1_000),
+                    sample(7.0, START_MS + 3_000),
+                ],
+            },
+            TimeSeries {
+                labels: vec![label("__name__", "requests_total")],
+                samples: vec![
+                    sample(45.0, START_MS),
+                    sample(f64::from_bits(0x7ff0_0000_0000_0002), START_MS + 1_000),
+                    sample(4.0, START_MS + 3_000),
+                ],
+            },
+        ],
+    };
+    let (status, body) = http_post_remote_write(rt.clone(), "sre", remote_write_body(&request));
+    assert_eq!(
+        status, 204,
+        "stale markers are valid remote write samples: {body}"
+    );
+
+    let reopened = checkpoint_and_reopen(&path, rt);
+    let (status, body) = http_get(
+        reopened.clone(),
+        "/api/v1/query?query=queue_depth&time=1704067200",
+    );
+    assert_eq!(status, 200, "{body}");
+    let result: serde_json::Value = serde_json::from_str(&body).expect("instant response JSON");
+    assert_eq!(result["data"]["result"][0]["value"][1], "3");
+
+    let (status, body) = http_get(
+        reopened.clone(),
+        "/api/v1/query?query=queue_depth&time=1704067202",
+    );
+    assert_eq!(status, 200, "{body}");
+    let result: serde_json::Value = serde_json::from_str(&body).expect("instant response JSON");
+    assert_eq!(result["data"]["result"], serde_json::json!([]));
+
+    let (status, body) = http_get(
+        reopened.clone(),
+        "/api/v1/query_range?query=queue_depth&start=1704067200&end=1704067203&step=1",
+    );
+    assert_eq!(status, 200, "{body}");
+    let result: serde_json::Value = serde_json::from_str(&body).expect("range response JSON");
+    assert_eq!(result["data"]["result"][0]["metric"]["queue"], "billing");
+    let values = result["data"]["result"][0]["values"]
+        .as_array()
+        .expect("range values");
+    assert_eq!(values.len(), 2, "the stale steps should be absent: {body}");
+    assert_eq!(values[0][0].as_f64(), Some(1_704_067_200.0));
+    assert_eq!(values[0][1], "3");
+    assert_eq!(values[1][0].as_f64(), Some(1_704_067_203.0));
+    assert_eq!(values[1][1], "7");
+
+    let (status, body) = http_get(
+        reopened,
+        "/api/v1/query?query=increase%28requests_total%5B5s%5D%29&time=1704067203",
+    );
+    assert_eq!(status, 200, "{body}");
+    let result: serde_json::Value = serde_json::from_str(&body).expect("counter response JSON");
+    assert_eq!(result["data"]["result"][0]["value"][1], "4");
+}
+
+#[test]
 fn prometheus_remote_write_rejects_invalid_payload_without_corrupting_data() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     exec(&rt, "CREATE METRICS sre RETENTION 7 d");
@@ -274,6 +348,16 @@ fn prometheus_remote_write_rejects_invalid_payload_without_corrupting_data() {
         "clear validation error expected: {body}"
     );
 
+    let nonfinite = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![label("__name__", "queue_depth"), label("queue", "billing")],
+            samples: vec![sample(f64::NAN, 1_704_067_201_000)],
+        }],
+    };
+    let (status, body) = http_post_remote_write(rt.clone(), "sre", remote_write_body(&nonfinite));
+    assert_eq!(status, 400, "an ordinary NaN is not a stale marker: {body}");
+    assert!(body.contains("1704067201000 ms"), "{body}");
+
     let selected = exec(
         &rt,
         "SELECT metric, value, timestamp, tags FROM sre WHERE metric = 'queue_depth'",
@@ -291,11 +375,11 @@ fn prometheus_remote_write_rejects_invalid_payload_without_corrupting_data() {
         "accepted samples should remain observable:\n{metrics}"
     );
     assert!(
-        metrics.contains("reddb_metrics_remote_write_samples_rejected_total 1"),
+        metrics.contains("reddb_metrics_remote_write_samples_rejected_total 2"),
         "rejected samples should be observable:\n{metrics}"
     );
     assert!(
-        metrics.contains("reddb_metrics_remote_write_series_rejected_total 1"),
+        metrics.contains("reddb_metrics_remote_write_series_rejected_total 2"),
         "rejected series should be observable:\n{metrics}"
     );
 }
