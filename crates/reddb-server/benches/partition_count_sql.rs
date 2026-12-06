@@ -136,6 +136,45 @@ fn main() {
         );
         return;
     }
+    for partitioned in [false, true] {
+        if partitioned {
+            std::env::set_var("REDDB_BENCH_PARTITION_COUNT", "1");
+        } else {
+            std::env::remove_var("REDDB_BENCH_PARTITION_COUNT");
+        }
+        let rt = RedDBRuntime::in_memory().expect("admission fixture");
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE events (user_id INTEGER)",
+            "INSERT INTO events (user_id) VALUES (-7), (NULL), (-7), (NULL)",
+            "SET CONFIG stream.executor.max_materialized_rows = 2",
+        ] {
+            rt.execute_query(sql).expect("admission setup");
+        }
+        let response = rt
+            .execute_query(SQL)
+            .expect("existing groups at the ceiling");
+        assert_eq!(response.result.records.len(), 2);
+        for key in [Value::Integer(-7), Value::Null] {
+            let row = response
+                .result
+                .records
+                .iter()
+                .find(|r| r.get("user_id") == Some(&key))
+                .expect("group key");
+            assert_eq!(row.get("COUNT(*)"), Some(&Value::Integer(2)));
+        }
+        rt.execute_query("INSERT INTO events (user_id) VALUES (8)")
+            .expect("extra group");
+        assert!(matches!(
+            rt.execute_query(SQL),
+            Err(reddb_server::RedDBError::MaterializationLimitExceeded {
+                limit: 2,
+                current: 3,
+                ..
+            })
+        ));
+    }
     for groups in [64, 1024, 8192, 32_768, 131_072, 262_144, 524_288] {
         let rt = load(groups);
         let hits = rt.result_cache_metrics().0;
