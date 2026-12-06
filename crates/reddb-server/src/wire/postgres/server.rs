@@ -850,6 +850,8 @@ where
             return Ok(false);
         }
     };
+    let expanded = pg_insert_columns(runtime, query);
+    let query = expanded.as_deref().unwrap_or(query);
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
     let sql = rewrite_pg_parameter_casts(query);
     let plan = (!sql.is_empty()).then(|| prepared_registry.prepare(runtime, &sql));
@@ -1616,6 +1618,43 @@ where
 
 /// Skip empty statements and leading PostgreSQL comments. Stop at the first SQL
 /// token so comment markers in literals, identifiers or dollar-quotes stay intact.
+/// Bare VALUES means positional table columns on a PG connection. RedDB also
+/// supports document-body inserts, so only expand a declared SQL table.
+fn pg_insert_columns(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
+    use reddb_rql::{Lexer, Token};
+    if !sql
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("insert"))
+    {
+        return None;
+    }
+    let mut tokens = Lexer::new(sql);
+    if tokens.next_token().ok()?.token != Token::Insert
+        || tokens.next_token().ok()?.token != Token::Into
+    {
+        return None;
+    }
+    let name = match tokens.next_token().ok()?.token {
+        Token::Ident(n) => n.to_ascii_lowercase(),
+        Token::QuotedIdent(n) => n,
+        _ => return None,
+    };
+    let values = tokens.next_token().ok()?;
+    if values.token != Token::Values {
+        return None;
+    }
+    let contract = runtime.db().collection_contract_arc(&name)?;
+    let table = contract.table_def.as_ref()?;
+    let columns = table
+        .columns
+        .iter()
+        .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (prefix, suffix) = sql.split_at_checked(values.start.offset as usize)?;
+    Some(format!("{prefix}({columns}) {suffix}"))
+}
+
 fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
     loop {
         sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
@@ -1759,6 +1798,8 @@ where
         return Ok(());
     }
 
+    let expanded = pg_insert_columns(runtime, sql);
+    let sql = expanded.as_deref().unwrap_or(sql);
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         match result {
             Ok(result) => emit_success_result(stream, &result).await?,
