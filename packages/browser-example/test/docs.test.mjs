@@ -142,6 +142,8 @@ test('directed path reference opens a shareable private graph experiment', async
     await closeExplorer(page)
     await form.getByLabel('Targets').selectOption('CIA,FCO')
     await form.getByLabel(/fare \(cents\)/).fill('9499')
+    await page.getByRole('navigation', { name: 'On this page' }).getByRole('link', { name: 'Find the fare that changes the path' }).click()
+    assert.equal(new URL(page.url()).searchParams.get('direct'), '9499')
     await page.reload()
     await form.locator('button:enabled').waitFor()
     assert.equal(await form.getByLabel(/fare \(cents\)/).inputValue(), '9499')

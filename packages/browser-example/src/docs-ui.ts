@@ -27,7 +27,9 @@ for (const nav of document.querySelectorAll<HTMLElement>('.rail, #sidebar .nav-g
   const rail = nav.classList.contains('rail')
   const items = anchors.map(a => {
     const label = a.textContent!.trim()
-    return { id: a.href, href: a.href, label, icon: rail ? icons[label] : undefined }
+    // Fragment links should keep the current lab inputs if its query string changes.
+    const href = a.getAttribute('href')!
+    return { id: a.href, href: href.startsWith('#') ? href : a.href, label, icon: rail ? icons[label] : undefined }
   })
   const currentId = anchors.find(a => a.matches('.selected, [aria-current="page"]'))?.href ?? ''
   const label = rail ? nav.getAttribute('aria-label')! : nav.querySelector('h3')!.textContent!
