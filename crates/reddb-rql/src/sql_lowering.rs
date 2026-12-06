@@ -212,12 +212,19 @@ pub fn select_item_to_projection(item: &SelectItem) -> Option<Projection> {
 
 pub fn effective_table_projections(query: &TableQuery) -> Vec<Projection> {
     if !query.select_items.is_empty() {
+        // Group bindings compare qualified field identities before reading a row.
+        if !query.group_by.is_empty() || !query.group_by_exprs.is_empty() {
+            return query
+                .select_items
+                .iter()
+                .filter_map(select_item_to_projection)
+                .collect();
+        }
         return query
             .select_items
             .iter()
             .filter_map(|item| {
-                // Once the source is bound, a qualified column reads the same
-                // record slot and has the same default label as its bare name.
+                // Ordinary row slots are keyed by the bare column name.
                 if let SelectItem::Expr {
                     expr:
                         Expr::Column {
