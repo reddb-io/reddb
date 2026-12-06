@@ -15,7 +15,7 @@ const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
 const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
   { path: 'reference', file: 'reference', title: 'Reference', summary: 'Look up RedDB contracts, types and algorithms.' },
-  { path: 'reference/directed-path-edges', file: 'directed-path-edges', title: 'Directed path queries', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
+  { path: 'reference/directed-path-edges', file: 'directed-path-edges', title: 'directed_path_edges', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
   { path: 'lab', file: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
   { path: 'lab/route-selection', file: 'route-selection', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
   { path: 'getting-started', file: 'getting-started', title: 'Run your first query', summary: 'Run SQL in your browser and with the RedDB CLI.' },
