@@ -283,9 +283,9 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
     let key = |n: u32| u64::from(n % 30_000).to_be_bytes().to_vec();
     for _ in 0..3_000 {
         let (key, value) = (key(next()), vec![(next() % 251) as u8; 150]);
-        if !model.contains_key(&key) {
-            tree.insert(&key, &value).expect("seed");
-            model.insert(key, value);
+        if let std::collections::btree_map::Entry::Vacant(entry) = model.entry(key) {
+            tree.insert(entry.key(), &value).expect("seed");
+            entry.insert(value);
         }
     }
     for round in 0..8 {
