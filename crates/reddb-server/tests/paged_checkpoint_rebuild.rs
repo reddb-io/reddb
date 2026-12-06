@@ -9,6 +9,26 @@ fn open(path: &Path) -> UnifiedStore {
         .unwrap()
 }
 
+fn published_file_bytes(store: &UnifiedStore) -> Vec<u8> {
+    use reddb_file::VfsFile;
+    use std::io::SeekFrom;
+
+    // Read the on-disk image through the handle that owns the file lock.
+    store
+        .pager()
+        .unwrap()
+        .with_file(|file| {
+            let position = file.seek(SeekFrom::Current(0)).unwrap();
+            let length = usize::try_from(file.file_len().unwrap()).unwrap();
+            let mut bytes = vec![0; length];
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.read_exact(&mut bytes).unwrap();
+            file.seek(SeekFrom::Start(position)).unwrap();
+            bytes
+        })
+        .unwrap()
+}
+
 fn payload(id: u64) -> String {
     let mut state = id + 1;
     (0..1800)
@@ -71,11 +91,23 @@ fn unchanged_checkpoint_reuses_the_published_tree_without_growing_the_file() {
     seed(&path);
     let store = open(&path);
     let old_root = root(&store);
-    let old_length = std::fs::metadata(&path).unwrap().len();
+    let initial_length = std::fs::metadata(&path).unwrap().len();
+    store.persist().unwrap();
+    assert_eq!(root(&store), old_root);
+    let stable_length = std::fs::metadata(&path).unwrap().len();
+    if stable_length != initial_length {
+        // The first catalog switch can need a page before it can release the old catalog.
+        let catalog = store.pager().unwrap().manifest_page_id().unwrap();
+        assert_eq!(u64::from(catalog) * PAGE_SIZE as u64, initial_length);
+        assert_eq!(stable_length, initial_length + PAGE_SIZE as u64);
+    }
+    drop(store);
+
+    let store = open(&path);
     for _ in 0..3 {
         store.persist().unwrap();
         assert_eq!(root(&store), old_root);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), old_length);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), stable_length);
     }
 }
 
@@ -230,7 +262,7 @@ fn physical_metadata_inspection_does_not_publish_native_ahead_metadata() {
         .update_physical_header(physical)
         .expect("advance native authority");
     pager.sync().expect("publish native authority");
-    let before = std::fs::read(&path).expect("published file");
+    let before = published_file_bytes(&store);
     for _ in 0..3 {
         let metadata = runtime
             .db()
@@ -251,7 +283,7 @@ fn physical_metadata_inspection_does_not_publish_native_ahead_metadata() {
                 == metadata_before,
             "inspection published metadata"
         );
-        assert!(std::fs::read(&path).expect("inspected file") == before);
+        assert!(published_file_bytes(&store) == before);
     }
 
     runtime
@@ -297,7 +329,7 @@ fn metadata_inspection_reads_a_journal_without_healing_the_primary() {
         .expect("legacy recovery journal");
     let bytes = std::fs::read(&journal).expect("recovery journal");
     std::fs::write(&primary, b"damaged primary").expect("damage test metadata");
-    let before = std::fs::read(&path).expect("data file");
+    let before = published_file_bytes(&runtime.db().store());
 
     for _ in 0..3 {
         let inspected = runtime
@@ -312,7 +344,7 @@ fn metadata_inspection_reads_a_journal_without_healing_the_primary() {
             "inspection healed the primary metadata"
         );
         assert!(std::fs::read(&journal).expect("journal") == bytes);
-        assert!(std::fs::read(&path).expect("data file") == before);
+        assert!(published_file_bytes(&runtime.db().store()) == before);
     }
     runtime.db().run_maintenance().expect("explicit repair");
     assert!(
@@ -812,7 +844,7 @@ fn catalog_observation_does_not_publish_missing_metadata() {
             std::fs::remove_file(metadata_path).expect("remove fixture sidecar");
         }
     }
-    let before = std::fs::read(&path).expect("published database");
+    let before = published_file_bytes(&rt.db().store());
     let snapshot = rt.catalog();
     assert!(snapshot
         .collections
@@ -823,7 +855,7 @@ fn catalog_observation_does_not_publish_missing_metadata() {
         "catalog reads must not recreate metadata sidecars"
     );
     assert_eq!(
-        std::fs::read(&path).expect("observed database"),
+        published_file_bytes(&rt.db().store()),
         before,
         "catalog reads must not publish native artifacts"
     );
