@@ -643,3 +643,44 @@ func TestMigrationCatalogExistence(t *testing.T) {
 		}
 	}
 }
+
+type MigrationTypes struct {
+	ID      string  `gorm:"primaryKey"`
+	Token   string  `gorm:"type:varchar(255);unique"`
+	Payload string  `gorm:"type:json"`
+	Cost    float64 `gorm:"type:decimal(12,3)"`
+}
+
+func TestMigrationDeclaredTypes(t *testing.T) {
+	db, err := gorm.Open(postgres.Open(dsn(t)), &gorm.Config{})
+	must(t, err)
+	raw, err := db.DB()
+	must(t, err)
+	defer raw.Close()
+	must(t, db.AutoMigrate(&MigrationTypes{}))
+	cols, err := db.Migrator().ColumnTypes(&MigrationTypes{})
+	must(t, err)
+	for _, col := range cols {
+		switch col.Name() {
+		case "token":
+			length, ok := col.Length()
+			unique, _ := col.Unique()
+			if !ok || length != 255 || col.DatabaseTypeName() != "varchar" || !unique {
+				t.Fatalf("token type=%s length=%d unique=%v", col.DatabaseTypeName(), length, unique)
+			}
+		case "payload":
+			if col.DatabaseTypeName() != "json" {
+				t.Fatalf("payload type=%s", col.DatabaseTypeName())
+			}
+		case "cost":
+			prec, scale, ok := col.DecimalSize()
+			if col.DatabaseTypeName() != "numeric" || !ok || prec != 12 || scale != 3 {
+				t.Fatalf("cost type=%s precision=%d scale=%d", col.DatabaseTypeName(), prec, scale)
+			}
+		}
+	}
+	if len(cols) != 4 {
+		t.Fatalf("introspected %d columns", len(cols))
+	}
+	must(t, db.AutoMigrate(&MigrationTypes{}))
+}

@@ -231,32 +231,100 @@ impl MetadataQuery {
                 continue;
             }
             let name = text_value(&row, "name");
-            let ty = pg_data_type(&text_value(&row, "type"));
-            let udt = match ty.as_str() {
-                "integer" => "int4",
-                "bigint" => "int8",
-                "boolean" => "bool",
-                "double precision" => "float8",
-                "timestamp with time zone" => "timestamptz",
-                other => other,
+            if matches!(self, Self::Constraints | Self::UniqueNames) {
+                // The information_schema join emits one row per participating
+                // column, including when a column belongs to several constraints.
+                let mut emit = |key: &str, kind: &str| {
+                    if matches!(self, Self::Constraints) {
+                        output.push(record(
+                            &["column_name", "constraint_name", "constraint_type"],
+                            vec![
+                                Value::text(name.clone()),
+                                Value::text(key),
+                                Value::text(kind),
+                            ],
+                        ));
+                    } else if text(2) == Some(kind) {
+                        output.push(record(&["constraint_name"], vec![Value::text(key)]));
+                    }
+                };
+                if let Some(def) = def {
+                    for key in &def.constraints {
+                        if key.columns.contains(&name) {
+                            match key.constraint_type {
+                                reddb_types::ConstraintType::PrimaryKey => {
+                                    emit(&key.name, "PRIMARY KEY")
+                                }
+                                reddb_types::ConstraintType::Unique => emit(&key.name, "UNIQUE"),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if bool_value(&row, "is_primary_key") {
+                    emit(&format!("{table}_pkey"), "PRIMARY KEY");
+                } else if bool_value(&row, "is_unique") {
+                    emit(&format!("{table}_{name}_key"), "UNIQUE");
+                }
+                continue;
+            }
+            let declared = reddb_types::SqlTypeName::parse_declared(&text_value(&row, "type"));
+            let base = declared.base_name();
+            let number = |index| match declared.modifiers.get(index) {
+                Some(reddb_types::TypeModifier::Number(n)) => Value::Integer(i64::from(*n)),
+                _ => Value::Null,
             };
-            let primary = def.is_some_and(|def| def.primary_key.contains(&name))
-                || bool_value(&row, "is_primary_key");
-            let unique = bool_value(&row, "is_unique") && !primary;
-            let constraint = if primary {
-                format!("{table}_pkey")
-            } else {
-                format!("{table}_{name}_key")
+            let mut length = Value::Null;
+            let mut precision = Value::Null;
+            let mut radix = Value::Null;
+            let mut scale = Value::Null;
+            let ty = match base.as_str() {
+                "VARCHAR" => {
+                    length = number(0);
+                    declared
+                        .to_string()
+                        .to_lowercase()
+                        .replacen("varchar", "character varying", 1)
+                }
+                "DECIMAL" | "NUMERIC" => {
+                    precision = number(0);
+                    radix = Value::Integer(10);
+                    if !declared.modifiers.is_empty() {
+                        scale = if declared.modifiers.len() == 1 {
+                            Value::Integer(0)
+                        } else {
+                            number(1)
+                        };
+                    }
+                    declared
+                        .to_string()
+                        .to_lowercase()
+                        .replacen("decimal", "numeric", 1)
+                }
+                "JSON" => "json".to_owned(),
+                "BIGSERIAL" => "bigint".to_owned(),
+                _ => pg_data_type(&base),
+            };
+            let udt = match base.as_str() {
+                "VARCHAR" => "varchar",
+                "DECIMAL" | "NUMERIC" => "numeric",
+                _ => match ty.as_str() {
+                    "integer" => "int4",
+                    "bigint" => "int8",
+                    "boolean" => "bool",
+                    "double precision" => "float8",
+                    "timestamp with time zone" => "timestamptz",
+                    other => other,
+                },
             };
             let values = match self {
                 Self::Columns => vec![
                     Value::text(name),
                     value_or_null(&row, "nullable"),
                     Value::text(udt),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
+                    length,
+                    precision,
+                    radix,
+                    scale,
                     Value::Null,
                     Value::Null,
                     value_or_null(&row, "default_value"),
@@ -264,14 +332,6 @@ impl MetadataQuery {
                     Value::Null,
                 ],
                 Self::Types => vec![Value::text(name), Value::text(ty)],
-                Self::Constraints if primary || unique => vec![
-                    Value::text(name),
-                    Value::text(constraint),
-                    Value::text(if primary { "PRIMARY KEY" } else { "UNIQUE" }),
-                ],
-                Self::UniqueNames if unique && text(2) == Some("UNIQUE") => {
-                    vec![Value::text(constraint)]
-                }
                 _ => continue,
             };
             let mut record = UnifiedRecord::new();
