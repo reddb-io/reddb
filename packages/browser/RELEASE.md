@@ -1,28 +1,10 @@
-RedDB Browser 0.9.0 brings the embedded Rust driver to WebAssembly. Browser
-applications can use the same JavaScript SDK and SQL engine as native embedded
-clients. Open `memory://` for an in-memory session or `file:///example.rdb`
-for a persistent database in the browser's origin-private file system.
+RedDB Browser 0.9.1 adds directed shortest paths to the embedded Rust engine in the browser.
+Search a named graph from multiple source labels to multiple destination labels in one query.
 
-```js
-import { connect } from '@reddb-io/browser'
-
-const db = await connect('file:///example.rdb')
-try {
-  await db.query('CREATE TABLE IF NOT EXISTS notes (id INTEGER, body TEXT)')
-  await db.query('INSERT INTO notes (id, body) VALUES ($1, $2)', 1, 'hello')
-  console.log((await db.query('SELECT COUNT(*) AS n FROM notes')).rows)
-} finally {
-  await db.close()
-}
+```sql
+SELECT * FROM directed_path_edges(
+  flight_network, 'dijkstra', '["LIS"]', '["FCO","CIA"]'
+) ORDER BY step;
 ```
 
-The native session supports joins, transactions, graph and vector queries,
-time series with nanosecond timestamps, and the Blob Cache through `db.cache`.
-Use `bigint` for nanosecond query parameters. Remote embedding requests
-require the `allowProviderRequests` option and a configured provider.
-
-`openEmbedded` exposes the embedded JSON-RPC session directly. Its
-`initialSql` option runs when a database is first created. Applications
-using `openDatabase` can continue to use its Vault, scoped inspection and
-backup APIs. Close the current file owner before opening the same database
-through another API.
+Each row contains the step, the exact edge RID, the source and destination labels and the native edge weight. Use BFS for the fewest legs or Dijkstra for the lowest total weight. An optional fifth JSON array restricts the allowed node labels. The search respects graph direction, parallel edges, snapshot visibility and graph read policies.
