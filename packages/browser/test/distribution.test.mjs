@@ -2,13 +2,15 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdtemp, readFile, writeFile, rm, readdir } from 'node:fs/promises'
+import { copyFile, cp, mkdtemp, readFile, writeFile, rm, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import { build } from 'vite'
 import { chromium, firefox } from 'playwright'
+import { connect as connectNative } from '../../../drivers/js/src/index.js'
+import { exerciseEmbedded } from './embedded-parity.mjs'
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const root = resolve(packageRoot, '../..')
@@ -200,3 +202,60 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
     } finally { await context.close() }
   })
 }
+
+test('installed package matches the native embedded SDK across collection models, RPC and file reopen', async t => {
+  const toolchain = (await readFile(resolve(root, 'rust-toolchain.toml'), 'utf8')).match(/channel\s*=\s*"([^"]+)"/)[1]
+  execFileSync('cargo', ['+' + toolchain, 'build', '--locked', '-p', 'reddb-io', '--bin', 'red', '--example', 'browser_parity_fixture'], { cwd: root, stdio: 'inherit' })
+  const target = JSON.parse(execFileSync('cargo', ['+' + toolchain, 'metadata', '--no-deps', '--format-version', '1'], { cwd: root, encoding: 'utf8' })).target_directory
+  const suffix = process.platform === 'win32' ? '.exe' : ''
+  const binary = resolve(target, 'debug/red' + suffix)
+  const fixture = resolve(distribution, 'parity.rdb')
+  execFileSync(resolve(target, 'debug/examples/browser_parity_fixture' + suffix), [fixture])
+  const native = resolve(temporary, 'native-parity.rdb')
+  await copyFile(fixture, native)
+  const expected = await exerciseEmbedded(() => connectNative('file://' + native, { binary }))
+  assert.deepEqual(expected.before, expected.reopened, 'each model must survive native close and reopen')
+  const catalogSource = await readFile(resolve(root, 'crates/reddb-types/src/catalog.rs'), 'utf8')
+  const variants = catalogSource.match(/pub enum CollectionModel \{([\s\S]*?)\n\}/)[1]
+  const models = [...variants.matchAll(/^\s*([A-Z]\w*),/gm)].map(match => match[1].toLowerCase())
+  assert.deepEqual(Object.keys(expected.before).sort(), models.sort(), 'every Rust collection model needs a case')
+  assert.deepEqual(expected.before, {
+    table: [[2], [3], [4], [6]], document: ['GIG-LHR'], graph: [['start', 'Galeao']],
+    vector: [['GIG', 0]], hll: [[2]], sketch: [{ estimate: 5 }], filter: [{ exists: true }],
+    kv: 'booked', config: [['region', 'West', 2]], vault: [['ticket', 1, 'sealed']],
+    mixed: [['node', 'origin', null], ['vector', null, 'destination']],
+    timeseries: [['GIG-LHR', 218.5, 1704067200000000123n]], queue: 1,
+    metrics: [['requests_total', 7.5, 1704067200000000000n]],
+  })
+  const stdio = await readFile(resolve(root, 'crates/reddb-server/src/rpc_stdio.rs'), 'utf8')
+  const catalog = stdio.match(/const STDIO_METHOD_CATALOG:[\s\S]*?= &\[([\s\S]*?)\];/)[1]
+  const methods = [...catalog.matchAll(/(?:stdio|cache)_method\(\s*"([^"]+)"/g)].map(match => match[1])
+  assert.deepEqual(expected.methods.filter(method => !method.startsWith('auth.')), methods.filter(method => method !== 'close').sort())
+  assert.equal(expected.get, 5)
+  assert.deepEqual(expected.cursor, [4, 2, false])
+  assert.equal(expected.closedCursor, 'CURSOR_NOT_FOUND')
+  assert.equal(expected.metricsWrite, 'QUERY_ERROR')
+  assert.equal(expected.sealedVault, 'QUERY_ERROR')
+  assert.equal(expected.reveal, 'QUERY_ERROR')
+  assert.equal(expected.prepared, 42)
+  assert.deepEqual(expected.cache, ['present', [0, 255], null, null, 'absent'])
+  await cp(resolve(temporary, 'node_modules/@reddb-io/browser/src'), resolve(distribution, 'parity-sdk'), { recursive: true })
+  await copyFile(resolve(packageRoot, 'test/embedded-parity.mjs'), resolve(distribution, 'parity-scenario.js'))
+  await writeFile(resolve(distribution, 'parity.html'), '<!doctype html><title>Embedded parity</title>')
+  for (const [name, engine] of Object.entries({ chromium, firefox })) await t.test(name, async () => {
+    const browser = await engine.launch()
+    try {
+      const page = await browser.newPage()
+      await page.goto(origin + '/parity.html')
+      const result = await page.evaluate(async () => {
+        const { connect, openEmbedded } = await import('/parity-sdk/index.js')
+        const { exerciseEmbedded } = await import('/parity-scenario.js')
+        const backup = new Uint8Array(await (await fetch('/parity.rdb')).arrayBuffer())
+        const restored = await openEmbedded({ name: 'parity', backup })
+        await restored.close()
+        return exerciseEmbedded(() => connect('file:///parity.rdb'))
+      })
+      assert.deepEqual(result, expected)
+    } finally { await browser.close() }
+  })
+})
