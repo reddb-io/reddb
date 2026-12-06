@@ -30,7 +30,9 @@ RUN cargo fetch --locked
 # Copy full source and build for real
 COPY src/ src/
 
-RUN cargo build --release --locked --bin red ${REDDB_CARGO_FEATURES:+--features ${REDDB_CARGO_FEATURES}} \
+# Bookworm's loader supports packed ELF relative relocations on x86-64.
+RUN CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
+    cargo build --release --locked --bin red ${REDDB_CARGO_FEATURES:+--features ${REDDB_CARGO_FEATURES}} \
     && strip /app/target/release/red \
     && mkdir -p /image/data/red /image/etc/reddb \
     && touch /image/data/red/.keep /image/etc/reddb/.keep
