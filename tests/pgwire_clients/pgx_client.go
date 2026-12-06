@@ -22,6 +22,9 @@ func main() {
 		panic(err)
 	}
 	defer conn.Close(ctx)
+	if err := conn.Ping(ctx); err != nil {
+		panic(err)
+	}
 
 	if _, err := conn.Exec(ctx, "CREATE TABLE pgx_items (id INT, name TEXT)"); err != nil {
 		panic(err)

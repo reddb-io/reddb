@@ -13,6 +13,9 @@ public final class JdbcClient {
                 + "&ApplicationName=pgwire360-jdbc";
         try (Connection conn = DriverManager.getConnection(url, "reddb", "")) {
             conn.setAutoCommit(true);
+            if (!conn.isValid(5)) {
+                throw new AssertionError("connection validation failed");
+            }
             try (Statement st = conn.createStatement()) {
                 st.execute("CREATE TABLE jdbc_items (id INT, name TEXT)");
             }
