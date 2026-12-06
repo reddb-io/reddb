@@ -2593,7 +2593,7 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let mut effective_filter = effective_update_filter(query);
         if let Some(filter) = &mut effective_filter {
-            super::query_exec::bind_uuid_filter(&self.db(), &query.table, &query.table, filter);
+            super::query_exec::bind_typed_filter(&self.db(), &query.table, &query.table, filter);
         }
         let mut compiled_plan = self.compile_update_plan(query)?;
         compiled_plan.post_image_policy = post_image_policy;
@@ -3551,7 +3551,7 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let mut effective_filter = effective_delete_filter(query);
         if let Some(filter) = &mut effective_filter {
-            super::query_exec::bind_uuid_filter(&self.db(), &query.table, &query.table, filter);
+            super::query_exec::bind_typed_filter(&self.db(), &query.table, &query.table, filter);
         }
 
         // Find the rows that match the WHERE clause. The "find target

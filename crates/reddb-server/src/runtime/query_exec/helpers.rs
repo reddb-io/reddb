@@ -114,54 +114,66 @@ pub(crate) fn extract_bloom_key_for_pk(filter: &reddb_rql::ast::Filter) -> Optio
     }
 }
 
-/// Bind UUID literals before choosing between the sorted, hash and scan paths.
-/// Only a declared UUID column supplies this coercion; UUID-shaped TEXT stays TEXT.
-pub(crate) fn bind_uuid_filter(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
+/// Bind literals to the declared column type before selecting an index. Integer
+/// and BigInt compare numerically but need not have the same physical hash key.
+pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
     use reddb_types::DataType;
     let contract = std::cell::OnceCell::new();
-    let is_uuid = |field: &FieldRef| {
+    let column_type = |field: &FieldRef| {
         let FieldRef::TableColumn {
             table: qualifier,
             column,
         } = field
         else {
-            return false;
+            return None;
         };
         if !qualifier.is_empty() && qualifier != table && qualifier != alias {
-            return false;
+            return None;
         }
         contract
             .get_or_init(|| db.collection_contract_arc(table))
             .as_ref()
-            .is_some_and(|contract| {
-                contract.declared_columns.iter().any(|c| {
-                    c.name == *column
-                        && reddb_types::knowledge::resolve_type_name(&c.data_type)
-                            == Some(DataType::Uuid)
-                })
+            .and_then(|contract| contract.declared_columns.iter().find(|c| c.name == *column))
+            .and_then(|c| {
+                DataType::from_sql_name(&c.data_type)
+                    .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
             })
     };
-    fn bind(value: &mut Value) {
-        if let Value::Text(text) = value {
-            if let Ok(uuid) = reddb_types::coerce::coerce(text, DataType::Uuid, None) {
-                *value = uuid;
+    fn bind(value: &mut Value, ty: Option<DataType>) {
+        match (ty, &*value) {
+            (Some(DataType::Uuid), Value::Text(text)) => {
+                if let Ok(uuid) = reddb_types::coerce::coerce(text, DataType::Uuid, None) {
+                    *value = uuid;
+                }
             }
+            (Some(DataType::BigInt), Value::Integer(n)) => *value = Value::BigInt(*n),
+            (Some(DataType::BigInt), Value::UnsignedInteger(n)) => {
+                if let Ok(n) = i64::try_from(*n) {
+                    *value = Value::BigInt(n);
+                }
+            }
+            _ => {}
         }
     }
-    fn visit(filter: &mut Filter, is_uuid: &impl Fn(&FieldRef) -> bool) {
+    fn visit(filter: &mut Filter, column_type: &impl Fn(&FieldRef) -> Option<DataType>) {
         match filter {
             Filter::Compare { field, value, .. }
-                if matches!(value, Value::Text(_)) && is_uuid(field) =>
+                if matches!(
+                    value,
+                    Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_)
+                ) =>
             {
-                bind(value)
+                bind(value, column_type(field));
             }
-            Filter::Between { field, low, high } if is_uuid(field) => {
-                bind(low);
-                bind(high);
+            Filter::Between { field, low, high } => {
+                let ty = column_type(field);
+                bind(low, ty);
+                bind(high, ty);
             }
-            Filter::In { field, values } if is_uuid(field) => {
+            Filter::In { field, values } => {
+                let ty = column_type(field);
                 for value in values {
-                    bind(value);
+                    bind(value, ty);
                 }
             }
             Filter::CompareExpr {
@@ -173,7 +185,7 @@ pub(crate) fn bind_uuid_filter(db: &RedDB, table: &str, alias: &str, filter: &mu
                         target: DataType::Uuid,
                         ..
                     },
-            } if is_uuid(field) => {
+            } if column_type(field) == Some(DataType::Uuid) => {
                 if let Expr::Literal {
                     value: Value::Text(text),
                     ..
@@ -189,19 +201,19 @@ pub(crate) fn bind_uuid_filter(db: &RedDB, table: &str, alias: &str, filter: &mu
                 }
             }
             Filter::And(left, right) | Filter::Or(left, right) => {
-                visit(left, is_uuid);
-                visit(right, is_uuid);
+                visit(left, column_type);
+                visit(right, column_type);
             }
-            Filter::Not(inner) => visit(inner, is_uuid),
+            Filter::Not(inner) => visit(inner, column_type),
             _ => {}
         }
     }
-    visit(filter, &is_uuid);
+    visit(filter, &column_type);
 }
 
 pub(crate) fn bound_table_filter(db: &RedDB, query: &TableQuery) -> Option<Filter> {
     let mut filter = effective_table_filter(query)?;
-    bind_uuid_filter(
+    bind_typed_filter(
         db,
         &query.table,
         query.alias.as_deref().unwrap_or(&query.table),
