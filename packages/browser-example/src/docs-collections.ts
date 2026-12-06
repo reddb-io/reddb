@@ -9,40 +9,32 @@ export type ExplorerCollection = { name: string; view: CollectionView; sql: stri
 
 const identifier = (name: string) => '"' + name.replaceAll('"', '""') + '"'
 
-// The browser catalog reports SQL contracts. A view describes how to inspect the stored rows.
 export function explorerCollections(rows: unknown[][]): ExplorerCollection[] {
-  const schemas = new Map<string, Map<string, string>>()
-  for (const [name, column, type] of rows) {
-    if (typeof name !== 'string' || typeof column !== 'string' || typeof type !== 'string') continue
-    const schema = schemas.get(name) ?? new Map<string, string>()
-    schema.set(column, type.toLowerCase())
-    schemas.set(name, schema)
-  }
-  return [...schemas].map(([name, fields]) => {
+  const collections: ExplorerCollection[] = []
+  for (const [name, model] of rows) {
+    if (typeof name !== 'string' || typeof model !== 'string') continue
     const from = ' FROM ' + identifier(name)
-    const preview = from + ' LIMIT 100'
-    const visible = fields.has('') ? '*' : [...fields.keys()].map(identifier).join(', ')
-    if (fields.get('origin') === 'text' && fields.get('destination') === 'text') {
-      return { name, view: 'graph', sql: 'SELECT ' + visible + preview }
+    let view: CollectionView = 'table'
+    let sql = 'SELECT *' + from + ' LIMIT 100'
+    if (model === 'graph') {
+      view = 'graph'
+      sql = name === 'flight_network'
+        ? "SELECT origin, destination, minutes, fare_cents FROM flight_network WHERE label='flight' ORDER BY route_id LIMIT 100"
+        : 'SELECT CAST(from_rid AS TEXT) AS origin, CAST(to_rid AS TEXT) AS destination' + from + ' WHERE from_rid IS NOT NULL LIMIT 100'
+    } else if (model === 'document') {
+      view = 'documents'
+      sql = (name === 'airport_guides' ? 'SELECT airport_code, guide' : 'SELECT rid, body') + from + ' LIMIT 100'
+    } else if (model === 'kv') {
+      view = 'kv'
+      sql = 'SELECT key, value' + from + ' ORDER BY key LIMIT 100'
+    } else if (model === 'time_series' && name === 'fare_ticks') {
+      view = 'fareHistory'
+      sql = fareHistorySql
+    } else if (model === 'table' && name === 'flight_airport_points') {
+      view = 'coordinates'
+      sql = 'SELECT code, position' + from + ' ORDER BY code LIMIT 100'
     }
-    if (fields.size === 2 && fields.has('key') && fields.has('value')) {
-      return { name, view: 'kv', sql: 'SELECT "key", "value"' + preview }
-    }
-    if (name === 'flight_countries' && fields.has('code') && fields.has('name')) {
-      return { name, view: 'kv', sql: 'SELECT code, name' + from + ' ORDER BY code LIMIT 100' }
-    }
-    const json = [...fields.keys()].filter(column => fields.get(column) === 'json')
-    if (fields.size <= 2 && json.length === 1) {
-      const key = [...fields.keys()].find(column => column !== json[0])
-      const columns = key ? [key, json[0]] : json
-      return { name, view: 'documents', sql: 'SELECT ' + columns.map(identifier).join(', ') + preview }
-    }
-    if (name === 'fare_ticks' && fields.get('') === 'time_series') {
-      return { name, view: 'fareHistory', sql: fareHistorySql }
-    }
-    if (name === 'flight_airport_points' && fields.get('position') === 'geopoint' && fields.has('code')) {
-      return { name, view: 'coordinates', sql: 'SELECT code, position' + from + ' ORDER BY code LIMIT 100' }
-    }
-    return { name, view: 'table', sql: 'SELECT ' + visible + preview }
-  })
+    collections.push({ name, view, sql })
+  }
+  return collections
 }

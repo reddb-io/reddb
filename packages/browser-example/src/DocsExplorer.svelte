@@ -136,7 +136,6 @@
       {#if result}<Button variant="secondary" disabled={busy} onclick={viewQuery}>View query in console</Button>{/if}
       <Button variant="ghost" disabled={busy} onclick={edit}>Edit SQL</Button>
     </div>
-    {#if collections}<p>The browser stores these collections in SQL tables. Choose one by view.</p>{/if}
     {#if flight && cityCount}
       <label class="city-search">Find a city or airport
         <Input size="sm" type="search" bind:value={cityFilter} placeholder="City, country or airport code" />

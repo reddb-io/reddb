@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import { chromium, firefox } from 'playwright'
 import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
+import { migrateFlightModels } from '../src/flight-models.ts'
 import { populateFlights } from '../src/flight-directory.ts'
 import { families } from '../../docs-site/catalog.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
@@ -203,7 +204,7 @@ test('Lisbon examples read the local table row, editable JSON guide and graph ed
 
     await page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
-      await engine.query(`UPDATE flight_airport_guides SET guide = JSON_PARSE('{"airport_code":"LIS","arrival":{"meeting_point":"Gate 7"}}') WHERE airport_code = 'LIS'`)
+      await engine.query(`UPDATE airport_guides SET guide = JSON_PARSE('{"airport_code":"LIS","arrival":{"meeting_point":"Gate 7"}}') WHERE airport_code = 'LIS'`)
     }, url)
     await page.reload()
     await run('meeting')
@@ -273,7 +274,7 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await drawer.getByRole('button', { name: 'View query in console' }).click()
     const panel = page.locator('[data-developer-panel]')
     assert.match(await panel.innerText(), /Lisbon → Rome · Lowest fare/)
-    await panel.getByText(/SELECT origin, destination, minutes, fare_cents\s+FROM flight_routes/, { exact: false }).first().waitFor()
+    await panel.getByText(/SELECT origin, destination, minutes, fare_cents\s+FROM flight_network/, { exact: false }).first().waitFor()
     await panel.getByRole('tab', { name: 'Timing', exact: true }).click()
     const phases = panel.getByRole('table', { name: 'Measured phases' })
     for (const label of ['Load airport catalog', 'Wasm query', 'Dijkstra · lowest fare']) {
@@ -323,7 +324,7 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await finished(page)
     await page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
-      await engine.query("DELETE FROM flight_routes WHERE destination = 'OSL'")
+      await engine.query("DELETE FROM flight_network WHERE destination = 'OSL'")
     }, url)
     await criterion.selectOption('flight-fare')
     await drawer.getByText(/No flight route from Ushuaia · AR-V to Oslo/).waitFor()
@@ -332,7 +333,7 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     // A saved fare edit must drive planning after reload, without reinstalling the sample.
     await page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
-      await engine.query('UPDATE flight_routes SET fare_cents = 8000 WHERE id = 1')
+      await engine.query('UPDATE flight_network EDGES SET weight = 8000, fare_cents = 8000 WHERE route_id = 1')
     }, url)
     await page.reload()
     await run.click()
@@ -490,6 +491,32 @@ test('clicking a quote or airport in the article reads its current native value 
   } finally { await page.close() }
 })
 
+test('a legacy file resumes an interrupted native model migration and preserves local deletions', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_airports (code) VALUES ('LIS'),('FCO')")
+    await db.query('CREATE TABLE flight_routes (id INTEGER PRIMARY KEY, origin TEXT, destination TEXT, minutes INTEGER, fare_cents INTEGER)')
+    await db.query("INSERT INTO flight_routes (id, origin, destination, minutes, fare_cents) VALUES (1,'LIS','FCO',180,8080)")
+    await db.query('CREATE TABLE flight_airport_guides (airport_code TEXT PRIMARY KEY, guide JSON)')
+    await db.query('CREATE TABLE flight_countries (code TEXT PRIMARY KEY, name TEXT)')
+    await db.query("INSERT INTO flight_countries (code,name) VALUES ('PT','Edited country')")
+  }, async db => {
+    await assert.rejects(migrateFlightModels({ query(sql, params) {
+      if (sql.startsWith('INSERT INTO country_names')) throw new Error('interrupted')
+      return db.query(sql, params)
+    } }), /interrupted/)
+    await migrateFlightModels(db)
+    assert.deepEqual((await db.query("SELECT fare_cents FROM flight_network WHERE label='flight'")).rows, [[8080]])
+    assert.deepEqual((await db.query('SELECT key,value FROM country_names')).rows, [['PT', 'Edited country']])
+    assert.equal((await db.query('SELECT airport_code FROM airport_guides')).rows.length, 0)
+    await db.query("DELETE FROM flight_network WHERE route_id=1")
+    await migrateFlightModels(db)
+    assert.equal((await db.query("SELECT route_id FROM flight_network WHERE label='flight'")).rows.length, 0)
+    assert.deepEqual((await db.query('SELECT id FROM flight_routes')).rows, [[1]])
+  })
+})
+
 test('collection picker opens graph, document, key–value, table, map and time series views from local data', async () => {
   const page = await browser.newPage()
   try {
@@ -501,20 +528,20 @@ test('collection picker opens graph, document, key–value, table, map and time 
     const group = name => picker.locator('option').evaluateAll((options, name) =>
       options.find(option => option.value === name)?.parentElement.label, name)
     for (const [name, view] of [
-      ['flight_routes', 'Graph'], ['flight_airport_guides', 'Documents'], ['flight_countries', 'Key–value'],
+      ['flight_network', 'Graph'], ['airport_guides', 'Documents'], ['country_names', 'Key–value'], ['flight_routes', 'Table'],
       ['stations', 'Table'], ['flight_airport_points', 'Map'], ['fare_ticks', 'Time series'],
     ]) assert.equal(await group(name), view + ' view', name)
 
-    await picker.selectOption('flight_routes')
+    await picker.selectOption('flight_network')
     await page.locator('[data-graph-explorer]').waitFor()
     await page.getByRole('button', { name: 'Table view' }).click()
     assert.ok((await cells(page)).length > 0)
-    await picker.selectOption('flight_airport_guides')
+    await picker.selectOption('airport_guides')
     await page.getByLabel('Document', { exact: true }).selectOption({ label: 'GIG' })
     const fields = page.getByRole('tree', { name: 'Document fields' })
     await fields.getByRole('treeitem', { name: 'arrival', exact: true }).press('ArrowRight')
     await fields.getByText('meeting_point: "Mosaic wall"', { exact: true }).waitFor()
-    await picker.selectOption('flight_countries')
+    await picker.selectOption('country_names')
     const brazil = page.locator('[data-description-item]').filter({ has: page.getByText('BR', { exact: true }) })
     assert.equal(await brazil.locator('dd').innerText(), 'Brazil')
 
@@ -526,12 +553,14 @@ test('collection picker opens graph, document, key–value, table, map and time 
     await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
       await e.query('CREATE TABLE my_pairs ("key" TEXT PRIMARY KEY, "value" TEXT)')
+      await e.query('CREATE KV my_kv')
       await e.query('CREATE TABLE my_notes (id INTEGER PRIMARY KEY, note TEXT)')
     }, url)
     await page.getByRole('button', { name: 'Refresh collections' }).click()
     await picker.locator('option[value=my_pairs]').waitFor({ state: 'attached' })
     assert.equal(await group('my_notes'), 'Table view')
-    await picker.selectOption('my_pairs')
+    assert.equal(await group('my_pairs'), 'Table view')
+    await picker.selectOption('my_kv')
     await page.getByRole('region', { name: 'Key–value visualization' }).getByText('This collection is empty.').waitFor()
     await picker.selectOption('stations')
     await page.locator('[data-table-explorer]').waitFor()
