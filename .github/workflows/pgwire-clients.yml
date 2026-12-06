@@ -57,16 +57,16 @@ jobs:
           path: ${{ runner.temp }}/pgwire-server.tgz
           retention-days: 1
 
-      - name: Run real-client PG-Wire conformance
-        env:
-          LOG_FILE: ${{ runner.temp }}/reddb-pgwire360.log
-        run: bash tests/pgwire_clients/run.sh
-
       - name: Check the native server and timestamp recovery
         if: inputs.export_server
         run: |
           cargo check --locked
           cargo test --locked --test grouped_general_multimodel e2e_reserved_system_fields
+
+      - name: Run real-client PG-Wire conformance
+        env:
+          LOG_FILE: ${{ runner.temp }}/reddb-pgwire360.log
+        run: bash tests/pgwire_clients/run.sh
 
       - name: Upload PG-Wire proxy log
         if: always()
