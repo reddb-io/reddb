@@ -723,26 +723,28 @@ fn malformed_collection_name_fails_open_instead_of_truncating_the_catalog() {
     )
     .expect("pager");
     let mut page = pager.read_manifest_page().expect("catalog page");
-    let mut payload = Vec::new();
-    reddb_file::encode_native_paged_metadata_header(
-        &mut payload,
-        reddb_file::NativePagedMetadataHeader {
-            format_version: reddb_file::STORE_VERSION_CURRENT,
-            collection_count: 1,
-        },
-    );
-    reddb_file::encode_native_paged_collection_root(&mut payload, "rows", 2);
-    payload[reddb_file::METADATA_HEADER_BYTES + 4] = 0xff;
-    page.content_mut().fill(0);
-    page.content_mut()[..payload.len()].copy_from_slice(&payload);
-    pager.write_page(1, page).expect("write diagnostic damage");
+    let name = reddb_file::METADATA_HEADER_BYTES + 4;
+    assert_eq!(&page.content()[name..name + 4], b"rows");
+    page.content_mut()[name] = 0xff;
+    page.update_checksum();
+    let reference = reddb_file::page_proof::PageReference {
+        page_id: page.page_id(),
+        digest: reddb_file::page_proof::page_digest(page.as_bytes()),
+    };
+    pager
+        .write_page(reference.page_id, page)
+        .expect("write diagnostic damage");
     pager.sync().expect("sync catalog page");
+    pager
+        .publish_manifest_reference(reference)
+        .expect("publish the malformed name with a valid digest");
     drop(pager);
 
     let damaged = std::fs::read(&path).expect("damaged fixture");
-    UnifiedStore::open(&path)
+    let error = UnifiedStore::open(&path)
         .err()
         .expect("a malformed collection root must fail instead of opening an empty catalog");
+    assert!(error.to_string().contains("utf-8"), "{error}");
     assert_eq!(std::fs::read(&path).expect("preserved fixture"), damaged);
 }
 
