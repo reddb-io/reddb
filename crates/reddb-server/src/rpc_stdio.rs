@@ -3122,7 +3122,11 @@ mod tests {
                 r#"{{"jsonrpc":"2.0","id":2,"method":"execute_prepared","params":{{"prepared_id":{id},"binds":[41]}}}}"#
             ));
             let exec = crate::json::from_str::<crate::json::Value>(&exec).unwrap();
-            assert_eq!(exec["result"]["rows"][0]["n"].as_f64(), Some(42.0));
+            let row = exec["result"]["rows"]
+                .as_array()
+                .and_then(|rows| rows.first())
+                .expect("prepared SELECT returned a row");
+            assert_eq!(row["n"].as_f64(), Some(42.0));
         });
     }
 }
