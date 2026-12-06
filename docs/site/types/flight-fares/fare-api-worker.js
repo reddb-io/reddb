@@ -1,10 +1,24 @@
 // Only requests from a page in this lab can read that page's selected RedDB file.
 const endpoint = new URL('api/latest-fare', self.registration.scope).href
-self.addEventListener('install', event => event.waitUntil(self.skipWaiting()))
-self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))
+const prefix = 'reddb-fare-lab:' + self.registration.scope + ':'
+const cacheName = prefix + '__FARE_REVISION__'
+const shell = new URL('index.html', self.registration.scope).href
+const assets = new Set(__FARE_ASSETS__.map(path => new URL(path, self.registration.scope).href))
+self.addEventListener('install', event => event.waitUntil(caches.open(cacheName).then(cache =>
+  cache.addAll([...assets].map(url => new Request(url, { cache: 'reload' })))
+)))
+self.addEventListener('activate', event => event.waitUntil((async () => {
+  for (const key of await caches.keys()) if (key.startsWith(prefix) && key !== cacheName) await caches.delete(key)
+  await self.clients.claim()
+})()))
 self.addEventListener('fetch', event => {
-  if (event.request.url !== endpoint) return
-  event.respondWith(reply(event))
+  const request = event.request
+  if (request.url === endpoint) { event.respondWith(reply(event)); return }
+  if (request.method !== 'GET') return
+  const url = new URL(request.url)
+  url.search = ''
+  const target = request.mode === 'navigate' && url.href === self.registration.scope ? shell : url.href
+  if (assets.has(target)) event.respondWith(caches.open(cacheName).then(async cache => await cache.match(target) || fetch(request)))
 })
 
 async function reply(event) {

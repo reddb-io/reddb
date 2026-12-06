@@ -1,3 +1,5 @@
+import { fareHistorySql } from './fare-series'
+
 export const collectionViews = {
   table: 'Table', graph: 'Graph', documents: 'Documents', kv: 'Key–value',
   fareHistory: 'Time series', coordinates: 'Map',
@@ -19,8 +21,9 @@ export function explorerCollections(rows: unknown[][]): ExplorerCollection[] {
   return [...schemas].map(([name, fields]) => {
     const from = ' FROM ' + identifier(name)
     const preview = from + ' LIMIT 100'
+    const visible = fields.has('') ? '*' : [...fields.keys()].map(identifier).join(', ')
     if (fields.get('origin') === 'text' && fields.get('destination') === 'text') {
-      return { name, view: 'graph', sql: 'SELECT *' + preview }
+      return { name, view: 'graph', sql: 'SELECT ' + visible + preview }
     }
     if (fields.size === 2 && fields.has('key') && fields.has('value')) {
       return { name, view: 'kv', sql: 'SELECT "key", "value"' + preview }
@@ -34,12 +37,12 @@ export function explorerCollections(rows: unknown[][]): ExplorerCollection[] {
       const columns = key ? [key, json[0]] : json
       return { name, view: 'documents', sql: 'SELECT ' + columns.map(identifier).join(', ') + preview }
     }
-    if (name === 'flight_prices' && fields.get('fare') === 'money' && fields.has('route') && fields.has('quoted_at_ms')) {
-      return { name, view: 'fareHistory', sql: 'SELECT quoted_at_ms, fare' + from + " WHERE route = 'GIG-LHR' ORDER BY quoted_at_ms LIMIT 100" }
+    if (name === 'fare_ticks' && fields.get('') === 'time_series') {
+      return { name, view: 'fareHistory', sql: fareHistorySql }
     }
     if (name === 'flight_airport_points' && fields.get('position') === 'geopoint' && fields.has('code')) {
       return { name, view: 'coordinates', sql: 'SELECT code, position' + from + ' ORDER BY code LIMIT 100' }
     }
-    return { name, view: 'table', sql: 'SELECT *' + preview }
+    return { name, view: 'table', sql: 'SELECT ' + visible + preview }
   })
 }

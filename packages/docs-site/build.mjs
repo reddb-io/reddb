@@ -1,5 +1,6 @@
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Marked } from 'marked'
 import { writeSearchIndex } from './search.mjs'
@@ -119,5 +120,24 @@ for (const page of pages) {
 await writeSearchIndex(searchPages, output)
 await cp(resolve(docs, 'site'), output, { recursive: true })
 await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browser'), { recursive: true })
+// Use this build's assets, even if output still contains files from an older build.
+const lab = 'types/flight-fares/'
+const worker = lab + 'fare-api-worker.js'
+const template = await readFile(resolve(output, worker), 'utf8')
+const revision = createHash('sha256').update(template)
+const assets = [lab + 'index.html', lab + 'fare-db-worker.js', 'docs.css', 'workspace.js', 'search.js']
+for (const [source, prefix] of [
+  [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
+  [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],
+  [resolve(output, 'pagefind'), 'pagefind/'],
+]) {
+  for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) assets.push(prefix + relative(source, resolve(entry.parentPath, entry.name)).split(sep).join('/'))
+  }
+}
+assets.sort()
+for (const file of assets) revision.update(file).update(await readFile(resolve(output, file)))
+await writeFile(resolve(output, worker), template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
+  .replace('__FARE_ASSETS__', JSON.stringify(assets.map(file => '../../' + file))))
 await cp(resolve(docs, 'legacy/llms.txt'), resolve(output, 'llms.txt'))
 console.log(`Built ${pages.length} documentation pages in ${output}`)

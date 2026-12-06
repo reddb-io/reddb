@@ -5,10 +5,11 @@ import { createServer } from 'node:http'
 import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
-import { chromium } from 'playwright'
+import { chromium, firefox } from 'playwright'
 import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
 import { populateFlights } from '../src/flight-directory.ts'
 import { families } from '../../docs-site/catalog.mjs'
+import { verifyOfflineFares } from './fare-offline.mjs'
 
 const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
 let browser, server, url = process.env.REDDB_DOCS_TEST_URL
@@ -29,7 +30,7 @@ before(async () => {
     await once(server, 'listening')
     url = 'http://127.0.0.1:' + server.address().port + '/reddb/'
   }
-  browser = await chromium.launch()
+  browser = await (process.env.REDDB_DOCS_TEST_BROWSER === 'firefox' ? firefox : chromium).launch()
 })
 after(async () => {
   await browser?.close()
@@ -43,11 +44,25 @@ async function finished(page) {
   const create = dialog.getByRole('button', { name: 'Create local database' })
   await ready.or(create).first().waitFor()
   if (await create.isVisible()) await create.click()
-  await ready.waitFor()
+  // The first open restores the 50 MiB sample into the browser's private filesystem.
+  await ready.waitFor({ timeout: 120000 })
   assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
   if (await dialog.locator('[data-graph-explorer], .json-document').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()
   await dialog.locator('[data-table-explorer]').waitFor()
 }
+
+test('a saved quote reopens after a full browser restart offline and expires from the native fare cache', { timeout: 300000 }, async () => {
+  await verifyOfflineFares(url, async run => {
+    if (!server) return run()
+    const { port } = server.address()
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    try { await run() }
+    finally {
+      server.listen(port, '127.0.0.1')
+      await once(server, 'listening')
+    }
+  })
+})
 const cells = page => page.locator('[data-table-explorer] tbody tr').evaluateAll(rows =>
   rows.flatMap(row => [...row.querySelectorAll('td')].slice(1).map(td => td.textContent.trim())))
 async function closeExplorer(page) {
@@ -331,7 +346,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
 test('fare history fits prior quotes in Wasm and the local GET caches and refreshes the selected file', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   try {
-    await page.clock.install()
     await page.goto(url + 'types/flight-fares/')
     const chart = page.locator('[data-example=fareHistory] [data-run]')
     const drawer = page.getByRole('dialog', { name: 'Data explorer' })
@@ -354,7 +368,7 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     await closeExplorer(page)
     await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
-      await e.query("UPDATE flight_prices SET fare = 'EUR 900.00' WHERE quoted_at_ms = 1780790400000")
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 90000, 1780876800000000001)")
     }, url)
     const [hit] = await Promise.all([endpointResponse(), send.click()])
     assert.equal(await hit.headerValue('Server-Timing'), null)
@@ -370,7 +384,11 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
       return [response.status, response.headers.get('Allow')]
     })
     assert.deepEqual(check, [405, 'GET'])
-    await page.clock.fastForward(31_000)
+    const cdp = browser.browserType() === chromium ? await page.context().newCDPSession(page) : undefined
+    await cdp?.send('Page.setWebLifecycleState', { state: 'frozen' })
+    await new Promise(resolve => setTimeout(resolve, 30_100))
+    await cdp?.send('Page.setWebLifecycleState', { state: 'active' })
+    await cdp?.detach()
     await send.click()
     await drawer.getByText(/200 · Cache MISS/).waitFor()
     await drawer.getByRole('button', { name: 'View query in console' }).click()
@@ -382,17 +400,50 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     const switched = await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
       await e.restore(new File([await e.backup()], 'fare-copy.rdb'))
-      await e.query("UPDATE flight_prices SET fare = 'EUR 815.00' WHERE quoted_at_ms = 1780790400000")
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 81500, 1780876800000000002)")
       const get = async cache => {
         const res = await fetch('./api/latest-fare', { cache })
         return [res.status, res.headers.get('X-Fare-Cache'), await res.json()]
       }
       const fresh = await get('no-store')
-      await e.query("DELETE FROM flight_prices WHERE route = 'GIG-LHR'")
+      await e.query("DROP TIMESERIES fare_ticks")
+      await e.query("CREATE TIMESERIES fare_ticks")
       return [fresh, await get('reload')]
     }, url)
-    assert.deepEqual(switched[0], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ms: 1780790400000, fare_cents: 81500 }])
+    assert.deepEqual(switched[0], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ns: '1780876800000000002', quoted_at_ms: 1780876800000, fare_cents: 81500 }])
     assert.deepEqual(switched[1], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
+  } finally { await page.close() }
+})
+
+test('restoring fare-only files preserves edits and deletions from both older schemas exactly once', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'types/flight-fares/')
+    for (const money of [false, true]) {
+      const image = await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+        await db.query('CREATE TABLE flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare_cents INTEGER)')
+        await db.query("INSERT INTO flight_fare_quotes VALUES (1780790400123, 'GIG-LHR', 1000), (1780790400124, 'GIG-LHR', 500)")
+        if (money) {
+          await db.query('CREATE TABLE flight_prices (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare MONEY)')
+          await db.query("INSERT INTO flight_prices VALUES (1780790400123, 'GIG-LHR', 'EUR 81.25')")
+        } else {
+          await db.query('UPDATE flight_fare_quotes SET fare_cents = 8125 WHERE quoted_at_ms = 1780790400123')
+          await db.query('DELETE FROM flight_fare_quotes WHERE quoted_at_ms = 1780790400124')
+        }
+      })
+      const expected = [['GIG-LHR', { $uint: '1780790400123000000' }, 8125, { currency: 'EUR' }]]
+      await page.evaluate(async ({ bytes, root }) => {
+        const engine = await import(new URL('browser/docs-engine.js', root))
+        await engine.restore(new File([Uint8Array.from(bytes)], 'edited.rdb'))
+      }, { bytes: Array.from(image), root: url })
+      for (let attempt = 0; attempt < 2; attempt++) {
+        assert.deepEqual(await page.evaluate(async root => {
+          const engine = await import(new URL('browser/docs-engine.js', root))
+          return (await engine.query('SELECT metric, timestamp, value, tags FROM fare_ticks')).rows
+        }, url), expected)
+        if (!attempt) await page.reload()
+      }
+    }
   } finally { await page.close() }
 })
 
@@ -404,20 +455,20 @@ test('clicking a quote or airport in the article reads its current native value 
     await page.getByRole('button', { name: 'Create local database' }).click()
     const quotes = page.locator('[data-native-values=fareHistory]')
     const price = quotes.getByRole('button', { name: /06-01.*1,080.00/ })
-    await price.waitFor()
+    await price.waitFor({ timeout: 120000 })
     await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
-      await e.query("UPDATE flight_prices SET fare = 'EUR 1080.25' WHERE quoted_at_ms = 1780272000000")
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 108025, 1780272000000000000)")
     }, url)
     await price.click()
-    const money = page.getByRole('region', { name: 'Native MONEY value' }).locator('code')
-    assert.deepEqual(JSON.parse(await money.innerText()), { asset_code: 'EUR', minor_units: 108025, scale: 2 })
+    const money = page.getByRole('region', { name: 'Native TIMESERIES value' }).locator('code')
+    assert.deepEqual(JSON.parse(await money.innerText()), { metric: 'GIG-LHR', timestamp: { $uint: '1780272000000000000' }, value: 108025, tags: null })
     await closeExplorer(page)
     const slider = quotes.getByRole('slider')
     await slider.focus()
     await slider.press('Home')
     await slider.press('Enter')
-    assert.equal(JSON.parse(await money.innerText()).minor_units, 108025)
+    assert.equal(JSON.parse(await money.innerText()).value, 108025)
     await closeExplorer(page)
     await page.getByRole('button', { name: 'Load airport map' }).click()
     const map = page.locator('[data-native-values=coordinates]')
@@ -451,7 +502,7 @@ test('collection picker opens graph, document, key–value, table, map and time 
       options.find(option => option.value === name)?.parentElement.label, name)
     for (const [name, view] of [
       ['flight_routes', 'Graph'], ['flight_airport_guides', 'Documents'], ['flight_countries', 'Key–value'],
-      ['stations', 'Table'], ['flight_airport_points', 'Map'], ['flight_prices', 'Time series'],
+      ['stations', 'Table'], ['flight_airport_points', 'Map'], ['fare_ticks', 'Time series'],
     ]) assert.equal(await group(name), view + ' view', name)
 
     await picker.selectOption('flight_routes')
@@ -469,7 +520,7 @@ test('collection picker opens graph, document, key–value, table, map and time 
 
     await picker.selectOption('flight_airport_points')
     await page.getByRole('region', { name: 'Airport map' }).locator('[data-mark-id]').first().waitFor()
-    await picker.selectOption('flight_prices')
+    await picker.selectOption('fare_ticks')
     await page.getByRole('region', { name: 'Fare history chart' }).getByRole('slider').waitFor()
 
     await page.evaluate(async root => {
