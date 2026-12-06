@@ -88,6 +88,11 @@ impl IntegerCounts {
             for key in bucket.keys.drain(..) {
                 *bucket.counts.entry(key).or_default() += 1;
             }
+            // A hot partition can change between batches. Keep reusable space
+            // for ordinary variation, and release unusually large buffers.
+            if bucket.keys.capacity() > 2 * (BATCH_ROWS >> PARTITION_BITS) {
+                bucket.keys = Vec::new();
+            }
             self.partition_groups += bucket.counts.len() - before;
         }
         self.pending = 0;
@@ -107,4 +112,27 @@ impl IntegerCounts {
 
 fn partition(key: i64) -> usize {
     ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - PARTITION_BITS)) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skewed_batches_release_their_buffers_and_keep_exact_counts() {
+        let mut counts = IntegerCounts::new();
+        for key in 0..=STREAMING_GROUPS as i64 {
+            counts.push(key, 0, usize::MAX).unwrap();
+        }
+        for key in [0, 1] {
+            for _ in 0..BATCH_ROWS {
+                counts.push(key, 0, usize::MAX).unwrap();
+            }
+            assert_eq!(counts.pending, 0);
+            assert_eq!(counts.buckets[partition(key)].keys.capacity(), 0);
+        }
+        counts.for_each(|key, count| {
+            assert_eq!(count, if key < 2 { BATCH_ROWS as u64 + 1 } else { 1 });
+        });
+    }
 }
