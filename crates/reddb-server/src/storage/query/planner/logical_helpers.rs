@@ -580,6 +580,28 @@ pub(crate) fn join_strategy_reason(query: &JoinQuery) -> &'static str {
     }
 }
 
+pub(super) fn canonical_join_fields(query: &JoinQuery) -> (&FieldRef, &FieldRef) {
+    let left = &query.on.left_field;
+    let right = &query.on.right_field;
+    if let (
+        QueryExpr::Table(source),
+        FieldRef::TableColumn { table: first, .. },
+        FieldRef::TableColumn { table: second, .. },
+    ) = (query.right.as_ref(), left, right)
+    {
+        let right_name = source.alias.as_deref().unwrap_or(&source.table);
+        // Equality is symmetric. The plan's keys must follow its input order, even
+        // when an earlier join produces the entire left input.
+        if first == right_name
+            && second != right_name
+            && join_expr_exposes_field_table(query.left.as_ref(), second)
+        {
+            return (right, left);
+        }
+    }
+    (left, right)
+}
+
 pub(crate) fn field_ref_canonical_string(field: &FieldRef) -> String {
     match field {
         FieldRef::TableColumn { table, column } => format!("table:{table}.{column}"),

@@ -47,6 +47,8 @@ pub const STORE_VERSION_V14: u32 = 14;
 pub const STORE_VERSION_CURRENT: u32 = STORE_VERSION_V14;
 /// A resident checkpoint with compact values. Its logical entity schema is V14.
 pub const COMPACT_SNAPSHOT_VERSION: u32 = 15;
+/// Same record framing as the compact snapshot, with mandatory referential integrity.
+pub const FOREIGN_KEY_SNAPSHOT_VERSION: u32 = 16;
 
 pub const METADATA_MAGIC: &[u8; 4] = b"RDM2";
 pub const METADATA_HEADER_BYTES: usize = 12;
@@ -700,7 +702,12 @@ pub fn decode_native_store_header(bytes: &[u8]) -> RdbFileResult<u32> {
         ));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if !is_supported_store_version(version) && version != COMPACT_SNAPSHOT_VERSION {
+    if !is_supported_store_version(version)
+        && !matches!(
+            version,
+            COMPACT_SNAPSHOT_VERSION | FOREIGN_KEY_SNAPSHOT_VERSION
+        )
+    {
         return Err(RdbFileError::InvalidOperation(format!(
             "Unsupported version: {version}"
         )));

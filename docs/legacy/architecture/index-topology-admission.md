@@ -16,9 +16,16 @@ and publish an incomplete index.
 The guard is shared for ordinary inserts, including whole batches. Runtime
 `CREATE INDEX`, `DROP INDEX`, table and typed-collection index teardown, tenant
 index creation/removal, rebuild and registry rehydration take it exclusively.
-Builders acquire exclusivity before collecting existing rows and retain it
+Ordinary builders acquire exclusivity before collecting existing rows and retain it
 through physical build and metadata publication. The low-level `IndexStore`
 build/register/drop primitives rely on that caller-owned scope.
+
+`CREATE INDEX CONCURRENTLY` uses a private B-tree on declared SQL columns.
+The builder releases topology while it reads row keys and constructs postings.
+At publication it holds topology exclusively to reconcile changed physical IDs
+from the segment journals and the immutable base removal set. A source change
+or an exhausted journal aborts the build before the descriptor is appended.
+Reopening restores the published descriptor through the ordinary registry path.
 
 The first row carrying `id` may need an automatic index. That path releases its
 shared guard, acquires exclusivity, and estimates again against the current

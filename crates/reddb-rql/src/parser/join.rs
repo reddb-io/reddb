@@ -174,8 +174,16 @@ impl<'a> Parser<'a> {
         // Parse ON condition
         self.expect(Token::On)?;
         let on = self.parse_graph_join_condition()?;
-        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
-            self.parse_join_post_clauses()?;
+        let (
+            filter,
+            group_by,
+            having,
+            order_by,
+            (limit, limit_param),
+            (offset, offset_param),
+            return_items,
+            return_,
+        ) = self.parse_join_post_clauses()?;
         let graph_query = GraphQuery {
             alias,
             pattern,
@@ -195,6 +203,8 @@ impl<'a> Parser<'a> {
             order_by,
             limit,
             offset,
+            limit_param,
+            offset_param,
             return_items,
             return_,
         }))
@@ -256,6 +266,8 @@ impl<'a> Parser<'a> {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             return_items: Vec::new(),
             return_: Vec::new(),
         });
@@ -264,8 +276,16 @@ impl<'a> Parser<'a> {
             return self.parse_join_query(expr);
         }
 
-        let (filter, group_by, having, order_by, limit, offset, _, return_) =
-            self.parse_join_post_clauses()?;
+        let (
+            filter,
+            group_by,
+            having,
+            order_by,
+            (limit, limit_param),
+            (offset, offset_param),
+            _,
+            return_,
+        ) = self.parse_join_post_clauses()?;
         let return_ = normalize_table_join_return_projections(return_);
         let return_items = return_
             .iter()
@@ -278,6 +298,8 @@ impl<'a> Parser<'a> {
             join.order_by = order_by;
             join.limit = limit;
             join.offset = offset;
+            join.limit_param = limit_param;
+            join.offset_param = offset_param;
             join.return_items = return_items;
             join.return_ = return_;
         }
@@ -296,8 +318,16 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
-            self.parse_join_post_clauses()?;
+        let (
+            filter,
+            group_by,
+            having,
+            order_by,
+            (limit, limit_param),
+            (offset, offset_param),
+            return_items,
+            return_,
+        ) = self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
             left: Box::new(left),
@@ -310,6 +340,8 @@ impl<'a> Parser<'a> {
             order_by,
             limit,
             offset,
+            limit_param,
+            offset_param,
             return_items,
             return_,
         }))
@@ -327,8 +359,16 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
-            self.parse_join_post_clauses()?;
+        let (
+            filter,
+            group_by,
+            having,
+            order_by,
+            (limit, limit_param),
+            (offset, offset_param),
+            return_items,
+            return_,
+        ) = self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
             left: Box::new(left),
@@ -341,6 +381,8 @@ impl<'a> Parser<'a> {
             order_by,
             limit,
             offset,
+            limit_param,
+            offset_param,
             return_items,
             return_,
         }))
@@ -358,8 +400,16 @@ impl<'a> Parser<'a> {
         right.alias = self.parse_join_rhs_alias()?;
         self.expect(Token::On)?;
         let on = self.parse_table_join_condition()?;
-        let (filter, group_by, having, order_by, limit, offset, return_items, return_) =
-            self.parse_join_post_clauses()?;
+        let (
+            filter,
+            group_by,
+            having,
+            order_by,
+            (limit, limit_param),
+            (offset, offset_param),
+            return_items,
+            return_,
+        ) = self.parse_join_post_clauses()?;
 
         Ok(QueryExpr::Join(JoinQuery {
             left: Box::new(left),
@@ -372,6 +422,8 @@ impl<'a> Parser<'a> {
             order_by,
             limit,
             offset,
+            limit_param,
+            offset_param,
             return_items,
             return_,
         }))
@@ -385,8 +437,8 @@ impl<'a> Parser<'a> {
             Vec<FieldRef>,
             Option<Expr>,
             Vec<crate::ast::OrderByClause>,
-            Option<u64>,
-            Option<u64>,
+            (Option<u64>, Option<usize>),
+            (Option<u64>, Option<usize>),
             Vec<SelectItem>,
             Vec<crate::ast::Projection>,
         ),
@@ -396,8 +448,8 @@ impl<'a> Parser<'a> {
         let mut group_by = Vec::new();
         let mut having = None;
         let mut order_by = Vec::new();
-        let mut limit = None;
-        let mut offset = None;
+        let mut limit = (None, None);
+        let mut offset = (None, None);
         let mut return_items = Vec::new();
         let mut return_ = Vec::new();
 
@@ -431,9 +483,9 @@ impl<'a> Parser<'a> {
                 self.expect(Token::By)?;
                 order_by = self.parse_order_by_list()?;
             } else if self.consume(&Token::Limit)? {
-                limit = Some(self.parse_integer()? as u64);
+                limit = self.parse_pagination("LIMIT")?;
             } else if self.consume(&Token::Offset)? {
-                offset = Some(self.parse_integer()? as u64);
+                offset = self.parse_pagination("OFFSET")?;
             } else if self.consume(&Token::Return)? {
                 return_ = self.parse_return_list()?;
                 return_items = return_

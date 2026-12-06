@@ -63,6 +63,7 @@ impl Snapshot {
 #[derive(Debug, Clone)]
 pub struct TxnContext {
     pub xid: Xid,
+    pub started_unix_ms: i64,
     pub isolation: IsolationLevel,
     /// Snapshot captured at BEGIN (SnapshotIsolation / Serializable) or
     /// refreshed per-statement (ReadCommitted).

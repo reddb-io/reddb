@@ -225,6 +225,8 @@ pub(super) fn intent_lock_modes_for(
         }
         QueryExpr::QueueCommand(_) => Some((IntentShared, IntentShared)),
 
+        QueryExpr::CreateIndex(q) if q.concurrently => Some((IntentExclusive, IntentExclusive)),
+
         // DDL — IX / X. A DDL against collection `c` blocks all
         // other writers + readers on `c` but leaves other collections
         // running (because Global stays IX, not X).
@@ -1023,7 +1025,7 @@ impl RedDBRuntime {
                         // fresh per chunk. This is the table-query dispatch
                         // that receives a frame-owned arena; the prepared and
                         // subquery dispatch paths keep `None` for the arena.
-                        result: self.execute_table_with_having_exists(
+                        result: self.execute_table_with_exists(
                             table_with_rls,
                             &frame,
                             Some(frame.row_arena()),
@@ -1126,10 +1128,7 @@ impl RedDBRuntime {
                 .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
                     self.execute_update(query, update)
                 }),
-            QueryExpr::Delete(ref delete) => self
-                .with_deferred_store_wal_for_dml(self.delete_may_emit_events(delete), || {
-                    self.execute_delete(query, delete)
-                }),
+            QueryExpr::Delete(ref delete) => self.execute_delete_statement(query, delete),
             // DDL execution
             QueryExpr::CreateTable(ref create) => self.execute_create_table(query, create),
             QueryExpr::CreateCollection(ref create) => {
@@ -1572,8 +1571,16 @@ impl RedDBRuntime {
                             .collection_contracts()
                             .iter()
                             .any(|contract| contract.graph_contract.is_some());
-                        let _vault_guard = (has_vault_writes || has_graph_contracts)
-                            .then(|| store.vault_publication_lock.lock());
+                        let has_foreign_keys = self.db().has_foreign_keys(None);
+                        let _vault_guard =
+                            (has_vault_writes || has_graph_contracts || has_foreign_keys)
+                                .then(|| store.vault_publication_lock.lock());
+                        if has_foreign_keys && self.current_xid().is_some() {
+                            if let Err(error) = self.validate_foreign_key_changes(None, &[], &[]) {
+                                self.rollback_connection(conn_id)?;
+                                return Err(error);
+                            }
+                        }
                         if has_graph_contracts && self.current_xid().is_some() {
                             if let Err(error) = self.validate_graph_contracts_at_commit() {
                                 self.rollback_connection(conn_id)?;
@@ -1732,6 +1739,7 @@ impl RedDBRuntime {
                                 );
                                 let revived =
                                     self.revive_tombstones_since(conn_id, rollback.savepoint_xid);
+                                self.inner.row_reservations.release(conn_id, rollback.savepoint_xid);
                                 reverted_updates.map(|updates| (updates, revived))
                             })?
                         {
@@ -2847,7 +2855,7 @@ impl RedDBRuntime {
         }
     }
 
-    fn resolve_expr_subqueries(
+    pub(super) fn resolve_expr_subqueries(
         &self,
         expr: reddb_rql::ast::Expr,
         outer_scopes: &[String],
@@ -3222,11 +3230,7 @@ impl RedDBRuntime {
                             mode,
                             statement,
                             engine: "runtime-table",
-                            result: self.execute_table_with_having_exists(
-                                table_with_rls,
-                                &scope,
-                                None,
-                            )?,
+                            result: self.execute_table_with_exists(table_with_rls, &scope, None)?,
                             affected_rows: 0,
                             statement_type: "select",
                             bookmark: None,
@@ -3308,10 +3312,7 @@ impl RedDBRuntime {
                 .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
                     self.execute_update(query_str, update)
                 }),
-            QueryExpr::Delete(ref delete) => self
-                .with_deferred_store_wal_for_dml(self.delete_may_emit_events(delete), || {
-                    self.execute_delete(query_str, delete)
-                }),
+            QueryExpr::Delete(ref delete) => self.execute_delete_statement(query_str, delete),
             QueryExpr::QueueCommand(ref cmd) => self.with_deferred_store_wal_if_transaction(|| {
                 self.execute_queue_command(query_str, cmd)
             }),

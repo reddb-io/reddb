@@ -62,6 +62,7 @@ impl TransactionState {
         }
         let context = TxnContext {
             xid,
+            started_unix_ms: crate::clock::current_unix_ms(),
             isolation,
             snapshot: self.snapshot_manager.snapshot(xid),
             savepoints: Vec::new(),

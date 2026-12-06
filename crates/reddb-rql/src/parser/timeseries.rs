@@ -143,6 +143,7 @@ impl<'a> Parser<'a> {
             description: None,
             columns: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
             if_not_exists,
             default_ttl_ms: raw_retention_ms,
             metrics_rollup_policies: downsample_policies,

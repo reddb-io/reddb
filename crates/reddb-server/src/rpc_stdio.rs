@@ -1755,6 +1755,7 @@ mod tests {
             timestamps_enabled: false,
             context_index_enabled: false,
             metrics_raw_retention_ms: None,
+            pg_publications: Vec::new(),
             metrics_rollup_policies: Vec::new(),
             metrics_tenant_identity: None,
             metrics_namespace: None,

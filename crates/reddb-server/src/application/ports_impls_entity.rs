@@ -476,7 +476,7 @@ impl RedDBRuntime {
         let pre_mutation_fields = entity_row_fields_snapshot(&entity);
 
         // Retain MVCC history for VCS and transactional graph contracts.
-        let patch_versions = epoch.is_some() || self.has_graph_contract(&collection);
+        let patch_versions = epoch.is_some() || self.needs_constraint_publication(&collection);
         let mut replaced_entity = patch_versions.then(|| entity.clone());
 
         let db = self.db();
@@ -1725,6 +1725,7 @@ impl RedDBRuntime {
             applied.metadata.as_ref(),
             true,
             changed_columns,
+            &applied.pre_mutation_fields,
         )?;
         Ok(())
     }
@@ -1747,7 +1748,7 @@ impl RedDBRuntime {
         ) {
             return Err(crate::RedDBError::NotFound("entity not found".to_string()));
         }
-        self.validate_graph_changes(
+        self.validate_entity_changes(
             &applied.collection,
             &[&applied.entity],
             &[applied
@@ -1850,7 +1851,9 @@ impl RedDBRuntime {
         &self,
         input: CreateNodeInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        if self.vcs_is_versioned(&input.collection)? || self.has_graph_contract(&input.collection) {
+        if self.vcs_is_versioned(&input.collection)?
+            || self.needs_constraint_publication(&input.collection)
+        {
             self.with_versioned_graph_insert(|| self.create_node_unchecked_inner(input))
         } else {
             self.create_node_unchecked_inner(input)
@@ -1940,7 +1943,9 @@ impl RedDBRuntime {
         &self,
         input: CreateEdgeInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        if self.vcs_is_versioned(&input.collection)? || self.has_graph_contract(&input.collection) {
+        if self.vcs_is_versioned(&input.collection)?
+            || self.needs_constraint_publication(&input.collection)
+        {
             self.with_versioned_graph_insert(|| self.create_edge_unchecked_inner(input))
         } else {
             self.create_edge_unchecked_inner(input)
@@ -2131,7 +2136,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
-            || self.has_graph_contract(&input.collection))
+            || self.needs_constraint_publication(&input.collection))
         .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -2180,7 +2185,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     ) -> RedDBResult<Vec<CreateEntityOutput>> {
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
-            || self.has_graph_contract(&input.collection))
+            || self.needs_constraint_publication(&input.collection))
         .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -2640,7 +2645,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             )?)
         };
         let id = if self.vcs_is_versioned(&input.collection)?
-            || self.has_graph_contract(&input.collection)
+            || self.needs_constraint_publication(&input.collection)
         {
             self.with_versioned_graph_insert(create)?
         } else {
@@ -2757,7 +2762,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
-            || self.has_graph_contract(&input.collection))
+            || self.needs_constraint_publication(&input.collection))
         .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -2816,7 +2821,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
-            || self.has_graph_contract(&input.collection))
+            || self.needs_constraint_publication(&input.collection))
         .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -2855,7 +2860,9 @@ impl RuntimeEntityPort for RedDBRuntime {
                 id: input.id,
             });
         }
-        if self.vcs_is_versioned(&input.collection)? || self.has_graph_contract(&input.collection) {
+        if self.vcs_is_versioned(&input.collection)?
+            || self.needs_constraint_publication(&input.collection)
+        {
             if self
                 .db()
                 .collection_contract_arc(&input.collection)
@@ -2865,7 +2872,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                     "append-only collections require their native retirement operation".into(),
                 ));
             }
-            self.validate_graph_changes(&input.collection, &[], &[entity.id])?;
+            self.validate_entity_changes(&input.collection, &[], &[entity.id])?;
             let deleted = self.delete_entities_batch(
                 &input.collection,
                 &[entity.id],

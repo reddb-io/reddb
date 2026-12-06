@@ -99,8 +99,12 @@ impl RedDBRuntime {
         }))
     }
 
-    pub(crate) fn invalidate_plan_cache(&self) {
+    pub(crate) fn clear_cached_query_plans(&self) {
         self.inner.query_cache.write().clear();
+    }
+
+    pub(crate) fn invalidate_plan_cache(&self) {
+        self.clear_cached_query_plans();
         self.inner
             .ddl_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);

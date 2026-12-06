@@ -1,0 +1,461 @@
+//! Immediate MATCH SIMPLE / NO ACTION foreign keys for declared SQL tables.
+use super::*;
+use crate::physical::CollectionContract;
+use reddb_engine::transaction::read::{entity_visibility_check, SnapshotContext};
+use reddb_types::{Constraint, ConstraintType, TableDef};
+use std::collections::HashSet;
+
+fn keys(contract: &CollectionContract) -> impl Iterator<Item = &Constraint> {
+    contract
+        .table_def
+        .iter()
+        .flat_map(|table| &table.constraints)
+        .filter(|key| key.constraint_type.is_foreign_key())
+}
+
+impl RedDBRuntime {
+    pub(crate) fn participates_in_foreign_key(&self, table: &str) -> bool {
+        self.db().has_foreign_keys(Some(table))
+    }
+
+    pub(super) fn validate_foreign_key_definition(
+        &self,
+        contract: &CollectionContract,
+        tenant: Option<&str>,
+    ) -> RedDBResult<()> {
+        let db = self.db();
+        let catalog = db.contract_cache_map();
+        for key in keys(contract) {
+            let child = contract.table_def.as_ref().expect("key belongs to a table");
+            let parent_name = key.ref_table.as_deref().ok_or_else(|| {
+                RedDBError::Query("foreign key requires a referenced table".into())
+            })?;
+            let parent = if parent_name == contract.name {
+                child
+            } else {
+                catalog
+                    .get(parent_name)
+                    .and_then(|c| c.table_def.as_ref())
+                    .ok_or_else(|| {
+                        RedDBError::Query(format!(
+                            "referenced table '{parent_name}' does not exist"
+                        ))
+                    })?
+            };
+            let parent_columns = key.ref_columns.as_deref().unwrap_or_default();
+            if parent_columns.is_empty()
+                || key.columns.len() != parent_columns.len()
+                || !parent.constraints.iter().any(|c| {
+                    matches!(
+                        c.constraint_type,
+                        ConstraintType::PrimaryKey | ConstraintType::Unique
+                    ) && c.columns == parent_columns
+                })
+            {
+                return Err(RedDBError::Query(format!(
+                    "foreign key '{}' requires a matching primary or unique key in '{parent_name}'",
+                    key.name
+                )));
+            }
+            for (local, remote) in key.columns.iter().zip(parent_columns) {
+                let column_type = |table: &TableDef, col: &str| {
+                    table.get_column(col).map(|c| c.data_type.clone())
+                };
+                let local_type = column_type(child, local);
+                if local_type.is_none() || local_type != column_type(parent, remote) {
+                    return Err(RedDBError::Query(format!(
+                        "incompatible columns in foreign key '{}'",
+                        key.name
+                    )));
+                }
+            }
+            if child
+                .constraints
+                .iter()
+                .filter(|other| other.name == key.name)
+                .count()
+                != 1
+            {
+                return Err(RedDBError::Query(format!(
+                    "duplicate constraint '{}'",
+                    key.name
+                )));
+            }
+            // A tenant key must participate in the reference on both sides.
+            if let Some(discriminator) = tenant {
+                let parent_tenant = if parent_name == contract.name {
+                    Some(discriminator.to_owned())
+                } else {
+                    self.tenant_column(parent_name)
+                };
+                if !key.columns.iter().zip(parent_columns).any(|(a, b)| {
+                    a == discriminator && Some(b.as_str()) == parent_tenant.as_deref()
+                }) {
+                    return Err(RedDBError::Query(
+                        "foreign key must include both tenant discriminators".into(),
+                    ));
+                }
+            } else if self.tenant_column(parent_name).is_some() {
+                return Err(RedDBError::Query(
+                    "foreign key must include both tenant discriminators".into(),
+                ));
+            }
+            if self.vcs_is_versioned(parent_name)?
+                || db.collection_default_ttl_ms(parent_name).is_some()
+                || catalog
+                    .get(parent_name)
+                    .is_some_and(|p| p.retention_duration_ms.is_some())
+                || (parent_name == contract.name && contract.default_ttl_ms.is_some())
+            {
+                return Err(RedDBError::Query(
+                    "foreign key requires an unversioned referenced table without expiration"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refuse_referenced_table_ddl(&self, table: &str) -> RedDBResult<()> {
+        if self.db().contract_cache_map().values().any(|contract| {
+            contract.name != table
+                && keys(contract).any(|key| key.ref_table.as_deref() == Some(table))
+        }) {
+            return Err(RedDBError::Query(format!(
+                "cannot change table '{table}' because a foreign key depends on it"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn column_in_foreign_key(&self, table: &str, column: &str) -> bool {
+        self.db().contract_cache_map().values().any(|contract| {
+            keys(contract).any(|key| {
+                (contract.name == table && key.columns.iter().any(|name| name == column))
+                    || (key.ref_table.as_deref() == Some(table)
+                        && key.ref_columns.iter().flatten().any(|name| name == column))
+            })
+        })
+    }
+
+    // The caller holds the publication fence until the proposed writes become visible.
+    // At COMMIT, validate the writer's versions with a fresh snapshot under the same fence.
+    pub(crate) fn validate_foreign_key_changes(
+        &self,
+        changed: Option<&str>,
+        added: &[&UnifiedEntity],
+        removed: &[EntityId],
+    ) -> RedDBResult<()> {
+        let db = self.db();
+        if !db.has_foreign_keys(changed) {
+            return Ok(());
+        }
+        let catalog = db.contract_cache_map();
+        let relevant = |child: &str, key: &Constraint| {
+            changed.is_none() || changed == Some(child) || changed == key.ref_table.as_deref()
+        };
+        let mut constraints = catalog
+            .values()
+            .flat_map(|contract| keys(contract).map(move |key| (contract.name.as_str(), key)))
+            .filter(|(child, key)| relevant(child, key))
+            .peekable();
+        if constraints.peek().is_none() {
+            return Ok(());
+        }
+        let (mut context, _retention) = self.native_read_snapshot()?;
+        context.snapshot = self.snapshot_manager().fresh_read_snapshot();
+        context.own_xids = self.own_transaction_xids();
+        let removed: HashSet<_> = removed.iter().copied().collect();
+        for (child, key) in constraints {
+            let parent = key
+                .ref_table
+                .as_deref()
+                .ok_or_else(|| RedDBError::Query("foreign key missing referenced table".into()))?;
+            let parent_columns = key.ref_columns.as_deref().ok_or_else(|| {
+                RedDBError::Query("foreign key missing referenced columns".into())
+            })?;
+            let mut parents = HashSet::new();
+            let mut reservations = Vec::new();
+            self.visit_reference_keys(
+                parent,
+                parent_columns,
+                &context,
+                changed,
+                added,
+                &removed,
+                |bytes| {
+                    if !parents.contains(&bytes) {
+                        reservations.push(
+                            self.try_reserve_query_buffer_from_sample(
+                                bytes.len().saturating_add(64),
+                            )
+                            .ok_or_else(|| {
+                                RedDBError::Query(
+                                    "foreign key validation exceeds query memory budget".into(),
+                                )
+                            })?,
+                        );
+                        parents.insert(bytes);
+                    }
+                    Ok(())
+                },
+            )?;
+            self.visit_reference_keys(
+                child,
+                &key.columns,
+                &context,
+                changed,
+                added,
+                &removed,
+                |bytes| {
+                    if parents.contains(&bytes) {
+                        return Ok(());
+                    }
+                    Err(RedDBError::Query(format!(
+                        "foreign key violation: constraint '{}' on '{child}' references '{parent}'",
+                        key.name
+                    )))
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn visit_reference_keys(
+        &self,
+        table: &str,
+        columns: &[String],
+        snapshot: &SnapshotContext,
+        changed: Option<&str>,
+        added: &[&UnifiedEntity],
+        removed: &HashSet<EntityId>,
+        mut visit: impl FnMut(Vec<u8>) -> RedDBResult<()>,
+    ) -> RedDBResult<()> {
+        let store = self.db().store();
+        let manager = store
+            .get_collection(table)
+            .ok_or_else(|| RedDBError::NotFound(format!("table '{table}'")))?;
+        let (_memory, max_bytes) = self.reserve_index_scan(&manager)?;
+        let mut read_key = |entity: &UnifiedEntity| -> RedDBResult<()> {
+            if let Some(key) = reference_key(entity, columns, max_bytes)? {
+                visit(key)?;
+            }
+            Ok(())
+        };
+        super::function_budget::try_scan_result(
+            |visit| manager.try_for_each_entity(max_bytes, visit),
+            |entity| {
+                if (changed != Some(table) || !removed.contains(&entity.id))
+                    && entity_visibility_check(snapshot, entity)
+                {
+                    read_key(entity)?;
+                }
+                Ok(true)
+            },
+        )?;
+        if changed == Some(table) {
+            for entity in added {
+                read_key(entity)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RedDBRuntime {
+    fn cascades_from(&self, parent: &str) -> bool {
+        self.participates_in_foreign_key(parent)
+            && self.db().contract_cache_map().values().any(|c| {
+                keys(c).any(|key| {
+                    key.ref_table.as_deref() == Some(parent)
+                        && key.constraint_type == ConstraintType::ForeignKeyOnDeleteCascade
+                })
+            })
+    }
+
+    pub(super) fn execute_delete_statement(
+        &self,
+        sql: &str,
+        query: &DeleteQuery,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let execute = || {
+            self.with_deferred_store_wal_for_dml(self.delete_may_emit_events(query), || {
+                self.execute_delete(sql, query)
+            })
+        };
+        if !self.cascades_from(&query.table) {
+            return execute();
+        }
+        let store = self.db().store();
+        let _publish = store.vault_publication_lock.lock();
+        let nested = self.current_xid().is_some();
+        let mut savepoint = "reddb_internal_fk_delete".to_owned();
+        if let Some(context) = self
+            .inner
+            .transaction_state
+            .context(super::execution_context::current_connection_id())
+        {
+            while context
+                .savepoints
+                .iter()
+                .any(|(name, _)| name == &savepoint)
+            {
+                savepoint.push('_');
+            }
+        }
+        if nested {
+            self.execute_query(&format!("SAVEPOINT {savepoint}"))?;
+        } else {
+            self.execute_query("BEGIN")?;
+        }
+        let result = execute().and_then(|result| {
+            self.validate_foreign_key_changes(None, &[], &[])?;
+            Ok(result)
+        });
+        match (nested, result.is_ok()) {
+            (false, true) => self.execute_query("COMMIT")?,
+            (false, false) => self.execute_query("ROLLBACK")?,
+            (true, true) => self.execute_query(&format!("RELEASE SAVEPOINT {savepoint}"))?,
+            (true, false) => self.execute_query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?,
+        };
+        result
+    }
+
+    /// Compute the transitive closure before publishing any descendant tombstones.
+    /// Physical IDs deduplicate cycles and multiple paths to the same child.
+    pub(super) fn delete_cascade_dependents(
+        &self,
+        table: &str,
+        roots: &[EntityId],
+        suppress_events: bool,
+    ) -> RedDBResult<()> {
+        if roots.is_empty() || !self.cascades_from(table) {
+            return Ok(());
+        }
+        if self.current_xid().is_none() {
+            return Err(RedDBError::Query(
+                "cascading delete requires a transaction".into(),
+            ));
+        }
+        let db = self.db();
+        let store = db.store();
+        let catalog = db.contract_cache_map();
+        let (mut snapshot, _retention) = self.native_read_snapshot()?;
+        snapshot.snapshot = self.snapshot_manager().fresh_read_snapshot();
+        snapshot.own_xids = self.own_transaction_xids();
+        let mut pending = std::collections::VecDeque::from([(table.to_owned(), roots.to_vec())]);
+        let mut removed = std::collections::BTreeMap::<String, HashSet<EntityId>>::new();
+        removed
+            .entry(table.to_owned())
+            .or_default()
+            .extend(roots.iter().copied());
+        let mut reservations = Vec::new();
+        while let Some((parent, ids)) = pending.pop_front() {
+            let parents = store
+                .get_collection(&parent)
+                .ok_or_else(|| RedDBError::NotFound(parent.clone()))?;
+            let (_parent_memory, max_bytes) = self.reserve_index_scan(&parents)?;
+            for child in catalog.values() {
+                for key in keys(child).filter(|key| {
+                    key.ref_table.as_ref() == Some(&parent)
+                        && key.constraint_type == ConstraintType::ForeignKeyOnDeleteCascade
+                }) {
+                    let mut target_keys = HashSet::new();
+                    let mut key_memory = Vec::new();
+                    for id in &ids {
+                        if let Some(entity) = parents.try_get(*id, max_bytes)? {
+                            if let Some(key) = reference_key(
+                                &entity,
+                                key.ref_columns.as_deref().unwrap_or_default(),
+                                max_bytes,
+                            )? {
+                                key_memory.push(
+                                    self.try_reserve_query_buffer_from_sample(key.len() + 64)
+                                        .ok_or_else(|| {
+                                            RedDBError::Query(
+                                                "foreign key cascade exceeds query memory budget"
+                                                    .into(),
+                                            )
+                                        })?,
+                                );
+                                target_keys.insert(key);
+                            }
+                        }
+                    }
+                    let children = store
+                        .get_collection(&child.name)
+                        .ok_or_else(|| RedDBError::NotFound(child.name.clone()))?;
+                    let (_child_memory, child_bytes) = self.reserve_index_scan(&children)?;
+                    let mut next = Vec::new();
+                    let seen = removed.entry(child.name.clone()).or_default();
+                    super::function_budget::try_scan_result(
+                        |visit| children.try_for_each_entity(child_bytes, visit),
+                        |entity| {
+                            if entity_visibility_check(&snapshot, entity)
+                                && !seen.contains(&entity.id)
+                                && reference_key(entity, &key.columns, child_bytes)?
+                                    .is_some_and(|k| target_keys.contains(&k))
+                            {
+                                reservations.push(
+                                    self.try_reserve_query_buffer_from_sample(128).ok_or_else(
+                                        || {
+                                            RedDBError::Query(
+                                                "foreign key cascade exceeds query memory budget"
+                                                    .into(),
+                                            )
+                                        },
+                                    )?,
+                                );
+                                seen.insert(entity.id);
+                                next.push(entity.id);
+                            }
+                            Ok(true)
+                        },
+                    )?;
+                    if !next.is_empty() {
+                        pending.push_back((child.name.clone(), next));
+                    }
+                }
+            }
+        }
+        if let Some(parent) = removed.get_mut(table) {
+            for id in roots {
+                parent.remove(id);
+            }
+        }
+        for (child, ids) in removed {
+            if ids.is_empty() {
+                continue;
+            }
+            let mut ids: Vec<_> = ids.into_iter().collect();
+            ids.sort_unstable();
+            let events = !suppress_events && self.collection_has_delete_subscriptions(&child);
+            let affected = self.delete_target_rows(&child, &ids, ids.len(), None, events)?;
+            if affected != ids.len() as u64 {
+                return Err(RedDBError::Query(
+                    "concurrent row change during cascading delete".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reference_key(
+    entity: &UnifiedEntity,
+    columns: &[String],
+    max_bytes: usize,
+) -> RedDBResult<Option<Vec<u8>>> {
+    let Some(row) = entity.data.as_row() else {
+        return Ok(None);
+    };
+    Ok(super::index_store::bounded_hash_index_key_from(
+        columns,
+        max_bytes,
+        |name| {
+            row.get_field(name)
+                .filter(|value| !matches!(value, Value::Null))
+                .map(std::borrow::Cow::Borrowed)
+        },
+    )?)
+}

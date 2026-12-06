@@ -409,6 +409,8 @@ impl JoinQueryBuilder {
             order_by: self.order_by,
             limit: self.limit,
             offset: self.offset,
+            limit_param: None,
+            offset_param: None,
             return_items: self.return_items,
             return_: self.return_,
         })

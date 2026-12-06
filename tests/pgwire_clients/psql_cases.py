@@ -1,0 +1,109 @@
+"""Portable SQL and psql actions shared by RedDB and PostgreSQL controls."""
+
+# Each case has its own table names and runs in its own psql session.
+# The optional third tuple field is the expected SQLSTATE for an error case.
+CASES = [
+    ("connect", "SELECT 42 AS answer;"),
+    ("crud", """
+        CREATE TABLE matrix_items (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO matrix_items VALUES (1, 'first'), (2, 'second');
+        UPDATE matrix_items SET name = 'changed' WHERE id = 2;
+        DELETE FROM matrix_items WHERE id = 1;
+        SELECT id, name FROM matrix_items ORDER BY id;
+        DROP TABLE matrix_items;
+    """),
+    ("parameters", r"""
+        SELECT $1::integer AS id, $2::text AS label \bind 42 'ação' \g
+    """),
+    ("types", """
+        CREATE TABLE matrix_types (id BIGINT PRIMARY KEY, enabled BOOLEAN, note TEXT, observed TIMESTAMPTZ);
+        INSERT INTO matrix_types VALUES (9000000000, TRUE, NULL, '2025-03-01 12:34:56.123+00');
+        SELECT cast(id AS text), enabled, note IS NULL, cast(observed AS text) FROM matrix_types;
+    """),
+    ("transaction_savepoint", """
+        CREATE TABLE matrix_tx (id INTEGER PRIMARY KEY);
+        BEGIN;
+        INSERT INTO matrix_tx VALUES (1);
+        SAVEPOINT keep_first;
+        INSERT INTO matrix_tx VALUES (2);
+        ROLLBACK TO SAVEPOINT keep_first;
+        COMMIT;
+        BEGIN;
+        DELETE FROM matrix_tx WHERE id = 1;
+        ROLLBACK;
+        SELECT id FROM matrix_tx;
+    """),
+    ("upsert_returning", """
+        CREATE TABLE matrix_upsert (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO matrix_upsert VALUES (1, 'before') RETURNING id, name;
+        INSERT INTO matrix_upsert VALUES (1, 'after')
+            ON CONFLICT (id) DO UPDATE SET name = excluded.name RETURNING id, name;
+    """),
+    ("foreign_key_cascade", """
+        CREATE TABLE matrix_parent (id INTEGER PRIMARY KEY);
+        CREATE TABLE matrix_child (id INTEGER PRIMARY KEY, parent_id INTEGER,
+            CONSTRAINT matrix_fk FOREIGN KEY (parent_id) REFERENCES matrix_parent(id) ON DELETE CASCADE);
+        INSERT INTO matrix_parent VALUES (1);
+        INSERT INTO matrix_child VALUES (10, 1);
+        DELETE FROM matrix_parent WHERE id = 1;
+        SELECT count(*) FROM matrix_child;
+    """),
+    ("concurrent_index", """
+        CREATE TABLE matrix_indexed (id INTEGER PRIMARY KEY, label TEXT);
+        INSERT INTO matrix_indexed VALUES (1, 'index me');
+        CREATE INDEX CONCURRENTLY IF NOT EXISTS matrix_label_idx ON matrix_indexed (label);
+        SELECT id FROM matrix_indexed WHERE label = 'index me';
+    """),
+    ("missing_relation", "SELECT * FROM matrix_table_that_does_not_exist;", "42P01"),
+    ("unique_violation", """
+        CREATE TABLE matrix_unique (id INTEGER PRIMARY KEY);
+        INSERT INTO matrix_unique VALUES (1);
+        INSERT INTO matrix_unique VALUES (1);
+    """, "23505"),
+    ("sql_prepare_and_execute", """
+        PREPARE matrix_lookup(integer) AS SELECT $1 + 1 AS answer;
+        EXECUTE matrix_lookup(41);
+        DEALLOCATE matrix_lookup;
+    """),
+    ("copy_in", r"""
+        CREATE TABLE matrix_import (id INTEGER PRIMARY KEY, label TEXT);
+        COPY matrix_import FROM STDIN WITH (FORMAT csv);
+        1,first
+        2,second
+        \.
+        SELECT id, label FROM matrix_import ORDER BY id;
+    """),
+    ("copy_out", """
+        CREATE TABLE matrix_export (id INTEGER PRIMARY KEY, label TEXT);
+        INSERT INTO matrix_export VALUES (1, 'first'), (2, 'comma,inside');
+        COPY (SELECT id, label FROM matrix_export ORDER BY id) TO STDOUT WITH (FORMAT csv);
+    """),
+    ("cursor_fetch", """
+        CREATE TABLE matrix_cursor_items (id INTEGER PRIMARY KEY);
+        INSERT INTO matrix_cursor_items VALUES (1), (2), (3);
+        BEGIN;
+        DECLARE matrix_cursor CURSOR FOR SELECT id FROM matrix_cursor_items ORDER BY id;
+        FETCH FORWARD 2 FROM matrix_cursor;
+        FETCH FORWARD 2 FROM matrix_cursor;
+        CLOSE matrix_cursor;
+        COMMIT;
+    """),
+    ("row_lock", """
+        CREATE TABLE matrix_lock (id INTEGER PRIMARY KEY, label TEXT);
+        INSERT INTO matrix_lock VALUES (1, 'locked');
+        BEGIN;
+        SELECT * FROM matrix_lock WHERE id = 1 FOR UPDATE;
+        COMMIT;
+    """),
+    ("listen_notify", """
+        LISTEN matrix_notifications;
+        NOTIFY matrix_notifications, 'matrix payload';
+        SELECT 1;
+        UNLISTEN matrix_notifications;
+    """),
+    ("session_settings", """
+        SET application_name = 'matrix-session';
+        SHOW application_name;
+        RESET application_name;
+    """),
+]

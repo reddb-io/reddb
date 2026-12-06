@@ -444,6 +444,32 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &InsertQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        use reddb_rql::sql_lowering::is_insert_current_timestamp;
+        let mut resolved;
+        let query = if query
+            .value_exprs
+            .iter()
+            .flatten()
+            .any(is_insert_current_timestamp)
+        {
+            resolved = query.clone();
+            let timestamp = Value::TimestampMs(super::sql_transaction_timestamp_ms());
+            for expr in resolved
+                .value_exprs
+                .iter_mut()
+                .flatten()
+                .filter(|expr| is_insert_current_timestamp(expr))
+            {
+                *expr = reddb_rql::ast::Expr::Literal {
+                    value: timestamp.clone(),
+                    span: expr.span(),
+                };
+            }
+            resolved.values = effective_insert_rows(&resolved).map_err(RedDBError::Query)?;
+            &resolved
+        } else {
+            query
+        };
         self.with_graph_insert_for_dml(query, || self.execute_insert_inner(raw_query, query))
     }
 
@@ -461,7 +487,7 @@ impl RedDBRuntime {
             .then(|| self.index_store_ref().begin_indexed_mutation(&query.table));
         let branch_store = self.db().store();
         let versioned = self.vcs_is_versioned(&query.table)?;
-        let _branch_publication = (versioned || self.has_graph_contract(&query.table))
+        let _branch_publication = (versioned || self.needs_constraint_publication(&query.table))
             .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -753,13 +779,9 @@ impl RedDBRuntime {
                 let (mut fields, mut metadata) =
                     split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
                 let visitor = super::execution_context::VisitorInsert::active();
-                if select_conflict.is_some()
-                    || visitor
-                    || query
-                        .on_conflict
-                        .as_ref()
-                        .is_some_and(|clause| clause.target.is_none())
-                {
+                // Probe uniqueness with the same declared types used by storage
+                // (e.g. a BIGINT key arriving as a pgwire int64 parameter).
+                if visitor || query.on_conflict.is_some() {
                     fields = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                         self,
                         &self.db(),
@@ -2248,7 +2270,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&query.table)?
-            || self.has_graph_contract(&query.table))
+            || self.needs_constraint_publication(&query.table))
         .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -2563,7 +2585,7 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let mut effective_filter = effective_update_filter(query);
         if let Some(filter) = &mut effective_filter {
-            super::query_exec::bind_uuid_filter(&self.db(), &query.table, &query.table, filter);
+            super::query_exec::bind_typed_filter(&self.db(), &query.table, &query.table, filter);
         }
         let mut compiled_plan = self.compile_update_plan(query)?;
         compiled_plan.post_image_policy = post_image_policy;
@@ -2772,7 +2794,7 @@ impl RedDBRuntime {
                 prepared.push(applied);
             }
         }
-        self.validate_graph_changes(
+        self.validate_entity_changes(
             &query.table,
             &prepared.iter().map(|item| &item.entity).collect::<Vec<_>>(),
             &prepared
@@ -2929,6 +2951,12 @@ impl RedDBRuntime {
             lock_entries.push((lock_key, logical_id, rmw_lock));
         }
 
+        let _row_reservations = self.reserve_table_rows(
+            &query.table,
+            lock_entries.iter().map(|entry| entry.1).collect(),
+            false,
+            false,
+        )?;
         lock_entries.sort_by(|left, right| left.0.cmp(&right.0));
         lock_entries.dedup_by(|left, right| left.0 == right.0);
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
@@ -2972,7 +3000,7 @@ impl RedDBRuntime {
             applied_chunk.push(applied);
         }
 
-        self.validate_graph_changes(
+        self.validate_entity_changes(
             &query.table,
             &applied_chunk
                 .iter()
@@ -3398,7 +3426,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&query.table)?
-            || self.has_graph_contract(&query.table))
+            || self.needs_constraint_publication(&query.table))
         .then(|| branch_store.vault_publication_lock.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
@@ -3432,6 +3460,17 @@ impl RedDBRuntime {
         // pragmatic MVP — a future pass can fuse the scan with the
         // delete to avoid the second pass over the heap.
         if let Some(items) = query.returning.clone() {
+            let mut has_subquery = false;
+            if let Some(expr) = &query.where_expr {
+                reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+                    if matches!(part, Expr::Subquery { .. }) {
+                        has_subquery = true;
+                    }
+                });
+            }
+            if has_subquery {
+                return Err(RedDBError::Query("DELETE RETURNING with a predicate subquery requires returning the actual deleted row versions".into()));
+            }
             let select_sql = delete_to_select_sql(raw_query).ok_or_else(|| {
                 RedDBError::Query(
                     "DELETE ... RETURNING: cannot rewrite query for pre-image scan".to_string(),
@@ -3514,9 +3553,20 @@ impl RedDBRuntime {
             .index_store_ref()
             .collection_topology_lock(&query.table);
         let mut effective_filter = effective_delete_filter(query);
-        if let Some(filter) = &mut effective_filter {
-            super::query_exec::bind_uuid_filter(&self.db(), &query.table, &query.table, filter);
-        }
+        let exists = if let Some(filter) = &mut effective_filter {
+            let plan = super::having_exists::RowExists::prepare(
+                self,
+                &query.table,
+                None,
+                filter,
+                query.where_expr.as_ref(),
+                &self.ai_scope(),
+            )?;
+            super::query_exec::bind_typed_filter(&self.db(), &query.table, &query.table, filter);
+            plan
+        } else {
+            None
+        };
 
         // Find the rows that match the WHERE clause. The "find target
         // rows" loop lives in DmlTargetScan so UPDATE (#52) can reuse
@@ -3526,7 +3576,8 @@ impl RedDBRuntime {
             &query.table,
             effective_filter.as_ref(),
             maintenance_limit,
-        );
+        )
+        .with_delete_exists(exists.as_ref());
         let (ids_to_delete, batch_size) = {
             let _topology_guard = topology_lock.read();
             let ids = scan.find_target_ids()?;
@@ -3559,44 +3610,62 @@ impl RedDBRuntime {
         // prepared target set. A later timeout must not strand a partial
         // statement merely to stop sooner.
         let _durable_publication = super::query_budget::begin_durable_publication()?;
-        self.validate_graph_changes(&query.table, &[], &ids_to_delete)?;
-        let mut affected = 0;
-        for chunk in ids_to_delete.chunks(batch_size) {
-            let deleted = self.delete_entities_batch(
-                &query.table,
-                chunk,
-                topology_lock.read(),
-                effective_filter.as_ref(),
-                needs_delete_events,
-            )?;
-            #[cfg(test)]
-            self.index_store_ref().mutation_test_hook(
-                &query.table,
-                super::index_store::MutationTestPhase::BeforeEvents,
-            );
-            affected += deleted.affected;
-            if needs_delete_events && !deleted.changes.is_empty() {
-                let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
-                let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
-                self.emit_delete_events_for_collection(
-                    &query.table,
-                    &ids,
-                    &lsns,
-                    &deleted.pre_images,
-                )?;
-            }
-        }
-
-        if affected > 0 {
-            self.note_table_write(&query.table);
-        }
-
+        self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
+        self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
+        let affected = self.delete_target_rows(
+            &query.table,
+            &ids_to_delete,
+            batch_size,
+            effective_filter
+                .as_ref()
+                .map(|filter| super::having_exists::DeletePredicate {
+                    filter,
+                    exists: exists.as_ref(),
+                }),
+            needs_delete_events,
+        )?;
         Ok(RuntimeQueryResult::dml_result(
             raw_query.to_string(),
             affected,
             "delete",
             "runtime-dml",
         ))
+    }
+
+    pub(super) fn delete_target_rows(
+        &self,
+        table: &str,
+        ids: &[EntityId],
+        batch_size: usize,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
+        needs_delete_events: bool,
+    ) -> RedDBResult<u64> {
+        let topology_lock = self.index_store_ref().collection_topology_lock(table);
+        let mut affected = 0;
+        for chunk in ids.chunks(batch_size.max(1)) {
+            let deleted = self.delete_entities_batch(
+                table,
+                chunk,
+                topology_lock.read(),
+                filter,
+                needs_delete_events,
+            )?;
+            #[cfg(test)]
+            self.index_store_ref()
+                .mutation_test_hook(table, super::index_store::MutationTestPhase::BeforeEvents);
+            affected += deleted.affected;
+            if needs_delete_events && !deleted.changes.is_empty() {
+                let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
+                let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
+                self.emit_delete_events_for_collection(table, &ids, &lsns, &deleted.pre_images)?;
+            }
+        }
+
+        if affected > 0 {
+            self.note_table_write(table);
+        }
+
+        Ok(affected)
     }
 }
 

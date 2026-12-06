@@ -70,7 +70,8 @@ fn user_column(name: &str) -> Result<()> {
 
 pub(super) fn admit_create(query: &CreateTableQuery) -> Result<()> {
     public_name(&query.name)?;
-    if query.collection_model != CollectionModel::Table
+    if !query.foreign_keys.is_empty()
+        || query.collection_model != CollectionModel::Table
         || query.default_ttl_ms.is_some()
         || query.ai_policy.is_some()
         || !query.subscriptions.is_empty()

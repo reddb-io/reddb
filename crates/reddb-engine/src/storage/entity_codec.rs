@@ -14,10 +14,20 @@ use std::collections::HashMap;
 
 /// Mandatory paged-file capabilities promised by a persisted collection schema.
 pub fn required_file_capabilities_for_contract(contract: &CollectionContract) -> u64 {
+    let foreign_keys = if contract
+        .table_def
+        .iter()
+        .flat_map(|t| &t.constraints)
+        .any(|c| c.constraint_type.is_foreign_key())
+    {
+        reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS
+    } else {
+        0
+    };
     contract
         .declared_columns
         .iter()
-        .fold(0, |required, column| {
+        .fold(foreign_keys, |required, column| {
             required
                 | reddb_types::DataType::from_sql_name(&column.data_type).map_or(0, |data_type| {
                     reddb_file::native_value::required_file_capabilities_for_data_type(data_type)

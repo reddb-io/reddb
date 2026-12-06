@@ -1530,6 +1530,23 @@ impl IndexStore {
         true
     }
 
+    /// Install the one private BTREE and its optional equality backing under
+    /// the collection topology fence. Other names on the table stay intact.
+    pub(super) fn publish_concurrent_btree(&self, table: &str, prepared: Self) {
+        let _publication = self.begin_indexed_mutation(table);
+        let mut registry = self.registry.write();
+        self.hash.merge_prepared_indexes(prepared.hash);
+        self.sorted
+            .indices
+            .write()
+            .extend(prepared.sorted.indices.into_inner());
+        self.sorted
+            .composite
+            .write()
+            .extend(prepared.sorted.composite.into_inner());
+        registry.extend(prepared.registry.into_inner());
+    }
+
     /// The caller exclusively fences collection topology until publication.
     /// No live backing is changed until the complete replacement is ready.
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {

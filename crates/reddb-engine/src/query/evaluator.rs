@@ -745,6 +745,11 @@ fn eval_cast(
     if src == target {
         return Ok(v);
     }
+    if target == DataType::Text {
+        if let Some(text) = reddb_types::coerce::sql_timestamp_text(&v) {
+            return Ok(Value::text(text));
+        }
+    }
     coerce_via_catalog(&v, src, target, None).map_err(|reason| EvalError::CastFailed {
         from: src,
         to: target,

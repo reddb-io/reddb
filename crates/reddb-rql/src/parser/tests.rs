@@ -280,6 +280,27 @@ fn test_parse_unsupported_recognized_tokens_in_other_statement_positions() {
 }
 
 #[test]
+fn qualified_keyword_columns_preserve_quoted_case() {
+    let query = parse(r#"SELECT p.KEY, p."KEY" FROM peers p WHERE p.key = 'peer'"#)
+        .expect("qualified keyword columns parse");
+    let QueryExpr::Table(table) = query else {
+        panic!("expected a table query");
+    };
+    assert!(matches!(
+        table.columns.as_slice(),
+        [
+            Projection::Field(FieldRef::TableColumn { table: first_table, column: first }, _),
+            Projection::Field(FieldRef::TableColumn { table: second_table, column: second }, _)
+        ] if first_table == "p" && first == "key" && second_table == "p" && second == "KEY"
+    ));
+    assert!(matches!(
+        table.filter,
+        Some(Filter::Compare { field: FieldRef::TableColumn { table, column }, .. })
+            if table == "p" && column == "key"
+    ));
+}
+
+#[test]
 fn test_parse_aggregate_keywords_as_column_identifiers() {
     let create = parse("CREATE TABLE tw (word TEXT, count INTEGER, sum INTEGER, avg INTEGER, min INTEGER, max INTEGER)").unwrap();
     let QueryExpr::CreateTable(table) = create else {

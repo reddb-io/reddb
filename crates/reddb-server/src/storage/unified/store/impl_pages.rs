@@ -656,12 +656,21 @@ impl UnifiedStore {
         if capabilities == 0 {
             return Ok(());
         }
-        let Some(pager) = &self.pager else {
-            return Ok(());
-        };
-        pager
-            .fence_required_capabilities(capabilities)
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))
+        if let Some(pager) = &self.pager {
+            pager
+                .fence_required_capabilities(capabilities)
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        }
+        if capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS != 0 {
+            self.set_foreign_key_snapshot_floor(true);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_foreign_key_snapshot_floor(&self, value: bool) -> bool {
+        self.resident
+            .foreign_keys_required
+            .swap(value, Ordering::AcqRel)
     }
 
     /// Compare and encode one borrowed row at a time. Begin a new tree only at
@@ -1772,9 +1781,15 @@ impl UnifiedStore {
                 .map_err(StoreError::Io)?,
         ));
 
+        let resident = reddb_engine::storage::resident_store::ResidentStore::new();
+        resident.foreign_keys_required.store(
+            header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS
+                != 0,
+            Ordering::Release,
+        );
         let store = Self {
             config,
-            resident: reddb_engine::storage::resident_store::ResidentStore::new(),
+            resident,
             format_version: AtomicU32::new(STORE_VERSION_V11),
             pager: Some(Arc::new(pager)),
             db_path: Some(path.to_path_buf()),

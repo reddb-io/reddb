@@ -451,6 +451,32 @@ fn parse_boolean(input: &str) -> Result<Value, String> {
     }
 }
 
+/// PostgreSQL-style text for the SQL timestamp types. Native Display keeps
+/// its ISO representation for other transports and stored values.
+pub fn sql_timestamp_text(value: &Value) -> Option<String> {
+    let (seconds, millis) = match value {
+        Value::Timestamp(seconds) => (*seconds, 0),
+        Value::TimestampMs(ms) => (ms.div_euclid(1000), ms.rem_euclid(1000)),
+        _ => return None,
+    };
+    let (year, month, day) = crate::types::unix_seconds_to_civil_date(seconds);
+    let (year, era) = if year <= 0 {
+        (1 - year, " BC")
+    } else {
+        (year, "")
+    };
+    let daytime = seconds.rem_euclid(86_400);
+    let (h, m, s) = (daytime / 3600, daytime / 60 % 60, daytime % 60);
+    let mut text = format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}");
+    if millis != 0 {
+        let fractional = format!(".{millis:03}");
+        text.push_str(fractional.trim_end_matches('0'));
+    }
+    text.push_str("+00");
+    text.push_str(era);
+    Some(text)
+}
+
 fn parse_timestamp_ms(input: &str) -> Result<Value, String> {
     // Try epoch ms first, then ISO datetime
     if let Ok(ms) = input.parse::<i64>() {
@@ -460,55 +486,19 @@ fn parse_timestamp_ms(input: &str) -> Result<Value, String> {
 }
 
 fn parse_iso_datetime_ms(input: &str) -> Result<i64, String> {
-    // Parse "2024-03-15T14:30:00.123Z" or "2024-03-15T14:30:00Z"
-    let trimmed = input.trim().trim_end_matches('Z');
-    let (date_part, time_part) = trimmed
-        .split_once('T')
-        .ok_or("ISO datetime must contain 'T' separator")?;
-
-    let date_parts: Vec<&str> = date_part.split('-').collect();
-    if date_parts.len() != 3 {
-        return Err("date part must be YYYY-MM-DD".into());
+    let parts = jiff::fmt::temporal::Pieces::parse(input.trim()).map_err(|e| e.to_string())?;
+    if parts.time_zone_annotation().is_some() {
+        return Err("timestamp requires a numeric offset or UTC".into());
     }
-    let year: i32 = date_parts[0].parse().map_err(|_| "invalid year")?;
-    let month: u32 = date_parts[1].parse().map_err(|_| "invalid month")?;
-    let day: u32 = date_parts[2].parse().map_err(|_| "invalid day")?;
-    if !(1..=12).contains(&month) {
-        return Err("month must be 1-12".into());
-    }
-    if !(1..=31).contains(&day) {
-        return Err("day must be 1-31".into());
-    }
-
-    let (time_hms, millis) = if let Some((hms, ms_str)) = time_part.split_once('.') {
-        let ms: u32 = ms_str.parse().map_err(|_| "invalid milliseconds")?;
-        (hms, ms)
-    } else {
-        (time_part, 0)
-    };
-
-    let time_parts: Vec<&str> = time_hms.split(':').collect();
-    if time_parts.len() < 2 || time_parts.len() > 3 {
-        return Err("time must be HH:MM or HH:MM:SS".into());
-    }
-    let h: u32 = time_parts[0].parse().map_err(|_| "invalid hour")?;
-    let m: u32 = time_parts[1].parse().map_err(|_| "invalid minute")?;
-    let s: u32 = if time_parts.len() == 3 {
-        time_parts[2].parse().map_err(|_| "invalid second")?
-    } else {
-        0
-    };
-    if h > 23 || m > 59 || s > 59 {
-        return Err("invalid time".into());
-    }
-
-    let days = civil_days(year, month, day) as i64;
-    let total_ms = days * 86_400_000
-        + (h as i64) * 3_600_000
-        + (m as i64) * 60_000
-        + (s as i64) * 1000
-        + millis as i64;
-    Ok(total_ms)
+    let datetime = parts
+        .date()
+        .to_datetime(parts.time().ok_or("timestamp has no time")?);
+    parts
+        .to_numeric_offset()
+        .unwrap_or(jiff::tz::Offset::UTC)
+        .to_timestamp(datetime)
+        .map(|timestamp| timestamp.as_millisecond())
+        .map_err(|e| e.to_string())
 }
 
 fn parse_ipv4(input: &str) -> Result<Value, String> {
