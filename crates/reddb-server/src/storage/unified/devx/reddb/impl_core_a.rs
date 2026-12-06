@@ -1028,7 +1028,7 @@ impl RedDB {
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
-        repack_series: Option<&str>,
+        repack_collection: Option<&str>,
         finish_cut: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.paged_mode || self.options.read_only {
@@ -1036,7 +1036,7 @@ impl RedDB {
             finish_cut();
             return Ok(());
         }
-        self.flush_local_data(true, prepared, deferral, repack_series)?;
+        self.flush_local_data(true, prepared, deferral, repack_collection)?;
         finish_cut();
         self.finish_local_flush()
     }
@@ -1046,7 +1046,7 @@ impl RedDB {
         runtime_snapshots_durable: bool,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
-        repack_series: Option<&str>,
+        repack_collection: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
@@ -1068,15 +1068,14 @@ impl RedDB {
                     &qualification_started,
                     "metadata-publication",
                 );
-                if runtime_snapshots_durable {
-                    self.store.persist_after_runtime_snapshots(
-                        prepared,
-                        deferral,
-                        repack_series,
-                    )?;
-                } else {
-                    self.store.persist()?;
-                }
+                let row_blocks = self.append_only_block_policies()?;
+                self.store.persist_checkpoint(
+                    runtime_snapshots_durable,
+                    prepared,
+                    deferral,
+                    repack_collection,
+                    &row_blocks,
+                )?;
             } else if embedded_single_file_selected(&self.options) {
                 self.write_embedded_snapshot(path, "flush")?;
             } else {
@@ -1086,6 +1085,54 @@ impl RedDB {
             flush_local_only_qualification_phase(&qualification_started, "store-persist");
         }
         Ok(())
+    }
+
+    fn append_only_block_policies(
+        &self,
+    ) -> crate::RedDBResult<
+        HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+    > {
+        use reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy;
+        use std::num::NonZeroU64;
+
+        let mut policies = HashMap::new();
+        for contract in self.contract_cache_map().values() {
+            if !contract.append_only
+                || contract.declared_model != crate::catalog::CollectionModel::Table
+                || crate::runtime::is_system_schema_name(&contract.name)
+            {
+                continue;
+            }
+            // The caller holds the checkpoint publication fence. Use the
+            // durable tenant catalog even during replica/catalog transitions.
+            let tenant_column = match self
+                .store
+                .try_get_config(&format!("tenant_tables.{}.column", contract.name))?
+            {
+                Some(reddb_types::Value::Text(column)) if !column.is_empty() => {
+                    Some(column.to_string())
+                }
+                None | Some(reddb_types::Value::Null) => None,
+                _ => continue,
+            };
+            let time_partition = match self.hypertables().get(&contract.name) {
+                Some(spec) => {
+                    let Some(width) = NonZeroU64::new(spec.chunk_interval_ns) else {
+                        continue;
+                    };
+                    Some((spec.time_column, width))
+                }
+                None => None,
+            };
+            policies.insert(
+                contract.name.clone(),
+                AppendOnlyBlockPolicy {
+                    tenant_column,
+                    time_partition,
+                },
+            );
+        }
+        Ok(policies)
     }
 
     pub(super) fn write_embedded_snapshot(

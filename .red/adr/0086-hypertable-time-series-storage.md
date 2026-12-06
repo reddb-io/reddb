@@ -1,7 +1,7 @@
 # ADR 0086 — Hypertables and sealed time-series storage
 
-Status: Native sealed scalar history is implemented for paged checkpoint
-trees. Partition pruning and sealed log blocks remain proposed.
+Status: Native sealed scalar history and append-only row blocks are
+implemented for paged checkpoint trees. Block-level query pruning remains proposed.
 
 ## Model
 
@@ -146,6 +146,25 @@ The backup reads the published tree through the normal entity codec. A
 restored replica can serve those records and replay newer logical writes
 without the original file's page addresses. This slice leaves time-range
 pruning to a later change.
+
+## Native sealed append-only rows
+
+Checkpoint tree builds can also use the same LZ4 frame for append-only SQL
+collections. Each block preserves complete logical records, including raw
+text, structured fields, and row visibility. The compactor keeps a run in one
+tenant when the table declares `TENANT BY`. For a hypertable, it also keeps
+the run in one declared event-time partition. Consecutive records that exceed
+the block budget or fail to save space retain their ordinary encoding.
+
+The shared log example uses a regular tenant-scoped append-only table.
+`database_id` and the event timestamp remain ordinary SQL columns.
+Authentication determines tenant visibility before and after compaction,
+including on a replica. Compaction changes the physical representation.
+Backups and the logical WAL still carry complete rows.
+
+`compact_append_only_history` rewrites an existing paged collection to pack
+eligible rows. Incrementally checkpointed tail writes can stay in ordinary
+row form until a later full checkpoint or explicit compaction.
 
 ## Operational errors
 

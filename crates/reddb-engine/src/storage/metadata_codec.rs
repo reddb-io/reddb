@@ -5,7 +5,7 @@ mod budget;
 mod sealed_series;
 use super::entity::{EntityId, UnifiedEntity};
 use super::metadata::{Metadata, MetadataValue};
-pub use sealed_series::pack_timeseries_records;
+pub use sealed_series::{pack_checkpoint_records, AppendOnlyBlockPolicy};
 
 fn read_entity(data: &[u8], version: u32) -> Result<UnifiedEntity, String> {
     super::entity_codec::read_entity_binary(data, &mut 0, version).map_err(invalid)
