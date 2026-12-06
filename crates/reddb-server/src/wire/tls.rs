@@ -191,12 +191,13 @@ pub fn auto_generate_cert(dir: &Path) -> Result<WireTlsConfig, Box<dyn std::erro
 pub fn build_tls_acceptor(
     config: &WireTlsConfig,
 ) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
-    Ok(TlsAcceptor::from(Arc::new(build_server_config(config)?)))
+    Ok(TlsAcceptor::from(Arc::new(build_server_config(config)?.0)))
 }
 
 pub(crate) fn build_server_config(
     config: &WireTlsConfig,
-) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+) -> Result<(ServerConfig, rustls::pki_types::CertificateDer<'static>), Box<dyn std::error::Error>>
+{
     // Ensure the ring crypto provider is installed
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -208,11 +209,12 @@ pub(crate) fn build_server_config(
     let key = rustls_pemfile::private_key(&mut io::BufReader::new(&key_pem[..]))?
         .ok_or("no private key found in PEM file")?;
 
+    let leaf = certs.first().ok_or("missing wire TLS certificate")?.clone();
     let server_config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
-    Ok(server_config)
+    Ok((server_config, leaf))
 }
 
 #[cfg(test)]

@@ -172,6 +172,11 @@ pub enum BackendMessage {
     /// client to reply with a `PasswordMessage` carrying the cleartext
     /// password to verify against the auth store.
     AuthenticationCleartextPassword,
+    AuthenticationSasl {
+        channel_binding: bool,
+    },
+    AuthenticationSaslContinue(String),
+    AuthenticationSaslFinal(String),
     /// `S` — ParameterStatus (server_version, client_encoding, ...).
     ParameterStatus {
         name: String,
@@ -439,6 +444,26 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
         BackendMessage::AuthenticationCleartextPassword => {
             // Subtype 3 = AuthenticationCleartextPassword.
             (b'R', vec![0, 0, 0, 3])
+        }
+        BackendMessage::AuthenticationSasl { channel_binding } => {
+            let mut buf = 10u32.to_be_bytes().to_vec();
+            if *channel_binding {
+                push_cstring(&mut buf, "SCRAM-SHA-256-PLUS");
+            }
+            push_cstring(&mut buf, "SCRAM-SHA-256");
+            buf.push(0);
+            (b'R', buf)
+        }
+        BackendMessage::AuthenticationSaslContinue(message)
+        | BackendMessage::AuthenticationSaslFinal(message) => {
+            let code = if matches!(msg, BackendMessage::AuthenticationSaslFinal(_)) {
+                12u32
+            } else {
+                11u32
+            };
+            let mut buf = code.to_be_bytes().to_vec();
+            buf.extend_from_slice(message.as_bytes());
+            (b'R', buf)
         }
         BackendMessage::ParameterStatus { name, value } => {
             let mut buf = Vec::with_capacity(name.len() + value.len() + 2);

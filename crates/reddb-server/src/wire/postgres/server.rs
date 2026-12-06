@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 
-use super::cancel::{Session, Sessions, SESSION};
 use super::catalog_views::translate_pg_catalog_query;
 use super::protocol::{
     read_frame, read_startup, write_frame, write_raw_byte, BackendMessage, ColumnDescriptor,
     DescribeTarget, FrontendMessage, PgWireError, TransactionStatus,
 };
+use super::session::{Session, Sessions, SESSION};
 use super::types::{pg_param_to_param_value, value_to_pg_wire_bytes, PgOid};
 use crate::auth::Role;
 use crate::runtime::query_request::{
@@ -37,6 +37,8 @@ pub struct PgWireConfig {
     /// sniff this to enable/disable features. RedDB advertises a
     /// recent-enough version to get the broadest client support.
     pub server_version: String,
+    /// Require a SCRAM proof when the listener has an enabled auth store.
+    pub scram_auth: bool,
     /// Optional TLS material. When set, an `SSLRequest` is answered with
     /// `'S'` and the connection is upgraded via a rustls handshake before
     /// the startup flow continues over the encrypted stream. The cert/key
@@ -54,11 +56,11 @@ pub struct PgWireConfig {
 /// connection flows through the same IAM/policy gates as native
 /// transports. `None` connections (loopback trust) run under the ambient
 /// embedded identity, preserving the pre-auth behaviour.
-struct PgAuthContext {
-    username: String,
-    role: Role,
-    tenant: Option<String>,
-    _lease: crate::auth::store::ConnectionLease,
+pub(super) struct PgAuthContext {
+    pub(super) username: String,
+    pub(super) role: Role,
+    pub(super) tenant: Option<String>,
+    pub(super) _lease: crate::auth::store::ConnectionLease,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +88,7 @@ impl Default for PgWireConfig {
         Self {
             bind_addr: "127.0.0.1:5432".to_string(),
             server_version: "15.0 (RedDB 3.1)".to_string(),
+            scram_auth: false,
             tls: None,
         }
     }
@@ -323,9 +326,10 @@ pub async fn start_pg_wire_listener_on(
     // the rustls handshake performed before the startup flow resumes.
     let tls_acceptor = match config.tls.as_ref() {
         Some(tls_cfg) => {
-            let mut tls = crate::wire::tls::build_server_config(tls_cfg)?;
+            let (mut tls, leaf) = crate::wire::tls::build_server_config(tls_cfg)?;
+            let binding = super::scram::certificate_binding(leaf.as_ref());
             tls.alpn_protocols.push(b"postgresql".to_vec());
-            Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+            Some((tokio_rustls::TlsAcceptor::from(Arc::new(tls)), binding))
         }
         None => None,
     };
@@ -387,7 +391,7 @@ async fn handle_connection<S>(
     stream: S,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
-    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    tls_acceptor: Option<(tokio_rustls::TlsAcceptor, Option<Vec<u8>>)>,
     sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
 where
@@ -398,7 +402,7 @@ where
     // Peek one byte without reading past the plaintext/TLS boundary.
     let mut stream = BufReader::with_capacity(1, stream);
     if with_handshake_deadline(stream.fill_buf()).await??.first() == Some(&0x16) {
-        let acceptor =
+        let (acceptor, binding) =
             tls_acceptor.ok_or_else(|| PgWireError::Protocol("TLS is disabled".into()))?;
         let tls = with_handshake_deadline(acceptor.accept(stream)).await??;
         if tls.get_ref().1.alpn_protocol() != Some(b"postgresql") {
@@ -406,7 +410,7 @@ where
                 "direct TLS requires postgresql ALPN".into(),
             ));
         }
-        return serve_session_after_tls(tls, runtime, config, sessions).await;
+        return serve_session_after_tls(tls, runtime, config, sessions, binding.as_deref()).await;
     }
     // Bound the whole pre-session negotiation. `read_startup` and the rustls
     // handshake both block on the peer, and neither had a deadline: a client
@@ -421,14 +425,21 @@ where
             .map_err(PgWireError::from)??;
         match startup {
             FrontendMessage::SslRequest => {
-                if let Some(acceptor) = tls_acceptor.as_ref() {
+                if let Some((acceptor, binding)) = tls_acceptor.as_ref() {
                     // 'S' = SSL supported. Perform the rustls handshake and
                     // hand the encrypted stream to the session driver.
                     write_raw_byte(&mut stream, b'S').await?;
                     let tls_stream =
                         crate::wire::admission::with_handshake_deadline(acceptor.accept(stream))
                             .await??;
-                    return serve_session_after_tls(tls_stream, runtime, config, sessions).await;
+                    return serve_session_after_tls(
+                        tls_stream,
+                        runtime,
+                        config,
+                        sessions,
+                        binding.as_deref(),
+                    )
+                    .await;
                 }
                 // 'N' = not supported — client continues in plaintext and
                 // re-sends a normal Startup on the same socket.
@@ -442,7 +453,7 @@ where
                 continue;
             }
             FrontendMessage::Startup(params) => {
-                return run_pg_session(stream, runtime, config, false, params, sessions).await;
+                return run_pg_session(stream, runtime, config, None, params, sessions).await;
             }
             FrontendMessage::CancelRequest { pid, key } => {
                 sessions
@@ -470,6 +481,7 @@ async fn serve_session_after_tls<S>(
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
     sessions: Arc<Mutex<Sessions>>,
+    binding: Option<&[u8]>,
 ) -> Result<(), PgWireError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -481,7 +493,15 @@ where
                 continue;
             }
             FrontendMessage::Startup(params) => {
-                return run_pg_session(stream, runtime, config, true, params, sessions).await;
+                return run_pg_session(
+                    stream,
+                    runtime,
+                    config,
+                    Some(TlsBinding(binding)),
+                    params,
+                    sessions,
+                )
+                .await;
             }
             FrontendMessage::CancelRequest { pid, key } => {
                 sessions
@@ -516,14 +536,16 @@ async fn reject_version<S: AsyncWrite + Unpin>(stream: &mut S, v: u32) -> Result
     .await
 }
 
-/// Authenticate a `Startup` and drive the query loop over `stream`.
-/// `over_tls` records whether the transport is encrypted, which gates the
-/// cleartext-password posture in [`authenticate_startup`].
+/// A TLS connection can offer SCRAM-PLUS when its certificate supplies a
+/// supported tls-server-end-point digest.
+#[derive(Clone, Copy)]
+struct TlsBinding<'a>(Option<&'a [u8]>);
+
 async fn run_pg_session<S>(
     mut stream: S,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
-    over_tls: bool,
+    tls: Option<TlsBinding<'_>>,
     params: super::protocol::StartupParams,
     sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
@@ -545,17 +567,25 @@ where
         .await?;
     }
     let auth_context =
-        match authenticate_startup(&mut stream, &runtime, &config, over_tls, &params).await? {
+        match authenticate_startup(&mut stream, &runtime, &config, tls, &params).await? {
             Some(context) => context,
             // Authentication failed: the error frame was already sent and
             // the socket must close.
             None => return Ok(()),
         };
 
-    let session = Session::register(sessions, version)?;
+    let session = Session::register(sessions, version, Arc::clone(&runtime))?;
     send_startup_ready(&mut stream, &config, &params, &session).await?;
+    use std::future::{poll_fn, Future};
+    let mut commands = std::pin::pin!(run_commands(stream, runtime, auth_context));
     SESSION
-        .scope(session, run_commands(stream, runtime, auth_context))
+        .scope(
+            session,
+            poll_fn(|cx| {
+                let _scope = SESSION.with(Session::enter);
+                commands.as_mut().poll(cx)
+            }),
+        )
         .await
 }
 
@@ -607,7 +637,7 @@ where
                     if matches!(frame, FrontendMessage::Query(_)) {
                         write_frame(
                             &mut stream,
-                            &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+                            &BackendMessage::ReadyForQuery(transaction_status()),
                         )
                         .await?;
                     } else {
@@ -697,7 +727,7 @@ where
                 discard_until_sync = false;
                 write_frame(
                     &mut stream,
-                    &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+                    &BackendMessage::ReadyForQuery(transaction_status()),
                 )
                 .await?;
             }
@@ -714,7 +744,7 @@ where
                 .await?;
                 write_frame(
                     &mut stream,
-                    &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+                    &BackendMessage::ReadyForQuery(transaction_status()),
                 )
                 .await?;
             }
@@ -727,7 +757,7 @@ where
                 .await?;
                 write_frame(
                     &mut stream,
-                    &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+                    &BackendMessage::ReadyForQuery(transaction_status()),
                 )
                 .await?;
             }
@@ -1136,6 +1166,9 @@ fn execute_pg_query_result(
     sql: &str,
     params: &[ParamValue],
 ) -> Result<crate::runtime::OwnedQueryResult, String> {
+    if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
+        return result.map_err(|error| error.to_string());
+    }
     let executor = QueryRequestExecutor::new(runtime, prepared_registry);
     let bound = executor
         .bind(QueryRequest::prepared(prepared_id, params.to_vec()))
@@ -1397,7 +1430,7 @@ async fn authenticate_startup<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
     config: &PgWireConfig,
-    over_tls: bool,
+    tls: Option<TlsBinding<'_>>,
     params: &super::protocol::StartupParams,
 ) -> Result<Option<Option<PgAuthContext>>, PgWireError>
 where
@@ -1406,7 +1439,7 @@ where
     let auth_store = runtime.auth_store().filter(|store| store.is_enabled());
     let Some(auth_store) = auth_store else {
         // No credentials configured: trust survives for loopback only.
-        if is_loopback_bind(&config.bind_addr) {
+        if !config.scram_auth && is_loopback_bind(&config.bind_addr) {
             return Ok(Some(None));
         }
         send_error(stream, "28P01", "password authentication failed").await?;
@@ -1417,7 +1450,15 @@ where
     // non-loopback link: it would traverse the network in the clear.
     // Clients must connect with `sslmode=require` (TLS) to authenticate
     // against a remote bind.
-    if !over_tls && !is_loopback_bind(&config.bind_addr) {
+    if config.scram_auth {
+        let principal =
+            crate::auth::UserId::from_parts(params.get("tenant"), params.get("user").unwrap_or(""));
+        let context =
+            super::scram::authenticate(stream, &auth_store, principal, tls.and_then(|tls| tls.0))
+                .await?;
+        return Ok(context.map(Some));
+    }
+    if tls.is_none() && !is_loopback_bind(&config.bind_addr) {
         send_error(
             stream,
             "28000",
@@ -1503,11 +1544,7 @@ where
     )
     .await?;
 
-    write_frame(
-        stream,
-        &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-    )
-    .await?;
+    write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
     Ok(())
 }
 
@@ -1558,30 +1595,32 @@ where
         Ok(body) => body,
         Err(message) => {
             send_error(stream, "42601", message).await?;
-            return write_frame(
-                stream,
-                &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-            )
-            .await;
+            return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
         }
     };
     if sql.is_empty() {
         write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
-        write_frame(
-            stream,
-            &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-        )
-        .await?;
+        write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
         return Ok(());
     }
 
+    if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
+        match result {
+            Ok(result) => emit_success_result(stream, &result).await?,
+            Err(error) => {
+                send_error(
+                    stream,
+                    classify_sqlstate(&error.to_string()),
+                    &crate::api::client_facing_message(&error),
+                )
+                .await?
+            }
+        }
+        return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+    }
     if let Some(tag) = pg_session_compat_command_tag(sql) {
         write_frame(stream, &BackendMessage::CommandComplete(tag.to_string())).await?;
-        write_frame(
-            stream,
-            &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-        )
-        .await?;
+        write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
         return Ok(());
     }
 
@@ -1620,11 +1659,7 @@ where
         }
     }
 
-    write_frame(
-        stream,
-        &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-    )
-    .await?;
+    write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
     Ok(())
 }
 
@@ -1876,6 +1911,8 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
         "insert" => format!("INSERT 0 {}", result.affected_rows),
         "update" => format!("UPDATE {}", result.affected_rows),
         "delete" => format!("DELETE {}", result.affected_rows),
+        "rollback_to_savepoint" => "ROLLBACK".into(),
+        "release_savepoint" => "RELEASE".into(),
         other => other.to_uppercase(),
     }
 }
@@ -2049,10 +2086,61 @@ fn record_field_names(record: &UnifiedRecord) -> Vec<String> {
         .collect()
 }
 
-async fn send_error<S>(stream: &mut S, code: &str, message: &str) -> Result<(), PgWireError>
+fn transaction_status() -> TransactionStatus {
+    SESSION
+        .try_with(Session::status)
+        .unwrap_or(TransactionStatus::Idle)
+}
+
+const FAILED_TRANSACTION: &str =
+    "current transaction is aborted, commands ignored until end of transaction block";
+
+fn recover_failed_transaction(
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
+    sql: &str,
+) -> Option<Result<crate::runtime::OwnedQueryResult, crate::RedDBError>> {
+    if transaction_status() != TransactionStatus::Failed {
+        return None;
+    }
+    use reddb_rql::ast::TxnControl;
+    let sql = match reddb_rql::modes::parse_multi(sql) {
+        Ok(QueryExpr::TransactionControl(TxnControl::Commit | TxnControl::Rollback)) => "ROLLBACK",
+        Ok(QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(_))) => sql,
+        _ => return Some(Err(crate::RedDBError::Query(FAILED_TRANSACTION.into()))),
+    };
+    let result = run_runtime_blocking(|| {
+        execute_with_pg_auth_context(auth_context, || {
+            runtime
+                .execute_query(sql)
+                .and_then(|result| runtime.own_query_result(result))
+        })
+    });
+    if result.is_ok() {
+        SESSION.with(|session| {
+            session
+                .failed
+                .store(false, std::sync::atomic::Ordering::Relaxed)
+        });
+    }
+    Some(result)
+}
+
+pub(super) async fn send_error<S>(
+    stream: &mut S,
+    code: &str,
+    message: &str,
+) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
+    if transaction_status() == TransactionStatus::InTransaction {
+        SESSION.with(|session| {
+            session
+                .failed
+                .store(true, std::sync::atomic::Ordering::Relaxed)
+        });
+    }
     write_frame(
         stream,
         &BackendMessage::ErrorResponse {
@@ -2069,6 +2157,9 @@ where
 /// common psql / JDBC paths.
 fn classify_sqlstate(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
+    if msg.contains(FAILED_TRANSACTION) {
+        return "25P02";
+    }
     if lower.contains("duration:query_cancelled:request_deadline") {
         return "57014";
     }
@@ -2131,6 +2222,60 @@ mod tests {
     use crate::storage::query::unified::UnifiedResult;
     use reddb_rql::modes::QueryMode;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn pg_transactions_are_session_scoped_and_report_failed_state() {
+        let rt = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        rt.execute_query("CREATE TABLE session_tx (id INT)")
+            .expect("create table");
+        let sessions = Arc::new(Mutex::new(Sessions::default()));
+        let connect = || {
+            let (io, peer) = tokio::io::duplex(8192);
+            let server = tokio::spawn(handle_connection(
+                io,
+                rt.clone(),
+                Default::default(),
+                None,
+                sessions.clone(),
+            ));
+            (server, peer)
+        };
+        async fn query(
+            io: &mut tokio::io::DuplexStream,
+            sql: &str,
+            status: u8,
+        ) -> Vec<(u8, Vec<u8>)> {
+            write_frontend_frame(io, b'Q', cstring_body(sql)).await;
+            let frames = read_until_ready(io).await;
+            assert_eq!(
+                frames.last().expect("ready"),
+                &(b'Z', vec![status]),
+                "{sql}"
+            );
+            frames
+        }
+        let (one, mut a) = connect();
+        let (two, mut b) = connect();
+        for client in [&mut a, &mut b] {
+            write_startup(client).await;
+            read_until_ready(client).await;
+            let frames = query(client, "BEGIN", b'T').await;
+            assert_eq!(frames[0].0, b'C');
+        }
+        query(&mut a, "SAVEPOINT here", b'T').await;
+        query(&mut a, "SELECT * FROM absent_table", b'E').await;
+        let blocked = query(&mut a, "SELECT 1", b'E').await;
+        assert_eq!(error_response_field(&blocked[0].1, b'C'), Some("25P02"));
+        query(&mut a, "ROLLBACK TO SAVEPOINT here", b'T').await;
+        query(&mut a, "INSERT INTO session_tx (id) VALUES (7)", b'T').await;
+        drop(a);
+        one.await.expect("first task").expect("disconnect");
+        query(&mut b, "ROLLBACK", b'I').await;
+        let remaining = query(&mut b, "SELECT id FROM session_tx", b'I').await;
+        assert!(!remaining.iter().any(|(tag, _)| *tag == b'D'));
+        drop(b);
+        two.await.expect("second task").expect("disconnect");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn negotiated_backend_key_cancels_only_the_running_query() {
