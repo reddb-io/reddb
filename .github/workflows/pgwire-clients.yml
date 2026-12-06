@@ -66,7 +66,7 @@ jobs:
         if: inputs.export_server
         run: |
           cargo check --locked
-          cargo test --locked --test grouped_general_multimodel declared_sql_timestamps_survive_reopen
+          cargo test --locked --test grouped_general_multimodel e2e_reserved_system_fields
 
       - name: Upload PG-Wire proxy log
         if: always()

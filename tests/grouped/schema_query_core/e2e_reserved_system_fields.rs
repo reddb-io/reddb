@@ -263,3 +263,16 @@ fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
         "application timestamps must be retained in the native row"
     );
 }
+
+#[test]
+fn metadata_only_alter_cannot_expose_envelope_times_as_application_data() {
+    let rt = runtime();
+    rt.execute_query("CREATE TABLE existing (id INT PRIMARY KEY)")
+        .expect("ordinary table");
+    rt.execute_query("INSERT INTO existing (id) VALUES (1)")
+        .expect("legacy row");
+    let error = rt
+        .execute_query("ALTER TABLE existing ADD COLUMN created_at BIGINT")
+        .expect_err("changing timestamp interpretation requires migrating existing rows");
+    assert!(error.to_string().contains("requires a row migration"));
+}

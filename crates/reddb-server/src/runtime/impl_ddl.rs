@@ -987,11 +987,29 @@ impl RedDBRuntime {
         let store = self.inner.db.store();
 
         // Verify the table exists.
-        if store.get_collection(&query.name).is_none() {
-            return Err(RedDBError::NotFound(format!(
-                "table '{}' not found",
-                query.name
-            )));
+        let manager = store
+            .get_collection(&query.name)
+            .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.name)))?;
+        // This ALTER path changes only metadata. Existing rows keep their field
+        // layout, so adding a shadowing column would expose envelope values and
+        // dropping one would continue exposing the old application values.
+        if manager.count() != 0
+            && query.operations.iter().any(|operation| {
+                use crate::reserved_fields::is_sql_timestamp_column;
+                match operation {
+                    AlterOperation::AddColumn(column) => is_sql_timestamp_column(&column.name),
+                    AlterOperation::DropColumn(name) => is_sql_timestamp_column(name),
+                    AlterOperation::RenameColumn { from, to } => {
+                        is_sql_timestamp_column(from) || is_sql_timestamp_column(to)
+                    }
+                    _ => false,
+                }
+            })
+        {
+            return Err(RedDBError::Query(
+                "changing declared timestamp columns on populated tables requires a row migration"
+                    .into(),
+            ));
         }
 
         let mut messages = Vec::new();
