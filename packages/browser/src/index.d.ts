@@ -139,6 +139,8 @@ export function createInteropDatabaseSession(options?: { worker?: Worker }): Dat
 export function openEmbedded(options?: {
   name?: string
   create?: boolean
+  /** Restore a .rdb into a new named OPFS file. */
+  backup?: Uint8Array
   worker?: Worker
   /** Statements to execute only on creation, before returning the new database. */
   initialSql?: readonly string[]
@@ -147,6 +149,9 @@ export function openEmbedded(options?: {
   allowProviderRequests?: boolean
 }): Promise<{
   invoke(method: string, params?: Record<string, unknown>): Promise<unknown>
+  readonly cache: import('./wasm/embedded-driver.js').RedDB['cache']
+  /** Copy the recoverable .rdb including its committed WAL. Requires a named database. */
+  exportBackup(): Promise<Uint8Array>
   query(sql: string, params?: readonly unknown[]): Promise<{
     columns: string[]; rows: unknown[][]; statement: string; affected: number | { $uint: string }
   }>

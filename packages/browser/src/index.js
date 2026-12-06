@@ -192,25 +192,36 @@ export async function openDatabase(options) {
 }
 
 /** Open the same embedded RPC session as native drivers, in memory or a named OPFS file. */
-export async function openEmbedded({ name, create = false, worker, initialSql = [], memoryBudgetBytes, allowProviderRequests = false } = {}) {
+export async function openEmbedded({ name, create = false, worker, backup, initialSql = [], memoryBudgetBytes, allowProviderRequests = false } = {}) {
   if (name !== undefined) validateFileOptions(name, create)
   if (!Array.isArray(initialSql) || initialSql.some(sql => typeof sql !== 'string')) {
     throw new BrowserError('INVALID_ARGUMENT', 'Expected an array of initial SQL statements')
   }
-  const client = createClient(worker, { name, create, initialSql, memoryBudgetBytes, allowProviderRequests })
+  if (backup !== undefined) {
+    if (name === undefined || initialSql.length) throw new BrowserError('INVALID_ARGUMENT', 'Restore requires a file name and no initial SQL')
+    validateBackup(backup)
+  }
+  const { RedDB } = await loadEmbeddedDriver()
+  const client = createClient(worker, { name, create, backup, initialSql, memoryBudgetBytes, allowProviderRequests })
   await client.ready
   const invoke = (method, params = {}) => client.call('invoke', { method, params })
   return {
     invoke,
+    cache: new RedDB({ call: invoke, close: client.closeFile }, { transport: 'embedded' }).cache,
+    exportBackup: () => client.call('exportBackup'),
     query: (sql, params = []) => invoke('query', { sql, params, result_format: 'table' }),
     close: client.closeFile,
   }
 }
 
+function loadEmbeddedDriver() {
+  const moduleUrl = new URL('./wasm/embedded-driver.js', import.meta.url)
+  return import(/* @vite-ignore */ moduleUrl.href)
+}
+
 /** Native JavaScript SDK helpers over the embedded WebAssembly transport. */
 export async function connect(uri, { worker, auth, memoryBudgetBytes, allowProviderRequests = false } = {}) {
-  const moduleUrl = new URL('./wasm/embedded-driver.js', import.meta.url)
-  const { RedDB, RedDBError, parseUri } = await import(/* @vite-ignore */ moduleUrl.href)
+  const { RedDB, RedDBError, parseUri } = await loadEmbeddedDriver()
   const parsed = parseUri(uri)
   if (parsed.kind !== 'embedded') throw new RedDBError('EMBEDDED_ONLY', 'Expected an embedded RedDB URI')
   if (auth || parsed.username || parsed.token || parsed.apiKey) {
@@ -340,12 +351,15 @@ export function createInteropDatabaseSession(options = {}) {
   }
 }
 
-/** Restore a native .rdb backup to a new, exclusively owned OPFS filename. */
-export async function restoreDatabase(options) {
-  const backup = options?.backup
+function validateBackup(backup) {
   if (!(backup instanceof Uint8Array) || !backup.byteLength || backup.byteLength > MAX_DATABASE_BACKUP_BYTES) {
     throw new BrowserError('INVALID_ARGUMENT', 'Expected a nonempty .rdb backup of at most 256 MiB as Uint8Array')
   }
+}
+
+/** Restore a native .rdb backup to a new, exclusively owned OPFS filename. */
+export async function restoreDatabase(options) {
+  validateBackup(options?.backup)
   return databaseMethods(await openFile(options, 'restoreDatabase'))
 }
 

@@ -446,6 +446,41 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
   } finally { await browser.close() }
 })
 
+for (const name of selected) test(`${name}: embedded backups retain committed data and leave the owner and transaction live`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const db = await openEmbedded({ name: 'source', create: true })
+      try {
+        await db.query('CREATE TABLE items (id INTEGER)')
+        await db.query('INSERT INTO items (id) VALUES (1)')
+        const cache = db.cache('fares')
+        await cache.put('route', 'owner', { ttl_ms: 30_000 })
+        await db.invoke('tx.begin')
+        await db.invoke('insert', { collection: 'items', payload: { id: 2 } })
+        const backup = await db.exportBackup()
+        const rows = async handle => (await handle.query('SELECT id FROM items ORDER BY id')).rows
+        let busy, exists, invalid
+        try { await openEmbedded({ name: 'source', backup }) } catch (error) { busy = error.code }
+        const copy = await openEmbedded({ name: 'copy', backup })
+        let restored
+        try { restored = await rows(copy) } finally { await copy.close() }
+        try { await openEmbedded({ name: 'copy', backup }) } catch (error) { exists = error.code }
+        try { await openEmbedded({ name: 'damaged', backup: new Uint8Array([1, 2, 3]) }) }
+        catch { try { await openEmbedded({ name: 'damaged' }) } catch (error) { invalid = error.code } }
+        await db.invoke('tx.commit')
+        return { restored, committed: await rows(db), busy, exists, invalid,
+          cached: new TextDecoder().decode(await cache.get('route')) }
+      } finally { await db.close() }
+    }, prefix)
+    assert.deepEqual(result, { restored: [[1]], committed: [[1], [2]], busy: 'FILE_BUSY',
+      exists: 'DATABASE_EXISTS', invalid: 'DATABASE_NOT_FOUND', cached: 'owner' })
+  } finally { await browser.close() }
+})
+
 for (const name of selected) test(`${name}: native JS driver helpers and lossless parameters in each embedded mode`, async () => {
   const browser = await browsers[name].launch()
   try {

@@ -105,7 +105,7 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
             getSize: fileIo.getSize, truncate: fileIo.truncate, flush: fileIo.flush,
             read: (buffer, { at }) => fileIo.readAt(buffer, at),
             write: (buffer, { at }) => fileIo.writeAt(buffer, at),
-          }, created, { initialSql: created ? initialSql : undefined, memoryBudgetBytes, allowProviderRequests })
+          }, created && !restoring, { initialSql: created && !restoring ? initialSql : undefined, memoryBudgetBytes, allowProviderRequests })
         } else if (sqlDatabase) database = created && !restoring
           ? wasm.BrowserDatabase.create(fileIo, name, Date.now())
           : wasm.BrowserDatabase.open(fileIo, name)
@@ -154,7 +154,6 @@ function backupBytes(value) {
 }
 
 function exportBackup() {
-  database.checkHealthy()
   const size = synchronous(access.getSize())
   if (!Number.isSafeInteger(size) || size < 1 || size > MAX_DATABASE_BACKUP_BYTES) {
     throw error('BACKUP_SIZE_LIMIT', 'Database backups must fit within 256 MiB')
@@ -174,7 +173,10 @@ async function execute(method, params) {
   if (method === 'initialize' || method === 'info') return initialize()
   if (method === 'openEmbedded') {
     if (embedded || artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns a database')
-    if (params.name !== undefined) return open(params.name, 'embedded', params.create, { initialSql: params.initialSql, memoryBudgetBytes: params.memoryBudgetBytes, allowProviderRequests: params.allowProviderRequests })
+    if (params.name !== undefined) return open(params.name, 'embedded', params.create, {
+      backup: params.backup === undefined ? undefined : backupBytes(params.backup),
+      initialSql: params.initialSql, memoryBudgetBytes: params.memoryBudgetBytes, allowProviderRequests: params.allowProviderRequests,
+    })
     if (params.path !== undefined) {
       const segments = params.path.replace(/^\/+/, '').split('/')
       if (segments.some(part => !part || part === '.' || part === '..' || part.includes('\\') || part.includes('\0'))) {
@@ -186,6 +188,16 @@ async function execute(method, params) {
     return
   }
   if (method === 'invoke' && embedded) return embedded.invoke(params.method, params.params)
+  if (method === 'exportBackup' && embedded) {
+    if (!access) throw error('INVALID_ARGUMENT', 'Export requires a named OPFS database')
+    // All acknowledged commits are in the canonical file, including its WAL.
+    // The worker serializes this copy with every operation on the exclusive owner.
+    try { return exportBackup() }
+    catch (failure) {
+      if (failure.code === 'BACKUP_SIZE_LIMIT') throw failure
+      throw error('EMBEDDED_FAILED', failure.message)
+    }
+  }
   if (method === 'open') return open(params.name)
   if (method === 'restoreDatabase') return open(params.name, 'database', false, { backup: backupBytes(params.backup) })
   if (method === 'openDatabase') {
@@ -259,7 +271,7 @@ async function execute(method, params) {
       return database.readQuery(params.sql, params.params, params.scopes)
     }
     if (method === 'exportBackup') {
-      try { return exportBackup() }
+      try { database.checkHealthy(); return exportBackup() }
       catch (failure) {
         if (failure.code !== 'DATABASE_ERROR' && failure.code !== 'BACKUP_SIZE_LIMIT') {
           release()

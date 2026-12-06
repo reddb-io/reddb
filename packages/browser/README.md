@@ -23,7 +23,10 @@ Use `memory://` for an isolated in-memory session, `tmp://` for a temporary
 file, or `file:///folder/name.rdb` for persistence within this browser origin.
 `openEmbedded({ name, create: true })` exposes the same session as raw JSON-RPC
 through `invoke(method, params)`. Its `query(sql, params)` returns projected
-columns and positional rows. The existing `openDatabase` API provides local
+columns and positional rows. The same handle provides `db.cache('fares')`.
+For a named database, `await db.exportBackup()` copies the .rdb under its
+existing file lock. Restore the image with `openEmbedded({ name, backup })`
+using a new name. The existing `openDatabase` API provides local
 Vault and scoped inspection. Native TCP listeners and remote gRPC connections
 require a host outside the browser.
 
