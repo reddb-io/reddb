@@ -1,0 +1,11 @@
+{
+  "name": "@reddb-io/design-system",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./base": "./base.ts",
+    "./base/illustrations": "./base-illustrations.ts",
+    "./app": "./app.ts",
+    "./base/recipes": "./base-recipes.ts"
+  }
+}

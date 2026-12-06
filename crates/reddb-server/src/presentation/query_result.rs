@@ -21,6 +21,7 @@
 
 use std::fmt::Write;
 
+#[cfg(not(target_family = "wasm"))]
 use crate::grpc::proto::QueryReply;
 use crate::json::{Map, Value as JsonValue};
 use crate::runtime::RuntimeQueryResult;
@@ -88,6 +89,7 @@ pub(crate) fn summary_frame(
 
 /// Takes the result by value so the pre-serialized JSON fast path can
 /// move the string instead of cloning it on every scan reply.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn proto_reply(
     result: RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -96,6 +98,7 @@ pub(crate) fn proto_reply(
     proto_reply_view(std::borrow::Cow::Owned(result), entity_types, capabilities)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn owned_proto_reply(
     result: crate::runtime::OwnedQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -104,6 +107,7 @@ pub(crate) fn owned_proto_reply(
     result.render(|value| proto_reply_view(value, entity_types, capabilities))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn proto_reply_view(
     value: std::borrow::Cow<'_, RuntimeQueryResult>,
     entity_types: &Option<Vec<String>>,
@@ -349,6 +353,48 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
     );
 
     JsonValue::Object(envelope)
+}
+
+/// Positional rows follow the SQL projection, including for an empty result.
+pub(crate) fn tagged_table(result: &RuntimeQueryResult) -> JsonValue {
+    let columns = &result.result.columns;
+    let rows = result
+        .result
+        .records
+        .iter()
+        .map(|record| {
+            JsonValue::Array(
+                columns
+                    .iter()
+                    .map(|name| record.get(name).map_or(JsonValue::Null, tagged_value))
+                    .collect(),
+            )
+        })
+        .collect();
+    JsonValue::Object(
+        [
+            (
+                "columns".into(),
+                JsonValue::Array(
+                    columns
+                        .iter()
+                        .map(|name| JsonValue::String(name.to_string()))
+                        .collect(),
+                ),
+            ),
+            ("rows".into(), JsonValue::Array(rows)),
+            (
+                "affected".into(),
+                tagged_value(&Value::UnsignedInteger(result.affected_rows)),
+            ),
+            (
+                "statement".into(),
+                JsonValue::String(result.statement_type.to_string()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    )
 }
 
 pub(crate) fn tagged_record(record: &UnifiedRecord) -> JsonValue {

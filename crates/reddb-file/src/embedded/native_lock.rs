@@ -7,9 +7,43 @@
 use std::fs::File;
 use std::io;
 
+#[cfg(not(target_os = "wasi"))]
 const WRITER_BYTE: u64 = 1 << 62;
 
+// WASI preview 1 exposes descriptor I/O but lacks advisory locks. The
+// browser host owns the OPFS handle exclusively and tracks locks by inode
+// and descriptor until fd_close. Publication and lifetime fences are disjoint.
+#[cfg(target_os = "wasi")]
+fn host_lock(file: &File, kind: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[link(wasm_import_module = "reddb_host")]
+    extern "C" {
+        fn file_lock(fd: i32, kind: u32) -> i32;
+    }
+    // SAFETY: the descriptor remains open for this synchronous host call.
+    match unsafe { file_lock(file.as_raw_fd(), kind) } {
+        0 => Ok(()),
+        1 => Err(io::ErrorKind::WouldBlock.into()),
+        _ => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
+pub(super) fn try_lock_sidecar(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "wasi")]
+    {
+        host_lock(file, 2)
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        file.try_lock().map_err(Into::into)
+    }
+}
+
 pub(super) fn try_lock_writer(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "wasi")]
+    {
+        host_lock(file, 3)
+    }
     #[cfg(windows)]
     {
         windows_lock(file, WRITER_BYTE, 1, true, true)
@@ -24,6 +58,7 @@ pub(super) fn try_lock_writer(file: &File) -> io::Result<()> {
         ofd_lock(file, WRITER_BYTE, 1, libc::F_WRLCK as _, false)
     }
     #[cfg(not(any(
+        target_os = "wasi",
         windows,
         target_os = "linux",
         target_os = "android",
@@ -40,6 +75,10 @@ pub(super) fn try_lock_writer(file: &File) -> io::Result<()> {
 }
 
 pub(super) fn lock_shared(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "wasi")]
+    {
+        host_lock(file, 1)
+    }
     #[cfg(windows)]
     {
         windows_lock(file, 0, WRITER_BYTE, false, false)
@@ -50,13 +89,17 @@ pub(super) fn lock_shared(file: &File) -> io::Result<()> {
     {
         ofd_lock(file, 0, WRITER_BYTE, libc::F_RDLCK as _, true)
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "wasi")))]
     {
-        fs2::FileExt::lock_shared(file)
+        file.lock_shared()
     }
 }
 
 pub(super) fn try_lock_shared(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "wasi")]
+    {
+        host_lock(file, 1)
+    }
     #[cfg(windows)]
     {
         windows_lock(file, 0, WRITER_BYTE, false, true)
@@ -67,13 +110,17 @@ pub(super) fn try_lock_shared(file: &File) -> io::Result<()> {
     {
         ofd_lock(file, 0, WRITER_BYTE, libc::F_RDLCK as _, false)
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "wasi")))]
     {
-        fs2::FileExt::try_lock_shared(file)
+        file.try_lock_shared().map_err(Into::into)
     }
 }
 
 pub(super) fn lock_exclusive(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "wasi")]
+    {
+        host_lock(file, 2)
+    }
     #[cfg(windows)]
     {
         windows_lock(file, 0, WRITER_BYTE, true, false)
@@ -84,13 +131,17 @@ pub(super) fn lock_exclusive(file: &File) -> io::Result<()> {
     {
         ofd_lock(file, 0, WRITER_BYTE, libc::F_WRLCK as _, true)
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "wasi")))]
     {
-        fs2::FileExt::lock_exclusive(file)
+        file.lock()
     }
 }
 
 pub(super) fn unlock(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "wasi")]
+    {
+        host_lock(file, 0)
+    }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -119,9 +170,9 @@ pub(super) fn unlock(file: &File) -> io::Result<()> {
     {
         ofd_lock(file, 0, WRITER_BYTE, libc::F_UNLCK as _, false)
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "wasi")))]
     {
-        fs2::FileExt::unlock(file)
+        file.unlock()
     }
 }
 

@@ -1,4 +1,4 @@
 input = "DROP VECTOR notes"
 expected_kind = "DropVector"
-source = "docs/query/ddl.md:157"
+source = "docs/legacy/query/ddl.md:157"
 kind = "positive"

@@ -124,7 +124,7 @@ Set `REDDB_MCP_URI` in the host environment for file-backed or remote targets; d
 
 ### LLM reference
 
-Use `docs/llms.txt` for the generated agent-facing RedDB reference. The docs site publishes the same file at `/llms.txt`, and MCP knowledge resources serve the same generated source sections.
+Use `docs/legacy/llms.txt` for the generated agent-facing RedDB reference. The docs site publishes the same file at `/llms.txt`, and MCP knowledge resources serve the same generated source sections.
 
 ## Development workflow
 

@@ -48,6 +48,13 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
                     walk_nested(edges, out);
                 }
                 Some(TableSource::Name(name)) => push_table(name, out),
+                Some(TableSource::Function { name, args, .. })
+                    if name.eq_ignore_ascii_case("directed_path_edges") =>
+                {
+                    if let Some(graph) = args.first() {
+                        push_table(graph, out);
+                    }
+                }
                 Some(TableSource::Function { .. }) | None => {}
             }
             for item in &t.select_items {
@@ -432,7 +439,17 @@ impl RedDBRuntime {
             QueryExpr::Table(t) if super::super::query_exec::table_query_is_storage_free(t) => {
                 return Ok(())
             }
-            QueryExpr::Table(t) => (Action::Select, Resource::table_from_name(&t.table)),
+            QueryExpr::Table(t) => {
+                let table = match &t.source {
+                    Some(reddb_rql::ast::TableSource::Function { name, args, .. })
+                        if name.eq_ignore_ascii_case("directed_path_edges") =>
+                    {
+                        args.first().unwrap_or(&t.table)
+                    }
+                    _ => &t.table,
+                };
+                (Action::Select, Resource::table_from_name(table))
+            }
             QueryExpr::RankOf(_) | QueryExpr::ApproxRankOf(_) | QueryExpr::RankRange(_) => {
                 (Action::Select, Resource::Database)
             }

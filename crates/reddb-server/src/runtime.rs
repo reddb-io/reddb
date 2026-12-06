@@ -124,7 +124,10 @@ impl SystemInfo {
 
     pub fn collect() -> Self {
         Self {
+            #[cfg(not(target_os = "wasi"))]
             pid: std::process::id(),
+            #[cfg(target_os = "wasi")]
+            pid: 0, // WASI preview 1 has no process ID.
             cpu_cores: std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1),
@@ -1224,6 +1227,7 @@ struct RuntimeInner {
     /// access JWT it mints, and the `/auth/browser/*` HTTP endpoints
     /// issue/rotate the access+refresh pair. `None` leaves the browser
     /// flow inert — default-deny, matching the WS endpoint itself.
+    #[cfg(not(target_family = "wasm"))]
     browser_token_authority:
         parking_lot::RwLock<Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>>,
     /// View registry (Phase 2.1 PG parity).
@@ -1725,6 +1729,7 @@ pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
 mod expr_eval;
 mod graph_dsl;
+mod directed_path;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;

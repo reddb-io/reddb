@@ -16,6 +16,7 @@
 
 use std::path::PathBuf;
 
+#[cfg(not(target_family = "wasm"))]
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::prelude::*;
@@ -115,6 +116,7 @@ impl Default for TelemetryConfig {
 /// AND the rotating file sink. Both writers run on their own
 /// dedicated background threads — the hot path only pushes onto
 /// an MPSC channel, never touches stdio syscalls directly.
+#[cfg(not(target_family = "wasm"))]
 pub struct TelemetryGuard {
     _stderr_worker: Option<WorkerGuard>,
     _file_worker: Option<WorkerGuard>,
@@ -126,6 +128,7 @@ pub struct TelemetryGuard {
 ///
 /// RedDB embedders that want to own the subscriber should simply not
 /// call this.
+#[cfg(not(target_family = "wasm"))]
 pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.level_filter));

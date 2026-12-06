@@ -1,7 +1,7 @@
 /**
  * SDK Helper Spec — conformance harness (JS driver).
  *
- * Ports the reference case list from `docs/spec/sdk-helpers.md` §12 (mirroring
+ * Ports the reference case list from `docs/legacy/spec/sdk-helpers.md` §12 (mirroring
  * the Rust harness at `crates/reddb-client/tests/conformance.rs`). Case IDs are
  * preserved verbatim (dots kept in the test label) so cross-driver CI
  * dashboards line up.

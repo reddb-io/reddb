@@ -3690,7 +3690,7 @@ fn run_migrate_from_redis_command(flags: &HashMap<String, FlagValue>) -> i32 {
         .unwrap_or_else(|| "redis-migration".to_string());
 
     if phase == "dual-write" {
-        let msg = "red migrate-from-redis does not own the dual-write shadow phase; use the documented application-owned helper pattern in docs/guides/migrate-redis-to-blob-cache.md";
+        let msg = "red migrate-from-redis does not own the dual-write shadow phase; use the documented application-owned helper pattern in docs/legacy/guides/migrate-redis-to-blob-cache.md";
         if json_mode {
             json_error("migrate-from-redis", msg);
         }

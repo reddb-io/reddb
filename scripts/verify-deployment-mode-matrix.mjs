@@ -5,7 +5,7 @@ import path from "node:path";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const matrixPath = path.resolve(
-  process.argv[2] ?? "docs/conformance/deployment-mode-matrix.json",
+  process.argv[2] ?? "docs/legacy/conformance/deployment-mode-matrix.json",
 );
 const requiredModes = ["serverless", "embedded", "server_replica", "cluster"];
 const validStatuses = new Set(["qualified", "partial", "missing"]);

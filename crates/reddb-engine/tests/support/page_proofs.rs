@@ -7,7 +7,13 @@ use reddb_engine::storage::{
 use reddb_file::page_proof::PageProofRoot;
 use std::sync::Arc;
 
-fn open(bytes: Option<Vec<u8>>) -> Arc<Pager<MemoryFile, NoWal>> {
+type TestPager = Pager<MemoryFile, NoWal>;
+
+#[expect(
+    clippy::arc_with_non_send_sync,
+    reason = "BTree owns an Arc; this in-memory pager is used by one test thread"
+)]
+fn open(bytes: Option<Vec<u8>>) -> Arc<TestPager> {
     let create = bytes.is_none();
     let mut file = bytes.map(MemoryFile::from_bytes).unwrap_or_default();
     file.incremental_sync = true;
@@ -129,14 +135,7 @@ fn replace(bytes: &mut [u8], page_id: u32, page: &Page) {
     bytes[offset..offset + PAGE_SIZE].copy_from_slice(page.as_bytes());
 }
 
-fn restored(
-    bytes: Vec<u8>,
-    root: u32,
-    proof: PageProofRoot,
-) -> (
-    Arc<Pager<MemoryFile, NoWal>>,
-    BTree<Pager<MemoryFile, NoWal>>,
-) {
+fn restored(bytes: Vec<u8>, root: u32, proof: PageProofRoot) -> (Arc<TestPager>, BTree<TestPager>) {
     let pager = open(Some(bytes));
     let tree =
         BTree::with_verified_root(Arc::clone(&pager), root, proof).expect("sealed generation");

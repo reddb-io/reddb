@@ -11,7 +11,7 @@ function read(relativePath) {
 
 test("queue FANOUT semantics are covered through consumer-visible delivery", () => {
   const tests = read("tests/integration_queue_timeseries.rs");
-  const docs = read("docs/data-models/queues.md");
+  const docs = read("docs/legacy/data-models/queues.md");
 
   assert.match(tests, /fn test_fanout_queue_broadcast_all_consumers_get_all_messages\(\)/);
   assert.match(tests, /let consumers = \["alice", "bob", "carol"\]/);
@@ -28,7 +28,7 @@ test("queue FANOUT semantics are covered through consumer-visible delivery", () 
 test("ALTER QUEUE SET MODE transition keeps in-flight WORK messages drainable", () => {
   const tests = read("tests/integration_queue_timeseries.rs");
   const runtime = read("crates/reddb-server/src/runtime/impl_queue.rs");
-  const docs = read("docs/data-models/queues.md");
+  const docs = read("docs/legacy/data-models/queues.md");
 
   assert.match(tests, /fn test_alter_queue_work_to_fanout_transition\(\)/);
   assert.match(tests, /QUEUE READ alerts CONSUMER alice COUNT 1/);

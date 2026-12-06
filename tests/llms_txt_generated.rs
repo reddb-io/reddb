@@ -1,11 +1,11 @@
-//! `docs/llms.txt` is generated, not hand-maintained (ADR 0061).
+//! `docs/legacy/llms.txt` is generated, not hand-maintained (ADR 0061).
 //!
 //! The file is assembled from the engine's own authorities: the RQL section is
 //! emitted by `reddb_rql::knowledge`, the same source the `reddb://knowledge/rql`
 //! MCP resource serves. This test owns the assembly and pins the contract:
 //!
-//! - `llms_txt_is_in_sync` fails if `docs/llms.txt` drifts from the generator.
-//! - run with `REGENERATE_LLMS=1` to (re)write `docs/llms.txt` from source.
+//! - `llms_txt_is_in_sync` fails if `docs/legacy/llms.txt` drifts from the generator.
+//! - run with `REGENERATE_LLMS=1` to (re)write `docs/legacy/llms.txt` from source.
 //! - `rql_section_matches_mcp_resource` proves the file's RQL section is byte
 //!   identical to what `red mcp` serves, so the two surfaces share one source.
 
@@ -15,11 +15,11 @@ use std::path::PathBuf;
 fn llms_txt_path() -> PathBuf {
     // CARGO_MANIFEST_DIR is the umbrella crate root == repo root.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("docs")
+        .join("docs/legacy")
         .join("llms.txt")
 }
 
-/// Assemble the full, generated `docs/llms.txt`. The stable header is the only
+/// Assemble the full, generated `docs/legacy/llms.txt`. The stable header is the only
 /// hand-authored prose; every fact-bearing section is generated from source.
 fn generate_llms_txt() -> String {
     let mut out = String::new();
@@ -36,9 +36,9 @@ emitted from source so it cannot drift from the engine.\n\n",
     );
     out.push_str(
         "New to RedDB? Every data model has a runnable, five-minute quickstart under \
-`docs/getting-started/` — one per model (relational, document, key-value, \
+`docs/legacy/getting-started/` — one per model (relational, document, key-value, \
 graph, vector, time-series, queue, spatial, VCS/time-travel, and ASK/RAG), \
-indexed at `docs/getting-started/quickstarts.md`. Each quickstart's RQL is \
+indexed at `docs/legacy/getting-started/quickstarts.md`. Each quickstart's RQL is \
 executed by the docs CI lane, so its examples stay runnable.\n\n",
     );
     out.push_str(&reddb_rql::knowledge::rql_llms_section());
@@ -54,10 +54,10 @@ executed by the docs CI lane, so its examples stay runnable.\n\n",
 fn extract_section<'a>(contents: &'a str, begin: &str, end: &str) -> &'a str {
     let start = contents
         .find(begin)
-        .unwrap_or_else(|| panic!("docs/llms.txt is missing the {begin:?} marker"));
+        .unwrap_or_else(|| panic!("docs/legacy/llms.txt is missing the {begin:?} marker"));
     let stop = contents
         .find(end)
-        .unwrap_or_else(|| panic!("docs/llms.txt is missing the {end:?} marker"));
+        .unwrap_or_else(|| panic!("docs/legacy/llms.txt is missing the {end:?} marker"));
     contents[start..stop + end.len()].trim()
 }
 
@@ -67,7 +67,7 @@ fn llms_txt_is_in_sync() {
     let generated = generate_llms_txt();
 
     if std::env::var_os("REGENERATE_LLMS").is_some() {
-        fs::write(&path, &generated).expect("write docs/llms.txt");
+        fs::write(&path, &generated).expect("write docs/legacy/llms.txt");
         return;
     }
 
@@ -81,7 +81,7 @@ llms_txt_generated llms_txt_is_in_sync` to generate it.",
 
     assert_eq!(
         on_disk, generated,
-        "docs/llms.txt is out of sync with the generator. Run \
+        "docs/legacy/llms.txt is out of sync with the generator. Run \
 `REGENERATE_LLMS=1 cargo test --test llms_txt_generated llms_txt_is_in_sync` to \
 regenerate it."
     );
@@ -90,13 +90,13 @@ regenerate it."
 #[test]
 fn rql_section_matches_mcp_resource() {
     let path = llms_txt_path();
-    let on_disk = fs::read_to_string(&path).expect("read docs/llms.txt");
+    let on_disk = fs::read_to_string(&path).expect("read docs/legacy/llms.txt");
     let section = extract_section(
         &on_disk,
         reddb_rql::knowledge::LLMS_BEGIN_MARKER,
         reddb_rql::knowledge::LLMS_END_MARKER,
     );
-    // The same generated source feeds docs/llms.txt and the MCP resource.
+    // The same generated source feeds docs/legacy/llms.txt and the MCP resource.
     assert_eq!(section, reddb_rql::knowledge::rql_llms_section());
     assert!(section.contains(&reddb_rql::knowledge::rql_reference_markdown()));
 }
@@ -104,13 +104,13 @@ fn rql_section_matches_mcp_resource() {
 #[test]
 fn types_section_matches_mcp_resource() {
     let path = llms_txt_path();
-    let on_disk = fs::read_to_string(&path).expect("read docs/llms.txt");
+    let on_disk = fs::read_to_string(&path).expect("read docs/legacy/llms.txt");
     let section = extract_section(
         &on_disk,
         reddb_types::knowledge::LLMS_BEGIN_MARKER,
         reddb_types::knowledge::LLMS_END_MARKER,
     );
-    // The same generated source feeds docs/llms.txt and the MCP resource.
+    // The same generated source feeds docs/legacy/llms.txt and the MCP resource.
     assert_eq!(section, reddb_types::knowledge::type_llms_section());
     assert!(section.contains(&reddb_types::knowledge::type_reference_markdown()));
 }
@@ -118,13 +118,13 @@ fn types_section_matches_mcp_resource() {
 #[test]
 fn connection_section_matches_mcp_resource() {
     let path = llms_txt_path();
-    let on_disk = fs::read_to_string(&path).expect("read docs/llms.txt");
+    let on_disk = fs::read_to_string(&path).expect("read docs/legacy/llms.txt");
     let section = extract_section(
         &on_disk,
         reddb_wire::knowledge::LLMS_BEGIN_MARKER,
         reddb_wire::knowledge::LLMS_END_MARKER,
     );
-    // The same generated source feeds docs/llms.txt and the MCP resource.
+    // The same generated source feeds docs/legacy/llms.txt and the MCP resource.
     assert_eq!(section, reddb_wire::knowledge::connection_llms_section());
     let reference = reddb_wire::knowledge::connection_reference_markdown();
     assert!(section.contains(reference.trim_end()));

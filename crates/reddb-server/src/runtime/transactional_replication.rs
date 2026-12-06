@@ -362,7 +362,7 @@ impl RedDBRuntime {
         if outbox_xid != 0
             && payloads.iter().any(|payload| {
                 payload.len().saturating_mul(2).saturating_add(96)
-                    > crate::grpc::RedDBGrpcServer::max_message_bytes().saturating_sub(64 * 1024)
+                    > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
             })
         {
             return Err(RedDBError::InvalidOperation(

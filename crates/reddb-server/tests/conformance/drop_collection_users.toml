@@ -1,4 +1,4 @@
 input = "DROP COLLECTION users"
 expected_kind = "DropCollection"
-source = "docs/query/ddl.md:162"
+source = "docs/legacy/query/ddl.md:162"
 kind = "positive"

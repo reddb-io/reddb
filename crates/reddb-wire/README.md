@@ -68,5 +68,5 @@ crate, the Rust client gRPC tests, and the official language drivers.
 - [Monorepo structure][monorepo-structure]
 
 [adr-0001]: ../../.red/adr/0001-redwire-tcp-protocol.md
-[conn-strings]: ../../docs/clients/connection-strings.md
-[monorepo-structure]: ../../docs/dev/monorepo-structure.md
+[conn-strings]: ../../docs/legacy/clients/connection-strings.md
+[monorepo-structure]: ../../docs/legacy/dev/monorepo-structure.md

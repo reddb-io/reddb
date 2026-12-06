@@ -15,7 +15,7 @@ import {
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const GEN = "scripts/gen-docs-from-matrix.mjs";
-const MATRIX = "docs/conformance/public-surface-contract-matrix.json";
+const MATRIX = "docs/legacy/conformance/public-surface-contract-matrix.json";
 
 function read(rel) {
   return fs.readFileSync(path.join(repoRoot, rel), "utf8");
@@ -36,8 +36,8 @@ test("README, query docs, and driver READMEs are all covered targets", () => {
   const files = buildTargets(matrix).map((t) => t.file);
   assert.ok(files.includes("README.md"), "README.md covered");
   assert.ok(
-    files.some((f) => f.startsWith("docs/query/")),
-    "a docs/query/*.md doc covered",
+    files.some((f) => f.startsWith("docs/legacy/query/")),
+    "a docs/legacy/query/*.md doc covered",
   );
   assert.ok(
     files.includes("crates/reddb-client/README.md"),
@@ -101,7 +101,7 @@ test("--write is idempotent (running it again is a no-op)", () => {
 
 test("resolveSource maps matrix sources to existing repo files", () => {
   assert.equal(resolveSource("README.md"), "README.md");
-  assert.equal(resolveSource("docs/query/insert.md"), "docs/query/insert.md");
+  assert.equal(resolveSource("docs/legacy/query/insert.md"), "docs/legacy/query/insert.md");
   assert.equal(resolveSource("does/not/exist.md"), null);
 });
 
@@ -112,7 +112,7 @@ test("doc-matrix check is wired into CI", () => {
 });
 
 test("docs explain doc generation/check against the matrix", () => {
-  const doc = read("docs/conformance/public-surface-contract-matrix.md");
+  const doc = read("docs/legacy/conformance/public-surface-contract-matrix.md");
   assert.match(doc, /gen-docs-from-matrix\.mjs/);
   assert.match(doc, /## Generating and checking docs against the matrix/i);
 });

@@ -21,7 +21,7 @@ WORKDIR /app
 # Copy manifests first for layer caching
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-COPY docs/spec/ docs/spec/
+COPY docs/legacy/spec/ docs/legacy/spec/
 
 # Fetch dependencies before copying source so registry/git downloads stay cached
 # without producing a dummy `red` binary in target/release.
@@ -30,7 +30,9 @@ RUN cargo fetch --locked
 # Copy full source and build for real
 COPY src/ src/
 
-RUN cargo build --release --locked --bin red ${REDDB_CARGO_FEATURES:+--features ${REDDB_CARGO_FEATURES}} \
+# Bookworm's loader supports packed ELF relative relocations on x86-64.
+RUN CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
+    cargo build --release --locked --bin red ${REDDB_CARGO_FEATURES:+--features ${REDDB_CARGO_FEATURES}} \
     && strip /app/target/release/red \
     && mkdir -p /image/data/red /image/etc/reddb \
     && touch /image/data/red/.keep /image/etc/reddb/.keep
@@ -64,7 +66,7 @@ ENV REDDB_AUTH=true
 ENV REDDB_REQUIRE_AUTH=true
 ENV RUST_MIN_STACK=8388608
 
-# Perf-parity config overlay — see docs/engine/perf-bench.md.
+# Perf-parity config overlay — see docs/legacy/engine/perf-bench.md.
 # RedDB self-heals the Tier A keys (durability.mode, concurrency.*,
 # storage.wal.*, storage.bgwriter.*, storage.btree.lehman_yao) on
 # first boot, so the image ships "opinionated by default" with no

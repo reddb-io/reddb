@@ -5,7 +5,7 @@
 # (issue #567). Changing which promises are `supported`/`partial`, or relaxing
 # the release gate, requires sign-off from the release-policy owner — this is
 # the human-in-the-loop control the issue called for.
-/docs/conformance/                       @filipeforattini
+/docs/legacy/conformance/                       @filipeforattini
 /testdata/conformance/                   @filipeforattini
 /scripts/check-contract-authorities.mjs  @filipeforattini
 /scripts/verify-contract-matrix.mjs      @filipeforattini

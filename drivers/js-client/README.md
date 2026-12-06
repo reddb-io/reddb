@@ -81,7 +81,7 @@ and base64 strings. The request owns its encoded bytes before `query()` yields;
 later mutations of caller-owned views do not change the sent request. The
 transport drops input-view references before waiting for the network. HTTP/gRPC
 keep the same JSON-compatible parameter envelopes. See the measured
-[encoding results](../../docs/perf/client-codecs-2026-10-23.md).
+[encoding results](../../docs/legacy/perf/client-codecs-2026-10-23.md).
 
 ## Transactions
 
@@ -206,7 +206,7 @@ MIT.
 <!-- contract-matrix:begin -->
 ## Public-surface support
 
-> Generated from [`docs/conformance/public-surface-contract-matrix.json`](/docs/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
+> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
 >
 > Driver-helper (SDK Helper Spec v1.0) support for every public promise. A helper not marked supported here is not promised by this driver.
 
@@ -235,5 +235,5 @@ _Status legend: ✅ supported · ⚠️ partial (known gaps) · ❌ unsupported.
 SQL double quotes delimit identifiers; single quotes delimit text. For example,
 `SELECT "title" FROM articles WHERE author = 'alice'` reads the `title` column.
 Bind application values as parameters. JSON object/array strings keep double
-quotes. See the [SQL quotation migration guide](../../docs/query/sql-quoting.md)
+quotes. See the [SQL quotation migration guide](../../docs/legacy/query/sql-quoting.md)
 before upgrading applications that used double-quoted SQL text literals.

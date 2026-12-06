@@ -355,8 +355,18 @@ impl PreparedRegistry {
         self.parse_count.fetch_add(1, Ordering::Relaxed);
         let shape = parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
         let indices = user_params::collect_indices(&shape);
+        self.prepare_placeholders(runtime, sql, shape, &indices)
+    }
+
+    fn prepare_placeholders(
+        &self,
+        runtime: &RedDBRuntime,
+        sql: &str,
+        shape: QueryExpr,
+        indices: &[usize],
+    ) -> RedDBResult<PreparedQuery> {
         let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
-        user_params::validate(&indices, parameter_count)
+        user_params::validate(indices, parameter_count)
             .map_err(|error| RedDBError::Query(error.to_string()))?;
         Ok(self.insert(
             runtime,
@@ -367,8 +377,8 @@ impl PreparedRegistry {
         ))
     }
 
-    /// Prepare a statement whose parameters are the planner's
-    /// auto-parameterized literals instead of `$N` placeholders.
+    /// Honor explicit `$N` placeholders. For statements without placeholders,
+    /// retain the legacy protocol's auto-parameterized literal slots.
     ///
     /// The legacy binary protocol reports `WHERE id = 5` as one parameter in
     /// PREPARED_OK and its clients bind positionally against that count, so
@@ -381,6 +391,10 @@ impl PreparedRegistry {
     ) -> RedDBResult<PreparedQuery> {
         self.ensure_enabled()?;
         let parsed = parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
+        let indices = user_params::collect_indices(&parsed);
+        if !indices.is_empty() {
+            return self.prepare_placeholders(runtime, sql, parsed, &indices);
+        }
         // Runtime-side view rewrite runs at execute time, not prepare — view
         // bodies may change between the two on another thread, and rewriting
         // here would pin stale bodies into the shape.

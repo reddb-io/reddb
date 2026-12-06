@@ -31,7 +31,7 @@ fn hash_key() -> u64 {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0xcafe_babe_dead_beef)
-            ^ (std::process::id() as u64).wrapping_mul(0x517cc1b727220a95)
+            ^ (reddb_file::host::instance_id() as u64).wrapping_mul(0x517cc1b727220a95)
     })
 }
 

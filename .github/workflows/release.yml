@@ -762,6 +762,8 @@ jobs:
           UPGRADE_NOTES="Review the changelog above before upgrading. Storage-format, wire-protocol, or API breaking changes must appear in the changelog as breaking changes; if none are listed, this release is intended to be a standard same-major upgrade."
           if [[ -f "docs/release/${TAG}.md" ]]; then
             UPGRADE_NOTES="$(cat "docs/release/${TAG}.md")"
+          elif [[ -f "docs/legacy/release/${TAG}.md" ]]; then
+            UPGRADE_NOTES="$(cat "docs/legacy/release/${TAG}.md")"
           fi
           cat > release-body.md <<MARKDOWN
           # RedDB ${TAG}
@@ -778,7 +780,7 @@ jobs:
 
           - Server, CLI, client packages, crates, and container images are published from the same tag: \`${TAG}\`.
           - Official JavaScript packages are published only after the GitHub Release carries every binary asset (packaged into the `@reddb-io/red-*` platform packages) and checksum manifest.
-          - Client/transport compatibility details live in [SDK & Client Compatibility](https://github.com/${REPO}/blob/${TAG}/docs/clients/sdk-compatibility.md).
+          - Client/transport compatibility details live in [SDK & Client Compatibility](https://github.com/${REPO}/blob/${TAG}/docs/legacy/clients/sdk-compatibility.md).
 
           ## Installation
 

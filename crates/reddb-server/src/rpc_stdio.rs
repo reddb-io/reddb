@@ -15,6 +15,8 @@
 //! caught and reported as `INTERNAL_ERROR` so a buggy query cannot
 //! kill the daemon.
 
+mod cache;
+
 use std::io::{BufRead, BufReader, Stdin, Write};
 use std::panic::AssertUnwindSafe;
 
@@ -28,6 +30,7 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::UnifiedRecord;
+#[cfg(not(target_family = "wasm"))]
 use reddb_grpc_proto::RedDBClient;
 use reddb_types::Value as SchemaValue;
 
@@ -45,9 +48,11 @@ use reddb_types::Value as SchemaValue;
 /// runtimes.
 enum Backend<'a> {
     Local(&'a RedDBRuntime),
+    #[cfg(not(target_family = "wasm"))]
     Remote(Box<RemoteBackend<'a>>),
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct RemoteBackend<'a> {
     client: AsyncMutex<RedDBClient>,
     tokio_rt: &'a tokio::runtime::Runtime,
@@ -84,10 +89,34 @@ const fn stdio_method(
     }
 }
 
+const fn cache_method(method: &'static str) -> StdioMethodCatalogEntry {
+    stdio_method(
+        method,
+        method,
+        StdioRemoteDisposition::Unsupported {
+            error_code: "UNSUPPORTED_TRANSPORT",
+        },
+    )
+}
+
 /// The complete non-auth stdio surface. Keeping the local command binding and
 /// remote disposition in one table makes a silent local-only method impossible:
 /// dispatch rejects any non-auth method absent from this catalog.
-const STDIO_METHOD_CATALOG: [StdioMethodCatalogEntry; 16] = [
+const STDIO_METHOD_CATALOG: &[StdioMethodCatalogEntry] = &[
+    cache_method("cache.get"),
+    cache_method("cache.put"),
+    cache_method("cache.exists"),
+    cache_method("cache.invalidate"),
+    cache_method("cache.invalidate_prefix"),
+    cache_method("cache.invalidate_tags"),
+    cache_method("cache.flush_namespace"),
+    stdio_method(
+        "checkpoint",
+        "physical.checkpoint",
+        StdioRemoteDisposition::Unsupported {
+            error_code: "UNSUPPORTED_TRANSPORT",
+        },
+    ),
     stdio_method(
         "tx.begin",
         "query.execute",
@@ -175,7 +204,7 @@ const STDIO_METHOD_CATALOG: [StdioMethodCatalogEntry; 16] = [
 ];
 
 pub(crate) fn stdio_method_catalog() -> &'static [StdioMethodCatalogEntry] {
-    &STDIO_METHOD_CATALOG
+    STDIO_METHOD_CATALOG
 }
 
 /// Stable error codes. Drivers map these to idiomatic exceptions.
@@ -419,6 +448,7 @@ pub fn run(runtime: &RedDBRuntime) -> i32 {
 /// `red rpc --stdio --connect grpc://host:port` uses, and it is also
 /// what the JS and Python drivers spawn when the user calls
 /// `connect("grpc://...")`.
+#[cfg(not(target_family = "wasm"))]
 pub fn run_remote(endpoint: &str, token: Option<String>) -> i32 {
     let tokio_rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -586,6 +616,7 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
                 format!("unknown method: {method}"),
             ));
         }
+        #[cfg(not(target_family = "wasm"))]
         if let Some(entry) = entry {
             if crate::server::command_catalog()
                 .command(entry.command_id)
@@ -603,6 +634,7 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
 
         match backend {
             Backend::Local(rt) => dispatch_method(rt, session, &method, &params),
+            #[cfg(not(target_family = "wasm"))]
             Backend::Remote(remote) => match entry.map(|entry| entry.remote) {
                 Some(StdioRemoteDisposition::Unsupported { error_code }) => Err((
                     error_code,
@@ -631,6 +663,9 @@ fn dispatch_method(
     params: &Value,
 ) -> Result<Value, (&'static str, String)> {
     match method {
+        method if method.starts_with("cache.") => {
+            cache::dispatch(runtime.result_blob_cache(), method, params)
+        }
         "tx.begin" => {
             let tx_id = session.open_tx()?;
             Ok(Value::Object(
@@ -835,6 +870,13 @@ fn dispatch_method(
             ))
         }
 
+        "checkpoint" => {
+            runtime
+                .checkpoint()
+                .map_err(|error| (error_code::INTERNAL_ERROR, error.to_string()))?;
+            Ok(Value::Null)
+        }
+
         "version" => Ok(Value::Object(
             [
                 (
@@ -897,6 +939,9 @@ fn dispatch_method(
                         (error_code::QUERY_ERROR, error.to_string())
                     }
                 })?;
+            if params.get("result_format").and_then(Value::as_str) == Some("table") {
+                return Ok(crate::presentation::query_result::tagged_table(&qr));
+            }
             Ok(query_result_to_json(&qr))
         }
 
@@ -1225,7 +1270,7 @@ fn pending_tx_response(tx_id: u64) -> Value {
 /// path, issue #763). Values go through `value_to_sql_literal`; the
 /// table name has no literal form, so it must be validated instead.
 pub(crate) fn ensure_sql_collection(collection: &str) -> Result<(), String> {
-    if crate::server::handlers_query::is_safe_sql_identifier(collection) {
+    if reddb_wire::redwire::stream::is_safe_sql_identifier(collection) {
         Ok(())
     } else {
         Err(format!(
@@ -1456,6 +1501,7 @@ fn schema_value_to_json(v: &SchemaValue) -> Value {
 /// own `RedDBRuntime` does the actual work — we are just a wire
 /// adapter between the JSON-RPC framing the drivers speak and the
 /// gRPC protobuf framing the server speaks.
+#[cfg(not(target_family = "wasm"))]
 fn dispatch_method_remote(
     client: &AsyncMutex<RedDBClient>,
     tokio_rt: &tokio::runtime::Runtime,
@@ -1818,6 +1864,63 @@ mod tests {
             Value::String(s) => format!("'{}'", s.replace('\'', "''")),
             _ => panic!("unsupported scalar param: {value:?}"),
         }
+    }
+
+    #[test]
+    fn embedded_cache_uses_native_namespaces_and_policy() {
+        let rt = make_runtime();
+        let call = |method: &str, params: Value| {
+            let line =
+                crate::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            json::from_str::<Value>(&handle(&rt, &line.to_string_compact())).expect("RPC JSON")
+        };
+        let key = || crate::json!({ "namespace": "fare", "key": "GIG-LHR" });
+        let put = || crate::json!({ "namespace": "fare", "key": "GIG-LHR", "value": "AP8=", "tags": vec!["route"], "policy": crate::json!({"ttl_ms":30000}) });
+        assert_eq!(
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.get", key())["result"]["value"].as_str(),
+            Some("AP8=")
+        );
+        assert_eq!(
+            call("cache.exists", key())["result"]["status"].as_str(),
+            Some("present")
+        );
+        assert!(rt.result_blob_cache().get("fare", "GIG-LHR").is_none());
+        let invalid = crate::json!({ "namespace":"fare", "key":"GIG-LHR", "value":"", "ttl_ms": 100, "policy":crate::json!({"ttl_ms":200}) });
+        assert_eq!(
+            call("cache.put", invalid)["error"]["code"].as_str(),
+            Some("INVALID_PARAMS")
+        );
+        let tags = crate::json!({ "namespace":"fare", "tags":vec!["route"] });
+        assert_eq!(
+            call("cache.invalidate_tags", tags)["result"]["removed"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(call("cache.get", key())["result"]["value"], Value::Null);
+        assert_eq!(
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        let prefix = crate::json!({ "namespace":"fare", "prefix":"GIG" });
+        assert_eq!(
+            call("cache.invalidate_prefix", prefix)["result"]["removed"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            call("cache.put", put())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.flush_namespace", key())["result"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            call("cache.exists", key())["result"]["status"].as_str(),
+            Some("absent")
+        );
     }
 
     #[test]
@@ -3017,6 +3120,28 @@ mod tests {
                 "execute_prepared response: {exec}"
             );
             assert!(exec.contains("42"), "expected row with n=42 in: {exec}");
+        });
+    }
+
+    #[test]
+    fn prepare_with_explicit_placeholder_keeps_sql_literals() {
+        let rt = make_runtime();
+        with_session(&rt, |call, _| {
+            let prep = call(
+                r#"{"jsonrpc":"2.0","id":1,"method":"prepare","params":{"sql":"SELECT $1 + 1 AS n"}}"#,
+            );
+            let prep = crate::json::from_str::<crate::json::Value>(&prep).unwrap();
+            assert_eq!(prep["result"]["parameter_count"].as_f64(), Some(1.0));
+            let id = prep["result"]["prepared_id"].as_f64().unwrap() as u64;
+            let exec = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"execute_prepared","params":{{"prepared_id":{id},"binds":[41]}}}}"#
+            ));
+            let exec = crate::json::from_str::<crate::json::Value>(&exec).unwrap();
+            let row = exec["result"]["rows"]
+                .as_array()
+                .and_then(|rows| rows.first())
+                .expect("prepared SELECT returned a row");
+            assert_eq!(row["n"].as_f64(), Some(42.0));
         });
     }
 }

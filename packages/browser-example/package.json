@@ -9,9 +9,16 @@
     "test": "node --test test/browser.test.mjs"
   },
   "dependencies": {
-    "@reddb-io/browser": "0.8.0",
+    "@aflsolutions/graphology-communities-leiden": "^1.1.1",
+    "@lucide/svelte": "^1.0.1",
+    "@reddb-io/browser": "0.9.1-directed-path.1",
     "@reddb-io/design-system": "workspace:*",
-    "svelte": "5.57.1"
+    "bits-ui": "^2.19.5",
+    "graphology": "^0.26.0",
+    "layerchart": "^2.5.1",
+    "sigma": "^3.0.3",
+    "svelte": "5.57.1",
+    "tailwind-variants": "^3.1.1"
   },
   "devDependencies": {
     "playwright": "1.61.1",

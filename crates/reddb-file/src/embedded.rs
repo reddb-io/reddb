@@ -10,19 +10,31 @@ use std::path::{Path, PathBuf};
 
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 mod native;
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 mod native_lock;
+
+/// WASI has no advisory locking syscall. The browser host holds this lock
+/// against the open inode until the pager closes its descriptor.
+#[cfg(all(feature = "full", target_os = "wasi"))]
+pub fn try_lock_pager_file(file: &std::fs::File, read_only: bool) -> std::io::Result<()> {
+    if read_only {
+        native_lock::try_lock_shared(file)
+    } else {
+        native_lock::try_lock_sidecar(file)
+    }
+}
+
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 pub use native::EmbeddedRdbWriterLock;
@@ -32,13 +44,13 @@ pub use portable::EmbeddedRdbFile;
 
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 mod group_commit;
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 pub use group_commit::{
@@ -139,7 +151,7 @@ const WAL_FRAME_MAGIC: &[u8; 8] = b"RDBEWAL1";
 const WAL_FRAME_VERSION: u16 = 2;
 const WAL_FRAME_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 4 + 4 + 4 + 4;
 const LEGACY_WAL_FRAME_HEADER_BYTES: usize = 8 + 4 + 4;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 const CRASH_INJECT_ENV: &str = "REDDB_EMBEDDED_RDB_CRASH_AT";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -955,9 +967,9 @@ fn write_at(file: &mut impl VfsFile, offset: u64, bytes: &[u8]) -> RdbFileResult
 }
 
 fn crash_inject(point: &str) {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     let _ = point;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
         if std::env::var(CRASH_INJECT_ENV).ok().as_deref() == Some(point) {
             std::process::exit(173);

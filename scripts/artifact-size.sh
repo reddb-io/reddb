@@ -94,7 +94,8 @@ measure_image() {
   fi
   append_row "container image ${image}" "$bytes" "< 68 MiB" "$verdict"
   echo "[artifact-size] image bytes=$bytes verdict=$verdict"
-  [[ "$verdict" == "PASS" ]]
+  [[ "$verdict" == "PASS" ]] || return 1
+  docker run --rm "$image" version
 }
 
 write_header

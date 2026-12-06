@@ -690,7 +690,7 @@ fn server_primary_replica_wal_segments_are_file_owned() {
 
     let primary = read(root.join("crates/reddb-server/src/replication/primary.rs"));
     assert!(
-        primary.contains("plan.append_wal_record("),
+        primary.contains("plan.append_wal_records("),
         "primary runtime should append primary-replica WAL through reddb-file"
     );
 

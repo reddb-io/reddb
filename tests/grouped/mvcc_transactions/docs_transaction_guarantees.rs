@@ -3,11 +3,11 @@
 //! This guards against public docs accidentally broadening the ADR 0014
 //! table-row guarantee to every RedDB model.
 
-const TRANSACTIONS_DOC: &str = include_str!("../../../docs/query/transactions.md");
+const TRANSACTIONS_DOC: &str = include_str!("../../../docs/legacy/query/transactions.md");
 const TRANSACTION_MODULE_README: &str =
     include_str!("../../../crates/reddb-server/src/storage/transaction/README.md");
 const RPC_STDIO: &str = include_str!("../../../crates/reddb-server/src/rpc_stdio.rs");
-const LIMITATIONS_DOC: &str = include_str!("../../../docs/reference/limitations.md");
+const LIMITATIONS_DOC: &str = include_str!("../../../docs/legacy/reference/limitations.md");
 
 fn assert_contains(haystack: &str, needle: &str) {
     assert!(

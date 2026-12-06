@@ -1,9 +1,9 @@
 {
   "name": "@reddb-io/browser",
-  "version": "0.8.0",
+  "version": "0.9.1-directed-path.1",
   "private": false,
   "type": "module",
-  "description": "RedDB local browser table SQL, transactions and offline OPFS persistence through a shared Rust/WASM engine.",
+  "description": "The RedDB embedded Rust engine for browser applications, with local SQL, multimodel queries and offline OPFS persistence.",
   "exports": {
     ".": {
       "types": "./src/index.d.ts",
@@ -21,9 +21,10 @@
     "test:interop": "node --test test/interop.test.mjs"
   },
   "devDependencies": {
+    "@bjorn3/browser_wasi_shim": "0.4.2",
     "playwright": "1.61.1",
-    "vite": "8.3.5",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "vite": "8.3.5"
   },
   "license": "BUSL-1.1",
   "repository": {
@@ -41,6 +42,6 @@
   ],
   "publishConfig": {
     "access": "public",
-    "tag": "latest"
+    "tag": "next"
   }
 }

@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const site = new URL('../docs/site/', import.meta.url);
+
+test('the static documentation uses the pinned design system release', async () => {
+  const vendor = new URL('vendor/design-system/', site);
+  const receipt = JSON.parse(await readFile(new URL('receipt.json', vendor), 'utf8'));
+  for (const [file, entry] of Object.entries(receipt.files)) {
+    const bytes = await readFile(new URL(file, vendor));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256, file);
+  }
+});
+
+test('bookmarks from the Docsify site open the corresponding archived guide', async () => {
+  const script = await readFile(new URL('legacy-links.js', site), 'utf8');
+  const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy/';
+  for (const [hash, expected] of [
+    ['#/guides/geo-operations', archive + 'guides/geo-operations.md'],
+    ['#/query/search-commands.md?id=ask', archive + 'query/search-commands.md#ask'],
+    ['#/api/postgres-wire', './getting-started/postgresql/'],
+    ['#/api/postgres-wire.md?id=authentication', './getting-started/postgresql/#tls'],
+    ['#/api/postgres-wire?id=type-mapping', archive + 'api/postgres-wire.md#type-mapping'],
+    ['#/release/v1.25.0', archive + 'release/v1.25.0.md'],
+    ['#content', undefined], ['#/', undefined], ['#//other.example/path', undefined],
+    ['#/../README', undefined],
+  ]) {
+    let destination;
+    vm.runInNewContext(script, { URL, location: { hash, replace(url) { destination = url; } } });
+    assert.equal(destination, expected, hash);
+  }
+});

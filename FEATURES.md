@@ -205,7 +205,7 @@ Scope: compare the `red-ui` pages (`query`, `collections`, `cluster`,
    collection endpoints, graph analytics, vector-specific resource verbs, and
    admin/metrics paths where the UI must make per-user decisions.
 
-   Current gap: docs/security/permissions.md marks several of these as
+   Current gap: docs/legacy/security/permissions.md marks several of these as
    role-gated, simulator/audit vocabulary, or not consistently policy-aware.
 
 7. Add queue active-consumer presence.
@@ -327,21 +327,21 @@ Scope: compare the `red-ui` pages (`query`, `collections`, `cluster`,
 
 ## Evidence Checked
 
-- `docs/reference/red-schema.md`
-- `docs/reference/sql-1-0-x.md`
-- `docs/api/http.md`
-- `docs/data-models/queues.md`
-- `docs/data-models/vectors.md`
-- `docs/data-models/graphs.md`
-- `docs/data-models/key-value.md`
-- `docs/security/multi-tenancy.md`
-- `docs/security/permissions.md`
-- `docs/security/rbac.md`
-- `docs/spec/metrics.md`
-- `docs/reference/metrics.md`
-- `docs/deployment/server.md`
-- `docs/deployment/embedded.md`
-- `docs/deployment/replication.md`
+- `docs/legacy/reference/red-schema.md`
+- `docs/legacy/reference/sql-1-0-x.md`
+- `docs/legacy/api/http.md`
+- `docs/legacy/data-models/queues.md`
+- `docs/legacy/data-models/vectors.md`
+- `docs/legacy/data-models/graphs.md`
+- `docs/legacy/data-models/key-value.md`
+- `docs/legacy/security/multi-tenancy.md`
+- `docs/legacy/security/permissions.md`
+- `docs/legacy/security/rbac.md`
+- `docs/legacy/spec/metrics.md`
+- `docs/legacy/reference/metrics.md`
+- `docs/legacy/deployment/server.md`
+- `docs/legacy/deployment/embedded.md`
+- `docs/legacy/deployment/replication.md`
 - `tests/e2e_red_collections_acceptance.rs`
 - `tests/e2e_issue_535_red_queues_virtual_table.rs`
 - `tests/e2e_red_schema.rs`

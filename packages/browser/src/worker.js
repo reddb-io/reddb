@@ -1,6 +1,7 @@
 import init, * as wasm from './wasm/reddb_wasm.js'
 import { RUNTIME_ABI_VERSION, VALUE_ENCODING, MAX_QUERY_PARAMETERS, MAX_DATABASE_BACKUP_BYTES } from './protocol.js'
 
+let embedded
 let artifact
 let database
 let access
@@ -37,33 +38,65 @@ function synchronous(value) {
   return value
 }
 
-async function open(name, sqlDatabase = false, create = false, backup) {
+async function openEmbeddedRuntime(access, created, { temp, initialSql = [], memoryBudgetBytes, allowProviderRequests, journal } = {}) {
+  const host = new URL('./wasm/embedded-host.js', import.meta.url)
+  const { openEmbeddedRuntime } = await import(/* @vite-ignore */ host.href)
+  const runtime = await openEmbeddedRuntime(new URL('./wasm/reddb_ffi.wasm', import.meta.url), access, created, temp, memoryBudgetBytes, allowProviderRequests, journal)
+  try {
+    for (const sql of initialSql) runtime.invoke('query', { sql })
+    return runtime
+  } catch (failure) {
+    runtime.close()
+    throw failure
+  }
+}
+
+async function open(name, kind = 'artifact', create = false, { backup, filePath = [name + '.rdb'], initialSql, memoryBudgetBytes, allowProviderRequests } = {}) {
+  const sqlDatabase = kind !== 'artifact'
   const restoring = backup !== undefined
-  await initialize()
-  if (artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns an open file')
+  if (kind !== 'embedded') await initialize()
+  if (embedded || artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns an open file')
+  const path = filePath.join('/')
+  const lockName = path.endsWith('.rdb') ? 'reddb-browser:' + path.slice(0, -4) : 'reddb-browser-file:' + path
+  const filename = filePath.at(-1)
   await new Promise((resolve, reject) => {
-    ownership = navigator.locks.request(`reddb-browser:${name}`, { ifAvailable: true }, async (lock) => {
+    ownership = navigator.locks.request(lockName, { ifAvailable: true }, async (lock) => {
       if (!lock) throw error('FILE_BUSY', 'This artifact is already open in another worker or tab')
       let directory
+      let journalDirectory, journal
+      let emptyJournal = false
       let created = false
       let opened = false
       try {
         const root = await navigator.storage.getDirectory()
         directory = await root.getDirectoryHandle('reddb-browser', { create: !sqlDatabase || create || restoring })
+        for (const segment of filePath.slice(0, -1)) directory = await directory.getDirectoryHandle(segment, { create })
         let file
         try {
-          file = await directory.getFileHandle(`${name}.rdb`, { create: !sqlDatabase })
+          file = await directory.getFileHandle(filename, { create: !sqlDatabase })
           if (restoring) throw error('DATABASE_EXISTS', 'Restore requires a new database name; existing files are never overwritten')
         }
         catch (failure) {
           if (!sqlDatabase || (!create && !restoring) || failure.name !== 'NotFoundError') throw failure
-          file = await directory.getFileHandle(`${name}.rdb`, { create: true })
+          file = await directory.getFileHandle(filename, { create: true })
           created = true
         }
         if (typeof file.createSyncAccessHandle !== 'function') {
           throw error('STORAGE_UNSUPPORTED', 'This browser does not support synchronous OPFS access in a dedicated worker')
         }
         access = await file.createSyncAccessHandle()
+        if (kind === 'embedded') {
+          // Keep the paged engine's native WAL in a separate OPFS namespace.
+          // It shares the database Web Lock, including restore and recovery.
+          journalDirectory = await root.getDirectoryHandle('reddb-browser-journals', { create: true })
+          for (const segment of filePath.slice(0, -1)) journalDirectory = await journalDirectory.getDirectoryHandle(segment, { create: true })
+          const journalFile = await journalDirectory.getFileHandle(filename, { create: true })
+          journal = await journalFile.createSyncAccessHandle()
+          if (created && synchronous(journal.getSize())) {
+            synchronous(journal.truncate(0))
+            synchronous(journal.flush())
+          }
+        }
         if (restoring) {
           let offset = 0
           while (offset < backup.byteLength) {
@@ -81,7 +114,13 @@ async function open(name, sqlDatabase = false, create = false, backup) {
           truncate: (size) => synchronous(access.truncate(size)),
           flush: () => synchronous(access.flush()),
         }
-        if (sqlDatabase) database = created && !restoring
+        if (kind === 'embedded') {
+          embedded = await openEmbeddedRuntime({
+            getSize: fileIo.getSize, truncate: fileIo.truncate, flush: fileIo.flush,
+            read: (buffer, { at }) => fileIo.readAt(buffer, at),
+            write: (buffer, { at }) => fileIo.writeAt(buffer, at),
+          }, created && !restoring, { initialSql: created && !restoring ? initialSql : undefined, memoryBudgetBytes, allowProviderRequests, journal })
+        } else if (sqlDatabase) database = created && !restoring
           ? wasm.BrowserDatabase.create(fileIo, name, Date.now())
           : wasm.BrowserDatabase.open(fileIo, name)
         else artifact = fileIo.getSize() === 0
@@ -92,6 +131,7 @@ async function open(name, sqlDatabase = false, create = false, backup) {
         const lifetime = new Promise((resolveRelease) => { release = resolveRelease })
         resolve()
         await lifetime
+        if (journal) emptyJournal = synchronous(journal.getSize()) === 0
       } catch (failure) {
         const reported = sqlDatabase && failure.name === 'NotFoundError'
           ? error('DATABASE_NOT_FOUND', 'The local .rdb file does not exist') : failure
@@ -102,12 +142,15 @@ async function open(name, sqlDatabase = false, create = false, backup) {
         database?.free()
         database = undefined
         databaseName = undefined
-        if (access) synchronous(access.close())
-        access = undefined
+        try { if (journal) synchronous(journal.close()) }
+        finally { try { if (access) synchronous(access.close()) } finally { access = undefined } }
         // Reject through ownership.catch only after cleanup, before the SDK can
         // terminate this Worker. An interrupted restore may leave a new file;
         // existing destinations are always preserved.
-        if (restoring && created && !opened) await directory.removeEntry(`${name}.rdb`)
+        if ((restoring || kind === 'embedded') && created && !opened) {
+          await directory.removeEntry(filename)
+        }
+        if (journal && (emptyJournal || (created && !opened))) await journalDirectory.removeEntry(filename)
       }
     })
     // Observe early lock/open failures, including ifAvailable returning null.
@@ -129,7 +172,6 @@ function backupBytes(value) {
 }
 
 function exportBackup() {
-  database.checkHealthy()
   const size = synchronous(access.getSize())
   if (!Number.isSafeInteger(size) || size < 1 || size > MAX_DATABASE_BACKUP_BYTES) {
     throw error('BACKUP_SIZE_LIMIT', 'Database backups must fit within 256 MiB')
@@ -147,11 +189,38 @@ function exportBackup() {
 
 async function execute(method, params) {
   if (method === 'initialize' || method === 'info') return initialize()
+  if (method === 'openEmbedded') {
+    if (embedded || artifact || database) throw error('INVALID_ARGUMENT', 'This worker already owns a database')
+    if (params.name !== undefined) return open(params.name, 'embedded', params.create, {
+      backup: params.backup === undefined ? undefined : backupBytes(params.backup),
+      initialSql: params.initialSql, memoryBudgetBytes: params.memoryBudgetBytes, allowProviderRequests: params.allowProviderRequests,
+    })
+    if (params.path !== undefined) {
+      const segments = params.path.replace(/^\/+/, '').split('/')
+      if (segments.some(part => !part || part === '.' || part === '..' || part.includes('\\') || part.includes('\0'))) {
+        throw error('INVALID_NAME', 'Expected a file path within OPFS')
+      }
+      return open(undefined, 'embedded', true, { filePath: segments, memoryBudgetBytes: params.memoryBudgetBytes, allowProviderRequests: params.allowProviderRequests })
+    }
+    embedded = await openEmbeddedRuntime(undefined, false, params)
+    return
+  }
+  if (method === 'invoke' && embedded) return embedded.invoke(params.method, params.params)
+  if (method === 'exportBackup' && embedded) {
+    if (!access) throw error('INVALID_ARGUMENT', 'Export requires a named OPFS database')
+    // Paged files may still have committed frames in their journal. The worker
+    // serializes checkpoint and copy with every operation on the exclusive owner.
+    try { embedded.invoke('checkpoint', {}); return exportBackup() }
+    catch (failure) {
+      if (failure.code === 'BACKUP_SIZE_LIMIT') throw failure
+      throw error('EMBEDDED_FAILED', failure.message)
+    }
+  }
   if (method === 'open') return open(params.name)
-  if (method === 'restoreDatabase') return open(params.name, true, false, backupBytes(params.backup))
+  if (method === 'restoreDatabase') return open(params.name, 'database', false, { backup: backupBytes(params.backup) })
   if (method === 'openDatabase') {
     if (typeof params.create !== 'boolean') throw error('INVALID_ARGUMENT', 'Expected a boolean create option')
-    return open(params.name, true, params.create)
+    return open(params.name, 'database', params.create)
   }
   if (method === 'validateQuery' || method === 'executeScalar') {
     await initialize()
@@ -159,6 +228,14 @@ async function execute(method, params) {
     return method === 'validateQuery' ? wasm.validateQuery(params.sql) : wasm.executeScalar(params.sql)
   }
   if (method === 'close') {
+    if (embedded) {
+      try { embedded.close() }
+      finally {
+        embedded = undefined
+        if (access) { release(); await ownership }
+      }
+      return
+    }
     if (artifact || database) {
       release()
       await ownership
@@ -212,7 +289,7 @@ async function execute(method, params) {
       return database.readQuery(params.sql, params.params, params.scopes)
     }
     if (method === 'exportBackup') {
-      try { return exportBackup() }
+      try { database.checkHealthy(); return exportBackup() }
       catch (failure) {
         if (failure.code !== 'DATABASE_ERROR' && failure.code !== 'BACKUP_SIZE_LIMIT') {
           release()

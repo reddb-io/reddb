@@ -1,6 +1,6 @@
 //! Executable getting-started quickstarts (issue #1656, PRD #1621 — DX slice 1).
 //!
-//! Each `docs/getting-started/quickstart-*.md` page walks a newcomer from an
+//! Each `docs/legacy/getting-started/quickstart-*.md` page walks a newcomer from an
 //! `docker run` / embedded open to a first meaningful result for one data
 //! model. Those pages are *executable documentation*: this test extracts the
 //! ` ```sql ` fences from every quickstart and runs them against a fresh
@@ -41,7 +41,7 @@ const SKIP_MARKER: &str = "-- doctest:skip";
 fn getting_started_dir() -> PathBuf {
     // CARGO_MANIFEST_DIR is the umbrella crate root == repo root.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("docs")
+        .join("docs/legacy")
         .join("getting-started")
 }
 
@@ -166,14 +166,14 @@ fn every_model_has_a_runnable_quickstart() {
 #[test]
 fn every_quickstart_is_reachable_from_the_sidebar() {
     let sidebar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("docs")
+        .join("docs/legacy")
         .join("_sidebar.md");
-    let contents = fs::read_to_string(&sidebar).expect("read docs/_sidebar.md");
+    let contents = fs::read_to_string(&sidebar).expect("read docs/legacy/_sidebar.md");
     for file in QUICKSTARTS {
         let link = format!("/getting-started/{file}");
         assert!(
             contents.contains(&link),
-            "docs/_sidebar.md is missing a link to {link} — the quickstart is not \
+            "docs/legacy/_sidebar.md is missing a link to {link} — the quickstart is not \
              reachable in <=2 clicks"
         );
     }

@@ -349,7 +349,7 @@ impl RedDBRuntime {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let no_auth_boot = crate::service_cli::no_auth_active(&options);
+        let no_auth_boot = options.no_auth_active();
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
@@ -427,6 +427,7 @@ impl RedDBRuntime {
                 ec_worker: crate::ec::worker::EcWorker::new(),
                 auth_store: parking_lot::RwLock::new(None),
                 oauth_validator: parking_lot::RwLock::new(None),
+                #[cfg(not(target_family = "wasm"))]
                 browser_token_authority: parking_lot::RwLock::new(None),
                 views: parking_lot::RwLock::new(HashMap::new()),
                 materialized_views: parking_lot::RwLock::new(
@@ -506,14 +507,14 @@ impl RedDBRuntime {
                     // process-unique temp location even when a data path is
                     // set; only the non-embedded case uses the data dir.
                     let data_path = if embedded_single_file || options.read_only {
-                        std::env::temp_dir()
+                        reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
-                            .join(format!("audit-{}", std::process::id()))
+                            .join(format!("audit-{}", reddb_file::host::instance_id()))
                     } else {
                         options
                             .data_path
                             .clone()
-                            .unwrap_or_else(|| std::env::temp_dir().join("reddb"))
+                            .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
                     };
                     let (audit_dest, _) = crate::api::tier_wiring::current_log_destinations();
                     let audit_dest = if options.read_only {
@@ -591,15 +592,15 @@ impl RedDBRuntime {
                     // `.rdb`. Route to a process-unique temp dir when embedded,
                     // regardless of the data path.
                     let fallback_dir = if embedded_single_file || options.read_only {
-                        std::env::temp_dir()
+                        reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
-                            .join(format!("slow-{}", std::process::id()))
+                            .join(format!("slow-{}", reddb_file::host::instance_id()))
                     } else {
                         options
                             .data_path
                             .as_ref()
                             .and_then(|p| p.parent().map(std::path::PathBuf::from))
-                            .unwrap_or_else(|| std::env::temp_dir().join("reddb"))
+                            .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
                     };
                     let threshold_ms = std::env::var("RED_SLOW_QUERY_THRESHOLD_MS")
                         .ok()
@@ -1250,6 +1251,7 @@ impl RedDBRuntime {
             }
         }
 
+        #[cfg(not(target_family = "wasm"))]
         if let (true, crate::replication::ReplicationRole::Replica { primary_addr }) = (
             runtime.inner.db.options().replica_loop_enabled
                 && !runtime.inner.db.options().read_only,
@@ -1611,6 +1613,7 @@ impl RedDBRuntime {
     /// (alongside, and tried before, the federated OAuth validator), and
     /// the `/auth/browser/*` HTTP endpoints can issue/rotate the pair.
     /// `None` leaves the browser credential flow inert.
+    #[cfg(not(target_family = "wasm"))]
     pub fn set_browser_token_authority(
         &self,
         authority: Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>,
@@ -1626,6 +1629,7 @@ impl RedDBRuntime {
     /// Snapshot the browser-token authority, if wired. Read on the WS
     /// handshake path and by the `/auth/browser/*` handlers; a cheap Arc
     /// clone keeps the lock hold short.
+    #[cfg(not(target_family = "wasm"))]
     pub fn browser_token_authority(
         &self,
     ) -> Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>> {

@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-engine"
-version = "1.48.10"
+version = "1.49.1"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -26,7 +26,7 @@ hex = "0.4"
 parking_lot = "0.12"
 regex = "1"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

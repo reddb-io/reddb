@@ -314,7 +314,8 @@ pub fn parse_open_input(payload: &[u8]) -> Result<OpenInputRequest, OpenInputPar
     })
 }
 
-fn is_safe_sql_identifier(name: &str) -> bool {
+/// An unquoted ASCII identifier safe for interpolation into generated SQL.
+pub fn is_safe_sql_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}

@@ -1,0 +1,20 @@
+<h1>PostgreSQL connections</h1>
+<p>The RedDB server accepts PostgreSQL clients on its PG-wire listener. These examples use a local database and a <code>postgres://</code> connection URI.</p>
+<h2 id="psql">Connect with psql</h2>
+<p>Start a disposable database on loopback, then run the second command in another terminal. A local server without an auth store accepts loopback trust connections.</p>
+<pre><code>red server --path ./local.rdb --pg-bind 127.0.0.1:5432
+psql 'postgres://reddb@127.0.0.1:5432/reddb' -c 'SELECT 1'</code></pre>
+<h2 id="pgx">Go with pgx</h2>
+<p>Pass the URI to pgx v5 or pgxpool. The default pgx execution mode supports bound parameters. In this example <code>DATABASE_URL</code> contains the connection URI.</p>
+<pre><code>pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+if err != nil { return err }
+defer pool.Close()
+if err := pool.Ping(ctx); err != nil { return err }
+var value int64
+err = pool.QueryRow(ctx, "SELECT $1::bigint", int64(42)).Scan(&amp;value)</code></pre>
+<h2 id="tls">TLS and SCRAM authentication</h2>
+<p>For an existing IAM user, start RedDB with a certificate valid for the connection host. Supply the password through a password file or the client prompt. The example requires certificate and hostname verification plus SCRAM channel binding.</p>
+<pre><code>REDDB_PG_AUTH_METHOD=scram-sha-256 red server --require-auth --path ./local.rdb \
+  --pg-bind 127.0.0.1:5432 --wire-tls-cert server.crt --wire-tls-key server.key
+psql 'postgres://alice@localhost:5432/reddb?sslmode=verify-full&amp;sslrootcert=root.crt&amp;channel_binding=require'</code></pre>
+<p>PostgreSQL clients 17, 18 and 19 can also request direct TLS with <code>sslnegotiation=direct</code>. The client suite exercises protocol 3.2 with versions 18 and 19. See the <a href="https://github.com/reddb-io/reddb/actions/runs/47597491864">real-client conformance run</a> for the tested combinations.</p>

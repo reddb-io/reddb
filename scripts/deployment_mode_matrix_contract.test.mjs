@@ -22,7 +22,7 @@ test("every official language facade has an executable PoC", () => {
 });
 
 test("embedded evidence belongs to the correct facade", () => {
-  const matrix = JSON.parse(read("docs/conformance/deployment-mode-matrix.json"));
+  const matrix = JSON.parse(read("docs/legacy/conformance/deployment-mode-matrix.json"));
   const nativeAbiDrivers = new Map([
     ["go", "drivers/go/embedded_test.go"],
     ["dotnet", "drivers/dotnet/tests/Reddb.Tests/EmbeddedTests.cs"],
@@ -64,7 +64,7 @@ test("CI and release both enforce the four-mode contract", () => {
 test("the contract points at the shared native ABI", () => {
   const adr = read(".red/adr/0081-four-deployment-mode-driver-contract.md");
   const header = read("crates/reddb-ffi/include/reddb.h");
-  const drivers = read("docs/clients/drivers.md");
+  const drivers = read("docs/legacy/clients/drivers.md");
   assert.match(adr, /serverless[\s\S]*embedded[\s\S]*server with read replicas[\s\S]*cluster/);
   assert.match(adr, /canonical durable database artifact is one `\.rdb` file/);
   assert.match(header, /reddb_open\(/);

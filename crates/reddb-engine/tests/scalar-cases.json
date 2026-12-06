@@ -33,6 +33,19 @@
       ],
       "rows": [
         [
+          3
+        ]
+      ]
+    }
+  },
+  {
+    "sql": "SELECT 7.0 / 2 AS n",
+    "expected": {
+      "columns": [
+        "n"
+      ],
+      "rows": [
+        [
           3.5
         ]
       ]

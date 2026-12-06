@@ -2,7 +2,11 @@
 import { BrowserError, RUNTIME_ABI_VERSION, VALUE_ENCODING, MAX_QUERY_PARAMETERS, MAX_DATABASE_BACKUP_BYTES } from './protocol.js'
 export { BrowserError } from './protocol.js'
 
-function createClient(suppliedWorker) {
+function createClient(suppliedWorker, embeddedOptions) {
+  const budget = embeddedOptions?.memoryBudgetBytes
+  if (budget !== undefined && (!Number.isSafeInteger(budget) || budget <= 0)) {
+    throw new BrowserError('INVALID_ARGUMENT', 'memoryBudgetBytes must be a positive safe integer')
+  }
   if (!globalThis.Worker) throw new BrowserError('RUNTIME_UNSUPPORTED', 'RedDB requires module Workers and WebAssembly')
   if (suppliedWorker !== undefined && !(suppliedWorker instanceof Worker)) {
     throw new BrowserError('INVALID_ARGUMENT', 'worker must be a dedicated Worker instance')
@@ -34,7 +38,11 @@ function createClient(suppliedWorker) {
     const request = pending.get(data.id)
     if (!request) return
     pending.delete(data.id)
-    if (data.error) request.reject(new BrowserError(data.error.code, data.error.message))
+    if (data.error) {
+      const error = new BrowserError(data.error.code, data.error.message)
+      request.reject(error)
+      if (error.code === 'EMBEDDED_FAILED') shutdown(error)
+    }
     else request.resolve(data.result)
   }
   worker.onerror = (event) => shutdown(new BrowserError('WORKER_FAILED', event.message || 'RedDB worker failed'))
@@ -50,7 +58,8 @@ function createClient(suppliedWorker) {
     })
   }
 
-  const ready = call('initialize').then(info => {
+  const ready = (embeddedOptions ? call('openEmbedded', embeddedOptions) : call('initialize')).then(info => {
+    if (embeddedOptions) return info
     if (info?.abiVersion !== RUNTIME_ABI_VERSION || info.valueEncoding !== VALUE_ENCODING
       || info.capabilities?.queryValidation !== true || info.capabilities?.scalarQueries !== true) {
       throw new BrowserError('VERSION_MISMATCH', 'WASM runtime capabilities do not match this SDK')
@@ -182,6 +191,56 @@ export async function openDatabase(options) {
   return databaseMethods(await openFile(options, 'openDatabase'))
 }
 
+/** Open the same embedded RPC session as native drivers, in memory or a named OPFS file. */
+export async function openEmbedded({ name, create = false, worker, backup, initialSql = [], memoryBudgetBytes, allowProviderRequests = false } = {}) {
+  if (name !== undefined) validateFileOptions(name, create)
+  if (!Array.isArray(initialSql) || initialSql.some(sql => typeof sql !== 'string')) {
+    throw new BrowserError('INVALID_ARGUMENT', 'Expected an array of initial SQL statements')
+  }
+  if (backup !== undefined) {
+    if (name === undefined || initialSql.length) throw new BrowserError('INVALID_ARGUMENT', 'Restore requires a file name and no initial SQL')
+    validateBackup(backup)
+  }
+  const { RedDB } = await loadEmbeddedDriver()
+  const client = createClient(worker, { name, create, backup, initialSql, memoryBudgetBytes, allowProviderRequests })
+  await client.ready
+  const invoke = (method, params = {}) => client.call('invoke', { method, params })
+  return {
+    invoke,
+    cache: new RedDB({ call: invoke, close: client.closeFile }, { transport: 'embedded' }).cache,
+    exportBackup: () => client.call('exportBackup'),
+    query: (sql, params = []) => invoke('query', { sql, params, result_format: 'table' }),
+    close: client.closeFile,
+  }
+}
+
+function loadEmbeddedDriver() {
+  const moduleUrl = new URL('./wasm/embedded-driver.js', import.meta.url)
+  return import(/* @vite-ignore */ moduleUrl.href)
+}
+
+/** Native JavaScript SDK helpers over the embedded WebAssembly transport. */
+export async function connect(uri, { worker, auth, memoryBudgetBytes, allowProviderRequests = false } = {}) {
+  const { RedDB, RedDBError, parseUri } = await loadEmbeddedDriver()
+  const parsed = parseUri(uri)
+  if (parsed.kind !== 'embedded') throw new RedDBError('EMBEDDED_ONLY', 'Expected an embedded RedDB URI')
+  if (auth || parsed.username || parsed.token || parsed.apiKey) {
+    throw new RedDBError('AUTH_NOT_APPLICABLE', 'Embedded sessions inherit local file ownership')
+  }
+  const temp = parsed.path === 'tmp://'
+  const path = temp ? undefined : parsed.path
+  if (path !== undefined) requireStorage()
+  const client = createClient(worker, { path, temp, create: true, memoryBudgetBytes, allowProviderRequests })
+  await client.ready
+  return new RedDB({
+    async call(method, params) {
+      try { return await client.call('invoke', { method, params }) }
+      catch (error) { throw new RedDBError(error.code, error.message) }
+    },
+    close: client.closeFile,
+  }, { transport: 'embedded' })
+}
+
 /** Reuse one initialized Worker across sequential, independently owned database handles. */
 export async function createDatabaseSession({ worker } = {}) {
   requireStorage()
@@ -292,12 +351,15 @@ export function createInteropDatabaseSession(options = {}) {
   }
 }
 
-/** Restore a native .rdb backup to a new, exclusively owned OPFS filename. */
-export async function restoreDatabase(options) {
-  const backup = options?.backup
+function validateBackup(backup) {
   if (!(backup instanceof Uint8Array) || !backup.byteLength || backup.byteLength > MAX_DATABASE_BACKUP_BYTES) {
     throw new BrowserError('INVALID_ARGUMENT', 'Expected a nonempty .rdb backup of at most 256 MiB as Uint8Array')
   }
+}
+
+/** Restore a native .rdb backup to a new, exclusively owned OPFS filename. */
+export async function restoreDatabase(options) {
+  validateBackup(options?.backup)
   return databaseMethods(await openFile(options, 'restoreDatabase'))
 }
 

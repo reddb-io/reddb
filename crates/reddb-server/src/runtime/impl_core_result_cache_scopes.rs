@@ -21,7 +21,7 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
         // entry via `invalidate_result_cache_for_table`. Non-graph or
         // zero-arg functions contribute no scope.
         Some(reddb_rql::ast::TableSource::Function { name, args, .. }) => {
-            if is_graph_tvf_name(name) {
+            if is_graph_tvf_name(name) || name.eq_ignore_ascii_case("directed_path_edges") {
                 if let Some(graph) = args.first() {
                     cache_scope_insert(scopes, graph);
                 }

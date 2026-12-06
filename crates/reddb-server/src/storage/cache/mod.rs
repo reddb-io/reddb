@@ -165,9 +165,9 @@ mod backup_helpers_tests {
     /// `cache/blob/cache.rs::tests::l2_path`.
     static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
     fn scratch(label: &str) -> std::path::PathBuf {
-        let pid = std::process::id();
+        let pid = reddb_file::host::instance_id();
         let n = SCRATCH_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("reddb-blobcache-bk-{label}-{pid}-{n}"));
+        let p = reddb_file::host::temp_dir().join(format!("reddb-blobcache-bk-{label}-{pid}-{n}"));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p

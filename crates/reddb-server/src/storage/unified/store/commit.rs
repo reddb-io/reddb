@@ -1392,7 +1392,7 @@ impl StoreCommitCoordinator {
             .to_os_string();
         name.push(format!(
             ".{}.{}.runtime.tmp",
-            std::process::id(),
+            reddb_file::host::instance_id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
         let temporary = self.wal_path.with_file_name(name);
@@ -4356,7 +4356,7 @@ mod tests {
             "repeated interrupted WAL-backed checkpoints must bound page growth: round4={fourth}, round12={last}");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn interrupted_retired_reclamation_preserves_reuse() {
         const CHILD_PATH: &str = "REDDB_EXPERIMENTAL_RETIRED_PATH";
@@ -4503,7 +4503,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn experimental_retaining_released_root_is_not_recoverable() {
         let directory = tempfile::tempdir().unwrap();
@@ -4558,44 +4558,21 @@ mod tests {
         assert!(String::from_utf8_lossy(&output.stderr)
             .contains("experimental exit after retired free"));
 
-        let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
-        for id in 1..=200 {
-            assert_eq!(
-                reopened
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::text(replay_crash_payload(id, 2))]
-            );
-        }
-        let retired_roots: Vec<_> = reopened
-            .retired_btrees
-            .lock()
-            .iter()
-            .map(|entry| entry.tree.root_page_id())
-            .collect();
-        let pager = reopened.pager.as_ref().unwrap();
-        let root_types: Vec<_> = retired_roots
-            .iter()
-            .map(|id| pager.read_page(*id).unwrap().page_type().unwrap())
-            .collect();
+        let original = std::fs::read(&path).expect("read the fault-injected image");
+        let error = UnifiedStore::open_with_config(&path, config())
+            .err()
+            .expect("opening a released root requires its published generation proof");
+        let StoreError::StorageIntegrity(integrity) = error else {
+            panic!("expected a page integrity error, got {error}");
+        };
+        assert_eq!(integrity.zone, "page");
+        assert_eq!(integrity.detail, "missing published tree generation proof");
+        let retained = format!("experimental retained released root {}", integrity.id);
         assert!(
-            root_types.contains(&crate::storage::engine::page::PageType::FreelistTrunk),
-            "expected a retained root to have become a freelist trunk: {root_types:?}"
+            String::from_utf8_lossy(&output.stderr).lines().any(|line| line == retained),
+            "the rejected page must be one of the released roots retained by the fault: {integrity:?}"
         );
-        let error = reopened
-            .persist()
-            .expect_err("retained root was reused as allocator metadata");
-        assert!(
-            error
-                .to_string()
-                .contains("unexpected retired tree page type"),
-            "{error}"
-        );
-        eprintln!("retained_root_types={root_types:?} persist_error={error}");
+        assert!(std::fs::read(&path).expect("read the rejected image") == original);
     }
 
     #[cfg(target_os = "linux")]
