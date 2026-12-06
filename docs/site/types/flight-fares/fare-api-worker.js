@@ -8,16 +8,18 @@ self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(cacheName)
   const requests = [...assets].map(url => new Request(url, { cache: 'reload' }))
   try {
-    // Chromium can reject cache.addAll for the sample while OPFS is seeding it.
-    const sample = requests.find(request => new URL(request.url).pathname.endsWith('.gz'))
-    if (sample) {
-      const response = await fetch(sample)
-      if (!response.ok) throw new Error('Could not cache the fare sample: ' + response.status)
-      await cache.put(sample, new Response(await response.arrayBuffer(), {
-        headers: { 'Content-Type': 'application/gzip' },
-      }))
+    // Chromium can reject addAll for a binary the database worker is loading.
+    // Read each binary completely before handing it to CacheStorage.
+    const binaries = requests.filter(request => /\.(wasm|gz)$/.test(request.url))
+    for (const request of binaries) {
+      const response = await fetch(request)
+      if (!response.ok) throw new Error('Could not cache ' + request.url + ' (' + response.status + ')')
+      const headers = new Headers(response.headers)
+      headers.delete('Content-Encoding')
+      headers.delete('Content-Length')
+      await cache.put(request, new Response(await response.arrayBuffer(), { headers }))
     }
-    const remaining = requests.filter(request => request !== sample)
+    const remaining = requests.filter(request => !binaries.includes(request))
     for (let i = 0; i < remaining.length; i += 8) await cache.addAll(remaining.slice(i, i + 8))
   } catch (error) {
     await caches.delete(cacheName)
