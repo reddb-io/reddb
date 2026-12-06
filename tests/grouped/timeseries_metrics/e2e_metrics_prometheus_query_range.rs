@@ -433,16 +433,21 @@ fn prometheus_retention_retires_affected_sealed_batches() {
             .expect("apply raw metrics retention");
         assert_retained(&rt);
         assert_eq!(archive_locations(&rt), batches[1..]);
+        let (pending, _) = pager
+            .deferred_reclamation_pages()
+            .expect("pending retirements");
+        assert!(mixed_pages.iter().all(|page| pending.contains(page)));
+        rt.apply_retention_policy()
+            .expect("repeat metrics retention");
+        assert_eq!(archive_locations(&rt), batches[1..]);
+        rt.checkpoint().expect("checkpoint retention outcome");
+        rt.checkpoint().expect("release published retirements");
         for page in mixed_pages {
             assert!(
                 pager.validate_owned_pages(&[page]).is_err(),
                 "page {page} is still allocated"
             );
         }
-        rt.apply_retention_policy()
-            .expect("repeat metrics retention");
-        assert_eq!(archive_locations(&rt), batches[1..]);
-        rt.checkpoint().expect("checkpoint retention outcome");
         return;
     }
 

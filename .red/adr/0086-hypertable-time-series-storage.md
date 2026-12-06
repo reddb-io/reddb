@@ -113,8 +113,8 @@ rows and discard source pager addresses during restore. The replica can
 answer queries from those rows and replay later samples from the logical WAL.
 
 Metrics retention removes expired raw samples through the existing policy.
-It then unpublishes each sealed batch containing an expired sample before
-returning the batch's pages to the allocator. Unaffected batches stay
+It then unpublishes each sealed batch containing an expired sample and queues
+its pages for reuse through the normal checkpoint lifecycle. Unaffected batches stay
 published. Queries read any surviving samples from a retired batch through
 their durable rows, which can be sealed again at a later checkpoint.
 
