@@ -23,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Protocol version constant: 3.0 → 196608 (major<<16 | minor).
 pub const PG_PROTOCOL_V3: u32 = 3 << 16;
+pub const PG_PROTOCOL_V3_2: u32 = PG_PROTOCOL_V3 | 2;
 
 /// Special startup-phase requests that share the StartupMessage length
 /// header. The PG reference calls out three: SSLRequest (80877103),
@@ -72,6 +73,11 @@ pub enum FrontendMessage {
     SslRequest,
     /// GSSAPI encryption request — we reject with 'N'.
     GssEncRequest,
+    CancelRequest {
+        pid: u32,
+        key: Vec<u8>,
+    },
+    UnsupportedVersion(u32),
     /// `Q` — simple query.
     Query(String),
     /// `P` — Parse: name a prepared statement and its SQL text.
@@ -95,7 +101,10 @@ pub enum FrontendMessage {
     Sync,
     /// Any other frame we don't implement yet; carries the raw tag for
     /// logging / ErrorResponse reply.
-    Unknown { tag: u8, payload: Vec<u8> },
+    Unknown {
+        tag: u8,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -138,8 +147,9 @@ pub struct CloseMessage {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StartupParams {
+    pub version: u32,
     /// Key/value pairs from the startup message (user, database, etc.).
     pub params: Vec<(String, String)>,
 }
@@ -162,10 +172,25 @@ pub enum BackendMessage {
     /// client to reply with a `PasswordMessage` carrying the cleartext
     /// password to verify against the auth store.
     AuthenticationCleartextPassword,
+    AuthenticationSasl {
+        channel_binding: bool,
+    },
+    AuthenticationSaslContinue(String),
+    AuthenticationSaslFinal(String),
     /// `S` — ParameterStatus (server_version, client_encoding, ...).
-    ParameterStatus { name: String, value: String },
+    ParameterStatus {
+        name: String,
+        value: String,
+    },
     /// `K` — BackendKeyData (cancel key).
-    BackendKeyData { pid: u32, key: u32 },
+    BackendKeyData {
+        pid: u32,
+        key: Vec<u8>,
+    },
+    NegotiateProtocolVersion {
+        version: u32,
+        options: Vec<String>,
+    },
     /// `Z` — ReadyForQuery. Status: 'I' idle, 'T' in-txn, 'E' failed-txn.
     ReadyForQuery(TransactionStatus),
     /// `T` — RowDescription.
@@ -193,7 +218,9 @@ pub enum BackendMessage {
         message: String,
     },
     /// `N` — NoticeResponse (non-fatal).
-    NoticeResponse { message: String },
+    NoticeResponse {
+        message: String,
+    },
     /// `I` — EmptyQueryResponse.
     EmptyQueryResponse,
 }
@@ -264,7 +291,7 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
     match version {
         PG_SSL_REQUEST => Ok(FrontendMessage::SslRequest),
         PG_GSSENC_REQUEST => Ok(FrontendMessage::GssEncRequest),
-        PG_PROTOCOL_V3 => {
+        version if version >> 16 == 3 => {
             // Parameter map is a run of null-terminated strings terminated
             // by an empty string.
             let mut params: Vec<(String, String)> = Vec::new();
@@ -282,17 +309,17 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
                 let value = read_cstring(&body, &mut pos)?;
                 params.push((key, value));
             }
-            Ok(FrontendMessage::Startup(StartupParams { params }))
+            if pos + 1 != body_len {
+                return Err(PgWireError::Protocol("invalid startup terminator".into()));
+            }
+            Ok(FrontendMessage::Startup(StartupParams { version, params }))
         }
-        // CancelRequest is sent on a fresh connection and doesn't produce
-        // a response — surface as Unknown so caller can close.
-        PG_CANCEL_REQUEST => Ok(FrontendMessage::Unknown {
-            tag: b'K',
-            payload: body,
+        PG_CANCEL_REQUEST if (12..=264).contains(&body_len) => Ok(FrontendMessage::CancelRequest {
+            pid: u32::from_be_bytes(body[4..8].try_into().expect("checked cancel header")),
+            key: body[8..].to_vec(),
         }),
-        _ => Err(PgWireError::Protocol(format!(
-            "unsupported protocol version {version}"
-        ))),
+        PG_CANCEL_REQUEST => Err(PgWireError::Protocol("invalid cancel key length".into())),
+        _ => Ok(FrontendMessage::UnsupportedVersion(version)),
     }
 }
 
@@ -418,6 +445,26 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             // Subtype 3 = AuthenticationCleartextPassword.
             (b'R', vec![0, 0, 0, 3])
         }
+        BackendMessage::AuthenticationSasl { channel_binding } => {
+            let mut buf = 10u32.to_be_bytes().to_vec();
+            if *channel_binding {
+                push_cstring(&mut buf, "SCRAM-SHA-256-PLUS");
+            }
+            push_cstring(&mut buf, "SCRAM-SHA-256");
+            buf.push(0);
+            (b'R', buf)
+        }
+        BackendMessage::AuthenticationSaslContinue(message)
+        | BackendMessage::AuthenticationSaslFinal(message) => {
+            let code = if matches!(msg, BackendMessage::AuthenticationSaslFinal(_)) {
+                12u32
+            } else {
+                11u32
+            };
+            let mut buf = code.to_be_bytes().to_vec();
+            buf.extend_from_slice(message.as_bytes());
+            (b'R', buf)
+        }
         BackendMessage::ParameterStatus { name, value } => {
             let mut buf = Vec::with_capacity(name.len() + value.len() + 2);
             // F-02: name + value are user-controlled in some pathways.
@@ -426,10 +473,18 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             (b'S', buf)
         }
         BackendMessage::BackendKeyData { pid, key } => {
-            let mut buf = Vec::with_capacity(8);
+            let mut buf = Vec::with_capacity(4 + key.len());
             buf.extend_from_slice(&pid.to_be_bytes());
-            buf.extend_from_slice(&key.to_be_bytes());
+            buf.extend_from_slice(key);
             (b'K', buf)
+        }
+        BackendMessage::NegotiateProtocolVersion { version, options } => {
+            let mut buf = version.to_be_bytes().to_vec();
+            buf.extend_from_slice(&(options.len() as u32).to_be_bytes());
+            for name in options {
+                push_cstring(&mut buf, name);
+            }
+            (b'v', buf)
         }
         BackendMessage::ReadyForQuery(status) => (b'Z', vec![status.as_byte()]),
         BackendMessage::RowDescription(cols) => {
