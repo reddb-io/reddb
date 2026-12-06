@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::catalog_views::{translate_pg_catalog_query, MetadataQuery};
@@ -620,8 +620,10 @@ where
     let mut discard_until_sync = false;
     let mut snapshot = super::replication::SyncSnapshot::default();
 
-    // Main query loop.
+    // A TLS write may accept plaintext while its ciphertext is still buffered.
+    // Finish pending replies before waiting for the client's next message.
     loop {
+        stream.flush().await?;
         let frame = match read_frame(&mut stream).await {
             Ok(f) => f,
             Err(PgWireError::Eof) => return Ok(()),
@@ -800,8 +802,7 @@ where
             }
             FrontendMessage::Terminate => return Ok(()),
             FrontendMessage::Flush => {
-                // Frames are written immediately; no additional marker is
-                // needed. ReadyForQuery belongs to Sync, not Flush.
+                // The loop flushes pending replies without sending ReadyForQuery.
                 continue;
             }
             FrontendMessage::Sync => {
@@ -3031,6 +3032,32 @@ mod tests {
 
         write_frontend_frame(&mut client_io, b'X', Vec::new()).await;
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_stream_flushes_replies_before_waiting_for_input() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let (io, mut client) = tokio::io::duplex(8192);
+        let server = tokio::spawn(handle_connection(
+            tokio::io::BufStream::new(io),
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            write_startup(&mut client).await;
+            read_until_ready(&mut client).await;
+            write_frontend_frame(&mut client, b'P', parse_body("n", "SELECT 42", &[])).await;
+            write_frontend_frame(&mut client, b'H', vec![]).await;
+            assert_eq!(read_backend_frame(&mut client).await, (b'1', vec![]));
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            assert_eq!(read_backend_frame(&mut client).await, (b'Z', b"I".to_vec()));
+            write_frontend_frame(&mut client, b'X', vec![]).await;
+        })
+        .await
+        .expect("buffered replies must reach a client waiting for them");
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
