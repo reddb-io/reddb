@@ -28,11 +28,12 @@ pub(crate) struct SealedSample {
     series: Arc<SeriesIdentity>,
     timestamp_ns: u64,
     value_bits: u64,
+    pub entity_id: u64,
     pub xmin: u64,
 }
 
 impl SealedSample {
-    pub fn from_point(point: &TimeSeriesData, xmin: u64) -> Self {
+    pub fn from_point(point: &TimeSeriesData, entity_id: u64, xmin: u64) -> Self {
         Self {
             series: Arc::new(SeriesIdentity {
                 metric: point.metric.clone(),
@@ -41,11 +42,12 @@ impl SealedSample {
             }),
             timestamp_ns: point.timestamp_ns,
             value_bits: point.value.to_bits(),
+            entity_id,
             xmin,
         }
     }
 
-    pub fn into_point(self) -> TimeSeriesData {
+    pub fn to_point(&self) -> TimeSeriesData {
         TimeSeriesData {
             metric: self.series.metric.clone(),
             series_id: self.series.series_id,
@@ -60,8 +62,8 @@ impl SealedSample {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SeriesBlock {
     series: SeriesIdentity,
-    /// Original read order and MVCC creator, in timestamp order alongside RDCC.
-    rows: Vec<(u16, u64)>,
+    /// Physical entity id and MVCC creator, in timestamp order alongside RDCC.
+    rows: Vec<(u64, u64)>,
     column_block: String,
 }
 
@@ -76,30 +78,27 @@ pub(crate) struct SealedSeriesArchive {
 impl SealedSeriesArchive {
     pub fn seal(collection: &str, samples: &[SealedSample]) -> Result<Self, ColumnBlockError> {
         assert!(samples.len() <= MAX_SEALED_SAMPLES);
-        let mut series = BTreeMap::<&SeriesIdentity, Vec<(u16, &SealedSample)>>::new();
-        for (position, sample) in samples.iter().enumerate() {
-            series.entry(&sample.series).or_default().push((
-                u16::try_from(position).expect("bounded sample ordinal"),
-                sample,
-            ));
+        let mut series = BTreeMap::<&SeriesIdentity, Vec<&SealedSample>>::new();
+        for sample in samples {
+            series.entry(&sample.series).or_default().push(sample);
         }
         let mut blocks = Vec::new();
         for (identity, mut points) in series {
-            points.sort_by_key(|(_, sample)| sample.timestamp_ns);
+            points.sort_by_key(|sample| (sample.timestamp_ns, sample.entity_id));
             for points in points.chunks(MAX_BLOCK_SAMPLES) {
                 let mut chunk = TimeSeriesChunk::with_max_points(
                     &identity.metric,
                     Default::default(),
                     points.len(),
                 );
-                for (_, sample) in points {
+                for sample in points {
                     assert!(chunk.append(sample.timestamp_ns, f64::from_bits(sample.value_bits)));
                 }
                 blocks.push(SeriesBlock {
                     series: identity.clone(),
                     rows: points
                         .iter()
-                        .map(|(position, sample)| (*position, sample.xmin))
+                        .map(|sample| (sample.entity_id, sample.xmin))
                         .collect(),
                     column_block: STANDARD.encode(chunk.seal_columnar(blocks.len() as u64, 0)?),
                 });
@@ -127,30 +126,23 @@ impl SealedSeriesArchive {
             }
             let series = Arc::new(block.series.clone());
             samples.extend(points.into_iter().zip(&block.rows).map(
-                |(point, &(position, xmin))| {
-                    (
-                        position,
-                        SealedSample {
-                            series: Arc::clone(&series),
-                            timestamp_ns: point.timestamp_ns,
-                            value_bits: point.value.to_bits(),
-                            xmin,
-                        },
-                    )
+                |(point, &(entity_id, xmin))| SealedSample {
+                    series: Arc::clone(&series),
+                    timestamp_ns: point.timestamp_ns,
+                    value_bits: point.value.to_bits(),
+                    entity_id,
+                    xmin,
                 },
             ));
         }
         if samples.len() != self.sample_count {
             return None;
         }
-        samples.sort_unstable_by_key(|(position, _)| *position);
-        samples
-            .into_iter()
-            .enumerate()
-            .map(|(expected, (position, sample))| {
-                (usize::from(position) == expected).then_some(sample)
-            })
-            .collect()
+        samples.sort_unstable_by_key(|sample| sample.entity_id);
+        (!samples
+            .windows(2)
+            .any(|pair| pair[0].entity_id == pair[1].entity_id))
+        .then_some(samples)
     }
 
     pub fn to_json(&self) -> String {

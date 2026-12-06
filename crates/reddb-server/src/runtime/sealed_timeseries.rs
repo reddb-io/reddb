@@ -57,7 +57,13 @@ impl SealedSource {
 
 pub(super) struct CachedSealedSeries {
     source: SealedSource,
-    location: Option<Arc<ArchiveLocation>>,
+    verified: Option<Arc<VerifiedArchive>>,
+}
+
+struct VerifiedArchive {
+    location: ArchiveLocation,
+    /// Preserve the current source's scan order for equal-time samples.
+    order: Vec<u16>,
 }
 
 impl RedDBRuntime {
@@ -110,7 +116,7 @@ impl RedDBRuntime {
             .sealed_series
             .read()
             .get(collection)
-            .is_some_and(|cached| cached.location.is_some() && cached.source.matches(&manager))
+            .is_some_and(|cached| cached.verified.is_some() && cached.source.matches(&manager))
         {
             return Ok(0);
         }
@@ -126,10 +132,15 @@ impl RedDBRuntime {
             || blocks > max_blocks
             || document.len() > MAX_SEALED_ARCHIVE_BYTES
             || !source.matches(&manager)
-            || archive.decode().as_deref() != Some(samples.as_slice())
         {
             return Ok(0);
         }
+        let Some(order) = archive
+            .decode()
+            .and_then(|decoded| sample_order(&decoded, &samples))
+        else {
+            return Ok(0);
+        };
         let previous = self
             .load_sealed_archive(collection)
             .map(|(location, _)| location);
@@ -162,7 +173,7 @@ impl RedDBRuntime {
             collection.to_owned(),
             CachedSealedSeries {
                 source,
-                location: Some(Arc::new(location)),
+                verified: Some(Arc::new(VerifiedArchive { location, order })),
             },
         );
         if let Some(previous) = previous {
@@ -301,9 +312,14 @@ impl RedDBRuntime {
             .read()
             .get(collection)
             .filter(|cached| cached.source.matches(manager))
-            .map(|cached| cached.location.clone());
+            .map(|cached| cached.verified.clone());
         let samples = if let Some(location) = cached {
-            location.and_then(|location| self.read_sealed_archive(collection, &location)?.decode())
+            location.and_then(|verified| {
+                let samples = self
+                    .read_sealed_archive(collection, &verified.location)?
+                    .decode()?;
+                Some((verified, samples))
+            })
         } else {
             let source = SealedSource::capture(manager);
             let archive = self
@@ -312,29 +328,48 @@ impl RedDBRuntime {
             let verified = archive.and_then(|(location, archive)| {
                 let decoded = archive.decode()?;
                 let raw = collect_scalar_samples(manager).ok()??;
-                (decoded == raw && source.matches(manager)).then_some((location, decoded))
+                let order = sample_order(&decoded, &raw)?;
+                source
+                    .matches(manager)
+                    .then_some((Arc::new(VerifiedArchive { location, order }), decoded))
             });
-            let (location, samples) = match verified {
-                Some((location, samples)) => (Some(Arc::new(location)), Some(samples)),
-                None => (None, None),
-            };
             self.inner.sealed_series.write().insert(
                 collection.to_owned(),
-                CachedSealedSeries { source, location },
+                CachedSealedSeries {
+                    source,
+                    verified: verified.as_ref().map(|(archive, _)| Arc::clone(archive)),
+                },
             );
-            samples
+            verified
         };
         drop(_publication);
-        let Some(samples) = samples else {
+        let Some((verified, samples)) = samples else {
             return Ok(false);
         };
-        for sample in samples {
+        for &position in &verified.order {
+            let sample = &samples[usize::from(position)];
             if visibility_check(snapshot, sample.xmin, 0) {
-                visit(&sample.into_point());
+                visit(&sample.to_point());
             }
         }
         Ok(true)
     }
+}
+
+fn sample_order(decoded: &[SealedSample], source: &[SealedSample]) -> Option<Vec<u16>> {
+    if decoded.len() != source.len() {
+        return None;
+    }
+    source
+        .iter()
+        .map(|sample| {
+            let position = decoded
+                .binary_search_by_key(&sample.entity_id, |candidate| candidate.entity_id)
+                .ok()?;
+            (&decoded[position] == sample)
+                .then(|| u16::try_from(position).expect("bounded sample position"))
+        })
+        .collect()
 }
 
 fn collect_scalar_samples(manager: &SegmentManager) -> RedDBResult<Option<Vec<SealedSample>>> {
@@ -359,7 +394,11 @@ fn collect_scalar_samples(manager: &SegmentManager) -> RedDBResult<Option<Vec<Se
             complete = false;
             return false;
         }
-        samples.push(SealedSample::from_point(point, entity.xmin));
+        samples.push(SealedSample::from_point(
+            point,
+            entity.id.raw(),
+            entity.xmin,
+        ));
         true
     })?;
     Ok(complete.then_some(samples))
