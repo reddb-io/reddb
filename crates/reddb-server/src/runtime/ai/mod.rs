@@ -46,7 +46,18 @@ pub mod transport;
 pub mod urn_codec;
 pub mod vision;
 
-/// A synchronous SQL caller may wait for provider work on a multithreaded host.
+/// The WASI worker completes provider I/O synchronously inside the host import.
+#[cfg(target_os = "wasi")]
+pub(super) fn block_on_provider<F: std::future::Future>(future: F) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(value) => Some(value),
+        std::task::Poll::Pending => None,
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
 pub(super) fn block_on_provider<F: std::future::Future>(future: F) -> Option<F::Output> {
     #[cfg(not(target_family = "wasm"))]
     {

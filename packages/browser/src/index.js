@@ -192,12 +192,12 @@ export async function openDatabase(options) {
 }
 
 /** Open the same embedded RPC session as native drivers, in memory or a named OPFS file. */
-export async function openEmbedded({ name, create = false, worker, initialSql = [], memoryBudgetBytes } = {}) {
+export async function openEmbedded({ name, create = false, worker, initialSql = [], memoryBudgetBytes, allowProviderRequests = false } = {}) {
   if (name !== undefined) validateFileOptions(name, create)
   if (!Array.isArray(initialSql) || initialSql.some(sql => typeof sql !== 'string')) {
     throw new BrowserError('INVALID_ARGUMENT', 'Expected an array of initial SQL statements')
   }
-  const client = createClient(worker, { name, create, initialSql, memoryBudgetBytes })
+  const client = createClient(worker, { name, create, initialSql, memoryBudgetBytes, allowProviderRequests })
   await client.ready
   const invoke = (method, params = {}) => client.call('invoke', { method, params })
   return {
@@ -208,7 +208,7 @@ export async function openEmbedded({ name, create = false, worker, initialSql = 
 }
 
 /** Native JavaScript SDK helpers over the embedded WebAssembly transport. */
-export async function connect(uri, { worker, auth, memoryBudgetBytes } = {}) {
+export async function connect(uri, { worker, auth, memoryBudgetBytes, allowProviderRequests = false } = {}) {
   const moduleUrl = new URL('./wasm/embedded-driver.js', import.meta.url)
   const { RedDB, RedDBError, parseUri } = await import(/* @vite-ignore */ moduleUrl.href)
   const parsed = parseUri(uri)
@@ -219,7 +219,7 @@ export async function connect(uri, { worker, auth, memoryBudgetBytes } = {}) {
   const temp = parsed.path === 'tmp://'
   const path = temp ? undefined : parsed.path
   if (path !== undefined) requireStorage()
-  const client = createClient(worker, { path, temp, create: true, memoryBudgetBytes })
+  const client = createClient(worker, { path, temp, create: true, memoryBudgetBytes, allowProviderRequests })
   await client.ready
   return new RedDB({
     async call(method, params) {

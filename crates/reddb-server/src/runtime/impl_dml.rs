@@ -572,6 +572,10 @@ impl RedDBRuntime {
             let connection = if matches!(provider, crate::ai::AiProvider::Local) {
                 None
             } else {
+                #[cfg(target_os = "wasi")]
+                if std::env::var("REDDB_BROWSER_PROVIDER_REQUESTS").as_deref() != Ok("1") {
+                    return Err(RedDBError::Query("browser provider requests are disabled".into()));
+                }
                 Some(crate::ai::resolve_connection_from_runtime(
                     &provider, None, self,
                 )?)

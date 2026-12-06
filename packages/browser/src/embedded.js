@@ -49,10 +49,48 @@ function descriptorLocks(host) {
   }
 }
 
+// Rust owns request shaping, status handling, backoff and decoding. Worker XHR
+// lets the synchronous embedded ABI use browser HTTP without blocking the page.
+function providerImports(memory, enabled) {
+  const decoder = new TextDecoder()
+  let response, sleeper
+  return {
+    ai_http_send(ptr, len, timeout, size) {
+      if (!enabled) return -1
+      response = undefined
+      const [method, url, headers, body] = JSON.parse(decoder.decode(new Uint8Array(memory(), ptr, len)))
+      const request = new XMLHttpRequest()
+      try {
+        request.open(method, url, false)
+        request.responseType = 'arraybuffer'
+        request.timeout = timeout >>> 0
+        for (const [name, value] of headers) request.setRequestHeader(name, value)
+        request.send(body)
+      } catch { return 0 }
+      if (!request.status) return 0
+      if (request.response?.byteLength > 10 * 1024 * 1024) return -2
+      response = new Uint8Array(request.response)
+      new DataView(memory()).setUint32(size, response.length, true)
+      return request.status
+    },
+    ai_http_read(ptr, len) {
+      new Uint8Array(memory(), ptr, len).set(response)
+      response = undefined
+    },
+    ai_retry_wait(ms) {
+      // The backing memory stays private to this worker, including on pages
+      // without cross-origin isolation. Atomics.wait parks without spinning.
+      sleeper ??= new Int32Array(new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer)
+      Atomics.wait(sleeper, 0, 0, ms)
+    },
+  }
+}
+
 // One instance per worker. Only the private preopened directory is visible to Rust.
-export async function openEmbeddedRuntime(binaryUrl, access, created = false, temp = false, memoryBudgetBytes) {
+export async function openEmbeddedRuntime(binaryUrl, access, created = false, temp = false, memoryBudgetBytes, allowProviderRequests = false) {
   const root = preopen(access, created)
   const env = ['TMPDIR=/tmp']
+  if (allowProviderRequests === true) env.push('REDDB_BROWSER_PROVIDER_REQUESTS=1')
   if (memoryBudgetBytes !== undefined) env.push('REDDB_MEMORY_BUDGET=' + memoryBudgetBytes)
   const host = new WASI(['reddb'], env, [
     new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.info),
@@ -61,7 +99,10 @@ export async function openEmbeddedRuntime(binaryUrl, access, created = false, te
   let instance
   const locks = descriptorLocks(host)
   const imports = {
-    reddb_host: { file_lock: locks.lock },
+    reddb_host: {
+      file_lock: locks.lock,
+      ...providerImports(() => instance.exports.memory.buffer, allowProviderRequests === true),
+    },
     wasi_snapshot_preview1: {
       ...host.wasiImport,
       fd_close: locks.close,

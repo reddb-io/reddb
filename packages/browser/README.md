@@ -30,6 +30,12 @@ require a host outside the browser.
 For larger files, pass `{ memoryBudgetBytes }` to `connect` or `openEmbedded` to
 set the native memory budget for the Worker.
 
+For SQL that sends text to a remote embedding provider, open a trusted database
+with `{ allowProviderRequests: true }`. Configure the provider endpoint and
+credentials through the regular embedded API. The worker uses browser HTTP
+rules, including CORS, redirects, same-origin cookies and the site's
+`connect-src` policy. The default session keeps provider requests disabled.
+
 For a persisted time series use `connect('file:///fares.rdb')`. Bind timestamps
 as `bigint`. An integer millisecond timestamp converts exactly with
 `BigInt(timestampMs) * 1_000_000n`. The database accepts metric, value, tags

@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { chromium, firefox } from 'playwright'
+import { chromium, firefox, webkit } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const prefix = '/packages/browser/src/'
@@ -14,12 +14,25 @@ const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_was
 const browsers = { chromium, firefox }
 const selected = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => browsers[name])
 let server, origin, temporary, requests = 0
+const providerAttempts = new Map()
 
 before(async () => {
   temporary = await mkdtemp(resolve(tmpdir(), 'reddb-browser-session-'))
   server = createServer(async (request, response) => {
     requests++
     const url = new URL(request.url, 'http://localhost')
+    if (url.pathname.startsWith('/provider/') && url.pathname.endsWith('/embeddings')) {
+      const attempt = (providerAttempts.get(url.pathname) ?? 0) + 1
+      providerAttempts.set(url.pathname, attempt)
+      let payload = ''
+      for await (const chunk of request) payload += chunk
+      const { input, model } = JSON.parse(payload)
+      if (model !== 'browser-test' || !Array.isArray(input) || input.join('|') !== 'first|second') return response.writeHead(400).end()
+      if (attempt === 1) return response.writeHead(503).end()
+      return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        model, data: [{ index: 0, embedding: [1, 0] }, { index: 1, embedding: [0, 1] }],
+      }))
+    }
     if (url.pathname === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>RedDB sessions</title>')
     if (url.pathname === '/offline.js') return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(`
 const assets = ${JSON.stringify(assets)}
@@ -54,6 +67,50 @@ self.onmessage = event => { if (event.data?.sessionTestFault) { fault = event.da
 after(async () => {
   if (server?.listening) await new Promise(resolve => server.close(resolve))
   if (temporary) await rm(temporary, { recursive: true, force: true })
+})
+
+const providerBrowsers = { chromium, firefox, webkit }
+for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => providerBrowsers[name])) test(`${name}: AUTO EMBED batches rows through the browser provider transport`, async () => {
+  const browser = await providerBrowsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async ({ prefix, name }) => {
+      const { connect } = await import(prefix + 'index.js')
+      const endpoint = `SET CONFIG ai.providers.ollama.base_url = '${location.origin}/provider/${name}'`
+      // An implicit collection admits both the input rows and their vectors.
+      const seed = "INSERT INTO docs (id,body) VALUES (0,'existing')"
+      const insert = "INSERT INTO docs (id,body) VALUES (1,'first'),(2,'second') WITH AUTO EMBED (body) USING ollama MODEL 'browser-test'"
+      const offline = await connect('memory://')
+      let denied, offlineCount
+      try {
+        await offline.query(endpoint)
+        await offline.query(seed)
+        try { await offline.query(insert) } catch (error) { denied = error.message }
+        offlineCount = (await offline.query('SELECT COUNT(*) AS n FROM docs WHERE id > 0')).rows[0].n
+      } finally { await offline.close() }
+      const db = await connect('memory://', { allowProviderRequests: true })
+      try {
+        await db.query(endpoint)
+        await db.query('SET CONFIG runtime.ai.transport_retry_base_ms = 1')
+        await db.query(seed)
+        await db.query(insert)
+        const closest = (await db.query('VECTOR SEARCH docs SIMILAR TO [0,1] LIMIT 1')).rows
+        let rejected
+        try { await db.query("INSERT INTO docs (id,body) VALUES (3,'bad') WITH AUTO EMBED (body) USING ollama MODEL 'invalid'") }
+        catch (error) { rejected = error.message }
+        const alive = (await db.query('SELECT 1 AS n')).rows[0].n
+        return { denied, offlineCount, closest, rejected, alive }
+      } finally { await db.close() }
+    }, { prefix, name })
+    assert.match(result.denied, /provider requests are disabled/)
+    assert.equal(result.offlineCount, 0)
+    assert.equal(result.closest.length, 1)
+    assert.equal(result.closest[0].content, 'second')
+    assert.match(result.rejected, /HTTP status 400/)
+    assert.equal(result.alive, 1)
+    assert.equal(providerAttempts.get(`/provider/${name}/embeddings`), 3)
+  } finally { await browser.close() }
 })
 
 for (const name of selected) test(`${name}: scoped inspection is read-only and survives an offline browser restart`, { timeout: 120_000 }, async () => {
