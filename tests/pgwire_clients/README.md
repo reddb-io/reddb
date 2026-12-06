@@ -20,6 +20,34 @@ cargo build --locked --bin red
 bash tests/pgwire_clients/run.sh
 ```
 
+## Compare the RedDB server against PostgreSQL
+
+Run with Docker and Python 3.9 or later after building a Linux `red` binary.
+The matrix uses disposable container databases and loopback connections.
+
+```sh
+python3 -B tests/pgwire_clients/client_matrix.py --red target/debug/red --json /tmp/pgwire-matrix.json
+```
+
+Each official `psql` version runs the same cases on RedDB and its matching
+PostgreSQL release (17.12, 18.7, or 19.0). The cases cover simple queries, binds,
+DDL and CRUD, types, errors, transactions and savepoints, upserts, constraints,
+index creation, row locks, server-side SQL PREPARE, COPY, cursors, notifications,
+and session settings. Each case gets a fresh client connection.
+
+The same run compares extended-query message sequences and replies using the
+[pgrust session test](https://github.com/malisper/pgrust/blob/df8a9bb44e98dc01f54e383affe3980aaaef0d49/crates/backend/tcop/postgres/src/session_tests.rs#L961)
+as a reference. The comparison includes binary results, portal suspension and
+name lifetimes. It excludes startup identity and source-location error fields.
+Successful psql cases compare returned data. Expected SQL failures compare
+SQLSTATE and output. The JSON report records both observations for each case.
+
+The matrix continues after a difference and exits with status 1 if any case
+differs or a PostgreSQL control fails. In GitHub Actions, enable the
+`compare_postgres` workflow input to attach the JSON report. Use
+`run.sh` for the additional psycopg, pgx, pgxpool/GORM, pgJDBC, TLS, SCRAM and
+logical replication checks.
+
 ## Logical subscription contract
 
 Run this separately as a non-root user with PostgreSQL server and client
