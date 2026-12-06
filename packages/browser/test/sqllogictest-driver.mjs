@@ -9,7 +9,7 @@ const name = process.env.REDDB_CONFORMANCE_BROWSER || 'chromium'
 const storage = process.env.REDDB_CONFORMANCE_STORAGE || 'opfs'
 if (!['opfs', 'memory'].includes(storage)) throw new Error('Expected opfs or memory for REDDB_CONFORMANCE_STORAGE')
 const browser = await ({ chromium, firefox, webkit }[name]).launch()
-const assets = new Map(['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/embedded-host.js', 'wasm/reddb_ffi.wasm']
+const assets = new Map(['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/embedded-host.js', 'wasm/embedded-driver.js', 'wasm/reddb_ffi.wasm']
   .map(path => ['/' + path, new URL('../src/' + path, import.meta.url)]))
 const server = createServer(async (request, response) => {
   if (request.url === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>RedDB conformance</title>')
