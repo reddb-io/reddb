@@ -49,6 +49,7 @@ pub mod graph_label_registry;
 pub mod graph_record;
 pub mod graph_store;
 pub mod graph_table_index;
+pub mod host;
 pub mod layout;
 pub mod local_backend;
 pub mod logical_wal;
@@ -68,7 +69,7 @@ pub mod primary_replica;
 pub mod profile;
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 pub mod salvage;
@@ -166,7 +167,7 @@ pub use control_store::{
 pub use dst::{FaultClass, FaultDecision, FaultRecord, SimulationContext};
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 pub use embedded::EmbeddedRdbWriterLock;
@@ -401,7 +402,7 @@ pub use primary_replica::{
 pub use profile::{FileArtifactKind, FileProfile};
 #[cfg(all(
     feature = "full",
-    not(target_arch = "wasm32"),
+    any(not(target_arch = "wasm32"), target_os = "wasi"),
     not(target_os = "espidf")
 ))]
 pub use salvage::{

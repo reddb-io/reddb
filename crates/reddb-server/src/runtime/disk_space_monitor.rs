@@ -108,6 +108,12 @@ fn check(path: &Path, critical_pct: u8, last_emit: &mut Option<Instant>) -> bool
     false
 }
 
+#[cfg(target_family = "wasm")]
+fn disk_free_total(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn disk_free_total(path: &Path) -> Option<(u64, u64)> {
     let free = fs2::free_space(path).ok()?;
     let total = fs2::total_space(path).ok()?;

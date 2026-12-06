@@ -398,7 +398,21 @@ impl Default for RedDBOptions {
     }
 }
 
+/// Issue #663 — metadata key set by `to_db_options` when the operator
+/// passes `--no-auth` / `--dev`. Read in `build_runtime_with_telemetry`
+/// to (a) skip `AuthStore::bootstrap_from_env` (so a stray
+/// `REDDB_USERNAME`/`REDDB_PASSWORD` cannot auto-create an admin) and
+/// (b) emit the loud "auth disabled" warning. Threaded via `metadata`
+/// — rather than a public `RedDBOptions` field — to keep the flag a
+/// CLI/boot concern with no meaning for library consumers.
+pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
+
 impl RedDBOptions {
+    /// Whether the process opted into anonymous access at boot.
+    pub(crate) fn no_auth_active(&self) -> bool {
+        self.metadata.get(NO_AUTH_META).is_some_and(|value| value == "true")
+    }
+
     pub fn persistent<P: Into<PathBuf>>(path: P) -> Self {
         Self {
             mode: StorageMode::Persistent,
@@ -443,9 +457,9 @@ impl RedDBOptions {
         // test in its own process, frequently under one shared `TMPDIR`)
         // then truncate/remove out from under one another. A per-instance
         // directory keeps each runtime's siblings self-contained.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = reddb_file::host::temp_dir().join(format!(
             "reddb-ephemeral-{}-{}-{}",
-            std::process::id(),
+            reddb_file::host::instance_id(),
             now_nanos,
             unique
         ));
@@ -485,7 +499,7 @@ impl RedDBOptions {
         // would leak in TMPDIR (caught by scripts/check-temp-residue.sh). Remove
         // it now if the previous path was such an eagerly-created ephemeral dir.
         if let Some(old) = self.data_path.take() {
-            let tmp = std::env::temp_dir();
+            let tmp = reddb_file::host::temp_dir();
             if let Some(parent) = old.parent() {
                 let orphaned = parent
                     .file_name()

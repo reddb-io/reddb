@@ -10,8 +10,8 @@ function read(relativePath) {
 }
 
 test("Analytics v0 docs keep raw writes on ordinary collections", () => {
-  const analytics = read("docs/data-models/analytics.md");
-  const metrics = read("docs/data-models/metrics.md");
+  const analytics = read("docs/legacy/data-models/analytics.md");
+  const metrics = read("docs/legacy/data-models/metrics.md");
 
   for (const doc of [analytics, metrics]) {
     assert.match(doc, /CREATE TABLE product_events/);
@@ -22,8 +22,8 @@ test("Analytics v0 docs keep raw writes on ordinary collections", () => {
 });
 
 test("Analytics v0 source and metric descriptors are catalog records, not adapters", () => {
-  const analytics = read("docs/data-models/analytics.md");
-  const metrics = read("docs/data-models/metrics.md");
+  const analytics = read("docs/legacy/data-models/analytics.md");
+  const metrics = read("docs/legacy/data-models/metrics.md");
   const combined = `${analytics}\n${metrics}`;
 
   assert.match(analytics, /red\.analytics\.sources/);
@@ -36,8 +36,8 @@ test("Analytics v0 source and metric descriptors are catalog records, not adapte
 });
 
 test("Time-Series and probabilistic docs stay below the Analytics product API", () => {
-  const timeseries = read("docs/data-models/timeseries.md");
-  const probabilistic = read("docs/data-models/probabilistic.md");
+  const timeseries = read("docs/legacy/data-models/timeseries.md");
+  const probabilistic = read("docs/legacy/data-models/probabilistic.md");
 
   assert.match(timeseries, /does not own product or reliability semantics/i);
   assert.match(timeseries, /metric descriptors may read from or materialize into Time-Series/i);
@@ -46,7 +46,7 @@ test("Time-Series and probabilistic docs stay below the Analytics product API", 
 });
 
 test("overview routes Analytics v0 to metric descriptors instead of adapter promises", () => {
-  const overview = read("docs/data-models/overview.md");
+  const overview = read("docs/legacy/data-models/overview.md");
 
   assert.match(overview, /metric descriptors/i);
   assert.doesNotMatch(overview, /\| Metrics \| `CREATE METRICS` \(planned\), Prometheus `remote_write`/);

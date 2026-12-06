@@ -812,7 +812,9 @@ impl UnifiedStore {
                 // this outside the isolated recovery test.
                 #[cfg(test)]
                 if std::env::var_os("REDDB_EXPERIMENTAL_RETAIN_RELEASED_ROOT").is_some() {
-                    roots.push(entry.tree.root_page_id());
+                    let root = entry.tree.root_page_id();
+                    eprintln!("experimental retained released root {root}");
+                    roots.push(root);
                 }
                 reclaim.extend(
                     entry
@@ -1266,6 +1268,71 @@ impl UnifiedStore {
         previous.segments = after;
     }
 
+    /// A verified resident tree must change together with its catalog proof.
+    /// Cold trees have additional posting lists and use the checkpoint delta.
+    pub(super) fn project_resident_gc(
+        &self,
+        collection: &str,
+        deleted: &[EntityId],
+    ) -> Result<bool, StoreError> {
+        if self.config.resident_memory_bytes_max.is_some()
+            || self.is_read_only()
+            || self.commit.is_none()
+            || self.config.embedded_wal_path.is_some()
+            || self.key_indices.read().contains_key(collection)
+        {
+            return Ok(false);
+        }
+        {
+            let indices = self.btree_indices.read();
+            let Some(tree) = indices.get(collection) else {
+                return Ok(false);
+            };
+            if !tree.has_page_proofs() {
+                return Ok(false);
+            }
+            let mut published = tree.sorted_probe();
+            let mut present = false;
+            for id in deleted {
+                if published
+                    .contains(&id.raw().to_be_bytes())
+                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
+                {
+                    present = true;
+                    break;
+                }
+            }
+            // Rollback usually reclaims a version that never reached this tree.
+            if !present {
+                return Ok(true);
+            }
+            if Self::deferred_store_wal_capture_active()
+                || self.ownership_active_epoch.load(Ordering::Acquire) != 0
+                || Arc::strong_count(tree) != 1
+                || tree.has_retirement_readers()
+            {
+                return Ok(false);
+            }
+        }
+        let mut projected = false;
+        self.flush_paged_registry_with(|| {
+            // Prevent a reader from taking this generation between checking its
+            // pins and removing the rows. The publication fence keeps its identity.
+            let indices = self.btree_indices.write();
+            let tree = &indices[collection];
+            if Arc::strong_count(tree) == 1 && !tree.has_retirement_readers() {
+                for id in deleted {
+                    tree.delete(&id.raw().to_be_bytes()).map_err(|error| {
+                        StoreError::Io(std::io::Error::other(error.to_string()))
+                    })?;
+                }
+                projected = true;
+            }
+            Ok(())
+        })?;
+        Ok(projected)
+    }
+
     pub(crate) fn mark_paged_registry_dirty(&self) {
         self.resident.mark_paged_registry_dirty()
     }
@@ -1311,6 +1378,13 @@ impl UnifiedStore {
     }
 
     pub(crate) fn flush_paged_registry(&self) -> Result<(), StoreError> {
+        self.flush_paged_registry_with(|| Ok(()))
+    }
+
+    fn flush_paged_registry_with(
+        &self,
+        change: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
         }
@@ -1350,6 +1424,7 @@ impl UnifiedStore {
             pager,
             active: epoch.is_some(),
         };
+        change()?;
 
         match pager.read_manifest_page() {
             Ok(_) => {}
@@ -3705,6 +3780,70 @@ mod checkpoint_work_tests {
         ) -> Result<Option<usize>, StoreError> {
             key[..8].copy_from_slice(&entity.id.raw().to_be_bytes());
             Ok(Some(8))
+        }
+    }
+
+    #[test]
+    fn gc_keeps_reader_pins_and_staged_wal_out_of_the_published_generation() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let store = UnifiedStore::open(directory.path().join("gc.rdb")).expect("open database");
+        for id in 1..=3 {
+            store.insert_auto("rows", row(id, 1)).expect("seed row");
+        }
+        store.persist().expect("publish original tree");
+        let pinned = Arc::clone(&store.btree_indices.read()["rows"]);
+        store.delete_batch("rows", &[EntityId::new(1)]).expect("GC");
+        assert!(pinned
+            .get(&1_u64.to_be_bytes())
+            .expect("pinned row")
+            .is_some());
+        drop(pinned);
+
+        UnifiedStore::begin_deferred_store_wal_capture();
+        store
+            .delete_batch("rows", &[EntityId::new(2)])
+            .expect("stage GC");
+        let _staged = UnifiedStore::take_deferred_store_wal_capture();
+        let trees = store.btree_indices.read();
+        assert!(trees["rows"]
+            .get(&2_u64.to_be_bytes())
+            .expect("published row")
+            .is_some());
+    }
+
+    #[test]
+    fn interrupted_gc_registry_publication_recovers_logged_removals() {
+        const CHILD: &str = "REDDB_TEST_GC_PUBLICATION_DB";
+        const BEFORE: &str = "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION";
+        const AFTER: &str = "REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let store = UnifiedStore::open(path).expect("open database");
+            for id in 1..=3 {
+                store.insert_auto("rows", row(id, 1)).expect("seed row");
+            }
+            store.persist().expect("publish original tree");
+            let hook = std::env::var("REDDB_TEST_GC_PUBLICATION_POINT").expect("crash point");
+            std::env::set_var(hook, "1");
+            store
+                .delete_batch("rows", &[EntityId::new(2)])
+                .expect("remove published row");
+            panic!("GC did not publish its verified tree");
+        }
+        for (hook, code) in [(BEFORE, 197), (AFTER, 198)] {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let path = directory.path().join("gc.rdb");
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "storage::unified::store::impl_pages::checkpoint_work_tests::interrupted_gc_registry_publication_recovers_logged_removals"])
+                .env(CHILD, &path)
+                .env("REDDB_TEST_GC_PUBLICATION_POINT", hook)
+                .status()
+                .expect("run crashing writer");
+            assert_eq!(status.code(), Some(code));
+            let recovered = UnifiedStore::open(&path).expect("restore verified catalog and WAL");
+            assert!(recovered.get("rows", EntityId::new(1)).is_some());
+            assert!(recovered.get("rows", EntityId::new(2)).is_none());
+            assert!(recovered.get("rows", EntityId::new(3)).is_some());
+            recovered.persist().expect("checkpoint recovered database");
         }
     }
 

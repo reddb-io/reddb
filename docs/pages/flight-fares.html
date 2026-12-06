@@ -1,0 +1,38 @@
+<h1>Flight fare lab</h1>
+<p class="lead">Track seven fictional daily quotes for Rio Galeão (GIG) to London Heathrow (LHR). Your local <code>fare_ticks</code> time series stores each quote in euro cents with a UTC timestamp in nanoseconds.</p>
+<h2 id="price-history">Fare history and daily changes</h2>
+<p>Choose <strong>Load daily quotes</strong> to plot June 1–7 in UTC. Click a price or date to inspect its native point in the drawer. A value of <code>108025</code> represents €1,080.25. Use <strong>Run in drawer</strong> for the full table of daily changes and forecasts.</p>
+{{example:fareHistory}}
+<h2 id="moving-average">A three-quote moving average</h2>
+<p>The second line estimates each fare from the three preceding observations. The SQL query computes a rolling <code>AVG(value)</code> inside RedDB. Each forecast uses the preceding three quotes. The first three observations establish the baseline. On June 4 the forecast is €1,080 and the quote is €1,120, a difference of €40.</p>
+<details><summary>Try a native time-series query</summary>
+<p>Run these statements in a fresh RedDB database in the browser or on the server. The example records three daily prices in euros.</p>
+<pre><code>CREATE TIMESERIES fares;
+INSERT INTO fares (metric, value, timestamp) VALUES
+  ('GIG-LHR', 1080, 1780272000000000000),
+  ('GIG-LHR', 1100, 1780358400000000000),
+  ('GIG-LHR', 1060, 1780444800000000000);
+SELECT AVG(value) AS forecast_eur, STDDEV(value) AS spread_eur
+FROM fares WHERE metric = 'GIG-LHR';</code></pre></details>
+<h2 id="local-api">Request the latest quote</h2>
+<p>Send a GET from this page. Its service worker routes the request back to this tab, where the native browser SDK runs a read scoped to GIG–LHR. The response contains the latest timestamp and fare in cents. Inspect the request and elapsed time in the Developer Console. A cache miss also reports the measured database read in the <code>Server-Timing</code> response header.</p>
+<figure class="example"><figcaption><span>Latest Rio–London quote</span><small>HTTP</small></figcaption><pre><code>GET ./api/latest-fare</code></pre><div><span>Browser service worker</span><button data-fare-request="get" disabled>Send GET</button><button data-fare-request="refresh" disabled>Refresh from RedDB</button></div></figure>
+<details><summary>Publish the historical fare table on a RedDB server</summary>
+<p>Servers that retain the earlier <code>flight_prices</code> SQL table can expose its historical quotes through REST. Enable collection routes with <code>SET CONFIG rest.enabled = true</code>, connect the CLI as an administrator and publish the three table fields. An authorized reader can then request those rows from the server.</p>
+<pre><code>red rest publish flight_prices --fields quoted_at_ms,route,fare</code></pre>
+<pre><code>GET /rest/v1/flight_prices</code></pre></details>
+<h2 id="quote-cache">Compare a cache miss and a cache hit</h2>
+<p>Send the GET twice. The first read fills a native RedDB Blob Cache for 30 seconds. The second returns the same quote with <code>HIT</code>. After recording a new quote, choose <strong>Refresh from RedDB</strong> to replace the cached quote immediately. To try the effect, insert a new point in the Developer Console.</p>
+<pre><code>INSERT INTO fare_ticks (metric, value, timestamp)
+VALUES ('GIG-LHR', 90025, 1780876800000000001);</code></pre>
+<details><summary>Use the native Blob Cache in the browser</summary>
+<p>With an embedded RedDB handle named <code>db</code>, store the response under its route key. RedDB manages expiration and invalidation in the worker.</p>
+<pre><code>const ns = 'flight-fares'
+const key = 'GIG-LHR'
+await db.cache.put(ns, key, JSON.stringify({ fare_cents: 112800 }), { ttl_ms: 30000 })
+const bytes = await db.cache.get(ns, key)
+if (bytes) console.log(JSON.parse(new TextDecoder().decode(bytes)))
+await db.cache.invalidate(ns, key)</code></pre></details>
+<h2 id="airport-map">Airport map</h2>
+<p>Load the map and select an airport to inspect its stored <code>GEOPOINT</code>, in latitude, longitude order. The initial query shows eight airports, including both ends of the fare route. Edit the airport codes in the query to plot other airports in the directory. The map displays up to 100 points per query.</p>
+{{example:coordinates}}

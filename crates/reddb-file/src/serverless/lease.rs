@@ -40,7 +40,7 @@ pub fn serverless_writer_lease_temp_path(
     now_unix_nanos: u128,
     unique: u64,
 ) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    crate::host::temp_dir().join(format!(
         "reddb-lease-{kind}-{process_id}-{now_unix_nanos}-{unique}.json"
     ))
 }
@@ -53,7 +53,7 @@ pub struct ServerlessWriterLeaseTempFile {
 impl ServerlessWriterLeaseTempFile {
     pub fn new(kind: &str) -> Self {
         let unique = SERVERLESS_WRITER_LEASE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        Self::with_clock(kind, std::process::id(), now_unix_nanos(), unique)
+        Self::with_clock(kind, crate::host::instance_id(), now_unix_nanos(), unique)
     }
 
     pub fn with_clock(kind: &str, process_id: u32, now_unix_nanos: u128, unique: u64) -> Self {

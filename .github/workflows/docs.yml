@@ -31,11 +31,25 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Verify documentation assets and bookmarks
+        run: node --test scripts/docs-site.test.mjs
+
       - name: Build the self-contained browser example
         run: |
-          pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/browser-example...
+          pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/docs-site --filter @reddb-io/browser-example...
           pnpm --filter @reddb-io/browser-example build
-          cp -R packages/browser-example/dist docs/browser
+
+      - name: Assemble the static documentation site
+        env:
+          DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
+          DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
+          DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
+        run: node packages/docs-site/build.mjs
+
+      - name: Exercise the published examples and reader controls
+        run: |
+          pnpm --filter @reddb-io/browser-example exec playwright install --with-deps chromium
+          node --test packages/browser-example/test/docs.test.mjs
 
       - name: Setup Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
@@ -43,7 +57,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
-          path: './docs'
+          path: './dist/docs'
 
       - name: Deploy to GitHub Pages
         id: deployment

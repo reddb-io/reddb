@@ -138,7 +138,7 @@ elif [[ "$(printf '%s\n%s\n' "$latest_tag" "$ENGINE" | sort -V | tail -1)" != "$
   echo "  ✗ committed version $ENGINE is BEHIND latest published tag v$latest_tag"
   echo "    a release bump did not land on main — cut releases via the Changesets"
   echo "    'Version Packages' PR, not a manual release.yml dispatch."
-  echo "    See docs/release-runbook.md § Version integrity."
+  echo "    See docs/legacy/release-runbook.md § Version integrity."
   fail=1
 else
   echo "  ✓ committed $ENGINE is at or ahead of latest published tag v$latest_tag"

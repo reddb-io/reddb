@@ -47,7 +47,7 @@ use sqllogictest::{DBOutput, DefaultColumnType, Runner, DB};
 /// engine-defined rather than oracle-defined) is projected away before
 /// comparison. A surface that yields none of these columns is treated as
 /// accepted-but-unprojected and pinned with `statement ok` (characterization).
-const KEEP: &[&str] = &[
+pub(super) const KEEP: &[&str] = &[
     "op",
     "key",
     "label",

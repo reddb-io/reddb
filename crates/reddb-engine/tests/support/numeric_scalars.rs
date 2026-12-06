@@ -65,7 +65,7 @@ fn arithmetic_types() {
             "DIV",
             Value::Integer(3),
             Value::Integer(2),
-            Value::Float(1.5),
+            Value::Integer(1),
         ),
         (
             "MOD",

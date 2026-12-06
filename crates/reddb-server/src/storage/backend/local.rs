@@ -5,7 +5,6 @@ use super::{
     RemoteBackend,
 };
 use crate::crypto;
-use fs2::FileExt;
 use std::fs;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -115,7 +114,7 @@ impl RemoteBackend for LocalBackend {
         reddb_file::local_backend_atomic_upload(
             local_path,
             &confined_key(remote_key)?,
-            std::process::id(),
+            reddb_file::host::instance_id(),
             unique,
         )
         .map_err(|e| BackendError::Transport(format!("local upload failed: {e}")))
@@ -225,7 +224,7 @@ impl AtomicRemoteBackend for LocalBackend {
             .open(&lock_path)
             .map_err(|e| BackendError::Transport(format!("open CAS lock failed: {e}")))?;
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| BackendError::Transport(format!("lock CAS file failed: {e}")))?;
 
         let observed = local_version_for(dest)?;
@@ -282,7 +281,7 @@ impl AtomicRemoteBackend for LocalBackend {
             .open(&lock_path)
             .map_err(|e| BackendError::Transport(format!("open CAS lock failed: {e}")))?;
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| BackendError::Transport(format!("lock CAS file failed: {e}")))?;
 
         let observed = local_version_for(dest)?;

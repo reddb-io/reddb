@@ -11,7 +11,7 @@ function read(relativePath) {
 
 test("event subscriptions have public multi-target, fanout, and drop evidence", () => {
   const tests = read("tests/e2e_events_foundation.rs");
-  const docs = read("docs/data-models/events.md");
+  const docs = read("docs/legacy/data-models/events.md");
 
   assert.match(tests, /fn add_two_subscriptions_both_receive_insert_event\(\)/);
   assert.match(tests, /ALTER TABLE orders ADD SUBSCRIPTION s1 TO q1/);
@@ -33,7 +33,7 @@ test("event subscriptions have public multi-target, fanout, and drop evidence", 
 
 test("event subscriptions have per-subscription redaction evidence", () => {
   const tests = read("tests/e2e_events_foundation.rs");
-  const docs = read("docs/data-models/events.md");
+  const docs = read("docs/legacy/data-models/events.md");
 
   assert.match(tests, /fn redact_applied_per_subscription_independently\(\)/);
   assert.match(tests, /ADD SUBSCRIPTION masked TO q_masked REDACT \(email\)/);

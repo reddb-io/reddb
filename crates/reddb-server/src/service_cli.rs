@@ -272,24 +272,7 @@ const BACKUP_KIND_META: &str = "red.boot.backup.backend_kind";
 /// the lag-monitor wiring entirely.
 const BACKUP_PAUSE_ON_LAG_META: &str = "red.boot.backup.pause_on_lag_secs";
 
-/// Issue #663 — metadata key set by `to_db_options` when the operator
-/// passes `--no-auth` / `--dev`. Read in `build_runtime_with_telemetry`
-/// to (a) skip `AuthStore::bootstrap_from_env` (so a stray
-/// `REDDB_USERNAME`/`REDDB_PASSWORD` cannot auto-create an admin) and
-/// (b) emit the loud "auth disabled" warning. Threaded via `metadata`
-/// — rather than a public `RedDBOptions` field — to keep the flag a
-/// CLI/boot concern with no meaning for library consumers.
-pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
-
-/// Returns `true` when `--no-auth` / `--dev` was active for this boot,
-/// i.e. when `to_db_options` stamped [`NO_AUTH_META`] on `options.metadata`.
-pub(crate) fn no_auth_active(options: &RedDBOptions) -> bool {
-    options
-        .metadata
-        .get(NO_AUTH_META)
-        .map(|v| v == "true")
-        .unwrap_or(false)
-}
+use crate::api::NO_AUTH_META;
 
 /// Loud, unmissable warning printed when the operator opts into
 /// anonymous access via `--no-auth` / `--dev`. Goes to stderr (always
@@ -1849,7 +1832,7 @@ fn build_runtime_with_bootstrap(
         );
     }
 
-    let no_auth = no_auth_active(&db_options);
+    let no_auth = db_options.no_auth_active();
     let auth_store =
         if db_options.auth.vault_enabled {
             let pager =
@@ -3334,7 +3317,7 @@ mod tests {
         let config = no_auth_test_config(true);
         let options = config.to_db_options().expect("to_db_options");
 
-        assert!(no_auth_active(&options), "metadata should be stamped");
+        assert!(options.no_auth_active(), "metadata should be stamped");
         assert!(!options.auth.enabled, "auth.enabled must be forced off");
         assert!(
             !options.auth.require_auth,
@@ -3363,7 +3346,7 @@ mod tests {
         let options = config.to_db_options().expect("to_db_options");
 
         assert!(
-            !no_auth_active(&options),
+            !options.no_auth_active(),
             "default boot must not be marked no-auth"
         );
         assert!(
@@ -3394,7 +3377,7 @@ mod tests {
         // build a non-vault AuthStore from `options.auth`, then call
         // `bootstrap_from_env` *only* when the no-auth gate is off.
         let auth_store = AuthStore::new(options.auth.clone());
-        if !no_auth_active(&options) {
+        if !options.no_auth_active() {
             auth_store.bootstrap_from_env();
         }
 
@@ -3501,7 +3484,7 @@ mod tests {
                 "{preset} should require authenticated requests"
             );
             assert!(options.auth.vault_enabled, "{preset} should enable vault");
-            assert!(!no_auth_active(&options));
+            assert!(!options.no_auth_active());
         }
 
         clear_preset_env();
@@ -3522,7 +3505,7 @@ mod tests {
         config.require_auth = true;
         let options = config.to_db_options().expect("to_db_options");
 
-        assert!(no_auth_active(&options));
+        assert!(options.no_auth_active());
         assert!(!options.auth.enabled);
         assert!(!options.auth.require_auth);
         assert!(!options.auth.vault_enabled);
@@ -4485,12 +4468,12 @@ mod tests {
         let options = no_auth_test_config(true)
             .to_db_options()
             .expect("to_db_options");
-        assert!(no_auth_active(&options));
+        assert!(options.no_auth_active());
 
         // Mirror `build_runtime_with_telemetry`: when no_auth_active,
         // `apply_preset` is never called.
         let (runtime, auth_store) = fresh_runtime_and_store();
-        if !no_auth_active(&options) {
+        if !options.no_auth_active() {
             apply_preset(&runtime, &auth_store).expect("would apply preset");
         }
 

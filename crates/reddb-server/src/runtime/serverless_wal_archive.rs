@@ -560,7 +560,7 @@ impl ServerlessWalArchive {
         let staged = runtime.stage_serverless_generation()?;
         let nonce = format!(
             "{:x}{:x}",
-            std::process::id(),
+            reddb_file::host::instance_id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -1210,9 +1210,9 @@ impl Drop for StagedGeneration {
 
 fn staging_dir() -> std::io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = reddb_file::host::temp_dir().join(format!(
         "reddb-generation-{}-{}-{}",
-        std::process::id(),
+        reddb_file::host::instance_id(),
         unix_ms_now(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));

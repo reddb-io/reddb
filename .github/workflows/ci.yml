@@ -200,7 +200,7 @@ jobs:
     # (and, on the release workflow, blocks the release) when any cell
     # marked `supported`/`partial` lacks an existing backing test. The
     # release-blocking policy is owned by @filipeforattini (see
-    # .github/CODEOWNERS for docs/conformance/ and scripts/verify-contract-matrix.mjs).
+    # .github/CODEOWNERS for docs/legacy/conformance/ and scripts/verify-contract-matrix.mjs).
     name: Contract Matrix Gate
     needs:
       - gate
@@ -287,7 +287,7 @@ jobs:
         run: cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
 
   docs-matrix:
-    # Issue #568 — public docs (README, docs/query/*.md, driver READMEs) are
+    # Issue #568 — public docs (README, docs/legacy/query/*.md, driver READMEs) are
     # checked against the contract matrix. The matrix is the source of truth;
     # scripts/gen-docs-from-matrix.mjs projects it into a marker-delimited
     # support block in every public doc, and `--check` fails the build when a

@@ -1,4 +1,4 @@
 input = "TRUNCATE KV settings"
 expected_kind = "Truncate"
-source = "docs/query/ddl.md:171"
+source = "docs/legacy/query/ddl.md:171"
 kind = "positive"

@@ -16,3 +16,5 @@ execFileSync(process.env.WASM_BINDGEN || 'wasm-bindgen', [
 ], { cwd: root, stdio: 'inherit' })
 
 copyFileSync(resolve(root, 'LICENSE'), resolve(root, 'packages/browser/LICENSE'))
+
+await import('./build-embedded.mjs')

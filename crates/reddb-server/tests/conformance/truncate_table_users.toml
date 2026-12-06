@@ -1,4 +1,4 @@
 input = "TRUNCATE TABLE users"
 expected_kind = "Truncate"
-source = "docs/query/ddl.md:165"
+source = "docs/legacy/query/ddl.md:165"
 kind = "positive"

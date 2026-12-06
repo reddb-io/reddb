@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-OUT_DIR=docs/release
+OUT_DIR=docs/legacy/release
 HISTORY="$OUT_DIR/drill-history.md"
 mkdir -p "$OUT_DIR"
 

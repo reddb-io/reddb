@@ -2042,17 +2042,7 @@ pub(crate) fn parse_row_frame(
     Ok(out)
 }
 
-/// Issue #763 — only allow `[A-Za-z_][A-Za-z0-9_]*` identifiers so the
-/// generated INSERT statement cannot be broken out of by a crafted
-/// table or column name. Values are escaped separately.
-pub(crate) fn is_safe_sql_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+pub(crate) use reddb_wire::redwire::stream::is_safe_sql_identifier;
 
 /// Issue #763 — render one JSON value as a SQL literal. Strings are
 /// single-quote escaped; arrays/objects collapse to a JSON-encoded

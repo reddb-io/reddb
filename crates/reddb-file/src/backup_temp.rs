@@ -31,9 +31,9 @@ pub struct BackupTempJsonFile {
 impl BackupTempJsonFile {
     pub fn new(prefix: &str, start_lsn: Option<u64>, end_lsn: Option<u64>) -> Self {
         Self::with_clock(
-            &std::env::temp_dir(),
+            &crate::host::temp_dir(),
             prefix,
-            std::process::id(),
+            crate::host::instance_id(),
             now_nanos(),
             BACKUP_TEMP_JSON_COUNTER.fetch_add(1, Ordering::Relaxed),
             start_lsn,

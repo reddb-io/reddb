@@ -92,7 +92,7 @@ if (( ${#MISSING[@]} > 0 )); then
     for m in "${MISSING[@]}"; do echo "  - $m"; done
     echo
     echo "These assets back the npm platform packages, native embedded drivers, checksum verification, artifact attestations, and curl-based installer."
-    echo "Do NOT publish to npm without them — see docs/release-runbook.md"
+    echo "Do NOT publish to npm without them — see docs/legacy/release-runbook.md"
     echo "(\"Release asset contract\")."
   } >&2
   exit 1

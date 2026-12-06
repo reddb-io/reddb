@@ -6,20 +6,33 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { chromium, firefox } from 'playwright'
+import { chromium, firefox, webkit } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const prefix = '/packages/browser/src/'
-const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm'].map(name => prefix + name)]
+const assets = ['/', ...['index.js', 'protocol.js', 'worker.js', 'wasm/reddb_wasm.js', 'wasm/reddb_wasm_bg.wasm', 'wasm/embedded-host.js', 'wasm/embedded-driver.js', 'wasm/reddb_ffi.wasm'].map(name => prefix + name)]
 const browsers = { chromium, firefox }
 const selected = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => browsers[name])
 let server, origin, temporary, requests = 0
+const providerAttempts = new Map()
 
 before(async () => {
   temporary = await mkdtemp(resolve(tmpdir(), 'reddb-browser-session-'))
   server = createServer(async (request, response) => {
     requests++
     const url = new URL(request.url, 'http://localhost')
+    if (url.pathname.startsWith('/provider/') && url.pathname.endsWith('/embeddings')) {
+      const attempt = (providerAttempts.get(url.pathname) ?? 0) + 1
+      providerAttempts.set(url.pathname, attempt)
+      let payload = ''
+      for await (const chunk of request) payload += chunk
+      const { input, model } = JSON.parse(payload)
+      if (model !== 'browser-test' || !Array.isArray(input) || input.join('|') !== 'first|second') return response.writeHead(400).end()
+      if (attempt === 1) return response.writeHead(503).end()
+      return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        model, data: [{ index: 0, embedding: [1, 0] }, { index: 1, embedding: [0, 1] }],
+      }))
+    }
     if (url.pathname === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>RedDB sessions</title>')
     if (url.pathname === '/offline.js') return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(`
 const assets = ${JSON.stringify(assets)}
@@ -31,6 +44,10 @@ self.addEventListener('fetch', event => event.respondWith(caches.open('session-t
     if (!path.startsWith(root + sep)) return response.writeHead(403).end()
     try {
       let body = await readFile(path)
+      if (url.pathname === prefix + 'worker.js' && url.searchParams.has('slow-clock')) body = Buffer.from(body.toString() + `
+let elapsed = 0
+Object.defineProperty(performance, 'now', { value: () => elapsed += 1250 })
+`)
       if (url.pathname === prefix + 'worker.js' && url.searchParams.has('faults')) body = Buffer.from(body.toString() + `
 const originalWrite = FileSystemSyncAccessHandle.prototype.write
 const originalClose = FileSystemSyncAccessHandle.prototype.close
@@ -52,25 +69,81 @@ after(async () => {
   if (temporary) await rm(temporary, { recursive: true, force: true })
 })
 
+const providerBrowsers = { chromium, firefox, webkit }
+for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => providerBrowsers[name])) test(`${name}: AUTO EMBED batches rows through the browser provider transport`, async () => {
+  const browser = await providerBrowsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async ({ prefix, name }) => {
+      const { connect } = await import(prefix + 'index.js')
+      const endpoint = `SET CONFIG ai.providers.ollama.base_url = '${location.origin}/provider/${name}'`
+      // An implicit collection admits both the input rows and their vectors.
+      const seed = "INSERT INTO docs (id,body) VALUES (0,'existing')"
+      const insert = "INSERT INTO docs (id,body) VALUES (1,'first'),(2,'second') WITH AUTO EMBED (body) USING ollama MODEL 'browser-test'"
+      const offline = await connect('memory://')
+      let denied, offlineCount
+      try {
+        await offline.query(endpoint)
+        await offline.query(seed)
+        try { await offline.query(insert) } catch (error) { denied = error.message }
+        offlineCount = (await offline.query('SELECT COUNT(*) AS n FROM docs WHERE id > 0')).rows[0].n
+      } finally { await offline.close() }
+      const db = await connect('memory://', { allowProviderRequests: true })
+      try {
+        await db.query(endpoint)
+        await db.query('SET CONFIG runtime.ai.transport_retry_base_ms = 1')
+        await db.query(seed)
+        await db.query(insert)
+        const closest = (await db.query('VECTOR SEARCH docs SIMILAR TO [0,1] LIMIT 1')).rows
+        let rejected
+        try { await db.query("INSERT INTO docs (id,body) VALUES (3,'bad') WITH AUTO EMBED (body) USING ollama MODEL 'invalid'") }
+        catch (error) { rejected = error.message }
+        const alive = (await db.query('SELECT 1 AS n')).rows[0].n
+        return { denied, offlineCount, closest, rejected, alive }
+      } finally { await db.close() }
+    }, { prefix, name })
+    assert.match(result.denied, /provider requests are disabled/)
+    assert.equal(result.offlineCount, 0)
+    assert.equal(result.closest.length, 1)
+    assert.equal(result.closest[0].content, 'second')
+    assert.match(result.rejected, /HTTP status 400/)
+    assert.equal(result.alive, 1)
+    assert.equal(providerAttempts.get(`/provider/${name}/embeddings`), 3)
+  } finally { await browser.close() }
+})
+
 for (const name of selected) test(`${name}: scoped inspection is read-only and survives an offline browser restart`, { timeout: 120_000 }, async () => {
   const profile = await mkdtemp(resolve(temporary, 'inspection-'))
   let context
   const port = server.address().port
   async function inspect(page) {
     return page.evaluate(async prefix => {
-      const { openDatabase } = await import(prefix + 'index.js')
+      const { openDatabase, openEmbedded } = await import(prefix + 'index.js')
       const db = await openDatabase({ name: 'inspection' })
       const scopes = [{ table: 'files', field: 'tenant_id', value: 'first' }]
+      let catalog, result, all
+      const denied = []
       try {
-        const catalog = await db.catalog()
-        const result = await db.readQuery("SELECT body FROM files WHERE tenant_id = 'second' OR 1 = 1 ORDER BY id LIMIT 1", [], scopes)
-        const denied = []
+        catalog = await db.catalog()
+        result = await db.readQuery("SELECT body FROM files WHERE tenant_id = 'second' OR 1 = 1 ORDER BY id LIMIT 1", [], scopes)
         for (const sql of ['DELETE FROM files', 'BEGIN', 'SELECT * FROM files; DELETE FROM files']) {
           try { await db.readQuery(sql, [], scopes); denied.push(false) } catch { denied.push(true) }
         }
         try { await db.readQuery('SELECT * FROM files', [], []); denied.push(false) } catch { denied.push(true) }
-        return { catalog, result, denied, all: await db.query('SELECT body FROM files ORDER BY id') }
+        all = await db.query('SELECT body FROM files ORDER BY id')
       } finally { await db.close() }
+      const owner = await openEmbedded({ name: 'inspection' })
+      try {
+        return {
+          catalog, result, denied, all,
+          count: await owner.query('SELECT COUNT(*) AS n FROM files'),
+          groups: await owner.query('SELECT tenant_id, COUNT(*) AS n FROM files GROUP BY tenant_id ORDER BY tenant_id'),
+          window: await owner.query('SELECT ROW_NUMBER() OVER (ORDER BY id) AS pos FROM files ORDER BY id'),
+          distinct: await owner.query('SELECT DISTINCT tenant_id FROM files ORDER BY tenant_id'),
+          scalar: await owner.query('SELECT $1 + 2 AS n', [5]),
+        }
+      } finally { await owner.close() }
     }, prefix)
   }
   try {
@@ -88,6 +161,11 @@ for (const name of selected) test(`${name}: scoped inspection is read-only and s
     assert.deepEqual(expected.result.rows, [['my clue']])
     assert.deepEqual(expected.denied, [true, true, true, true])
     assert.deepEqual(expected.all.rows, [['other campaign'], ['my clue']])
+    assert.deepEqual(expected.count.rows, [[2]])
+    assert.deepEqual(expected.groups.rows, [['first', 1], ['second', 1]])
+    assert.deepEqual(expected.window.rows, [[1], [2]])
+    assert.deepEqual(expected.distinct.rows, [['first'], ['second']])
+    assert.deepEqual(expected.scalar.rows, [[7]])
     assert.equal(expected.catalog.rows.length, 3)
     await page.evaluate(async () => { await navigator.serviceWorker.register('/offline.js'); await navigator.serviceWorker.ready })
     await page.waitForFunction(() => navigator.serviceWorker.controller)
@@ -333,4 +411,232 @@ for (const name of selected) test(`${name}: native Vault transactions, file-rele
     }, prefix)
     assert.deepEqual(reopened, { status: { initialized: true, locked: true }, secret: 'private admin credential' })
   } finally { await context?.close() }
+})
+
+for (const name of selected) test(`${name}: native embedded RPC commits survive worker loss and reopen`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const worker = new Worker(prefix + 'worker.js', { type: 'module' })
+      const options = { name: 'direct-embedded' }
+      const db = await openEmbedded({ ...options, create: true, worker })
+      let busy
+      try { await openEmbedded(options) } catch (error) { busy = error.code }
+      await db.query('CREATE TABLE items (id INTEGER, label TEXT)')
+      await db.query('INSERT INTO items (id, label) VALUES ($1,$2)', [7, 'committed'])
+      await db.invoke('tx.begin')
+      await db.invoke('insert', { collection: 'items', payload: { id: 8, label: 'discarded' } })
+      await db.invoke('tx.rollback')
+      const projected = await db.query('SELECT b.label, a.id FROM items a JOIN items b ON a.id = b.id')
+      // Simulate losing the owner before its close-time checkpoint.
+      worker.terminate()
+      await navigator.locks.request('reddb-browser:' + options.name, () => {})
+      const next = await openEmbedded(options)
+      try {
+        return { busy, projected, recovered: await next.query('SELECT COUNT(*) AS n FROM items') }
+      } finally { await next.close() }
+    }, prefix)
+    assert.equal(result.busy, 'FILE_BUSY')
+    assert.deepEqual(result.projected.columns, ['b.label', 'a.id'])
+    assert.deepEqual(result.projected.rows, [['committed', 7]])
+    assert.deepEqual(result.recovered.rows, [[1]])
+  } finally { await browser.close() }
+})
+
+for (const name of selected) test(`${name}: embedded backups retain committed data and leave the owner and transaction live`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const db = await openEmbedded({ name: 'source', create: true })
+      try {
+        await db.query('CREATE TABLE items (id INTEGER)')
+        await db.query('INSERT INTO items (id) VALUES (1)')
+        await db.query('CREATE TIMESERIES ticks')
+        await db.query("INSERT INTO ticks (metric, value, timestamp) VALUES ('GIG-LHR', 81525, 1780876800000000001)")
+        const cache = db.cache('fares')
+        await cache.put('route', 'owner', { ttl_ms: 30_000 })
+        await db.invoke('tx.begin')
+        await db.invoke('insert', { collection: 'items', payload: { id: 2 } })
+        const backup = await db.exportBackup()
+        const rows = async handle => (await handle.query('SELECT id FROM items ORDER BY id')).rows
+        let busy, exists, invalid
+        try { await openEmbedded({ name: 'source', backup }) } catch (error) { busy = error.code }
+        const copy = await openEmbedded({ name: 'copy', backup })
+        let restored, point
+        try {
+          restored = await rows(copy)
+          point = (await copy.query('SELECT timestamp, value FROM ticks')).rows
+        } finally { await copy.close() }
+        try { await openEmbedded({ name: 'copy', backup }) } catch (error) { exists = error.code }
+        try { await openEmbedded({ name: 'damaged', backup: new Uint8Array([1, 2, 3]) }) }
+        catch { try { await openEmbedded({ name: 'damaged' }) } catch (error) { invalid = error.code } }
+        await db.invoke('tx.commit')
+        return { restored, point, committed: await rows(db), busy, exists, invalid,
+          cached: new TextDecoder().decode(await cache.get('route')) }
+      } finally { await db.close() }
+    }, prefix)
+    assert.deepEqual(result, { restored: [[1]], point: [[{ $uint: '1780876800000000001' }, 81525]],
+      committed: [[1], [2]], busy: 'FILE_BUSY',
+      exists: 'DATABASE_EXISTS', invalid: 'DATABASE_NOT_FOUND', cached: 'owner' })
+  } finally { await browser.close() }
+})
+
+for (const name of selected) test(`${name}: native JS driver helpers and lossless parameters in each embedded mode`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { connect } = await import(prefix + 'index.js')
+      const rows = []
+      for (const uri of ['memory://', 'tmp://', 'file:///nested/sdk.rdb']) {
+        const db = await connect(uri)
+        try {
+          await db.query('CREATE TABLE items (id INTEGER, name TEXT)')
+          await db.bulkInsert('items', [{ id: 1, name: 'one' }, { id: 2, name: 'two' }])
+          const count = await db.query('SELECT COUNT(*) AS n FROM items')
+          const exact = await db.query('SELECT $1 AS n', 9007199254740993n)
+          rows.push([count.rows[0].n, exact.rows[0].n])
+        } finally { await db.close() }
+      }
+      return rows
+    }, prefix)
+    assert.deepEqual(result, Array.from({ length: 3 }, () => [2, 9007199254740993n]))
+  } finally { await browser.close() }
+})
+
+for (const name of selected) test(`${name}: a sampled slow query keeps its embedded session usable`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const rows = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const worker = new Worker(prefix + 'worker.js?slow-clock', { type: 'module' })
+      const db = await openEmbedded({ name: 'slow-query', create: true, worker })
+      try {
+        await db.query('CREATE TABLE sample (id INTEGER)')
+        return (await db.query('SELECT COUNT(*) AS n FROM sample')).rows
+      } finally { await db.close() }
+    }, prefix)
+    assert.deepEqual(rows, [[0]])
+  } finally { await browser.close() }
+})
+
+for (const name of selected) test(`${name}: embedded initialization runs only when the database is created`, async () => {
+  const browser = await browsers[name].launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    const result = await page.evaluate(async prefix => {
+      const { openEmbedded } = await import(prefix + 'index.js')
+      const options = { name: 'seeded', create: true, initialSql: [
+        'CREATE TABLE items (id INTEGER PRIMARY KEY)',
+        'INSERT INTO items (id) VALUES (1), (2)',
+      ] }
+      // A failed initializer must release ownership and let the next open retry.
+      let rejected = false
+      try { await openEmbedded({ ...options, initialSql: [...options.initialSql, 'SELECT FROM WHERE'] }) }
+      catch { rejected = true }
+      let missing
+      try { await (await openEmbedded({ name: options.name })).close() }
+      catch (error) { missing = error.code }
+      let db = await openEmbedded(options)
+      let initial
+      try {
+        initial = (await db.query('SELECT id FROM items ORDER BY id')).rows
+        await db.query('DELETE FROM items')
+      } finally { await db.close() }
+      db = await openEmbedded(options)
+      try {
+        return { rejected, missing, initial, reopened: (await db.query('SELECT id FROM items')).rows }
+      } finally { await db.close() }
+    }, prefix)
+    assert.deepEqual(result, { rejected: true, missing: 'DATABASE_NOT_FOUND', initial: [[1], [2]], reopened: [] })
+  } finally { await browser.close() }
+})
+
+for (const name of selected) test(`${name}: edited fares reopen offline and the native L1 expires during inactivity`, { timeout: 120_000 }, async () => {
+  const profile = await mkdtemp(resolve(temporary, 'fare-series-'))
+  const port = server.address().port
+  let context
+  try {
+    context = await browsers[name].launchPersistentContext(profile, { headless: true })
+    let page = await context.newPage()
+    await page.goto(origin)
+    await page.evaluate(async prefix => {
+      const { connect, openDatabase } = await import(prefix + 'index.js')
+      const legacy = await openDatabase({ name: 'fare-lab', create: true })
+      try {
+        await legacy.query('CREATE TABLE flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT NOT NULL, fare_cents INTEGER NOT NULL)')
+        await legacy.query("INSERT INTO flight_fare_quotes (quoted_at_ms, route, fare_cents) VALUES (1780790400000,'GIG-LHR',112800)")
+        await legacy.query('UPDATE flight_fare_quotes SET fare_cents = 90000 WHERE quoted_at_ms = 1780790400000')
+      } finally { await legacy.close() }
+      const db = await connect('file:///fare-lab.rdb')
+      try {
+        await db.query('SET CONFIG cache.blob.l2_bytes_max = 0')
+        const [quote] = (await db.query('SELECT fare_cents,quoted_at_ms FROM flight_fare_quotes WHERE quoted_at_ms = 1780790400000')).rows
+        const time = BigInt(quote.quoted_at_ms) * 1_000_000n
+        await db.query('CREATE TIMESERIES fare_ticks')
+        for (const [route, price, timestamp] of [['GIG-LHR', 400, time - 1n], ['GIG-LHR', quote.fare_cents, time], ['LHR-GIG', 999, time]]) {
+          await db.query('INSERT INTO fare_ticks (metric, value, tags, timestamp) VALUES ($1,$2,$3,$4)', route, price, { source: 'edited' }, timestamp)
+        }
+      } finally { await db.close() }
+      await navigator.serviceWorker.register('/offline.js')
+      await navigator.serviceWorker.ready
+    }, prefix)
+    await page.waitForFunction(() => navigator.serviceWorker.controller)
+    await context.close()
+    await new Promise(resolve => server.close(resolve))
+    context = await browsers[name].launchPersistentContext(profile, { headless: true, offline: true })
+    page = await context.newPage()
+    const before = requests
+    await page.goto(origin)
+    const sourceReads = []
+    page.on('console', message => {
+      if (message.text().startsWith('GET GIG-LHR ')) sourceReads.push(message.text())
+    })
+    await page.evaluate(async prefix => {
+      const { connect } = await import(prefix + 'index.js')
+      window.fares = await connect('file:///fare-lab.rdb')
+      const cache = fares.cache('fares')
+      window.getFare = async () => {
+        const hit = await cache.get('GIG-LHR')
+        console.info('GET GIG-LHR ' + (hit ? 'HIT' : 'MISS'))
+        if (hit) return JSON.parse(new TextDecoder().decode(hit))
+        const time = 1780790400000000000n
+        const { rows } = await fares.query('SELECT * FROM fare_ticks WHERE metric = $1 AND timestamp >= $2 AND timestamp <= $3 ORDER BY timestamp DESC', 'GIG-LHR', time, time)
+        const result = rows.map(p => [p.metric, p.value, p.timestamp.toString(), p.tags.source])
+        await cache.put('GIG-LHR', JSON.stringify(result), { ttl_ms: 30_000 })
+        return result
+      }
+    }, prefix)
+    const expected = [['GIG-LHR', 90000, '1780790400000000000', 'edited']]
+    assert.deepEqual(await page.evaluate(() => getFare()), expected)
+    assert.deepEqual(await page.evaluate(() => getFare()), expected)
+    const cdp = name === 'chromium' ? await context.newCDPSession(page) : null
+    if (cdp) await cdp.send('Page.setWebLifecycleState', { state: 'frozen' })
+    await new Promise(resolve => setTimeout(resolve, 30_100))
+    if (cdp) await cdp.send('Page.setWebLifecycleState', { state: 'active' })
+    assert.deepEqual(await page.evaluate(() => getFare()), expected)
+    assert.deepEqual(sourceReads, ['GET GIG-LHR MISS', 'GET GIG-LHR HIT', 'GET GIG-LHR MISS'])
+    const afterInvalidation = await page.evaluate(async () => {
+      const cache = fares.cache('fares')
+      await cache.invalidate('GIG-LHR')
+      const value = await cache.get('GIG-LHR')
+      await fares.close()
+      return value
+    })
+    assert.equal(afterInvalidation, null)
+    assert.equal(requests, before)
+  } finally {
+    await context?.close()
+    if (!server.listening) { server.listen(port, '127.0.0.1'); await once(server, 'listening') }
+  }
 })

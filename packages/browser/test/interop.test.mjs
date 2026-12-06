@@ -10,7 +10,7 @@ import { chromium, firefox, webkit } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const output = resolve(process.env.REDDB_BROWSER_INTEROP_DIR || resolve(root, 'packages/browser/test/interop-build'))
-const blazor = resolve(output, 'dotnet/bin/BrowserHarness/debug/wwwroot')
+const blazor = resolve(output, 'blazor/wwwroot')
 const browserTypes = { chromium, firefox, webkit }
 const browsers = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox,webkit').split(',')
 let server
@@ -62,7 +62,7 @@ self.addEventListener('fetch', event => event.respondWith(caches.open('interop-v
       if (url === '/offline.js') return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(offline)
       let base = root
       let relative = `.${url}`
-      if (url === '/interop/blazor/') relative = 'drivers/dotnet/tests/BrowserHarness/wwwroot/index.html'
+      if (url === '/interop/blazor/') { base = blazor; relative = 'index.html' }
       else if (url.startsWith('/interop/blazor/')) { base = blazor; relative = url.slice('/interop/blazor/'.length) }
       else if (url === '/interop/dart/main.js') { base = output; relative = 'dart/main.js' }
       const path = resolve(base, relative)

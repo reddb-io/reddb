@@ -355,6 +355,7 @@ impl RedDBRuntime {
         }
         // Persistent sessions and refresh tokens share the registry cleared by
         // the account mutation. An explicitly in-memory authority keeps its own.
+        #[cfg(not(target_family = "wasm"))]
         if (enable_change == Some(false) || new_password_change.is_some())
             && auth_store.credential_registry.read().is_none()
         {

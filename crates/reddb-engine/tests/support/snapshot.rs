@@ -37,7 +37,10 @@ fn system_aliases_with_empty_peer() {
 
     fn fixture(entries: &[(&str, bool)]) -> Vec<u8> {
         let mut bytes = reddb_file::encode_native_store_header(12);
-        reddb_file::encode_native_dump_count(&mut bytes, entries.len() as u32);
+        reddb_file::encode_native_dump_count(
+            &mut bytes,
+            u32::try_from(entries.len()).expect("fixture count fits u32"),
+        );
         for (index, (name, populated)) in entries.iter().enumerate() {
             reddb_file::encode_native_dump_collection_header(
                 &mut bytes,
@@ -86,20 +89,24 @@ fn system_aliases_with_empty_peer() {
                     .expect("original row");
                 assert_eq!(entity.kind.collection(), "red.config");
                 assert_eq!(
-                    entity.data.as_row().unwrap().columns,
+                    entity.data.as_row().expect("seeded table row").columns,
                     vec![Value::text(format!("value-{name}"))]
                 );
             }
         }
         let image = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
         let mut decoded = Restored::default();
-        visit_snapshot(&image, &mut decoded).unwrap();
+        visit_snapshot(&image, &mut decoded).expect("decode canonical snapshot");
         assert!(!decoded.collections.contains_key("red_config"));
         assert_eq!(decoded.collections["red.config"].len(), manager.count());
         let (reopened, _) =
-            ResidentStore::from_snapshot(&image, &ManagerConfig::default(), true, 1000).unwrap();
+            ResidentStore::from_snapshot(&image, &ManagerConfig::default(), true, 1000)
+                .expect("reopen canonical snapshot");
         assert_eq!(
-            reopened.get_collection("red.config").unwrap().count(),
+            reopened
+                .get_collection("red.config")
+                .expect("reopened canonical collection")
+                .count(),
             manager.count()
         );
     }
@@ -115,7 +122,13 @@ fn system_aliases_with_empty_peer() {
                 1000,
             )
             .expect("a historical system alias must survive alongside an empty canonical name");
-            assert_eq!(store.get_collection(canonical).unwrap().count(), 1);
+            assert_eq!(
+                store
+                    .get_collection(canonical)
+                    .expect("migrated canonical collection")
+                    .count(),
+                1
+            );
         }
     }
     for entries in [

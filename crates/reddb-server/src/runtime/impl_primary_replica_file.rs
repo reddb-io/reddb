@@ -236,6 +236,7 @@ impl RedDBRuntime {
         Some(reddb_file::layout::rebootstrap_pending_path(data_path))
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn stage_primary_replica_rebootstrap_from_snapshot(
         &self,
         client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,

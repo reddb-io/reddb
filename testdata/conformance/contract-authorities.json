@@ -17,13 +17,13 @@
     {
       "id": "public-surface-contract-matrix",
       "type": "file",
-      "path": "docs/conformance/public-surface-contract-matrix.json",
+      "path": "docs/legacy/conformance/public-surface-contract-matrix.json",
       "owns": "public promise support status and backing-test requirements"
     },
     {
       "id": "sdk-helper-spec",
       "type": "file",
-      "path": "docs/spec/sdk-helpers.md",
+      "path": "docs/legacy/spec/sdk-helpers.md",
       "owns": "driver helper API behavior"
     },
     {
