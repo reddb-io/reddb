@@ -225,6 +225,8 @@ pub(super) fn intent_lock_modes_for(
         }
         QueryExpr::QueueCommand(_) => Some((IntentShared, IntentShared)),
 
+        QueryExpr::CreateIndex(q) if q.concurrently => Some((IntentExclusive, IntentExclusive)),
+
         // DDL — IX / X. A DDL against collection `c` blocks all
         // other writers + readers on `c` but leaves other collections
         // running (because Global stays IX, not X).

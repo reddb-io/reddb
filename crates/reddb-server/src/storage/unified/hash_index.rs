@@ -358,6 +358,13 @@ pub struct HashIndexManager {
 }
 
 impl HashIndexManager {
+    pub(crate) fn merge_prepared_indexes(&self, prepared: Self) {
+        let mut live = self.indices.write();
+        for (table, indexes) in prepared.indices.into_inner() {
+            live.entry(table).or_default().extend(indexes);
+        }
+    }
+
     /// Publish a fully built collection under the runtime topology fence.
     /// Moving the backing preserves the old indexes if preparation fails.
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {

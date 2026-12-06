@@ -937,6 +937,7 @@ impl fmt::Display for IndexMethod {
 /// CREATE INDEX [UNIQUE] [IF NOT EXISTS] name ON table (col1, col2, ...) [USING method]
 #[derive(Debug, Clone)]
 pub struct CreateIndexQuery {
+    pub concurrently: bool,
     pub name: String,
     pub table: String,
     pub columns: Vec<String>,

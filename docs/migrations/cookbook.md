@@ -359,7 +359,12 @@ AS
   CREATE INDEX idx_events_created_at ON events (created_at);
 ```
 
-RedDB currently rejects PostgreSQL's `CREATE INDEX CONCURRENTLY` syntax.
+To keep writers active, issue `CREATE INDEX CONCURRENTLY IF NOT EXISTS
+idx_events_created_at ON events (created_at)` in autocommit. This form builds
+a non-unique B-tree on one or more declared table columns. The build reserves
+memory for a private resident index and publishes it after reconciling concurrent
+changes. If a checkpoint replaces the source or the bounded change history
+expires, retry the statement (SQLSTATE `40001`).
 For details about coordination with writers, see
 [Index topology admission](../architecture/index-topology-admission.md).
 

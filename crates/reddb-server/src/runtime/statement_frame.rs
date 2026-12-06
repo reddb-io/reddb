@@ -1007,7 +1007,9 @@ impl StatementExecutionFrame {
         // shared catalog state the collection lock does not cover: the
         // system collections, the physical metadata and a full-store
         // `persist()`. Serialise all DDL on the catalog (#2376).
-        if coll_mode == LockMode::Exclusive {
+        if coll_mode == LockMode::Exclusive
+            || matches!(expr, QueryExpr::CreateIndex(q) if q.concurrently)
+        {
             acquire(&mut guard, Resource::Catalog, LockMode::Exclusive)?;
         }
         for collection in collections_referenced(expr) {

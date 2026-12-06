@@ -16,6 +16,7 @@ impl<'a> Parser<'a> {
         let unique = self.consume(&Token::Unique)?;
 
         self.expect(Token::Index)?;
+        let concurrently = self.consume_ident_ci("CONCURRENTLY")?;
 
         let if_not_exists = self.match_if_not_exists()?;
 
@@ -60,6 +61,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateIndex(CreateIndexQuery {
+            concurrently,
             name,
             table,
             columns,

@@ -2515,6 +2515,15 @@ where
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
 fn classify_sqlstate(msg: &str) -> &'static str {
+    if msg.ends_with("CREATE INDEX CONCURRENTLY cannot run inside a transaction block") {
+        return "25001";
+    }
+    if msg.ends_with("retry CREATE INDEX CONCURRENTLY") {
+        return "40001";
+    }
+    if msg.contains("CREATE INDEX CONCURRENTLY supports only") {
+        return "0A000";
+    }
     if msg.ends_with("could not obtain row lock") {
         return "55P03";
     }

@@ -1710,6 +1710,9 @@ impl RedDBRuntime {
         query: &CreateIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        if query.concurrently {
+            return self.create_concurrent_btree(raw_query, query);
+        }
         let topology_lock = self
             .inner
             .index_store

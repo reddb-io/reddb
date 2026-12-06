@@ -1737,6 +1737,7 @@ mod impl_config_secret;
 pub(crate) mod impl_core;
 mod impl_core_outer_scope;
 mod impl_core_result_cache_scopes;
+mod concurrent_index;
 mod impl_ddl;
 mod row_reservation;
 pub(crate) use impl_ddl::is_system_schema_name;
