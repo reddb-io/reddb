@@ -69,11 +69,8 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
             .expect("read remaining rows");
         assert_eq!(rows.result.records.len(), 1);
         assert_eq!(
-            rows.result.records[0]
-                .get("x")
-                .expect("child key")
-                .to_string(),
-            "optional"
+            rows.result.records[0].get("x"),
+            Some(&reddb_types::Value::text("optional"))
         );
     }
 }
