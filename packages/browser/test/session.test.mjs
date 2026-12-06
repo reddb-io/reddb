@@ -457,6 +457,8 @@ for (const name of selected) test(`${name}: embedded backups retain committed da
       try {
         await db.query('CREATE TABLE items (id INTEGER)')
         await db.query('INSERT INTO items (id) VALUES (1)')
+        await db.query('CREATE TIMESERIES ticks')
+        await db.query("INSERT INTO ticks (metric, value, timestamp) VALUES ('GIG-LHR', 81525, 1780876800000000001)")
         const cache = db.cache('fares')
         await cache.put('route', 'owner', { ttl_ms: 30_000 })
         await db.invoke('tx.begin')
@@ -466,17 +468,21 @@ for (const name of selected) test(`${name}: embedded backups retain committed da
         let busy, exists, invalid
         try { await openEmbedded({ name: 'source', backup }) } catch (error) { busy = error.code }
         const copy = await openEmbedded({ name: 'copy', backup })
-        let restored
-        try { restored = await rows(copy) } finally { await copy.close() }
+        let restored, point
+        try {
+          restored = await rows(copy)
+          point = (await copy.query('SELECT timestamp, value FROM ticks')).rows
+        } finally { await copy.close() }
         try { await openEmbedded({ name: 'copy', backup }) } catch (error) { exists = error.code }
         try { await openEmbedded({ name: 'damaged', backup: new Uint8Array([1, 2, 3]) }) }
         catch { try { await openEmbedded({ name: 'damaged' }) } catch (error) { invalid = error.code } }
         await db.invoke('tx.commit')
-        return { restored, committed: await rows(db), busy, exists, invalid,
+        return { restored, point, committed: await rows(db), busy, exists, invalid,
           cached: new TextDecoder().decode(await cache.get('route')) }
       } finally { await db.close() }
     }, prefix)
-    assert.deepEqual(result, { restored: [[1]], committed: [[1], [2]], busy: 'FILE_BUSY',
+    assert.deepEqual(result, { restored: [[1]], point: [[{ $uint: '1780876800000000001' }, 81525]],
+      committed: [[1], [2]], busy: 'FILE_BUSY',
       exists: 'DATABASE_EXISTS', invalid: 'DATABASE_NOT_FOUND', cached: 'owner' })
   } finally { await browser.close() }
 })
