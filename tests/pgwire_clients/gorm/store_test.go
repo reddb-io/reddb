@@ -252,3 +252,41 @@ func TestDeleteCascade(t *testing.T) {
 	count("cascade_child", 2)
 	count("cascade_leaf", 0)
 }
+
+func TestCurrentTimestampDefault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn(t))
+	must(t, err)
+	defer pool.Close()
+	_, err = pool.Exec(ctx, "CREATE TABLE clock_defaults (id INT PRIMARY KEY, stamp TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, label TEXT DEFAULT 'CURRENT_TIMESTAMP')")
+	must(t, err)
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx)
+	for _, id := range []int32{1, 2} {
+		_, err = tx.Exec(ctx, "INSERT INTO clock_defaults(id) VALUES ($1)", id)
+		must(t, err)
+		time.Sleep(20 * time.Millisecond)
+	}
+	must(t, tx.Commit(ctx))
+	_, err = pool.Exec(ctx, "INSERT INTO clock_defaults(id) VALUES (3)")
+	must(t, err)
+	rows, err := pool.Query(ctx, "SELECT stamp,label FROM clock_defaults ORDER BY id")
+	must(t, err)
+	defer rows.Close()
+	var stamps []time.Time
+	for rows.Next() {
+		var stamp time.Time
+		var label string
+		must(t, rows.Scan(&stamp, &label))
+		if label != "CURRENT_TIMESTAMP" {
+			t.Fatal("quoted default was evaluated")
+		}
+		stamps = append(stamps, stamp)
+	}
+	must(t, rows.Err())
+	if len(stamps) != 3 || !stamps[0].Equal(stamps[1]) || !stamps[2].After(stamps[1]) {
+		t.Fatalf("unexpected transaction defaults: %v", stamps)
+	}
+}

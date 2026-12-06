@@ -308,7 +308,15 @@ fn render_show_create_table_ddl(
     let mut elements = contract
         .declared_columns
         .iter()
-        .map(render_show_create_column)
+        .map(|column| {
+            let expr = contract
+                .table_def
+                .as_ref()
+                .and_then(|table| table.get_column(&column.name))
+                .and_then(|col| col.metadata.get("default_expression"))
+                .is_some_and(|v| v == "CURRENT_TIMESTAMP");
+            render_show_create_column(column, expr)
+        })
         .collect::<Vec<_>>();
     if let Some(table) = &contract.table_def {
         for constraint in &table.constraints {
@@ -407,7 +415,10 @@ fn render_show_create_table_ddl(
     format!("{};", statements.join(";\n"))
 }
 
-fn render_show_create_column(column: &crate::physical::DeclaredColumnContract) -> String {
+fn render_show_create_column(
+    column: &crate::physical::DeclaredColumnContract,
+    default_current_timestamp: bool,
+) -> String {
     let mut parts = vec![
         render_sql_identifier(&column.name),
         column
@@ -423,7 +434,11 @@ fn render_show_create_column(column: &crate::physical::DeclaredColumnContract) -
     if let Some(default) = column.default.as_deref() {
         parts.push(format!(
             "DEFAULT = {}",
-            render_show_create_default(column, default)
+            if default_current_timestamp {
+                "CURRENT_TIMESTAMP".into()
+            } else {
+                render_show_create_default(column, default)
+            }
         ));
     }
     if let Some(compress) = column.compress {

@@ -1314,6 +1314,7 @@ impl<'a> Parser<'a> {
             sql_type: sql_type.clone(),
             not_null: false,
             default: None,
+            default_current_timestamp: false,
             generated: None,
             check: None,
             compress: None,
@@ -1330,7 +1331,12 @@ impl<'a> Parser<'a> {
                 def.not_null = true;
             } else if self.consume(&Token::Default)? {
                 self.consume(&Token::Eq)?;
-                def.default = Some(self.parse_literal_string_for_ddl()?);
+                def.default_current_timestamp = self.consume_ident_ci("CURRENT_TIMESTAMP")?;
+                def.default = if def.default_current_timestamp {
+                    Some("CURRENT_TIMESTAMP".into())
+                } else {
+                    Some(self.parse_literal_string_for_ddl()?)
+                };
             } else if self.consume(&Token::Compress)? {
                 self.expect(Token::Colon)?;
                 def.compress = Some(self.parse_integer()? as u8);

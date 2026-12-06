@@ -312,6 +312,7 @@ fn classify_lock_intent(query: &str) -> LockIntent {
 }
 
 pub(super) struct StatementExecutionFrame {
+    sql_time_ms: i64,
     branch: Option<Arc<reddb_engine::transaction::read::BranchReadView>>,
     tx_local_tenant: Option<Option<String>>,
     snapshot: Snapshot,
@@ -363,7 +364,25 @@ pub(super) struct StatementExecutionFrame {
     row_arena: Rc<RefCell<super::query_exec::RowBufferArena>>,
 }
 
+thread_local! {
+    static SQL_TIME_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn sql_transaction_timestamp_ms() -> i64 {
+    SQL_TIME_MS
+        .with(|time| time.get())
+        .unwrap_or_else(reddb_engine::query::runtime::temporal::current_unix_ms)
+}
+
+struct SqlTimeGuard(Option<i64>);
+impl Drop for SqlTimeGuard {
+    fn drop(&mut self) {
+        SQL_TIME_MS.with(|time| time.set(self.0));
+    }
+}
+
 pub(super) struct StatementFrameGuards {
+    _sql_time: SqlTimeGuard,
     _tx_local_guard: TxLocalTenantGuard,
     _config_snapshot_guard: ConfigSnapshotGuard,
     _secret_store_guard: SecretStoreGuard,
@@ -570,6 +589,9 @@ impl StatementExecutionFrame {
         };
 
         Ok(Self {
+            sql_time_ms: tx_context
+                .as_ref()
+                .map_or_else(sql_transaction_timestamp_ms, |txn| txn.started_unix_ms),
             branch,
             tx_local_tenant,
             snapshot,
@@ -604,6 +626,7 @@ impl StatementExecutionFrame {
 
     pub(super) fn install(&self, runtime: &RedDBRuntime) -> StatementFrameGuards {
         StatementFrameGuards {
+            _sql_time: SqlTimeGuard(SQL_TIME_MS.with(|time| time.replace(Some(self.sql_time_ms)))),
             _tx_local_guard: TxLocalTenantGuard::install(self.tx_local_tenant.clone()),
             _config_snapshot_guard: ConfigSnapshotGuard::install(
                 Arc::clone(&runtime.inner.db),

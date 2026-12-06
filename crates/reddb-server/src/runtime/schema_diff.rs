@@ -706,6 +706,7 @@ mod tests {
             sql_type: SqlTypeName::new(sql_type),
             not_null,
             default: None,
+            default_current_timestamp: false,
             generated: None,
             check: None,
             compress: None,

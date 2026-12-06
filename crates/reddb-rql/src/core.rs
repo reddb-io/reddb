@@ -2263,6 +2263,7 @@ pub struct CreateColumnDef {
     pub not_null: bool,
     /// DEFAULT value expression
     pub default: Option<String>,
+    pub default_current_timestamp: bool,
     /// Persisted, deterministic expression for a stored generated field.
     pub generated: Option<crate::schema_expression::SchemaExpression>,
     /// SQL CHECK: FALSE rejects, TRUE or NULL accepts.

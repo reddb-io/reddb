@@ -204,6 +204,15 @@ pub fn column_def_from_ddl(column: &CreateColumnDef) -> Result<reddb_types::Colu
     if column.not_null {
         column_def = column_def.not_null();
     }
+    if column.default_current_timestamp {
+        if !matches!(
+            data_type,
+            reddb_types::DataType::Timestamp | reddb_types::DataType::TimestampMs
+        ) {
+            return Err("DEFAULT CURRENT_TIMESTAMP requires a timestamp column".into());
+        }
+        column_def = column_def.with_metadata("default_expression", "CURRENT_TIMESTAMP");
+    }
     if let Some(default) = &column.default {
         column_def = column_def.with_default(default.as_bytes().to_vec());
     }

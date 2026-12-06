@@ -199,6 +199,7 @@ mod tests {
             sql_type: SqlTypeName::parse_declared(declared),
             not_null: false,
             default: None,
+            default_current_timestamp: false,
             generated: None,
             check: None,
             compress: None,

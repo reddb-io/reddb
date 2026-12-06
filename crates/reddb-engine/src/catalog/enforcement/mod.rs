@@ -285,6 +285,24 @@ pub fn normalize_row_fields_for_contract_at(
     mode: NormalizeMode,
     now_ms: u64,
 ) -> ContractResult<Vec<(String, Value)>> {
+    normalize_row_fields_for_contract_with_default_time(
+        contract,
+        collection,
+        fields,
+        mode,
+        now_ms,
+        now_ms as i64,
+    )
+}
+
+pub fn normalize_row_fields_for_contract_with_default_time(
+    contract: &CollectionContract,
+    collection: &str,
+    fields: Vec<(String, Value)>,
+    mode: NormalizeMode,
+    now_ms: u64,
+    default_time_ms: i64,
+) -> ContractResult<Vec<(String, Value)>> {
     if contract.declared_model != crate::catalog::CollectionModel::Table
         || (contract.declared_columns.is_empty()
             && contract
@@ -406,7 +424,21 @@ pub fn normalize_row_fields_for_contract_at(
                     normalized.push((column.name.clone(), Value::UnsignedInteger(now_ms)));
                     continue;
                 }
-                if let Some(default) = &column.default {
+                if column.default.as_deref() == Some("CURRENT_TIMESTAMP")
+                    && contract
+                        .table_def
+                        .as_ref()
+                        .and_then(|t| t.get_column(&column.name))
+                        .and_then(|def| def.metadata.get("default_expression"))
+                        .is_some_and(|v| v == "CURRENT_TIMESTAMP")
+                {
+                    let value = if column.data_type == DataType::Timestamp {
+                        Value::Timestamp(default_time_ms.div_euclid(1000))
+                    } else {
+                        Value::TimestampMs(default_time_ms)
+                    };
+                    normalized.push((column.name.clone(), value));
+                } else if let Some(default) = &column.default {
                     normalized.push((
                         column.name.clone(),
                         coerce_contract_literal(collection, &column.name, column, default)?,
