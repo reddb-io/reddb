@@ -20,6 +20,18 @@ mod native;
     not(target_os = "espidf")
 ))]
 mod native_lock;
+
+/// WASI has no advisory locking syscall. The browser host holds this lock
+/// against the open inode until the pager closes its descriptor.
+#[cfg(all(feature = "full", target_os = "wasi"))]
+pub fn try_lock_pager_file(file: &std::fs::File, read_only: bool) -> std::io::Result<()> {
+    if read_only {
+        native_lock::try_lock_shared(file)
+    } else {
+        native_lock::try_lock_sidecar(file)
+    }
+}
+
 #[cfg(all(
     feature = "full",
     any(not(target_arch = "wasm32"), target_os = "wasi"),

@@ -204,11 +204,15 @@ impl Pager {
         // Lock the same handle that performs page I/O. Windows byte-range
         // locks deny reads/writes through a separately opened handle even in
         // this process. The owned VFS handle holds the fence until it closes.
-        if !config.read_only {
-            file.try_lock().map_err(|_| PagerError::Locked)?;
+        #[cfg(target_os = "wasi")]
+        let file_lock = reddb_file::embedded::try_lock_pager_file(&file, config.read_only);
+        #[cfg(not(target_os = "wasi"))]
+        let file_lock = if config.read_only {
+            file.try_lock_shared()
         } else {
-            file.try_lock_shared().map_err(|_| PagerError::Locked)?;
-        }
+            file.try_lock()
+        };
+        file_lock.map_err(|_| PagerError::Locked)?;
         // Own lock release across both ordinary close and later open failures.
         let file = NativePagerFile(file);
 
