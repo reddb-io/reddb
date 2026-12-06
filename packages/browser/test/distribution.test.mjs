@@ -256,6 +256,32 @@ test('installed package matches the native embedded SDK across collection models
         return exerciseEmbedded(() => connect('file:///parity.rdb'))
       })
       assert.deepEqual(result, expected)
+      const recovery = await page.evaluate(async () => {
+        const { openEmbedded } = await import('/parity-sdk/index.js')
+        const backup = new Uint8Array(await (await fetch('/parity.rdb')).arrayBuffer())
+        const worker = new Worker('/parity-sdk/worker.js', { type: 'module' })
+        const db = await openEmbedded({ name: 'page-crash', backup, worker })
+        try {
+          await db.query('CREATE TABLE crash_rows (n INTEGER)')
+          await db.query('BEGIN')
+          await db.query('INSERT INTO crash_rows (n) VALUES (17)')
+          await db.query('COMMIT')
+          await db.query('BEGIN')
+          await db.query('INSERT INTO crash_rows (n) VALUES (99)')
+        } finally { worker.terminate() }
+        await navigator.locks.request('reddb-browser:page-crash', () => {})
+        const reopened = await openEmbedded({ name: 'page-crash' })
+        try {
+          const recovered = await reopened.query('SELECT n FROM crash_rows ORDER BY n')
+          await reopened.query('INSERT INTO crash_rows (n) VALUES (23)')
+          const copy = await reopened.exportBackup()
+          const restored = await openEmbedded({ name: 'page-live-copy', backup: copy })
+          try {
+            return { recovered: recovered.rows, restored: (await restored.query('SELECT n FROM crash_rows ORDER BY n')).rows }
+          } finally { await restored.close() }
+        } finally { await reopened.close() }
+      })
+      assert.deepEqual(recovery, { recovered: [[17]], restored: [[17], [23]] })
     } finally { await browser.close() }
   })
 })
