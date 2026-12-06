@@ -17,7 +17,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext 'subjectAltName=IP:127.0.0.1' -keyout "$lab/key.pem" -out "$lab/root.crt" 2>/dev/null
 export PGPASSWORD
 PGPASSWORD=$(openssl rand -hex 24)
-REDDB_PG_AUTH_METHOD=scram-sha-256 REDDB_USERNAME=wiretest REDDB_PASSWORD="$PGPASSWORD" \
+REDDB_BOOTSTRAP_PRESET=production REDDB_PG_AUTH_METHOD=scram-sha-256 REDDB_USERNAME=wiretest REDDB_PASSWORD="$PGPASSWORD" \
   REDDB_BOOTSTRAP_CERT_OUT="$lab/bootstrap.pem" \
   "${RED_BIN:-$root/target/debug/red}" server --require-auth --no-log-file --path "$lab/test.rdb" \
   --pg-bind "127.0.0.1:$port" --wire-bind 127.0.0.1:0 --http-bind 127.0.0.1:0 \
