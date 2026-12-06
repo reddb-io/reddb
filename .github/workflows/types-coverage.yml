@@ -7,6 +7,11 @@ name: Types Coverage
 
 on:
   workflow_dispatch:
+    inputs:
+      blaze_pilot:
+        description: Run the RedDB types pilot on native Linux ARM64
+        type: boolean
+        default: false
 
 concurrency:
   group: types-coverage-${{ github.workflow }}-${{ github.ref }}
@@ -17,9 +22,65 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  blaze-native-pilot:
+    name: Blaze and Cargo on native ARM64
+    if: inputs.blaze_pilot
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "1"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prepare identical source trees and Rust
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          uname -srvmo
+          lscpu | sed -n '1,30p'
+          free -h
+          sha=aa4c7f2c06ebed837be64fd68c57852d9d5b67b9
+          git cat-file -e "$sha^{commit}" || git fetch --depth=1 origin "$sha"
+          for tool in cargo blaze; do git worktree add --detach "$RUNNER_TEMP/pilot-$tool" "$sha"; done
+          rustup toolchain install 1.95.0 --profile minimal
+          echo 'RUSTUP_TOOLCHAIN=1.95.0' >> "$GITHUB_ENV"
+          echo "BLAZE_HOME=$RUNNER_TEMP/blaze-home" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/blaze-home/bin" >> "$GITHUB_PATH"
+          rustup run 1.95.0 rustc -Vv
+          cc --version
+      - name: Install pinned Blaze release
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          v=v0.20261203.1
+          name="blaze-$v-aarch64-unknown-linux-gnu"
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 -o "$name.tar.xz" "https://github.com/indexable-inc/blaze/releases/download/$v/$name.tar.xz"
+          echo "997fd38cd2fc1ddbd280fe118a5c873a12f277d9fd7b312ab14bc06b6af04d2a  $name.tar.xz" | sha256sum -c
+          tar xf "$name.tar.xz"
+          mkdir -p "$BLAZE_HOME/bin"
+          cp -a "$name"/blaze* "$BLAZE_HOME/bin/"
+          cp -a "$name/toolchain" "$BLAZE_HOME/toolchain"
+          blaze --version
+      - name: Compare test cases, mutation detection and edit latency
+        run: python3 .github/scripts/blaze-native-pilot.py
+      - name: Keep raw test output and timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: blaze-native-arm64-results
+          path: ${{ runner.temp }}/pilot-results
+          if-no-files-found: warn
+          retention-days: 14
+
   types-coverage:
     name: Types Coverage Gate
-    if: github.actor != 'dependabot[bot]'
+    if: github.actor != 'dependabot[bot]' && !inputs.blaze_pilot
     runs-on: ubuntu-latest
     permissions:
       contents: read
