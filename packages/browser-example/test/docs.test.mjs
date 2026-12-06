@@ -43,7 +43,8 @@ async function finished(page) {
   await dialog.waitFor()
   const ready = dialog.locator('[data-table-explorer], [data-graph-explorer], .json-document, .tool-error').first()
   const create = dialog.getByRole('button', { name: 'Create local database' })
-  await ready.or(create).first().waitFor()
+  // A restored sample can be scanning the full graph before the first result appears.
+  await ready.or(create).first().waitFor({ timeout: 120000 })
   if (await create.isVisible()) await create.click()
   // The first open restores the sample into the browser's private filesystem.
   await ready.waitFor({ timeout: 120000 })
