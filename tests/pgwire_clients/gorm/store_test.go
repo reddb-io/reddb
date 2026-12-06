@@ -693,15 +693,15 @@ func TestQualifiedWildcardAcrossLeftJoins(t *testing.T) {
 	for _, sql := range []string{
 		"CREATE TABLE wildcard_peers (id TEXT PRIMARY KEY, lookup TEXT)",
 		"CREATE TABLE wildcard_connections (peer_id TEXT PRIMARY KEY, instance_id TEXT, session_started_at BIGINT)",
-		"CREATE TABLE wildcard_instances (id TEXT PRIMARY KEY, sequence BIGINT)",
+		"CREATE TABLE wildcard_instances (id TEXT PRIMARY KEY, last_heartbeat BIGINT)",
 		"INSERT INTO wildcard_peers (id,lookup) VALUES ('p1','key1'),('p2','key2')",
 		"INSERT INTO wildcard_connections (peer_id,instance_id,session_started_at) VALUES ('p1','i1',42)",
-		"INSERT INTO wildcard_instances (id,sequence) VALUES ('i1',7)",
+		"INSERT INTO wildcard_instances (id,last_heartbeat) VALUES ('i1',7)",
 	} {
 		_, err = conn.Exec(ctx, sql)
 		must(t, err)
 	}
-	const query = `SELECT p.*, pc.session_started_at AS conn_started, mi.sequence AS instance_sequence
+	const query = `SELECT p.*, pc.session_started_at AS conn_started, mi.last_heartbeat AS instance_sequence
         FROM wildcard_peers p LEFT JOIN wildcard_connections pc ON pc.peer_id = p.id
         LEFT JOIN wildcard_instances mi ON mi.id = pc.instance_id WHERE p.lookup = $1 LIMIT $2`
 	for _, tc := range []struct {
