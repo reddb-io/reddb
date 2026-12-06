@@ -1,10 +1,11 @@
-//! Static descriptions for explicit INSERT RETURNING columns. Describe may
-//! run before Bind and must never execute the mutation to discover its type.
+//! Static result descriptions and codecs for PostgreSQL extended queries.
 use super::parameters::declared_type_oid;
 use super::protocol::ColumnDescriptor;
 use super::types::{value_to_pg_wire_bytes, PgOid};
 use crate::runtime::RedDBRuntime;
-use reddb_rql::ast::{InsertEntityType, OnConflictAction, QueryExpr, ReturningItem};
+use reddb_rql::ast::{
+    Expr, InsertEntityType, OnConflictAction, QueryExpr, ReturningItem, SelectItem,
+};
 use reddb_types::Value;
 
 pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<ColumnDescriptor>> {
@@ -36,6 +37,36 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
     Some(columns)
 }
 
+/// The declared parameter type also describes a bare parameter projection.
+pub(super) fn describe_parameter_projection(
+    shape: &QueryExpr,
+    param_oids: &[u32],
+) -> Option<Vec<ColumnDescriptor>> {
+    let QueryExpr::Table(query) = shape else {
+        return None;
+    };
+    let [SelectItem::Expr {
+        expr: Expr::Parameter { index, .. },
+        alias,
+    }] = query.select_items.as_slice()
+    else {
+        return None;
+    };
+    if !crate::runtime::query_exec::table_query_is_storage_free(query) {
+        return None;
+    }
+    let oid = *param_oids.get(*index)?;
+    match PgOid::from_u32(oid) {
+        PgOid::Int2 | PgOid::Int4 | PgOid::Int8 | PgOid::Bool | PgOid::Text | PgOid::Varchar => {
+            Some(vec![column_descriptor(
+                alias.as_deref().unwrap_or("?column?"),
+                oid,
+            )])
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn column_descriptor(name: &str, oid: u32) -> ColumnDescriptor {
     let size = match PgOid::from_u32(oid) {
         PgOid::Bool => 1,
@@ -63,7 +94,7 @@ pub(super) fn bind_formats(
     if formats.len() > 1 && formats.len() != cols.len() {
         return Err((
             "08P01",
-            "Bind result format count differs from RETURNING column count",
+            "Bind result format count differs from column count",
         ));
     }
     for (i, col) in cols.iter_mut().enumerate() {
@@ -79,7 +110,7 @@ pub(super) fn bind_formats(
                 PgOid::Numeric | PgOid::Vector | PgOid::Unknown
             ) =>
             {
-                return Err(("0A000", "unsupported binary RETURNING column type"))
+                return Err(("0A000", "unsupported binary result column type"))
             }
             1 => (),
             _ => return Err(("08P01", "invalid Bind result format code")),
@@ -98,7 +129,7 @@ pub(super) fn encode(
     }
     let invalid = || {
         format!(
-            "cannot encode RETURNING column {} as PostgreSQL type {}",
+            "cannot encode result column {} as PostgreSQL type {}",
             col.name, col.type_oid
         )
     };

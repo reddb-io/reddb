@@ -65,6 +65,7 @@ jobs:
           cargo test --locked --test grouped_sql_core e2e_table_foreign_keys
           cargo test --locked -p reddb-io-server --test sql_result_parity
           cargo test --locked -p reddb-io-server --lib buffered_stream_flushes_replies_before_waiting_for_input
+          cargo test --locked -p reddb-io-server --lib extended_parameter_projection_describes_only_on_request
           cargo test --locked -p reddb-io-server --lib concurrent_btree_backfill_admits_sql_writes_and_survives_reopen
 
       - name: Run real-client PG-Wire conformance

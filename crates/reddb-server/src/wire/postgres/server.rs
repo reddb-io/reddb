@@ -69,7 +69,7 @@ struct PgPreparedStatement {
     metadata: Option<MetadataQuery>,
     prepared_id: Option<PreparedId>,
     param_type_oids: Vec<u32>,
-    returning: Option<Vec<ColumnDescriptor>>,
+    result_columns: Option<Vec<ColumnDescriptor>>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,7 +78,7 @@ struct PgPortal {
     metadata: Option<MetadataQuery>,
     prepared_id: Option<PreparedId>,
     params: Vec<ParamValue>,
-    returning: Option<Vec<ColumnDescriptor>>,
+    result_columns: Option<Vec<ColumnDescriptor>>,
     row_description_sent: bool,
     result: Option<crate::runtime::OwnedQueryResult>,
     row_offset: usize,
@@ -911,7 +911,7 @@ where
             }
         }
     }
-    let mut returning = None;
+    let mut result_columns = None;
     if let Some(plan) = prepared_query {
         execute_with_pg_auth_context(auth_context, || {
             prepared_registry.with_shape(plan.id, |shape| {
@@ -921,7 +921,9 @@ where
                 {
                     super::parameters::infer_param_oids(runtime, shape, &mut param_type_oids);
                 }
-                returning = super::returning::describe(runtime, shape);
+                result_columns = super::returning::describe(runtime, shape).or_else(|| {
+                    super::returning::describe_parameter_projection(shape, &param_type_oids)
+                });
             })
         });
     }
@@ -932,7 +934,7 @@ where
             sql,
             prepared_id: prepared_query.map(|query| query.id),
             param_type_oids,
-            returning,
+            result_columns,
         },
     );
     if let Some(replaced) = replaced {
@@ -990,8 +992,8 @@ where
         return Ok(false);
     }
 
-    let mut returning = stmt.returning.clone();
-    if let Some(columns) = &mut returning {
+    let mut result_columns = stmt.result_columns.clone();
+    if let Some(columns) = &mut result_columns {
         if let Err((code, message)) =
             super::returning::bind_formats(columns, &msg.result_format_codes)
         {
@@ -1013,7 +1015,7 @@ where
             sql: stmt.sql.clone(),
             prepared_id: stmt.prepared_id,
             params,
-            returning,
+            result_columns,
             row_description_sent: false,
             result: None,
             row_offset: 0,
@@ -1065,7 +1067,7 @@ where
             {
                 return emit_insert_conflict_description(stream, runtime, auth_context, &insert)
                     .await;
-            } else if let Some(columns) = &stmt.returning {
+            } else if let Some(columns) = &stmt.result_columns {
                 write_frame(stream, &BackendMessage::RowDescription(columns.clone())).await?;
             } else if is_ask_query(&stmt.sql) {
                 emit_ask_row_description(stream).await?;
@@ -1106,7 +1108,7 @@ where
                     emit_insert_conflict_description(stream, runtime, auth_context, &insert)
                         .await?;
                 return Ok(portal.row_description_sent);
-            } else if let Some(columns) = &portal.returning {
+            } else if let Some(columns) = &portal.result_columns {
                 write_frame(stream, &BackendMessage::RowDescription(columns.clone())).await?;
                 portal.row_description_sent = true;
             } else if is_ask_query(&portal.sql) {
@@ -1246,7 +1248,7 @@ where
         portal.row_description_sent,
         portal.row_offset,
         msg.max_rows,
-        portal.returning.as_deref(),
+        portal.result_columns.as_deref(),
     )
     .await
     {
@@ -2185,7 +2187,7 @@ async fn emit_portal_execution<S>(
     row_description_sent: bool,
     row_offset: usize,
     max_rows: u32,
-    returning: Option<&[ColumnDescriptor]>,
+    result_columns: Option<&[ColumnDescriptor]>,
 ) -> Result<PortalExecution, String>
 where
     S: AsyncWrite + Unpin,
@@ -2208,7 +2210,7 @@ where
             row_description_sent,
             row_offset,
             max_rows,
-            returning,
+            result_columns,
         )
         .await
     } else if row_description_sent {
@@ -2231,13 +2233,13 @@ async fn emit_row_returning_portal_execution<S>(
     row_description_sent: bool,
     row_offset: usize,
     max_rows: u32,
-    returning: Option<&[ColumnDescriptor]>,
+    result_columns: Option<&[ColumnDescriptor]>,
 ) -> Result<PortalExecution, String>
 where
     S: AsyncWrite + Unpin,
 {
-    // Extended INSERT results are described by Describe, just as in PostgreSQL.
-    if !row_description_sent && result.statement_type != "insert" {
+    // When Parse already knows the result schema, only Describe sends it.
+    if !row_description_sent && result_columns.is_none() && result.statement_type != "insert" {
         emit_result_row_description(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
@@ -2250,7 +2252,7 @@ where
     } else {
         remaining_rows.min(max_rows as usize)
     };
-    if let Some(columns) = returning {
+    if let Some(columns) = result_columns {
         for row in result
             .result
             .records
@@ -3148,6 +3150,69 @@ mod tests {
         );
         write_frontend_frame(&mut client, b'X', vec![]).await;
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn extended_parameter_projection_describes_only_on_request() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let (server_io, mut client) = tokio::io::duplex(8192);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        write_frontend_frame(&mut client, b'P', parse_body("", "SELECT $1", &[23])).await;
+        write_frontend_frame(
+            &mut client,
+            b'B',
+            bind_body("", "", &[], &[Some(b"42")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"12DCZ"
+        );
+        assert_eq!(decode_data_row(&frames[2].1), vec![Some(b"42".to_vec())]);
+        assert_eq!(decode_command_complete(&frames[3].1), "SELECT 1");
+
+        write_frontend_frame(&mut client, b'D', describe_body(b'S', "")).await;
+        write_frontend_frame(
+            &mut client,
+            b'B',
+            bind_body("", "", &[1], &[Some(&42i32.to_be_bytes())], &[1]),
+        )
+        .await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'P', "")).await;
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"tT2TDCZ"
+        );
+        assert_eq!(frames[0].1, [0, 1, 0, 0, 0, 23]);
+        for (index, format) in [(1, [0, 0]), (3, [0, 1])] {
+            let body = &frames[index].1;
+            assert_eq!(
+                decode_row_description(body),
+                vec![("?column?".to_owned(), 23)]
+            );
+            assert!(body.ends_with(&format));
+        }
+        assert_eq!(
+            decode_data_row(&frames[4].1),
+            vec![Some(42i32.to_be_bytes().to_vec())]
+        );
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.expect("server task").expect("connection");
     }
 
     #[tokio::test]
