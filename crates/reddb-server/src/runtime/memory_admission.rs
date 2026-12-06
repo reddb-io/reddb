@@ -378,7 +378,7 @@ impl crate::RedDBRuntime {
         } else {
             crate::storage::unified::store::ReaderDeferral::Never
         };
-        self.checkpoint_local_with(deferral)
+        self.checkpoint_local_with(deferral, None)
     }
 
     pub(super) fn try_reserve_memory_growth(

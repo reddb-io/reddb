@@ -78,11 +78,15 @@ impl RedDBRuntime {
     }
 
     pub fn checkpoint(&self) -> RedDBResult<()> {
+        self.checkpoint_and_publish(None)
+    }
+
+    pub(super) fn checkpoint_and_publish(&self, repack_series: Option<&str>) -> RedDBResult<()> {
         // Local fsync always allowed — losing the lease shouldn't
         // prevent us from durably persisting what's already in memory.
         // The remote upload is the side-effect that risks clobbering a
         // peer's state, so it's behind the lease gate.
-        self.checkpoint_local()?;
+        self.checkpoint_local_with(Default::default(), repack_series)?;
         if let Err(err) = self.assert_remote_write_allowed("checkpoint") {
             tracing::warn!(
                 target: "reddb::serverless::lease",
@@ -111,7 +115,10 @@ impl RedDBRuntime {
             self.checkpoint()?;
             return Ok(None);
         }
-        self.checkpoint_local_with(crate::storage::unified::store::ReaderDeferral::Allowed)?;
+        self.checkpoint_local_with(
+            crate::storage::unified::store::ReaderDeferral::Allowed,
+            None,
+        )?;
         Ok(Some(
             self.inner.db.store().checkpoint_deferred_collections(),
         ))
@@ -127,22 +134,18 @@ impl RedDBRuntime {
     }
 
     pub(super) fn checkpoint_local(&self) -> RedDBResult<()> {
-        self.checkpoint_local_with(Default::default())
+        self.checkpoint_local_with(Default::default(), None)
     }
 
     /// `deferral`: see `checkpoint_deferring_read_collections`.
     pub(super) fn checkpoint_local_with(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
+        repack_series: Option<&str>,
     ) -> RedDBResult<()> {
         let started = std::time::Instant::now();
-        let sealed = self.seal_hypertable_chunks_for_checkpoint(
+        self.seal_hypertable_chunks_for_checkpoint(
             self.inner.checkpoint_columnar_emission_budget_chunks,
-        )?;
-        self.seal_metrics_blocks_for_checkpoint(
-            self.inner
-                .checkpoint_columnar_emission_budget_chunks
-                .saturating_sub(sealed),
         )?;
         let store = self.inner.db.store();
         let staging_budget =
@@ -205,7 +208,7 @@ impl RedDBRuntime {
         let checkpoint_lsn = self.replication_commit_lsn();
         self.inner
             .db
-            .flush_local_after_runtime_snapshots(prepared.as_ref(), deferral, || {
+            .flush_local_after_runtime_snapshots(prepared.as_ref(), deferral, repack_series, || {
                 // Rows the checkpoint deferred keep their resident index
                 // entries: their postings were not published.
                 let deferred = self.inner.db.store().checkpoint_deferred_rows();

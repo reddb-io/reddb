@@ -1,7 +1,7 @@
 # ADR 0086 — Hypertables and sealed time-series storage
 
-Status: Proposed for native sealed storage. The first Prometheus slice uses the
-existing row-backed storage contract.
+Status: Native sealed scalar history is implemented for paged checkpoint
+trees. Partition pruning and sealed log blocks remain proposed.
 
 ## Model
 
@@ -52,13 +52,10 @@ and for lookups of database names.
    replicas, and backup retention. Event-time expiration retires a partition
    through the catalog. Late writes must observe the same retention cutoff.
 
-[ADR 0069](0069-columnar-analytics-projection.md) currently treats a columnar
-block as a rebuildable projection of durable rows. A future append-only
-storage contract can make published sealed blocks the durable historical copy
-and reclaim the covered row pages. That transition requires recovery,
-replication, and reader-pinning tests before old rows can be reclaimed. The
-active representation and the WAL have to remain readable until the
-replacement is recoverable.
+[ADR 0069](0069-columnar-analytics-projection.md) describes the separate
+columnar projection. Native sealed scalar history uses the primary tree's
+existing copy-on-write publication and reader retirement rules. The old root
+and WAL remain available until the replacement catalog is durable.
 
 ## First Prometheus slice
 
@@ -124,6 +121,31 @@ input before row overhead, labels, WAL, or indexes. Record actual allocated
 bytes across checkpoint and expiry when implementing sealing. Keep the
 functional fixture small. Check a gauge gap, a counter reset, and instant and
 range queries across reopen.
+
+## Native sealed scalar history
+
+A paged checkpoint that builds a primary tree can pack up to eight consecutive
+scalar samples from the same series and event day into one LZ4 block. This
+native layout reuses the leaf's shared-value dictionary. The index still
+stores each sample's physical key, with only a selector in its value cell.
+The block stores the complete portable record for every selected sample,
+including its MVCC state and exact float bits. Oversized records and groups
+that do not save space keep their ordinary encoding.
+
+The published root is authoritative. The regular page-retirement protocol
+returns the replaced tree's pages to the allocator after a later publication
+and after readers of that generation have released it. The old RDCC
+projection remains readable for compatibility. Checkpoint no longer creates
+a redundant RDCC projection for metrics. The runtime's
+`compact_timeseries_history` operation rewrites an existing collection and
+clears its legacy projection. The native format has a required reader
+capability, so older binaries reject files that use it.
+
+Logical backup and replication continue to exchange ordinary sample records.
+The backup reads the published tree through the normal entity codec. A
+restored replica can serve those records and replay newer logical writes
+without the original file's page addresses. This slice leaves time-range
+pruning to a later change.
 
 ## Operational errors
 

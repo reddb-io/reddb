@@ -233,6 +233,31 @@ mod tests {
 /// Leaf-local reference vocabulary cell. Its two-byte offset addresses an
 /// immutable entry in the same checksummed leaf image. It never owns a page.
 pub const BTREE_REFERENCE_VOCABULARY: u8 = 4;
+pub const SEALED_SERIES_MAGIC: &[u8; 4] = b"RDSB";
+// Fit the entire self-contained record below the B-tree compression trigger.
+pub const SEALED_SERIES_VOCABULARY_MAX: usize = 768;
+
+/// Read the length prefix and vocabulary without following any page pointers.
+pub fn leaf_vocabulary(bytes: &[u8]) -> Option<&[u8]> {
+    let first = *bytes.first()?;
+    let (len, prefix) = if first < 128 {
+        (usize::from(first), 1)
+    } else {
+        let high = *bytes.get(1)?;
+        if !(1..=(SEALED_SERIES_VOCABULARY_MAX >> 7) as u8).contains(&high) {
+            return None;
+        }
+        (usize::from(first & 127) | (usize::from(high) << 7), 2)
+    };
+    let names = bytes.get(prefix..prefix + len)?;
+    if len != 0
+        && (prefix == 1
+            || (len <= SEALED_SERIES_VOCABULARY_MAX && names.starts_with(SEALED_SERIES_MAGIC)))
+    {
+        return bytes.get(..prefix + len);
+    }
+    None
+}
 
 /// Split a raw portable RER2 into its shareable length-prefixed vocabulary
 /// and its opaque remainder. A new dictionary entry plus a cell costs exactly
@@ -241,13 +266,13 @@ pub fn btree_reference_parts(stored: &[u8]) -> Option<(&[u8], &[u8])> {
     if !stored.starts_with(b"\0RER2") {
         return None;
     }
-    let len = usize::from(*stored.get(5)?);
-    if !(1..128).contains(&len) {
-        return None;
-    }
-    let names = stored.get(5..6 + len)?;
-    let body = &stored[6 + len..];
-    if names.len() + 2 > body.len() {
+    let names = leaf_vocabulary(stored.get(5..)?)?;
+    let body = &stored[5 + names.len()..];
+    let prefix = if names[0] < 128 { 1 } else { 2 };
+    // The special record contains one sample index and no per-row metadata.
+    let sealed = names[prefix..].starts_with(SEALED_SERIES_MAGIC)
+        && matches!(body, [1, 0, 0, 0, _, 0, 0, 0, 0]);
+    if !sealed && (prefix != 1 || names.len() + 2 > body.len()) {
         return None;
     }
     Some((names, body))
