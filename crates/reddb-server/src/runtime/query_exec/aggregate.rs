@@ -3834,6 +3834,63 @@ mod streaming_group_memory_tests {
     }
 
     #[test]
+    fn grouped_sql_shares_output_schema_and_preserves_nullable_slots() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE events (g INTEGER, v INTEGER)",
+            "INSERT INTO events (g, v) VALUES (NULL, NULL), (7, 3), (7, NULL)",
+        ] {
+            runtime.execute_query(sql).expect("group fixture");
+        }
+        let output = runtime
+            .execute_query("SELECT g, COUNT(*), COUNT(v), SUM(v) FROM events GROUP BY g")
+            .expect("grouped SQL")
+            .result;
+        assert_eq!(output.columns, ["g", "COUNT(*)", "COUNT(v)", "SUM(v)"]);
+        assert_eq!(output.records.len(), 2);
+        let null = output
+            .records
+            .iter()
+            .find(|r| r.get("g") == Some(&Value::Null))
+            .unwrap();
+        let seven = output
+            .records
+            .iter()
+            .find(|r| r.get("g") == Some(&Value::Integer(7)))
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            null.columnar_schema().unwrap(),
+            seven.columnar_schema().unwrap()
+        ));
+        for (row, count, non_null, sum) in
+            [(null, 1, 0, Value::Null), (seven, 2, 1, Value::Integer(3))]
+        {
+            assert_eq!(row.get("COUNT(*)"), Some(&Value::Integer(count)));
+            assert_eq!(row.get("COUNT(v)"), Some(&Value::Integer(non_null)));
+            assert_eq!(row.get("SUM(v)"), Some(&sum));
+        }
+    }
+
+    #[test]
+    fn aggregate_output_keeps_last_value_for_colliding_column_names() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
+        for sql in [
+            r#"CREATE TABLE events ("COUNT(*)" INTEGER)"#,
+            r#"INSERT INTO events ("COUNT(*)") VALUES (7), (7)"#,
+        ] {
+            runtime.execute_query(sql).expect("collision fixture");
+        }
+        let result = runtime
+            .execute_query(r#"SELECT "COUNT(*)", COUNT(*) FROM events GROUP BY "COUNT(*)""#)
+            .expect("grouped SQL")
+            .result;
+        assert_eq!(result.columns, ["COUNT(*)", "COUNT(*)"]);
+        assert_eq!(result.records.len(), 1);
+        assert_eq!(result.records[0].get("COUNT(*)"), Some(&Value::Integer(2)));
+    }
+
+    #[test]
     fn group_by_one_group_does_not_buffer_every_input_row() {
         let runtime = grouped_runtime();
         runtime

@@ -68,7 +68,18 @@ impl<'a> AggregateQueryPlanner<'a> {
         self.groups.len() + self.integer_counts.as_ref().map_or(0, IntegerCounts::len)
     }
 
-    pub fn finish(mut self) -> AggregateRowStream {
+    pub fn finish(self) -> AggregateRowStream {
+        AggregateRowStream::from_rows(self.finish_with(|group_key, values| AggregateRow {
+            group_key,
+            aggregate_values: values.collect(),
+        }))
+    }
+
+    /// Project finalized groups into the caller's output layout as their state is consumed.
+    pub(in crate::runtime::query_exec) fn finish_with<T>(
+        mut self,
+        mut project: impl FnMut(Value, &mut dyn ExactSizeIterator<Item = Value>) -> T,
+    ) -> Vec<T> {
         if let Some(counts) = &mut self.integer_counts {
             counts.flush();
         }
@@ -76,19 +87,16 @@ impl<'a> AggregateQueryPlanner<'a> {
         if let Some(counts) = self.integer_counts {
             counts.for_each(|key, count| {
                 super::accumulator::note_materialized();
-                emitted.push(AggregateRow {
-                    group_key: Value::Integer(key),
-                    aggregate_values: vec![Value::Integer(count as i64)],
-                });
+                emitted.push(project(
+                    Value::Integer(key),
+                    &mut std::iter::once(Value::Integer(count as i64)),
+                ));
             });
         }
         for (_, (group_value, acc)) in self.groups {
-            emitted.push(AggregateRow {
-                group_key: group_value,
-                aggregate_values: acc.finalize(),
-            });
+            emitted.push(project(group_value, &mut acc.finalize()));
         }
-        AggregateRowStream::from_rows(emitted)
+        emitted
     }
 
     /// Iterator adapter for callers whose source is already pull-based.
