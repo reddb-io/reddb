@@ -937,6 +937,8 @@ test('mobile reader keeps the console and every dock action in separate touch ar
     assert.equal(await toggle.count(), 1, 'The mobile dock must provide the console toggle')
     assert.equal(await panel.isVisible(), false)
     await toggle.tap()
+    assert.equal(await panel.evaluate(el => getComputedStyle(el).colorScheme), 'dark')
+    assert.notEqual(await dock.evaluate(el => getComputedStyle(el).colorScheme), 'dark')
     async function checkBounds() {
       const bar = await dock.boundingBox(), console = await panel.boundingBox()
       assert.ok(Math.abs(console.y + console.height - bar.y) <= 1, 'Console ends at the dock')
