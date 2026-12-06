@@ -39,6 +39,28 @@ jobs:
           done
           if test -r /proc/config.gz; then zgrep -E '^(CONFIG_IO_URING=|# CONFIG_IO_URING )' /proc/config.gz || true; fi
           id
+          cc -Wall -Werror -x c -o "$RUNNER_TEMP/check-ring" - <<'C'
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <linux/io_uring.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+          int main(void) {
+              struct io_uring_params params = {0};
+              int fd = syscall(SYS_io_uring_setup, 1U, &params);
+              if (fd < 0) {
+                  int error = errno;
+                  printf("native io_uring_setup: errno=%d (%s)\n", error, strerror(error));
+              } else {
+                  puts("native io_uring_setup: success");
+                  close(fd);
+              }
+              return 0;
+          }
+          C
+          "$RUNNER_TEMP/check-ring"
           sha=aa4c7f2c06ebed837be64fd68c57852d9d5b67b9
           git fetch --depth=1 origin "$sha"
           for tool in cargo blaze; do git worktree add --detach "$RUNNER_TEMP/pilot-$tool" "$sha"; done
