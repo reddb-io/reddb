@@ -883,7 +883,15 @@ fn serve_transport(
             let pg_runtime = Arc::new(runtime.clone());
             Ok(Box::pin(async move {
                 let listener = into_tokio_listener(listener)?;
+                let scram_auth = match std::env::var("REDDB_PG_AUTH_METHOD").as_deref() {
+                    Ok("password") | Err(std::env::VarError::NotPresent) => false,
+                    Ok("scram-sha-256") => true,
+                    _ => {
+                        return Err("REDDB_PG_AUTH_METHOD must be password or scram-sha-256".into())
+                    }
+                };
                 let pg_config = crate::wire::PgWireConfig {
+                    scram_auth,
                     bind_addr,
                     tls,
                     ..Default::default()
