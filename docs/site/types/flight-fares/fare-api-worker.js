@@ -4,9 +4,28 @@ const prefix = 'reddb-fare-lab:' + self.registration.scope + ':'
 const cacheName = prefix + '__FARE_REVISION__'
 const shell = new URL('index.html', self.registration.scope).href
 const assets = new Set(__FARE_ASSETS__.map(path => new URL(path, self.registration.scope).href))
-self.addEventListener('install', event => event.waitUntil(caches.open(cacheName).then(cache =>
-  cache.addAll([...assets].map(url => new Request(url, { cache: 'reload' })))
-)))
+self.addEventListener('install', event => event.waitUntil((async () => {
+  const cache = await caches.open(cacheName)
+  const requests = [...assets].map(url => new Request(url, { cache: 'reload' }))
+  try {
+    // Chromium can reject addAll for a binary the database worker is loading.
+    // Read each binary completely before handing it to CacheStorage.
+    const binaries = requests.filter(request => /\.(wasm|gz)$/.test(request.url))
+    for (const request of binaries) {
+      const response = await fetch(request)
+      if (!response.ok) throw new Error('Could not cache ' + request.url + ' (' + response.status + ')')
+      const headers = new Headers(response.headers)
+      headers.delete('Content-Encoding')
+      headers.delete('Content-Length')
+      await cache.put(request, new Response(await response.arrayBuffer(), { headers }))
+    }
+    const remaining = requests.filter(request => !binaries.includes(request))
+    for (let i = 0; i < remaining.length; i += 8) await cache.addAll(remaining.slice(i, i + 8))
+  } catch (error) {
+    await caches.delete(cacheName)
+    throw error
+  }
+})()))
 self.addEventListener('activate', event => event.waitUntil((async () => {
   for (const key of await caches.keys()) if (key.startsWith(prefix) && key !== cacheName) await caches.delete(key)
   await self.clients.claim()
@@ -33,7 +52,8 @@ async function reply(event) {
     const result = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('The database tab did not respond.')), 20000)
       channel.port1.onmessage = e => { clearTimeout(timer); resolve(e.data) }
-      client.postMessage({ type: 'read-latest-fare', refresh: event.request.cache === 'reload' }, [channel.port2])
+      const refresh = event.request.headers.get('X-Fare-Refresh') === '1' || event.request.cache === 'reload'
+      client.postMessage({ type: 'read-latest-fare', refresh }, [channel.port2])
     })
     headers['X-Fare-Cache'] = result.cache
     if (Number.isFinite(result.queryMs)) headers['Server-Timing'] = 'reddb;dur=' + result.queryMs.toFixed(2)

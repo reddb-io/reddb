@@ -963,6 +963,9 @@ fn mcp_client_param(value: &reddb::json::Value) -> Result<reddb_client::Value, S
             Ok(Value::Json(mcp_client_json(&json)?))
         }
         ParamValue::Timestamp(value) => Ok(Value::Timestamp(value)),
+        ParamValue::TimestampMs(_) => {
+            Err("remote MCP parameters support second-precision timestamps".to_string())
+        }
         ParamValue::Uuid(value) => Ok(Value::Uuid(value)),
     }
 }

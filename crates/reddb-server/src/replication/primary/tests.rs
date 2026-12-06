@@ -3,6 +3,37 @@ use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn pg_publisher_identity_survives_reopen_and_reports_native_progress() {
+    use crate::storage::unified::UnifiedStore;
+
+    let directory = tempfile::tempdir().expect("fixture");
+    let path = directory.path().join("primary.rdb");
+    let open = || {
+        let store = UnifiedStore::open(&path).expect("open publisher");
+        PrimaryReplication::new_with_store(
+            Some(&path),
+            &crate::replication::ReplicationConfig::primary(),
+            Arc::new(store),
+        )
+        .expect("open replication metadata")
+    };
+    let first = open();
+    let (system_id, timeline, head) = first.pg_identify_system().expect("identify publisher");
+    assert_eq!((timeline, head), (reddb_file::TimelineId::initial().0, 0));
+    first
+        .try_append_logical_records(&mut [(1, vec![1])])
+        .expect("append durable change");
+    drop(first);
+    let reopened = open();
+    assert_eq!(
+        reopened
+            .pg_identify_system()
+            .expect("identify reopened publisher"),
+        (system_id, timeline, 1)
+    );
+}
+
+#[test]
 fn failed_internal_slot_publication_blocks_wal_pruning_until_durable_retry() {
     use crate::storage::unified::{store::StoreWalCaptureGuard, UnifiedStore};
     let directory = tempfile::tempdir().expect("fixture");

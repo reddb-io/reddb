@@ -245,8 +245,15 @@ export async function deleteFile(name: string) {
   await navigator.locks.request('reddb-browser:' + name, { ifAvailable: true }, async lock => {
     if (!lock) throw new Error('This database is open in another tab.')
     const root = await navigator.storage.getDirectory()
-    const directory = await root.getDirectoryHandle('reddb-browser')
-    await directory.removeEntry(name + '.rdb')
+    // Remove the data file first so a failed unlink leaves its WAL recoverable.
+    for (const folder of ['reddb-browser', 'reddb-browser-journals']) {
+      try {
+        const directory = await root.getDirectoryHandle(folder)
+        await directory.removeEntry(name + '.rdb')
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error
+      }
+    }
   })
   remember('')
 }

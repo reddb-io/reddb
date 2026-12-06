@@ -17,8 +17,8 @@ FROM fares WHERE metric = 'GIG-LHR';</code></pre></details>
 <h2 id="local-api">Request the latest quote</h2>
 <p>Send a GET from this page. Its service worker routes the request back to this tab, where the native browser SDK runs a read scoped to GIG–LHR. The response contains the latest timestamp and fare in cents. Inspect the request and elapsed time in the Developer Console. A cache miss also reports the measured database read in the <code>Server-Timing</code> response header.</p>
 <figure class="example"><figcaption><span>Latest Rio–London quote</span><small>HTTP</small></figcaption><pre><code>GET ./api/latest-fare</code></pre><div><span>Browser service worker</span><button data-fare-request="get" disabled>Send GET</button><button data-fare-request="refresh" disabled>Refresh from RedDB</button></div></figure>
-<details><summary>Publish a native REST collection on a RedDB server</summary>
-<p>On a server containing the same <code>flight_prices</code> table, enable collection routes with <code>SET CONFIG rest.enabled = true</code>. With the CLI connected as an administrator, publish the three fields below. An authorized reader can then request the collection from the server.</p>
+<details><summary>Publish the historical fare table on a RedDB server</summary>
+<p>Servers that retain the earlier <code>flight_prices</code> SQL table can expose its historical quotes through REST. Enable collection routes with <code>SET CONFIG rest.enabled = true</code>, connect the CLI as an administrator and publish the three table fields. An authorized reader can then request those rows from the server.</p>
 <pre><code>red rest publish flight_prices --fields quoted_at_ms,route,fare</code></pre>
 <pre><code>GET /rest/v1/flight_prices</code></pre></details>
 <h2 id="quote-cache">Compare a cache miss and a cache hit</h2>

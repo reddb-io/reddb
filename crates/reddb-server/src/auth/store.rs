@@ -3731,6 +3731,39 @@ impl AuthStore {
         Ok((session, lease))
     }
 
+    /// Finish an audited PG SCRAM exchange. Bind the role and quota lease to
+    /// the principal and verifier originally selected for this exchange.
+    pub(crate) fn finish_pg_scram(
+        self: &Arc<Self>,
+        id: &UserId,
+        proven: Option<&super::scram::ScramVerifier>,
+    ) -> Result<(Role, ConnectionLease), AuthError> {
+        let role = proven.and_then(|proof| {
+            self.get_user(id.tenant.as_deref(), &id.username)
+                .filter(|user| user.enabled && user.scram_verifier.as_ref() == Some(proof))
+                .map(|user| user.role)
+        });
+        let authenticated = role
+            .ok_or(AuthError::InvalidCredentials)
+            .and_then(|role| self.acquire_connection_lease(id).map(|lease| (role, lease)));
+        match authenticated {
+            Ok((role, lease)) => {
+                self.emit_auth_event(EventKind::AuthLogin, Outcome::Allowed, id, Some(role), None)?;
+                Ok((role, lease))
+            }
+            Err(error) => {
+                let _ = self.emit_auth_event(
+                    EventKind::AuthLoginFailed,
+                    Outcome::Denied,
+                    id,
+                    None,
+                    Some("SCRAM authentication failed"),
+                );
+                Err(error)
+            }
+        }
+    }
+
     /// Reserve a slot after a non-password proof (SCRAM, API key, session,
     /// or a locally mapped OAuth principal) has already been validated.
     pub fn acquire_connection_lease(

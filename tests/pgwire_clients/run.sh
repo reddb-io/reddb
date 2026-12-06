@@ -78,3 +78,5 @@ run_client "pgx" "$PGX_IMAGE" 'export PATH=/usr/local/go/bin:$PATH; go mod downl
 run_client "pgjdbc" "$PGJDBC_IMAGE" 'mkdir -p /tmp/pgwire360-classes && mvn -q dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=/tmp/pgwire360-deps && javac -d /tmp/pgwire360-classes -cp "/tmp/pgwire360-deps/*" JdbcClient.java && java -cp "/tmp/pgwire360-classes:/tmp/pgwire360-deps/*" JdbcClient'
 
 python3 "$ROOT/tests/pgwire_clients/assert_extended.py" "$LOG_FILE"
+
+RED_BIN="$RED_BIN" bash "$ROOT/tests/pgwire_clients/libpq_versions.sh"
