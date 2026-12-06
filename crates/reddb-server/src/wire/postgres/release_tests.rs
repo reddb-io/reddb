@@ -56,7 +56,7 @@ backend_cases! {
 }
 
 macro_rules! frontend_cases {
-    ($($name:ident: $tag:expr, $body:expr => $pattern:pat $(if $guard:expr)?;)*) => {$(
+    ($($name:ident: $tag:expr, $body:expr => $pattern:pat $(if $guard:expr)?,)*) => {$(
         #[tokio::test]
         async fn $name() {
             let body: &[u8] = $body;
@@ -70,21 +70,21 @@ macro_rules! frontend_cases {
 }
 
 frontend_cases! {
-    simple_query: b'Q', b"SELECT 42\0" => Front::Query(sql) if sql == "SELECT 42";
+    simple_query: b'Q', b"SELECT 42\0" => Front::Query(sql) if sql == "SELECT 42",
     prepare_int4: b'P', b"s\0SELECT $1\0\0\x01\0\0\0\x17" =>
-        Front::Parse(msg) if msg.statement == "s" && msg.query == "SELECT $1" && msg.param_type_oids == [23];
+        Front::Parse(msg) if msg.statement == "s" && msg.query == "SELECT $1" && msg.param_type_oids == [23],
     bind_null_to_named_portal: b'B',
         b"p\0s\0\0\0\0\x01\xff\xff\xff\xff\0\x01\0\x01" =>
-        Front::Bind(msg) if msg.portal == "p" && msg.statement == "s" && msg.params == [None] && msg.result_format_codes == [1];
-    describe_portal: b'D', b"Pp\0" => Front::Describe(msg) if msg.target == DescribeTarget::Portal && msg.name == "p";
-    describe_statement: b'D', b"Ss\0" => Front::Describe(msg) if msg.target == DescribeTarget::Statement && msg.name == "s";
-    execute_two_rows: b'E', b"p\0\0\0\0\x02" => Front::Execute(msg) if msg.portal == "p" && msg.max_rows == 2;
-    execute_all_unnamed: b'E', b"\0\0\0\0\0" => Front::Execute(msg) if msg.portal.is_empty() && msg.max_rows == 0;
-    close_statement: b'C', b"Ss\0" => Front::Close(msg) if msg.target == DescribeTarget::Statement && msg.name == "s";
-    close_portal: b'C', b"Pp\0" => Front::Close(msg) if msg.target == DescribeTarget::Portal && msg.name == "p";
-    flush: b'H', b"" => Front::Flush;
-    sync: b'S', b"" => Front::Sync;
-    terminate: b'X', b"" => Front::Terminate;
+        Front::Bind(msg) if msg.portal == "p" && msg.statement == "s" && msg.params == [None] && msg.result_format_codes == [1],
+    describe_portal: b'D', b"Pp\0" => Front::Describe(msg) if msg.target == DescribeTarget::Portal && msg.name == "p",
+    describe_statement: b'D', b"Ss\0" => Front::Describe(msg) if msg.target == DescribeTarget::Statement && msg.name == "s",
+    execute_two_rows: b'E', b"p\0\0\0\0\x02" => Front::Execute(msg) if msg.portal == "p" && msg.max_rows == 2,
+    execute_all_unnamed: b'E', b"\0\0\0\0\0" => Front::Execute(msg) if msg.portal.is_empty() && msg.max_rows == 0,
+    close_statement: b'C', b"Ss\0" => Front::Close(msg) if msg.target == DescribeTarget::Statement && msg.name == "s",
+    close_portal: b'C', b"Pp\0" => Front::Close(msg) if msg.target == DescribeTarget::Portal && msg.name == "p",
+    flush: b'H', b"" => Front::Flush,
+    sync: b'S', b"" => Front::Sync,
+    terminate: b'X', b"" => Front::Terminate,
 }
 
 macro_rules! codec_cases {
