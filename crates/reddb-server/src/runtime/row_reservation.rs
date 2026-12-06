@@ -163,7 +163,7 @@ impl RedDBRuntime {
         ids.sort_unstable();
         drop(before);
         let _reservation = self.reserve_table_rows(&query.table, ids.clone(), true, nowait)?;
-        let result = self.execute_query_expr(expr.clone())?;
+        let mut result = self.execute_query_expr(expr.clone())?;
         let mut after = identities(&result)?;
         after.sort_unstable();
         if after != ids {
@@ -171,6 +171,30 @@ impl RedDBRuntime {
                 "concurrent row change during locking lookup".into(),
             ));
         }
+        // Keep the storage identity for the lock checks above. Expose only
+        // the declared SQL columns in the result, in declaration order.
+        let columns: Vec<_> = contract
+            .declared_columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let schema = std::sync::Arc::new(
+            columns
+                .iter()
+                .map(|name| std::sync::Arc::from(name.as_str()))
+                .collect(),
+        );
+        for row in &mut result.result.records {
+            let values = columns
+                .iter()
+                .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
+                .collect();
+            *row = crate::storage::query::unified::UnifiedRecord::with_schema(
+                std::sync::Arc::clone(&schema),
+                values,
+            );
+        }
+        result.result.columns = columns;
         Ok(result)
     }
 }

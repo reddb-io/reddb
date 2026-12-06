@@ -2732,6 +2732,10 @@ fn classify_sqlstate(msg: &str) -> &'static str {
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
     if detail.starts_with("foreign key violation:") {
         "23503"
+    } else if (detail.starts_with("primary key '") || detail.starts_with("unique constraint '"))
+        && detail.contains("' violated on collection '")
+    {
+        "23505"
     } else if detail == "division by zero" {
         "22012" // division_by_zero
     } else if detail == "arithmetic overflow in div" {
