@@ -1001,6 +1001,31 @@ impl SegmentManager {
         self.try_for_each_backed_entity(backing, limit_bytes, 0, |entity| callback(&entity))
     }
 
+    /// Visit the same physical entities in the same order as an ordinary scan.
+    /// A caller-proven projection can supply a row by ID, avoiding the backing
+    /// record's payload decode. The host fences mutations for the whole scan.
+    pub fn try_for_each_entity_with_projection(
+        &self,
+        limit_bytes: usize,
+        mut projected: impl FnMut(EntityId) -> bool,
+        mut visit: impl FnMut(EntityId, Option<&UnifiedEntity>) -> bool,
+    ) -> Result<(), StoreError> {
+        let guard = self.backing.read();
+        let Some(backing) = guard.as_ref() else {
+            self.for_each_entity(|entity| {
+                visit(entity.id, (!projected(entity.id)).then_some(entity))
+            });
+            return Ok(());
+        };
+        self.try_for_each_backed_entity_with_projection(
+            backing,
+            limit_bytes,
+            0,
+            projected,
+            |id, row| visit(id, row.as_deref()),
+        )
+    }
+
     /// Count the physical sources at the visitor boundary, after base/overlay reconciliation.
     pub fn try_for_each_entity_observed(
         &self,
@@ -1032,8 +1057,25 @@ impl SegmentManager {
         &self,
         backing: &BackingRead,
         limit_bytes: usize,
-        mut skip: usize,
+        skip: usize,
         mut callback: impl FnMut(std::borrow::Cow<'_, UnifiedEntity>) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_backed_entity_with_projection(
+            backing,
+            limit_bytes,
+            skip,
+            |_| false,
+            |_, row| callback(row.expect("unprojected scan decodes every row")),
+        )
+    }
+
+    fn try_for_each_backed_entity_with_projection(
+        &self,
+        backing: &BackingRead,
+        limit_bytes: usize,
+        mut skip: usize,
+        mut projected: impl FnMut(EntityId) -> bool,
+        mut callback: impl FnMut(EntityId, Option<std::borrow::Cow<'_, UnifiedEntity>>) -> bool,
     ) -> Result<(), StoreError> {
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let mut identities = Vec::new();
@@ -1058,6 +1100,9 @@ impl SegmentManager {
                         skip -= 1;
                         return Ok(true);
                     }
+                    if projected(id) {
+                        return Ok(callback(id, None));
+                    }
                     let required_bytes = crate::storage::memory_size::entity_bytes(entity);
                     if required_bytes > limit_bytes {
                         return Err(StoreError::ReadLimitExceeded {
@@ -1065,7 +1110,7 @@ impl SegmentManager {
                             limit_bytes,
                         });
                     }
-                    Ok(callback(std::borrow::Cow::Borrowed(entity)))
+                    Ok(callback(id, Some(std::borrow::Cow::Borrowed(entity))))
                 });
                 if result.transpose()? == Some(false) {
                     return Ok(());
@@ -1084,6 +1129,13 @@ impl SegmentManager {
                 cursor.skip_record()?;
                 continue;
             }
+            if projected(id) {
+                cursor.skip_record()?;
+                if !callback(id, None) {
+                    return Ok(());
+                }
+                continue;
+            }
             let record = cursor
                 .next_record(limit_bytes)?
                 .expect("invariant: peeked physical row exists");
@@ -1092,7 +1144,7 @@ impl SegmentManager {
                 limit_bytes.min(backing.read_bytes_max),
             )?;
             self.restore_owned_row_schemas(std::iter::once(&mut entity));
-            if !callback(std::borrow::Cow::Owned(entity)) {
+            if !callback(id, Some(std::borrow::Cow::Owned(entity))) {
                 return Ok(());
             }
         }

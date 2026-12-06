@@ -12,10 +12,12 @@ use crate::storage::engine::{page::CONTENT_SIZE, PageLocation};
 use crate::storage::timeseries::sealed::{
     SealedSample, SealedSeriesArchive, MAX_SEALED_ARCHIVE_BYTES, MAX_SEALED_SAMPLES,
 };
-use crate::storage::{EntityData, SegmentManager, TimeSeriesData};
+use crate::storage::{EntityData, EntityId, SegmentManager, TimeSeriesData};
 use crate::{RedDBError, RedDBResult};
 
 const SEAL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SEALED_ARCHIVES: usize = 4;
+const MAX_HYBRID_ROWS: usize = (MAX_SEALED_ARCHIVES + 1) * MAX_SEALED_SAMPLES;
 // Use one fragment width for both encrypted and unencrypted databases.
 const ARCHIVE_PAGE_BYTES: usize =
     CONTENT_SIZE - crate::storage::encryption::page_encryptor::OVERHEAD;
@@ -26,11 +28,18 @@ fn archive_key(collection: &str) -> String {
 
 /// The control catalog carries only addresses and a checksum. The labels
 /// and samples use the normal column-page encryption and checksums.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct ArchiveLocation {
     pages: Vec<u32>,
     size: usize,
     checksum: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ArchiveCatalog {
+    Batches(Vec<ArchiveLocation>),
+    Single(ArchiveLocation),
 }
 
 /// Match both resident payload revisions and the checkpoint's base generation.
@@ -50,23 +59,30 @@ impl SealedSource {
         }
     }
 
-    fn matches(&self, manager: &Arc<SegmentManager>) -> bool {
-        self.manager.ptr_eq(&Arc::downgrade(manager))
-            && self.backing_revision == manager.backing_revision()
-            && manager.backing_removed_rows().is_empty()
-            && self.revisions == manager.checkpoint_revisions()
+    fn covers(&self, manager: &Arc<SegmentManager>, samples: &[SealedSample]) -> bool {
+        if !self.manager.ptr_eq(&Arc::downgrade(manager))
+            || self.backing_revision != manager.backing_revision()
+            || manager
+                .backing_removed_rows()
+                .into_iter()
+                .any(|id| find_sample(samples, id).is_some())
+        {
+            return false;
+        }
+        self.revisions == manager.checkpoint_revisions()
+            || manager
+                .checkpoint_mutations_since(&self.revisions)
+                .is_some_and(|changed| {
+                    changed
+                        .into_iter()
+                        .all(|id| find_sample(samples, id).is_none())
+                })
     }
 }
 
 pub(super) struct CachedSealedSeries {
     source: SealedSource,
-    verified: Option<Arc<VerifiedArchive>>,
-}
-
-struct VerifiedArchive {
-    location: ArchiveLocation,
-    /// Preserve the current source's scan order for equal-time samples.
-    order: Vec<u16>,
+    locations: Vec<ArchiveLocation>,
 }
 
 impl RedDBRuntime {
@@ -114,39 +130,38 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(collection) else {
             return Ok(0);
         };
-        if self
-            .inner
-            .sealed_series
-            .read()
-            .get(collection)
-            .is_some_and(|cached| cached.verified.is_some() && cached.source.matches(&manager))
-        {
+        if manager.count() > MAX_HYBRID_ROWS {
+            return Ok(0);
+        }
+        let previous = self
+            .sealed_archive_locations(collection)
+            .unwrap_or_default();
+        let verified = self.verified_samples(collection, &manager, &previous);
+        let mut locations = if verified.is_some() {
+            previous.clone()
+        } else {
+            Vec::new()
+        };
+        let covered = verified.unwrap_or_default();
+        if locations.len() == MAX_SEALED_ARCHIVES {
             return Ok(0);
         }
         let source = SealedSource::capture(&manager);
-        let Some(samples) = collect_scalar_samples(&manager)? else {
+        let samples = collect_new_samples(&manager, &covered, max_blocks.min(MAX_SEALED_SAMPLES))?;
+        if samples.is_empty() {
             return Ok(0);
-        };
+        }
         let archive = SealedSeriesArchive::seal(collection, &samples)
             .map_err(|error| RedDBError::Internal(format!("seal time-series blocks: {error:?}")))?;
         let blocks = archive.block_count();
         let document = archive.to_json();
-        if blocks == 0
-            || blocks > max_blocks
-            || document.len() > MAX_SEALED_ARCHIVE_BYTES
-            || !source.matches(&manager)
+        let mut expected = samples;
+        expected.sort_unstable_by_key(|sample| sample.entity_id);
+        if document.len() > MAX_SEALED_ARCHIVE_BYTES
+            || archive.decode().as_deref() != Some(expected.as_slice())
         {
             return Ok(0);
         }
-        let Some(order) = archive
-            .decode()
-            .and_then(|decoded| sample_order(&decoded, &samples))
-        else {
-            return Ok(0);
-        };
-        let previous = self
-            .load_sealed_archive(collection)
-            .map(|(location, _)| location);
         let mut pages = Vec::new();
         for bytes in document.as_bytes().chunks(ARCHIVE_PAGE_BYTES) {
             let page = self
@@ -166,29 +181,25 @@ impl RedDBRuntime {
             size: document.len(),
             checksum: Sha256::digest(document.as_bytes()).into(),
         };
+        let replaced = locations.is_empty().then_some(previous);
+        locations.push(location);
         let descriptor =
-            ::serde_json::to_string(&location).expect("sealed archive descriptor serializes");
+            ::serde_json::to_string(&locations).expect("sealed archive catalog serializes");
         store.try_set_storage_metadata(
             &archive_key(collection),
             &crate::serde_json::Value::String(descriptor),
         )?;
         self.inner.sealed_series.write().insert(
             collection.to_owned(),
-            CachedSealedSeries {
-                source,
-                verified: Some(Arc::new(VerifiedArchive { location, order })),
-            },
+            CachedSealedSeries { source, locations },
         );
-        if let Some(previous) = previous {
-            self.retire_sealed_archive(previous);
+        if let Some(replaced) = replaced {
+            self.retire_sealed_archives(collection, replaced);
         }
         Ok(blocks)
     }
 
-    fn load_sealed_archive(
-        &self,
-        collection: &str,
-    ) -> Option<(ArchiveLocation, SealedSeriesArchive)> {
+    fn sealed_archive_locations(&self, collection: &str) -> Option<Vec<ArchiveLocation>> {
         let store = self.db().store();
         let reddb_types::Value::Text(descriptor) = store
             .try_get_storage_metadata(&archive_key(collection))
@@ -199,9 +210,11 @@ impl RedDBRuntime {
         if descriptor.len() > 4096 {
             return None;
         }
-        let location: ArchiveLocation = ::serde_json::from_str(&descriptor).ok()?;
-        let archive = self.read_sealed_archive(collection, &location)?;
-        Some((location, archive))
+        let locations = match ::serde_json::from_str(&descriptor).ok()? {
+            ArchiveCatalog::Batches(locations) => locations,
+            ArchiveCatalog::Single(location) => vec![location],
+        };
+        (locations.len() <= MAX_SEALED_ARCHIVES).then_some(locations)
     }
 
     fn read_sealed_archive(
@@ -236,12 +249,17 @@ impl RedDBRuntime {
         (archive.collection == collection).then_some(archive)
     }
 
-    fn retire_sealed_archive(&self, location: ArchiveLocation) {
+    fn retire_sealed_archives(&self, collection: &str, locations: Vec<ArchiveLocation>) {
         let store = self.db().store();
         let Some(pager) = store.pager() else { return };
-        for page in location.pages {
-            if let Err(error) = pager.free_page(page) {
-                tracing::warn!(page, %error, "could not retire a sealed time-series page");
+        for location in locations {
+            if self.read_sealed_archive(collection, &location).is_none() {
+                continue;
+            }
+            for page in location.pages {
+                if let Err(error) = pager.free_page(page) {
+                    tracing::warn!(page, %error, "could not retire a sealed time-series page");
+                }
             }
         }
     }
@@ -250,12 +268,12 @@ impl RedDBRuntime {
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
         self.inner.sealed_series.write().remove(collection);
-        if let Some((location, _)) = self.load_sealed_archive(collection) {
+        if let Some(locations) = self.sealed_archive_locations(collection) {
             store.try_set_storage_metadata(
                 &archive_key(collection),
                 &crate::serde_json::Value::Null,
             )?;
-            self.retire_sealed_archive(location);
+            self.retire_sealed_archives(collection, locations);
         }
         Ok(())
     }
@@ -271,7 +289,7 @@ impl RedDBRuntime {
         for contract in self.inner.db.collection_contracts() {
             if contract.declared_model != CollectionModel::Metrics
                 || !store.get_collection(&contract.name).is_some_and(|manager| {
-                    (self.inner.columnar_projection_size_floor_rows..=MAX_SEALED_SAMPLES)
+                    (self.inner.columnar_projection_size_floor_rows..=MAX_HYBRID_ROWS)
                         .contains(&manager.count())
                 })
             {
@@ -286,8 +304,8 @@ impl RedDBRuntime {
     }
 
     /// Use the projection only with a proof for the current raw source. A
-    /// restart or checkpoint can change the source identity, so compare the
-    /// bounded physical samples before authorizing the archive again.
+    /// covered ID substitutes its block value. Other records, including late
+    /// appends with older event times, are read from the same source scan.
     pub(crate) fn visit_sealed_timeseries_points(
         &self,
         collection: &str,
@@ -295,7 +313,7 @@ impl RedDBRuntime {
         snapshot: &SnapshotContext,
         visit: &mut impl FnMut(&TimeSeriesData),
     ) -> RedDBResult<bool> {
-        if manager.count() > MAX_SEALED_SAMPLES
+        if manager.count() > MAX_HYBRID_ROWS
             || self.inner.db.options().mode != crate::StorageMode::Persistent
             || self.vcs_is_versioned(collection)?
         {
@@ -305,104 +323,138 @@ impl RedDBRuntime {
         if store.pager().is_none() {
             return Ok(false);
         }
-        let _publication = store.vault_publication_lock.lock();
         let Some(_scratch) = self.try_reserve_query_buffer(SEAL_SCRATCH_BYTES) else {
             return Ok(false);
         };
+        let _publication = store.vault_publication_lock.lock();
+        if manager.count() > MAX_HYBRID_ROWS {
+            return Ok(false);
+        }
+        let Some(locations) = self.sealed_archive_locations(collection) else {
+            return Ok(false);
+        };
+        let Some(samples) = self.verified_samples(collection, manager, &locations) else {
+            return Ok(false);
+        };
+        manager.try_for_each_entity_with_projection(
+            usize::MAX,
+            |id| find_sample(&samples, id).is_some(),
+            |id, raw| {
+                if let Some(entity) = raw {
+                    if let EntityData::TimeSeries(point) = &entity.data {
+                        if super::execution_context::entity_visible_with_context(
+                            Some(snapshot),
+                            entity,
+                        ) {
+                            visit(point);
+                        }
+                    }
+                } else {
+                    let sample =
+                        find_sample(&samples, id).expect("scan selected a verified sample");
+                    if visibility_check(snapshot, sample.xmin, 0) {
+                        visit(&sample.to_point());
+                    }
+                }
+                true
+            },
+        )?;
+        Ok(true)
+    }
+
+    fn verified_samples(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        locations: &[ArchiveLocation],
+    ) -> Option<Vec<SealedSample>> {
+        if locations.is_empty() {
+            return None;
+        }
+        let mut samples = Vec::new();
+        for location in locations {
+            samples.extend(self.read_sealed_archive(collection, location)?.decode()?);
+        }
+        samples.sort_unstable_by_key(|sample| sample.entity_id);
+        if samples.is_empty()
+            || samples
+                .windows(2)
+                .any(|pair| pair[0].entity_id == pair[1].entity_id)
+        {
+            return None;
+        }
         let cached = self
             .inner
             .sealed_series
             .read()
             .get(collection)
-            .filter(|cached| cached.source.matches(manager))
-            .map(|cached| cached.verified.clone());
-        let samples = if let Some(location) = cached {
-            location.and_then(|verified| {
-                let samples = self
-                    .read_sealed_archive(collection, &verified.location)?
-                    .decode()?;
-                Some((verified, samples))
-            })
-        } else {
-            let source = SealedSource::capture(manager);
-            let archive = self
-                .load_sealed_archive(collection)
-                .filter(|(_, archive)| archive.sample_count == manager.count());
-            let verified = archive.and_then(|(location, archive)| {
-                let decoded = archive.decode()?;
-                let raw = collect_scalar_samples(manager).ok()??;
-                let order = sample_order(&decoded, &raw)?;
-                source
-                    .matches(manager)
-                    .then_some((Arc::new(VerifiedArchive { location, order }), decoded))
+            .is_some_and(|cached| {
+                cached.locations == locations && cached.source.covers(manager, &samples)
             });
-            self.inner.sealed_series.write().insert(
-                collection.to_owned(),
-                CachedSealedSeries {
-                    source,
-                    verified: verified.as_ref().map(|(archive, _)| Arc::clone(archive)),
-                },
-            );
-            verified
-        };
-        drop(_publication);
-        let Some((verified, samples)) = samples else {
-            return Ok(false);
-        };
-        for &position in &verified.order {
-            let sample = &samples[usize::from(position)];
-            if visibility_check(snapshot, sample.xmin, 0) {
-                visit(&sample.to_point());
+        let source = SealedSource::capture(manager);
+        if !cached {
+            let ids: Vec<_> = samples
+                .iter()
+                .map(|sample| EntityId::new(sample.entity_id))
+                .collect();
+            let mut matched = 0;
+            manager
+                .try_for_each_sorted_id(&ids, usize::MAX, |index, entity| {
+                    if !samples[index].matches_entity(entity) {
+                        return false;
+                    }
+                    matched += 1;
+                    true
+                })
+                .ok()?;
+            if matched != samples.len() || !source.covers(manager, &samples) {
+                return None;
             }
         }
-        Ok(true)
+        self.inner.sealed_series.write().insert(
+            collection.to_owned(),
+            CachedSealedSeries {
+                source,
+                locations: locations.to_vec(),
+            },
+        );
+        Some(samples)
     }
 }
 
-fn sample_order(decoded: &[SealedSample], source: &[SealedSample]) -> Option<Vec<u16>> {
-    if decoded.len() != source.len() {
-        return None;
-    }
-    source
-        .iter()
-        .map(|sample| {
-            let position = decoded
-                .binary_search_by_key(&sample.entity_id, |candidate| candidate.entity_id)
-                .ok()?;
-            (&decoded[position] == sample)
-                .then(|| u16::try_from(position).expect("bounded sample position"))
-        })
-        .collect()
+fn find_sample(samples: &[SealedSample], id: EntityId) -> Option<&SealedSample> {
+    samples
+        .binary_search_by_key(&id.raw(), |sample| sample.entity_id)
+        .ok()
+        .map(|index| &samples[index])
 }
 
-fn collect_scalar_samples(manager: &SegmentManager) -> RedDBResult<Option<Vec<SealedSample>>> {
-    if manager.count() > MAX_SEALED_SAMPLES {
-        return Ok(None);
-    }
+fn collect_new_samples(
+    manager: &SegmentManager,
+    covered: &[SealedSample],
+    max_samples: usize,
+) -> RedDBResult<Vec<SealedSample>> {
     let mut samples = Vec::new();
     let mut bytes = 0_usize;
-    let mut complete = true;
-    manager.try_for_each_entity(usize::MAX, |entity| {
-        let EntityData::TimeSeries(point) = &entity.data else {
-            complete = false;
-            return false;
-        };
-        bytes = bytes.saturating_add(crate::storage::unified::memory_size::entity_bytes(entity));
-        if samples.len() == MAX_SEALED_SAMPLES
-            || bytes > SEAL_SCRATCH_BYTES / 4
-            || entity.xmax != 0
-            || entity.branch_version().is_some()
-            || !point.fields.is_empty()
-        {
-            complete = false;
-            return false;
-        }
-        samples.push(SealedSample::from_point(
-            point,
-            entity.id.raw(),
-            entity.xmin,
-        ));
-        true
-    })?;
-    Ok(complete.then_some(samples))
+    if max_samples == 0 {
+        return Ok(samples);
+    }
+    manager.try_for_each_entity_with_projection(
+        usize::MAX,
+        |id| find_sample(covered, id).is_some(),
+        |_, raw| {
+            let Some(entity) = raw else { return true };
+            let size = crate::storage::unified::memory_size::entity_bytes(entity);
+            if bytes.saturating_add(size) > SEAL_SCRATCH_BYTES / 4 {
+                // Keep the bounded batch already collected. Other rows remain in the tail.
+                return false;
+            }
+            if let Some(sample) = SealedSample::from_entity(entity) {
+                bytes += size;
+                samples.push(sample);
+            }
+            samples.len() < max_samples
+        },
+    )?;
+    Ok(samples)
 }

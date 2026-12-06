@@ -16,6 +16,8 @@ pub mod log_pipeline;
 pub mod retention;
 pub(crate) mod sealed;
 
+pub(crate) const DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS: u64 = 86_400_000_000_000;
+
 pub use aggregation::{time_bucket, AggregationType, WindowAggregator};
 pub use chunk::{TimeSeriesChunk, TimeSeriesPoint};
 pub use compression::{
