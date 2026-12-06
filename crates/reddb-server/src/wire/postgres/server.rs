@@ -63,14 +63,15 @@ struct PgAuthContext {
 #[derive(Debug, Clone)]
 struct PgPreparedStatement {
     sql: String,
-    prepared_id: PreparedId,
+    // An empty query can be bound and described, but has no engine plan.
+    prepared_id: Option<PreparedId>,
     param_type_oids: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
 struct PgPortal {
     sql: String,
-    prepared_id: PreparedId,
+    prepared_id: Option<PreparedId>,
     params: Vec<ParamValue>,
     #[allow(dead_code)]
     result_format_codes: Vec<i16>,
@@ -495,7 +496,7 @@ where
             Err(PgWireError::Eof) => return Ok(()),
             Err(e) => return Err(e),
         };
-        // Keep the Parse error as the only response to this extended-query batch.
+        // After an extended-query error, Sync starts the next batch.
         if discard_until_sync
             && !matches!(&frame, FrontendMessage::Sync | FrontendMessage::Terminate)
         {
@@ -520,11 +521,15 @@ where
                     // RedDB reason code in the message for clients that expose
                     // only the PostgreSQL ErrorResponse text.
                     send_error(&mut stream, "53000", message).await?;
-                    write_frame(
-                        &mut stream,
-                        &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-                    )
-                    .await?;
+                    if matches!(frame, FrontendMessage::Query(_)) {
+                        write_frame(
+                            &mut stream,
+                            &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+                        )
+                        .await?;
+                    } else {
+                        discard_until_sync = true;
+                    }
                     continue;
                 }
             }
@@ -544,6 +549,7 @@ where
                 discard_until_sync = !handle_parse(
                     &mut response,
                     &runtime,
+                    auth_context.as_ref(),
                     &prepared_registry,
                     &mut prepared,
                     &portals,
@@ -552,7 +558,7 @@ where
                 .await?;
             }
             FrontendMessage::Bind(msg) => {
-                handle_bind(
+                discard_until_sync = !handle_bind(
                     &mut stream,
                     &prepared_registry,
                     &prepared,
@@ -564,7 +570,7 @@ where
             FrontendMessage::Describe(msg) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_describe(
+                discard_until_sync = !handle_describe(
                     &mut response,
                     &runtime,
                     auth_context.as_ref(),
@@ -578,7 +584,7 @@ where
             FrontendMessage::Execute(msg) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_execute(
+                discard_until_sync = !handle_execute(
                     &mut response,
                     &runtime,
                     auth_context.as_ref(),
@@ -649,6 +655,7 @@ where
 async fn handle_parse<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
     prepared_registry: &PreparedRegistry,
     prepared: &mut HashMap<String, PgPreparedStatement>,
     portals: &HashMap<String, PgPortal>,
@@ -657,9 +664,17 @@ async fn handle_parse<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    let inferred_param_type_oids = infer_pg_cast_param_type_oids(&msg.query);
-    let sql = rewrite_pg_parameter_casts(&msg.query);
-    let prepared_query = match prepared_registry.prepare(runtime, &sql) {
+    let query = match pg_query_body(&msg.query) {
+        Ok(body) => body,
+        Err(message) => {
+            send_error(stream, "42601", message).await?;
+            return Ok(false);
+        }
+    };
+    let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
+    let sql = rewrite_pg_parameter_casts(query);
+    let plan = (!sql.is_empty()).then(|| prepared_registry.prepare(runtime, &sql));
+    let prepared_query = match plan.transpose() {
         Ok(prepared_query) => prepared_query,
         Err(err) => {
             let message = err.to_string();
@@ -672,22 +687,34 @@ where
         }
     };
     let mut param_type_oids = msg.param_type_oids;
-    if param_type_oids.is_empty() {
-        param_type_oids.resize(prepared_query.parameter_count, PgOid::Unknown.as_u32());
+    let count = prepared_query.map_or(0, |query| query.parameter_count);
+    if param_type_oids.len() < count {
+        param_type_oids.resize(count, PgOid::Unknown.as_u32());
     }
     for (idx, oid) in inferred_param_type_oids {
-        if idx >= param_type_oids.len() {
-            param_type_oids.resize(idx + 1, PgOid::Unknown.as_u32());
+        if let Some(slot) = param_type_oids.get_mut(idx) {
+            if *slot == 0 || *slot == PgOid::Unknown.as_u32() {
+                *slot = oid;
+            }
         }
-        if param_type_oids[idx] == PgOid::Unknown.as_u32() {
-            param_type_oids[idx] = oid;
+    }
+    if let Some(plan) = prepared_query {
+        if param_type_oids
+            .iter()
+            .any(|oid| *oid == 0 || *oid == PgOid::Unknown.as_u32())
+        {
+            execute_with_pg_auth_context(auth_context, || {
+                prepared_registry.with_shape(plan.id, |shape| {
+                    super::parameters::infer_param_oids(runtime, shape, &mut param_type_oids);
+                })
+            });
         }
     }
     let replaced = prepared.insert(
         msg.statement,
         PgPreparedStatement {
             sql,
-            prepared_id: prepared_query.id,
+            prepared_id: prepared_query.map(|query| query.id),
             param_type_oids,
         },
     );
@@ -709,7 +736,7 @@ async fn handle_bind<S>(
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::BindMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -720,11 +747,21 @@ where
             &format!("prepared statement {:?} does not exist", msg.statement),
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     };
+    if msg.params.len() != stmt.param_type_oids.len() {
+        send_error(
+            stream,
+            "08P01",
+            "Bind parameter count differs from prepared statement",
+        )
+        .await?;
+        return Ok(false);
+    }
     if msg.result_format_codes.iter().any(|code| *code != 0)
-        && prepared_registry
-            .insert_on_conflict_do_select(stmt.prepared_id)
+        && stmt
+            .prepared_id
+            .and_then(|id| prepared_registry.insert_on_conflict_do_select(id))
             .is_some()
     {
         send_error(
@@ -733,14 +770,14 @@ where
             "ON CONFLICT DO SELECT supports text results over PostgreSQL wire",
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     }
 
     let params = match bind_pg_params(stmt, &msg) {
         Ok(params) => params,
         Err(err) => {
             send_error(stream, "22023", &err).await?;
-            return Ok(());
+            return Ok(false);
         }
     };
     let replaced = portals.insert(
@@ -763,7 +800,8 @@ where
             portals,
         );
     }
-    write_frame(stream, &BackendMessage::BindComplete).await
+    write_frame(stream, &BackendMessage::BindComplete).await?;
+    Ok(true)
 }
 
 async fn handle_describe<S>(
@@ -774,7 +812,7 @@ async fn handle_describe<S>(
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::DescribeMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -787,20 +825,23 @@ where
                     &format!("prepared statement {:?} does not exist", msg.name),
                 )
                 .await?;
-                return Ok(());
+                return Ok(false);
             };
             write_frame(
                 stream,
                 &BackendMessage::ParameterDescription(stmt.param_type_oids.clone()),
             )
             .await?;
-            if let Some(insert) = prepared_registry.insert_on_conflict_do_select(stmt.prepared_id) {
-                emit_insert_conflict_description(stream, runtime, auth_context, &insert).await?;
-                Ok(())
+            if let Some(insert) = stmt
+                .prepared_id
+                .and_then(|id| prepared_registry.insert_on_conflict_do_select(id))
+            {
+                return emit_insert_conflict_description(stream, runtime, auth_context, &insert)
+                    .await;
             } else if is_ask_query(&stmt.sql) {
-                emit_ask_row_description(stream).await
+                emit_ask_row_description(stream).await?;
             } else {
-                write_frame(stream, &BackendMessage::NoData).await
+                write_frame(stream, &BackendMessage::NoData).await?;
             }
         }
         DescribeTarget::Portal => {
@@ -811,24 +852,26 @@ where
                     &format!("portal {:?} does not exist", msg.name),
                 )
                 .await?;
-                return Ok(());
+                return Ok(false);
             };
-            if let Some(insert) = prepared_registry.insert_on_conflict_do_select(portal.prepared_id)
-            {
+            let Some(prepared_id) = portal.prepared_id else {
+                write_frame(stream, &BackendMessage::NoData).await?;
+                return Ok(true);
+            };
+            if let Some(insert) = prepared_registry.insert_on_conflict_do_select(prepared_id) {
                 portal.row_description_sent =
                     emit_insert_conflict_description(stream, runtime, auth_context, &insert)
                         .await?;
-                Ok(())
+                return Ok(portal.row_description_sent);
             } else if is_ask_query(&portal.sql) {
                 emit_ask_row_description(stream).await?;
                 portal.row_description_sent = true;
-                Ok(())
             } else if is_row_returning_query(&portal.sql) {
                 let result = match execute_pg_query_result(
                     runtime,
                     auth_context,
                     prepared_registry,
-                    portal.prepared_id,
+                    prepared_id,
                     &portal.sql,
                     &portal.params,
                 ) {
@@ -836,19 +879,19 @@ where
                     Err(err) => {
                         let code = classify_sqlstate(&err);
                         send_error(stream, code, &err).await?;
-                        return Ok(());
+                        return Ok(false);
                     }
                 };
                 emit_row_description_for_result(stream, &result).await?;
                 portal.row_description_sent = true;
                 portal.result = Some(result);
                 portal.row_offset = 0;
-                Ok(())
             } else {
-                write_frame(stream, &BackendMessage::NoData).await
+                write_frame(stream, &BackendMessage::NoData).await?;
             }
         }
     }
+    Ok(true)
 }
 
 async fn handle_execute<S>(
@@ -858,7 +901,7 @@ async fn handle_execute<S>(
     prepared_registry: &PreparedRegistry,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::ExecuteMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -869,17 +912,21 @@ where
             &format!("portal {:?} does not exist", msg.portal),
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     };
-    match prepared_registry.ddl_epoch(portal.prepared_id) {
+    let Some(prepared_id) = portal.prepared_id else {
+        write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
+        return Ok(true);
+    };
+    match prepared_registry.ddl_epoch(prepared_id) {
         Some(epoch) if epoch != runtime.ddl_epoch() => {
             send_error(stream, "XX000", "prepared_needs_replan").await?;
-            return Ok(());
+            return Ok(false);
         }
         Some(_) => {}
         None => {
             send_error(stream, "26000", "prepared statement does not exist").await?;
-            return Ok(());
+            return Ok(false);
         }
     }
     if portal.result.is_none() {
@@ -887,7 +934,7 @@ where
             runtime,
             auth_context,
             prepared_registry,
-            portal.prepared_id,
+            prepared_id,
             &portal.sql,
             &portal.params,
         ) {
@@ -898,7 +945,7 @@ where
             Err(err) => {
                 let code = classify_sqlstate(&err);
                 send_error(stream, code, &err).await?;
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -917,16 +964,17 @@ where
             portal.result = None;
             portal.row_offset = 0;
             portal.row_description_sent = false;
-            Ok(())
+            Ok(true)
         }
         Ok(PortalExecution::Suspended { next_row_offset }) => {
             portal.row_offset = next_row_offset;
             portal.row_description_sent = true;
-            Ok(())
+            Ok(true)
         }
         Err(err) => {
             let code = classify_sqlstate(&err);
-            send_error(stream, code, &err).await
+            send_error(stream, code, &err).await?;
+            Ok(false)
         }
     }
 }
@@ -942,21 +990,22 @@ where
     S: AsyncWrite + Unpin,
 {
     let prepared_id = match msg.target {
-        DescribeTarget::Statement => prepared.remove(&msg.name).map(|stmt| stmt.prepared_id),
-        DescribeTarget::Portal => portals.remove(&msg.name).map(|portal| portal.prepared_id),
+        DescribeTarget::Statement => prepared.remove(&msg.name).and_then(|stmt| stmt.prepared_id),
+        DescribeTarget::Portal => portals
+            .remove(&msg.name)
+            .and_then(|portal| portal.prepared_id),
     };
-    if let Some(prepared_id) = prepared_id {
-        release_prepared_if_unreferenced(prepared_registry, prepared_id, prepared, portals);
-    }
+    release_prepared_if_unreferenced(prepared_registry, prepared_id, prepared, portals);
     write_frame(stream, &BackendMessage::CloseComplete).await
 }
 
 fn release_prepared_if_unreferenced(
     prepared_registry: &PreparedRegistry,
-    prepared_id: PreparedId,
+    prepared_id: Option<PreparedId>,
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &HashMap<String, PgPortal>,
 ) {
+    let Some(id) = prepared_id else { return };
     let statement_references_id = prepared
         .values()
         .any(|statement| statement.prepared_id == prepared_id);
@@ -964,7 +1013,7 @@ fn release_prepared_if_unreferenced(
         .values()
         .any(|portal| portal.prepared_id == prepared_id);
     if !statement_references_id && !portal_references_id {
-        prepared_registry.release(prepared_id);
+        prepared_registry.release(id);
     }
 }
 
@@ -1196,7 +1245,7 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
     out
 }
 
-fn pg_cast_type_oid(ty: &str) -> Option<u32> {
+pub(super) fn pg_cast_type_oid(ty: &str) -> Option<u32> {
     let lower = ty.to_ascii_lowercase();
     let short = lower.rsplit('.').next().unwrap_or(lower.as_str());
     let oid = match short {
@@ -1384,6 +1433,38 @@ where
     Ok(())
 }
 
+/// Skip empty statements and leading PostgreSQL comments. Stop at the first SQL
+/// token so comment markers in literals, identifiers or dollar-quotes stay intact.
+fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
+    loop {
+        sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
+        if let Some(comment) = sql.strip_prefix("--") {
+            sql = comment.find(['\r', '\n']).map_or("", |end| &comment[end..]);
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            let bytes = comment.as_bytes();
+            let mut depth = 1;
+            let mut pos = 0;
+            while depth > 0 {
+                match bytes.get(pos..pos + 2) {
+                    Some(b"/*") => {
+                        depth += 1;
+                        pos += 2;
+                    }
+                    Some(b"*/") => {
+                        depth -= 1;
+                        pos += 2;
+                    }
+                    Some(_) => pos += 1,
+                    None => return Err("unterminated /* comment"),
+                }
+            }
+            sql = &comment[pos..];
+        } else {
+            return Ok(sql);
+        }
+    }
+}
+
 async fn handle_simple_query<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
@@ -1395,7 +1476,18 @@ where
 {
     // Empty query convention: PG emits EmptyQueryResponse instead of a
     // CommandComplete. Some clients (psql `\;`) rely on this.
-    if sql.trim().is_empty() {
+    let sql = match pg_query_body(sql) {
+        Ok(body) => body,
+        Err(message) => {
+            send_error(stream, "42601", message).await?;
+            return write_frame(
+                stream,
+                &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+            )
+            .await;
+        }
+    };
+    if sql.is_empty() {
         write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
         write_frame(
             stream,
@@ -2133,6 +2225,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extended_query_errors_discard_the_batch_until_sync() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        write_frontend_frame(&mut client, b'P', parse_body("p", "SELECT $1::int", &[0])).await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'S', "p")).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(frames[1], (b't', vec![0, 1, 0, 0, 0, 23]));
+        for (tag, body, sqlstate) in [
+            (b'B', bind_body("", "p", &[], &[], &[]), "08P01"),
+            (b'D', describe_body(b'P', "missing"), "34000"),
+            (b'E', execute_body("missing", 0), "34000"),
+        ] {
+            write_frontend_frame(&mut client, tag, body).await;
+            write_frontend_frame(&mut client, b'P', parse_body("ignored", "", &[])).await;
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            let frames = read_until_ready(&mut client).await;
+            assert_eq!(
+                frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+                b"EZ"
+            );
+            assert_eq!(error_response_field(&frames[0].1, b'C'), Some(sqlstate));
+        }
+        write_frontend_frame(&mut client, b'Q', cstring_body("SELECT 1")).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"TDCZ"
+        );
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_query_cycles_keep_the_session_usable() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        for sql in ["-- ping", " ; /* a /* nested */ b */ ; -- tail\r\n"] {
+            write_frontend_frame(&mut client, b'Q', cstring_body(sql)).await;
+            let frames = read_until_ready(&mut client).await;
+            assert_eq!(frames, [(b'I', vec![]), (b'Z', vec![b'I'])]);
+        }
+
+        write_frontend_frame(&mut client, b'P', parse_body("probe", "/* valid */", &[])).await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'S', "probe")).await;
+        write_frontend_frame(&mut client, b'B', bind_body("p", "probe", &[], &[], &[])).await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'P', "p")).await;
+        write_frontend_frame(&mut client, b'E', execute_body("p", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"1tn2nIZ"
+        );
+        assert_eq!(frames[1].1, [0, 0]);
+
+        write_frontend_frame(&mut client, b'Q', cstring_body("/* unfinished")).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(error_response_field(&frames[0].1, b'C'), Some("42601"));
+        write_frontend_frame(&mut client, b'Q', cstring_body("-- health\rSELECT 1")).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"TDCZ"
+        );
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn extended_parse_bind_execute_returns_rows() {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         let config = Arc::new(PgWireConfig::default());
@@ -2247,6 +2427,7 @@ mod tests {
         handle_parse(
             &mut server_io,
             &runtime,
+            None,
             &prepared_registry,
             &mut prepared,
             &portals,

@@ -526,14 +526,6 @@ async fn postgres_extended_ask_binds_question_and_returns_canonical_row() {
 
     write_frontend_frame(
         &mut stream,
-        b'Q',
-        b"SET CONFIG ai.ask.planner = false\0".to_vec(),
-    )
-    .await;
-    read_until_ready(&mut stream).await;
-
-    write_frontend_frame(
-        &mut stream,
         b'P',
         parse_body(
             "ask_stmt",
@@ -612,6 +604,11 @@ async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     drop(listener);
 
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    // The ASK fixture provides a synthesis response. Configure its runtime
+    // directly because PG session SET commands only receive an acknowledgement.
+    runtime
+        .execute_query("SET CONFIG ai.ask.planner = false")
+        .expect("configure the ASK synthesis fixture");
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
         ..PgWireConfig::default()

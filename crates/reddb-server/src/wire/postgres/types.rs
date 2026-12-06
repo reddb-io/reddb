@@ -129,10 +129,26 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
             .map_err(|e| format!("invalid float parameter {text:?}: {e}")),
         PgOid::Bytea => parse_bytea_text(text).map(ParamValue::Bytes),
         PgOid::Json | PgOid::Jsonb => Ok(ParamValue::Json(bytes.to_vec())),
-        PgOid::Timestamp | PgOid::TimestampTz => text
-            .parse::<i64>()
-            .map(ParamValue::Timestamp)
-            .or_else(|_| Ok(ParamValue::Text(text.to_string()))),
+        PgOid::Timestamp | PgOid::TimestampTz => {
+            if let Ok(seconds) = text.parse::<i64>() {
+                return Ok(ParamValue::Timestamp(seconds));
+            }
+            let parts = jiff::fmt::temporal::Pieces::parse(text)
+                .map_err(|_| format!("invalid or unsupported timestamp {text:?}"))?;
+            if parts.time_zone_annotation().is_some() {
+                return Err("timestamp requires a numeric offset or UTC".to_string());
+            }
+            let offset = if oid == PgOid::TimestampTz {
+                parts.to_numeric_offset().unwrap_or(jiff::tz::Offset::UTC)
+            } else {
+                jiff::tz::Offset::UTC
+            };
+            let civil = parts
+                .date()
+                .to_datetime(parts.time().unwrap_or(jiff::civil::Time::MIN));
+            let instant = offset.to_timestamp(civil).map_err(|e| e.to_string())?;
+            Ok(ParamValue::TimestampMs(instant.as_millisecond()))
+        }
         PgOid::Uuid => parse_uuid_text(text).map(ParamValue::Uuid),
         PgOid::Vector => parse_vector_text(text).map(ParamValue::Vector),
         PgOid::Text | PgOid::Varchar | PgOid::Unknown | PgOid::Date | PgOid::Time => {
@@ -175,11 +191,16 @@ fn pg_binary_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, Stri
             out.copy_from_slice(bytes);
             Ok(ParamValue::Uuid(out))
         }
-        PgOid::Timestamp | PgOid::TimestampTz if bytes.len() == 8 => Ok(ParamValue::Timestamp(
-            pg_microseconds_to_unix_seconds(i64::from_be_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ])),
-        )),
+        PgOid::Timestamp | PgOid::TimestampTz if bytes.len() == 8 => {
+            let micros = i64::from_be_bytes(bytes.try_into().expect("timestamp length checked"));
+            if matches!(micros, i64::MIN | i64::MAX) {
+                return Err("infinite timestamps are unsupported".to_string());
+            }
+            // PostgreSQL counts microseconds from 2000. RedDB stores milliseconds from 1970.
+            Ok(ParamValue::TimestampMs(
+                946_684_800_000 + micros.div_euclid(1000),
+            ))
+        }
         PgOid::Vector => parse_vector_binary(bytes).map(ParamValue::Vector),
         _ => Err(format!(
             "unsupported binary parameter for OID {} with {} bytes",
@@ -267,10 +288,16 @@ fn parse_uuid_text(text: &str) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
-fn pg_microseconds_to_unix_seconds(pg_micros: i64) -> i64 {
-    // PostgreSQL binary timestamps are microseconds since 2000-01-01.
-    const PG_UNIX_EPOCH_OFFSET_SECONDS: i64 = 946_684_800;
-    PG_UNIX_EPOCH_OFFSET_SECONDS + pg_micros / 1_000_000
+fn pg_timestamp_text(seconds: i64, millis: i64) -> Vec<u8> {
+    let (year, month, day) = reddb_types::types::unix_seconds_to_civil_date(seconds);
+    let (year, era) = if year <= 0 {
+        (1 - year, " BC")
+    } else {
+        (year, "")
+    };
+    let daytime = seconds.rem_euclid(86_400);
+    let (h, m, s) = (daytime / 3600, daytime / 60 % 60, daytime % 60);
+    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}.{millis:03}+00{era}").into_bytes()
 }
 
 /// Encode a `Value` as the UTF-8 text representation PG's text-mode
@@ -298,9 +325,9 @@ pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
             Some(out)
         }
         Value::Json(bytes) => Some(bytes.clone()),
-        // Everything else renders via Display — catches Uuid, Date,
-        // Timestamp, Email, Phone, Money, GeoPoint, etc. PG clients see
-        // these as TEXT columns (OID 25) and can render them verbatim.
+        Value::Timestamp(seconds) => Some(pg_timestamp_text(*seconds, 0)),
+        Value::TimestampMs(ms) => Some(pg_timestamp_text(ms.div_euclid(1000), ms.rem_euclid(1000))),
+        // Other values use their RedDB display representation.
         other => Some(other.to_string().into_bytes()),
     }
 }
@@ -308,6 +335,32 @@ pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_preserve_milliseconds_and_use_postgres_text() {
+        let binary = (-1_i64).to_be_bytes();
+        let oid = PgOid::TimestampTz.as_u32();
+        let from_wire = pg_param_to_param_value(oid, 1, Some(&binary)).unwrap();
+        assert_eq!(from_wire, ParamValue::TimestampMs(946_684_799_999));
+        assert_eq!(
+            pg_param_to_param_value(oid, 0, Some(b"2000-01-01 00:59:59.999+01")).unwrap(),
+            from_wire
+        );
+        assert_eq!(
+            pg_param_to_param_value(
+                PgOid::Timestamp.as_u32(),
+                0,
+                Some(b"2000-01-01 00:00:00+01")
+            )
+            .unwrap(),
+            ParamValue::TimestampMs(946_684_800_000)
+        );
+        assert_eq!(
+            value_to_pg_wire_bytes(&Value::TimestampMs(-1)).as_deref(),
+            Some(b"1969-12-31 23:59:59.999+00".as_slice())
+        );
+        assert!(pg_param_to_param_value(oid, 1, Some(&i64::MAX.to_be_bytes())).is_err());
+    }
 
     #[test]
     fn pg_text_params_decode_common_oids() {
