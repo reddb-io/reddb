@@ -3,6 +3,15 @@ use super::PgOid;
 use crate::runtime::RedDBRuntime;
 use reddb_rql::ast::{BinOp, Expr, FieldRef, QueryExpr, TableSource};
 
+pub(super) fn declared_type_oid(name: &str) -> Option<u32> {
+    match name.to_ascii_lowercase().as_str() {
+        "smallserial" | "serial2" => Some(PgOid::Int2.as_u32()),
+        "serial" | "serial4" => Some(PgOid::Int4.as_u32()),
+        "bigserial" | "serial8" => Some(PgOid::Int8.as_u32()),
+        _ => pg_cast_type_oid(name),
+    }
+}
+
 /// Describe untyped placeholders only where the parsed statement determines a
 /// type. Client-supplied OIDs and explicit casts take precedence.
 pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: &mut [u32]) {
@@ -35,7 +44,7 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
                 .declared_columns
                 .iter()
                 .find(|column| column.name == name)
-                .and_then(|column| pg_cast_type_oid(&column.data_type))
+                .and_then(|column| declared_type_oid(&column.data_type))
             else {
                 return;
             };

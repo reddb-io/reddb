@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"gorm.io/driver/postgres"
@@ -292,5 +293,30 @@ func TestCurrentTimestampDefault(t *testing.T) {
 	must(t, rows.Err())
 	if len(stamps) != 3 || !stamps[0].Equal(stamps[1]) || !stamps[2].After(stamps[1]) {
 		t.Fatalf("unexpected transaction defaults: %v", stamps)
+	}
+}
+
+func TestUpsertReturning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	_, err = c.Exec(ctx, "CREATE TABLE registration (id BIGSERIAL PRIMARY KEY, label TEXT)")
+	must(t, err)
+	const sql = "INSERT INTO registration (label,id) VALUES ($1,$2) ON CONFLICT (id) DO UPDATE SET label=excluded.label RETURNING id,label"
+	desc, err := c.Prepare(ctx, "register", sql)
+	must(t, err)
+	if len(desc.ParamOIDs) != 2 || desc.ParamOIDs[0] != 25 || desc.ParamOIDs[1] != 20 || len(desc.Fields) != 2 || desc.Fields[0].DataTypeOID != 20 || desc.Fields[1].DataTypeOID != 25 {
+		t.Fatalf("unexpected registration description: %v %v", desc.ParamOIDs, desc.Fields)
+	}
+	for _, label := range []string{"first", "second"} {
+		var id int64
+		var got string
+		err = c.QueryRow(ctx, "register", label, uint(1)).Scan(&id, &got)
+		must(t, err)
+		if id != 1 || got != label {
+			t.Fatalf("upsert returned %v %q", id, got)
+		}
 	}
 }

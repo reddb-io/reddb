@@ -35,6 +35,7 @@ pub mod types;
 
 mod catalog_views;
 mod parameters;
+mod returning;
 mod replication;
 mod scram;
 mod session;

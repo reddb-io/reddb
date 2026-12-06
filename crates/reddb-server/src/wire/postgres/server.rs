@@ -69,6 +69,7 @@ struct PgPreparedStatement {
     metadata: Option<MetadataQuery>,
     prepared_id: Option<PreparedId>,
     param_type_oids: Vec<u32>,
+    returning: Option<Vec<ColumnDescriptor>>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,8 +78,7 @@ struct PgPortal {
     metadata: Option<MetadataQuery>,
     prepared_id: Option<PreparedId>,
     params: Vec<ParamValue>,
-    #[allow(dead_code)]
-    result_format_codes: Vec<i16>,
+    returning: Option<Vec<ColumnDescriptor>>,
     row_description_sent: bool,
     result: Option<crate::runtime::OwnedQueryResult>,
     row_offset: usize,
@@ -910,17 +910,19 @@ where
             }
         }
     }
+    let mut returning = None;
     if let Some(plan) = prepared_query {
-        if param_type_oids
-            .iter()
-            .any(|oid| *oid == 0 || *oid == PgOid::Unknown.as_u32())
-        {
-            execute_with_pg_auth_context(auth_context, || {
-                prepared_registry.with_shape(plan.id, |shape| {
+        execute_with_pg_auth_context(auth_context, || {
+            prepared_registry.with_shape(plan.id, |shape| {
+                if param_type_oids
+                    .iter()
+                    .any(|oid| *oid == 0 || *oid == PgOid::Unknown.as_u32())
+                {
                     super::parameters::infer_param_oids(runtime, shape, &mut param_type_oids);
-                })
-            });
-        }
+                }
+                returning = super::returning::describe(runtime, shape);
+            })
+        });
     }
     let replaced = prepared.insert(
         msg.statement,
@@ -929,6 +931,7 @@ where
             sql,
             prepared_id: prepared_query.map(|query| query.id),
             param_type_oids,
+            returning,
         },
     );
     if let Some(replaced) = replaced {
@@ -986,6 +989,15 @@ where
         return Ok(false);
     }
 
+    let mut returning = stmt.returning.clone();
+    if let Some(columns) = &mut returning {
+        if let Err((code, message)) =
+            super::returning::bind_formats(columns, &msg.result_format_codes)
+        {
+            send_error(stream, code, message).await?;
+            return Ok(false);
+        }
+    }
     let params = match bind_pg_params(stmt, &msg) {
         Ok(params) => params,
         Err(err) => {
@@ -1000,7 +1012,7 @@ where
             sql: stmt.sql.clone(),
             prepared_id: stmt.prepared_id,
             params,
-            result_format_codes: msg.result_format_codes,
+            returning,
             row_description_sent: false,
             result: None,
             row_offset: 0,
@@ -1052,6 +1064,8 @@ where
             {
                 return emit_insert_conflict_description(stream, runtime, auth_context, &insert)
                     .await;
+            } else if let Some(columns) = &stmt.returning {
+                write_frame(stream, &BackendMessage::RowDescription(columns.clone())).await?;
             } else if is_ask_query(&stmt.sql) {
                 emit_ask_row_description(stream).await?;
             } else {
@@ -1091,6 +1105,9 @@ where
                     emit_insert_conflict_description(stream, runtime, auth_context, &insert)
                         .await?;
                 return Ok(portal.row_description_sent);
+            } else if let Some(columns) = &portal.returning {
+                write_frame(stream, &BackendMessage::RowDescription(columns.clone())).await?;
+                portal.row_description_sent = true;
             } else if is_ask_query(&portal.sql) {
                 emit_ask_row_description(stream).await?;
                 portal.row_description_sent = true;
@@ -1227,6 +1244,7 @@ where
         portal.row_description_sent,
         portal.row_offset,
         msg.max_rows,
+        portal.returning.as_deref(),
     )
     .await
     {
@@ -2162,6 +2180,7 @@ async fn emit_portal_execution<S>(
     row_description_sent: bool,
     row_offset: usize,
     max_rows: u32,
+    returning: Option<&[ColumnDescriptor]>,
 ) -> Result<PortalExecution, String>
 where
     S: AsyncWrite + Unpin,
@@ -2183,6 +2202,7 @@ where
             row_description_sent,
             row_offset,
             max_rows,
+            returning,
         )
         .await
     } else if row_description_sent {
@@ -2204,6 +2224,7 @@ async fn emit_row_returning_portal_execution<S>(
     row_description_sent: bool,
     row_offset: usize,
     max_rows: u32,
+    returning: Option<&[ColumnDescriptor]>,
 ) -> Result<PortalExecution, String>
 where
     S: AsyncWrite + Unpin,
@@ -2222,9 +2243,27 @@ where
     } else {
         remaining_rows.min(max_rows as usize)
     };
-    emit_result_data_rows_range(stream, &result.result, row_offset, rows_to_emit)
-        .await
-        .map_err(|err| err.to_string())?;
+    if let Some(columns) = returning {
+        for row in result
+            .result
+            .records
+            .iter()
+            .skip(row_offset)
+            .take(rows_to_emit)
+        {
+            let fields = columns
+                .iter()
+                .map(|col| super::returning::encode(col, record_get(row, &col.name)))
+                .collect::<Result<Vec<_>, _>>()?;
+            write_frame(stream, &BackendMessage::DataRow(fields))
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+    } else {
+        emit_result_data_rows_range(stream, &result.result, row_offset, rows_to_emit)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
 
     let next_row_offset = row_offset + rows_to_emit;
     if next_row_offset < total_rows {
