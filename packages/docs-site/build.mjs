@@ -132,7 +132,10 @@ for (const [source, prefix] of [
   [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],
 ]) {
   for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
-    if (entry.isFile()) assets.push(prefix + relative(source, resolve(entry.parentPath, entry.name)).split(sep).join('/'))
+    if (!entry.isFile()) continue
+    const parts = relative(source, resolve(entry.parentPath, entry.name)).split(sep)
+    // The Pages artifact excludes hidden files and directories.
+    if (parts.every(part => !part.startsWith('.'))) assets.push(prefix + parts.join('/'))
   }
 }
 assets.sort()
