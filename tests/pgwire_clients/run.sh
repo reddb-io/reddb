@@ -87,6 +87,8 @@ run_client "pgjdbc" "$PGJDBC_IMAGE" 'mkdir -p /tmp/pgwire360-classes && mvn -q d
 
 python3 "$ROOT/tests/pgwire_clients/assert_extended.py" "$LOG_FILE"
 
+run_client "pgxpool and GORM" "$PGX_IMAGE" 'export PATH=/usr/local/go/bin:$PATH; cd gorm && REDDB_TEST_DSN="postgres://reddb@127.0.0.1:$PGPORT/reddb?sslmode=disable" go test -mod=readonly -v .'
+
 RED_BIN="$RED_BIN" bash "$ROOT/tests/pgwire_clients/libpq_versions.sh"
 
 exit "$result"

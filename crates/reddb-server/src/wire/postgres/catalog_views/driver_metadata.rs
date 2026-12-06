@@ -6,6 +6,8 @@ use crate::runtime::query_request::ParamValue;
 pub(in crate::wire::postgres) enum MetadataQuery {
     CurrentDatabase,
     Tables,
+    HasColumn,
+    Comment,
     Columns,
     UniqueNames,
     Constraints,
@@ -29,12 +31,65 @@ impl MetadataQuery {
         if normalized == "SELECT CURRENT_DATABASE()" {
             return Some(Self::CurrentDatabase);
         }
-        if normalized == "SELECT count(*) FROM information_schema.tables WHERE table_schema = CURRENT_SCHEMA() AND table_name = $1 AND table_type = $2" { return Some(Self::Tables); }
-        if normalized == "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2" { return Some(Self::Columns); }
-        if normalized == "SELECT constraint_name FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2 AND constraint_type = $3" { return Some(Self::UniqueNames); }
-        if normalized == "SELECT c.column_name, constraint_name, constraint_type FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2" { return Some(Self::Constraints); }
-        if normalized == "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type FROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA()) WHERE a.attnum > 0 -- hide internal columns AND NOT a.attisdropped -- hide deleted columns AND b.relname = $1" { return Some(Self::Types); }
+        if normalized == "SELECT count(*) FROM information_schema.tables WHERE table_schema = CURRENT_SCHEMA() \
+            AND table_name = $1 AND table_type = $2" {
+            return Some(Self::Tables);
+        }
+        if normalized == "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, \
+            c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, \
+            8 * typlen, c.column_default, pd.description, c.identity_increment FROM \
+            information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT \
+            JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid \
+            = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = \
+            (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where \
+            table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2" {
+            return Some(Self::Columns);
+        }
+        if normalized
+            == "SELECT constraint_name FROM information_schema.table_constraints tc JOIN \
+            information_schema.constraint_column_usage AS ccu USING (constraint_schema, \
+            constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c \
+            ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND \
+            ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND \
+            c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2 AND \
+            constraint_type = $3"
+        {
+            return Some(Self::UniqueNames);
+        }
+        if normalized
+            == "SELECT c.column_name, constraint_name, constraint_type FROM \
+            information_schema.table_constraints tc JOIN \
+            information_schema.constraint_column_usage AS ccu USING (constraint_schema, \
+            constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c \
+            ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND \
+            ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND \
+            c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2"
+        {
+            return Some(Self::Constraints);
+        }
+        if normalized
+            == "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type \
+            FROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT \
+            oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA()) WHERE a.attnum > 0 \
+            -- hide internal columns AND NOT a.attisdropped -- hide deleted columns AND b.relname \
+            = $1"
+        {
+            return Some(Self::Types);
+        }
 
+        if normalized
+            == "SELECT description FROM pg_catalog.pg_description WHERE objsubid = (SELECT \
+            ordinal_position FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA() \
+            AND table_name = $1 AND column_name = $2) AND objoid = (SELECT oid FROM \
+            pg_catalog.pg_class WHERE relname = $3 AND relnamespace = (SELECT oid FROM \
+            pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA()))"
+        {
+            return Some(Self::Comment);
+        }
+        if normalized == "SELECT count(*) FROM INFORMATION_SCHEMA.columns WHERE table_schema = CURRENT_SCHEMA() \
+            AND table_name = $1 AND column_name = $2" {
+            return Some(Self::HasColumn);
+        }
         None
     }
 
@@ -42,7 +97,7 @@ impl MetadataQuery {
         match self {
             Self::CurrentDatabase => 0,
             Self::Types => 1,
-            Self::UniqueNames => 3,
+            Self::UniqueNames | Self::Comment => 3,
             _ => 2,
         }
     }
@@ -76,6 +131,24 @@ impl MetadataQuery {
                     })
                     .count(),
             ));
+        }
+        if matches!(self, Self::HasColumn | Self::Comment) {
+            let columns = runtime
+                .execute_query("SELECT * FROM red.columns")?
+                .result
+                .records;
+            let column = columns.iter().find(|row| {
+                text_value_opt(row, "collection").as_deref() == text(0)
+                    && text_value_opt(row, "name").as_deref() == text(1)
+            });
+            if matches!(self, Self::HasColumn) {
+                return Ok(count_result(usize::from(column.is_some())));
+            }
+            let values = column
+                .filter(|_| text(0) == text(2))
+                .and_then(|row| text_value_opt(row, "description"))
+                .map(|comment| record(&["description"], vec![Value::text(comment)]));
+            return Ok(result(["description"], values.into_iter().collect()));
         }
         let fields: &[&str] = match self {
             Self::Columns => &[

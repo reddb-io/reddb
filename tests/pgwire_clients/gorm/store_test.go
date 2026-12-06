@@ -85,6 +85,9 @@ func TestMigrateAndLock(t *testing.T) {
 	if !m.HasTable(&StoreRecord{}) {
 		t.Fatal("migrated table absent")
 	}
+	if !m.HasColumn(&StoreRecord{}, "Name") || m.HasColumn(&StoreRecord{}, "absent_column") {
+		t.Fatal("incorrect catalog column membership")
+	}
 	cols, err := m.ColumnTypes(&StoreRecord{})
 	must(t, err)
 	if len(cols) != 2 || cols[0].Name() != "id" || cols[1].Name() != "name" {
