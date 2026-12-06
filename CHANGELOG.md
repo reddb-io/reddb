@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.49.0
+
+### Minor Changes
+
+- [#3173](https://github.com/reddb-io/reddb/pull/3173) [`64b044e`](https://github.com/reddb-io/reddb/commit/64b044eaeafa98ba8518672a460272b6fd1af631) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Require Node.js 22 or newer for the RedDB npm packages.
+
+### Patch Changes
+
+- [#3180](https://github.com/reddb-io/reddb/pull/3180) [`868f97d`](https://github.com/reddb-io/reddb/commit/868f97d0f232f12acf211c8bbfdfdda8115199fa) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up SQL `GROUP BY` with a single `COUNT(*)` on integer keys by keeping counts inline and partitioning larger group tables.
+
 ## 1.48.10
 
 ## 1.48.9
