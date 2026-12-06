@@ -40,7 +40,7 @@ async function openFile(name: string, backup?: Uint8Array) {
   catch (error) { worker.terminate(); throw error }
 }
 
-async function prepareFile(db: Database, name: string) {
+async function prepareFile(db: Database, name: string, report?: Progress) {
   const names = new Set((await db.query('SHOW COLLECTIONS')).rows.map(row => row[0]))
   const hadPrices = names.has('flight_prices')
   if (hadPrices) await migrateFareSeries(db, names)
@@ -58,7 +58,7 @@ async function prepareFile(db: Database, name: string) {
       if (!response.ok) throw new Error('Could not load the flight sample for this database upgrade.')
       return response.json()
     })
-    await migrateFlightModels(db)
+    await migrateFlightModels(db, report)
     names.add('flight_prices')
   }
   if (!hadPrices) await migrateFareSeries(db, names)
@@ -88,7 +88,7 @@ async function installSample(names: string[], report?: Progress) {
     if (names.includes(name)) continue
     try {
       const db = await openFile(name, backup)
-      try { await prepareFile(db, name) } catch (error) { await db.close(); throw error }
+      try { await prepareFile(db, name, report) } catch (error) { await db.close(); throw error }
       remember(name)
       return db
     } catch (error) {
@@ -126,7 +126,7 @@ async function openExample(report?: Progress, create = false) {
     }
     try {
       report?.('Preparing local collections…')
-      await prepareFile(db, name)
+      await prepareFile(db, name, report)
       remember(name)
       return db
     } catch (error) { await db.close(); throw error }

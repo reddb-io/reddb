@@ -1,6 +1,7 @@
 <h1>Data types</h1>
 <p class="lead">Use Lisbon airport (<code>LIS</code>) to explore three ways to model the same trip in RedDB.</p>
 <p>A <strong>collection</strong> is a named container in RedDB. Tables, graphs, documents and key–value collections are among its models. In the Data Explorer, choose <code>flight_network</code> to follow graph edges, <code>airport_guides</code> to expand a JSON document, or <code>country_names</code> to look up a country name by code.</p>
+<p>Opening an older airport database copies its current routes, guides and countries into these collections once. Your saved SQL can still read the original tables. Make subsequent edits in the native collections to update the examples.</p>
 <h2 id="airport-tables">Tables · look up an airport and its flights</h2>
 <p>The <code>flight_airports</code> table has one row per airport. Look up Lisbon by code, then read the legs that start there from <code>flight_network</code>. Each leg has a destination, a duration in minutes and a fare in euro cents. Try changing <code>LIS</code> to <code>FCO</code> in the SQL editor.</p>
 {{example:airport}}

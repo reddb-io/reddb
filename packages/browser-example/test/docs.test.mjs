@@ -498,14 +498,19 @@ test('clicking a quote or airport in the article reads its current native value 
   } finally { await page.close() }
 })
 
-test('a legacy file resumes an interrupted native model migration and preserves local deletions', async () => {
-  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+test('a restored airport file resumes its migration and keeps edits and deletions after reload', async () => {
+  const image = await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
     await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1'),('airport-guides-v2'),('native-flight-values-v1'),('airport-locales-v1')")
+    await db.query('CREATE TABLE flight_prices (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare MONEY)')
     await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY)')
     await db.query("INSERT INTO flight_airports (code) VALUES ('LIS'),('FCO')")
     await db.query('CREATE TABLE flight_routes (id INTEGER PRIMARY KEY, origin TEXT, destination TEXT, minutes INTEGER, fare_cents INTEGER)')
     await db.query("INSERT INTO flight_routes (id, origin, destination, minutes, fare_cents) VALUES (1,'LIS','FCO',180,8080)")
     await db.query('CREATE TABLE flight_airport_guides (airport_code TEXT PRIMARY KEY, guide JSON)')
+    await db.query('INSERT INTO flight_airport_guides VALUES ($1, JSON_PARSE($2)),($3, JSON_PARSE($4))',
+      ['LIS', '{"arrival":{"meeting_point":"Edited gate"}}', 'FCO', '{"arrival":{}}'])
+    await db.query("DELETE FROM flight_airport_guides WHERE airport_code='FCO'")
     await db.query('CREATE TABLE flight_countries (code TEXT PRIMARY KEY, name TEXT)')
     await db.query("INSERT INTO flight_countries (code,name) VALUES ('PT','Edited country')")
   }, async db => {
@@ -513,14 +518,43 @@ test('a legacy file resumes an interrupted native model migration and preserves 
       if (sql.startsWith('INSERT INTO country_names')) throw new Error('interrupted')
       return db.query(sql, params)
     } }), /interrupted/)
-    await migrateFlightModels(db)
-    assert.deepEqual((await db.query("SELECT fare_cents FROM flight_network WHERE label='flight'")).rows, [[8080]])
-    assert.deepEqual((await db.query('SELECT key,value FROM country_names')).rows, [['PT', 'Edited country']])
-    assert.equal((await db.query('SELECT airport_code FROM airport_guides')).rows.length, 0)
-    await db.query("DELETE FROM flight_network WHERE route_id=1")
-    await migrateFlightModels(db)
-    assert.equal((await db.query("SELECT route_id FROM flight_network WHERE label='flight'")).rows.length, 0)
-    assert.deepEqual((await db.query('SELECT id FROM flight_routes')).rows, [[1]])
+  })
+  const page = await browser.newPage()
+  try {
+    await page.goto(url)
+    await page.evaluate(async ({ bytes, root }) => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.restore(new File([Uint8Array.from(bytes)], 'edited-airports.rdb'))
+    }, { bytes: Array.from(image), root: url })
+    const query = sql => page.evaluate(async ({ sql, root }) => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      return (await engine.query(sql)).rows
+    }, { sql, root: url })
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(await query("SELECT name,model FROM red.collections WHERE name IN ('flight_network','airport_guides','country_names') ORDER BY name"),
+        [['airport_guides', 'document'], ['country_names', 'kv'], ['flight_network', 'graph']])
+      assert.deepEqual(await query("SELECT fare_cents FROM flight_network WHERE label='flight'"), attempt ? [] : [[8080]])
+      assert.deepEqual(await query('SELECT key,value FROM country_names'), [['PT', 'Edited country']])
+      assert.deepEqual(await query('SELECT airport_code,guide.arrival.meeting_point FROM airport_guides'), [['LIS', 'Edited gate']])
+      assert.deepEqual(await query('SELECT id FROM flight_routes'), [[1]])
+      if (!attempt) {
+        await query('DELETE FROM flight_network WHERE route_id=1')
+        await page.reload()
+      }
+    }
+  } finally { await page.close() }
+})
+
+test('a migration retry leaves a conflicting local collection intact', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('native-flight-models-started-v1')")
+    await db.query('CREATE TABLE country_names (note TEXT)')
+    await db.query("INSERT INTO country_names VALUES ('local data')")
+  }, async db => {
+    await assert.rejects(migrateFlightModels(db), /existing collection: country_names/)
+    assert.deepEqual((await db.query('SELECT note FROM country_names')).rows, [['local data']])
+    assert.deepEqual((await db.query("SELECT name FROM red.collections WHERE name='flight_network'")).rows, [])
   })
 })
 
@@ -585,16 +619,17 @@ test('confirmed setup installs the complete flight database before a city or gra
     const counts = root => page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
       const counts = []
-      for (const [table, key] of [['flight_countries','code'], ['flight_cities','name'], ['flight_airports','code'], ['flight_airport_locations','code'], ['flight_airport_points','code'], ['flight_routes','id']]) {
-        counts.push((await engine.query('SELECT ' + key + ' FROM ' + table)).rows.length)
+      for (const source of ['country_names', 'flight_cities', 'flight_airports', 'flight_airport_locations', 'flight_airport_points',
+        'flight_network WHERE route_id IS NULL', "flight_network WHERE label='flight'", 'airport_guides']) {
+        counts.push((await engine.query('SELECT COUNT(*) FROM ' + source)).rows[0][0])
       }
       return counts
     }, root)
-    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 72220])
+    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 36107, 72220, 8])
     await page.reload()
     await page.route('**/flight-directory*.json', route => route.abort())
     await page.route('**/flight-sample*.gz', route => route.abort())
-    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 72220])
+    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 36107, 72220, 8])
   } finally { await page.close() }
 })
 
