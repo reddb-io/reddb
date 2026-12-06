@@ -1,9 +1,11 @@
-import { BrowserError, createRuntime, openDatabase, restoreDatabase, type Database, type Runtime } from '@reddb-io/browser'
+import { BrowserError, createRuntime, openEmbedded, type Runtime } from '@reddb-io/browser'
 import RedDBWorker from '@reddb-io/browser/worker?worker'
 
 import { populateFlights, seedStations } from './flight-directory'
-import { euroCents } from './flight-money'
+import { migrateFareSeries, timestampNs } from './fare-series'
 import { explorerCollections } from './docs-collections'
+
+type Database = Awaited<ReturnType<typeof openEmbedded>>
 
 const selectionKey = 'reddb-docs-selected-database'
 const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
@@ -24,25 +26,42 @@ function remember(name: string) {
   try { sessionStorage.setItem(selectionKey, name) } catch {}
 }
 
-async function openFile(name: string) {
-  const worker = new RedDBWorker()
-  try { return await openDatabase({ name, worker }) }
+function databaseWorker() {
+  if (document.querySelector('[data-fare-request]')) {
+    return new Worker(new URL('./fare-db-worker.js', document.baseURI), { type: 'module' })
+  }
+  return new RedDBWorker()
+}
+
+async function openFile(name: string, backup?: Uint8Array) {
+  const worker = databaseWorker()
+  try { return await openEmbedded({ name, backup, worker, memoryBudgetBytes: 256 * 1024 * 1024 }) }
   catch (error) { worker.terminate(); throw error }
 }
 
 async function prepareFile(db: Database, name: string) {
-  const catalog = (await db.catalog()).rows
-  const names = new Set(catalog.map(row => row[0]))
-  const legacyStations = ['id', 'name', 'x', 'y', 'active'].every(column => catalog.some(row => row[0] === 'stations' && row[1] === column))
-    && ['id', 'origin', 'destination', 'minutes'].every(column => catalog.some(row => row[0] === 'routes' && row[1] === column))
+  const names = new Set((await db.query('SHOW COLLECTIONS')).rows.map(row => row[0]))
+  const hadPrices = names.has('flight_prices')
+  if (hadPrices) await migrateFareSeries(db, names)
+  const hasColumns = async (table: string, expected: string[]) => {
+    if (!names.has(table)) return false
+    const columns = (await db.query('DESCRIBE ' + table)).rows.map(row => row[0])
+    return expected.every(column => columns.includes(column))
+  }
   const legacyFlights = ['flight_countries', 'flight_cities', 'flight_airports', 'flight_routes'].every(table => names.has(table))
-  if (name.startsWith('reddb-docs-samples-') || names.has('flight_sample_import') || legacyFlights || legacyStations) {
+  if (name.startsWith('reddb-docs-samples-') || names.has('flight_sample_import') || legacyFlights
+    || await hasColumns('stations', ['id', 'name', 'x', 'y', 'active']) && await hasColumns('routes', ['id', 'origin', 'destination', 'minutes'])) {
     if (!names.has('stations') && name.startsWith('reddb-docs-samples-')) await seedStations(db)
     await populateFlights(db, names, async () => {
       const response = await fetch(new URL('./flight-directory.json', import.meta.url))
       if (!response.ok) throw new Error('Could not load the flight sample for this database upgrade.')
       return response.json()
     })
+    names.add('flight_prices')
+  }
+  if (!hadPrices) await migrateFareSeries(db, names)
+  if (names.has('fare_ticks') || names.has('flight_prices') || names.has('flight_fare_quotes')) {
+    await db.cache('flight-fares').invalidate('GIG-LHR')
   }
 }
 
@@ -65,13 +84,12 @@ async function installSample(names: string[], report?: Progress) {
   for (let slot = 1; ; slot++) {
     const name = 'reddb-docs-samples-v1-' + slot
     if (names.includes(name)) continue
-    const worker = new RedDBWorker()
     try {
-      const db = await restoreDatabase({ name, backup, worker })
+      const db = await openFile(name, backup)
+      try { await prepareFile(db, name) } catch (error) { await db.close(); throw error }
       remember(name)
       return db
     } catch (error) {
-      worker.terminate()
       if (!(error instanceof BrowserError && ['DATABASE_EXISTS', 'FILE_BUSY'].includes(error.code))) throw error
     }
   }
@@ -126,7 +144,16 @@ export async function connect(report?: Progress, create = false) {
 export async function openSample(report?: Progress) {
   const db = await connect(report)
   report?.('Reading the collection catalog…')
-  return explorerCollections((await db.catalog()).rows)
+  const catalog = await db.query('SHOW COLLECTIONS')
+  const schema: unknown[][] = []
+  for (const [name, model] of catalog.rows) {
+    if (typeof name !== 'string') continue
+    if (model === 'table') {
+      const columns = await db.query('DESCRIBE "' + name.replaceAll('"', '""') + '"')
+      schema.push(...columns.rows.map(column => [name, ...column]))
+    } else schema.push([name, '', model])
+  }
+  return explorerCollections(schema)
 }
 
 const countryQuery = 'SELECT code, name FROM flight_countries'
@@ -147,25 +174,33 @@ export async function flightCatalog(report?: Progress) {
   return { airports, cityCountries }
 }
 
-export const latestFareSql = "SELECT quoted_at_ms, fare FROM flight_prices WHERE route = 'GIG-LHR' ORDER BY quoted_at_ms DESC LIMIT 1"
-let cachedFare: { db: Database; expires: number; quote: { route: string; quoted_at_ms: number; fare_cents: number } } | undefined
+export const latestFareSql = "SELECT timestamp, value FROM fare_ticks WHERE metric = 'GIG-LHR' ORDER BY timestamp DESC, rid DESC LIMIT 1"
 
-export async function latestFare(refresh: boolean) {
+let pendingFare: Promise<void> = Promise.resolve()
+
+export function latestFare(refresh: boolean) {
+  const result = pendingFare.then(() => readLatestFare(refresh))
+  pendingFare = result.then(() => {}, () => {})
+  return result
+}
+
+async function readLatestFare(refresh: boolean) {
   const db = await connect()
-  if (!refresh && cachedFare?.db === db && performance.now() < cachedFare.expires) {
-    return { status: 200, cache: 'HIT', body: cachedFare.quote }
-  }
+  const cache = db.cache('flight-fares')
+  if (refresh) await cache.invalidate('GIG-LHR')
+  const hit = await cache.get('GIG-LHR')
+  if (hit) return { status: 200, cache: 'HIT', body: JSON.parse(new TextDecoder().decode(hit)) }
   const began = performance.now()
-  const { rows } = await db.readQuery(latestFareSql, [], [{ table: 'flight_prices', field: 'route', value: 'GIG-LHR' }])
+  const { rows } = await db.query(latestFareSql)
   const queryMs = performance.now() - began
   if (!rows.length) {
-    cachedFare = undefined
     return { status: 404, cache: 'MISS', queryMs, body: { error: 'No quotes for GIG-LHR' } }
   }
   const [timestamp, fare] = rows[0]
-  if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp)) throw new Error('Expected UTC milliseconds.')
-  const quote = { route: 'GIG-LHR', quoted_at_ms: timestamp, fare_cents: euroCents(fare) }
-  cachedFare = { db, expires: performance.now() + 30_000, quote }
+  const nanos = timestampNs(timestamp)
+  if (typeof fare !== 'number' || !Number.isSafeInteger(fare)) throw new Error('Expected an integer fare in cents.')
+  const quote = { route: 'GIG-LHR', quoted_at_ns: nanos.toString(), quoted_at_ms: Number(nanos / 1_000_000n), fare_cents: fare }
+  await cache.put('GIG-LHR', JSON.stringify(quote), { ttl_ms: 30_000 })
   return { status: 200, cache: 'MISS', queryMs, body: quote }
 }
 
@@ -184,7 +219,7 @@ export async function files(): Promise<string[]> {
 }
 
 async function useFile(db: Database, name: string) {
-  try { await prepareFile(db, name); await database?.close() }
+  try { await prepareFile(db, name); await pendingFare; await database?.close() }
   catch (error) { await db.close(); throw error }
   database = db
   remember(name)
@@ -203,23 +238,28 @@ export async function restore(file: File) {
   if (!file.size || file.size > 256 * 1024 * 1024) throw new Error('Choose an .rdb backup of up to 256 MiB.')
   const name = 'reddb-docs-restored-' + crypto.randomUUID()
   const bytes = new Uint8Array(await file.arrayBuffer())
-  const worker = new RedDBWorker()
-  let db: Database
-  try { db = await restoreDatabase({ name, backup: bytes, worker }) }
-  catch (error) { worker.terminate(); throw error }
+  const db = await openFile(name, bytes)
   await useFile(db, name)
 }
 
 export async function deleteFile(name: string) {
   if (!docsName.test(name) || name !== selected) throw new Error('Select the database to delete.')
+  await pendingFare
   await database?.close()
   database = undefined
   // Hold the same exclusive file lock as the SDK across the removal.
   await navigator.locks.request('reddb-browser:' + name, { ifAvailable: true }, async lock => {
     if (!lock) throw new Error('This database is open in another tab.')
     const root = await navigator.storage.getDirectory()
-    const directory = await root.getDirectoryHandle('reddb-browser')
-    await directory.removeEntry(name + '.rdb')
+    // Remove the data file first so a failed unlink leaves its WAL recoverable.
+    for (const folder of ['reddb-browser', 'reddb-browser-journals']) {
+      try {
+        const directory = await root.getDirectoryHandle(folder)
+        await directory.removeEntry(name + '.rdb')
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error
+      }
+    }
   })
   remember('')
 }
@@ -227,18 +267,22 @@ export async function deleteFile(name: string) {
 export async function query(sql: string, report?: Progress) {
   // Scalar queries can run even when a browser denies persistent storage.
   // The Rust parser decides whether the statement needs a stored database.
-  const runtime = database ?? (scalar ??= await createRuntime({ worker: new RedDBWorker() }))
-  try { return await runtime.executeScalar(sql) }
-  catch (error) {
-    if (!(error instanceof BrowserError && error.code === 'QUERY_UNSUPPORTED')) throw error
-  }
   if (!database) {
+    const runtime = scalar ??= await createRuntime({ worker: databaseWorker() })
+    try { return await runtime.executeScalar(sql) }
+    catch (error) {
+      if (!(error instanceof BrowserError && error.code === 'QUERY_UNSUPPORTED')) throw error
+    }
     await scalar?.close()
     scalar = undefined
     database = await connect(report)
   }
   report?.('Running your query…')
-  return database.query(sql)
+  const result = await database.query(sql)
+  if (['create', 'drop', 'alter', 'insert', 'update', 'delete'].includes(result.statement)) {
+    return { columns: ['affectedRows'], rows: [[result.affected]] }
+  }
+  return result
 }
 
 window.addEventListener('pagehide', () => {

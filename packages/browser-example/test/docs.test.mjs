@@ -5,10 +5,11 @@ import { createServer } from 'node:http'
 import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
-import { chromium } from 'playwright'
+import { chromium, firefox } from 'playwright'
 import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
 import { populateFlights } from '../src/flight-directory.ts'
 import { families } from '../../docs-site/catalog.mjs'
+import { verifyOfflineFares } from './fare-offline.mjs'
 
 const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
 let browser, server, url = process.env.REDDB_DOCS_TEST_URL
@@ -29,7 +30,7 @@ before(async () => {
     await once(server, 'listening')
     url = 'http://127.0.0.1:' + server.address().port + '/reddb/'
   }
-  browser = await chromium.launch()
+  browser = await (process.env.REDDB_DOCS_TEST_BROWSER === 'firefox' ? firefox : chromium).launch()
 })
 after(async () => {
   await browser?.close()
@@ -43,11 +44,25 @@ async function finished(page) {
   const create = dialog.getByRole('button', { name: 'Create local database' })
   await ready.or(create).first().waitFor()
   if (await create.isVisible()) await create.click()
-  await ready.waitFor()
+  // The first open restores the 50 MiB sample into the browser's private filesystem.
+  await ready.waitFor({ timeout: 120000 })
   assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
   if (await dialog.locator('[data-graph-explorer], .json-document').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()
   await dialog.locator('[data-table-explorer]').waitFor()
 }
+
+test('a saved quote reopens after a full browser restart offline and expires from the native fare cache', { timeout: 300000 }, async () => {
+  await verifyOfflineFares(url, async run => {
+    if (!server) return run()
+    const { port } = server.address()
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    try { await run() }
+    finally {
+      server.listen(port, '127.0.0.1')
+      await once(server, 'listening')
+    }
+  })
+})
 const cells = page => page.locator('[data-table-explorer] tbody tr').evaluateAll(rows =>
   rows.flatMap(row => [...row.querySelectorAll('td')].slice(1).map(td => td.textContent.trim())))
 async function closeExplorer(page) {
@@ -55,7 +70,7 @@ async function closeExplorer(page) {
   await page.locator('dialog.explorer').waitFor({ state: 'hidden' })
 }
 
-test('every indexed result resolves to a published type or algorithm section', async () => {
+test('every indexed result resolves to a published documentation section', async () => {
   const page = await browser.newPage()
   try {
     await page.goto(url)
@@ -73,7 +88,7 @@ test('every indexed result resolves to a published type or algorithm section', a
         paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
       }
       for (const [path, anchors] of paths) {
-        if (!/^(types|algorithms)\//.test(path)) { failures.push(path); continue }
+        if (!/^(types|algorithms)\//.test(path) && path !== 'getting-started/postgresql/') { failures.push(path); continue }
         const response = await fetch(new URL(path, root))
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
         const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
@@ -81,7 +96,7 @@ test('every indexed result resolves to a published type or algorithm section', a
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['types/', 'types/flight-fares/', 'algorithms/']
+    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'getting-started/postgresql/']
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
@@ -125,7 +140,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await page.waitForURL(url + 'getting-started/postgresql/#pgx')
     await page.locator('#docs-search button').click()
     await input.fill('qqxxxyyzz')
-    await page.getByText('No results for qqxxxyyzz', { exact: true }).waitFor()
+    await page.getByLabel('search', { exact: true }).getByText('No results for qqxxxyyzz', { exact: true }).waitFor()
     await page.keyboard.press('Escape')
     await input.waitFor({ state: 'hidden' })
   } finally { await page.close() }
@@ -331,7 +346,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
 test('fare history fits prior quotes in Wasm and the local GET caches and refreshes the selected file', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   try {
-    await page.clock.install()
     await page.goto(url + 'types/flight-fares/')
     const chart = page.locator('[data-example=fareHistory] [data-run]')
     const drawer = page.getByRole('dialog', { name: 'Data explorer' })
@@ -354,7 +368,7 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     await closeExplorer(page)
     await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
-      await e.query("UPDATE flight_prices SET fare = 'EUR 900.00' WHERE quoted_at_ms = 1780790400000")
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 90000, 1780876800000000001)")
     }, url)
     const [hit] = await Promise.all([endpointResponse(), send.click()])
     assert.equal(await hit.headerValue('Server-Timing'), null)
@@ -370,7 +384,11 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
       return [response.status, response.headers.get('Allow')]
     })
     assert.deepEqual(check, [405, 'GET'])
-    await page.clock.fastForward(31_000)
+    const cdp = browser.browserType() === chromium ? await page.context().newCDPSession(page) : undefined
+    await cdp?.send('Page.setWebLifecycleState', { state: 'frozen' })
+    await new Promise(resolve => setTimeout(resolve, 30_100))
+    await cdp?.send('Page.setWebLifecycleState', { state: 'active' })
+    await cdp?.detach()
     await send.click()
     await drawer.getByText(/200 · Cache MISS/).waitFor()
     await drawer.getByRole('button', { name: 'View query in console' }).click()
@@ -382,17 +400,56 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     const switched = await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
       await e.restore(new File([await e.backup()], 'fare-copy.rdb'))
-      await e.query("UPDATE flight_prices SET fare = 'EUR 815.00' WHERE quoted_at_ms = 1780790400000")
+      const saved = (await e.query(e.latestFareSql)).rows
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 81500, 1780876800000000002)")
       const get = async cache => {
         const res = await fetch('./api/latest-fare', { cache })
         return [res.status, res.headers.get('X-Fare-Cache'), await res.json()]
       }
       const fresh = await get('no-store')
-      await e.query("DELETE FROM flight_prices WHERE route = 'GIG-LHR'")
-      return [fresh, await get('reload')]
+      await e.query("DROP TIMESERIES fare_ticks")
+      await e.query("CREATE TIMESERIES fare_ticks")
+      return [saved, fresh, await get('reload')]
     }, url)
-    assert.deepEqual(switched[0], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ms: 1780790400000, fare_cents: 81500 }])
-    assert.deepEqual(switched[1], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
+    assert.deepEqual(switched[0], [[{ $uint: '1780876800000000001' }, 90000]])
+    assert.deepEqual(switched[1], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ns: '1780876800000000002', quoted_at_ms: 1780876800000, fare_cents: 81500 }])
+    assert.deepEqual(switched[2], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
+  } finally { await page.close() }
+})
+
+test('restoring fare-only files preserves edits and deletions from both older schemas exactly once', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'types/flight-fares/')
+    for (const money of [false, true]) {
+      const image = await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+        await db.query('CREATE TABLE flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare_cents INTEGER)')
+        await db.query("INSERT INTO flight_fare_quotes VALUES (1780790400123, 'GIG-LHR', 1000), (1780790400124, 'GIG-LHR', 500)")
+        if (money) {
+          await db.query('CREATE TABLE flight_prices (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare MONEY)')
+          await db.query("INSERT INTO flight_prices VALUES (1780790400123, 'GIG-LHR', 'EUR 81.25')")
+        } else {
+          await db.query('UPDATE flight_fare_quotes SET fare_cents = 8125 WHERE quoted_at_ms = 1780790400123')
+          await db.query('DELETE FROM flight_fare_quotes WHERE quoted_at_ms = 1780790400124')
+        }
+      })
+      const expected = [['GIG-LHR', { $uint: '1780790400123000000' }, 8125, { currency: 'EUR' }]]
+      await page.evaluate(async ({ bytes, root }) => {
+        const engine = await import(new URL('browser/docs-engine.js', root))
+        await engine.restore(new File([Uint8Array.from(bytes)], 'edited.rdb'))
+      }, { bytes: Array.from(image), root: url })
+      for (let attempt = 0; attempt < 2; attempt++) {
+        assert.deepEqual(await page.evaluate(async root => {
+          const engine = await import(new URL('browser/docs-engine.js', root))
+          return (await engine.query('SELECT metric, timestamp, value, tags FROM fare_ticks')).rows
+        }, url), expected)
+        assert.deepEqual(await page.evaluate(async root => {
+          const engine = await import(new URL('browser/docs-engine.js', root))
+          return (await Promise.all([engine.latestFare(false), engine.latestFare(false)])).map(reply => reply.cache)
+        }, url), ['MISS', 'HIT'])
+        if (!attempt) await page.reload()
+      }
+    }
   } finally { await page.close() }
 })
 
@@ -404,20 +461,20 @@ test('clicking a quote or airport in the article reads its current native value 
     await page.getByRole('button', { name: 'Create local database' }).click()
     const quotes = page.locator('[data-native-values=fareHistory]')
     const price = quotes.getByRole('button', { name: /06-01.*1,080.00/ })
-    await price.waitFor()
+    await price.waitFor({ timeout: 120000 })
     await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
-      await e.query("UPDATE flight_prices SET fare = 'EUR 1080.25' WHERE quoted_at_ms = 1780272000000")
+      await e.query("INSERT INTO fare_ticks (metric, value, timestamp) VALUES ('GIG-LHR', 108025, 1780272000000000000)")
     }, url)
     await price.click()
-    const money = page.getByRole('region', { name: 'Native MONEY value' }).locator('code')
-    assert.deepEqual(JSON.parse(await money.innerText()), { asset_code: 'EUR', minor_units: 108025, scale: 2 })
+    const money = page.getByRole('region', { name: 'Native TIMESERIES value' }).locator('code')
+    assert.deepEqual(JSON.parse(await money.innerText()), { metric: 'GIG-LHR', timestamp: { $uint: '1780272000000000000' }, value: 108025, tags: null })
     await closeExplorer(page)
     const slider = quotes.getByRole('slider')
     await slider.focus()
     await slider.press('Home')
     await slider.press('Enter')
-    assert.equal(JSON.parse(await money.innerText()).minor_units, 108025)
+    assert.equal(JSON.parse(await money.innerText()).value, 108025)
     await closeExplorer(page)
     await page.getByRole('button', { name: 'Load airport map' }).click()
     const map = page.locator('[data-native-values=coordinates]')
@@ -451,7 +508,7 @@ test('collection picker opens graph, document, key–value, table, map and time 
       options.find(option => option.value === name)?.parentElement.label, name)
     for (const [name, view] of [
       ['flight_routes', 'Graph'], ['flight_airport_guides', 'Documents'], ['flight_countries', 'Key–value'],
-      ['stations', 'Table'], ['flight_airport_points', 'Map'], ['flight_prices', 'Time series'],
+      ['stations', 'Table'], ['flight_airport_points', 'Map'], ['fare_ticks', 'Time series'],
     ]) assert.equal(await group(name), view + ' view', name)
 
     await picker.selectOption('flight_routes')
@@ -469,7 +526,7 @@ test('collection picker opens graph, document, key–value, table, map and time 
 
     await picker.selectOption('flight_airport_points')
     await page.getByRole('region', { name: 'Airport map' }).locator('[data-mark-id]').first().waitFor()
-    await picker.selectOption('flight_prices')
+    await picker.selectOption('fare_ticks')
     await page.getByRole('region', { name: 'Fare history chart' }).getByRole('slider').waitFor()
 
     await page.evaluate(async root => {
@@ -736,7 +793,7 @@ test('reader controls, editable results, recovery and independent tabs', async (
   await page.getByRole('button', { name: 'Restore size' }).click()
   await page.getByRole('button', { name: 'Edit SQL', exact: true }).click()
   await page.getByRole('button', { name: 'Switch to SQL' }).click()
-  await page.getByLabel('SQL editor').fill('SELECT missing FROM stations')
+  await page.getByLabel('SQL editor').fill('SELECT id FROM missing_collection')
   await page.keyboard.press('Control+Enter')
   await explorer.getByRole('alert').waitFor()
   await closeExplorer(page)
@@ -751,7 +808,7 @@ test('reader controls, editable results, recovery and independent tabs', async (
   const list = page.getByRole('region', { name: 'Request list', exact: true })
   await page.getByRole('combobox', { name: /Status/ }).selectOption('Error')
   assert.equal(await list.getByRole('button').count(), 1)
-  assert.match(await list.innerText(), /missing FROM stations/)
+  assert.match(await list.innerText(), /FROM missing_collection/)
   await page.getByRole('tab', { name: 'Timing', exact: true }).click()
   await page.getByRole('table', { name: 'Measured phases' }).waitFor()
   await page.getByRole('tab', { name: 'Waterfall' }).click()
@@ -874,6 +931,13 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.getByText('Backup restored as a separate database.').waitFor()
   const restored = await database.inputValue()
   assert.notEqual(restored, original)
+  const journalNames = () => page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory()
+    const dir = await root.getDirectoryHandle('reddb-browser-journals')
+    const names = []
+    for await (const name of dir.keys()) names.push(name)
+    return names.sort()
+  })
   await page.reload()
   await page.getByRole('button', { name: 'Explore data' }).click()
   await page.getByLabel('Collection', { exact: true }).selectOption('stations')
@@ -886,13 +950,17 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.getByRole('button', { name: 'Delete database' }).click()
   const confirm = page.getByRole('alertdialog')
   assert.ok((await confirm.innerText()).includes(restored + '.rdb'))
+  const beforeDelete = await journalNames()
+  assert.ok(beforeDelete.includes(restored + '.rdb'))
   await confirm.getByRole('button', { name: 'Cancel' }).click()
   await confirm.waitFor({ state: 'hidden' })
   assert.equal(await database.inputValue(), restored)
+  assert.deepEqual(await journalNames(), beforeDelete)
   await page.getByRole('button', { name: 'Delete database' }).click()
   await confirm.getByRole('button', { name: 'Delete file' }).click()
   await page.getByText('Database deleted.').waitFor()
   assert.deepEqual(await database.locator('option').evaluateAll(items => items.map(item => item.value)), ['', original])
+  assert.deepEqual(await journalNames(), beforeDelete.filter(file => file !== restored + '.rdb'))
   await database.selectOption(original)
   await page.getByText('Database opened.').waitFor()
   await page.getByRole('tab', { name: 'Queries' }).click()
@@ -903,9 +971,55 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await confirm.getByRole('button', { name: 'Delete file' }).click()
   await page.getByText('Database deleted.').waitFor()
   await page.getByRole('button', { name: 'Explore data' }).click()
+  assert.deepEqual(await journalNames(), [])
   await page.getByRole('button', { name: 'Create local database' }).waitFor()
   await closeExplorer(page)
   await page.getByRole('tab', { name: 'Queries' }).click()
   await page.getByText('0 queries this session').waitFor()
   await page.close()
+})
+
+test('deleting an older selected file succeeds without a journal directory', async () => {
+  const page = await browser.newPage()
+  try {
+    const name = 'reddb-docs-samples-v1-1'
+    await page.addInitScript(name => sessionStorage.setItem('reddb-docs-selected-database', name), name)
+    await page.goto(url)
+    const remaining = await page.evaluate(async ({ rootUrl, name }) => {
+      const root = await navigator.storage.getDirectory()
+      const files = await root.getDirectoryHandle('reddb-browser', { create: true })
+      await files.getFileHandle(name + '.rdb', { create: true })
+      const engine = await import(new URL('browser/docs-engine.js', rootUrl))
+      await engine.deleteFile(name)
+      return engine.files()
+    }, { rootUrl: url, name })
+    assert.deepEqual(remaining, [])
+  } finally { await page.close() }
+})
+
+test('deleting a closed file removes its residual WAL and preserves a neighboring file and WAL', async () => {
+  const page = await browser.newPage()
+  try {
+    const name = 'reddb-docs-samples-v1-1', other = 'reddb-docs-samples-v1-2'
+    await page.addInitScript(name => sessionStorage.setItem('reddb-docs-selected-database', name), name)
+    await page.goto(url)
+    const remaining = await page.evaluate(async ({ rootUrl, name, other }) => {
+      const root = await navigator.storage.getDirectory()
+      const files = await root.getDirectoryHandle('reddb-browser', { create: true })
+      const logs = await root.getDirectoryHandle('reddb-browser-journals', { create: true })
+      for (const id of [name, other]) {
+        await files.getFileHandle(id + '.rdb', { create: true })
+        const wal = await logs.getFileHandle(id + '.rdb', { create: true })
+        const writer = await wal.createWritable()
+        await writer.write(id)
+        await writer.close()
+      }
+      const engine = await import(new URL('browser/docs-engine.js', rootUrl))
+      await engine.deleteFile(name)
+      const journals = []
+      for await (const [key, file] of logs.entries()) journals.push([key, await (await file.getFile()).text()])
+      return [await engine.files(), journals]
+    }, { rootUrl: url, name, other })
+    assert.deepEqual(remaining, [[other], [[other + '.rdb', other]]])
+  } finally { await page.close() }
 })

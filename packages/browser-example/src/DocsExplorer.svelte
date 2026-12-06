@@ -169,7 +169,8 @@
       {#if result.nativeType}
         <section class="visualization" aria-label={'Native ' + result.nativeType + ' value'}>
           <div class="view-toolbar"><h3>{result.nativeType}</h3></div>
-          {#if singleCell !== undefined}<pre class="json-document"><code>{json ?? String(singleCell)}</code></pre>
+          {#if result.nativeType === 'TIMESERIES' && result.rows.length}<pre class="json-document"><code>{JSON.stringify(Object.fromEntries(result.columns.map((key, i) => [key, result.rows[0][i]])), null, 2)}</code></pre>
+          {:else if singleCell !== undefined}<pre class="json-document"><code>{json ?? String(singleCell)}</code></pre>
           {:else}<p class="tool-message">This record is no longer in the local database.</p>{/if}
         </section>
       {:else if !flight || result.rows.length}

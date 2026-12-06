@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import { defineConfig } from 'vite'
 import { prepareFlightSample } from './scripts/prepare-flight-sample.ts'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
@@ -13,12 +14,13 @@ export default defineConfig({
     assetsInlineLimit: 0,
     rolldownOptions: {
       input: {
+        'fare-db-worker': createRequire(import.meta.url).resolve('@reddb-io/browser/worker'),
         playground: fileURLToPath(new URL('./index.html', import.meta.url)),
         'docs-ui': fileURLToPath(new URL('./src/docs-ui.ts', import.meta.url)),
         'docs-engine': fileURLToPath(new URL('./src/docs-engine.ts', import.meta.url)),
       },
       preserveEntrySignatures: 'strict',
-      output: { entryFileNames: chunk => ['docs-engine', 'docs-ui'].includes(chunk.name) ? '[name].js' : 'assets/[name]-[hash].js' },
+      output: { entryFileNames: chunk => ['docs-engine', 'docs-ui', 'fare-db-worker'].includes(chunk.name) ? '[name].js' : 'assets/[name]-[hash].js' },
     },
   },
 })

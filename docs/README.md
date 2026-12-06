@@ -12,24 +12,11 @@ To regenerate the checked-in directory from its pinned sources, run `python pack
 
 ### Flight fare lab
 
-The [flight fare lab](pages/flight-fares.html) stores its seven fictional GIG–LHR quotes as `MONEY` in `flight_prices`. Existing samples copy their saved quotes from `flight_fare_quotes` once. The local GET still returns euro cents and caches successful responses for 30 seconds per open database. The server examples use native time-series collections, REST publications and Blob Cache.
+The [flight fare lab](pages/flight-fares.html) stores GIG–LHR quotes in the native `fare_ticks` time series. It migrates the saved rows from `flight_prices` or the older `flight_fare_quotes` once, preserving euro cents and converting UTC milliseconds to nanoseconds. The local GET reads the selected file and keeps successful responses in its native Blob Cache for 30 seconds.
 
 The airport map reads `GEOPOINT` values from `flight_airport_points`. Its eight example markers can be changed by editing the query. Selecting a marker or a price reads that record again from the current database. The offline land layer uses the polygons from [Natural Earth 1:110m land, v5.1.2](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_110m_land.geojson), rounded to two decimal places for display.
 
-The browser fits a trailing three-quote baseline with RedDB’s Rust `AvgAggregator`. The small, checked-in [Wasm module](../packages/browser-example/src/fare-stats.wasm) exports only `mean_of_three`. To rebuild it after changing the [Rust adapter](../crates/reddb-engine/examples/docs_fare_stats.rs) or the aggregate, run these commands from the repository root with Clang, Rust 1.95 and the Binaryen 123 command-line tools.
-
-```sh
-rustup target add --toolchain 1.95.0 wasm32-unknown-unknown
-CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-  RUSTFLAGS="--remap-path-prefix=$HOME=/build" \
-  cargo +1.95.0 build --locked --release --target wasm32-unknown-unknown \
-    --no-default-features -p reddb-io-engine --example docs_fare_stats
-out="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples"
-echo '[{"name":"avg","export":"mean_of_three","root":true}]' > "$out/fare-exports.json"
-wasm-metadce "$out/docs_fare_stats.wasm" --all-features --graph-file "$out/fare-exports.json" -o "$out/fare-slim.wasm"
-wasm-opt "$out/fare-slim.wasm" -Oz --strip-debug --strip-producers -S -o "$out/fare.wat"
-wasm-as "$out/fare.wat" -o packages/browser-example/src/fare-stats.wasm
-```
+The fare chart queries its local native time series and computes the three-quote moving average using the RedDB SQL window aggregate.
 
 ## Preview
 

@@ -11,7 +11,7 @@
       const slider = event.target instanceof Element && event.target.closest('[role="slider"]')
       if (!slider) return
       const point = result?.series?.[0].data[Number(slider.getAttribute('aria-valuenow'))]
-      if (point) { event.preventDefault(); inspect('MONEY', point.x) }
+      if (point?.timestamp) { event.preventDefault(); inspect('TIMESERIES', point.timestamp) }
     }
     node.addEventListener('click', activate)
     node.addEventListener('keydown', activate)
@@ -25,8 +25,8 @@
         format={n => euros.format(n)} formatX={n => new Date(n).toISOString().slice(5, 10)} />
     {/await}
     <div class="tools-row native-quotes" aria-label="Daily quotes">
-      {#each result.series[0].data as quote (quote.x)}
-        <Button variant="secondary" size="sm" onclick={() => inspect('MONEY', quote.x)}>{new Date(quote.x).toISOString().slice(5, 10)} · {euros.format(quote.y)}</Button>
+      {#each result.series[0].data as quote}
+        <Button variant="secondary" size="sm" onclick={() => quote.timestamp && inspect('TIMESERIES', quote.timestamp)}>{new Date(quote.x).toISOString().slice(5, 10)} · {euros.format(quote.y)}</Button>
       {/each}
     </div>
   </section>

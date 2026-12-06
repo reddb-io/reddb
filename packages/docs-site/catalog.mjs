@@ -1,3 +1,5 @@
+import { fareHistorySql } from '../browser-example/src/fare-series.ts'
+
 export const sections = [
   { path: '', label: 'Overview', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
   { path: 'getting-started', label: 'Guide', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
@@ -27,7 +29,7 @@ export const examples = {
     ['São Paulo → Rio', 'São Paulo · BR-SP', 'Rio De Janeiro · BR-RJ'],
     ['Rio → London', 'Rio De Janeiro · BR-RJ', 'London · GB-ENG'],
   ]],
-  fareHistory: ['Plot the Rio–London quotes', "SELECT quoted_at_ms, fare FROM flight_prices\nWHERE route = 'GIG-LHR' ORDER BY quoted_at_ms"],
+  fareHistory: ['Plot the Rio–London quotes', fareHistorySql],
   tripAirports: ['Look up the four airports', `SELECT code, city, name FROM flight_airports\nWHERE code IN ${tripAirports} ORDER BY code`],
   tripGuides: ['Compare the four arrival guides', `SELECT airport_code, guide.arrival.meeting_point AS meeting_point,\n       guide.arrival.languages AS languages\nFROM flight_airport_guides WHERE airport_code IN ${tripAirports}\nORDER BY airport_code`],
   rioGuide: ['Open the Galeão arrival guide', "SELECT guide FROM flight_airport_guides\nWHERE airport_code = 'GIG'"],

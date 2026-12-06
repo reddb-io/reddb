@@ -9,7 +9,7 @@
   import DocsDatabase from './DocsDatabase.svelte'
   import DocsExplorer from './DocsExplorer.svelte'
   import { analyzeGraph, type Rows, type Result, type NativeType } from './docs-graph'
-  import { fetchFare, priceHistory, serveFareRequests } from './docs-fares'
+  import { fetchFare, prepareFareWorker, priceHistory, serveFareRequests } from './docs-fares'
   import * as engine from './docs-engine'
   import type { ExplorerCollection } from './docs-collections'
   import { isFlightMode, planFlight } from './docs-flights'
@@ -121,7 +121,7 @@
         result = planFlight(data, airports, start, end, algorithm)
         finishPhase()
       } else if (algorithm === 'fareHistory') {
-        phase = 'RedDB AVG · three preceding quotes'
+        phase = 'Format the quoted fares and SQL averages'
         result = await priceHistory(data)
         finishPhase()
       } else if (algorithm === 'coordinates') {
@@ -138,7 +138,7 @@
         })
         if (new Set(points.map(p => p.id)).size !== points.length) throw new Error('Select one point per airport code.')
         result = { ...data, points }
-      } else if (algorithm === 'MONEY' || algorithm === 'GEOPOINT') {
+      } else if (algorithm === 'TIMESERIES' || algorithm === 'GEOPOINT') {
         result = { ...data, nativeType: algorithm }
       } else if (algorithm === 'graph' || algorithm === 'documents' || algorithm === 'kv') {
         result = { ...data, collectionView: algorithm }
@@ -212,10 +212,10 @@
   }
   export function inspectNative(type: NativeType, key: string | number) {
     if (busy) return
-    if (type === 'MONEY') {
-      if (typeof key !== 'number' || !Number.isSafeInteger(key)) return
-      sql = 'SELECT fare FROM flight_prices WHERE quoted_at_ms = ' + key
-      title = 'Fare · ' + new Date(key).toISOString().slice(0, 10)
+    if (type === 'TIMESERIES') {
+      if (typeof key !== 'string' || !/^\d{1,20}$/.test(key)) return
+      sql = "SELECT metric, timestamp, value, tags FROM fare_ticks WHERE metric = 'GIG-LHR' AND timestamp = " + key + ' ORDER BY rid DESC LIMIT 1'
+      title = 'Fare · ' + new Date(Number(BigInt(key) / 1_000_000n)).toISOString().slice(0, 10)
     } else {
       if (typeof key !== 'string') return
       sql = "SELECT position FROM flight_airport_points WHERE code = '" + key.replaceAll("'", "''") + "'"
@@ -255,7 +255,11 @@
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
     const open = () => { drawerOpen = true; if (!collections && !busy && !setup) void browse() }
     const fareLab = Boolean(document.querySelector('[data-fare-request]'))
-    if (fareLab) navigator.serviceWorker?.addEventListener('message', serveFareRequests)
+    if (fareLab) {
+      navigator.serviceWorker?.addEventListener('message', serveFareRequests)
+      // Install the offline page even when the first visit only opens the chart.
+      void prepareFareWorker().catch(() => {})
+    }
     const examples = (event: MouseEvent) => {
       const api = (event.target as Element).closest<HTMLButtonElement>('[data-fare-request]')
       if (api) { void requestFare(api.dataset.fareRequest === 'refresh'); return }

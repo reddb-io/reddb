@@ -1,21 +1,19 @@
 import { latestFare } from './docs-engine'
-import { euroCents } from './flight-money'
+import { timestampNs } from './fare-series'
 import type { Rows, Result } from './docs-graph'
 
 export async function priceHistory(data: Rows): Promise<Result> {
-  const timeCol = data.columns.indexOf('quoted_at_ms'), priceCol = data.columns.indexOf('fare')
-  if (timeCol < 0 || priceCol < 0) throw new Error('Select quoted_at_ms and fare to fit the moving average.')
+  const timeCol = data.columns.indexOf('timestamp'), priceCol = data.columns.indexOf('value'), avgCol = data.columns.indexOf('trailing_cents')
+  if ([timeCol, priceCol, avgCol].includes(-1)) throw new Error('Select timestamp, value and trailing_cents to plot the moving average.')
   const samples = data.rows.map(row => {
-    const time = row[timeCol]
-    if (typeof time !== 'number' || !Number.isFinite(new Date(time).getTime())) throw new Error('Expected UTC milliseconds.')
-    return { x: time, y: euroCents(row[priceCol]) / 100 }
-  }).sort((a, b) => a.x - b.x)
-  const { instance } = await WebAssembly.instantiateStreaming(fetch(new URL('./fare-stats.wasm', import.meta.url)))
-  const average = instance.exports.mean_of_three as (a: number, b: number, c: number) => number
+    const ns = timestampNs(row[timeCol]), cents = row[priceCol], trailing = row[avgCol]
+    if (typeof cents !== 'number' || !Number.isSafeInteger(cents) || typeof trailing !== 'number' || !Number.isFinite(trailing)) throw new Error('Invalid euro-cent series.')
+    return { x: Number(ns / 1_000_000n), timestamp: ns.toString(), y: cents / 100, trailing: trailing / 100 }
+  })
   const forecasts: { x: number; y: number }[] = []
   const euros = (n: number) => Number(n.toFixed(2))
   const rows = samples.map(({ x, y }, i) => {
-    const forecast = i >= 3 ? average(samples[i - 3].y, samples[i - 2].y, samples[i - 1].y) : null
+    const forecast = i >= 3 ? samples[i - 1].trailing : null
     if (forecast !== null) forecasts.push({ x, y: forecast })
     return [new Date(x).toISOString().slice(0, 10), y, i ? euros(y - samples[i - 1].y) : null,
       forecast === null ? null : euros(forecast), forecast === null ? null : euros(y - forecast)]
@@ -33,18 +31,35 @@ export function serveFareRequests(event: MessageEvent) {
     .finally(() => port.close())
 }
 
-export async function fetchFare(refresh: boolean) {
+export async function prepareFareWorker() {
   if (!navigator.serviceWorker) throw new Error('This browser requires service workers on HTTPS or localhost for the fare API.')
   const worker = new URL('./fare-api-worker.js', document.baseURI).href
-  await navigator.serviceWorker.register(worker, { scope: './' })
+  if (navigator.serviceWorker.controller?.scriptURL === worker) return
+  const registration = await navigator.serviceWorker.register(worker, { scope: './' })
   if (navigator.serviceWorker.controller?.scriptURL !== worker) {
     await new Promise<void>((resolve, reject) => {
-      const clean = () => { clearTimeout(timer); navigator.serviceWorker.removeEventListener('controllerchange', check) }
-      const check = () => { if (navigator.serviceWorker.controller?.scriptURL === worker) { clean(); resolve() } }
-      const timer = setTimeout(() => { clean(); reject(new Error('The local API could not take control of this page.')) }, 15000)
+      const installing = registration.installing
+      const clean = () => {
+        clearTimeout(timer)
+        navigator.serviceWorker.removeEventListener('controllerchange', check)
+        installing?.removeEventListener('statechange', check)
+      }
+      const check = () => {
+        if (navigator.serviceWorker.controller?.scriptURL === worker) { clean(); resolve() }
+        else if (installing?.state === 'redundant') { clean(); reject(new Error('Could not download the offline fare lab.')) }
+      }
+      const timer = setTimeout(() => { clean(); reject(new Error('The local API could not take control of this page.')) }, 120000)
+      installing?.addEventListener('statechange', check)
       navigator.serviceWorker.addEventListener('controllerchange', check)
       check()
     })
   }
-  return fetch(new URL('./api/latest-fare', document.baseURI), { cache: refresh ? 'reload' : 'no-store' })
+}
+
+export async function fetchFare(refresh: boolean) {
+  await prepareFareWorker()
+  // Firefox bypasses the service worker for no-store/reload requests while offline.
+  return fetch(new URL('./api/latest-fare', document.baseURI), {
+    headers: refresh ? { 'X-Fare-Refresh': '1' } : undefined,
+  })
 }
