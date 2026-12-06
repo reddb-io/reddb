@@ -285,10 +285,7 @@ fn join_aggregate_argument(
                     filter,
                 })
             }
-            (_, [argument])
-                if matches!(name, "SUM" | "AVG" | "SUM_DISTINCT")
-                    || (name == "COUNT" && filter.is_some()) =>
-            {
+            ("COUNT" | "SUM" | "AVG" | "SUM_DISTINCT", [argument]) => {
                 let expression = expression
                     .cloned()
                     .or_else(|| projection_to_expr(argument).map(|(expr, _)| expr));
@@ -303,7 +300,7 @@ fn join_aggregate_argument(
         }
     }
     Err(RedDBError::Query(
-        "join aggregates support grouping columns, COUNT(*) and SUM, SUM(DISTINCT) or AVG of a numeric expression"
+        "join aggregates support grouping columns, COUNT(*) or COUNT(expression), and SUM, SUM(DISTINCT) or AVG of a numeric expression"
             .into(),
     ))
 }
