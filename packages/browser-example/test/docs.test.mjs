@@ -18,7 +18,7 @@ before(async () => {
     const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css', '.svg': 'image/svg+xml' }
     server = createServer(async (req, res) => {
       const path = new URL(req.url, 'http://localhost').pathname
-      if (!path.startsWith('/reddb/')) return res.writeHead(404).end()
+      if (!path.startsWith('/reddb/') || path.split('/').some(part => part.startsWith('.'))) return res.writeHead(404).end()
       const target = resolve(root, path.slice(7) + (path.endsWith('/') ? 'index.html' : ''))
       if (!target.startsWith(resolve(root) + sep)) return res.writeHead(404).end()
       try {
