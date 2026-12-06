@@ -82,6 +82,7 @@ struct PgPortal {
     row_description_sent: bool,
     result: Option<crate::runtime::OwnedQueryResult>,
     row_offset: usize,
+    completed_rows: Option<RowPortalCommand>,
 }
 
 impl Default for PgWireConfig {
@@ -807,11 +808,18 @@ where
             }
             FrontendMessage::Sync => {
                 discard_until_sync = false;
-                write_frame(
-                    &mut stream,
-                    &BackendMessage::ReadyForQuery(transaction_status()),
-                )
-                .await?;
+                let status = transaction_status();
+                if status == TransactionStatus::Idle {
+                    for portal in std::mem::take(&mut portals).into_values() {
+                        release_prepared_if_unreferenced(
+                            &prepared_registry,
+                            portal.prepared_id,
+                            &prepared,
+                            &portals,
+                        );
+                    }
+                }
+                write_frame(&mut stream, &BackendMessage::ReadyForQuery(status)).await?;
             }
             FrontendMessage::PasswordMessage(_) => {
                 // Should only arrive during auth. Ignore post-auth.
@@ -1019,6 +1027,7 @@ where
             row_description_sent: false,
             result: None,
             row_offset: 0,
+            completed_rows: None,
         },
     );
     if let Some(replaced) = replaced {
@@ -1085,6 +1094,11 @@ where
                 .await?;
                 return Ok(false);
             };
+            if let (None, Some(result)) = (&portal.result_columns, &portal.result) {
+                emit_row_description_for_result(stream, (runtime, auth_context), result).await?;
+                portal.row_description_sent = true;
+                return Ok(true);
+            }
             if let Some(metadata) = portal.metadata {
                 let result = match read_metadata(runtime, auth_context, metadata, portal) {
                     Ok(result) => result,
@@ -1193,6 +1207,16 @@ where
         .await?;
         return Ok(false);
     };
+    if (portal.completed_rows.is_some() || portal.result.is_some())
+        && transaction_status() == TransactionStatus::Failed
+    {
+        send_error(stream, "25P02", FAILED_TRANSACTION).await?;
+        return Ok(false);
+    }
+    if let Some(command) = portal.completed_rows {
+        write_frame(stream, &BackendMessage::CommandComplete(command.tag(0))).await?;
+        return Ok(true);
+    }
     if let Some(metadata) = portal.metadata {
         if portal.result.is_none() {
             match read_metadata(runtime, auth_context, metadata, portal) {
@@ -1252,7 +1276,8 @@ where
     )
     .await
     {
-        Ok(PortalExecution::Complete) => {
+        Ok(PortalExecution::Complete { rows }) => {
+            portal.completed_rows = rows;
             portal.result = None;
             portal.row_offset = 0;
             portal.row_description_sent = false;
@@ -2175,8 +2200,23 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RowPortalCommand {
+    Select,
+    Insert,
+}
+
+impl RowPortalCommand {
+    fn tag(self, rows: usize) -> String {
+        match self {
+            Self::Select => format!("SELECT {rows}"),
+            Self::Insert => format!("INSERT 0 {rows}"),
+        }
+    }
+}
+
 enum PortalExecution {
-    Complete,
+    Complete { rows: Option<RowPortalCommand> },
     Suspended { next_row_offset: usize },
 }
 
@@ -2196,12 +2236,12 @@ where
         emit_success_result_without_row_description(stream, result)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete { rows: None })
     } else if result.statement == "ask" {
         emit_success_result(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete { rows: None })
     } else if result_returns_rows(result) {
         emit_row_returning_portal_execution(
             stream,
@@ -2217,12 +2257,12 @@ where
         emit_success_result_without_row_description(stream, result)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete { rows: None })
     } else {
         emit_success_result(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete { rows: None })
     }
 }
 
@@ -2275,19 +2315,28 @@ where
     }
 
     let next_row_offset = row_offset + rows_to_emit;
-    if next_row_offset < total_rows {
+    // Reaching the requested count suspends the portal. A subsequent Execute
+    // observes exhaustion even if the last row was exactly at that boundary.
+    if max_rows > 0 && rows_to_emit == max_rows as usize {
         write_frame(stream, &BackendMessage::PortalSuspended)
             .await
             .map_err(|err| err.to_string())?;
         Ok(PortalExecution::Suspended { next_row_offset })
     } else {
+        let command = if result.statement_type == "insert" {
+            RowPortalCommand::Insert
+        } else {
+            RowPortalCommand::Select
+        };
         write_frame(
             stream,
-            &BackendMessage::CommandComplete(result_command_tag(result)),
+            &BackendMessage::CommandComplete(command.tag(rows_to_emit)),
         )
         .await
         .map_err(|err| err.to_string())?;
-        Ok(PortalExecution::Complete)
+        Ok(PortalExecution::Complete {
+            rows: Some(command),
+        })
     }
 }
 
@@ -3150,6 +3199,76 @@ mod tests {
         );
         write_frontend_frame(&mut client, b'X', vec![]).await;
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn extended_portal_resumes_at_exact_limit_without_replaying_rows() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let (server_io, mut client) = tokio::io::duplex(8192);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        for explicit in [false, true] {
+            if explicit {
+                write_frontend_frame(&mut client, b'Q', cstring_body("BEGIN")).await;
+                assert_eq!(
+                    read_until_ready(&mut client)
+                        .await
+                        .last()
+                        .map(|f| f.1.as_slice()),
+                    Some(b"T".as_slice())
+                );
+            }
+            write_frontend_frame(&mut client, b'P', parse_body("", "SELECT $1", &[23])).await;
+            write_frontend_frame(
+                &mut client,
+                b'B',
+                bind_body("", "", &[], &[Some(b"42")], &[]),
+            )
+            .await;
+            write_frontend_frame(&mut client, b'E', execute_body("", 1)).await;
+            assert_eq!(read_backend_frame(&mut client).await, (b'1', vec![]));
+            assert_eq!(read_backend_frame(&mut client).await, (b'2', vec![]));
+            let (tag, body) = read_backend_frame(&mut client).await;
+            assert_eq!(tag, b'D');
+            assert_eq!(decode_data_row(&body), vec![Some(b"42".to_vec())]);
+            assert_eq!(read_backend_frame(&mut client).await, (b's', vec![]));
+
+            if explicit {
+                write_frontend_frame(&mut client, b'S', vec![]).await;
+                assert_eq!(read_backend_frame(&mut client).await, (b'Z', b"T".to_vec()));
+            }
+            for _ in 0..2 {
+                write_frontend_frame(&mut client, b'E', execute_body("", 1)).await;
+                assert_eq!(
+                    read_backend_frame(&mut client).await,
+                    (b'C', b"SELECT 0\0".to_vec())
+                );
+            }
+            if explicit {
+                write_frontend_frame(&mut client, b'Q', cstring_body("ROLLBACK")).await;
+                read_until_ready(&mut client).await;
+            }
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            assert_eq!(read_backend_frame(&mut client).await, (b'Z', b"I".to_vec()));
+            write_frontend_frame(&mut client, b'E', execute_body("", 1)).await;
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            let frames = read_until_ready(&mut client).await;
+            assert_eq!(
+                frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+                b"EZ"
+            );
+            assert_eq!(error_response_field(&frames[0].1, b'C'), Some("34000"));
+        }
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.expect("server task").expect("connection");
     }
 
     #[tokio::test]
