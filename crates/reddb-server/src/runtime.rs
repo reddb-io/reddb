@@ -1201,6 +1201,7 @@ struct RuntimeInner {
     /// `(collection, key)` and each entry has its own mutex, so unrelated keys
     /// in the same collection do not serialize behind one global lock.
     rmw_locks: RmwLockTable,
+    row_reservations: row_reservation::RowReservations,
     planner_dirty_tables: parking_lot::RwLock<HashSet<String>>,
     ec_registry: Arc<crate::ec::config::EcRegistry>,
     config_registry: Arc<crate::auth::registry::ConfigRegistry>,
@@ -1737,6 +1738,7 @@ pub(crate) mod impl_core;
 mod impl_core_outer_scope;
 mod impl_core_result_cache_scopes;
 mod impl_ddl;
+mod row_reservation;
 pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;
 mod impl_dml_batch;

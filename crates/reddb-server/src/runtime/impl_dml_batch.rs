@@ -44,6 +44,13 @@ impl RedDBRuntime {
             return Ok(DeleteBatchResult::default());
         };
 
+        let mut logical_ids = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(entity) = store.try_get(collection, *id, usize::MAX)? {
+                logical_ids.push(entity.logical_id());
+            }
+        }
+        let _row_reservations = self.reserve_table_rows(collection, logical_ids, false)?;
         let row_locks =
             super::delete_publication::lock_delete_rows(self, collection, &manager, ids)?;
         // Lock order remains topology, row RMW, then store publication.

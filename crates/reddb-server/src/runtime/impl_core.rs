@@ -1732,6 +1732,7 @@ impl RedDBRuntime {
                                 );
                                 let revived =
                                     self.revive_tombstones_since(conn_id, rollback.savepoint_xid);
+                                self.inner.row_reservations.release(conn_id, rollback.savepoint_xid);
                                 reverted_updates.map(|updates| (updates, revived))
                             })?
                         {

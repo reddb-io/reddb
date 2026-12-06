@@ -2937,6 +2937,11 @@ impl RedDBRuntime {
             lock_entries.push((lock_key, logical_id, rmw_lock));
         }
 
+        let _row_reservations = self.reserve_table_rows(
+            &query.table,
+            lock_entries.iter().map(|entry| entry.1).collect(),
+            false,
+        )?;
         lock_entries.sort_by(|left, right| left.0.cmp(&right.0));
         lock_entries.dedup_by(|left, right| left.0 == right.0);
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();

@@ -420,6 +420,7 @@ impl RedDBRuntime {
                 ask_daily_spend: parking_lot::RwLock::new(HashMap::new()),
                 queue_message_locks: parking_lot::RwLock::new(HashMap::new()),
                 rmw_locks: RmwLockTable::new(),
+                row_reservations: Default::default(),
                 planner_dirty_tables: parking_lot::RwLock::new(HashSet::new()),
                 ec_registry: Arc::new(crate::ec::config::EcRegistry::new()),
                 config_registry: Arc::new(crate::auth::registry::ConfigRegistry::new()),

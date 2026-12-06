@@ -870,8 +870,12 @@ where
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
     let sql = rewrite_pg_parameter_casts(query);
     let metadata = MetadataQuery::parse(query);
-    let plan =
-        (!sql.is_empty() && metadata.is_none()).then(|| prepared_registry.prepare(runtime, &sql));
+    let plan = (!sql.is_empty() && metadata.is_none()).then(|| {
+        prepared_registry.prepare(
+            runtime,
+            locking_select(&sql).map_or(sql.as_str(), |(base, _)| base),
+        )
+    });
     let prepared_query = match plan.transpose() {
         Ok(prepared_query) => prepared_query,
         Err(err) => {
@@ -1303,6 +1307,35 @@ fn bind_pg_params(
         .collect()
 }
 
+fn locking_select(sql: &str) -> Option<(&str, bool)> {
+    use reddb_rql::lexer::{Lexer, Token};
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    if !sql.get(..6)?.eq_ignore_ascii_case("select")
+        || !(sql
+            .get(sql.len().saturating_sub(6)..)?
+            .eq_ignore_ascii_case("update")
+            || sql
+                .get(sql.len().saturating_sub(6)..)?
+                .eq_ignore_ascii_case("nowait"))
+    {
+        return None;
+    }
+    let tokens = Lexer::new(sql).tokenize().ok()?;
+    let (_, tokens) = tokens.split_last()?;
+    let nowait =
+        matches!(&tokens.last()?.token, Token::Ident(word) if word.eq_ignore_ascii_case("NOWAIT"));
+    let tokens = if nowait {
+        &tokens[..tokens.len() - 1]
+    } else {
+        tokens
+    };
+    let [.., prefix, strength] = tokens else {
+        return None;
+    };
+    (prefix.token == Token::For && strength.token == Token::Update)
+        .then(|| (&sql[..prefix.start.offset as usize], nowait))
+}
+
 fn execute_pg_query_result(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
@@ -1318,6 +1351,17 @@ fn execute_pg_query_result(
     let bound = executor
         .bind(QueryRequest::prepared(prepared_id, params.to_vec()))
         .map_err(|err| err.to_string())?;
+    if let Some((_, nowait)) = locking_select(sql) {
+        let expr = bound.prepared_expr().ok_or("missing locking query plan")?;
+        return run_runtime_blocking(|| {
+            execute_with_pg_auth_context(auth_context, || {
+                runtime
+                    .select_for_update(expr, nowait)
+                    .and_then(|result| runtime.own_query_result(result))
+            })
+        })
+        .map_err(|error| error.to_string());
+    }
     if pg_scalar_select_param_index(sql).is_some() {
         let values = params.iter().cloned().map(Value::from).collect::<Vec<_>>();
         if let Some(result) = try_execute_pg_scalar_select(sql, &values) {
@@ -1909,6 +1953,25 @@ where
         return Ok(());
     }
 
+    if let Some((base, nowait)) = locking_select(sql) {
+        let result = run_runtime_blocking(|| {
+            execute_with_pg_auth_context(auth_context, || {
+                reddb_rql::modes::parse_multi(base)
+                    .map_err(|err| err.to_string())
+                    .and_then(|expr| {
+                        runtime
+                            .select_for_update(&expr, nowait)
+                            .and_then(|res| runtime.own_query_result(res))
+                            .map_err(|err| err.to_string())
+                    })
+            })
+        });
+        match result {
+            Ok(result) => emit_success_result(stream, &result).await?,
+            Err(err) => send_error(stream, classify_sqlstate(&err), &err).await?,
+        }
+        return Ok(());
+    }
     let catalog = execute_with_pg_auth_context(auth_context, || match MetadataQuery::parse(sql) {
         Some(query) if query.arity() == 0 => query.read(runtime, &[]).map(Some),
         _ => translate_pg_catalog_query(runtime, sql),
@@ -2444,6 +2507,16 @@ where
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
 fn classify_sqlstate(msg: &str) -> &'static str {
+    if msg.ends_with("could not obtain row lock") {
+        return "55P03";
+    }
+    if msg.ends_with("concurrent row change during locking lookup") {
+        return "40001";
+    }
+    if msg.ends_with("FOR UPDATE requires a primary-key equality lookup on one table") {
+        return "0A000";
+    }
+
     let lower = msg.to_ascii_lowercase();
     if msg.contains(FAILED_TRANSACTION) {
         return "25P02";
