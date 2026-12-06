@@ -1324,7 +1324,8 @@ impl UnifiedStore {
         drop(retained);
         #[cfg(debug_assertions)]
         if tree.root_page_id() != root_before
-            && std::env::var_os("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE").is_some()
+            && std::env::var("REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE")
+                .is_ok_and(|target| target == collection)
         {
             self.pager
                 .as_ref()
