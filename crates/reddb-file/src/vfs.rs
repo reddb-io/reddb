@@ -173,7 +173,10 @@ pub struct StdVfs;
 
 /// A real `std::fs::File` implementing [`VfsFile`].
 #[derive(Debug)]
-pub struct StdFile(std::fs::File);
+pub struct StdFile(
+    #[cfg(not(target_os = "wasi"))] std::fs::File,
+    #[cfg(target_os = "wasi")] std::sync::Arc<std::fs::File>,
+);
 
 #[cfg(windows)]
 pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16])> {
@@ -207,6 +210,11 @@ pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16]
 
 impl VfsFile for StdFile {
     fn try_clone(&self) -> io::Result<Self> {
+        // WASI preview 1 cannot duplicate a descriptor. Sharing it retains
+        // the file identity, cursor and lock until its last owner closes.
+        #[cfg(target_os = "wasi")]
+        return Ok(Self(std::sync::Arc::clone(&self.0)));
+        #[cfg(not(target_os = "wasi"))]
         self.0.try_clone().map(Self)
     }
 
@@ -325,14 +333,16 @@ impl Vfs for StdVfs {
     type File = StdFile;
 
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<StdFile> {
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(mode.read)
             .write(mode.write)
             .create(mode.create)
             .create_new(mode.create_new)
             .truncate(mode.truncate)
-            .open(path)
-            .map(StdFile)
+            .open(path)?;
+        #[cfg(target_os = "wasi")]
+        let file = std::sync::Arc::new(file);
+        Ok(StdFile(file))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
