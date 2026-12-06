@@ -988,6 +988,7 @@ fn create_index(
             .execute_create_index(
                 &sql,
                 &reddb_rql::ast::CreateIndexQuery {
+                    concurrently: false,
                     name: name.to_string(),
                     table: collection.to_string(),
                     columns: vec!["record_key".to_string()],
@@ -1582,4 +1583,103 @@ fn assert_savepoint_journal_available(block_publication: bool) {
     runtime
         .execute_query("COMMIT")
         .expect("transaction still usable after savepoint undo");
+}
+
+#[test]
+fn concurrent_btree_backfill_admits_sql_writes_and_survives_reopen() {
+    use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    use crate::RedDBOptions;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let options = RedDBOptions::persistent(directory.path().join("online.rdb"));
+    let sql = "CREATE INDEX CONCURRENTLY IF NOT EXISTS by_score ON scores (score)";
+    let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+    set_current_connection_id(94001);
+    for statement in [
+        "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)",
+        "INSERT INTO scores (id, score) VALUES (1, 10), (2, 20), (3, 30)",
+    ] {
+        runtime.execute_query(statement).expect(statement);
+    }
+    let (started, paused) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let release = Mutex::new(release);
+    *runtime.index_store_ref().before_build.lock() = Some(Arc::new(move || {
+        started.send(()).expect("notify writer");
+        release
+            .lock()
+            .expect("release receiver")
+            .recv_timeout(TIMEOUT)
+            .expect("writer committed before publication");
+    }));
+    std::thread::scope(|scope| {
+        let build = scope.spawn(|| {
+            set_current_connection_id(94002);
+            let result = runtime.execute_query(sql);
+            clear_current_connection_id();
+            result
+        });
+        paused
+            .recv_timeout(TIMEOUT)
+            .expect("builder paused after first posting");
+        assert!(!runtime
+            .index_store_ref()
+            .list_indices("scores")
+            .iter()
+            .any(|idx| idx.name == "by_score"));
+        for statement in [
+            "BEGIN",
+            "INSERT INTO scores (id, score) VALUES (4, 40)",
+            "UPDATE scores SET score = 99 WHERE id = 1",
+            "DELETE FROM scores WHERE id = 2",
+            "COMMIT",
+        ] {
+            runtime.execute_query(statement).expect(statement);
+        }
+        resume.send(()).expect("writer finished during build");
+        build.join().expect("builder thread").expect("publish");
+    });
+    *runtime.index_store_ref().before_build.lock() = None;
+    runtime.execute_query(sql).expect("idempotent build");
+    for key in [30i64, 40, 99] {
+        assert_eq!(
+            runtime
+                .index_store_ref()
+                .hash_lookup("scores", "by_score_hash", &key.to_le_bytes())
+                .expect("physical index")
+                .len(),
+            1
+        );
+    }
+    let verify = |db: &RedDBRuntime| {
+        for (key, count) in [(10, 0), (20, 0), (30, 1), (40, 1), (99, 1)] {
+            assert_eq!(
+                db.execute_query(&format!("SELECT * FROM scores WHERE score = {key}"))
+                    .expect("indexed read")
+                    .result
+                    .records
+                    .len(),
+                count,
+                "score {key}"
+            );
+        }
+    };
+    verify(&runtime);
+    runtime.execute_query("BEGIN").expect("begin");
+    assert!(runtime
+        .execute_query(sql)
+        .expect_err("autocommit required")
+        .to_string()
+        .contains("cannot run inside a transaction block"));
+    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.checkpoint().expect("checkpoint");
+    drop(runtime);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen");
+    assert!(reopened
+        .index_store_ref()
+        .list_indices("scores")
+        .iter()
+        .any(|idx| idx.name == "by_score"));
+    verify(&reopened);
+    clear_current_connection_id();
 }

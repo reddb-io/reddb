@@ -138,7 +138,10 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             negated,
             span,
         }),
-        Expr::Subquery { .. } => Ok(expr),
+        Expr::Subquery { mut query, span } => {
+            query.query = Box::new(bind_available_parameters(&query.query, params)?);
+            Ok(Expr::Subquery { query, span })
+        }
         // Window function calls don't appear in INSERT VALUES contexts
         // (the only path that drives substitute_params_in_expr), but
         // forward parameter substitution into the args / partition /
@@ -244,11 +247,7 @@ pub fn scan_parameters(expr: &QueryExpr) -> Vec<ParameterRef> {
             index: *index,
             span: *span,
         }),
-        Expr::FunctionCall { name, args, .. } if name == reddb_rql::ast::EXISTS_EXPR => {
-            if let Some(Expr::Subquery { query, .. }) = args.first() {
-                out.extend(scan_parameters(&query.query));
-            }
-        }
+        Expr::Subquery { query, .. } => out.extend(scan_parameters(&query.query)),
         _ => {}
     });
     out
@@ -275,6 +274,11 @@ pub fn collect_indices(expr: &QueryExpr) -> Vec<usize> {
 // shared shape. Keep the two-level form for symmetry.
 #[allow(clippy::collapsible_match)]
 fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
+    visit_query_expr(expr, &mut |part| {
+        if let Expr::Subquery { query, .. } = part {
+            collect_non_expr_indices(&query.query, out);
+        }
+    });
     match expr {
         QueryExpr::SearchCommand(SearchCommand::Similar {
             vector_param,
@@ -349,6 +353,7 @@ fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
                 out.push(idx);
             }
         }
+        QueryExpr::Join(q) => out.extend([q.limit_param, q.offset_param].into_iter().flatten()),
         QueryExpr::Ask(q) => {
             if let Some(idx) = q.question_param {
                 out.push(idx);
@@ -962,7 +967,7 @@ fn bind_validated_parameters(
             let folded = row
                 .iter()
                 .cloned()
-                .map(fold_expr_to_value)
+                .map(reddb_rql::sql_lowering::fold_insert_template_value)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| UserParamError::UnsupportedShape)?;
             new_values.push(folded);
@@ -1056,6 +1061,35 @@ fn bind_validated_parameters(
 
     // SELECT LIMIT / OFFSET $N — the planner's Expr-tree binder doesn't
     // see these slots (they live on TableQuery, not inside any Expr).
+    if let QueryExpr::Join(join) = expr {
+        if join.limit_param.is_some() || join.offset_param.is_some() {
+            let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(expr, params) else {
+                return Err(UserParamError::UnsupportedShape);
+            };
+            for (index, slot, name) in [
+                (bound.limit_param.take(), &mut bound.limit, "JOIN LIMIT"),
+                (bound.offset_param.take(), &mut bound.offset, "JOIN OFFSET"),
+            ] {
+                if let Some(index) = index {
+                    let value = params.get(index).ok_or(UserParamError::Arity {
+                        expected: index + 1,
+                        got: params.len(),
+                    })?;
+                    *slot = Some(match value {
+                        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => *n as u64,
+                        Value::UnsignedInteger(n) => *n,
+                        _ => {
+                            return Err(UserParamError::TypeMismatch {
+                                slot: name,
+                                got: value_variant_name(value),
+                            })
+                        }
+                    });
+                }
+            }
+            return Ok(QueryExpr::Join(bound));
+        }
+    }
     // Run the Expr-tree bind first, then substitute the non-Expr slots
     // post-hoc. Mirrors the SearchCommand::Similar pattern above.
     if let QueryExpr::Table(table) = expr {
@@ -1176,7 +1210,8 @@ fn visit_projection_parameters<F: FnMut(&Expr)>(
     }
 }
 
-fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
+/// Visit the expressions carrying input parameters, including nested calls.
+pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
     match expr {
         QueryExpr::Function(command) => {
             if let reddb_rql::stored_function::FunctionCommand::Call { arguments, .. } =

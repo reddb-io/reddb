@@ -231,6 +231,8 @@ impl JoinReorderingPass {
                 order_by,
                 limit,
                 offset,
+                limit_param,
+                offset_param,
                 return_items,
                 return_,
             } = query;
@@ -245,6 +247,8 @@ impl JoinReorderingPass {
                 order_by,
                 limit,
                 offset,
+                limit_param,
+                offset_param,
                 return_items,
                 return_,
             })
@@ -648,6 +652,8 @@ mod tests {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             return_items: Vec::new(),
             return_: Vec::new(),
         });
@@ -697,6 +703,8 @@ mod tests {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             return_items: Vec::new(),
             return_: Vec::new(),
         });

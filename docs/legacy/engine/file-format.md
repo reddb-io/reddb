@@ -91,6 +91,18 @@ Page 0 identifies the database and tracks physical metadata.
 
 ---
 
+### Reader compatibility for SQL foreign keys
+
+Creating the first SQL foreign key raises the minimum reader version for the
+whole database. RedDB publishes the requirement before writing the constraint
+to the catalog or WAL. Paged databases record required capability `0x100` in
+the database header. Embedded single-file databases record version `16` in
+the snapshot inside the container. Older binaries reject the database on open,
+including during crash recovery.
+
+Databases that have never used a foreign key retain their previous reader
+requirements. Dropping the last foreign key keeps the higher reader requirement.
+
 ## 3. Metadata Page (Page 1)
 
 Page 1 contains the **collection registry** and **cross-references**. Format version 2+ uses a magic header for forward compatibility.

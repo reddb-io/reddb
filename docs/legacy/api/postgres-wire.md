@@ -182,9 +182,9 @@ shape:
 | SCRAM-SHA-256 / SCRAM-SHA-256-PLUS | Available when SCRAM is enabled |
 | CancelRequest | Protocol 3.0 and 3.2 backend keys, cancellation at engine checkpoints |
 | GSSAPI encryption | 🟡 Out of scope |
-| COPY protocol | 🟡 Use `COPY FROM 'file'` instead |
+| COPY protocol | Table synchronization supports text COPY OUT. Logical streaming uses COPY BOTH. |
 | LISTEN / NOTIFY | PG asynchronous notification delivery is unimplemented |
-| Logical replication | `IDENTIFY_SYSTEM` on a primary. Logical slots and `pgoutput` streaming are unimplemented. |
+| Logical replication | Persistent logical slots, initial table copy and committed `pgoutput` changes on a RedDB primary |
 
 ## Type mapping
 
@@ -310,12 +310,41 @@ under `EXPLAIN`.
   text format.
 - Protocol negotiation and client authentication are tested with libpq from
   PostgreSQL 17, 18 and 19. Versions 18 and 19 also exercise protocol 3.2.
-- On a RedDB primary, a user granted `cluster:replication:stream` can open a
-  `replication=database` connection and run `IDENTIFY_SYSTEM`. It returns the
-  publisher ID, native timeline, native logical log position and database name.
-  Durable logical slots, initial snapshots and `pgoutput` are still required
-  for a PostgreSQL subscription. RedDB's native replication protocol is separate. A PostgreSQL
-  subscriber cannot currently subscribe to a RedDB publication.
+- Row filters, column lists, binary logical tuples and two-phase decoding are outside the supported publication options.
+
+## Publish a table to PostgreSQL
+
+Start a persistent RedDB primary. Use an unscoped identity with the
+`cluster:replication:stream` permission. Create the same table and primary key
+in both databases before starting its subscription.
+
+```sql
+CREATE TABLE wire_items (
+    tenant_id TEXT, id INTEGER, label TEXT,
+    PRIMARY KEY (tenant_id, id)
+);
+```
+
+On RedDB, run `CREATE PUBLICATION wire_pub FOR TABLE wire_items`. On the
+PostgreSQL subscriber, replace the host, role and passfile path below.
+The subscriber's operating-system account must be able to read the passfile.
+
+```sql
+CREATE SUBSCRIPTION wire_sub
+    CONNECTION 'host=<publisher> port=<pg-port> dbname=reddb user=<role> passfile=<path>'
+    PUBLICATION wire_pub;
+```
+
+The subscription copies initial rows and then receives committed inserts,
+updates and deletes. RedDB stores the previous primary key in native logical
+updates and deletes for published tables. A durable slot retains the
+unconfirmed WAL position while its subscriber is disconnected. The
+`replication=database` connection also accepts `IDENTIFY_SYSTEM`.
+
+The [subscriber test](../../tests/pgwire_clients/logical_subscription.sh)
+exercises initial synchronization, composite key changes, aborts, savepoints,
+deletion, filtering and reconnect. It passed against PostgreSQL 17.12, 18.7
+and 19.0. [Real-client matrix](https://github.com/reddb-io/reddb/actions/runs/47604904319)
 
 ## See also
 

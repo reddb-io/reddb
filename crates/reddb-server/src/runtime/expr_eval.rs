@@ -1429,7 +1429,7 @@ fn dispatch_builtin_function(name: &str, args: &[Value]) -> Option<Value> {
 struct NativeValueFunctionHost;
 impl reddb_engine::query::runtime::value_functions::ValueFunctionHost for NativeValueFunctionHost {
     fn current_unix_ms(&self) -> i64 {
-        reddb_engine::query::runtime::temporal::current_unix_ms()
+        super::sql_transaction_timestamp_ms()
     }
     fn fallback_function(&self, name: &str, args: &[Value]) -> Option<Value> {
         match name {

@@ -348,35 +348,25 @@ APPLY MIGRATION split_full_name_constrain;
 
 ## Index creation on a large table
 
-**Problem:** You need to add a non-unique index on `events(created_at)`.
-The table has 500 million rows. You want to create the index without
-blocking reads or writes during creation.
+To add an index on `events(created_at)`, schedule a maintenance window that
+can accommodate a scan of the table. RedDB holds the table's index topology
+write lock while it fills and publishes the index. Writers that need the
+same lock wait for the build to finish.
 
 ```sql
 CREATE MIGRATION add_events_created_index
 AS
-  CREATE INDEX CONCURRENTLY idx_events_created_at ON events (created_at);
+  CREATE INDEX idx_events_created_at ON events (created_at);
 ```
 
-`CREATE INDEX CONCURRENTLY` builds the index without holding a lock on
-the table. This is slower than a blocking index build but safe for
-production.
-
-Because this is a schema change and not a data change, no `BATCH N ROWS`
-is needed. The `CONCURRENTLY` modifier handles progress internally.
-
-**Note:** If `CREATE INDEX CONCURRENTLY` is interrupted (process crash,
-connection drop), it may leave a partially-built index. Check for invalid
-indexes after the migration:
-
-```sql
-SELECT indexname, indexdef
-FROM pg_indexes
-WHERE tablename = 'events'
-AND indexname LIKE '%invalid%';
-```
-
-If an invalid index exists, drop it manually and re-run the migration.
+To keep writers active, issue `CREATE INDEX CONCURRENTLY IF NOT EXISTS
+idx_events_created_at ON events (created_at)` in autocommit. This form builds
+a non-unique B-tree on one or more declared table columns. The build reserves
+memory for a private resident index and publishes it after reconciling concurrent
+changes. If a checkpoint replaces the source or the bounded change history
+expires, retry the statement (SQLSTATE `40001`).
+For details about coordination with writers, see
+[Index topology admission](../architecture/index-topology-admission.md).
 
 ---
 

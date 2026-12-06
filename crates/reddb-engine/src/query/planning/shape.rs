@@ -707,6 +707,8 @@ fn parameterize_join_query(query: &JoinQuery, next_index: &mut usize) -> Option<
             .collect::<Option<Vec<_>>>()?,
         limit: query.limit,
         offset: query.offset,
+        limit_param: query.limit_param,
+        offset_param: query.offset_param,
         return_items: query
             .return_items
             .iter()
@@ -731,10 +733,10 @@ fn bind_join_query(query: &JoinQuery, binds: &[Value]) -> Option<JoinQuery> {
             Some(expr) => Some(bind_expr(expr, binds)?),
             None => None,
         },
-        filter: query
-            .filter
-            .as_ref()
-            .and_then(|filter| bind_filter(filter, binds)),
+        filter: match &query.filter {
+            Some(filter) => Some(bind_filter(filter, binds)?),
+            None => None,
+        },
         order_by: query
             .order_by
             .iter()
@@ -742,6 +744,8 @@ fn bind_join_query(query: &JoinQuery, binds: &[Value]) -> Option<JoinQuery> {
             .collect::<Option<Vec<_>>>()?,
         limit: query.limit,
         offset: query.offset,
+        limit_param: query.limit_param,
+        offset_param: query.offset_param,
         return_items: query
             .return_items
             .iter()

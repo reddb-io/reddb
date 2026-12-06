@@ -3,9 +3,28 @@ use super::PgOid;
 use crate::runtime::RedDBRuntime;
 use reddb_rql::ast::{BinOp, Expr, FieldRef, QueryExpr, TableSource};
 
+pub(super) fn declared_type_oid(name: &str) -> Option<u32> {
+    match name.to_ascii_lowercase().as_str() {
+        "smallserial" | "serial2" => Some(PgOid::Int2.as_u32()),
+        "serial" | "serial4" => Some(PgOid::Int4.as_u32()),
+        "bigserial" | "serial8" => Some(PgOid::Int8.as_u32()),
+        _ => pg_cast_type_oid(name),
+    }
+}
+
 /// Describe untyped placeholders only where the parsed statement determines a
 /// type. Client-supplied OIDs and explicit casts take precedence.
 pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: &mut [u32]) {
+    if let QueryExpr::Join(join) = shape {
+        for index in [join.limit_param, join.offset_param].into_iter().flatten() {
+            if let Some(slot) = oids.get_mut(index) {
+                if *slot == 0 || *slot == PgOid::Unknown.as_u32() {
+                    *slot = PgOid::Int8.as_u32();
+                }
+            }
+        }
+        return;
+    }
     let (table, alias, predicate) = match shape {
         QueryExpr::Insert(q) => (q.table.as_str(), None, None),
         QueryExpr::Update(q) => (q.table.as_str(), None, q.where_expr.as_ref()),
@@ -20,7 +39,21 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
         return;
     }
     // The prepared registry sized the slots from this same AST.
+    reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
+        if let Expr::Subquery { query, .. } = expr {
+            infer_param_oids(runtime, &query.query, oids);
+        }
+    });
     let mut hints = vec![0; oids.len()];
+    reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
+        if let Expr::FunctionCall { name, args, .. } = expr {
+            if name == "MAKE_INTERVAL_SECS" {
+                if let [Expr::Parameter { index, .. }] = args.as_slice() {
+                    hints[*index] = PgOid::Float8.as_u32();
+                }
+            }
+        }
+    });
     if let QueryExpr::Table(q) = shape {
         for index in [q.limit_param, q.offset_param].into_iter().flatten() {
             hints[index] = PgOid::Int8.as_u32();
@@ -35,7 +68,7 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
                 .declared_columns
                 .iter()
                 .find(|column| column.name == name)
-                .and_then(|column| pg_cast_type_oid(&column.data_type))
+                .and_then(|column| declared_type_oid(&column.data_type))
             else {
                 return;
             };
@@ -63,6 +96,29 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
         }
         if let Some(predicate) = predicate {
             infer_comparisons(predicate, table, alias, &mut infer);
+            reddb_engine::query::parameters::visit_expr(predicate, &mut |expr| {
+                let Expr::InList { target, values, .. } = expr else {
+                    return;
+                };
+                if let Expr::Column {
+                    field:
+                        FieldRef::TableColumn {
+                            table: qualifier,
+                            column,
+                        },
+                    ..
+                } = target.as_ref()
+                {
+                    if qualifier.is_empty()
+                        || qualifier == table
+                        || Some(qualifier.as_str()) == alias
+                    {
+                        for value in values {
+                            infer(value, column);
+                        }
+                    }
+                }
+            });
         }
     }
     for (slot, hint) in oids.iter_mut().zip(hints) {

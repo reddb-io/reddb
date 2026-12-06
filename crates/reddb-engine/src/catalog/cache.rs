@@ -1,5 +1,5 @@
 //! Immutable catalog reader snapshots; host metadata I/O stays outside cache locks.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -12,10 +12,12 @@ pub type ContractMap = HashMap<String, Arc<CollectionContract>>;
 struct CacheState {
     generation: u64,
     contracts: Option<Arc<ContractMap>>,
+    foreign_key_tables: Option<HashSet<String>>,
 }
 
 impl CacheState {
     fn advance_generation(&mut self) {
+        self.foreign_key_tables = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -59,6 +61,46 @@ impl CollectionContractCache {
             }
             state.contracts = Some(Arc::clone(&contracts));
             return contracts;
+        }
+    }
+
+    /// Derived from the same catalog generation as the forward table definitions.
+    pub fn has_foreign_keys(
+        &self,
+        table: Option<&str>,
+        mut load: impl FnMut() -> Vec<CollectionContract>,
+    ) -> bool {
+        let contains = |tables: &HashSet<String>| match table {
+            Some(table) => tables.contains(table),
+            None => !tables.is_empty(),
+        };
+        loop {
+            if let Some(tables) = &self.state.read().foreign_key_tables {
+                return contains(tables);
+            }
+            self.get_or_load(&mut load);
+            let mut state = self.state.write();
+            let Some(contracts) = state.contracts.as_ref() else {
+                continue;
+            };
+            let mut tables = HashSet::new();
+            for contract in contracts.values() {
+                for key in contract
+                    .table_def
+                    .iter()
+                    .flat_map(|table| &table.constraints)
+                {
+                    if key.constraint_type.is_foreign_key() {
+                        tables.insert(contract.name.clone());
+                        if let Some(parent) = &key.ref_table {
+                            tables.insert(parent.clone());
+                        }
+                    }
+                }
+            }
+            let result = contains(&tables);
+            state.foreign_key_tables = Some(tables);
+            return result;
         }
     }
 

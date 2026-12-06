@@ -2,6 +2,15 @@ name: PG-Wire Client Conformance
 
 on:
   workflow_dispatch:
+    inputs:
+      export_server:
+        description: Upload the tested server for local client qualification
+        type: boolean
+        default: false
+      compare_postgres:
+        description: Run the differential matrix against PostgreSQL 17, 18 and 19
+        type: boolean
+        default: false
 
 concurrency:
   group: pgwire-clients-${{ github.workflow }}-${{ github.ref }}
@@ -41,10 +50,43 @@ jobs:
       - name: Build RedDB server
         run: cargo build --locked --bin red
 
+      - name: Package the server for local qualification
+        if: inputs.export_server
+        run: tar -czf "$RUNNER_TEMP/pgwire-server.tgz" -C target/debug red
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: inputs.export_server
+        with:
+          name: pgwire-server-linux
+          path: ${{ runner.temp }}/pgwire-server.tgz
+          retention-days: 1
+
+      - name: Check the native server and timestamp recovery
+        if: inputs.export_server
+        run: |
+          cargo check --locked
+          cargo test --locked --test grouped_general_multimodel e2e_reserved_system_fields
+          cargo test --locked --test grouped_sql_core e2e_table_foreign_keys
+          cargo test --locked -p reddb-io-server --test sql_result_parity
+          cargo test --locked -p reddb-io-server --lib wire::postgres::
+          cargo test --locked -p reddb-io-server --lib concurrent_btree_backfill_admits_sql_writes_and_survives_reopen
+
       - name: Run real-client PG-Wire conformance
         env:
           LOG_FILE: ${{ runner.temp }}/reddb-pgwire360.log
         run: bash tests/pgwire_clients/run.sh
+
+      - name: Compare live PostgreSQL clients and server replies
+        if: inputs.compare_postgres
+        run: python3 -B tests/pgwire_clients/client_matrix.py --red target/debug/red --json "$RUNNER_TEMP/pgwire-matrix.json"
+
+      - name: Upload PostgreSQL comparison report
+        if: always() && inputs.compare_postgres
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pgwire-matrix
+          path: ${{ runner.temp }}/pgwire-matrix.json
+          if-no-files-found: ignore
 
       - name: Upload PG-Wire proxy log
         if: always()

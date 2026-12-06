@@ -59,6 +59,13 @@ impl ChangeOperation {
 }
 
 #[derive(Debug, Clone)]
+pub struct PublishedRelation {
+    pub names: Vec<String>,
+    /// Name, PostgreSQL type OID and replica identity membership.
+    pub columns: Vec<(String, u32, bool)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ChangeRecord {
     pub term: u64,
     pub lsn: u64,
@@ -69,6 +76,11 @@ pub struct ChangeRecord {
     pub entity_kind: String,
     pub entity_bytes: Option<Vec<u8>>,
     pub metadata: Option<JsonValue>,
+    /// Previous SQL primary key in declared order, in PostgreSQL text format.
+    /// Only written for updates and deletes on a published table.
+    pub old_key: Option<Vec<(String, String)>>,
+    /// Publication membership and column layout at the time of the change.
+    pub publication: Option<PublishedRelation>,
     pub refresh_records: Option<Vec<Vec<u8>>>,
     /// Issue #991 — stable identity of the range this user-data change
     /// belongs to (`RangeId`, from the #989 ownership catalog), or `None`
@@ -114,6 +126,8 @@ impl ChangeRecord {
             entity_kind: "refresh".to_string(),
             entity_bytes: None,
             metadata: None,
+            publication: None,
+            old_key: None,
             refresh_records: Some(records),
             range_id: None,
             ownership_epoch: None,
@@ -158,6 +172,15 @@ impl ChangeRecord {
         }
         if let Some(metadata) = &self.metadata {
             object.insert("metadata".to_string(), metadata.clone());
+        }
+        if let Some(relation) = &self.publication {
+            object.insert(
+                "publication".into(),
+                serde_json::json!({"names": relation.names, "columns": relation.columns}),
+            );
+        }
+        if let Some(key) = &self.old_key {
+            object.insert("old_key".into(), serde_json::json!(key));
         }
         if let Some(records) = &self.refresh_records {
             let arr = records
@@ -234,6 +257,24 @@ impl ChangeRecord {
                 .to_string(),
             entity_bytes,
             metadata: value.get("metadata").cloned(),
+            publication: value
+                .get("publication")
+                .map(|relation| -> Result<PublishedRelation, String> {
+                    Ok(PublishedRelation {
+                        names: serde_json::from_value(relation["names"].clone())
+                            .map_err(|e| e.to_string())?,
+                        columns: serde_json::from_value(relation["columns"].clone())
+                            .map_err(|e| e.to_string())?,
+                    })
+                })
+                .transpose()?,
+            old_key: value
+                .get("old_key")
+                .map(|key| {
+                    serde_json::from_value(key.clone())
+                        .map_err(|err| format!("invalid old_key: {err}"))
+                })
+                .transpose()?,
             refresh_records: match value.get("refresh_records_hex") {
                 Some(JsonValue::Array(items)) => {
                     let mut out = Vec::with_capacity(items.len());
@@ -355,6 +396,8 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1, 2, 3]),
             metadata: Some(serde_json::json!({"role": "admin"})),
+            publication: None,
+            old_key: None,
             refresh_records: None,
             range_id: None,
             ownership_epoch: None,
@@ -382,6 +425,8 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![9, 9]),
             metadata: None,
+            publication: None,
+            old_key: None,
             refresh_records: None,
             range_id: None,
             ownership_epoch: None,
@@ -417,6 +462,27 @@ mod tests {
         assert!(!text.contains("ownership_epoch"), "got {text}");
     }
 
+    #[test]
+    fn old_key_roundtrips_in_a_transaction_without_changing_legacy_records() {
+        let legacy = br#"{"collection":"items","operation":"delete","rid":5}"#;
+        let mut deletion = ChangeRecord::decode(legacy).unwrap();
+        assert!(deletion.old_key.is_none());
+        assert!(deletion.to_json_value().get("old_key").is_none());
+        deletion.old_key = Some(vec![
+            ("tenant".into(), "α".into()),
+            ("id".into(), "41".into()),
+        ]);
+        let txn = ChangeRecord::for_transaction(8, 100, vec![deletion.clone()]);
+        let members = ChangeRecord::decode(&txn.encode())
+            .unwrap()
+            .refresh_records
+            .unwrap();
+        let restored = ChangeRecord::decode(&members[0]).unwrap();
+        assert_eq!(restored.old_key, deletion.old_key);
+        assert!(restored.entity_bytes.is_none());
+        assert!(ChangeRecord::decode(br#"{"operation":"delete","old_key":[42]}"#).is_err());
+    }
+
     fn stamped(term: u64, range_id: u64, epoch: u64) -> ChangeRecord {
         ChangeRecord {
             term,
@@ -428,6 +494,8 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1]),
             metadata: None,
+            publication: None,
+            old_key: None,
             refresh_records: None,
             range_id: None,
             ownership_epoch: None,

@@ -56,47 +56,48 @@ pub fn detect_mode(input: &str) -> QueryMode {
     // clause (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/VACUUM/ANALYZE/
     // RESET/TENANT/etc.) — matched by equality on the trimmed token.
     let first_token = lower.split_whitespace().next().unwrap_or("");
-    if matches!(
-        first_token,
-        "call"
-            | "begin"
-            | "start"
-            | "commit"
-            | "rollback"
-            | "savepoint"
-            | "release"
-            | "end"
-            | "vacuum"
-            | "analyze"
-            | "reset"
-            | "checkpoint"
-            | "checkout"
-            | "merge"
-            | "cherry"
-            | "revert"
-            | "resolve"
-            | "scrub"
-            | "fork"
-            | "promote"
-            | "copy"
-            | "refresh"
-            | "explain"
-            | "grant"
-            | "revoke"
-            | "attach"
-            | "detach"
-            | "simulate"
-            | "lint"
-            | "migrate"
-            | "apply"
-            | "events"
-            | "describe"
-            | "desc"
-    ) {
+    if (first_token == "select" && lower.len() > first_token.len())
+        || matches!(
+            first_token,
+            "call"
+                | "begin"
+                | "start"
+                | "commit"
+                | "rollback"
+                | "savepoint"
+                | "release"
+                | "end"
+                | "vacuum"
+                | "analyze"
+                | "reset"
+                | "checkpoint"
+                | "checkout"
+                | "merge"
+                | "cherry"
+                | "revert"
+                | "resolve"
+                | "scrub"
+                | "fork"
+                | "promote"
+                | "copy"
+                | "refresh"
+                | "explain"
+                | "grant"
+                | "revoke"
+                | "attach"
+                | "detach"
+                | "simulate"
+                | "lint"
+                | "migrate"
+                | "apply"
+                | "events"
+                | "describe"
+                | "desc"
+        )
+    {
         return QueryMode::Sql;
     }
-    if lower.starts_with("select ")
-        || lower.starts_with("from ")
+    if lower.starts_with("from ")
         || lower.starts_with("insert ")
         || lower.starts_with("update ")
         || lower.starts_with("delete ")
@@ -511,6 +512,10 @@ mod tests {
 
         // Case insensitivity
         assert_eq!(detect_mode("SELECT"), QueryMode::Unknown); // No space after
+        assert_eq!(
+            detect_mode("SELECT\n -- projection\n id FROM t"),
+            QueryMode::Sql
+        );
         assert_eq!(detect_mode("G.V()"), QueryMode::Gremlin);
         assert_eq!(detect_mode("Match (a) RETURN a"), QueryMode::Cypher);
     }

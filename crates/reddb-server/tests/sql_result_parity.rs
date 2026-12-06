@@ -227,9 +227,10 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
 #[test]
 fn having_exists_rejects_inner_aggregates_and_ungrouped_columns() {
     let runtime = runtime_with_rows();
-    assert!(runtime
+    let rows = runtime
         .execute_query("SELECT row_no FROM compat_l WHERE EXISTS (SELECT 1 FROM compat_r)")
-        .is_err());
+        .expect("an uncorrelated WHERE EXISTS admits each outer row");
+    assert_eq!(rows.result.records.len(), 4);
     for (predicate, message) in [
         (
             "SUM(DISTINCT l.row_no + r.r_no) = r.r_no",
@@ -933,4 +934,30 @@ fn unknown_sql_projection_function_fails_even_without_input_rows() {
         .execute_query("SELECT ROW_NUMBER() OVER (ORDER BY row_no) AS result FROM compat_l")
         .expect("window projections use their own evaluator");
     assert_eq!(result.result.records.len(), 4);
+}
+
+#[test]
+fn correlated_delete_checks_inner_read_and_outer_delete_policies() {
+    let runtime = runtime_with_rows();
+    for sql in [
+        "CREATE POLICY read_r ON compat_r FOR SELECT USING (r_no = 30)",
+        "ALTER TABLE compat_r ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY delete_l ON compat_l FOR DELETE USING (row_no = 1)",
+        "CREATE POLICY read_l ON compat_l FOR SELECT USING (row_no > 0)",
+        "ALTER TABLE compat_l ENABLE ROW LEVEL SECURITY",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime.execute_query("DELETE FROM compat_l WHERE NOT EXISTS (SELECT 1 FROM compat_r WHERE compat_r.join_code = compat_l.join_code)").expect("delete permitted orphan");
+    assert_eq!(result.affected_rows, 1);
+    let survivors = runtime
+        .execute_query("SELECT row_no FROM compat_l ORDER BY row_no")
+        .expect("read survivors");
+    let ids: Vec<_> = survivors
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("row_no").cloned())
+        .collect();
+    assert_eq!(ids, [2, 3, 4].map(|id| Some(Value::Integer(id))));
 }

@@ -937,6 +937,7 @@ impl fmt::Display for IndexMethod {
 /// CREATE INDEX [UNIQUE] [IF NOT EXISTS] name ON table (col1, col2, ...) [USING method]
 #[derive(Debug, Clone)]
 pub struct CreateIndexQuery {
+    pub concurrently: bool,
     pub name: String,
     pub table: String,
     pub columns: Vec<String>,
@@ -1467,8 +1468,10 @@ pub struct JoinQuery {
     pub order_by: Vec<OrderByClause>,
     /// Post-join limit
     pub limit: Option<u64>,
+    pub limit_param: Option<usize>,
     /// Post-join offset
     pub offset: Option<u64>,
+    pub offset_param: Option<usize>,
     /// Canonical SQL RETURN projection.
     pub return_items: Vec<SelectItem>,
     /// Post-join projection
@@ -1489,6 +1492,8 @@ impl JoinQuery {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             return_items: Vec::new(),
             return_: Vec::new(),
         }
@@ -2069,6 +2074,7 @@ pub struct DeleteQuery {
 /// A table-level UNIQUE declaration; unnamed constraints receive a stable catalog name.
 #[derive(Debug, Clone)]
 pub struct CreateUniqueConstraint {
+    pub primary_key: bool,
     pub name: Option<String>,
     pub columns: Vec<String>,
 }
@@ -2086,6 +2092,7 @@ pub struct CreateTableQuery {
     pub columns: Vec<CreateColumnDef>,
     /// Table-level UNIQUE constraints, including composite keys.
     pub unique_constraints: Vec<CreateUniqueConstraint>,
+    pub foreign_keys: Vec<reddb_types::Constraint>,
     /// IF NOT EXISTS flag
     pub if_not_exists: bool,
     /// Optional default TTL applied to newly inserted items in this collection.
@@ -2261,6 +2268,7 @@ pub struct CreateColumnDef {
     pub not_null: bool,
     /// DEFAULT value expression
     pub default: Option<String>,
+    pub default_current_timestamp: bool,
     /// Persisted, deterministic expression for a stored generated field.
     pub generated: Option<crate::schema_expression::SchemaExpression>,
     /// SQL CHECK: FALSE rejects, TRUE or NULL accepts.

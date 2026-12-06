@@ -11,9 +11,14 @@ cleanup() {
   if [ -f "$lab/sub/postmaster.pid" ]; then pg_ctl -D "$lab/sub" -m immediate -w stop >/dev/null; fi
   if [ -f "$lab/pub/postmaster.pid" ]; then pg_ctl -D "$lab/pub" -m immediate -w stop >/dev/null; fi
   if [ -n "$red_pid" ]; then kill "$red_pid" 2>/dev/null || true; wait "$red_pid" 2>/dev/null || true; fi
+  if [ "${1:-0}" -ne 0 ]; then
+    for log in "$lab/pub.log" "$lab/sub.log"; do
+      if [ -f "$log" ]; then tail -n 30 "$log" >&2; fi
+    done
+  fi
   rm -rf "$lab"
 }
-trap cleanup EXIT
+trap 'cleanup $?' EXIT
 umask 077
 password=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
 printf '%s\n' "$password" >"$lab/password"
@@ -59,28 +64,33 @@ psql -XqAt -v ON_ERROR_STOP=1 -d "$source_uri?replication=database" -c 'IDENTIFY
 pg_recvlogical -d "$source_uri" --create-slot --slot=probe --plugin=pgoutput
 pg_recvlogical -d "$source_uri" --drop-slot --slot=probe
 start_pg "$lab/sub" "$sub_port"
-table='CREATE TABLE wire_items (tenant text, id integer, label text NOT NULL, PRIMARY KEY (tenant,id))'
+table='CREATE TABLE wire_items (tenant_id text, id integer, label text NOT NULL, PRIMARY KEY (tenant_id,id))'
 pub -c "$table"
 sub -c "$table"
 pub -c 'CREATE TABLE private_items (id integer PRIMARY KEY)'
 sub -c 'CREATE TABLE private_items (id integer PRIMARY KEY)'
+if psql -XqAt -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d "$source_uri?replication=database" \
+  -c 'BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ' -c 'UPDATE private_items SET id=7 WHERE id=6' >"$lab/readonly.log" 2>&1; then
+  echo 'replication snapshot accepted a write' >&2; exit 1
+fi
+grep -q '25006' "$lab/readonly.log" || { cat "$lab/readonly.log" >&2; exit 1; }
 pub -c "INSERT INTO wire_items VALUES ('alpha',1,'snapshot'),('beta',1,'same key in other tenant')"
 pub -c 'CREATE PUBLICATION wire_pub FOR TABLE wire_items'
 # The subscriber's worker reads this temporary passfile on reconnect too.
 sub -c "CREATE SUBSCRIPTION wire_sub CONNECTION 'host=127.0.0.1 port=$pub_port dbname=$pub_db user=postgres passfile=$PGPASSFILE' PUBLICATION wire_pub"
 await_value "SELECT srsubstate FROM pg_subscription_rel WHERE srrelid='wire_items'::regclass" r
-await_value "SELECT label FROM wire_items WHERE tenant='alpha' AND id=1" snapshot
+await_value "SELECT label FROM wire_items WHERE tenant_id='alpha' AND id=1" snapshot
 
 sub -c 'ALTER SUBSCRIPTION wire_sub DISABLE'
 await_value 'SELECT count(*) FROM pg_stat_subscription WHERE pid IS NOT NULL' 0
 pub -c "BEGIN; INSERT INTO wire_items VALUES ('alpha',2,'aborted'); ROLLBACK"
-pub -c "BEGIN; SAVEPOINT s; UPDATE wire_items SET id=9 WHERE tenant='beta' AND id=1; ROLLBACK TO s; COMMIT"
-pub -c "BEGIN; UPDATE wire_items SET id=3 WHERE tenant='alpha' AND id=1; INSERT INTO wire_items VALUES ('alpha',4,'commit'); COMMIT"
-pub -c "BEGIN; UPDATE wire_items SET tenant='gamma' WHERE tenant='alpha' AND id=3; DELETE FROM wire_items WHERE tenant='gamma' AND id=3; COMMIT"
+pub -c "BEGIN; SAVEPOINT s; UPDATE wire_items SET id=9 WHERE tenant_id='beta' AND id=1; ROLLBACK TO s; COMMIT"
+pub -c "BEGIN; UPDATE wire_items SET id=3 WHERE tenant_id='alpha' AND id=1; INSERT INTO wire_items VALUES ('alpha',4,'commit'); COMMIT"
+pub -c "BEGIN; UPDATE wire_items SET tenant_id='gamma' WHERE tenant_id='alpha' AND id=3; DELETE FROM wire_items WHERE tenant_id='gamma' AND id=3; COMMIT"
 pub -c 'INSERT INTO private_items VALUES (7)'
 pub -c "INSERT INTO wire_items VALUES ('alpha',5,'barrier')"
 sub -c 'ALTER SUBSCRIPTION wire_sub ENABLE'
-await_value "SELECT string_agg(tenant || id::text || '=' || label, ',' ORDER BY tenant,id) FROM wire_items" 'alpha4=commit,alpha5=barrier,beta1=same key in other tenant'
+await_value "SELECT string_agg(tenant_id || id::text || '=' || label, ',' ORDER BY tenant_id,id) FROM wire_items" 'alpha4=commit,alpha5=barrier,beta1=same key in other tenant'
 await_value 'SELECT count(*) FROM private_items' 0
 sub -c 'DROP SUBSCRIPTION wire_sub'
 echo 'passed snapshot, commit, rollback, savepoint, composite key changes, delete, publication filtering and resume'

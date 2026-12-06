@@ -279,7 +279,7 @@ pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
     match expr {
         QueryExpr::Table(t) => {
             out.push(t.table.clone());
-            super::having_exists::visit_having_exists(t, |inner| walk_collections(inner, out));
+            super::having_exists::visit_table_exists(t, |inner| walk_collections(inner, out));
         }
         QueryExpr::Join(j) => {
             walk_collections(&j.left, out);

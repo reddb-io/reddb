@@ -146,16 +146,18 @@ impl<'a> Parser<'a> {
             // Issue #355.
             let row_values = row_exprs
                 .iter()
-                .map(|expr| match fold_expr_to_value(expr.clone()) {
-                    Ok(value) => Ok(value),
-                    Err(msg) => {
-                        if crate::sql_lowering::expr_contains_parameter(expr) {
-                            Ok(Value::Null)
-                        } else {
-                            Err(msg)
+                .map(
+                    |expr| match crate::sql_lowering::fold_insert_template_value(expr.clone()) {
+                        Ok(value) => Ok(value),
+                        Err(msg) => {
+                            if crate::sql_lowering::expr_contains_parameter(expr) {
+                                Ok(Value::Null)
+                            } else {
+                                Err(msg)
+                            }
                         }
-                    }
-                })
+                    },
+                )
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|msg| ParseError::new(msg, self.position()))?;
             all_value_exprs.push(row_exprs);
@@ -678,7 +680,10 @@ impl<'a> Parser<'a> {
         let table = self.parse_collection_name()?;
 
         let filter = if self.consume(&Token::Where)? {
-            Some(self.parse_filter()?)
+            let previous = std::mem::replace(&mut self.allow_exists, true);
+            let parsed = self.parse_filter();
+            self.allow_exists = previous;
+            Some(parsed?)
         } else {
             None
         };

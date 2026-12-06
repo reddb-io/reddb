@@ -204,6 +204,7 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             .find(|v| !matches!(v, Value::Null))
             .cloned()
             .or(Some(Value::Null)),
+        "MAKE_INTERVAL_SECS" if args.len() == 1 => super::temporal::interval_seconds(&args[0]),
         "NOW" | "CURRENT_TIMESTAMP" => Some(Value::TimestampMs(host.current_unix_ms())),
         "CURRENT_DATE" => Some(Value::Date((host.current_unix_ms() / 86_400_000) as i32)),
         "CURRENT_TIME" => Some(Value::Time(time_ms_since_midnight(host.current_unix_ms()))),

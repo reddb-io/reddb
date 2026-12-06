@@ -212,10 +212,37 @@ pub fn select_item_to_projection(item: &SelectItem) -> Option<Projection> {
 
 pub fn effective_table_projections(query: &TableQuery) -> Vec<Projection> {
     if !query.select_items.is_empty() {
+        // Group bindings compare qualified field identities before reading a row.
+        if !query.group_by.is_empty() || !query.group_by_exprs.is_empty() {
+            return query
+                .select_items
+                .iter()
+                .filter_map(select_item_to_projection)
+                .collect();
+        }
         return query
             .select_items
             .iter()
-            .filter_map(select_item_to_projection)
+            .filter_map(|item| {
+                // Ordinary row slots are keyed by the bare column name.
+                if let SelectItem::Expr {
+                    expr:
+                        Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        },
+                    alias,
+                } = item
+                {
+                    if !table.is_empty() && table == query.alias.as_ref().unwrap_or(&query.table) {
+                        return Some(attach_projection_alias(
+                            Projection::Column(column.clone()),
+                            alias.clone(),
+                        ));
+                    }
+                }
+                select_item_to_projection(item)
+            })
             .collect();
     }
     if query.columns.is_empty() {
@@ -263,6 +290,20 @@ pub fn effective_update_filter(query: &UpdateQuery) -> Option<Filter> {
         .filter
         .clone()
         .or_else(|| query.where_expr.as_ref().map(expr_to_filter))
+}
+
+pub fn is_insert_current_timestamp(expr: &Expr) -> bool {
+    matches!(expr, Expr::FunctionCall { name, args, .. }
+        if name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") && args.is_empty())
+}
+
+/// The expression tree retains the clock until the executor has a transaction.
+pub fn fold_insert_template_value(expr: Expr) -> Result<Value, String> {
+    if is_insert_current_timestamp(&expr) {
+        Ok(Value::Null)
+    } else {
+        fold_expr_to_value(expr)
+    }
 }
 
 pub fn effective_insert_rows(query: &InsertQuery) -> Result<Vec<Vec<Value>>, String> {

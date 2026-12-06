@@ -505,6 +505,28 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::Table(query))
     }
 
+    pub(super) fn parse_pagination(
+        &mut self,
+        clause: &'static str,
+    ) -> Result<(Option<u64>, Option<usize>), ParseError> {
+        if matches!(self.peek(), Token::Dollar | Token::Question) {
+            Ok((None, Some(self.parse_param_slot(clause)?)))
+        } else {
+            Ok((Some(self.parse_row_count()?), None))
+        }
+    }
+
+    fn parse_row_count(&mut self) -> Result<u64, ParseError> {
+        let count = match self.peek() {
+            Token::String(text) => text.trim().parse::<u64>().ok(),
+            Token::Integer(n) => u64::try_from(*n).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| ParseError::new("expected a nonnegative row count", self.position()))?;
+        self.advance()?;
+        Ok(count)
+    }
+
     fn bind_select_order_by(
         &self,
         clauses: &mut [OrderByClause],
@@ -811,7 +833,10 @@ impl<'a> Parser<'a> {
 
         // WHERE clause
         if self.consume(&Token::Where)? {
-            let filter = self.parse_filter()?;
+            let previous = std::mem::replace(&mut self.allow_exists, true);
+            let filter = self.parse_filter();
+            self.allow_exists = previous;
+            let filter = filter?;
             query.where_expr = Some(filter_to_expr(&filter));
             query.filter = Some(filter);
         }
@@ -826,9 +851,9 @@ impl<'a> Parser<'a> {
 
         // Without GROUP BY, HAVING filters the single implicit group.
         if self.consume_ident_ci("HAVING")? {
-            let previous = std::mem::replace(&mut self.allow_having_exists, true);
+            let previous = std::mem::replace(&mut self.allow_exists, true);
             let having = self.parse_filter();
-            self.allow_having_exists = previous;
+            self.allow_exists = previous;
             let having = having?;
             query.having_expr = Some(filter_to_expr(&having));
             query.having = Some(having);
@@ -840,24 +865,11 @@ impl<'a> Parser<'a> {
             query.order_by = self.parse_order_by_list()?;
         }
 
-        // LIMIT clause
         if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                query.limit_param = Some(self.parse_param_slot("LIMIT")?);
-                query.limit = None;
-            } else {
-                query.limit = Some(self.parse_integer()? as u64);
-            }
+            (query.limit, query.limit_param) = self.parse_pagination("LIMIT")?;
         }
-
-        // OFFSET clause
         if self.consume(&Token::Offset)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                query.offset_param = Some(self.parse_param_slot("OFFSET")?);
-                query.offset = None;
-            } else {
-                query.offset = Some(self.parse_integer()? as u64);
-            }
+            (query.offset, query.offset_param) = self.parse_pagination("OFFSET")?;
         }
 
         // WITH EXPAND clause

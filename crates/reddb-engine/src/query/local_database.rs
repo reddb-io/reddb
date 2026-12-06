@@ -191,6 +191,16 @@ impl<S: StorageStrategy> Database<S> {
             for contract in deserialize_collection_contracts(&bytes)
                 .map_err(|error| LocalReadError::Catalog(error.to_string()))?
             {
+                if contract
+                    .table_def
+                    .iter()
+                    .flat_map(|table| &table.constraints)
+                    .any(|key| key.constraint_type.is_foreign_key())
+                {
+                    return Err(LocalReadError::Unsupported(
+                        "foreign key databases require the server runtime",
+                    ));
+                }
                 let name = contract.name.clone();
                 if contracts.insert(name.clone(), contract).is_some() {
                     return Err(LocalReadError::Catalog(format!(

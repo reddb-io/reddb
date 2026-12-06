@@ -27,6 +27,8 @@ pub struct ResidentStore {
     /// Whether the paged registry on page 1 must be rewritten before the next flush.
     #[doc(hidden)]
     pub paged_registry_dirty: AtomicBool,
+    /// Monotonic reader floor for snapshots of databases that use foreign keys.
+    pub foreign_keys_required: AtomicBool,
     /// Counts how often `unindex_cross_refs_batch` took the read-only fast
     /// path (no inbound refs, no outbound refs for any deleted id) and so
     /// avoided acquiring the `cross_refs` / `reverse_refs` write locks.
@@ -71,6 +73,7 @@ impl ResidentStore {
     pub fn new() -> Self {
         Self {
             paged_registry_dirty: AtomicBool::new(false),
+            foreign_keys_required: AtomicBool::new(false),
             unindex_cross_refs_fast_path: AtomicU64::new(0),
             next_entity_id: AtomicU64::new(1),
             collections: RwLock::new(HashMap::new()),
