@@ -92,7 +92,7 @@ test('every indexed result resolves to a published documentation section', async
         paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
       }
       for (const [path, anchors] of paths) {
-        if (!/^(types|algorithms)\//.test(path) && path !== 'getting-started/postgresql/') { failures.push(path); continue }
+        if (!/^(types|algorithms)\//.test(path) && !['getting-started/postgresql/', 'reference/directed-path-edges/'].includes(path)) { failures.push(path); continue }
         const response = await fetch(new URL(path, root))
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
         const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
@@ -100,12 +100,70 @@ test('every indexed result resolves to a published documentation section', async
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'getting-started/postgresql/']
+    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'getting-started/postgresql/', 'reference/directed-path-edges/']
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
     assert.deepEqual(paths, expected.sort())
     assert.deepEqual(failures, [])
+  } finally { await page.close() }
+})
+
+test('directed path reference opens a shareable private graph experiment', async () => {
+  const page = await browser.newPage()
+  try {
+    const downloads = []
+    page.on('request', request => { if (/\.wasm(?:$|\?)|flight-sample.*\.gz/.test(request.url())) downloads.push(request.url()) })
+    await page.goto(url)
+    await page.getByRole('link', { name: /^Reference / }).click()
+    await page.locator('article').getByRole('link', { name: 'Directed path queries' }).click()
+    await page.locator('article #empty-result').waitFor()
+    assert.deepEqual(downloads, [])
+    await page.getByRole('link', { name: 'Run this query in the lab' }).click()
+    const form = page.locator('[data-route-lab]')
+    await form.locator('button:enabled').waitFor()
+    assert.equal(await form.getByLabel('Algorithm').inputValue(), 'dijkstra')
+    assert.deepEqual(downloads, [])
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    const run = async () => {
+      await form.getByRole('button', { name: 'Run path query' }).click()
+      await drawer.locator('.result-summary, .tool-error').first().waitFor()
+      assert.deepEqual(await drawer.locator('.tool-error').allTextContents(), [])
+      const table = drawer.getByRole('button', { name: 'Table view' })
+      if (await table.isVisible()) await table.click()
+      return drawer.locator('[data-table-explorer] tbody tr').evaluateAll(rows =>
+        rows.map(row => [...row.querySelectorAll('td')].slice(1).map(cell => cell.textContent.trim())))
+    }
+    const legs = rows => rows.map(([step, , from, to, cents]) => [step, from, to, cents])
+    assert.deepEqual(legs(await run()), [['1', 'LIS', 'MAD', '4000'], ['2', 'MAD', 'CIA', '5500']])
+    await closeExplorer(page)
+    await form.getByLabel('Targets').selectOption('FCO')
+    assert.deepEqual(legs(await run()), [['1', 'LIS', 'FCO', '16000']])
+    await closeExplorer(page)
+    await form.getByLabel('Targets').selectOption('CIA,FCO')
+    await form.getByLabel(/fare \(cents\)/).fill('9499')
+    await page.getByRole('navigation', { name: 'On this page' }).getByRole('link', { name: 'Find the fare that changes the path' }).click()
+    assert.equal(new URL(page.url()).searchParams.get('direct'), '9499')
+    await page.reload()
+    await form.locator('button:enabled').waitFor()
+    assert.equal(await form.getByLabel(/fare \(cents\)/).inputValue(), '9499')
+    assert.deepEqual(legs(await run()), [['1', 'LIS', 'FCO', '9499']])
+    await drawer.getByRole('link', { name: 'Read the weight contract' }).click()
+    await page.waitForURL(url + 'reference/directed-path-edges/#weight')
+    await page.goBack()
+    await form.locator('button:enabled').waitFor()
+    assert.equal(await form.getByLabel(/fare \(cents\)/).inputValue(), '9499')
+    await form.getByLabel('Source').selectOption('FCO')
+    await form.getByLabel('Targets').selectOption('LIS')
+    await form.getByRole('button', { name: 'Run path query' }).click()
+    await drawer.getByText(/0 rows/, { exact: false }).first().waitFor()
+    await drawer.getByRole('button', { name: 'View query in console' }).click()
+    const log = await page.evaluate(() => JSON.parse(sessionStorage.getItem('reddb-docs-query-history-v1')))
+    assert.equal(log.at(-1).source, 'Route lab (memory)')
+    assert.deepEqual(log.at(-1).phases.map(p => p.label), ['Prepare private graph', 'Wasm query'])
+    assert.ok(log.at(-1).sql.includes('directed_path_edges('))
+    assert.ok(!downloads.some(path => path.includes('flight-sample')))
+    assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), [])
   } finally { await page.close() }
 })
 
@@ -142,6 +200,10 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await input.fill('pgx')
     await page.getByRole('link', { name: 'Go with pgx · PostgreSQL connections', exact: true }).click()
     await page.waitForURL(url + 'getting-started/postgresql/#pgx')
+    await page.locator('#docs-search button').click()
+    await input.fill('Weight and path selection')
+    await page.getByRole('link', { name: 'Weight and path selection · Directed path queries', exact: true }).click()
+    await page.waitForURL(url + 'reference/directed-path-edges/#weight')
     await page.locator('#docs-search button').click()
     await input.fill('qqxxxyyzz')
     await page.getByLabel('search', { exact: true }).getByText('No results for qqxxxyyzz', { exact: true }).waitFor()
@@ -905,7 +967,7 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   await page.goto(url)
   const links = page.locator('main a')
   const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
-  assert.deepEqual([...new Set(paths)], ['./getting-started/', './types/', './algorithms/'])
+  assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './types/', './algorithms/'])
   for (let i = 0; i < paths.length; i++) {
     await links.nth(i).click()
     assert.equal(page.url(), new URL(paths[i], url).href)

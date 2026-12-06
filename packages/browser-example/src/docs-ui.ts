@@ -1,5 +1,5 @@
 import { mount, type ComponentProps } from 'svelte'
-import { BookOpen, Database, Home, Network } from '@lucide/svelte'
+import { BookOpen, Database, FlaskConical, Home, Library, Network } from '@lucide/svelte'
 import DocsTools from './DocsTools.svelte'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
@@ -18,7 +18,7 @@ function surface(host: HTMLElement, density: 'tiny' | 'comfortable') {
   shadow.append(target)
   return target
 }
-const icons: Record<string, typeof Home> = { Overview: Home, Guide: BookOpen, Types: Database, Algorithms: Network }
+const icons: Record<string, typeof Home> = { Overview: Home, Guide: BookOpen, Types: Database, Algorithms: Network, Reference: Library, Lab: FlaskConical }
 let navigation: ComponentProps<typeof DocsTools>['navigation']
 
 // Keep the static links as the no-script version and the source of truth for routes.
@@ -27,7 +27,9 @@ for (const nav of document.querySelectorAll<HTMLElement>('.rail, #sidebar .nav-g
   const rail = nav.classList.contains('rail')
   const items = anchors.map(a => {
     const label = a.textContent!.trim()
-    return { id: a.href, href: a.href, label, icon: rail ? icons[label] : undefined }
+    // Fragment links should keep the current lab inputs if its query string changes.
+    const href = a.getAttribute('href')!
+    return { id: a.href, href: href.startsWith('#') ? href : a.href, label, icon: rail ? icons[label] : undefined }
   })
   const currentId = anchors.find(a => a.matches('.selected, [aria-current="page"]'))?.href ?? ''
   const label = rail ? nav.getAttribute('aria-label')! : nav.querySelector('h3')!.textContent!

@@ -164,6 +164,7 @@
       {#if flight}<p class="result-summary" role="status"><strong>{source} → {target}</strong><br>{result.summary}</p>
       {:else}<p class="result-summary"><strong>{title}</strong> · {result.rows.length} {result.rows.length === 1 ? 'row' : 'rows'}
         {#if result.path} · {result.path.join(' → ')} ({result.path.length - 1} hops){/if}</p>{/if}
+      {#if mode === 'route-lab'}<a href={(document.body.dataset.root ?? './') + 'reference/directed-path-edges/#weight'}>Read the weight contract</a>{/if}
       {#if result.series || result.points}<DocsNativeValues {result} inspect={inspectNative}/>{/if}
       {#if result.nativeType}
         <section class="visualization" aria-label={'Native ' + result.nativeType + ' value'}>
@@ -185,7 +186,7 @@
       {/if}
       {#if edges}
         <Button variant="secondary" aria-pressed={view === 'graph'} onclick={() => preferredView = 'graph'}>Graph view</Button>
-        {#if result.path && view === 'graph'}<label><input type="checkbox" bind:checked={pathOnly} style="width:auto"> Route only</label>{/if}
+        {#if result.path && view === 'graph' && mode !== 'route-lab'}<label><input type="checkbox" bind:checked={pathOnly} style="width:auto"> Route only</label>{/if}
       {/if}</div>
       {#if view === 'documents' || view === 'kv'}
         {#key result}<DocsCollectionValues {result} {view}/>{/key}

@@ -92,6 +92,9 @@ article > pre { padding: 1rem 1.2rem; margin: 1rem 0; font-size: .84rem; }
 footer { font-size: .85rem; }
 footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; color: var(--muted); }
 .table-scroll { overflow: auto; }
+[data-route-lab] fieldset { display: flex; flex-wrap: wrap; gap: .75rem 1rem; margin: 1rem 0; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: .5rem; }
+[data-route-lab] label { display: grid; gap: .25rem; font-size: .85rem; }
+[data-route-lab] :is(select, input) { color: var(--ink); background: var(--reddb-color-paper); border: 1px solid var(--line); border-radius: .25rem; padding: .4rem; font: inherit; }
 table { border-collapse: collapse; font-size: .85rem; text-align: left; }
 th, td { padding: .45rem .65rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { background: var(--reddb-color-paper); }

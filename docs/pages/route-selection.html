@@ -1,0 +1,28 @@
+<h1>Explore route selection</h1>
+<p class="lead">Predict which directed edges RedDB will return, then test your prediction. The three flights in this exercise are fictional. Each run creates a fresh four-node graph in memory, separate from the airport database saved in your browser.</p>
+<div class="table-scroll"><table><thead><tr><th>Directed flight</th><th>Initial weight (euro cents)</th></tr></thead><tbody>
+<tr><td>LIS → FCO</td><td>16,000 (adjustable)</td></tr>
+<tr><td>LIS → MAD</td><td>4,000</td></tr>
+<tr><td>MAD → CIA</td><td>5,500</td></tr>
+</tbody></table></div>
+<h2 id="experiment">Run a path query</h2>
+<form data-route-lab>
+  <fieldset disabled><legend>Graph and query inputs</legend>
+    <label>Algorithm <select name="algorithm"><option value="bfs">BFS · fewest edges</option><option value="dijkstra">Dijkstra · lowest weight</option></select></label>
+    <label>Source <select name="source"><option>LIS</option><option>MAD</option><option>FCO</option><option>CIA</option></select></label>
+    <label>Targets <select name="targets"><option value="CIA,FCO">Rome · CIA or FCO</option><option>FCO</option><option>CIA</option><option>LIS</option><option>MAD</option></select></label>
+    <label>LIS → FCO fare (cents) <input name="direct" type="number" min="0" max="1000000" step="1" required value="16000"></label>
+  </fieldset>
+  <figure class="example"><figcaption>Native directed path query</figcaption><pre><code>SELECT * FROM directed_path_edges(
+  flight_network, 'bfs', '["LIS"]', '["CIA","FCO"]'
+) ORDER BY step</code></pre><div><span>RedDB · private in-memory graph</span><button type="submit" disabled>Run path query</button></div></figure>
+</form>
+<h2 id="compare">Compare the algorithms</h2>
+<p>Keep both Rome airports as targets. Predict the sequence of airport codes for each algorithm, then run BFS and Dijkstra. In the drawer choose <strong>Table view</strong>. Which edge IDs did each query select? Sum the returned weights. Why can two queries for Rome end at different airports?</p>
+<h2 id="restrict">Require a specific airport</h2>
+<p>Keep Dijkstra and select FCO as the only target. Predict whether Madrid is still on a valid route to your destination. Now set the source to FCO and the target to LIS. Compare those rows with a query from FCO to FCO. Use the graph above to explain both empty results. <a href="../../reference/directed-path-edges/#empty-result">Read the empty-result contract</a>.</p>
+<h2 id="change-weight">Find the fare that changes the path</h2>
+<p>Return to LIS and both Rome targets. Work out the highest whole-cent direct fare that makes FCO strictly cheaper than flying via Madrid. Test your boundary, then try one cent more and one cent less. What can you predict when the costs tie? Repeat with BFS. <a href="../../reference/directed-path-edges/#weight">Read the weight contract</a>.</p>
+<h2 id="inspect">Reconstruct and inspect the result</h2>
+<p>Follow <code>from_label</code> and <code>to_label</code> in step order. Check the route in Graph view. Open <strong>View query in console</strong> and compare the time spent preparing the private graph with the Wasm query time. Use <strong>Edit query</strong> to add <code>LIMIT 1 OFFSET 1</code> to a two-edge path. Explain why the first returned step is 2 and why its weight alone cannot price the trip. <a href="../../reference/directed-path-edges/#edge-rows">Look up the result columns</a>.</p>
+<p>To repeat an experiment, bookmark this page after changing its inputs. For a route across the full persistent airport dataset, open the <a href="../../algorithms/#lisbon-to-rome">itinerary planner</a>.</p>

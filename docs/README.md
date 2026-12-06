@@ -33,15 +33,15 @@ Open `http://127.0.0.1:8000/`. The [manual Pages workflow](../.github/workflows/
 
 ## Section search
 
-Pagefind builds one record per published heading under `types/`, `algorithms/` and `getting-started/postgresql/`. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the playground and the archive are outside the index.
+Pagefind builds one record per published heading under `types/`, `algorithms/`, `reference/directed-path-edges/` and `getting-started/postgresql/`. The directed path reference links into the lab with the example inputs in the URL. The lab creates its four-airport graph in a fresh unnamed Wasm database on each run. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the route exercise, the playground and the archive are outside the index.
 
 ### Enable hosted DocSearch on docs.reddb.io
 
 1. Publish the documentation and apply through the [Algolia DocSearch program](https://docsearch.algolia.com/docs/who-can-apply/). Verify ownership of the domain within seven days of approval.
-2. Create a dedicated documentation index. In the crawler created by onboarding, use the three section URLs as start URLs, set `renderJavaScript: false`, and replace the default discovery patterns and actions with the scope below. Keep the index name assigned by Algolia and the dashboard's index settings.
+2. Create a dedicated documentation index. In the crawler created by onboarding, use the section URLs below as start URLs, set `renderJavaScript: false`, and replace the default discovery patterns and actions with the scope below. Keep the index name assigned by Algolia and the dashboard's index settings.
 
 ```js
-const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/', 'https://docs.reddb.io/getting-started/postgresql/']
+const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/', 'https://docs.reddb.io/reference/directed-path-edges/', 'https://docs.reddb.io/getting-started/postgresql/']
 const discoveryPatterns = startUrls.map(url => url + '**')
 const actions = [{
   indexName: 'YOUR_ASSIGNED_INDEX',
