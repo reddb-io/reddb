@@ -82,8 +82,10 @@ python3 "$ROOT/tests/pgwire_clients/assert_extended.py" "$LOG_FILE"
 RED_BIN="$RED_BIN" bash "$ROOT/tests/pgwire_clients/libpq_versions.sh"
 
 # Keep RedDB and each real PostgreSQL subscriber in the same loopback-only namespace.
+result=0
 for version in 17.12 18.7 19.0; do
   docker run --rm -i --network none --user postgres --tmpfs /tmp:rw,mode=1777 \
     --mount "type=bind,source=$RED_BIN,target=/red,readonly" --entrypoint sh \
-    "postgres:${version}-trixie" -s -- /red < "$ROOT/tests/pgwire_clients/logical_subscription.sh"
+    "postgres:${version}-trixie" -s -- /red < "$ROOT/tests/pgwire_clients/logical_subscription.sh" || result=1
 done
+exit "$result"
