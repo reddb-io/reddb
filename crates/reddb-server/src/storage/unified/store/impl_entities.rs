@@ -1738,14 +1738,16 @@ impl UnifiedStore {
         }
 
         if updated_tree {
-            if let Some(before) = before {
-                self.note_paged_delete(collection, &manager, &before, &deleted_ids);
-            }
             // Paced GC must also pace publication: otherwise grouped WAL
             // workloads can retain detached pages until a distant checkpoint.
             // Publish roots and the deferred-page ledger without re-encoding
             // unchanged row payloads.
             self.flush_paged_registry()?;
+        }
+        if let Some(before) = before {
+            if updated_tree || self.project_resident_gc(collection, &deleted_ids)? {
+                self.note_paged_delete(collection, &manager, &before, &deleted_ids);
+            }
         }
         Ok(deleted_ids)
     }
