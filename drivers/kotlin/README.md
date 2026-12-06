@@ -51,6 +51,18 @@ HTTP transport with bearer token:
 connect("https://reddb.example.com:5050?token=tok-abc")
 ```
 
+### Android document picker
+
+When a user chooses a folder with `ACTION_OPEN_DOCUMENT_TREE`, persist the granted
+read/write access with `takePersistableUriPermission`. Use `ContentResolver` to
+copy the selected folder's `.rdb` document into a new file under `context.filesDir`.
+Open that local copy with `connect(Uri.fromFile(localFile).toString())`.
+
+To save a snapshot in the chosen folder, close the database first, create a new
+document in the tree, and copy the closed file to its output stream. The app can
+reopen the saved document using the persisted grant after a restart.
+See the [Android document picker guide](https://developer.android.com/training/data-storage/shared/documents-files).
+
 ## Parameterized queries
 
 `query(sql, vararg params)` binds positional `$N` placeholders. The

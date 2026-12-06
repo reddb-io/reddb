@@ -1224,6 +1224,37 @@ impl PrimaryReplication {
             .unwrap_or_else(|| self.wal_buffer.current_lsn())
     }
 
+    /// PostgreSQL clients identify a publisher by a persistent 64-bit value.
+    /// Use the same publication lock and sync barrier as native timeline data.
+    pub(crate) fn pg_identify_system(&self) -> io::Result<(u64, u64, u64)> {
+        const KEY: &str = "replication.pg_system_id";
+        let store = self
+            .metadata_store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("logical replication requires a persistent primary"))?;
+        let _publication = store.vault_publication_lock.lock();
+        let system_id = match super::metadata::read(store, KEY)? {
+            Some(bytes) => {
+                let id = u64::from_be_bytes(bytes.try_into().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid PostgreSQL system identifier",
+                    )
+                })?);
+                // A previous write may be visible after an unsuccessful fsync.
+                store.sync_control_metadata().map_err(io::Error::other)?;
+                id
+            }
+            None => {
+                let mut bytes = [0; 8];
+                crate::crypto::os_random::fill_bytes(&mut bytes).map_err(io::Error::other)?;
+                super::metadata::write(store, KEY, &bytes)?;
+                u64::from_be_bytes(bytes)
+            }
+        };
+        Ok((system_id, self.slot_timeline.0, self.current_logical_lsn()))
+    }
+
     fn ensure_slot(&self, id: &str, initial_lsn: u64) -> u64 {
         let now_ms = crate::utils::now_unix_millis() as u128;
         let _publication = self

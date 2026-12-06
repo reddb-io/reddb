@@ -6,7 +6,7 @@
 //! `RowDescription` + `DataRow` frames via `types::value_to_pg_wire_bytes`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -16,6 +16,7 @@ use super::protocol::{
     read_frame, read_startup, write_frame, write_raw_byte, BackendMessage, ColumnDescriptor,
     DescribeTarget, FrontendMessage, PgWireError, TransactionStatus,
 };
+use super::session::{Session, Sessions, SESSION};
 use super::types::{pg_param_to_param_value, value_to_pg_wire_bytes, PgOid};
 use crate::auth::Role;
 use crate::runtime::query_request::{
@@ -36,6 +37,8 @@ pub struct PgWireConfig {
     /// sniff this to enable/disable features. RedDB advertises a
     /// recent-enough version to get the broadest client support.
     pub server_version: String,
+    /// Require a SCRAM proof when the listener has an enabled auth store.
+    pub scram_auth: bool,
     /// Optional TLS material. When set, an `SSLRequest` is answered with
     /// `'S'` and the connection is upgraded via a rustls handshake before
     /// the startup flow continues over the encrypted stream. The cert/key
@@ -53,24 +56,25 @@ pub struct PgWireConfig {
 /// connection flows through the same IAM/policy gates as native
 /// transports. `None` connections (loopback trust) run under the ambient
 /// embedded identity, preserving the pre-auth behaviour.
-struct PgAuthContext {
-    username: String,
-    role: Role,
-    tenant: Option<String>,
-    _lease: crate::auth::store::ConnectionLease,
+pub(super) struct PgAuthContext {
+    pub(super) username: String,
+    pub(super) role: Role,
+    pub(super) tenant: Option<String>,
+    pub(super) _lease: crate::auth::store::ConnectionLease,
 }
 
 #[derive(Debug, Clone)]
 struct PgPreparedStatement {
     sql: String,
-    prepared_id: PreparedId,
+    // An empty query can be bound and described, but has no engine plan.
+    prepared_id: Option<PreparedId>,
     param_type_oids: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
 struct PgPortal {
     sql: String,
-    prepared_id: PreparedId,
+    prepared_id: Option<PreparedId>,
     params: Vec<ParamValue>,
     #[allow(dead_code)]
     result_format_codes: Vec<i16>,
@@ -84,6 +88,7 @@ impl Default for PgWireConfig {
         Self {
             bind_addr: "127.0.0.1:5432".to_string(),
             server_version: "15.0 (RedDB 3.1)".to_string(),
+            scram_auth: false,
             tls: None,
         }
     }
@@ -108,8 +113,10 @@ impl Default for PgWireConfig {
 /// to a direct call there: a single-threaded runtime has no sibling
 /// worker to hand work to and nothing else to starve (e.g. the
 /// `#[tokio::test]` harnesses that drive one connection at a time).
-fn run_runtime_blocking<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn run_runtime_blocking<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
+    let running = SESSION.try_with(Session::begin).ok();
+    let _scope = running.as_ref().map(|query| query.token.install());
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
@@ -318,7 +325,12 @@ pub async fn start_pg_wire_listener_on(
     // to each connection so `SSLRequest` can be answered with `'S'` and
     // the rustls handshake performed before the startup flow resumes.
     let tls_acceptor = match config.tls.as_ref() {
-        Some(tls_cfg) => Some(crate::wire::tls::build_tls_acceptor(tls_cfg)?),
+        Some(tls_cfg) => {
+            let (mut tls, leaf) = crate::wire::tls::build_server_config(tls_cfg)?;
+            let binding = super::scram::certificate_binding(leaf.as_ref());
+            tls.alpn_protocols.push(b"postgresql".to_vec());
+            Some((tokio_rustls::TlsAcceptor::from(Arc::new(tls)), binding))
+        }
         None => None,
     };
     tracing::info!(
@@ -328,6 +340,7 @@ pub async fn start_pg_wire_listener_on(
         "listener online"
     );
     let cfg = Arc::new(config);
+    let sessions = Arc::new(Mutex::new(Sessions::default()));
     let admission = crate::wire::admission::ConnectionAdmission::new("pg-wire");
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -347,10 +360,11 @@ pub async fn start_pg_wire_listener_on(
         let rt = Arc::clone(&runtime);
         let cfg = Arc::clone(&cfg);
         let acceptor = tls_acceptor.clone();
+        let sessions = Arc::clone(&sessions);
         let peer_str = peer.to_string();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_connection(stream, rt, cfg, acceptor).await {
+            if let Err(e) = handle_connection(stream, rt, cfg, acceptor, sessions).await {
                 tracing::warn!(
                     transport = "pg-wire",
                     peer = %peer_str,
@@ -373,15 +387,31 @@ pub async fn start_pg_wire_listener_on(
 /// stream. Without an acceptor — or for `GSSENCRequest`, which we never
 /// support — the request is declined with `'N'` and the client continues
 /// in plaintext on the same socket.
-pub(crate) async fn handle_connection<S>(
-    mut stream: S,
+async fn handle_connection<S>(
+    stream: S,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
-    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    tls_acceptor: Option<(tokio_rustls::TlsAcceptor, Option<Vec<u8>>)>,
+    sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    use crate::wire::admission::with_handshake_deadline;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    // Peek one byte without reading past the plaintext/TLS boundary.
+    let mut stream = BufReader::with_capacity(1, stream);
+    if with_handshake_deadline(stream.fill_buf()).await??.first() == Some(&0x16) {
+        let (acceptor, binding) =
+            tls_acceptor.ok_or_else(|| PgWireError::Protocol("TLS is disabled".into()))?;
+        let tls = with_handshake_deadline(acceptor.accept(stream)).await??;
+        if tls.get_ref().1.alpn_protocol() != Some(b"postgresql") {
+            return Err(PgWireError::Protocol(
+                "direct TLS requires postgresql ALPN".into(),
+            ));
+        }
+        return serve_session_after_tls(tls, runtime, config, sessions, binding.as_deref()).await;
+    }
     // Bound the whole pre-session negotiation. `read_startup` and the rustls
     // handshake both block on the peer, and neither had a deadline: a client
     // that connected and sent nothing (or stalled mid-handshake) pinned a
@@ -395,14 +425,21 @@ where
             .map_err(PgWireError::from)??;
         match startup {
             FrontendMessage::SslRequest => {
-                if let Some(acceptor) = tls_acceptor.as_ref() {
+                if let Some((acceptor, binding)) = tls_acceptor.as_ref() {
                     // 'S' = SSL supported. Perform the rustls handshake and
                     // hand the encrypted stream to the session driver.
                     write_raw_byte(&mut stream, b'S').await?;
                     let tls_stream =
                         crate::wire::admission::with_handshake_deadline(acceptor.accept(stream))
                             .await??;
-                    return serve_session_after_tls(tls_stream, runtime, config).await;
+                    return serve_session_after_tls(
+                        tls_stream,
+                        runtime,
+                        config,
+                        sessions,
+                        binding.as_deref(),
+                    )
+                    .await;
                 }
                 // 'N' = not supported — client continues in plaintext and
                 // re-sends a normal Startup on the same socket.
@@ -416,12 +453,16 @@ where
                 continue;
             }
             FrontendMessage::Startup(params) => {
-                return run_pg_session(stream, runtime, config, false, params).await;
+                return run_pg_session(stream, runtime, config, None, params, sessions).await;
             }
-            FrontendMessage::Unknown { .. } => {
-                // CancelRequest: no response expected; drop the socket.
+            FrontendMessage::CancelRequest { pid, key } => {
+                sessions
+                    .lock()
+                    .expect("PG session registry")
+                    .cancel(pid, &key);
                 return Ok(());
             }
+            FrontendMessage::UnsupportedVersion(v) => return reject_version(&mut stream, v).await,
             other => {
                 return Err(PgWireError::Protocol(format!(
                     "unexpected startup frame: {other:?}"
@@ -439,20 +480,37 @@ async fn serve_session_after_tls<S>(
     mut stream: tokio_rustls::server::TlsStream<S>,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
+    sessions: Arc<Mutex<Sessions>>,
+    binding: Option<&[u8]>,
 ) -> Result<(), PgWireError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     loop {
-        match read_startup(&mut stream).await? {
+        match crate::wire::admission::with_handshake_deadline(read_startup(&mut stream)).await?? {
             FrontendMessage::SslRequest | FrontendMessage::GssEncRequest => {
                 write_raw_byte(&mut stream, b'N').await?;
                 continue;
             }
             FrontendMessage::Startup(params) => {
-                return run_pg_session(stream, runtime, config, true, params).await;
+                return run_pg_session(
+                    stream,
+                    runtime,
+                    config,
+                    Some(TlsBinding(binding)),
+                    params,
+                    sessions,
+                )
+                .await;
             }
-            FrontendMessage::Unknown { .. } => return Ok(()),
+            FrontendMessage::CancelRequest { pid, key } => {
+                sessions
+                    .lock()
+                    .expect("PG session registry")
+                    .cancel(pid, &key);
+                return Ok(());
+            }
+            FrontendMessage::UnsupportedVersion(v) => return reject_version(&mut stream, v).await,
             other => {
                 return Err(PgWireError::Protocol(format!(
                     "unexpected startup frame: {other:?}"
@@ -462,27 +520,99 @@ where
     }
 }
 
-/// Authenticate a `Startup` and drive the query loop over `stream`.
-/// `over_tls` records whether the transport is encrypted, which gates the
-/// cleartext-password posture in [`authenticate_startup`].
+async fn reject_version<S: AsyncWrite + Unpin>(stream: &mut S, v: u32) -> Result<(), PgWireError> {
+    write_frame(
+        stream,
+        &BackendMessage::ErrorResponse {
+            severity: "FATAL".into(),
+            code: "0A000".into(),
+            message: format!(
+                "unsupported frontend protocol {}.{}: server supports 3.0 to 3.2",
+                v >> 16,
+                v & 0xffff
+            ),
+        },
+    )
+    .await
+}
+
+/// A TLS connection can offer SCRAM-PLUS when its certificate supplies a
+/// supported tls-server-end-point digest.
+#[derive(Clone, Copy)]
+struct TlsBinding<'a>(Option<&'a [u8]>);
+
 async fn run_pg_session<S>(
     mut stream: S,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
-    over_tls: bool,
+    tls: Option<TlsBinding<'_>>,
     params: super::protocol::StartupParams,
+    sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let version = params.version.min(super::protocol::PG_PROTOCOL_V3_2);
+    let options: Vec<_> = params
+        .params
+        .iter()
+        .filter(|(key, _)| key.starts_with("_pq_."))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if version != params.version || !options.is_empty() {
+        write_frame(
+            &mut stream,
+            &BackendMessage::NegotiateProtocolVersion { version, options },
+        )
+        .await?;
+    }
     let auth_context =
-        match authenticate_startup(&mut stream, &runtime, &config, over_tls, &params).await? {
+        match authenticate_startup(&mut stream, &runtime, &config, tls, &params).await? {
             Some(context) => context,
             // Authentication failed: the error frame was already sent and
             // the socket must close.
             None => return Ok(()),
         };
 
+    let logical_db = match super::replication::database(&params, &runtime, auth_context.as_ref()) {
+        Ok(db) => db,
+        Err((code, message)) => {
+            write_frame(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".into(),
+                    code: code.into(),
+                    message: message.into(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let session = Session::register(sessions, version, Arc::clone(&runtime))?;
+    send_startup_ready(&mut stream, &config, &params, &session).await?;
+    use std::future::{poll_fn, Future};
+    let mut commands = std::pin::pin!(run_commands(stream, runtime, auth_context, logical_db));
+    SESSION
+        .scope(
+            session,
+            poll_fn(|cx| {
+                let _scope = SESSION.with(Session::enter);
+                commands.as_mut().poll(cx)
+            }),
+        )
+        .await
+}
+
+async fn run_commands<S>(
+    mut stream: S,
+    runtime: Arc<RedDBRuntime>,
+    auth_context: Option<PgAuthContext>,
+    logical_db: Option<&str>,
+) -> Result<(), PgWireError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
     let prepared_registry = PreparedRegistry::new();
@@ -495,10 +625,30 @@ where
             Err(PgWireError::Eof) => return Ok(()),
             Err(e) => return Err(e),
         };
-        // Keep the Parse error as the only response to this extended-query batch.
+        // After an extended-query error, Sync starts the next batch.
         if discard_until_sync
             && !matches!(&frame, FrontendMessage::Sync | FrontendMessage::Terminate)
         {
+            continue;
+        }
+
+        if logical_db.is_some()
+            && matches!(
+                &frame,
+                FrontendMessage::Parse(_)
+                    | FrontendMessage::Bind(_)
+                    | FrontendMessage::Describe(_)
+                    | FrontendMessage::Execute(_)
+                    | FrontendMessage::Close(_)
+            )
+        {
+            send_error(
+                &mut stream,
+                "08P01",
+                "extended query protocol not supported in a replication connection",
+            )
+            .await?;
+            discard_until_sync = true;
             continue;
         }
 
@@ -520,11 +670,15 @@ where
                     // RedDB reason code in the message for clients that expose
                     // only the PostgreSQL ErrorResponse text.
                     send_error(&mut stream, "53000", message).await?;
-                    write_frame(
-                        &mut stream,
-                        &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-                    )
-                    .await?;
+                    if matches!(frame, FrontendMessage::Query(_)) {
+                        write_frame(
+                            &mut stream,
+                            &BackendMessage::ReadyForQuery(transaction_status()),
+                        )
+                        .await?;
+                    } else {
+                        discard_until_sync = true;
+                    }
                     continue;
                 }
             }
@@ -536,7 +690,14 @@ where
             FrontendMessage::Query(sql) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_simple_query(&mut response, &runtime, auth_context.as_ref(), &sql).await?;
+                handle_simple_query(
+                    &mut response,
+                    &runtime,
+                    auth_context.as_ref(),
+                    logical_db,
+                    &sql,
+                )
+                .await?;
             }
             FrontendMessage::Parse(msg) => {
                 let mut response =
@@ -544,6 +705,7 @@ where
                 discard_until_sync = !handle_parse(
                     &mut response,
                     &runtime,
+                    auth_context.as_ref(),
                     &prepared_registry,
                     &mut prepared,
                     &portals,
@@ -552,7 +714,7 @@ where
                 .await?;
             }
             FrontendMessage::Bind(msg) => {
-                handle_bind(
+                discard_until_sync = !handle_bind(
                     &mut stream,
                     &prepared_registry,
                     &prepared,
@@ -564,7 +726,7 @@ where
             FrontendMessage::Describe(msg) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_describe(
+                discard_until_sync = !handle_describe(
                     &mut response,
                     &runtime,
                     auth_context.as_ref(),
@@ -578,7 +740,7 @@ where
             FrontendMessage::Execute(msg) => {
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                handle_execute(
+                discard_until_sync = !handle_execute(
                     &mut response,
                     &runtime,
                     auth_context.as_ref(),
@@ -608,7 +770,7 @@ where
                 discard_until_sync = false;
                 write_frame(
                     &mut stream,
-                    &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+                    &BackendMessage::ReadyForQuery(transaction_status()),
                 )
                 .await?;
             }
@@ -625,7 +787,7 @@ where
                 .await?;
                 write_frame(
                     &mut stream,
-                    &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+                    &BackendMessage::ReadyForQuery(transaction_status()),
                 )
                 .await?;
             }
@@ -638,7 +800,7 @@ where
                 .await?;
                 write_frame(
                     &mut stream,
-                    &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+                    &BackendMessage::ReadyForQuery(transaction_status()),
                 )
                 .await?;
             }
@@ -649,6 +811,7 @@ where
 async fn handle_parse<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
     prepared_registry: &PreparedRegistry,
     prepared: &mut HashMap<String, PgPreparedStatement>,
     portals: &HashMap<String, PgPortal>,
@@ -657,9 +820,17 @@ async fn handle_parse<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    let inferred_param_type_oids = infer_pg_cast_param_type_oids(&msg.query);
-    let sql = rewrite_pg_parameter_casts(&msg.query);
-    let prepared_query = match prepared_registry.prepare(runtime, &sql) {
+    let query = match pg_query_body(&msg.query) {
+        Ok(body) => body,
+        Err(message) => {
+            send_error(stream, "42601", message).await?;
+            return Ok(false);
+        }
+    };
+    let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
+    let sql = rewrite_pg_parameter_casts(query);
+    let plan = (!sql.is_empty()).then(|| prepared_registry.prepare(runtime, &sql));
+    let prepared_query = match plan.transpose() {
         Ok(prepared_query) => prepared_query,
         Err(err) => {
             let message = err.to_string();
@@ -672,22 +843,34 @@ where
         }
     };
     let mut param_type_oids = msg.param_type_oids;
-    if param_type_oids.is_empty() {
-        param_type_oids.resize(prepared_query.parameter_count, PgOid::Unknown.as_u32());
+    let count = prepared_query.map_or(0, |query| query.parameter_count);
+    if param_type_oids.len() < count {
+        param_type_oids.resize(count, PgOid::Unknown.as_u32());
     }
     for (idx, oid) in inferred_param_type_oids {
-        if idx >= param_type_oids.len() {
-            param_type_oids.resize(idx + 1, PgOid::Unknown.as_u32());
+        if let Some(slot) = param_type_oids.get_mut(idx) {
+            if *slot == 0 || *slot == PgOid::Unknown.as_u32() {
+                *slot = oid;
+            }
         }
-        if param_type_oids[idx] == PgOid::Unknown.as_u32() {
-            param_type_oids[idx] = oid;
+    }
+    if let Some(plan) = prepared_query {
+        if param_type_oids
+            .iter()
+            .any(|oid| *oid == 0 || *oid == PgOid::Unknown.as_u32())
+        {
+            execute_with_pg_auth_context(auth_context, || {
+                prepared_registry.with_shape(plan.id, |shape| {
+                    super::parameters::infer_param_oids(runtime, shape, &mut param_type_oids);
+                })
+            });
         }
     }
     let replaced = prepared.insert(
         msg.statement,
         PgPreparedStatement {
             sql,
-            prepared_id: prepared_query.id,
+            prepared_id: prepared_query.map(|query| query.id),
             param_type_oids,
         },
     );
@@ -709,7 +892,7 @@ async fn handle_bind<S>(
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::BindMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -720,11 +903,21 @@ where
             &format!("prepared statement {:?} does not exist", msg.statement),
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     };
+    if msg.params.len() != stmt.param_type_oids.len() {
+        send_error(
+            stream,
+            "08P01",
+            "Bind parameter count differs from prepared statement",
+        )
+        .await?;
+        return Ok(false);
+    }
     if msg.result_format_codes.iter().any(|code| *code != 0)
-        && prepared_registry
-            .insert_on_conflict_do_select(stmt.prepared_id)
+        && stmt
+            .prepared_id
+            .and_then(|id| prepared_registry.insert_on_conflict_do_select(id))
             .is_some()
     {
         send_error(
@@ -733,14 +926,14 @@ where
             "ON CONFLICT DO SELECT supports text results over PostgreSQL wire",
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     }
 
     let params = match bind_pg_params(stmt, &msg) {
         Ok(params) => params,
         Err(err) => {
             send_error(stream, "22023", &err).await?;
-            return Ok(());
+            return Ok(false);
         }
     };
     let replaced = portals.insert(
@@ -763,7 +956,8 @@ where
             portals,
         );
     }
-    write_frame(stream, &BackendMessage::BindComplete).await
+    write_frame(stream, &BackendMessage::BindComplete).await?;
+    Ok(true)
 }
 
 async fn handle_describe<S>(
@@ -774,7 +968,7 @@ async fn handle_describe<S>(
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::DescribeMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -787,20 +981,23 @@ where
                     &format!("prepared statement {:?} does not exist", msg.name),
                 )
                 .await?;
-                return Ok(());
+                return Ok(false);
             };
             write_frame(
                 stream,
                 &BackendMessage::ParameterDescription(stmt.param_type_oids.clone()),
             )
             .await?;
-            if let Some(insert) = prepared_registry.insert_on_conflict_do_select(stmt.prepared_id) {
-                emit_insert_conflict_description(stream, runtime, auth_context, &insert).await?;
-                Ok(())
+            if let Some(insert) = stmt
+                .prepared_id
+                .and_then(|id| prepared_registry.insert_on_conflict_do_select(id))
+            {
+                return emit_insert_conflict_description(stream, runtime, auth_context, &insert)
+                    .await;
             } else if is_ask_query(&stmt.sql) {
-                emit_ask_row_description(stream).await
+                emit_ask_row_description(stream).await?;
             } else {
-                write_frame(stream, &BackendMessage::NoData).await
+                write_frame(stream, &BackendMessage::NoData).await?;
             }
         }
         DescribeTarget::Portal => {
@@ -811,24 +1008,26 @@ where
                     &format!("portal {:?} does not exist", msg.name),
                 )
                 .await?;
-                return Ok(());
+                return Ok(false);
             };
-            if let Some(insert) = prepared_registry.insert_on_conflict_do_select(portal.prepared_id)
-            {
+            let Some(prepared_id) = portal.prepared_id else {
+                write_frame(stream, &BackendMessage::NoData).await?;
+                return Ok(true);
+            };
+            if let Some(insert) = prepared_registry.insert_on_conflict_do_select(prepared_id) {
                 portal.row_description_sent =
                     emit_insert_conflict_description(stream, runtime, auth_context, &insert)
                         .await?;
-                Ok(())
+                return Ok(portal.row_description_sent);
             } else if is_ask_query(&portal.sql) {
                 emit_ask_row_description(stream).await?;
                 portal.row_description_sent = true;
-                Ok(())
             } else if is_row_returning_query(&portal.sql) {
                 let result = match execute_pg_query_result(
                     runtime,
                     auth_context,
                     prepared_registry,
-                    portal.prepared_id,
+                    prepared_id,
                     &portal.sql,
                     &portal.params,
                 ) {
@@ -836,19 +1035,19 @@ where
                     Err(err) => {
                         let code = classify_sqlstate(&err);
                         send_error(stream, code, &err).await?;
-                        return Ok(());
+                        return Ok(false);
                     }
                 };
                 emit_row_description_for_result(stream, &result).await?;
                 portal.row_description_sent = true;
                 portal.result = Some(result);
                 portal.row_offset = 0;
-                Ok(())
             } else {
-                write_frame(stream, &BackendMessage::NoData).await
+                write_frame(stream, &BackendMessage::NoData).await?;
             }
         }
     }
+    Ok(true)
 }
 
 async fn handle_execute<S>(
@@ -858,7 +1057,7 @@ async fn handle_execute<S>(
     prepared_registry: &PreparedRegistry,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::ExecuteMessage,
-) -> Result<(), PgWireError>
+) -> Result<bool, PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -869,17 +1068,21 @@ where
             &format!("portal {:?} does not exist", msg.portal),
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     };
-    match prepared_registry.ddl_epoch(portal.prepared_id) {
+    let Some(prepared_id) = portal.prepared_id else {
+        write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
+        return Ok(true);
+    };
+    match prepared_registry.ddl_epoch(prepared_id) {
         Some(epoch) if epoch != runtime.ddl_epoch() => {
             send_error(stream, "XX000", "prepared_needs_replan").await?;
-            return Ok(());
+            return Ok(false);
         }
         Some(_) => {}
         None => {
             send_error(stream, "26000", "prepared statement does not exist").await?;
-            return Ok(());
+            return Ok(false);
         }
     }
     if portal.result.is_none() {
@@ -887,7 +1090,7 @@ where
             runtime,
             auth_context,
             prepared_registry,
-            portal.prepared_id,
+            prepared_id,
             &portal.sql,
             &portal.params,
         ) {
@@ -898,7 +1101,7 @@ where
             Err(err) => {
                 let code = classify_sqlstate(&err);
                 send_error(stream, code, &err).await?;
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -917,16 +1120,17 @@ where
             portal.result = None;
             portal.row_offset = 0;
             portal.row_description_sent = false;
-            Ok(())
+            Ok(true)
         }
         Ok(PortalExecution::Suspended { next_row_offset }) => {
             portal.row_offset = next_row_offset;
             portal.row_description_sent = true;
-            Ok(())
+            Ok(true)
         }
         Err(err) => {
             let code = classify_sqlstate(&err);
-            send_error(stream, code, &err).await
+            send_error(stream, code, &err).await?;
+            Ok(false)
         }
     }
 }
@@ -942,21 +1146,22 @@ where
     S: AsyncWrite + Unpin,
 {
     let prepared_id = match msg.target {
-        DescribeTarget::Statement => prepared.remove(&msg.name).map(|stmt| stmt.prepared_id),
-        DescribeTarget::Portal => portals.remove(&msg.name).map(|portal| portal.prepared_id),
+        DescribeTarget::Statement => prepared.remove(&msg.name).and_then(|stmt| stmt.prepared_id),
+        DescribeTarget::Portal => portals
+            .remove(&msg.name)
+            .and_then(|portal| portal.prepared_id),
     };
-    if let Some(prepared_id) = prepared_id {
-        release_prepared_if_unreferenced(prepared_registry, prepared_id, prepared, portals);
-    }
+    release_prepared_if_unreferenced(prepared_registry, prepared_id, prepared, portals);
     write_frame(stream, &BackendMessage::CloseComplete).await
 }
 
 fn release_prepared_if_unreferenced(
     prepared_registry: &PreparedRegistry,
-    prepared_id: PreparedId,
+    prepared_id: Option<PreparedId>,
     prepared: &HashMap<String, PgPreparedStatement>,
     portals: &HashMap<String, PgPortal>,
 ) {
+    let Some(id) = prepared_id else { return };
     let statement_references_id = prepared
         .values()
         .any(|statement| statement.prepared_id == prepared_id);
@@ -964,7 +1169,7 @@ fn release_prepared_if_unreferenced(
         .values()
         .any(|portal| portal.prepared_id == prepared_id);
     if !statement_references_id && !portal_references_id {
-        prepared_registry.release(prepared_id);
+        prepared_registry.release(id);
     }
 }
 
@@ -1004,6 +1209,9 @@ fn execute_pg_query_result(
     sql: &str,
     params: &[ParamValue],
 ) -> Result<crate::runtime::OwnedQueryResult, String> {
+    if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
+        return result.map_err(|error| error.to_string());
+    }
     let executor = QueryRequestExecutor::new(runtime, prepared_registry);
     let bound = executor
         .bind(QueryRequest::prepared(prepared_id, params.to_vec()))
@@ -1196,7 +1404,7 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
     out
 }
 
-fn pg_cast_type_oid(ty: &str) -> Option<u32> {
+pub(super) fn pg_cast_type_oid(ty: &str) -> Option<u32> {
     let lower = ty.to_ascii_lowercase();
     let short = lower.rsplit('.').next().unwrap_or(lower.as_str());
     let oid = match short {
@@ -1265,7 +1473,7 @@ async fn authenticate_startup<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
     config: &PgWireConfig,
-    over_tls: bool,
+    tls: Option<TlsBinding<'_>>,
     params: &super::protocol::StartupParams,
 ) -> Result<Option<Option<PgAuthContext>>, PgWireError>
 where
@@ -1274,8 +1482,7 @@ where
     let auth_store = runtime.auth_store().filter(|store| store.is_enabled());
     let Some(auth_store) = auth_store else {
         // No credentials configured: trust survives for loopback only.
-        if is_loopback_bind(&config.bind_addr) {
-            send_startup_ready(stream, config, params).await?;
+        if !config.scram_auth && is_loopback_bind(&config.bind_addr) {
             return Ok(Some(None));
         }
         send_error(stream, "28P01", "password authentication failed").await?;
@@ -1286,7 +1493,15 @@ where
     // non-loopback link: it would traverse the network in the clear.
     // Clients must connect with `sslmode=require` (TLS) to authenticate
     // against a remote bind.
-    if !over_tls && !is_loopback_bind(&config.bind_addr) {
+    if config.scram_auth {
+        let principal =
+            crate::auth::UserId::from_parts(params.get("tenant"), params.get("user").unwrap_or(""));
+        let context =
+            super::scram::authenticate(stream, &auth_store, principal, tls.and_then(|tls| tls.0))
+                .await?;
+        return Ok(context.map(Some));
+    }
+    if tls.is_none() && !is_loopback_bind(&config.bind_addr) {
         send_error(
             stream,
             "28000",
@@ -1319,7 +1534,6 @@ where
         }
     };
 
-    send_startup_ready(stream, config, params).await?;
     Ok(Some(Some(PgAuthContext {
         username: session.username,
         role: session.role,
@@ -1332,6 +1546,7 @@ async fn send_startup_ready<S>(
     stream: &mut S,
     config: &PgWireConfig,
     params: &super::protocol::StartupParams,
+    session: &Session,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
@@ -1363,31 +1578,56 @@ where
         .await?;
     }
 
-    // BackendKeyData: (pid, secret_key). CancelRequest is not honoured
-    // yet, but the key is what a future cancel path authenticates on, so
-    // it is random per connection rather than a constant a client could
-    // learn once and reuse against every session.
     write_frame(
         stream,
         &BackendMessage::BackendKeyData {
-            pid: std::process::id(),
-            key: random_cancel_key(),
+            pid: session.pid,
+            key: session.key().to_vec(),
         },
     )
     .await?;
 
-    write_frame(
-        stream,
-        &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-    )
-    .await?;
+    write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
     Ok(())
+}
+
+/// Skip empty statements and leading PostgreSQL comments. Stop at the first SQL
+/// token so comment markers in literals, identifiers or dollar-quotes stay intact.
+fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
+    loop {
+        sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
+        if let Some(comment) = sql.strip_prefix("--") {
+            sql = comment.find(['\r', '\n']).map_or("", |end| &comment[end..]);
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            let bytes = comment.as_bytes();
+            let mut depth = 1;
+            let mut pos = 0;
+            while depth > 0 {
+                match bytes.get(pos..pos + 2) {
+                    Some(b"/*") => {
+                        depth += 1;
+                        pos += 2;
+                    }
+                    Some(b"*/") => {
+                        depth -= 1;
+                        pos += 2;
+                    }
+                    Some(_) => pos += 1,
+                    None => return Err("unterminated /* comment"),
+                }
+            }
+            sql = &comment[pos..];
+        } else {
+            return Ok(sql);
+        }
+    }
 }
 
 async fn handle_simple_query<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
+    logical_db: Option<&str>,
     sql: &str,
 ) -> Result<(), PgWireError>
 where
@@ -1395,23 +1635,41 @@ where
 {
     // Empty query convention: PG emits EmptyQueryResponse instead of a
     // CommandComplete. Some clients (psql `\;`) rely on this.
-    if sql.trim().is_empty() {
+    let sql = match pg_query_body(sql) {
+        Ok(body) => body,
+        Err(message) => {
+            send_error(stream, "42601", message).await?;
+            return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+        }
+    };
+    if sql.is_empty() {
         write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
-        write_frame(
-            stream,
-            &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-        )
-        .await?;
+        write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
         return Ok(());
     }
 
+    if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
+        match result {
+            Ok(result) => emit_success_result(stream, &result).await?,
+            Err(error) => {
+                send_error(
+                    stream,
+                    classify_sqlstate(&error.to_string()),
+                    &crate::api::client_facing_message(&error),
+                )
+                .await?
+            }
+        }
+        return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+    }
+    if let Some(db) = logical_db {
+        if super::replication::command(stream, runtime, auth_context, db, sql).await? {
+            return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+        }
+    }
     if let Some(tag) = pg_session_compat_command_tag(sql) {
         write_frame(stream, &BackendMessage::CommandComplete(tag.to_string())).await?;
-        write_frame(
-            stream,
-            &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-        )
-        .await?;
+        write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
         return Ok(());
     }
 
@@ -1450,11 +1708,7 @@ where
         }
     }
 
-    write_frame(
-        stream,
-        &BackendMessage::ReadyForQuery(TransactionStatus::Idle),
-    )
-    .await?;
+    write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
     Ok(())
 }
 
@@ -1706,6 +1960,8 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
         "insert" => format!("INSERT 0 {}", result.affected_rows),
         "update" => format!("UPDATE {}", result.affected_rows),
         "delete" => format!("DELETE {}", result.affected_rows),
+        "rollback_to_savepoint" => "ROLLBACK".into(),
+        "release_savepoint" => "RELEASE".into(),
         other => other.to_uppercase(),
     }
 }
@@ -1879,10 +2135,61 @@ fn record_field_names(record: &UnifiedRecord) -> Vec<String> {
         .collect()
 }
 
-async fn send_error<S>(stream: &mut S, code: &str, message: &str) -> Result<(), PgWireError>
+fn transaction_status() -> TransactionStatus {
+    SESSION
+        .try_with(Session::status)
+        .unwrap_or(TransactionStatus::Idle)
+}
+
+const FAILED_TRANSACTION: &str =
+    "current transaction is aborted, commands ignored until end of transaction block";
+
+fn recover_failed_transaction(
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
+    sql: &str,
+) -> Option<Result<crate::runtime::OwnedQueryResult, crate::RedDBError>> {
+    if transaction_status() != TransactionStatus::Failed {
+        return None;
+    }
+    use reddb_rql::ast::TxnControl;
+    let sql = match reddb_rql::modes::parse_multi(sql) {
+        Ok(QueryExpr::TransactionControl(TxnControl::Commit | TxnControl::Rollback)) => "ROLLBACK",
+        Ok(QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(_))) => sql,
+        _ => return Some(Err(crate::RedDBError::Query(FAILED_TRANSACTION.into()))),
+    };
+    let result = run_runtime_blocking(|| {
+        execute_with_pg_auth_context(auth_context, || {
+            runtime
+                .execute_query(sql)
+                .and_then(|result| runtime.own_query_result(result))
+        })
+    });
+    if result.is_ok() {
+        SESSION.with(|session| {
+            session
+                .failed
+                .store(false, std::sync::atomic::Ordering::Relaxed)
+        });
+    }
+    Some(result)
+}
+
+pub(super) async fn send_error<S>(
+    stream: &mut S,
+    code: &str,
+    message: &str,
+) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
+    if transaction_status() == TransactionStatus::InTransaction {
+        SESSION.with(|session| {
+            session
+                .failed
+                .store(true, std::sync::atomic::Ordering::Relaxed)
+        });
+    }
     write_frame(
         stream,
         &BackendMessage::ErrorResponse {
@@ -1899,6 +2206,12 @@ where
 /// common psql / JDBC paths.
 fn classify_sqlstate(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
+    if msg.contains(FAILED_TRANSACTION) {
+        return "25P02";
+    }
+    if lower.contains("duration:query_cancelled:request_deadline") {
+        return "57014";
+    }
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
     if detail == "division by zero" {
         "22012" // division_by_zero
@@ -1959,13 +2272,172 @@ mod tests {
     use reddb_rql::modes::QueryMode;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn pg_transactions_are_session_scoped_and_report_failed_state() {
+        let rt = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        rt.execute_query("CREATE TABLE session_tx (id INT)")
+            .expect("create table");
+        let sessions = Arc::new(Mutex::new(Sessions::default()));
+        let connect = || {
+            let (io, peer) = tokio::io::duplex(8192);
+            let server = tokio::spawn(handle_connection(
+                io,
+                rt.clone(),
+                Default::default(),
+                None,
+                sessions.clone(),
+            ));
+            (server, peer)
+        };
+        async fn query(
+            io: &mut tokio::io::DuplexStream,
+            sql: &str,
+            status: u8,
+        ) -> Vec<(u8, Vec<u8>)> {
+            write_frontend_frame(io, b'Q', cstring_body(sql)).await;
+            let frames = read_until_ready(io).await;
+            assert_eq!(
+                frames.last().expect("ready"),
+                &(b'Z', vec![status]),
+                "{sql}"
+            );
+            frames
+        }
+        let (one, mut a) = connect();
+        let (two, mut b) = connect();
+        for client in [&mut a, &mut b] {
+            write_startup(client).await;
+            read_until_ready(client).await;
+            let frames = query(client, "BEGIN", b'T').await;
+            assert_eq!(frames[0].0, b'C');
+        }
+        query(&mut a, "SAVEPOINT here", b'T').await;
+        query(&mut a, "SELECT * FROM absent_table", b'E').await;
+        let blocked = query(&mut a, "SELECT 1", b'E').await;
+        assert_eq!(error_response_field(&blocked[0].1, b'C'), Some("25P02"));
+        query(&mut a, "ROLLBACK TO SAVEPOINT here", b'T').await;
+        query(&mut a, "INSERT INTO session_tx (id) VALUES (7)", b'T').await;
+        drop(a);
+        one.await.expect("first task").expect("disconnect");
+        query(&mut b, "ROLLBACK", b'I').await;
+        let remaining = query(&mut b, "SELECT id FROM session_tx", b'I').await;
+        assert!(!remaining.iter().any(|(tag, _)| *tag == b'D'));
+        drop(b);
+        two.await.expect("second task").expect("disconnect");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn negotiated_backend_key_cancels_only_the_running_query() {
+        use super::super::protocol::{PG_CANCEL_REQUEST, PG_PROTOCOL_V3_2};
+        use std::time::Duration;
+
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        runtime
+            .execute_query("CREATE TABLE cancel_test (id INT)")
+            .expect("create");
+        runtime
+            .execute_query("INSERT INTO cancel_test (id) VALUES (1)")
+            .expect("insert");
+        let config = Arc::new(PgWireConfig::default());
+        let sessions = Arc::new(Mutex::new(Sessions::default()));
+        let (io, mut client) = tokio::io::duplex(4096);
+        let server = tokio::spawn(handle_connection(
+            io,
+            runtime.clone(),
+            config.clone(),
+            None,
+            sessions.clone(),
+        ));
+        write_startup_version(
+            &mut client,
+            PG_PROTOCOL_V3_2 + 1,
+            &[("user", "reddb"), ("_pq_.extra", "1")],
+        )
+        .await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(frames[0].0, b'v');
+        assert_eq!(&frames[0].1[..4], &PG_PROTOCOL_V3_2.to_be_bytes());
+        assert_eq!(&frames[0].1[4..], b"\0\0\0\x01_pq_.extra\0");
+        let (_, key_data) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'K')
+            .expect("backend key");
+        assert_eq!(key_data.len(), 4 + 32);
+        let cancel = |key: Vec<u8>| {
+            let (io, mut out) = tokio::io::duplex(512);
+            let handler = tokio::spawn(handle_connection(
+                io,
+                runtime.clone(),
+                config.clone(),
+                None,
+                sessions.clone(),
+            ));
+            async move {
+                out.write_u32(8 + key.len() as u32).await.expect("length");
+                out.write_u32(PG_CANCEL_REQUEST).await.expect("cancel code");
+                out.write_all(&key).await.expect("key");
+                assert_eq!(
+                    out.read(&mut [0u8]).await.expect("cancel closes silently"),
+                    0
+                );
+                handler.await.expect("cancel task").expect("cancel");
+            }
+        };
+        cancel(key_data.clone()).await; // Idle cancellation must not affect the next command.
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let started = Mutex::new(Some(started));
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, _| {
+                if table == "cancel_test" {
+                    if let Some(sender) = started.lock().expect("hook").take() {
+                        sender.send(()).expect("test awaits mutation");
+                        resume
+                            .lock()
+                            .expect("hook")
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("release mutation");
+                    }
+                }
+            })));
+        write_frontend_frame(
+            &mut client,
+            b'Q',
+            cstring_body("DELETE FROM cancel_test WHERE id = 1"),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("query reached engine")
+            .expect("worker");
+        cancel(key_data.clone()).await;
+        release.send(()).expect("resume");
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(frames[0].0, b'E');
+        assert_eq!(error_response_field(&frames[0].1, b'C'), Some("57014"));
+        write_frontend_frame(
+            &mut client,
+            b'Q',
+            cstring_body("SELECT id FROM cancel_test"),
+        )
+        .await;
+        let frames = read_until_ready(&mut client).await;
+        assert!(frames
+            .iter()
+            .any(|(tag, data)| *tag == b'D' && data.ends_with(b"1")));
+        drop(client);
+        server.await.expect("session task").expect("session closed");
+    }
+
     async fn assert_pg_password_rejected(auth: Arc<AuthStore>, username: &str, password: &str) {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         runtime.set_auth_store(auth);
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2016,7 +2488,7 @@ mod tests {
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2097,7 +2569,7 @@ mod tests {
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2133,12 +2605,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extended_query_errors_discard_the_batch_until_sync() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        write_frontend_frame(&mut client, b'P', parse_body("p", "SELECT $1::int", &[0])).await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'S', "p")).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(frames[1], (b't', vec![0, 1, 0, 0, 0, 23]));
+        for (tag, body, sqlstate) in [
+            (b'B', bind_body("", "p", &[], &[], &[]), "08P01"),
+            (b'D', describe_body(b'P', "missing"), "34000"),
+            (b'E', execute_body("missing", 0), "34000"),
+        ] {
+            write_frontend_frame(&mut client, tag, body).await;
+            write_frontend_frame(&mut client, b'P', parse_body("ignored", "", &[])).await;
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            let frames = read_until_ready(&mut client).await;
+            assert_eq!(
+                frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+                b"EZ"
+            );
+            assert_eq!(error_response_field(&frames[0].1, b'C'), Some(sqlstate));
+        }
+        write_frontend_frame(&mut client, b'Q', cstring_body("SELECT 1")).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"TDCZ"
+        );
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_query_cycles_keep_the_session_usable() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        for sql in ["-- ping", " ; /* a /* nested */ b */ ; -- tail\r\n"] {
+            write_frontend_frame(&mut client, b'Q', cstring_body(sql)).await;
+            let frames = read_until_ready(&mut client).await;
+            assert_eq!(frames, [(b'I', vec![]), (b'Z', vec![b'I'])]);
+        }
+
+        write_frontend_frame(&mut client, b'P', parse_body("probe", "/* valid */", &[])).await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'S', "probe")).await;
+        write_frontend_frame(&mut client, b'B', bind_body("p", "probe", &[], &[], &[])).await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'P', "p")).await;
+        write_frontend_frame(&mut client, b'E', execute_body("p", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"1tn2nIZ"
+        );
+        assert_eq!(frames[1].1, [0, 0]);
+
+        write_frontend_frame(&mut client, b'Q', cstring_body("/* unfinished")).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(error_response_field(&frames[0].1, b'C'), Some("42601"));
+        write_frontend_frame(&mut client, b'Q', cstring_body("-- health\rSELECT 1")).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"TDCZ"
+        );
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn extended_parse_bind_execute_returns_rows() {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2247,6 +2809,7 @@ mod tests {
         handle_parse(
             &mut server_io,
             &runtime,
+            None,
             &prepared_registry,
             &mut prepared,
             &portals,
@@ -2318,7 +2881,7 @@ mod tests {
         });
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            handle_connection(server_io, runtime, config, None)
+            handle_connection(server_io, runtime, config, None, Default::default())
                 .await
                 .unwrap();
         });
@@ -2516,8 +3079,16 @@ mod tests {
     }
 
     async fn write_startup_params<W: AsyncWrite + Unpin>(stream: &mut W, params: &[(&str, &str)]) {
+        write_startup_version(stream, super::super::protocol::PG_PROTOCOL_V3, params).await;
+    }
+
+    async fn write_startup_version<W: AsyncWrite + Unpin>(
+        stream: &mut W,
+        version: u32,
+        params: &[(&str, &str)],
+    ) {
         let mut payload = Vec::new();
-        payload.extend_from_slice(&crate::wire::postgres::protocol::PG_PROTOCOL_V3.to_be_bytes());
+        payload.extend_from_slice(&version.to_be_bytes());
         for (name, value) in params {
             push_pg_cstring(&mut payload, name);
             push_pg_cstring(&mut payload, value);
@@ -2643,20 +3214,4 @@ mod tests {
         out.extend_from_slice(value.as_bytes());
         out.push(0);
     }
-}
-
-/// A fresh 32-bit cancel key from the OS CSPRNG. Falls back to a
-/// process/time-derived value only if the CSPRNG is unavailable — the
-/// key guards nothing yet, so refusing the connection would be the
-/// wrong trade.
-fn random_cancel_key() -> u32 {
-    let mut bytes = [0u8; 4];
-    if crate::crypto::os_random::fill_bytes(&mut bytes).is_ok() {
-        return u32::from_le_bytes(bytes);
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    std::process::id() ^ nanos
 }

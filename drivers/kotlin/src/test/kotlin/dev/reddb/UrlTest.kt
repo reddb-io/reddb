@@ -90,6 +90,15 @@ class UrlTest {
         assertEquals("/var/lib/reddb/data.rdb", u.path)
     }
 
+    @Test
+    fun explainsHowToOpenAnAndroidDocument() {
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            Url.parse("content://com.android.externalstorage.documents/document/primary%3Awork.rdb")
+        }
+        assertTrue(error.message.orEmpty().contains("ContentResolver"))
+        assertTrue(error.message.orEmpty().contains("file://"))
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["mongodb://localhost", "ftp://host", "grpc://host", "tcp://host"])
     fun rejectsUnsupportedSchemes(uri: String) {
