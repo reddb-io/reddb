@@ -3873,6 +3873,26 @@ mod streaming_group_memory_tests {
     }
 
     #[test]
+    fn count_star_between_column_aggregates_keeps_their_inputs_aligned() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory server");
+        for sql in [
+            "CREATE TABLE events (g INTEGER, amount INTEGER, stamp INTEGER)",
+            "INSERT INTO events (g, amount, stamp) VALUES (4, 7, NULL), (4, 12, 1)",
+        ] {
+            runtime.execute_query(sql).expect("mixed aggregate fixture");
+        }
+        let result = runtime
+            .execute_query("SELECT g, SUM(amount), COUNT(*), COUNT(stamp) FROM events GROUP BY g")
+            .expect("grouped SQL")
+            .result;
+        assert_eq!(result.records.len(), 1);
+        let row = &result.records[0];
+        assert_eq!(row.get("SUM(amount)"), Some(&Value::Integer(19)));
+        assert_eq!(row.get("COUNT(*)"), Some(&Value::Integer(2)));
+        assert_eq!(row.get("COUNT(stamp)"), Some(&Value::Integer(1)));
+    }
+
+    #[test]
     fn aggregate_output_keeps_last_value_for_colliding_column_names() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory server");
         for sql in [
