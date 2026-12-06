@@ -372,6 +372,7 @@ impl RedDB {
                         == crate::storage::StoragePackaging::SingleFile
                 {
                     self.write_embedded_snapshot(path, "foreign_key_reader_floor")
+                        .map_err(Box::<dyn std::error::Error>::from)
                 } else {
                     self.store.save_to_file(path)
                 };
