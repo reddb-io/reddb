@@ -63,21 +63,26 @@ impl RedDBRuntime {
             return existing_result();
         }
         let contract = self.db().collection_contract_arc(table);
-        let definition = contract.as_ref().and_then(|c| c.table_def.as_ref());
-        if definition.is_none()
-            || query.unique
+        let unsupported = || {
+            RedDBError::Query(
+            "CREATE INDEX CONCURRENTLY supports only non-unique BTREE indexes on declared table columns".into()
+        )
+        };
+        let definition = contract
+            .as_ref()
+            .and_then(|c| c.table_def.as_ref())
+            .ok_or_else(unsupported)?;
+        if query.unique
             || query.method != IndexMethod::BTree
             || query.columns.iter().any(|c| c.contains('.'))
         {
-            return Err(RedDBError::Query("CREATE INDEX CONCURRENTLY supports only non-unique BTREE indexes on declared table columns".into()));
+            return Err(unsupported());
         }
-        if let Some(missing) = query.columns.iter().find(|c| {
-            !definition
-                .expect("checked SQL table")
-                .columns
-                .iter()
-                .any(|d| d.name == **c)
-        }) {
+        if let Some(missing) = query
+            .columns
+            .iter()
+            .find(|c| !definition.columns.iter().any(|d| d.name == **c))
+        {
             return Err(RedDBError::Query(format!(
                 "column '{missing}' does not exist"
             )));
@@ -179,6 +184,23 @@ impl RedDBRuntime {
         }
         if exists() {
             return existing_result();
+        }
+        let current_contract = self.db().collection_contract_arc(table);
+        if current_contract.as_ref().and_then(|c| c.table_def.as_ref()) != Some(definition) {
+            return Err(retry());
+        }
+        if query.columns.len() == 1 {
+            let equality_name = descriptor.hash_lookup_name();
+            if live
+                .hash
+                .list_indices(table)
+                .iter()
+                .any(|name| name == equality_name.as_ref())
+            {
+                return Err(RedDBError::Query(format!(
+                    "index backing '{equality_name}' already exists"
+                )));
+            }
         }
         match (base.as_ref(), manager.backing_source()) {
             (Some(old), Some(current)) if Arc::ptr_eq(old, &current) => {}
