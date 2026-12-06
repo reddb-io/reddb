@@ -514,33 +514,38 @@ impl RedDBServer {
             .into_iter()
             .filter(|contract| contract.declared_model == CollectionModel::Metrics)
         {
-            for_each_visible_metrics_point(&self.runtime, &contract.name, |point| {
-                if point.metric != selector.metric
-                    || eval_time_ns.is_some_and(|time| point.timestamp_ns > time)
-                    || !point_in_metrics_scope(point, scope)
-                {
-                    return;
-                }
-                let labels = prometheus_labels_for_point(point);
-                if !selector_matches(&selector, &labels) {
-                    return;
-                }
-                let series_key = labels
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect::<Vec<_>>();
-                let candidate = PromVectorSample {
-                    labels,
-                    timestamp_ns: point.timestamp_ns,
-                    value: point.value,
-                };
-                match latest_by_series.get(&series_key) {
-                    Some(existing) if existing.timestamp_ns >= candidate.timestamp_ns => {}
-                    _ => {
-                        latest_by_series.insert(series_key, candidate);
+            for_each_visible_metrics_point(
+                &self.runtime,
+                &contract.name,
+                eval_time_ns.map(|end| (0, end)),
+                |point| {
+                    if point.metric != selector.metric
+                        || eval_time_ns.is_some_and(|time| point.timestamp_ns > time)
+                        || !point_in_metrics_scope(point, scope)
+                    {
+                        return;
                     }
-                }
-            })?;
+                    let labels = prometheus_labels_for_point(point);
+                    if !selector_matches(&selector, &labels) {
+                        return;
+                    }
+                    let series_key = labels
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect::<Vec<_>>();
+                    let candidate = PromVectorSample {
+                        labels,
+                        timestamp_ns: point.timestamp_ns,
+                        value: point.value,
+                    };
+                    match latest_by_series.get(&series_key) {
+                        Some(existing) if existing.timestamp_ns >= candidate.timestamp_ns => {}
+                        _ => {
+                            latest_by_series.insert(series_key, candidate);
+                        }
+                    }
+                },
+            )?;
         }
 
         Ok(latest_by_series
@@ -575,39 +580,45 @@ impl RedDBServer {
                 metrics_range_sources(store.as_ref(), &contract, range)
             };
             for source in sources {
-                for_each_visible_metrics_point(&self.runtime, &source.collection, |point| {
-                    if !source.contains(point.timestamp_ns) {
-                        return;
-                    }
-                    if point.metric != selector.metric {
-                        return;
-                    }
-                    if point.timestamp_ns < range.start_ns || point.timestamp_ns > range.end_ns {
-                        return;
-                    }
-                    if !point_in_metrics_scope(point, scope) {
-                        return;
-                    }
-                    let labels = prometheus_labels_for_point(point);
-                    if !selector_matches(&selector, &labels) {
-                        return;
-                    }
-                    let series_key = labels
-                        .iter()
-                        .map(|(name, value)| (name.clone(), value.clone()))
-                        .collect::<Vec<_>>();
-                    samples_by_series
-                        .entry(series_key)
-                        .or_insert_with(|| PromRangeSeries {
-                            labels,
-                            values: Vec::new(),
-                        })
-                        .values
-                        .push(PromRangeValue {
-                            timestamp_ns: point.timestamp_ns,
-                            value: point.value,
-                        });
-                })?;
+                for_each_visible_metrics_point(
+                    &self.runtime,
+                    &source.collection,
+                    Some((range.start_ns, range.end_ns)),
+                    |point| {
+                        if !source.contains(point.timestamp_ns) {
+                            return;
+                        }
+                        if point.metric != selector.metric {
+                            return;
+                        }
+                        if point.timestamp_ns < range.start_ns || point.timestamp_ns > range.end_ns
+                        {
+                            return;
+                        }
+                        if !point_in_metrics_scope(point, scope) {
+                            return;
+                        }
+                        let labels = prometheus_labels_for_point(point);
+                        if !selector_matches(&selector, &labels) {
+                            return;
+                        }
+                        let series_key = labels
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect::<Vec<_>>();
+                        samples_by_series
+                            .entry(series_key)
+                            .or_insert_with(|| PromRangeSeries {
+                                labels,
+                                values: Vec::new(),
+                            })
+                            .values
+                            .push(PromRangeValue {
+                                timestamp_ns: point.timestamp_ns,
+                                value: point.value,
+                            });
+                    },
+                )?;
             }
         }
 
@@ -834,36 +845,41 @@ impl RedDBServer {
             .into_iter()
             .filter(|contract| contract.declared_model == CollectionModel::Metrics)
         {
-            for_each_visible_metrics_point(&self.runtime, &contract.name, |point| {
-                if point.metric != selector.metric {
-                    return;
-                }
-                if point.timestamp_ns < start_ns || point.timestamp_ns > end_ns {
-                    return;
-                }
-                if !point_in_metrics_scope(point, scope) {
-                    return;
-                }
-                let labels = prometheus_labels_for_point(point);
-                if !selector_matches(selector, &labels) {
-                    return;
-                }
-                let series_key = labels
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect::<Vec<_>>();
-                samples_by_series
-                    .entry(series_key)
-                    .or_insert_with(|| PromRangeSeries {
-                        labels,
-                        values: Vec::new(),
-                    })
-                    .values
-                    .push(PromRangeValue {
-                        timestamp_ns: point.timestamp_ns,
-                        value: point.value,
-                    });
-            })?;
+            for_each_visible_metrics_point(
+                &self.runtime,
+                &contract.name,
+                Some((start_ns, end_ns)),
+                |point| {
+                    if point.metric != selector.metric {
+                        return;
+                    }
+                    if point.timestamp_ns < start_ns || point.timestamp_ns > end_ns {
+                        return;
+                    }
+                    if !point_in_metrics_scope(point, scope) {
+                        return;
+                    }
+                    let labels = prometheus_labels_for_point(point);
+                    if !selector_matches(selector, &labels) {
+                        return;
+                    }
+                    let series_key = labels
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect::<Vec<_>>();
+                    samples_by_series
+                        .entry(series_key)
+                        .or_insert_with(|| PromRangeSeries {
+                            labels,
+                            values: Vec::new(),
+                        })
+                        .values
+                        .push(PromRangeValue {
+                            timestamp_ns: point.timestamp_ns,
+                            value: point.value,
+                        });
+                },
+            )?;
         }
         Ok(samples_by_series)
     }
@@ -2310,6 +2326,7 @@ impl RedDBRuntime {
 fn for_each_visible_metrics_point(
     runtime: &RedDBRuntime,
     collection: &str,
+    time_range: Option<(u64, u64)>,
     mut visit: impl FnMut(&crate::storage::TimeSeriesData),
 ) -> RedDBResult<()> {
     let store = runtime.db().store();
@@ -2320,15 +2337,27 @@ fn for_each_visible_metrics_point(
     if runtime.visit_sealed_timeseries_points(collection, &manager, &snapshot, &mut visit)? {
         return Ok(());
     }
-    manager.try_for_each_entity(usize::MAX, |entity| {
-        let EntityData::TimeSeries(point) = &entity.data else {
-            return true;
-        };
-        if crate::runtime::execution_context::entity_visible_with_context(Some(&snapshot), entity) {
-            visit(point);
-        }
-        true
-    })?;
+    let time_filter =
+        time_range
+            .filter(|range| *range != (0, u64::MAX))
+            .map(
+                |(start_ns, end_ns)| reddb_engine::storage::metadata_codec::SealedTimeFilter {
+                    column: None,
+                    start_ns,
+                    end_ns,
+                },
+            );
+    manager.try_scan_for_each_in_time_range(
+        Some(&snapshot),
+        usize::MAX,
+        time_filter,
+        |entity| {
+            if let EntityData::TimeSeries(point) = &entity.data {
+                visit(point);
+            }
+            true
+        },
+    )?;
     Ok(())
 }
 
@@ -2337,7 +2366,7 @@ fn existing_metrics_series_keys(
     collection: &str,
 ) -> RedDBResult<HashSet<String>> {
     let mut keys = HashSet::new();
-    for_each_visible_metrics_point(runtime, collection, |point| {
+    for_each_visible_metrics_point(runtime, collection, None, |point| {
         keys.insert(metrics_series_key(&point.metric, &point.tags));
     })?;
     Ok(keys)

@@ -721,6 +721,17 @@ fn aggregate_rows(
     let mut observed =
         (scalar_count && indexed.is_none() && reddb_engine::storage::scan_metrics::active())
             .then(reddb_engine::storage::scan_metrics::CountScan::default);
+    let hypertable = (manager.has_backing()
+        && !sensitive_query
+        && snapshot
+            .as_ref()
+            .is_none_or(|ctx| ctx.serializable_reader.is_none()))
+    .then(|| db.hypertables().get(table_name))
+    .flatten();
+    let time_filter = effective_filter
+        .as_ref()
+        .zip(hypertable.as_ref())
+        .and_then(|(filter, spec)| super::helpers::sealed_time_filter(spec, query, filter));
     let mut matched_count = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         // ── Lazy record materialisation ──────────────────────────────────
@@ -967,12 +978,16 @@ fn aggregate_rows(
                     return manager.try_for_each_entity_observed(
                         usize::MAX,
                         observed.as_mut(),
+                        time_filter,
                         &mut check,
                     );
                 }
-                manager.try_for_each_entity_observed(usize::MAX, observed.as_mut(), |entity| {
-                    !visible(entity) || visit(entity)
-                })
+                manager.try_for_each_entity_observed(
+                    usize::MAX,
+                    observed.as_mut(),
+                    time_filter,
+                    |entity| !visible(entity) || visit(entity),
+                )
             },
             |entity| {
                 if RedDB::entity_visible_in_collection_at_read(table_name, &manager, entity) {

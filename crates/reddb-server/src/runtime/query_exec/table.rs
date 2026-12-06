@@ -2096,10 +2096,17 @@ fn execute_runtime_canonical_table_query_inner(
         let mut records: Vec<UnifiedRecord> = Vec::new();
         let hydrate_store = store;
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+        let hypertable = manager
+            .has_backing()
+            .then(|| db.hypertables().get(table_name))
+            .flatten();
+        let time_filter = hypertable
+            .as_ref()
+            .and_then(|spec| super::helpers::sealed_time_filter(spec, query, filter));
         if use_parallel {
             let predicate_error = parking_lot::Mutex::new(None);
             let (matching, scan_stats) =
-                manager.try_scan_project_zoned_with_stats(snapshot.as_ref(), &zone_preds, usize::MAX, |entity| {
+                manager.try_scan_project_zoned_with_stats(snapshot.as_ref(), &zone_preds, time_filter, usize::MAX, |entity| {
                     (|| -> RedDBResult<Option<UnifiedRecord>> {
                     if let Some(candidates) = tag_series_candidates.as_ref() {
                         let EntityData::TimeSeries(point) = &entity.data else {
@@ -2177,6 +2184,7 @@ fn execute_runtime_canonical_table_query_inner(
                     manager.try_scan_for_each_zoned_with_stats(
                         snapshot.as_ref(),
                         &zone_preds,
+                        time_filter,
                         usize::MAX,
                         visit,
                     )
@@ -2652,8 +2660,14 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+                let hypertable = manager.has_backing()
+                    .then(|| db.hypertables().get(table_name))
+                    .flatten();
+                let time_filter = hypertable.as_ref().and_then(|spec| {
+                    super::helpers::sealed_time_filter(spec, context.query, filter)
+                });
                 crate::runtime::function_budget::try_scan_result(
-            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+            |visit| manager.try_scan_for_each_in_time_range(snapshot.as_ref(), usize::MAX, time_filter, visit),
             |entity| {
                     if records.len() >= limit {
                         return Ok(false);

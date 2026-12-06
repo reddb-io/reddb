@@ -8,6 +8,10 @@ pub struct ScanMetrics {
     pub page_cache_hits: u64,
     /// Page I/O requested on cache misses, including retried reads. OS cache hits still count.
     pub file_page_reads: u64,
+    /// Packed value selectors skipped from their stored time bounds.
+    pub sealed_rows_pruned: u64,
+    /// Expansions of packed block codec streams on this thread.
+    pub sealed_block_decompressions: u64,
     /// Totals for observed, ungrouped count scans on this statement thread.
     pub count_scan: Option<CountScan>,
 }

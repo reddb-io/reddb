@@ -131,13 +131,14 @@ impl<'a> CheckpointTreeBuilder<'a> {
     }
 
     fn flush(&mut self) -> Result<(), StoreError> {
-        if reddb_engine::storage::metadata_codec::pack_checkpoint_records(
+        let capabilities = reddb_engine::storage::metadata_codec::pack_checkpoint_records(
             &mut self.records,
             self.format_version,
             self.row_blocks,
-        )? {
+        )?;
+        if capabilities != 0 {
             self.pager
-                .fence_required_capabilities(reddb_file::file_format::FILE_CAPABILITY_SEALED_SERIES)
+                .fence_required_capabilities(capabilities)
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         }
         self.tree
