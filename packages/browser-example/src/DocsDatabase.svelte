@@ -1,21 +1,25 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
   import AlertDialog from '../vendor/docs-ds/kits/base/dist/src/AlertDialog.svelte'
   import * as engine from './docs-engine'
-  let { busy = $bindable(false), changed }: { busy: boolean; changed: () => void } = $props()
+  let { busy = $bindable(false), changed, openExplorer }: {
+    busy: boolean; changed: (deleted?: string, lastFile?: boolean) => void; openExplorer: () => void
+  } = $props()
   let name = $state(engine.databaseName()), names = $state<string[]>([])
   let message = $state(''), error = $state(''), deleting = $state(false)
   let upload: HTMLInputElement
-  async function refresh() { name = engine.databaseName(); names = await engine.files() }
-  onMount(() => { void refresh().catch(e => error = e.message) })
-  async function action(fn: () => Promise<void>, success: string, switched = false) {
+  async function refresh() {
+    names = await engine.files()
+    name = names.includes(engine.databaseName()) ? engine.databaseName() : ''
+  }
+  $effect(() => { if (!busy) void refresh().catch(e => error = e.message) })
+  async function action(fn: () => Promise<void>, success: string, switched = false, deleted?: string) {
     if (busy) return
     busy = true; error = ''; message = ''
     try {
       await fn()
-      if (switched) changed()
       await refresh()
+      if (switched) changed(deleted, names.length === 0)
       message = success
     } catch (e) { error = e instanceof Error ? e.message : String(e) }
     finally { name = engine.databaseName(); busy = false }
@@ -33,7 +37,7 @@
   <h3>Local database</h3>
   <p>Selected file: <strong>{name ? name + '.rdb' : 'None'}</strong></p>
   <div class="tools-row">
-    {#if !name}<Button disabled={busy} onclick={() => action(async () => { await engine.openSample() }, 'Sample database opened.', true)}>Open sample database</Button>{/if}
+    {#if !name}<Button disabled={busy} onclick={openExplorer}>Open Data Explorer</Button>{/if}
     {#if names.length}<label>Database <select value={name} disabled={busy} onchange={e => { const selected = e.currentTarget.value; if (selected) void action(() => engine.selectFile(selected), 'Database opened.', true) }}>
       <option value="" disabled>Select a file</option>{#each names as file}<option value={file}>{file}</option>{/each}
     </select></label>{/if}
@@ -48,5 +52,5 @@
   </label>
   {#if message}<p role="status">{message}</p>{/if}
   {#if error}<p class="tool-error" role="alert">{error}</p>{/if}
-  <AlertDialog bind:open={deleting} title="Delete local database?" description={'Permanently remove ' + name + '.rdb from this browser. Query history is kept.'} confirmLabel="Delete file" onconfirm={() => action(() => engine.deleteFile(name), 'Database deleted.', true)}/>
+  <AlertDialog bind:open={deleting} title="Delete local database?" description={'Permanently remove ' + name + '.rdb from this browser and clear ' + (names.length === 1 ? 'this tab’s query history.' : 'its queries from this tab’s history.')} confirmLabel="Delete file" onconfirm={() => action(() => engine.deleteFile(name), 'Database deleted.', true, name)}/>
 </div>

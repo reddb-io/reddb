@@ -42,6 +42,9 @@
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let title = $state('Query result'), error = $state(''), status = $state('')
   let result = $state.raw<Result>(), edges = $state.raw<Rows>(), tables = $state<string[]>([])
+  let setup = $state<{ note: string; resume: () => Promise<void> }>()
+  let progress = $state<{ label: string; fraction?: number }>()
+  const report: engine.Progress = (label, fraction) => { progress = { label, fraction } }
   let cityCountries = $state.raw(new Map<string, string>())
   let airports = $state.raw(new Map<string, string>())
   let editor = $state<HTMLTextAreaElement>()
@@ -61,9 +64,26 @@
     try { sessionStorage.setItem(historyKey, JSON.stringify(entries)); storageNote = '' }
     catch { storageNote = 'Session storage is unavailable or full. New queries are kept on this page.' }
   }
-  function resetResult() {
+  function resetResult(deleted?: string, lastFile = false) {
     result = undefined; edges = undefined; tables = []; error = ''; status = ''
+    setup = undefined; progress = undefined
+    if (deleted) save(lastFile ? [] : history.filter(entry => entry.source !== deleted))
     if (isFlightMode(mode)) { mode = ''; airports = new Map(); cityCountries = new Map() }
+  }
+  function needsSetup(e: unknown, resume: () => Promise<void>) {
+    if (!(e instanceof engine.SampleRequired)) return false
+    if (drawerOpen) setup = { note: e.message, resume }
+    return true
+  }
+  async function confirmSetup() {
+    if (busy || !setup) return
+    const { resume } = setup
+    busy = true; error = ''
+    try { await engine.connect(report, true) }
+    catch (e) { error = e instanceof Error ? e.message : String(e); return }
+    finally { busy = false; progress = undefined }
+    setup = undefined
+    if (drawerOpen) await resume()
   }
 
   async function execute() {
@@ -84,12 +104,13 @@
     try {
       if (flight) {
         phase = 'Load airport catalog'
-        const catalog = await engine.flightCatalog()
+        const catalog = await engine.flightCatalog(report)
         airports = catalog.airports; cityCountries = catalog.cityCountries
         finishPhase()
       }
       phase = 'Wasm query'
-      const data = await engine.query(statement)
+      const data = await engine.query(statement, report)
+      if (/^(CREATE|DROP|ALTER)\b/i.test(statement.trim())) tables = []
       finishPhase()
       const mutation = /^(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b/i.test(statement.trim()) && data.columns[0] === 'affectedRows'
       summary = mutation ? String(data.rows[0]?.[0] ?? 0) + ' rows affected' : data.rows.length + ' rows returned'
@@ -108,21 +129,20 @@
       } else result = data
       if (data.columns.includes('origin') && data.columns.includes('destination')) edges = data
     } catch (e) {
+      if (needsSetup(e, execute)) return
       finishPhase()
       error = e instanceof Error ? e.message : String(e)
-    } finally {
-      status = error ? 'Failed' : summary
-      save([...history, {
-        id: crypto.randomUUID(), sql: statement, mode: algorithm, start, end, method: statement.trim().split(/\s+/)[0].toUpperCase(),
-        target: flight ? start + ' → ' + end + ' · ' + criterion : statement.trim().replace(/^\S+\s*/, ''),
-        source: engine.databaseName() || 'Wasm', timeLabel: time.toLocaleTimeString(),
-        startedAt: performance.timeOrigin + began, durationMs: performance.now() - began, phases,
-        status: error ? 'Error' : 'OK', requestBody: flight ? engine.catalogSql + ';\n\n' + statement : statement,
-        responseBody: flight && result ? summary + '\n' + result.summary : summary,
-        error: error || undefined,
-      }])
-      busy = false
-    }
+    } finally { busy = false; progress = undefined }
+    status = error ? 'Failed' : summary
+    save([...history, {
+      id: crypto.randomUUID(), sql: statement, mode: algorithm, start, end, method: statement.trim().split(/\s+/)[0].toUpperCase(),
+      target: flight ? start + ' → ' + end + ' · ' + criterion : statement.trim().replace(/^\S+\s*/, ''),
+      source: engine.databaseName() || 'Wasm', timeLabel: time.toLocaleTimeString(),
+      startedAt: performance.timeOrigin + began, durationMs: performance.now() - began, phases,
+      status: error ? 'Error' : 'OK', requestBody: flight ? engine.catalogSql + ';\n\n' + statement : statement,
+      responseBody: flight && result ? summary + '\n' + result.summary : summary,
+      error: error || undefined,
+    }])
   }
   async function requestFare(refresh: boolean) {
     if (busy) return
@@ -133,6 +153,8 @@
     let responseBody = ''
     let responseHeaders: [string, string][] = []
     try {
+      await engine.connect(report)
+      report('Requesting the latest fare…')
       const response = await fetchFare(refresh)
       responseHeaders = [...response.headers]
       const body = await response.json()
@@ -141,23 +163,23 @@
       responseBody = JSON.stringify(body)
       if (!response.ok) throw new Error(body.error || status)
       result = { columns: ['Quote'], rows: [[body]] }
-    } catch (e) { error = e instanceof Error ? e.message : String(e) }
-    finally {
-      const durationMs = performance.now() - began
-      save([...history, { id: crypto.randomUUID(), sql, mode: '', start: '', end: '', method: 'GET', target,
-        source: engine.databaseName() || 'Browser API', timeLabel: time.toLocaleTimeString(),
-        startedAt: performance.timeOrigin + began, durationMs, status: error ? 'Error' : 'OK',
-        phases: [{ label: title, startMs: 0, durationMs }], requestBody: 'GET ' + target,
-        responseHeaders, responseBody, error: error || undefined }])
-      busy = false
-    }
+    } catch (e) {
+      if (needsSetup(e, () => requestFare(refresh))) return
+      error = e instanceof Error ? e.message : String(e)
+    } finally { busy = false; progress = undefined }
+    const durationMs = performance.now() - began
+    save([...history, { id: crypto.randomUUID(), sql, mode: '', start: '', end: '', method: 'GET', target,
+      source: engine.databaseName() || 'Browser API', timeLabel: time.toLocaleTimeString(),
+      startedAt: performance.timeOrigin + began, durationMs, status: error ? 'Error' : 'OK',
+      phases: [{ label: title, startMs: 0, durationMs }], requestBody: 'GET ' + target,
+      responseHeaders, responseBody, error: error || undefined }])
   }
   async function browse() {
     if (busy) return
     busy = true; error = ''
-    try { tables = (await engine.openSample()).tables }
-    catch (e) { error = e instanceof Error ? e.message : String(e) }
-    finally { busy = false }
+    try { tables = (await engine.openSample(report)).tables }
+    catch (e) { if (!needsSetup(e, browse)) error = e instanceof Error ? e.message : String(e) }
+    finally { busy = false; progress = undefined }
   }
   function inspect(table: string) {
     if (!tables.includes(table) || busy) return
@@ -194,7 +216,7 @@
   }
   onMount(() => {
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
-    const open = () => { drawerOpen = true; if (!result && !busy) void browse() }
+    const open = () => { drawerOpen = true; if (!tables.length && !busy && !setup) void browse() }
     const fareLab = Boolean(document.querySelector('[data-fare-request]'))
     if (fareLab) navigator.serviceWorker?.addEventListener('message', serveFareRequests)
     const examples = (event: MouseEvent) => {
@@ -257,7 +279,7 @@
           <chart.default label="Query waterfall" data={intervals} formatTime={ms} formatDuration={ms} height={Math.max(90, intervals.length * 19 + 48)}/>
         {/await}
       {:else}<p class="tool-message">Run a matching query to see its timing.</p>{/if}
-    {:else}<DocsDatabase bind:busy changed={resetResult}/>{/if}
+    {:else}<DocsDatabase bind:busy changed={resetResult} openExplorer={() => { drawerOpen = true; void browse() }}/>{/if}
   {/snippet}
 </DeveloperPanel>
 {/key}
@@ -271,4 +293,6 @@
   </div>
 {/if}
 </div>
-<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} bind:mode bind:source bind:target {airports} {cityCountries} {browse} {inspect} {viewQuery} edit={() => editEntry()} rerun={execute}/>
+<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} {setup} {progress} {confirmSetup}
+  closed={() => { if (!busy) { setup = undefined; error = '' } }}
+  bind:mode bind:source bind:target {airports} {cityCountries} {browse} {inspect} {viewQuery} edit={() => editEntry()} rerun={execute}/>

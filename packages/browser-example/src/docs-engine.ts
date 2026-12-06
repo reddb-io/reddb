@@ -14,6 +14,8 @@ try {
 } catch {}
 
 export function databaseName() { return selected }
+export type Progress = (label: string, fraction?: number) => void
+export class SampleRequired extends Error {}
 
 function remember(name: string) {
   selected = name
@@ -23,13 +25,7 @@ function remember(name: string) {
 async function openFile(name: string) {
   const worker = new RedDBWorker()
   try { return await openDatabase({ name, worker }) }
-  catch (error) {
-    worker.terminate()
-    if (name.startsWith('reddb-docs-samples-') && error instanceof BrowserError && error.code === 'DATABASE_NOT_FOUND') {
-      return createSample(name)
-    }
-    throw error
-  }
+  catch (error) { worker.terminate(); throw error }
 }
 
 async function prepareFile(db: Database, name: string) {
@@ -48,42 +44,86 @@ async function prepareFile(db: Database, name: string) {
   }
 }
 
-async function createSample(name: string) {
+async function installSample(names: string[], report?: Progress) {
+  const downloading = 'Downloading the airport sample…'
+  report?.(downloading)
   const response = await fetch(new URL('../.generated/flight-sample.rdb.gz', import.meta.url))
-  if (!response.ok || !response.body) throw new Error('Could not download the RedDB sample. Open it again to retry.')
-  const bytes = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
-  const worker = new RedDBWorker()
-  try { return await restoreDatabase({ name, backup: new Uint8Array(bytes), worker }) }
-  catch (error) { worker.terminate(); throw error }
+  if (!response.ok || !response.body) throw new Error('Could not download the airport sample. Check your connection and try again.')
+  const length = response.headers.get('Content-Encoding') ? 0 : Number(response.headers.get('Content-Length'))
+  let received = 0
+  const stream = response.body.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(chunk, controller) {
+      received += chunk.byteLength
+      if (length > 0) report?.(downloading, Math.min(1, received / length))
+      controller.enqueue(chunk)
+    },
+  }))
+  const backup = new Uint8Array(await new Response(stream.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
+  report?.('Creating your local database…')
+  for (let slot = 1; ; slot++) {
+    const name = 'reddb-docs-samples-v1-' + slot
+    if (names.includes(name)) continue
+    const worker = new RedDBWorker()
+    try {
+      const db = await restoreDatabase({ name, backup, worker })
+      remember(name)
+      return db
+    } catch (error) {
+      worker.terminate()
+      if (!(error instanceof BrowserError && ['DATABASE_EXISTS', 'FILE_BUSY'].includes(error.code))) throw error
+    }
+  }
 }
 
-async function openExample() {
-  for (let slot = 1; ; slot++) {
-    const name = selected || 'reddb-docs-samples-v1-' + slot
+async function openExample(report?: Progress, create = false) {
+  report?.('Checking for a local database…')
+  const names = await files()
+  if (selected && !names.includes(selected)) remember('')
+  const candidates = selected ? [selected] : names
+  let busyFile = false
+  for (const name of candidates) {
+    report?.('Connecting to your local database…')
     let db: Database
     try { db = await openFile(name) }
     catch (error) {
-      if (!selected && error instanceof BrowserError && ['FILE_BUSY', 'DATABASE_EXISTS'].includes(error.code)) continue
-      throw error
+      if (!(error instanceof BrowserError)) throw error
+      if (error.code === 'DATABASE_NOT_FOUND') continue
+      if (error.code !== 'FILE_BUSY') throw error
+      busyFile = true
+      if (!selected) continue
+      // On reload the previous page can still be releasing this exact file.
+      report?.('Waiting for the previous connection to close…')
+      try {
+        await navigator.locks.request('reddb-browser:' + name, { signal: AbortSignal.timeout(2500) }, () => {})
+      } catch (failure) {
+        if (!(failure instanceof DOMException && failure.name === 'TimeoutError')) throw failure
+        throw new Error('This database is open in another tab. Close that tab and reconnect.')
+      }
+      report?.('Connecting to your local database…')
+      db = await openFile(name)
     }
     try {
+      report?.('Preparing local tables…')
       await prepareFile(db, name)
       remember(name)
       return db
     } catch (error) { await db.close(); throw error }
   }
+  if (create) return installSample(names, report)
+  throw new SampleRequired(busyFile ? 'Your other local database is open in another tab.' : '')
 }
 
 let opening: Promise<Database> | undefined
-async function current() {
+export async function connect(report?: Progress, create = false) {
   if (database) return database
-  opening ??= openExample()
+  opening ??= openExample(report, create)
   try { database = await opening; return database }
   finally { opening = undefined }
 }
 
-export async function openSample() {
-  const db = await current()
+export async function openSample(report?: Progress) {
+  const db = await connect(report)
+  report?.('Reading table names…')
   return { name: selected, tables: [...new Set((await db.catalog()).rows.map(row => String(row[0])))] }
 }
 
@@ -92,8 +132,9 @@ const cityQuery = 'SELECT name, country_code FROM flight_cities'
 const airportQuery = 'SELECT code, city FROM flight_airports ORDER BY code'
 export const catalogSql = [countryQuery, cityQuery, airportQuery].join(';\n')
 
-export async function flightCatalog() {
-  const db = await current()
+export async function flightCatalog(report?: Progress) {
+  const db = await connect(report)
+  report?.('Reading the airport catalog…')
   const countries = new Map((await db.query(countryQuery)).rows.map(([code, name]) => [String(code), String(name)]))
   const cityCountries = new Map((await db.query(cityQuery)).rows.map(([city, code]) => [String(city), countries.get(String(code)) ?? String(code)]))
   const airports = new Map<string, string>()
@@ -108,7 +149,7 @@ export const latestFareSql = "SELECT quoted_at_ms, fare_cents FROM flight_fare_q
 let cachedFare: { db: Database; expires: number; quote: { route: string; quoted_at_ms: number; fare_cents: number } } | undefined
 
 export async function latestFare(refresh: boolean) {
-  const db = await current()
+  const db = await connect()
   if (!refresh && cachedFare?.db === db && performance.now() < cachedFare.expires) {
     return { status: 200, cache: 'HIT', body: cachedFare.quote }
   }
@@ -129,6 +170,7 @@ export async function latestFare(refresh: boolean) {
 }
 
 export async function files(): Promise<string[]> {
+  if (!navigator.storage?.getDirectory || !navigator.locks) throw new Error('Local databases need browser storage access on HTTPS or localhost.')
   const root = await navigator.storage.getDirectory()
   let directory: FileSystemDirectoryHandle
   try { directory = await root.getDirectoryHandle('reddb-browser') }
@@ -154,7 +196,7 @@ export async function selectFile(name: string) {
 }
 
 export async function backup() {
-  return (await current()).exportBackup()
+  return (await connect()).exportBackup()
 }
 
 export async function restore(file: File) {
@@ -182,7 +224,7 @@ export async function deleteFile(name: string) {
   remember('')
 }
 
-export async function query(sql: string) {
+export async function query(sql: string, report?: Progress) {
   // Scalar queries can run even when a browser denies persistent storage.
   // The Rust parser decides whether the statement needs a stored database.
   const runtime = database ?? (scalar ??= await createRuntime({ worker: new RedDBWorker() }))
@@ -193,8 +235,9 @@ export async function query(sql: string) {
   if (!database) {
     await scalar?.close()
     scalar = undefined
-    database = await current()
+    database = await connect(report)
   }
+  report?.('Running your query…')
   return database.query(sql)
 }
 

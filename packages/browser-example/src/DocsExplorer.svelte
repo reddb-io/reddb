@@ -2,11 +2,14 @@
   import Input from '../vendor/docs-ds/kits/base/dist/src/Input.svelte'
   import Drawer from '../vendor/docs-ds/kits/base/dist/src/Drawer.svelte'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
+  import EmptyState from '../vendor/docs-ds/kits/base/dist/src/EmptyState.svelte'
+  import { Database } from '@lucide/svelte'
   import TableExplorer from '../vendor/docs-ds/kits/data/dist/src/TableExplorer.svelte'
   import type { Result, Rows } from './docs-graph'
   import { isFlightMode } from './docs-flights'
-  let { open = $bindable(false), result, edges, title, error, busy, tables, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, edit, viewQuery, rerun }: {
+  let { open = $bindable(false), result, edges, title, error, busy, tables, setup, progress, confirmSetup, closed, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, edit, viewQuery, rerun }: {
     open: boolean; result?: Result; edges?: Rows; title: string; error: string; busy: boolean; tables: string[]
+    setup?: { note: string }; progress?: { label: string; fraction?: number }; confirmSetup: () => void; closed: () => void
     mode: string; source: string; target: string; airports: ReadonlyMap<string, string>
     cityCountries: ReadonlyMap<string, string>
     browse: () => void; inspect: (table: string) => void; edit: () => void; viewQuery: () => void; rerun: () => void
@@ -74,7 +77,7 @@
     return { nodes: [...nodes.values()], edges: links }
   })
 </script>
-<Drawer bind:open title="Data explorer" side="right" class={'explorer' + (wide ? ' wide' : '')}>
+<Drawer bind:open onopenchange={value => { if (!value) closed() }} title="Data explorer" side="right" class={'explorer' + (wide ? ' wide' : '')}>
   {#snippet header({ close })}
     <div class="tools-row drawer-title"><h2>Data explorer</h2>
       <Button variant="secondary" aria-pressed={wide} onclick={() => wide = !wide}>{wide ? 'Restore size' : 'Maximize explorer'}</Button>
@@ -82,6 +85,26 @@
     </div>
   {/snippet}
   {#if open}
+    {#if progress}
+      <div class="explorer-setup">
+        <div class="connection-progress">
+          <p role="status">{progress.label}</p>
+          <progress aria-label={progress.label} max="1" value={progress.fraction}></progress>
+        </div>
+      </div>
+    {:else if setup}
+      <div class="explorer-setup">
+        <EmptyState title="Create a local airport database?" bordered={false}
+          description="Explore airports, routes and fares with RedDB running in your browser. The sample downloads about 9 MB and uses about 34 MB of local storage. You can return to it after reloading the page.">
+          {#snippet media()}<Database size={28}/>{/snippet}
+          {#snippet actions()}
+            {#if setup.note}<p>{setup.note}</p>{/if}
+            {#if error}<p class="tool-error" role="alert">{error}</p>{/if}
+            <Button disabled={busy} onclick={confirmSetup}>Create local database</Button>
+          {/snippet}
+        </EmptyState>
+      </div>
+    {:else}
     <section class="explorer-controls" aria-label="Data source">
     <div class="tools-row">
       <Button variant="secondary" disabled={busy} onclick={browse}>Browse tables</Button>
@@ -115,7 +138,7 @@
         <Button variant="secondary" disabled={busy} onclick={rerun}>Find path</Button></div>
     {/if}
     </section>
-    {#if busy}<p class="tool-message" role="status">Working…</p>{/if}
+    {#if busy}<p class="tool-message" role="status">Running your query…</p>{/if}
     {#if error}<p class="tool-error" role="alert">{error}</p>{/if}
     {#if result}
       {#if flight}<p class="result-summary" role="status"><strong>{source} → {target}</strong><br>{result.summary}</p>
@@ -158,6 +181,7 @@
       {/if}
     {:else if !error && !busy}
       <p class="tool-message">Choose a table or run an example to explore its data.</p>
+    {/if}
     {/if}
   {/if}
 </Drawer>

@@ -45,6 +45,10 @@
 .db-tools input[type=file] { max-width: 100%; }
 dialog.explorer { inset: 0 0 0 auto; margin: 0; width: min(100%, 38rem); max-width: 100%; height: 100dvh; max-height: 100dvh; padding: 0; border: 0; border-inline-start: 1px solid var(--edge); border-radius: 0; }
 dialog.explorer.wide { width: 100%; }
+.explorer-setup { display: grid; place-items: center; min-height: 100%; padding: 1.25rem; }
+.explorer-setup > * { max-width: 26rem; }
+.connection-progress { width: 100%; text-align: center; }
+.connection-progress progress { width: 100%; margin-top: .65rem; accent-color: var(--reddb-color-red-700); }
 dialog.explorer::backdrop { background: rgb(16 18 24 / 14%); }
 .drawer-title { padding: var(--gap) var(--inset); background: var(--reddb-color-neutral-900); color: white; }
 .drawer-title h2 { flex: 1; font-weight: 650; font-size: .95rem; }

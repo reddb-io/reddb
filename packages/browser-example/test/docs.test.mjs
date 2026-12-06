@@ -39,7 +39,11 @@ after(async () => {
 async function finished(page) {
   const dialog = page.getByRole('dialog', { name: 'Data explorer' })
   await dialog.waitFor()
-  await dialog.locator('[data-table-explorer], [data-graph-explorer], .json-document, .tool-error').first().waitFor()
+  const ready = dialog.locator('[data-table-explorer], [data-graph-explorer], .json-document, .tool-error').first()
+  const create = dialog.getByRole('button', { name: 'Create local database' })
+  await ready.or(create).first().waitFor()
+  if (await create.isVisible()) await create.click()
+  await ready.waitFor()
   assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
   if (await dialog.locator('[data-graph-explorer], .json-document').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()
   await dialog.locator('[data-table-explorer]').waitFor()
@@ -373,7 +377,8 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     assert.equal(JSON.parse(await json.innerText()).fare_cents, 90000)
     const switched = await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
-      await e.selectFile('reddb-docs-samples-v1-2')
+      await e.restore(new File([await e.backup()], 'fare-copy.rdb'))
+      await e.query("UPDATE flight_fare_quotes SET fare_cents = 81500 WHERE quoted_at_ms = 1780790400000")
       const get = async cache => {
         const res = await fetch('./api/latest-fare', { cache })
         return [res.status, res.headers.get('X-Fare-Cache'), await res.json()]
@@ -382,15 +387,18 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
       await e.query("DELETE FROM flight_fare_quotes WHERE route = 'GIG-LHR'")
       return [fresh, await get('reload')]
     }, url)
-    assert.deepEqual(switched[0], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ms: 1780790400000, fare_cents: 112800 }])
+    assert.deepEqual(switched[0], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ms: 1780790400000, fare_cents: 81500 }])
     assert.deepEqual(switched[1], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
   } finally { await page.close() }
 })
 
-test('a first SQL read opens the complete flight database before a city or graph is selected', async () => {
+test('confirmed setup installs the complete flight database before a city or graph is selected', async () => {
   const page = await browser.newPage()
   try {
     await page.goto(url + 'getting-started/')
+    await page.getByRole('button', { name: 'Explore data' }).click()
+    await page.getByRole('button', { name: 'Create local database' }).click()
+    await page.getByLabel('Table', { exact: true }).waitFor()
     const counts = root => page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
       const counts = []
@@ -407,18 +415,70 @@ test('a first SQL read opens the complete flight database before a city or graph
   } finally { await page.close() }
 })
 
-test('a remembered sample is populated when its file is missing', async () => {
+test('a missing remembered file requires confirmation, retries a failed download, then reconnects on reload', async () => {
   const page = await browser.newPage()
   try {
     const sample = 'reddb-docs-samples-v1-3'
-    await page.addInitScript(name => sessionStorage.setItem('reddb-docs-selected-database', name), sample)
     await page.goto(url + 'getting-started/')
-    const opened = await page.evaluate(async root => {
-      const engine = await import(new URL('browser/docs-engine.js', root))
-      await engine.openSample()
-      return [engine.databaseName(), (await engine.query("SELECT city FROM flight_airports WHERE code = 'LIS'")).rows]
-    }, url)
-    assert.deepEqual(opened, [sample, [['Lisbon']]])
+    await page.evaluate(name => sessionStorage.setItem('reddb-docs-selected-database', name), sample)
+    await page.reload()
+    const downloads = []
+    page.on('request', req => { if (/flight-sample.*\.gz/.test(req.url())) downloads.push(req.url()) })
+    const files = () => page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url)
+    const open = () => page.getByRole('button', { name: 'Explore data' }).click()
+    const create = page.getByRole('button', { name: 'Create local database' })
+    await open()
+    await create.waitFor()
+    assert.deepEqual(await files(), [])
+    assert.equal(downloads.length, 0)
+    await closeExplorer(page)
+    await open()
+    await page.route('**/flight-sample*.gz', route => route.fulfill({ status: 503 }), { times: 1 })
+    await create.click()
+    await page.getByRole('alert').filter({ hasText: 'Could not download' }).waitFor()
+    assert.deepEqual(await files(), [])
+    let release
+    const blocked = new Promise(resolve => { release = resolve })
+    await page.route('**/flight-sample*.gz', async route => { await blocked; await route.continue() }, { times: 1 })
+    await create.click()
+    try { await page.getByRole('progressbar', { name: 'Downloading the airport sample…' }).waitFor() }
+    finally { release() }
+    const table = page.getByLabel('Table', { exact: true })
+    await table.waitFor()
+    const installed = await files()
+    assert.equal(installed.length, 1)
+    await page.reload()
+    // Hold the previous page's file lock until the replacement page starts reconnecting.
+    await page.evaluate(name => new Promise(held => {
+      void navigator.locks.request('reddb-browser:' + name, () => new Promise(resolve => {
+        window.releasePreviousPage = resolve
+        held()
+      }))
+    }), installed[0])
+    await open()
+    await page.getByRole('progressbar', { name: 'Waiting for the previous connection to close…' }).waitFor()
+    await page.evaluate(() => window.releasePreviousPage())
+    await table.waitFor()
+    assert.deepEqual(await files(), installed)
+    assert.equal(downloads.length, 2)
+  } finally { await page.close() }
+})
+
+test('canceling setup from a stored example leaves the database and the query history empty', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'types/')
+    const run = page.locator('[data-example=airport] [data-run]')
+    await run.click()
+    await page.getByRole('button', { name: 'Create local database' }).waitFor()
+    await closeExplorer(page)
+    await page.getByRole('button', { name: /Developer console/ }).click()
+    await page.getByText('0 queries this session').waitFor()
+    await run.click()
+    await finished(page)
+    assert.deepEqual(await cells(page), ['LIS', 'Lisbon', 'Lisbon Humberto Delgado Airport'])
+    await closeExplorer(page)
+    await page.getByText('1 query this session').waitFor()
   } finally { await page.close() }
 })
 
@@ -673,6 +733,7 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   const page = await browser.newPage()
   await page.goto(url)
   await page.getByRole('button', { name: 'Explore data' }).click()
+  await page.getByRole('button', { name: 'Create local database' }).click()
   await page.getByLabel('Table', { exact: true }).selectOption('stations')
   await finished(page)
   assert.ok((await cells(page)).includes('Harbor'))
@@ -716,10 +777,16 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await database.selectOption(original)
   await page.getByText('Database opened.').waitFor()
   await page.getByRole('tab', { name: 'Queries' }).click()
-  await page.getByText('2 queries this session').waitFor()
-  await page.getByRole('button', { name: 'Clear requests' }).click()
-  await page.getByText('0 queries this session').waitFor()
+  await page.getByText('1 query this session').waitFor()
   await page.getByRole('tab', { name: 'Local database' }).click()
   assert.equal(await database.inputValue(), original)
+  await page.getByRole('button', { name: 'Delete database' }).click()
+  await confirm.getByRole('button', { name: 'Delete file' }).click()
+  await page.getByText('Database deleted.').waitFor()
+  await page.getByRole('button', { name: 'Explore data' }).click()
+  await page.getByRole('button', { name: 'Create local database' }).waitFor()
+  await closeExplorer(page)
+  await page.getByRole('tab', { name: 'Queries' }).click()
+  await page.getByText('0 queries this session').waitFor()
   await page.close()
 })
