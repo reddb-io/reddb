@@ -190,11 +190,19 @@ impl RedDB {
     ) -> std::sync::Arc<
         std::collections::HashMap<String, std::sync::Arc<crate::physical::CollectionContract>>,
     > {
-        self.collection_contract_cache.get_or_load(|| {
-            self.physical_metadata()
-                .map(|metadata| metadata.collection_contracts)
-                .unwrap_or_default()
-        })
+        self.collection_contract_cache
+            .get_or_load(|| self.load_collection_contracts())
+    }
+
+    fn load_collection_contracts(&self) -> Vec<crate::physical::CollectionContract> {
+        self.physical_metadata()
+            .map(|metadata| metadata.collection_contracts)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn has_foreign_keys(&self, table: Option<&str>) -> bool {
+        self.collection_contract_cache
+            .has_foreign_keys(table, || self.load_collection_contracts())
     }
 
     pub(crate) fn invalidate_collection_contract_cache(&self) {

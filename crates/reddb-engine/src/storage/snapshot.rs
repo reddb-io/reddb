@@ -48,7 +48,11 @@ pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Resul
             let (entity, metadata) = if version >= reddb_file::STORE_VERSION_V7 {
                 let record = reddb_file::decode_native_dump_entity_record(bytes, &mut position)
                     .map_err(|err| err.to_string())?;
-                if version == reddb_file::native_store::COMPACT_SNAPSHOT_VERSION {
+                if matches!(
+                    version,
+                    reddb_file::native_store::COMPACT_SNAPSHOT_VERSION
+                        | reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION
+                ) {
                     let frame = names.frame(record).map_err(|err| err.to_string())?;
                     super::metadata_codec::deserialize_entity_frame(
                         frame,

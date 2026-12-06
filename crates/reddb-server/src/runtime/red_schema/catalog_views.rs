@@ -312,6 +312,37 @@ fn render_show_create_table_ddl(
         .collect::<Vec<_>>();
     if let Some(table) = &contract.table_def {
         for constraint in &table.constraints {
+            let columns = |names: &[String]| {
+                names
+                    .iter()
+                    .map(|name| render_sql_identifier(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if constraint.constraint_type.is_foreign_key() {
+                if let (Some(parent), Some(remote)) =
+                    (&constraint.ref_table, &constraint.ref_columns)
+                {
+                    elements.push(format!(
+                        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                        render_sql_identifier(&constraint.name),
+                        columns(&constraint.columns),
+                        render_sql_identifier(parent),
+                        columns(remote)
+                    ));
+                }
+                continue;
+            }
+            if constraint.constraint_type == reddb_types::ConstraintType::PrimaryKey
+                && !contract.declared_columns.iter().any(|c| c.primary_key)
+            {
+                elements.push(format!(
+                    "CONSTRAINT {} PRIMARY KEY ({})",
+                    render_sql_identifier(&constraint.name),
+                    columns(&constraint.columns)
+                ));
+                continue;
+            }
             if constraint.constraint_type != reddb_types::ConstraintType::Unique {
                 continue;
             }

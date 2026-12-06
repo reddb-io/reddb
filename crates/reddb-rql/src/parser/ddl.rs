@@ -107,7 +107,7 @@ impl<'a> Parser<'a> {
                 None
             };
             let primary_key = self.match_primary_key()?;
-            if self.consume(&Token::Foreign)? {
+            if !primary_key && self.consume(&Token::Foreign)? {
                 self.expect(Token::Key)?;
                 let columns = self.parse_constraint_columns()?;
                 if !self.consume_ident_ci("REFERENCES")? {

@@ -15,10 +15,7 @@ fn keys(contract: &CollectionContract) -> impl Iterator<Item = &Constraint> {
 
 impl RedDBRuntime {
     pub(crate) fn participates_in_foreign_key(&self, table: &str) -> bool {
-        self.db().contract_cache_map().values().any(|contract| {
-            keys(contract)
-                .any(|key| contract.name == table || key.ref_table.as_deref() == Some(table))
-        })
+        self.db().has_foreign_keys(Some(table))
     }
 
     pub(super) fn validate_foreign_key_definition(
@@ -127,6 +124,16 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    pub(super) fn column_in_foreign_key(&self, table: &str, column: &str) -> bool {
+        self.db().contract_cache_map().values().any(|contract| {
+            keys(contract).any(|key| {
+                (contract.name == table && key.columns.iter().any(|name| name == column))
+                    || (key.ref_table.as_deref() == Some(table)
+                        && key.ref_columns.iter().flatten().any(|name| name == column))
+            })
+        })
+    }
+
     // The caller holds the publication fence until the proposed writes become visible.
     // At COMMIT, validate the writer's versions with a fresh snapshot under the same fence.
     pub(crate) fn validate_foreign_key_changes(
@@ -136,6 +143,9 @@ impl RedDBRuntime {
         removed: &[EntityId],
     ) -> RedDBResult<()> {
         let db = self.db();
+        if !db.has_foreign_keys(changed) {
+            return Ok(());
+        }
         let catalog = db.contract_cache_map();
         let relevant = |child: &str, key: &Constraint| {
             changed.is_none() || changed == Some(child) || changed == key.ref_table.as_deref()
@@ -186,11 +196,23 @@ impl RedDBRuntime {
                     Ok(())
                 },
             )?;
-            self.visit_reference_keys(child,&key.columns,&context,changed,added,&removed, |bytes| {
-                if parents.contains(&bytes) { Ok(()) } else {
-                    Err(RedDBError::Query(format!("foreign key violation: constraint '{}' on '{child}' references '{parent}'", key.name)))
-                }
-            })?;
+            self.visit_reference_keys(
+                child,
+                &key.columns,
+                &context,
+                changed,
+                added,
+                &removed,
+                |bytes| {
+                    if parents.contains(&bytes) {
+                        return Ok(());
+                    }
+                    Err(RedDBError::Query(format!(
+                        "foreign key violation: constraint '{}' on '{child}' references '{parent}'",
+                        key.name
+                    )))
+                },
+            )?;
         }
         Ok(())
     }

@@ -370,6 +370,10 @@ pub enum ConstraintType {
 }
 
 impl ConstraintType {
+    pub fn is_foreign_key(self) -> bool {
+        self == Self::ForeignKey
+    }
+
     pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             1 => Some(Self::PrimaryKey),

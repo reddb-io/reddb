@@ -155,6 +155,10 @@ impl ResidentStore {
                 manager: None,
             },
         )?;
+        store.foreign_keys_required.store(
+            version == reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION,
+            std::sync::atomic::Ordering::Release,
+        );
         Ok((store, version))
     }
 
@@ -328,11 +332,17 @@ impl ResidentStore {
 
         before_footer();
 
-        if compact {
-            buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(
-                reddb_file::native_store::COMPACT_SNAPSHOT_VERSION,
-            ));
-        }
+        let envelope = if self
+            .foreign_keys_required
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION
+        } else if compact {
+            reddb_file::native_store::COMPACT_SNAPSHOT_VERSION
+        } else {
+            fv
+        };
+        buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(envelope));
         reddb_file::append_native_store_crc32_footer(&mut buf);
         buf
     }

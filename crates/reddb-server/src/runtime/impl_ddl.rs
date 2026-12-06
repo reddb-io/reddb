@@ -87,6 +87,11 @@ impl RedDBRuntime {
         self.validate_foreign_key_definition(&contract, query.tenant_by.as_deref())?;
         crate::application::collection_contract_enforcer::validate_contract_expressions(&contract)?;
         validate_event_subscriptions(self, &query.name, &contract.subscriptions)?;
+        if !query.foreign_keys.is_empty() {
+            store.fence_required_capabilities(
+                reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS,
+            )?;
+        }
         // Make tenancy durable and visible before publishing the collection.
         if let Some(column) = &query.tenant_by {
             store.try_set_config_tree(
@@ -975,23 +980,7 @@ impl RedDBRuntime {
                 match op {
                     AlterOperation::DropColumn(col)
                     | AlterOperation::RenameColumn { from: col, .. }
-                        if self.db().contract_cache_map().values().any(|contract| {
-                            contract
-                                .table_def
-                                .iter()
-                                .flat_map(|t| &t.constraints)
-                                .any(|key| {
-                                    key.constraint_type == reddb_types::ConstraintType::ForeignKey
-                                        && ((contract.name == query.name
-                                            && key.columns.contains(col))
-                                            || (key.ref_table.as_deref() == Some(&query.name)
-                                                && key
-                                                    .ref_columns
-                                                    .iter()
-                                                    .flatten()
-                                                    .any(|c| c == col)))
-                                })
-                        }) =>
+                        if self.column_in_foreign_key(&query.name, col) =>
                     {
                         return Err(RedDBError::Query(format!(
                             "column '{col}' is used by a foreign key"
@@ -1621,6 +1610,20 @@ impl RedDBRuntime {
 
         // The column-diff planner cannot emit ADD/DROP CONSTRAINT. Do not
         // silently report a complete migration when table-level UNIQUE changes.
+        let current_keys: Vec<_> = current_contract
+            .iter()
+            .flat_map(|c| &c.table_def)
+            .flat_map(|t| &t.constraints)
+            .filter(|c| c.constraint_type.is_foreign_key())
+            .collect();
+        if !current_keys
+            .into_iter()
+            .eq(query.target.foreign_keys.iter())
+        {
+            return Err(RedDBError::Query(
+                "EXPLAIN ALTER cannot plan changes to foreign keys".into(),
+            ));
+        }
         let current_unique = current_contract
             .as_ref()
             .map(|contract| {

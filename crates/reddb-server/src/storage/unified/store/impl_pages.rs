@@ -656,12 +656,27 @@ impl UnifiedStore {
         if capabilities == 0 {
             return Ok(());
         }
-        let Some(pager) = &self.pager else {
-            return Ok(());
-        };
-        pager
-            .fence_required_capabilities(capabilities)
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))
+        if let Some(pager) = &self.pager {
+            pager
+                .fence_required_capabilities(capabilities)
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        }
+        if capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS != 0
+            && !self
+                .resident
+                .foreign_keys_required
+                .swap(true, Ordering::AcqRel)
+            && self.pager.is_none()
+            && self.db_path().is_some()
+        {
+            if let Err(error) = self.persist() {
+                self.resident
+                    .foreign_keys_required
+                    .store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Compare and encode one borrowed row at a time. Begin a new tree only at

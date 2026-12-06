@@ -104,8 +104,7 @@ impl<'rt> MutationEngine<'rt> {
         collection: String,
         mut rows: Vec<MutationRow>,
     ) -> RedDBResult<MutationResult> {
-        let _branch_publication = self.runtime.vcs_is_versioned(&collection)?;
-        let _branch_publication = (_branch_publication
+        let _branch_publication = (self.runtime.vcs_is_versioned(&collection)?
             || self.runtime.participates_in_foreign_key(&collection))
         .then(|| self.store.vault_publication_lock.lock());
         // Public-mutation gate (PLAN.md W1). Every public path that
