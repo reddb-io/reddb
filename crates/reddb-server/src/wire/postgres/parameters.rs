@@ -15,6 +15,16 @@ pub(super) fn declared_type_oid(name: &str) -> Option<u32> {
 /// Describe untyped placeholders only where the parsed statement determines a
 /// type. Client-supplied OIDs and explicit casts take precedence.
 pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: &mut [u32]) {
+    if let QueryExpr::Join(join) = shape {
+        for index in [join.limit_param, join.offset_param].into_iter().flatten() {
+            if let Some(slot) = oids.get_mut(index) {
+                if *slot == 0 || *slot == PgOid::Unknown.as_u32() {
+                    *slot = PgOid::Int8.as_u32();
+                }
+            }
+        }
+        return;
+    }
     let (table, alias, predicate) = match shape {
         QueryExpr::Insert(q) => (q.table.as_str(), None, None),
         QueryExpr::Update(q) => (q.table.as_str(), None, q.where_expr.as_ref()),

@@ -1468,8 +1468,10 @@ pub struct JoinQuery {
     pub order_by: Vec<OrderByClause>,
     /// Post-join limit
     pub limit: Option<u64>,
+    pub limit_param: Option<usize>,
     /// Post-join offset
     pub offset: Option<u64>,
+    pub offset_param: Option<usize>,
     /// Canonical SQL RETURN projection.
     pub return_items: Vec<SelectItem>,
     /// Post-join projection
@@ -1490,6 +1492,8 @@ impl JoinQuery {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_param: None,
+            offset_param: None,
             return_items: Vec::new(),
             return_: Vec::new(),
         }

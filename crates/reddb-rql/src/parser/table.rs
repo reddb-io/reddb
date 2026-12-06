@@ -505,6 +505,17 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::Table(query))
     }
 
+    pub(super) fn parse_pagination(
+        &mut self,
+        clause: &'static str,
+    ) -> Result<(Option<u64>, Option<usize>), ParseError> {
+        if matches!(self.peek(), Token::Dollar | Token::Question) {
+            Ok((None, Some(self.parse_param_slot(clause)?)))
+        } else {
+            Ok((Some(self.parse_row_count()?), None))
+        }
+    }
+
     fn parse_row_count(&mut self) -> Result<u64, ParseError> {
         let count = match self.peek() {
             Token::String(text) => text.trim().parse::<u64>().ok(),
@@ -854,24 +865,11 @@ impl<'a> Parser<'a> {
             query.order_by = self.parse_order_by_list()?;
         }
 
-        // LIMIT clause
         if self.consume(&Token::Limit)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                query.limit_param = Some(self.parse_param_slot("LIMIT")?);
-                query.limit = None;
-            } else {
-                query.limit = Some(self.parse_row_count()?);
-            }
+            (query.limit, query.limit_param) = self.parse_pagination("LIMIT")?;
         }
-
-        // OFFSET clause
         if self.consume(&Token::Offset)? {
-            if matches!(self.peek(), Token::Dollar | Token::Question) {
-                query.offset_param = Some(self.parse_param_slot("OFFSET")?);
-                query.offset = None;
-            } else {
-                query.offset = Some(self.parse_row_count()?);
-            }
+            (query.offset, query.offset_param) = self.parse_pagination("OFFSET")?;
         }
 
         // WITH EXPAND clause

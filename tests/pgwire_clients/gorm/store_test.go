@@ -488,3 +488,42 @@ func TestDistinctAccountsWithoutParent(t *testing.T) {
 	must(t, err)
 	read(nil)
 }
+
+func TestGroupByNameJoin(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	for _, sql := range []string{
+		"CREATE TABLE lookup_groups (id TEXT PRIMARY KEY, account_id TEXT, name TEXT)",
+		"CREATE TABLE lookup_peers (group_id TEXT, peer_id TEXT)",
+		"INSERT INTO lookup_groups (id,account_id,name) VALUES ('a','org','same'),('b','org','same'),('c','other','same')",
+		"INSERT INTO lookup_peers (group_id,peer_id) VALUES ('b','1'),('b','2')",
+	} {
+		_, err = c.Exec(ctx, sql)
+		must(t, err)
+	}
+	const q = "SELECT lookup_groups.id,lookup_groups.name FROM lookup_groups LEFT JOIN lookup_peers ON lookup_peers.group_id = lookup_groups.id WHERE lookup_groups.account_id = $1 AND lookup_groups.name = $2 GROUP BY lookup_groups.id ORDER BY COUNT(lookup_peers.peer_id) DESC,lookup_groups.id LIMIT "
+	for _, tc := range []struct {
+		suffix string
+		args   []any
+		want   string
+	}{
+		{"1", []any{"org", "same"}, "b"},
+		{"$3 OFFSET $4", []any{"org", "same", 1, 1}, "a"},
+	} {
+		var id, name string
+		must(t, c.QueryRow(ctx, q+tc.suffix, tc.args...).Scan(&id, &name))
+		if id != tc.want || name != "same" {
+			t.Fatalf("got group %q %q, want %q", id, name, tc.want)
+		}
+	}
+	_, err = c.Exec(ctx, "CREATE TABLE scoped_groups (id TEXT, account_id TEXT, name TEXT, PRIMARY KEY (account_id,id))")
+	must(t, err)
+	_, err = c.Exec(ctx, "SELECT scoped_groups.name FROM scoped_groups LEFT JOIN lookup_peers ON lookup_peers.group_id = scoped_groups.id GROUP BY scoped_groups.id")
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42803" {
+		t.Fatalf("partial primary key grouping: %v", err)
+	}
+
+}

@@ -353,6 +353,7 @@ fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
                 out.push(idx);
             }
         }
+        QueryExpr::Join(q) => out.extend([q.limit_param, q.offset_param].into_iter().flatten()),
         QueryExpr::Ask(q) => {
             if let Some(idx) = q.question_param {
                 out.push(idx);
@@ -1060,6 +1061,35 @@ fn bind_validated_parameters(
 
     // SELECT LIMIT / OFFSET $N — the planner's Expr-tree binder doesn't
     // see these slots (they live on TableQuery, not inside any Expr).
+    if let QueryExpr::Join(join) = expr {
+        if join.limit_param.is_some() || join.offset_param.is_some() {
+            let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(expr, params) else {
+                return Err(UserParamError::UnsupportedShape);
+            };
+            for (index, slot, name) in [
+                (bound.limit_param.take(), &mut bound.limit, "JOIN LIMIT"),
+                (bound.offset_param.take(), &mut bound.offset, "JOIN OFFSET"),
+            ] {
+                if let Some(index) = index {
+                    let value = params.get(index).ok_or(UserParamError::Arity {
+                        expected: index + 1,
+                        got: params.len(),
+                    })?;
+                    *slot = Some(match value {
+                        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => *n as u64,
+                        Value::UnsignedInteger(n) => *n,
+                        _ => {
+                            return Err(UserParamError::TypeMismatch {
+                                slot: name,
+                                got: value_variant_name(value),
+                            })
+                        }
+                    });
+                }
+            }
+            return Ok(QueryExpr::Join(bound));
+        }
+    }
     // Run the Expr-tree bind first, then substitute the non-Expr slots
     // post-hoc. Mirrors the SearchCommand::Similar pattern above.
     if let QueryExpr::Table(table) = expr {

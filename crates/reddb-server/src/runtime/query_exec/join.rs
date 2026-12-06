@@ -56,8 +56,51 @@ pub(crate) fn execute_runtime_canonical_join_query(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
     let db = &runtime.inner.db;
-    let plan = CanonicalPlanner::new(db).build(&QueryExpr::Join(query.clone()));
-    execute_runtime_canonical_join_node(runtime, &plan.root, query)
+    let mut bound = query.clone();
+    if !bound.group_by.is_empty() {
+        // Every column of a base relation is determined by its full primary
+        // key. Adding those projected columns leaves group membership intact.
+        let projections = effective_join_projections(query);
+        for relation in [query.left.as_ref(), query.right.as_ref()] {
+            let QueryExpr::Table(source) = relation else {
+                continue;
+            };
+            if !matches!(
+                source.source,
+                None | Some(reddb_rql::ast::TableSource::Name(_))
+            ) {
+                continue;
+            }
+            let Some(contract) = db.collection_contract_arc(&source.table) else {
+                continue;
+            };
+            let name = source.alias.as_deref().unwrap_or(&source.table);
+            let determines_row = contract.constraints.iter().any(|key| {
+                key.constraint_type == reddb_types::ConstraintType::PrimaryKey
+                    && !key.columns.is_empty()
+                    && key
+                        .columns
+                        .iter()
+                        .all(|column| query.group_by.contains(&FieldRef::column(name, column)))
+            });
+            if determines_row {
+                for projection in &projections {
+                    if let Projection::Field(field @ FieldRef::TableColumn { table, column }, _) =
+                        projection
+                    {
+                        if table == name
+                            && contract.declared_columns.iter().any(|c| &c.name == column)
+                            && !bound.group_by.contains(field)
+                        {
+                            bound.group_by.push(field.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let plan = CanonicalPlanner::new(db).build(&QueryExpr::Join(bound.clone()));
+    execute_runtime_canonical_join_node(runtime, &plan.root, &bound)
 }
 
 pub(crate) fn execute_runtime_canonical_join_node(
@@ -316,6 +359,7 @@ struct JoinGroupOutput<'a> {
     keys: Vec<Option<JoinGroupColumn<'a>>>,
     order: Vec<JoinGroupOrder<'a>>,
     having: Option<JoinHaving<'a>>,
+    order_aggregates: Vec<(Projection, JoinAggregateInput)>,
 }
 
 impl<'a> JoinGroupOutput<'a> {
@@ -324,6 +368,7 @@ impl<'a> JoinGroupOutput<'a> {
             keys: Vec::new(),
             order: Vec::new(),
             having: None,
+            order_aggregates: Vec::new(),
         };
         if query.group_by.is_empty() {
             if query.having.is_some() {
@@ -433,6 +478,20 @@ impl<'a> JoinGroupOutput<'a> {
                         JoinGroupOrder::Key(group_column(&clause.field)?)
                     }
                 }
+                Some(expr @ Expr::FunctionCall { name, args, .. })
+                    if reddb_engine::query::runtime::aggregation::is_aggregate_function(name) =>
+                {
+                    let projection =
+                        reddb_rql::sql_lowering::expr_to_projection(expr).ok_or_else(|| {
+                            RedDBError::Query("unsupported join ORDER BY aggregate".into())
+                        })?;
+                    let input = join_aggregate_argument(&projection, args.first())?;
+                    let index = projections.len()
+                        + output.having.as_ref().map_or(0, |h| h.aggregates.len())
+                        + output.order_aggregates.len();
+                    output.order_aggregates.push((projection, input));
+                    JoinGroupOrder::Projection(index)
+                }
                 _ => return Err(RedDBError::Query(
                     "ORDER BY on grouped joins requires a group column, SELECT alias, or position"
                         .into(),
@@ -461,6 +520,7 @@ impl<'a> JoinGroupOutput<'a> {
         visible
             .iter()
             .chain(self.having.iter().flat_map(|having| &having.arguments))
+            .chain(self.order_aggregates.iter().map(|(_, argument)| argument))
     }
 }
 
@@ -586,6 +646,12 @@ fn aggregate_join_records(
     let typed_projections: Vec<_> = projections
         .iter()
         .chain(output.having.iter().flat_map(|having| &having.aggregates))
+        .chain(
+            output
+                .order_aggregates
+                .iter()
+                .map(|(projection, _)| projection),
+        )
         .zip(output.arguments(arguments))
         .map(|(projection, input)| match (projection, &input.value) {
             (Projection::Function(name, args), Some(value)) => {
