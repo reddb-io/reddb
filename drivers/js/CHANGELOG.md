@@ -1,5 +1,7 @@
 # @reddb-io/sdk
 
+## 1.49.1
+
 ## 1.49.0
 
 ### Minor Changes

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.49.1
+
+### Patch Changes
+
+- [#3193](https://github.com/reddb-io/reddb/pull/3193) [`4abf8ac`](https://github.com/reddb-io/reddb/commit/4abf8ac35549dc7a1bd2dcc8874a60af601630f6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce the size of the x86-64 server image built from source by packing ELF relative relocations.
+
 ## 1.49.0
 
 ### Minor Changes
