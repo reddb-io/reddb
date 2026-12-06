@@ -11,29 +11,36 @@ import time
 import psutil
 
 
-def paired_small(before, after, cpu, writer):
-    """Keep both small-group fixtures resident to compare adjacent warm calls."""
+def paired_times(before, after, cpu, *, rows=524288, pairs=24, warmups=1, reverse=False):
+    """Yield adjacent warm SQL timings for two resident fixtures with 64 groups."""
     with ExitStack() as stack:
         children = {}
-        for revision, binary in [("before", before), ("after", after)]:
+        builds = [("before", before), ("after", after)]
+        if reverse:
+            builds.reverse()
+        for revision, binary in builds:
             child = stack.enter_context(subprocess.Popen(
-                [binary, "64"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+                [binary, "64", str(rows)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
             ))
             stack.callback(child.stdin.close)
             if child.stdout.readline().strip() != "ready":
                 raise RuntimeError("paired fixture failed")
             psutil.Process(child.pid).cpu_affinity([cpu])
             children[revision] = child
-        for iteration in range(25):
+        for iteration in range(1 - warmups, pairs + 1):
             order = ("after", "before") if iteration % 2 else ("before", "after")
             for revision in order:
                 child = children[revision]
                 child.stdin.write("time\n")
                 child.stdin.flush()
                 _, _, ms, _, _ = child.stdout.readline().strip().split(",")
-                if iteration:
-                    writer.writerow([revision, 64, iteration, "paired_time", ms,
-                                     "", "", "", "", ""])
+                if iteration > 0:
+                    yield revision, iteration, ms
+
+
+def paired_small(before, after, cpu, writer):
+    for revision, iteration, ms in paired_times(before, after, cpu):
+        writer.writerow([revision, 64, iteration, "paired_time", ms, "", "", "", "", ""])
 
 
 def measure(binary, groups, cpu, revision, run, writer):
