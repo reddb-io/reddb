@@ -959,7 +959,8 @@ fn prepare_statement(
             "cannot insert multiple commands into a prepared statement".into(),
         ));
     }
-    let expanded = pg_insert_columns(runtime, query);
+    let expanded =
+        pg_insert_columns(runtime, query).or_else(|| pg_qualified_wildcards(runtime, query));
     let query = expanded.as_deref().unwrap_or(query);
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
     let sql = rewrite_pg_parameter_casts(query);
@@ -1921,6 +1922,102 @@ fn pg_insert_columns(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     Some(format!("{prefix}({columns}) {suffix}"))
 }
 
+/// Bind relation wildcards to the declared columns before handing the SQL to
+/// the native planner. The original join, filters and ACL checks still run.
+fn pg_qualified_wildcards(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
+    use reddb_rql::{Lexer, Token};
+    if !sql.contains('*') {
+        return None;
+    }
+    let tokens = Lexer::new(sql).tokenize().ok()?;
+    if !matches!(tokens.first()?.token, Token::Select) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut stars = Vec::new();
+    for parts in tokens.windows(5) {
+        let [previous, name, dot, star, next] = parts else {
+            continue;
+        };
+        match previous.token {
+            Token::LParen => depth = depth.checked_add(1)?,
+            Token::RParen => depth = depth.checked_sub(1)?,
+            Token::From if depth == 0 => break,
+            _ => {}
+        }
+        if depth != 0
+            || !matches!(
+                previous.token,
+                Token::Select | Token::Distinct | Token::Comma
+            )
+            || dot.token != Token::Dot
+            || star.token != Token::Star
+            || !matches!(next.token, Token::Comma | Token::From)
+        {
+            continue;
+        }
+        let qualifier = match &name.token {
+            Token::Ident(name) => name.to_ascii_lowercase(),
+            Token::QuotedIdent(name) => name.clone(),
+            _ => continue,
+        };
+        stars.push((
+            name.start.offset as usize..star.end.offset as usize,
+            qualifier,
+        ));
+    }
+    if stars.is_empty() {
+        return None;
+    }
+    let mut shape_sql = sql.to_owned();
+    for (span, _) in stars.iter().rev() {
+        shape_sql.replace_range(span.clone(), "1");
+    }
+    let syntax = locking_select(&shape_sql).map_or(shape_sql.as_str(), |(body, _)| body);
+    let shape = reddb_rql::modes::parse_multi(syntax).ok()?;
+    let mut nodes = vec![&shape];
+    let mut inputs = Vec::new();
+    while let Some(node) = nodes.pop() {
+        match node {
+            QueryExpr::Join(join) => nodes.extend([join.left.as_ref(), join.right.as_ref()]),
+            QueryExpr::Table(table)
+                if matches!(
+                    table.source,
+                    None | Some(reddb_rql::ast::TableSource::Name(_))
+                ) =>
+            {
+                inputs.push(table);
+            }
+            _ => return None,
+        }
+    }
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let mut output = sql.to_owned();
+    for (span, qualifier) in stars.into_iter().rev() {
+        let mut matches = inputs
+            .iter()
+            .filter(|table| table.alias.as_ref().unwrap_or(&table.table) == &qualifier);
+        let table = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let contract = runtime.db().collection_contract_arc(&table.table)?;
+        let def = contract.table_def.as_ref()?;
+        if def.columns.is_empty() {
+            return None;
+        }
+        let relation = quote(&qualifier);
+        let columns = def
+            .columns
+            .iter()
+            .map(|column| format!("{relation}.{}", quote(&column.name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        output.replace_range(span, &columns);
+    }
+    Some(output)
+}
+
 fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
     loop {
         sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
@@ -2087,7 +2184,7 @@ where
         return Ok(());
     }
 
-    let expanded = pg_insert_columns(runtime, sql);
+    let expanded = pg_insert_columns(runtime, sql).or_else(|| pg_qualified_wildcards(runtime, sql));
     let sql = expanded.as_deref().unwrap_or(sql);
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         match result {

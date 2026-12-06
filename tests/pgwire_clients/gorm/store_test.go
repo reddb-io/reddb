@@ -684,3 +684,56 @@ func TestMigrationDeclaredTypes(t *testing.T) {
 	}
 	must(t, db.AutoMigrate(&MigrationTypes{}))
 }
+
+func TestQualifiedWildcardAcrossLeftJoins(t *testing.T) {
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer conn.Close(ctx)
+	for _, sql := range []string{
+		"CREATE TABLE wildcard_peers (id TEXT PRIMARY KEY, lookup TEXT)",
+		"CREATE TABLE wildcard_connections (peer_id TEXT PRIMARY KEY, instance_id TEXT, session_started_at BIGINT)",
+		"CREATE TABLE wildcard_instances (id TEXT PRIMARY KEY, sequence BIGINT)",
+		"INSERT INTO wildcard_peers (id,lookup) VALUES ('p1','key1'),('p2','key2')",
+		"INSERT INTO wildcard_connections (peer_id,instance_id,session_started_at) VALUES ('p1','i1',42)",
+		"INSERT INTO wildcard_instances (id,sequence) VALUES ('i1',7)",
+	} {
+		_, err = conn.Exec(ctx, sql)
+		must(t, err)
+	}
+	const query = `SELECT p.*, pc.session_started_at AS conn_started, mi.sequence AS instance_sequence
+        FROM wildcard_peers p LEFT JOIN wildcard_connections pc ON pc.peer_id = p.id
+        LEFT JOIN wildcard_instances mi ON mi.id = pc.instance_id WHERE p.lookup = $1 LIMIT $2`
+	for _, tc := range []struct {
+		key, id   string
+		connected bool
+	}{
+		{"key1", "p1", true},
+		{"key2", "p2", false},
+	} {
+		rows, err := conn.Query(ctx, query, tc.key, 1)
+		must(t, err)
+		fields := rows.FieldDescriptions()
+		if len(fields) != 4 || fields[0].Name != "id" || fields[1].Name != "lookup" || fields[2].Name != "conn_started" || fields[3].Name != "instance_sequence" {
+			t.Fatalf("unexpected wildcard fields: %v", fields)
+		}
+		if !rows.Next() {
+			t.Fatalf("missing peer row: %v", rows.Err())
+		}
+		var gotID, gotLookup string
+		var started, sequence *int64
+		must(t, rows.Scan(&gotID, &gotLookup, &started, &sequence))
+		rows.Close()
+		must(t, rows.Err())
+		if gotID != tc.id || gotLookup != tc.key {
+			t.Fatalf("unexpected peer: %q %q", gotID, gotLookup)
+		}
+		if tc.connected {
+			if started == nil || sequence == nil || *started != 42 || *sequence != 7 {
+				t.Fatalf("unexpected connection data: %v %v", started, sequence)
+			}
+		} else if started != nil || sequence != nil {
+			t.Fatalf("unexpected connection data for unconnected peer: %v %v", started, sequence)
+		}
+	}
+}
