@@ -193,6 +193,7 @@ impl RedDBRuntime {
                 actual,
             )?;
         }
+        self.clear_sealed_timeseries(&query.name)?;
         // Remove from the hypertable registry before dropping the
         // underlying collection — the registry lookup is cheap and
         // staying consistent is the point of having a separate call.

@@ -301,6 +301,13 @@ impl SegmentManager {
             .map(|base| Arc::clone(&base.source))
     }
 
+    /// Changes whenever a checkpoint publishes a different physical base,
+    /// including an in-place delta that keeps the same root page. Sample under
+    /// the host write fence together with resident revisions and removals.
+    pub fn backing_revision(&self) -> u64 {
+        self.backing_revision.load(Ordering::Relaxed)
+    }
+
     /// The host applies the same row allowance to model-specific expansion
     /// such as decrypting a compressed Vault value after native record decode.
     pub fn backing_read_bytes_max(&self) -> Option<usize> {
@@ -652,6 +659,7 @@ impl SegmentManager {
             removed: HashSet::new(),
             logged_removals: HashSet::new(),
         });
+        self.backing_revision.fetch_add(1, Ordering::Relaxed);
         self.unconfirmed_removals.lock().clear();
     }
 
@@ -732,6 +740,7 @@ impl SegmentManager {
         {
             return None;
         }
+        self.backing_revision.fetch_add(1, Ordering::Relaxed);
         let (result, published) = update(backing.source.as_ref(), &backing.removed);
         if let Some((root_page, total_entities)) = published {
             backing.root_page = root_page;

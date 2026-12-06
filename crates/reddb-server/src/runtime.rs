@@ -1167,6 +1167,7 @@ struct RuntimeInner {
     pub(crate) scrub_state: parking_lot::Mutex<ScrubRuntimeState>,
     pub(crate) checkpoint_columnar_emission_budget_chunks: usize,
     pub(crate) columnar_projection_size_floor_rows: usize,
+    sealed_series: parking_lot::RwLock<HashMap<String, sealed_timeseries::CachedSealedSeries>>,
     backup_scheduler: crate::replication::scheduler::BackupScheduler,
     query_cache: parking_lot::RwLock<crate::storage::query::planner::cache::PlanCache>,
     result_blob_cache: crate::storage::cache::BlobCache,
@@ -1805,6 +1806,7 @@ mod index_store;
 mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;
+mod sealed_timeseries;
 #[cfg(test)]
 mod startup_io_budget;
 #[cfg(test)]

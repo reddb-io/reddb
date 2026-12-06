@@ -72,8 +72,28 @@ arithmetic. Downsampled tiers remain numeric approximations.
 The dashboard scan consumes visible samples directly and retains only its
 matching output state. Unbounded ingest skips the history scan used by
 cardinality admission. This slice establishes the raw sample and query
-semantics for a later sealed-block reader. Metrics still use row-backed
-storage, so it makes no compressed disk-footprint claim.
+semantics for the sealed-block reader. The row store remains the durable
+source for metrics.
+
+## First sealed-block projection
+
+Paged checkpoints can seal a bounded scalar collection into immutable RDCC
+blocks. Each block contains one series, with nanosecond timestamps and
+bit-exact floating-point readings. The series identity includes every tag,
+and the read adapter applies the same tenant and namespace filters as the
+row path. Physical entity IDs let a reader match samples after reopen and
+preserve the source scan's tie-breaking order. Creator transaction IDs
+preserve visibility.
+
+The checkpoint flushes the block pages before publishing their addresses.
+It can replace the projection without changing the committed rows. A reader
+uses the projection for an unchanged source generation. After reopen, it
+checks the persisted projection against the raw samples before using it.
+An append, a deletion, a branch change, or a missing projection leaves the
+row reader available. This first version can seal up to 4,096 samples per
+collection and 512 samples per block. It keeps a compressed copy alongside
+the rows. Reclaiming raw rows and merging a sealed prefix with a live tail
+are follow-on storage changes.
 
 At 10,000 series scraped every ten seconds, a day has 86.4 million samples.
 At eight bytes each for timestamp and float, that is about 1.38 GB of logical

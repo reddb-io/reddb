@@ -2317,6 +2317,9 @@ fn for_each_visible_metrics_point(
         return Ok(());
     };
     let (snapshot, _retention) = runtime.native_read_snapshot()?;
+    if runtime.visit_sealed_timeseries_points(collection, &manager, &snapshot, &mut visit)? {
+        return Ok(());
+    }
     manager.try_for_each_entity(usize::MAX, |entity| {
         let EntityData::TimeSeries(point) = &entity.data else {
             return true;

@@ -1,7 +1,7 @@
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::RedDBRuntime;
+use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use serde_json::Value as JsonValue;
 use support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
@@ -84,6 +84,93 @@ fn result_for_service<'a>(results: &'a [JsonValue], service: &str) -> &'a JsonVa
         .iter()
         .find(|result| result["metric"]["service"] == service)
         .unwrap_or_else(|| panic!("missing service={service} in {results:?}"))
+}
+
+#[test]
+fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
+    const WRITER_PATH: &str = "REDDB_SEALED_METRICS_TEST_WRITER_PATH";
+    let options = |path: &std::path::Path| {
+        RedDBOptions::persistent(path)
+            .with_auto_checkpoint(0)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("paged storage profile")
+    };
+    let write = |runtime: &RedDBRuntime, room: &str, samples| {
+        let request = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![label("__name__", "temperature_c"), label("room", room)],
+                samples,
+            }],
+        };
+        let (status, body) = post_remote_write(runtime.clone(), "sensors", &request);
+        assert_eq!(status, 204, "{body}");
+    };
+    let start_ms = 1_704_067_200_000;
+    let query = |runtime: &RedDBRuntime| {
+        let (status, response) = query_range(
+            runtime,
+            r#"temperature_c{room="lab"}"#,
+            "1704067200",
+            "1704067203",
+            "1s",
+        );
+        assert_eq!(status, 200, "{response}");
+        matrix_results(&response)[0]["values"].clone()
+    };
+    let before = serde_json::json!([[1704067200, "20"], [1704067201, "20"], [1704067203, "23"]]);
+    if let Some(path) = std::env::var_os(WRITER_PATH) {
+        let rt = RedDBRuntime::with_options(options(std::path::Path::new(&path)))
+            .expect("open metrics database");
+        exec(&rt, "CREATE METRICS sensors");
+        write(
+            &rt,
+            "lab",
+            vec![
+                sample(20.0, start_ms),
+                sample(f64::from_bits(0x7ff0_0000_0000_0002), start_ms + 2_000),
+                sample(23.0, start_ms + 3_000),
+            ],
+        );
+        write(
+            &rt,
+            "hall",
+            vec![sample(19.0, start_ms), sample(18.5, start_ms + 1_000)],
+        );
+        assert_eq!(query(&rt), before);
+        assert_eq!(
+            rt.seal_timeseries_blocks("sensors")
+                .expect("seal two series"),
+            2
+        );
+        assert_eq!(query(&rt), before);
+        rt.checkpoint().expect("checkpoint sealed metrics");
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("temporary metrics directory");
+    let path = dir.path().join("metrics.rdb");
+    // Exit the writer process so the reader opens the exact same paged file
+    // with no inherited locks, caches or runtime references.
+    let writer = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", "e2e_metrics_prometheus_query_range::prometheus_range_reads_sealed_series_before_and_after_reopening"])
+        .env(WRITER_PATH, &path)
+        .status()
+        .expect("run writer process");
+    assert!(writer.success(), "writer process failed: {writer}");
+    let reopened = RedDBRuntime::with_options(options(&path)).expect("reopen metrics checkpoint");
+    assert_eq!(query(&reopened), before);
+    assert_eq!(
+        reopened
+            .seal_timeseries_blocks("sensors")
+            .expect("projection already validated by query"),
+        0
+    );
+
+    write(&reopened, "lab", vec![sample(21.5, start_ms + 1_000)]);
+    assert_eq!(
+        query(&reopened),
+        serde_json::json!([[1704067200, "20"], [1704067201, "21.5"], [1704067203, "23"]])
+    );
 }
 
 #[test]
