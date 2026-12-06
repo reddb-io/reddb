@@ -124,7 +124,7 @@ range queries across reopen.
 
 ## Native sealed scalar history
 
-A paged checkpoint that builds a primary tree can pack up to eight eligible
+A paged checkpoint that builds a primary tree can pack up to eight consecutive
 scalar samples from the same series and event day into one LZ4 block. This
 native layout reuses the leaf's shared-value dictionary. The index still
 stores each sample's physical key, with only a selector in its value cell.

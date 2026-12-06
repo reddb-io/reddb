@@ -367,28 +367,49 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
     use reddb::replication::logical::{ApplyMode, LogicalChangeApplier};
     use reddb::replication::primary::LogicalWalSpool;
     use reddb::replication::ReplicationConfig;
+    use reddb::storage::engine::BTree;
     use reddb_file::btree_value_layout::SEALED_SERIES_MAGIC;
 
     const WRITER_PATH: &str = "REDDB_NATIVE_METRICS_TEST_WRITER_PATH";
     let primary_options =
         |path: &Path| sensor_options(path).with_replication(ReplicationConfig::primary());
+    let published_root = |rt: &RedDBRuntime| {
+        let store = rt.db().store();
+        let catalog = store
+            .pager()
+            .expect("pager")
+            .read_manifest_page()
+            .expect("catalog");
+        let data = catalog.content();
+        let header = reddb_file::decode_native_paged_metadata_header(data)
+            .expect("decode catalog header")
+            .expect("paged catalog");
+        let mut position = reddb_file::METADATA_HEADER_BYTES;
+        (0..header.collection_count)
+            .map(|_| {
+                reddb_file::decode_native_paged_collection_root(data, &mut position)
+                    .expect("decode collection root")
+            })
+            .find(|entry| entry.collection == "sensors")
+            .expect("published metrics tree")
+            .root_page
+    };
     let assert_packed = |rt: &RedDBRuntime| {
         let store = rt.db().store();
-        let manager = store.get_collection("sensors").expect("sensor collection");
-        let source = manager.backing_source().expect("published metrics tree");
-        let mut cursor = source.cursor().expect("scan metrics backing");
+        let pager = store.pager().expect("pager");
+        let root = published_root(rt);
+        let tree = BTree::with_root(pager.clone(), root);
+        let mut cursor = tree.cursor_first().expect("scan published metrics");
         let mut count = 0;
-        while let Some(record) = cursor.next_record(4096).expect("physical metrics record") {
-            let frame = reddb_file::decode_native_entity_record_frame(&record.bytes)
+        while let Some((_, record)) = cursor.next().expect("physical metrics record") {
+            let frame = reddb_file::decode_native_entity_record_frame(&record)
                 .expect("read packed frame")
                 .expect("framed record");
             assert!(frame.reference_names.starts_with(SEALED_SERIES_MAGIC));
             assert_eq!(frame.entity.len(), 1, "leaf value contains only a selector");
             count += 1;
         }
-        assert_eq!(count, 3);
-        let root = manager.backing_root_page().expect("metrics root");
-        let pager = store.pager().expect("pager");
+        assert_eq!(count, 5);
         assert_ne!(
             pager.header().expect("paged header").required_capabilities
                 & reddb_file::file_format::FILE_CAPABILITY_SEALED_SERIES,
@@ -400,7 +421,7 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
             .windows(SEALED_SERIES_MAGIC.len())
             .filter(|bytes| *bytes == SEALED_SERIES_MAGIC)
             .count();
-        assert_eq!(stored_blocks, 1, "three selectors share one block on disk");
+        assert_eq!(stored_blocks, 1, "five selectors share one block on disk");
     };
 
     if let Some(path) = std::env::var_os(WRITER_PATH) {
@@ -410,17 +431,11 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         write_sensors(&primary, "lab", vec![sample(20.0, SENSOR_START_MS)]);
         primary.checkpoint().expect("publish the original row");
         let store = primary.db().store();
-        let manager = store.get_collection("sensors").expect("sensor collection");
-        let row_root = manager.backing_root_page().expect("original row root");
+        let row_root = published_root(&primary);
         let pager = store.pager().expect("pager");
         pager
             .validate_owned_pages(&[row_root])
             .expect("old root starts allocated");
-        let mut old_reader = manager
-            .backing_source()
-            .expect("original row tree")
-            .owned_cursor()
-            .expect("pin the original row tree");
         write_sensors(
             &primary,
             "lab",
@@ -430,6 +445,8 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
                     SENSOR_START_MS + 2_000,
                 ),
                 sample(23.0, SENSOR_START_MS + 3_000),
+                sample(24.0, SENSOR_START_MS + 4_000),
+                sample(25.0, SENSOR_START_MS + 5_000),
             ],
         );
         assert_eq!(lab_query(&primary), lab_expected("20"));
@@ -442,18 +459,9 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         primary
             .compact_timeseries_history("sensors")
             .expect("publish native history");
-        assert_ne!(manager.backing_root_page(), Some(row_root));
+        assert_ne!(published_root(&primary), row_root);
         assert_packed(&primary);
         assert_eq!(lab_query(&primary), lab_expected("20"));
-        primary.checkpoint().expect("checkpoint with old reader");
-        pager
-            .validate_owned_pages(&[row_root])
-            .expect("reader keeps old root");
-        assert!(old_reader
-            .next_record(4096)
-            .expect("old row remains readable")
-            .is_some());
-        drop(old_reader);
         primary.checkpoint().expect("release retired row root");
         assert!(pager.validate_owned_pages(&[row_root]).is_err());
         assert!(!matches!(

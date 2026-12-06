@@ -8,14 +8,14 @@ use reddb_file::native_store::encode_native_record_with_names;
 use reddb_file::native_value::DecodeBudget;
 use reddb_file::vector_value_codec::{self, ValueFlag};
 use reddb_file::{decode_native_entity_record_frame, NativeEntityRecordFrame};
-use std::collections::BTreeMap;
+use std::ops::Range;
 
 const MAX_SAMPLES: usize = 8;
 const MAX_RECORD_BYTES: usize = 512;
 const MAX_DECODED_BYTES: usize = MAX_SAMPLES * (2 + MAX_RECORD_BYTES);
 const DAY_NS: u64 = 86_400_000_000_000;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq)]
 struct SeriesDay {
     metric: String,
     series_id: Option<u64>,
@@ -95,7 +95,7 @@ pub fn pack_timeseries_records(
     records: &mut [(Vec<u8>, Vec<u8>)],
     version: u32,
 ) -> Result<bool, StoreError> {
-    let mut groups = BTreeMap::<SeriesDay, Vec<usize>>::new();
+    let mut groups = Vec::<(SeriesDay, Range<usize>)>::new();
     for (index, (_, bytes)) in records.iter_mut().enumerate() {
         let Some(frame) = decode_native_entity_record_frame(bytes).map_err(decode_error)? else {
             continue;
@@ -127,18 +127,24 @@ pub fn pack_timeseries_records(
         let (entity, _) =
             deserialize_entity_frame(frame, version).map_err(StoreError::Serialization)?;
         if let Some(series) = scalar_series(entity) {
-            groups.entry(series).or_default().push(index);
+            if let Some((_, run)) = groups
+                .last_mut()
+                .filter(|(previous, run)| *previous == series && run.end == index)
+            {
+                run.end += 1;
+            } else {
+                groups.push((series, index..index + 1));
+            }
         }
     }
     let mut packed = false;
-    for group in groups.values() {
-        for samples in group
-            .chunks(MAX_SAMPLES)
+    for (_, run) in groups {
+        for samples in records[run]
+            .chunks_mut(MAX_SAMPLES)
             .filter(|samples| samples.len() >= 2)
         {
             let mut raw = Vec::new();
-            for &index in samples {
-                let bytes = &records[index].1;
+            for (_, bytes) in samples.iter() {
                 let size = u16::try_from(bytes.len()).expect("bounded packed record");
                 raw.extend_from_slice(&size.to_le_bytes());
                 raw.extend_from_slice(bytes);
@@ -147,18 +153,18 @@ pub fn pack_timeseries_records(
             let block_size = SEALED_SERIES_MAGIC.len() + body.len();
             if flag != ValueFlag::Lz4
                 || block_size > SEALED_SERIES_VOCABULARY_MAX
-                // Two length-prefix bytes and two link bytes per shared block.
-                // Each leaf value stores a three-byte pointer and nine-byte selector frame.
-                || block_size + 4 + 12 * samples.len() >= raw.len() - samples.len()
+                // Charge both copies if a consecutive run crosses a leaf boundary.
+                // A selector cell holds a three-byte pointer and nine-byte frame.
+                || 2 * (block_size + 4) + 12 * samples.len() >= raw.len() - samples.len()
             {
                 continue;
             }
             let mut block = Vec::with_capacity(block_size);
             block.extend_from_slice(SEALED_SERIES_MAGIC);
             block.extend_from_slice(&body);
-            for (selector, &index) in samples.iter().enumerate() {
+            for (selector, (_, record)) in samples.iter_mut().enumerate() {
                 let selector = u8::try_from(selector).expect("bounded block selector");
-                records[index].1 = encode_native_record_with_names(&[selector], None, &block);
+                *record = encode_native_record_with_names(&[selector], None, &block);
             }
             packed = true;
         }
