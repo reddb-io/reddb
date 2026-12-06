@@ -589,3 +589,25 @@ func TestParameterizedMembership(t *testing.T) {
 		t.Fatalf("scoped membership deleted %d", tag.RowsAffected())
 	}
 }
+
+func TestEmptyWildcardSchema(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	_, err = c.Exec(ctx, "CREATE TABLE empty_describe (last_name TEXT, id BIGINT, enabled BOOLEAN)")
+	must(t, err)
+	for _, args := range [][]any{nil, {pgx.QueryExecModeSimpleProtocol}} {
+		rows, err := c.Query(ctx, "SELECT * FROM empty_describe LIMIT 1", args...)
+		must(t, err)
+		fields := rows.FieldDescriptions()
+		if len(fields) != 3 || fields[0].Name != "last_name" || fields[0].DataTypeOID != 25 || fields[1].Name != "id" || fields[1].DataTypeOID != 20 || fields[2].Name != "enabled" || fields[2].DataTypeOID != 16 {
+			t.Fatalf("empty wildcard description %v", fields)
+		}
+		if rows.Next() {
+			t.Fatal("unexpected row")
+		}
+		must(t, rows.Err())
+		rows.Close()
+	}
+}

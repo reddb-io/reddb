@@ -31,25 +31,29 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
         }
         let column = contract.declared_columns.iter().find(|c| &c.name == name)?;
         let oid = declared_type_oid(&column.data_type)?;
-        let size = match PgOid::from_u32(oid) {
-            PgOid::Bool => 1,
-            PgOid::Int2 => 2,
-            PgOid::Int4 | PgOid::Float4 | PgOid::Date => 4,
-            PgOid::Int8 | PgOid::Float8 | PgOid::Timestamp | PgOid::TimestampTz => 8,
-            PgOid::Uuid => 16,
-            _ => -1,
-        };
-        columns.push(ColumnDescriptor {
-            name: name.clone(),
-            table_oid: 0,
-            column_attr: 0,
-            type_oid: oid,
-            type_size: size,
-            type_mod: -1,
-            format: 0,
-        });
+        columns.push(column_descriptor(name, oid));
     }
     Some(columns)
+}
+
+pub(super) fn column_descriptor(name: &str, oid: u32) -> ColumnDescriptor {
+    let size = match PgOid::from_u32(oid) {
+        PgOid::Bool => 1,
+        PgOid::Int2 => 2,
+        PgOid::Int4 | PgOid::Float4 | PgOid::Date => 4,
+        PgOid::Int8 | PgOid::Float8 | PgOid::Timestamp | PgOid::TimestampTz => 8,
+        PgOid::Uuid => 16,
+        _ => -1,
+    };
+    ColumnDescriptor {
+        name: name.to_owned(),
+        table_oid: 0,
+        column_attr: 0,
+        type_oid: oid,
+        type_size: size,
+        type_mod: -1,
+        format: 0,
+    }
 }
 
 pub(super) fn bind_formats(

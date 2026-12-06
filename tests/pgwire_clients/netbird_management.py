@@ -120,30 +120,34 @@ def qualify(red):
         start(stack, "--network", network, "--mount", mount(root / "jwks", "/jwks"),
               "--entrypoint", "python", PYTHON, "-m", "http.server", "19100",
               "--bind", "127.0.0.1", "--directory", "/jwks")
-        app = start(stack, "--network", network, "--tmpfs", "/var/lib/netbird",
+        app = start(stack, "--network", network, "--volume", "/var/lib/netbird",
                     "--mount", mount(conf, "/etc/netbird/management.json"),
                     "-e", "NB_DISABLE_GEOLOCATION=true",
                     "-e", "NETBIRD_STORE_ENGINE_POSTGRES_DSN=postgres://reddb@127.0.0.1:15432/reddb",
                     MANAGEMENT, "--log-file", "console", "--disable-anonymous-metrics",
                     "--disable-legacy-port")
-        for _ in range(90):
-            if docker("inspect", "--format", "{{.State.Running}}", app) != "true":
-                logs = subprocess.run(["docker", "logs", app], stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True).stdout
-                for line in logs.splitlines():
-                    if "FATL" in line or "using Postgres store engine" in line:
-                        print(line)
-                raise RuntimeError("Management exited during startup")
-            check = subprocess.run(["docker", "exec", db, "bash", "-c",
-                                    "exec 3<>/dev/tcp/127.0.0.1/80"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if check.returncode == 0:
-                break
-            time.sleep(.5)
-        else:
-            raise RuntimeError("Management HTTP listener did not start")
-        print(docker("run", "--rm", "--network", network, "--mount", mount(root / "token", "/token"),
-                     "--entrypoint", "python", PYTHON, "-c", API))
+        for restart in (False, True):
+            if restart:
+                docker("restart", app)
+                print("Management restarted against the same database", flush=True)
+            for _ in range(90):
+                if docker("inspect", "--format", "{{.State.Running}}", app) != "true":
+                    logs = subprocess.run(["docker", "logs", app], stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True).stdout
+                    for line in logs.splitlines():
+                        if "FATL" in line or "using Postgres store engine" in line:
+                            print(line)
+                    raise RuntimeError("Management exited during startup")
+                check = subprocess.run(["docker", "exec", db, "bash", "-c",
+                                        "exec 3<>/dev/tcp/127.0.0.1/80"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if check.returncode == 0:
+                    break
+                time.sleep(.5)
+            else:
+                raise RuntimeError("Management HTTP listener did not start")
+            print(docker("run", "--rm", "--network", network, "--mount", mount(root / "token", "/token"),
+                         "--entrypoint", "python", PYTHON, "-c", API))
 
 
 if __name__ == "__main__":

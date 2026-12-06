@@ -1090,7 +1090,7 @@ where
                         return Ok(false);
                     }
                 };
-                emit_row_description_for_result(stream, &result).await?;
+                emit_row_description_for_result(stream, (runtime, auth_context), &result).await?;
                 portal.row_description_sent = true;
                 portal.result = Some(result);
                 portal.row_offset = 0;
@@ -1130,7 +1130,7 @@ where
                         return Ok(false);
                     }
                 };
-                emit_row_description_for_result(stream, &result).await?;
+                emit_row_description_for_result(stream, (runtime, auth_context), &result).await?;
                 portal.row_description_sent = true;
                 if lock.is_none() {
                     portal.result = Some(result);
@@ -1240,6 +1240,7 @@ where
     let result = portal.result.as_ref().expect("portal result populated");
     match emit_portal_execution(
         stream,
+        (runtime, auth_context),
         result,
         portal.row_description_sent,
         portal.row_offset,
@@ -1949,7 +1950,7 @@ where
     let sql = expanded.as_deref().unwrap_or(sql);
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         match result {
-            Ok(result) => emit_success_result(stream, &result).await?,
+            Ok(result) => emit_success_result(stream, (runtime, auth_context), &result).await?,
             Err(error) => {
                 send_error(
                     stream,
@@ -1993,7 +1994,7 @@ where
             })
         });
         match result {
-            Ok(result) => emit_success_result(stream, &result).await?,
+            Ok(result) => emit_success_result(stream, (runtime, auth_context), &result).await?,
             Err(err) => send_error(stream, classify_sqlstate(&err), &err).await?,
         }
         return Ok(());
@@ -2026,7 +2027,7 @@ where
 
     match query_result {
         Ok(result) => {
-            emit_success_result(stream, &result).await?;
+            emit_success_result(stream, (runtime, auth_context), &result).await?;
         }
         Err(err) => {
             // PG SQLSTATE class 42 covers syntax / binding errors; we use
@@ -2109,6 +2110,7 @@ where
 
 async fn emit_success_result<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
@@ -2122,7 +2124,7 @@ where
         )
         .await?;
     } else if result_returns_rows(result) {
-        emit_result_row_description(stream, result).await?;
+        emit_result_row_description(stream, catalog, result).await?;
         emit_result_data_rows(stream, &result.result).await?;
         write_frame(
             stream,
@@ -2177,6 +2179,7 @@ enum PortalExecution {
 
 async fn emit_portal_execution<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
     row_description_sent: bool,
     row_offset: usize,
@@ -2192,13 +2195,14 @@ where
             .map_err(|err| err.to_string())?;
         Ok(PortalExecution::Complete)
     } else if result.statement == "ask" {
-        emit_success_result(stream, result)
+        emit_success_result(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
         Ok(PortalExecution::Complete)
     } else if result_returns_rows(result) {
         emit_row_returning_portal_execution(
             stream,
+            catalog,
             result,
             row_description_sent,
             row_offset,
@@ -2212,7 +2216,7 @@ where
             .map_err(|err| err.to_string())?;
         Ok(PortalExecution::Complete)
     } else {
-        emit_success_result(stream, result)
+        emit_success_result(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
         Ok(PortalExecution::Complete)
@@ -2221,6 +2225,7 @@ where
 
 async fn emit_row_returning_portal_execution<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
     row_description_sent: bool,
     row_offset: usize,
@@ -2232,7 +2237,7 @@ where
 {
     // Extended INSERT results are described by Describe, just as in PostgreSQL.
     if !row_description_sent && result.statement_type != "insert" {
-        emit_result_row_description(stream, result)
+        emit_result_row_description(stream, catalog, result)
             .await
             .map_err(|err| err.to_string())?;
     }
@@ -2285,6 +2290,7 @@ where
 
 async fn emit_row_description_for_result<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
@@ -2293,7 +2299,7 @@ where
     if result.statement == "ask" {
         emit_ask_row_description(stream).await
     } else if result_returns_rows(result) {
-        emit_result_row_description(stream, result).await
+        emit_result_row_description(stream, catalog, result).await
     } else {
         write_frame(stream, &BackendMessage::NoData).await
     }
@@ -2318,12 +2324,49 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
 
 async fn emit_result_row_description<S>(
     stream: &mut S,
+    catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     response: &crate::runtime::RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
 {
     let result = &response.result;
+    if result.records.is_empty() && result.columns.is_empty() {
+        let (runtime, auth) = catalog;
+        let columns = execute_with_pg_auth_context(auth, || {
+            let shape = reddb_rql::modes::parse_multi(&response.query).ok()?;
+            let reddb_rql::ast::QueryExpr::Table(q) = &shape else {
+                return None;
+            };
+            if !matches!(q.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+                || !matches!(
+                    reddb_rql::sql_lowering::effective_table_projections(q).as_slice(),
+                    [reddb_rql::ast::Projection::All]
+                )
+                || runtime.check_query_privilege(&shape).is_err()
+            {
+                return None;
+            }
+            let contract = runtime.db().collection_contract_arc(&q.table)?;
+            if contract.declared_columns.is_empty() {
+                return None;
+            }
+            Some(
+                contract
+                    .declared_columns
+                    .iter()
+                    .map(|column| {
+                        let oid = super::parameters::declared_type_oid(&column.data_type)
+                            .unwrap_or(PgOid::Text.as_u32());
+                        super::returning::column_descriptor(&column.name, oid)
+                    })
+                    .collect(),
+            )
+        });
+        if let Some(columns) = columns {
+            return write_frame(stream, &BackendMessage::RowDescription(columns)).await;
+        }
+    }
     // RowDescription: derived from the first record's column ordering.
     // When `result.columns` is non-empty we honour that order; otherwise
     // we synthesise one from the record's field order.
@@ -3358,7 +3401,10 @@ mod tests {
         };
 
         let mut out = Vec::new();
-        emit_success_result(&mut out, &qr).await.unwrap();
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        emit_success_result(&mut out, (&runtime, None), &qr)
+            .await
+            .unwrap();
         let frames = decode_frames(&out);
 
         assert_eq!(
