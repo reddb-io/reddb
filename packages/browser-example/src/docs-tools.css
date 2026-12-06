@@ -3,6 +3,7 @@
 @import '../vendor/docs-ds/packages/theme/dist/theme-base.css';
 @import '../vendor/docs-ds/packages/theme/dist/theme-application.css';
 @import '../vendor/docs-ds/packages/theme/dist/scheme-light.css';
+@import '../../../vendor/ds/theme/scheme-dark.css';
 @import '../vendor/docs-ds/packages/tokens/dist/density-comfortable.css';
 @import '../vendor/docs-ds/packages/tokens/dist/density-tiny.css';
 @source '../vendor/docs-ds/kits';
@@ -25,7 +26,12 @@
   font-size: .8rem;
 }
 .tools-edge { position: fixed; inset: 0; z-index: 6; display: flex; flex-direction: column; pointer-events: none; }
-.panel-space { position: relative; flex: 1; min-height: 0; }
+.panel-space {
+  position: relative; flex: 1; min-height: 0; color-scheme: dark;
+  --edge: var(--reddb-color-elevation-raised-border);
+  --surface: var(--reddb-color-elevation-raised-surface);
+  color: var(--reddb-color-foreground);
+}
 [data-developer-panel] { max-height: 100%; pointer-events: auto; border-top: 1px solid var(--edge); }
 [data-developer-panel]:has([role="separator"]) { height: min(42dvh, 22rem); }
 [data-developer-panel][data-maximized="true"] { height: 100%; }
@@ -35,7 +41,7 @@
 .query-history { flex: 1 0 8rem; min-height: 0; overflow: hidden; font: .76rem/1.3 var(--mono); }
 .query-history [aria-label="Requests"] { border-inline-end: 1px solid var(--edge); }
 .query-history [aria-label="Request list"] button { border-bottom: 1px solid var(--edge); }
-.query-history button[aria-pressed="true"] { background: var(--reddb-color-red-100); }
+.query-history button[aria-pressed="true"] { background: var(--reddb-color-muted); color: var(--reddb-color-on-muted); }
 .query-history [aria-label="Requests"] > :first-child { padding-block: var(--gap); }
 .query-history [data-developer-request-summary] { border-bottom: 1px solid var(--edge); }
 .console-controls { padding: var(--gap) var(--inset); background: var(--surface); font: .73rem var(--mono); }
@@ -44,6 +50,9 @@
 .tools-row label, .db-tools label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--gap); }
 .tools-row input, .tools-row select, .db-tools select { min-height: var(--reddb-spatial-target-min); padding-inline: .35rem; border: 1px solid var(--edge); background: white; border-radius: .2rem; max-width: 100%; }
 .tools-row input { width: 8rem; }
+.panel-space :is(select, .tools-row input, textarea) { color: var(--reddb-color-foreground); background: var(--reddb-color-elevation-sunken-surface); }
+.panel-space .tool-error { color: var(--reddb-color-feedback-danger-foreground); }
+.panel-space :focus-visible { outline-color: var(--reddb-color-focus); }
 .tools-form { padding: var(--gap) var(--inset); }
 .tools-form textarea { display: block; width: 100%; height: 3em; resize: vertical; padding: var(--gap) var(--inset); margin-bottom: var(--gap); border-radius: .2rem; background: var(--reddb-color-neutral-900); color: white; font: .8rem/1.35 var(--mono); }
 .db-tools { display: grid; align-content: start; gap: var(--inset); padding: var(--inset); }

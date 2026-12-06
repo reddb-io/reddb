@@ -2,6 +2,7 @@ import { BrowserError, createRuntime, openEmbedded, type Runtime } from '@reddb-
 import RedDBWorker from '@reddb-io/browser/worker?worker'
 
 import { populateFlights, seedStations } from './flight-directory'
+import { flightSampleMemoryBytes, migrateFlightModels } from './flight-models'
 import { migrateFareSeries, timestampNs } from './fare-series'
 import { explorerCollections } from './docs-collections'
 
@@ -35,11 +36,11 @@ function databaseWorker() {
 
 async function openFile(name: string, backup?: Uint8Array) {
   const worker = databaseWorker()
-  try { return await openEmbedded({ name, backup, worker, memoryBudgetBytes: 256 * 1024 * 1024 }) }
+  try { return await openEmbedded({ name, backup, worker, memoryBudgetBytes: flightSampleMemoryBytes }) }
   catch (error) { worker.terminate(); throw error }
 }
 
-async function prepareFile(db: Database, name: string) {
+async function prepareFile(db: Database, name: string, report?: Progress) {
   const names = new Set((await db.query('SHOW COLLECTIONS')).rows.map(row => row[0]))
   const hadPrices = names.has('flight_prices')
   if (hadPrices) await migrateFareSeries(db, names)
@@ -57,6 +58,7 @@ async function prepareFile(db: Database, name: string) {
       if (!response.ok) throw new Error('Could not load the flight sample for this database upgrade.')
       return response.json()
     })
+    await migrateFlightModels(db, report)
     names.add('flight_prices')
   }
   if (!hadPrices) await migrateFareSeries(db, names)
@@ -86,7 +88,7 @@ async function installSample(names: string[], report?: Progress) {
     if (names.includes(name)) continue
     try {
       const db = await openFile(name, backup)
-      try { await prepareFile(db, name) } catch (error) { await db.close(); throw error }
+      try { await prepareFile(db, name, report) } catch (error) { await db.close(); throw error }
       remember(name)
       return db
     } catch (error) {
@@ -124,7 +126,7 @@ async function openExample(report?: Progress, create = false) {
     }
     try {
       report?.('Preparing local collections…')
-      await prepareFile(db, name)
+      await prepareFile(db, name, report)
       remember(name)
       return db
     } catch (error) { await db.close(); throw error }
@@ -144,19 +146,11 @@ export async function connect(report?: Progress, create = false) {
 export async function openSample(report?: Progress) {
   const db = await connect(report)
   report?.('Reading the collection catalog…')
-  const catalog = await db.query('SHOW COLLECTIONS')
-  const schema: unknown[][] = []
-  for (const [name, model] of catalog.rows) {
-    if (typeof name !== 'string') continue
-    if (model === 'table') {
-      const columns = await db.query('DESCRIBE "' + name.replaceAll('"', '""') + '"')
-      schema.push(...columns.rows.map(column => [name, ...column]))
-    } else schema.push([name, '', model])
-  }
-  return explorerCollections(schema)
+  const catalog = await db.query('SELECT name, model FROM red.collections WHERE internal=false ORDER BY name')
+  return explorerCollections(catalog.rows, table => db.query('DESCRIBE ' + table))
 }
 
-const countryQuery = 'SELECT code, name FROM flight_countries'
+const countryQuery = 'SELECT key, value FROM country_names'
 const cityQuery = 'SELECT name, country_code FROM flight_cities'
 const airportQuery = 'SELECT code, city FROM flight_airports ORDER BY code'
 export const catalogSql = [countryQuery, cityQuery, airportQuery].join(';\n')

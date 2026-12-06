@@ -49,8 +49,8 @@ importers:
         specifier: ^1.0.1
         version: 1.61.0(svelte@5.57.1)
       '@reddb-io/browser':
-        specifier: 0.9.0
-        version: 0.9.0
+        specifier: 0.9.1-directed-path.0
+        version: 0.9.1-directed-path.0
       '@reddb-io/design-system':
         specifier: workspace:*
         version: link:../../vendor/ds
@@ -63,9 +63,6 @@ importers:
       layerchart:
         specifier: ^2.5.1
         version: 2.9.1(svelte@5.57.1)
-      mnemonist:
-        specifier: 0.39.8
-        version: 0.39.8
       sigma:
         specifier: ^3.0.3
         version: 3.0.3(graphology-types@0.24.8)
@@ -367,8 +364,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@reddb-io/browser@0.9.0':
-    resolution: {integrity: sha512-d3noOT9fo6oPkhrjLnHLV/61ozNWd5X/HyJKVbP9Ln1hRnaRSSGKd48AcPXDDpbLshyHydBR9uB/OnLA4TFQHw==}
+  '@reddb-io/browser@0.9.1-directed-path.0':
+    resolution: {integrity: sha512-jAaU5SAYgkCEcdBtvx5BgUd52ferzd7Ptm/aKF6LH+NE9OyQ9EbInSDyk0SuW3nwUGvbxxYHFWI2dyoAkZ5EVA==}
 
   '@reddb-io/client@1.48.10':
     resolution: {integrity: sha512-0/CV3cpUajxmacwzFE4+7C7+rYKEZl2z2RkxS0Ldf2Ov3C1dpBStZsaFCzZLTcoR3/1NVOm+Jg1criXZx1JT+Q==}
@@ -1974,7 +1971,7 @@ snapshots:
   '@pagefind/windows-x64@1.6.0':
     optional: true
 
-  '@reddb-io/browser@0.9.0': {}
+  '@reddb-io/browser@0.9.1-directed-path.0': {}
 
   '@reddb-io/client@1.48.10': {}
 
