@@ -62,6 +62,12 @@ jobs:
           LOG_FILE: ${{ runner.temp }}/reddb-pgwire360.log
         run: bash tests/pgwire_clients/run.sh
 
+      - name: Check the native server and timestamp recovery
+        if: inputs.export_server
+        run: |
+          cargo check --locked
+          cargo test --locked --test grouped_general_multimodel declared_sql_timestamps_survive_reopen
+
       - name: Upload PG-Wire proxy log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

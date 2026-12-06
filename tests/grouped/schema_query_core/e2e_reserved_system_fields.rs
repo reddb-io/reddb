@@ -203,3 +203,63 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
 
     assert_reserved_error(&err.to_string(), "collection", "table 'persisted_rows'");
 }
+
+#[test]
+fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
+    let path = persistent_path("sql_timestamp_columns");
+    {
+        let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("open");
+        rt.execute_query(
+            "CREATE TABLE recorded (id INT PRIMARY KEY, created_at BIGINT, updated_at BIGINT)",
+        )
+        .expect("declare timestamps");
+        rt.execute_query("INSERT INTO recorded (id, created_at) VALUES (1, 11)")
+            .expect("write application timestamp");
+        let row = rt
+            .execute_query("SELECT updated_at FROM recorded WHERE id = 1")
+            .expect("read null");
+        assert_eq!(
+            row.result.records[0].get("updated_at"),
+            Some(&reddb_types::Value::Null)
+        );
+        rt.execute_query("UPDATE recorded SET updated_at = 22 WHERE id = 1")
+            .expect("set application update time");
+        rt.checkpoint().expect("flush");
+    }
+    let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("reopen");
+    let rows = rt
+        .execute_query("SELECT created_at, updated_at FROM recorded WHERE updated_at = 22")
+        .expect("read after reopen");
+    assert_eq!(rows.result.records.len(), 1);
+    let row = &rows.result.records[0];
+    assert_eq!(
+        row.get("created_at").expect("creation time").to_string(),
+        "11"
+    );
+    assert_eq!(
+        row.get("updated_at").expect("update time").to_string(),
+        "22"
+    );
+    let manager = rt
+        .db()
+        .store()
+        .get_collection("recorded")
+        .expect("collection");
+    let mut found = false;
+    manager.scan_for_each(None, |entity| {
+        if entity
+            .data
+            .as_row()
+            .and_then(|r| r.get_field("updated_at"))
+            .is_some_and(|v| v.to_string() == "22")
+        {
+            assert!(entity.created_at > 22 && entity.updated_at > 22);
+            found = true;
+        }
+        true
+    });
+    assert!(
+        found,
+        "application timestamps must be retained in the native row"
+    );
+}
