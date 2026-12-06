@@ -108,6 +108,7 @@ codec_cases! {
     binary_float8: PgOid::Float8, 1, Some(&(-1.25_f64).to_be_bytes()) => ParamValue::Float64(-1.25);
     binary_true: PgOid::Bool, 1, Some(b"\x01") => ParamValue::Bool(true);
     false_text: PgOid::Bool, 0, Some(b"off") => ParamValue::Bool(false);
-    bytea_hex_with_zero: PgOid::Bytea, 0, Some(b"\\061ff") => ParamValue::Bytes(vec![0, 97, 255]);
+    bytea_hex_with_zero: PgOid::Bytea, 0, Some(b"\\x0061ff") => ParamValue::Bytes(vec![0, 97, 255]);
+    empty_bytea_hex: PgOid::Bytea, 0, Some(b"\\x") => ParamValue::Bytes(vec![]);
     postgres_timestamp_epoch: PgOid::TimestampTz, 1, Some(&0_i64.to_be_bytes()) => ParamValue::TimestampMs(946_684_800_000);
 }
