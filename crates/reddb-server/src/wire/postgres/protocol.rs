@@ -167,6 +167,7 @@ impl StartupParams {
 #[derive(Debug, Clone)]
 pub enum BackendMessage {
     CopyOut(u16),
+    CopyIn(u16),
     CopyBoth,
     CopyData(Vec<u8>),
     CopyDone,
@@ -579,11 +580,16 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             buf.push(0);
             (b'N', buf)
         }
-        BackendMessage::CopyOut(columns) => {
+        BackendMessage::CopyOut(columns) | BackendMessage::CopyIn(columns) => {
             let mut data = vec![0];
             data.extend(columns.to_be_bytes());
             data.resize(3 + 2 * usize::from(*columns), 0);
-            (b'H', data)
+            let tag = if matches!(msg, BackendMessage::CopyIn(_)) {
+                b'G'
+            } else {
+                b'H'
+            };
+            (tag, data)
         }
         BackendMessage::CopyBoth => (b'W', vec![0, 0, 0]),
         BackendMessage::CopyData(data) => (b'd', data.clone()),

@@ -179,6 +179,17 @@ impl<'a, S> ExecutionResponseWriter<'a, S> {
     }
 }
 
+impl<S: AsyncRead + Unpin> AsyncRead for ExecutionResponseWriter<'_, S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        drop(self.permit.take());
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
 impl<S: AsyncWrite + Unpin> AsyncWrite for ExecutionResponseWriter<'_, S> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
@@ -1921,7 +1932,7 @@ fn pg_query_statements(body: &str) -> Vec<&str> {
     statements
 }
 
-async fn handle_simple_query<S: AsyncWrite + Unpin>(
+async fn handle_simple_query<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
@@ -1996,7 +2007,7 @@ async fn handle_simple_statement<S>(
     sql: &str,
 ) -> Result<(), PgWireError>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     // Empty query convention: PG emits EmptyQueryResponse instead of a
     // CommandComplete. Some clients (psql `\;`) rely on this.
@@ -2040,6 +2051,9 @@ where
         if super::replication::command(stream, runtime, auth_context, db, snapshot, sql).await? {
             return Ok(());
         }
+    }
+    if super::copy_csv::handle(stream, runtime, auth_context, sql).await? {
+        return Ok(());
     }
     if let Some(tag) = pg_session_compat_command_tag(sql) {
         write_frame(stream, &BackendMessage::CommandComplete(tag.to_string())).await?;
@@ -2702,7 +2716,7 @@ where
 /// Heuristically map a runtime error message onto a PG SQLSTATE. Full
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
-fn classify_sqlstate(msg: &str) -> &'static str {
+pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     if msg.ends_with("CREATE INDEX CONCURRENTLY cannot run inside a transaction block") {
         return "25001";
     }

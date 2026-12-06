@@ -26,7 +26,7 @@
 //! Not in this phase (future 3.1.x):
 //! * GSSAPI encryption.
 //! * Function-call protocol.
-//! * COPY protocol.
+//! * Extended-query COPY and COPY formats other than CSV.
 //! * NOTIFY / LISTEN.
 
 pub mod protocol;
@@ -34,9 +34,10 @@ pub mod server;
 pub mod types;
 
 mod catalog_views;
+mod copy_csv;
 mod parameters;
-mod returning;
 mod replication;
+mod returning;
 mod scram;
 mod session;
 
