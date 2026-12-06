@@ -9,7 +9,7 @@ The compact counter reduced median query latency by 23.7% with 64 groups and 39.
 
 ## Measurement
 
-The benchmark creates a fresh in-memory RedDB server per process and loads the table with SQL inserts in a fixed shuffled order. It disables the result cache and verifies that its hit count stays constant. The timer starts at `RedDBRuntime::execute_query` and stops when the SQL result has been materialized. The caller then checks that every expected key appears exactly once with its expected count. Data loading, validation and network transport are outside the timing interval.
+The benchmark opens an embedded RedDB server backed by a temporary database per process and loads the table with SQL inserts in a fixed shuffled order. It disables the result cache and verifies that its hit count stays constant. The timer starts at `RedDBRuntime::execute_query` and stops when the SQL result has been materialized. The caller then checks that every expected key appears exactly once with its expected count. Data loading, validation and network transport are outside the timing interval.
 
 ```sql
 SELECT few_id, COUNT(*) FROM events GROUP BY few_id;
@@ -31,4 +31,4 @@ The baseline is `a7ae2bbc8` (benchmark added to `b0e0c288a`). The candidate is `
 | before-2 | 64 | 47.48, 47.65, 47.89, 47.35, 47.73, 47.44, 47.89, 48.40, 47.33 |
 | before-2 | 32,768 | 97.50, 100.00, 97.80, 104.60, 109.76, 100.29, 104.45, 99.22, 97.40 |
 
-Run the same workload in each revision with `cargo bench --locked -p reddb-io-server --bench group_count_sql`. The input distribution, SQL and result checks are defined in the [benchmark](../../crates/reddb-server/benches/group_count_sql.rs).
+Run the same workload in each revision with `cargo bench --locked -p reddb-io-server --bench group_count_sql`. The input distribution, SQL and result checks are defined in the [benchmark](../../../crates/reddb-server/benches/group_count_sql.rs).
