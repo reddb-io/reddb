@@ -59,6 +59,13 @@ impl ChangeOperation {
 }
 
 #[derive(Debug, Clone)]
+pub struct PublishedRelation {
+    pub names: Vec<String>,
+    /// Name, PostgreSQL type OID and replica identity membership.
+    pub columns: Vec<(String, u32, bool)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ChangeRecord {
     pub term: u64,
     pub lsn: u64,
@@ -72,6 +79,8 @@ pub struct ChangeRecord {
     /// Previous SQL primary key in declared order, in PostgreSQL text format.
     /// Only written for updates and deletes on a published table.
     pub old_key: Option<Vec<(String, String)>>,
+    /// Publication membership and column layout at the time of the change.
+    pub publication: Option<PublishedRelation>,
     pub refresh_records: Option<Vec<Vec<u8>>>,
     /// Issue #991 — stable identity of the range this user-data change
     /// belongs to (`RangeId`, from the #989 ownership catalog), or `None`
@@ -117,6 +126,7 @@ impl ChangeRecord {
             entity_kind: "refresh".to_string(),
             entity_bytes: None,
             metadata: None,
+            publication: None,
             old_key: None,
             refresh_records: Some(records),
             range_id: None,
@@ -162,6 +172,12 @@ impl ChangeRecord {
         }
         if let Some(metadata) = &self.metadata {
             object.insert("metadata".to_string(), metadata.clone());
+        }
+        if let Some(relation) = &self.publication {
+            object.insert(
+                "publication".into(),
+                serde_json::json!({"names": relation.names, "columns": relation.columns}),
+            );
         }
         if let Some(key) = &self.old_key {
             object.insert("old_key".into(), serde_json::json!(key));
@@ -241,6 +257,17 @@ impl ChangeRecord {
                 .to_string(),
             entity_bytes,
             metadata: value.get("metadata").cloned(),
+            publication: value
+                .get("publication")
+                .map(|relation| -> Result<PublishedRelation, String> {
+                    Ok(PublishedRelation {
+                        names: serde_json::from_value(relation["names"].clone())
+                            .map_err(|e| e.to_string())?,
+                        columns: serde_json::from_value(relation["columns"].clone())
+                            .map_err(|e| e.to_string())?,
+                    })
+                })
+                .transpose()?,
             old_key: value
                 .get("old_key")
                 .map(|key| {
@@ -369,6 +396,7 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1, 2, 3]),
             metadata: Some(serde_json::json!({"role": "admin"})),
+            publication: None,
             old_key: None,
             refresh_records: None,
             range_id: None,
@@ -397,6 +425,7 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![9, 9]),
             metadata: None,
+            publication: None,
             old_key: None,
             refresh_records: None,
             range_id: None,
@@ -465,6 +494,7 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1]),
             metadata: None,
+            publication: None,
             old_key: None,
             refresh_records: None,
             range_id: None,

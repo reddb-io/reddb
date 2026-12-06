@@ -455,7 +455,7 @@ fn namespace_oid(name: &str) -> u32 {
     stable_oid(&format!("namespace:{name}"))
 }
 
-fn relation_oid(name: &str) -> u32 {
+pub(super) fn relation_oid(name: &str) -> u32 {
     stable_oid(&format!("relation:{name}"))
 }
 

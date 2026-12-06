@@ -143,7 +143,36 @@ impl RedDBRuntime {
         self.stage_logical_record(record, defer)
     }
 
-    fn stage_logical_record(&self, record: ChangeRecord, defer: bool) -> RedDBResult<()> {
+    fn capture_publication(&self, record: &mut ChangeRecord) {
+        if self.db().replication.is_none() || record.collection.is_empty() {
+            return;
+        }
+        let Some(contract) = self.db().collection_contract_arc(&record.collection) else {
+            return;
+        };
+        if contract.pg_publications.is_empty() {
+            return;
+        }
+        if let Some(def) = &contract.table_def {
+            record.publication = Some(reddb_wire::replication::change_record::PublishedRelation {
+                names: contract.pg_publications.clone(),
+                columns: contract
+                    .declared_columns
+                    .iter()
+                    .map(|col| {
+                        (
+                            col.name.clone(),
+                            crate::wire::postgres::pg_type_oid(&col.data_type),
+                            def.primary_key.contains(&col.name),
+                        )
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    fn stage_logical_record(&self, mut record: ChangeRecord, defer: bool) -> RedDBResult<()> {
+        self.capture_publication(&mut record);
         if let Some(xid) = self
             .current_xid()
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
@@ -184,7 +213,7 @@ impl RedDBRuntime {
         let xid = self
             .current_xid()
             .expect("transactional delete has a writer");
-        let record = ChangeRecord {
+        let mut record = ChangeRecord {
             term: self.current_replication_term(),
             lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
@@ -194,11 +223,13 @@ impl RedDBRuntime {
             entity_kind: "entity".into(),
             entity_bytes: None,
             metadata: None,
+            publication: None,
             old_key: Some(key),
             refresh_records: None,
             range_id: None,
             ownership_epoch: None,
         };
+        self.capture_publication(&mut record);
         self.inner
             .pending_logical_records
             .lock()
@@ -272,6 +303,7 @@ impl RedDBRuntime {
                     entity_kind: "entity".into(),
                     entity_bytes: None,
                     metadata: None,
+                    publication: None,
                     old_key: None,
                     refresh_records: None,
                     range_id: None,
@@ -422,6 +454,7 @@ impl RedDBRuntime {
             entity_id: 0,
             entity_bytes: Some(crate::physical::serialize_collection_contracts(&[contract])),
             metadata: tenant.map(Into::into),
+            publication: None,
             old_key: None,
             refresh_records: None,
             range_id: None,
@@ -501,7 +534,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub(super) fn recover_transactional_replication(&self) -> RedDBResult<()> {
+    pub(crate) fn recover_transactional_replication(&self) -> RedDBResult<()> {
         if self.inner.db.replication.is_none() {
             return Ok(());
         }

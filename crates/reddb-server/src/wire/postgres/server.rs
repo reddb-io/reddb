@@ -211,7 +211,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ExecutionResponseWriter<'_, S> {
 /// folds RLS/IAM policies from these thread-locals, so installing them
 /// here is what makes PG-Wire statements transport-invariant with the
 /// native wire. A `None` context leaves the ambient identity untouched.
-fn execute_with_pg_auth_context<T>(
+pub(super) fn execute_with_pg_auth_context<T>(
     auth_context: Option<&PgAuthContext>,
     f: impl FnOnce() -> T,
 ) -> T {
@@ -617,6 +617,7 @@ where
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
     let prepared_registry = PreparedRegistry::new();
     let mut discard_until_sync = false;
+    let mut snapshot_fence = None;
 
     // Main query loop.
     loop {
@@ -688,6 +689,27 @@ where
 
         match frame {
             FrontendMessage::Query(sql) => {
+                if let Some(db) = logical_db.filter(|_| {
+                    sql.split_ascii_whitespace()
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("START_REPLICATION"))
+                }) {
+                    drop(execution_permit.take());
+                    super::replication::output::start(
+                        &mut stream,
+                        &runtime,
+                        auth_context.as_ref(),
+                        db,
+                        &sql,
+                    )
+                    .await?;
+                    write_frame(
+                        &mut stream,
+                        &BackendMessage::ReadyForQuery(transaction_status()),
+                    )
+                    .await?;
+                    continue;
+                }
                 let mut response =
                     ExecutionResponseWriter::new(&mut stream, execution_permit.take());
                 handle_simple_query(
@@ -695,6 +717,7 @@ where
                     &runtime,
                     auth_context.as_ref(),
                     logical_db,
+                    &mut snapshot_fence,
                     &sql,
                 )
                 .await?;
@@ -1623,11 +1646,100 @@ fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
     }
 }
 
-async fn handle_simple_query<S>(
+async fn handle_simple_query<S: AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
     logical_db: Option<&str>,
+    snapshot_fence: &mut Option<u64>,
+    sql: &str,
+) -> Result<(), PgWireError> {
+    let body = sql.trim_end().trim_end_matches(';').trim_end();
+    let mut statements = Vec::new();
+    if body.contains(';') {
+        // Use byte offsets from the SQL lexer so separators inside literals and comments stay data.
+        if let Ok(tokens) = reddb_rql::Lexer::new(body).tokenize() {
+            let mut start = 0;
+            for token in tokens {
+                if token.token == reddb_rql::Token::Semi {
+                    let end = token.start.offset as usize;
+                    if let Some(stmt) = body.get(start..end).filter(|s| !s.trim().is_empty()) {
+                        statements.push(stmt);
+                    }
+                    start = end + 1;
+                }
+            }
+            if let Some(stmt) = body.get(start..).filter(|s| !s.trim().is_empty()) {
+                statements.push(stmt);
+            }
+        }
+    }
+    if statements.is_empty() {
+        statements.push(body);
+    }
+    let multi = statements.len() > 1;
+    let mut implicit = false;
+    let control = |sql| {
+        run_runtime_blocking(|| {
+            execute_with_pg_auth_context(auth_context, || runtime.execute_query(sql))
+        })
+    };
+    for statement in statements {
+        let first = pg_query_body(statement)
+            .unwrap_or(statement)
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if multi
+            && transaction_status() == TransactionStatus::Idle
+            && !matches!(
+                first.as_str(),
+                "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT"
+            )
+        {
+            if let Err(e) = control("BEGIN") {
+                send_error(stream, "55000", &e.to_string()).await?;
+                break;
+            }
+            implicit = true;
+        }
+        if first == "BEGIN" || first == "START" {
+            implicit = false;
+        }
+        handle_simple_statement(
+            stream,
+            runtime,
+            auth_context,
+            logical_db,
+            snapshot_fence,
+            statement,
+        )
+        .await?;
+        if transaction_status() == TransactionStatus::Failed {
+            if implicit {
+                let _ = control("ROLLBACK");
+            }
+            break;
+        }
+        if transaction_status() == TransactionStatus::Idle {
+            implicit = false;
+        }
+    }
+    if implicit && transaction_status() == TransactionStatus::InTransaction {
+        if let Err(e) = control("COMMIT") {
+            send_error(stream, "55000", &e.to_string()).await?;
+        }
+    }
+    write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await
+}
+
+async fn handle_simple_statement<S>(
+    stream: &mut S,
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
+    logical_db: Option<&str>,
+    snapshot_fence: &mut Option<u64>,
     sql: &str,
 ) -> Result<(), PgWireError>
 where
@@ -1639,12 +1751,11 @@ where
         Ok(body) => body,
         Err(message) => {
             send_error(stream, "42601", message).await?;
-            return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+            return Ok(());
         }
     };
     if sql.is_empty() {
         write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
-        write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
         return Ok(());
     }
 
@@ -1660,21 +1771,22 @@ where
                 .await?
             }
         }
-        return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+        return Ok(());
     }
     if super::replication::publication_ddl(stream, runtime, auth_context, sql, transaction_status())
         .await?
     {
-        return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+        return Ok(());
     }
     if let Some(db) = logical_db {
-        if super::replication::command(stream, runtime, auth_context, db, sql).await? {
-            return write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await;
+        if super::replication::command(stream, runtime, auth_context, db, snapshot_fence, sql)
+            .await?
+        {
+            return Ok(());
         }
     }
     if let Some(tag) = pg_session_compat_command_tag(sql) {
         write_frame(stream, &BackendMessage::CommandComplete(tag.to_string())).await?;
-        write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
         return Ok(());
     }
 
@@ -1713,7 +1825,6 @@ where
         }
     }
 
-    write_frame(stream, &BackendMessage::ReadyForQuery(transaction_status())).await?;
     Ok(())
 }
 

@@ -1,4 +1,6 @@
 //! Startup and introspection of a PostgreSQL logical replication connection.
+pub(super) mod output;
+mod subscription_catalog;
 use super::protocol::{write_frame, BackendMessage, ColumnDescriptor, PgWireError, StartupParams};
 use super::server::{send_error, PgAuthContext};
 use crate::auth::policies::{Decision, ResourceRef};
@@ -217,10 +219,63 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
     runtime: &RedDBRuntime,
     auth: Option<&PgAuthContext>,
     database: &str,
+    snapshot_fence: &mut Option<u64>,
     sql: &str,
 ) -> Result<bool, PgWireError> {
     let body = sql.trim_end().strip_suffix(';').unwrap_or(sql).trim_end();
     let first = body.split_ascii_whitespace().next().unwrap_or("");
+    let norm = body
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if norm == "select pg_catalog.set_config('search_path', '', false)" {
+        rows(stream, &["set_config"], &[vec![Some(String::new())]]).await?;
+        write_frame(stream, &BackendMessage::CommandComplete("SELECT 1".into())).await?;
+        return Ok(true);
+    }
+    if norm == "show data_directory_mode" {
+        // libpq uses this mode to choose restrictive permissions for local output files.
+        rows(
+            stream,
+            &["data_directory_mode"],
+            &[vec![Some("0700".into())]],
+        )
+        .await?;
+        write_frame(stream, &BackendMessage::CommandComplete("SHOW".into())).await?;
+        return Ok(true);
+    }
+    if norm == "begin read only isolation level repeatable read" {
+        let db = runtime.db();
+        let store = db.store();
+        let result = super::server::run_runtime_blocking(|| {
+            let _publication = store.vault_publication_lock.lock();
+            runtime.recover_transactional_replication()?;
+            super::server::execute_with_pg_auth_context(auth, || {
+                runtime.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            })?;
+            Ok::<_, crate::RedDBError>(
+                db.replication
+                    .as_ref()
+                    .expect("primary")
+                    .current_logical_lsn(),
+            )
+        });
+        match result {
+            Ok(lsn) => {
+                *snapshot_fence = Some(lsn);
+                write_frame(stream, &BackendMessage::CommandComplete("BEGIN".into())).await?;
+            }
+            Err(err) => send_error(stream, "55000", &err.to_string()).await?,
+        }
+        return Ok(true);
+    }
+    if !first.eq_ignore_ascii_case("CREATE_REPLICATION_SLOT") {
+        *snapshot_fence = None;
+    }
+    if subscription_catalog::query(stream, runtime, auth, body, &norm).await? {
+        return Ok(true);
+    }
     if first.eq_ignore_ascii_case("IDENTIFY_SYSTEM") {
         if !body.eq_ignore_ascii_case("IDENTIFY_SYSTEM") {
             send_error(stream, "42601", "unexpected argument to IDENTIFY_SYSTEM").await?;
@@ -256,7 +311,7 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
                     let values = [
                         system.to_string(),
                         timeline.to_string(),
-                        format!("{:X}/{:X}", head >> 32, head as u32),
+                        output::format_lsn(output::wire_lsn(head)),
                         database.into(),
                     ];
                     write_frame(
@@ -312,7 +367,7 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
                     .is_none_or(|w| w.trim_matches('"') != "pgoutput")
                 || !matches!(
                     options.trim_matches(['(', ')']).trim(),
-                    "snapshot 'nothing'" | "noexport_snapshot"
+                    "snapshot 'nothing'" | "noexport_snapshot" | "snapshot 'use'" | "use_snapshot"
                 )
             {
                 send_error(
@@ -323,7 +378,25 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
                 .await?;
                 return Ok(true);
             }
-            super::server::run_runtime_blocking(|| primary.create_pg_slot(name, database)).map(Some)
+            let fence = if matches!(
+                options.trim_matches(['(', ')']).trim(),
+                "snapshot 'use'" | "use_snapshot"
+            ) {
+                let Some(fence) = snapshot_fence.take() else {
+                    send_error(
+                        stream,
+                        "25001",
+                        "snapshot use requires a fresh repeatable-read transaction",
+                    )
+                    .await?;
+                    return Ok(true);
+                };
+                Some(fence)
+            } else {
+                None
+            };
+            super::server::run_runtime_blocking(|| primary.create_pg_slot(name, database, fence))
+                .map(Some)
         } else {
             if words.len() != 2 && !(words.len() == 3 && words[2].eq_ignore_ascii_case("WAIT")) {
                 send_error(stream, "42601", "invalid DROP_REPLICATION_SLOT options").await?;
@@ -343,7 +416,7 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
                     ];
                     let values = [
                         Some(name.to_string()),
-                        Some(format!("{:X}/{:X}", lsn >> 32, lsn as u32)),
+                        Some(output::format_lsn(output::wire_lsn(lsn))),
                         None,
                         Some("pgoutput".into()),
                     ];

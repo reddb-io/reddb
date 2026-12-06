@@ -94,6 +94,7 @@ impl RedDBRuntime {
                     .as_ref()
                     .map(|e| UnifiedStore::serialize_entity(e, store.format_version())),
                 metadata: self.latest_metadata_for(collection, entity_id),
+                publication: None,
                 old_key: None,
                 refresh_records: None,
                 range_id: None,
@@ -211,6 +212,7 @@ impl RedDBRuntime {
                     .as_ref()
                     .map(|entity| UnifiedStore::serialize_entity(entity, store.format_version())),
                 metadata: self.latest_metadata_for(collection, entity_id),
+                publication: None,
                 old_key,
                 refresh_records: None,
                 range_id: None,
@@ -228,6 +230,7 @@ impl RedDBRuntime {
                     entity_kind: entity_kind.to_owned(),
                     entity_bytes: None,
                     metadata: None,
+                    publication: None,
                     old_key: None,
                     refresh_records: None,
                     range_id: record.range_id,
@@ -367,6 +370,7 @@ impl RedDBRuntime {
                     .map(metadata_to_json)
                     .map(server_json_to_wire_json)
                     .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
+                publication: None,
                 old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
                     self.published_old_key(collection, previous_fields)?
                 } else {

@@ -56,7 +56,12 @@ impl PrimaryReplication {
         Ok(result)
     }
 
-    pub(crate) fn create_pg_slot(&self, name: &str, database: &str) -> io::Result<u64> {
+    pub(crate) fn create_pg_slot(
+        &self,
+        name: &str,
+        database: &str,
+        fence: Option<u64>,
+    ) -> io::Result<u64> {
         self.edit_pg_slots(|slots, _| {
             if slots.contains_key(name) {
                 return Err(io::Error::new(
@@ -67,7 +72,18 @@ impl PrimaryReplication {
             if slots.len() >= MAX_SLOTS {
                 return Err(io::Error::other("replication slot limit reached"));
             }
-            let confirmed = self.current_logical_lsn();
+            let head = self.current_logical_lsn();
+            let confirmed = fence.unwrap_or(head);
+            if confirmed < head {
+                let first = self
+                    .logical_wal_spool
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("persistent logical WAL required"))?
+                    .oldest_lsn()?;
+                if !first.is_some_and(|first| first <= confirmed.saturating_add(1)) {
+                    return Err(io::Error::other("snapshot precedes retained WAL"));
+                }
+            }
             slots.insert(
                 name.to_string(),
                 Slot {
@@ -99,5 +115,57 @@ impl PrimaryReplication {
             slots.remove(name);
             Ok(())
         })
+    }
+}
+
+pub(crate) struct ActivePgSlot<'a> {
+    primary: &'a PrimaryReplication,
+    name: String,
+    pub confirmed: u64,
+}
+
+impl PrimaryReplication {
+    pub(crate) fn open_pg_slot(&self, name: &str, database: &str) -> io::Result<ActivePgSlot<'_>> {
+        let mut state = self.pg_slots.lock();
+        let confirmed = state
+            .slots
+            .get(name)
+            .filter(|s| s.database == database)
+            .map(|s| s.confirmed)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "replication slot does not exist in this database",
+                )
+            })?;
+        if !state.active.insert(name.into()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "replication slot is active",
+            ));
+        }
+        Ok(ActivePgSlot {
+            primary: self,
+            name: name.into(),
+            confirmed,
+        })
+    }
+}
+
+impl ActivePgSlot<'_> {
+    pub(crate) fn acknowledge(&self, position: u64) -> io::Result<()> {
+        self.primary.edit_pg_slots(|slots, _| {
+            let slot = slots
+                .get_mut(&self.name)
+                .expect("active slot cannot be dropped");
+            slot.confirmed = slot.confirmed.max(position);
+            Ok(())
+        })
+    }
+}
+
+impl Drop for ActivePgSlot<'_> {
+    fn drop(&mut self) {
+        self.primary.pg_slots.lock().active.remove(&self.name);
     }
 }
