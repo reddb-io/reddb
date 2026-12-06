@@ -205,10 +205,13 @@ fn assert_packed_log_queries(server: &RedDBServer, token: &str, tenant: &str, ex
 }
 
 fn assert_packed_blocks(runtime: &RedDBRuntime, collection: &str, rows: usize, blocks: usize) {
+    use reddb_file::btree_value_layout::SEALED_SERIES_MAGIC;
+
     let state = runtime.native_physical_state().expect("physical state");
     let root = u32::try_from(state.collection_roots[collection]).expect("page ID");
     let store = runtime.db().store();
-    let tree = BTree::with_root(store.pager().expect("pager").clone(), root);
+    let pager = store.pager().expect("pager");
+    let tree = BTree::with_root(pager.clone(), root);
     let mut cursor = tree.cursor_first().expect("read packed tree");
     let mut groups = std::collections::HashSet::new();
     let mut count = 0;
@@ -216,15 +219,20 @@ fn assert_packed_blocks(runtime: &RedDBRuntime, collection: &str, rows: usize, b
         let frame = reddb_file::decode_native_entity_record_frame(&bytes)
             .expect("decode packed frame")
             .expect("framed record");
-        assert!(frame
-            .reference_names
-            .starts_with(reddb_file::btree_value_layout::SEALED_SERIES_MAGIC));
+        assert!(frame.reference_names.starts_with(SEALED_SERIES_MAGIC));
         assert_eq!(frame.entity.len(), 1, "record value contains its selector");
         groups.insert(frame.reference_names.to_vec());
         count += 1;
     }
     assert_eq!(count, rows);
     assert_eq!(groups.len(), blocks);
+    let leaf = pager.read_page(root).expect("physical leaf");
+    let stored = leaf
+        .as_bytes()
+        .windows(SEALED_SERIES_MAGIC.len())
+        .filter(|bytes| *bytes == SEALED_SERIES_MAGIC)
+        .count();
+    assert_eq!(stored, blocks, "selectors share physical blocks");
 }
 
 fn verify_shared_logs(schema_in_backup: bool) {
