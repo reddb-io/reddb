@@ -110,6 +110,8 @@ impl MetadataQuery {
         let Some(table) = table else {
             return Ok(output);
         };
+        let contract = runtime.db().collection_contract_arc(table);
+        let def = contract.as_ref().and_then(|c| c.table_def.as_ref());
         for row in runtime
             .execute_query("SELECT * FROM red.columns")?
             .result
@@ -128,7 +130,8 @@ impl MetadataQuery {
                 "timestamp with time zone" => "timestamptz",
                 other => other,
             };
-            let primary = bool_value(&row, "is_primary_key");
+            let primary = def.is_some_and(|def| def.primary_key.contains(&name))
+                || bool_value(&row, "is_primary_key");
             let unique = bool_value(&row, "is_unique") && !primary;
             let constraint = if primary {
                 format!("{table}_pkey")

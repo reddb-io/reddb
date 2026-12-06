@@ -2521,7 +2521,7 @@ fn classify_sqlstate(msg: &str) -> &'static str {
     if msg.ends_with("concurrent row change during locking lookup") {
         return "40001";
     }
-    if msg.ends_with("FOR UPDATE requires a primary-key equality lookup on one table") {
+    if msg.ends_with("FOR UPDATE requires SELECT * on one declared table") {
         return "0A000";
     }
 
