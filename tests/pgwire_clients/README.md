@@ -48,6 +48,11 @@ differs or a PostgreSQL control fails. In GitHub Actions, enable the
 `run.sh` for the additional psycopg, pgx, pgxpool/GORM, pgJDBC, TLS, SCRAM and
 logical replication checks.
 
+Additional forms remain outside this matrix. Current COPY support covers CSV
+over simple-query STDIN/STDOUT with an input byte and cell limit. SQL cursors
+are forward and scoped to an explicit transaction. Changes to application_name
+and LISTEN/NOTIFY use autocommit.
+
 ## Logical subscription contract
 
 Run this separately as a non-root user with PostgreSQL server and client

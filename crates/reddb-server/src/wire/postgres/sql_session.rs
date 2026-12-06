@@ -101,6 +101,8 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
     Ok(true)
 }
 
+const MAX_SQL_CURSORS: usize = 128;
+
 pub(super) struct SqlCursor {
     result: crate::runtime::OwnedQueryResult,
     position: usize,
@@ -177,16 +179,16 @@ pub(super) async fn cursors<S: AsyncWrite + Unpin>(
                     ));
                 }
                 let name = identifier(&name.token).ok_or_else(syntax)?;
-                let exists = SESSION.with(|session| {
-                    session
-                        .cursors
-                        .lock()
-                        .expect("PG SQL cursors")
-                        .contains_key(&name)
-                });
-                if exists {
-                    return Err(("42P03", format!("cursor {name:?} already exists")));
-                }
+                SESSION.with(|session| {
+                    let cursors = session.cursors.lock().expect("PG SQL cursors");
+                    if cursors.contains_key(&name) {
+                        return Err(("42P03", format!("cursor {name:?} already exists")));
+                    }
+                    if cursors.len() >= MAX_SQL_CURSORS {
+                        return Err(("54000", "SQL cursor limit reached".into()));
+                    }
+                    Ok(())
+                })?;
                 let query = &sql[first.start.offset as usize..];
                 let result = run_runtime_blocking(|| {
                     execute_with_pg_auth_context(auth, || {

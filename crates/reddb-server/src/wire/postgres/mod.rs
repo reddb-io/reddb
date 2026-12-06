@@ -23,11 +23,13 @@
 //!   password is only challenged over an encrypted link or a loopback bind
 //!   (see `authenticate_startup`).
 //!
+//! * Simple-query CSV COPY, forward SQL cursors, and autocommit notifications.
+//!
 //! Not in this phase (future 3.1.x):
 //! * GSSAPI encryption.
 //! * Function-call protocol.
 //! * Extended-query COPY and COPY formats other than CSV.
-//! * NOTIFY / LISTEN.
+//! * Transactional NOTIFY / LISTEN.
 
 pub mod protocol;
 pub mod server;
