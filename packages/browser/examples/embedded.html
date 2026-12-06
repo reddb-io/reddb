@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RedDB embedded · Console SQL</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.6 "Inter", system-ui, sans-serif; background: #151416; color: #f4f0ed }
+  main { max-width: 56rem; margin: 6vh auto; padding: 1.5rem }
+  h1 { margin: 0; font-size: clamp(2rem, 5vw, 3rem) }
+  label { display: block; font-weight: 650; margin: 1.5rem 0 .4rem }
+  textarea, pre { font: .95rem/1.55 "IBM Plex Mono", monospace; background: #211f21; border: 1px solid #5d5858; border-radius: .4rem; padding: .9rem; color: inherit; box-sizing: border-box }
+  textarea { width: 100%; min-height: 8rem }
+  button { font: inherit; border: 0; background: #efb2a3; color: #201513; border-radius: .4rem; padding: .5rem 1.3rem; cursor: pointer }
+  button:disabled { opacity: .65 }
+  #output { overflow-x: auto; margin-top: 1rem }
+  table { width: 100%; border-collapse: collapse; text-align: left }
+  th, td { border-bottom: 1px solid #494547; padding: .5rem }
+  p { color: #d4cbca }
+</style>
+<main>
+  <h1>RedDB embedded</h1>
+  <p id="storage">Console SQL local. O banco <code>preview-embedded.rdb</code> fica neste navegador.</p>
+  <label for="sql">Consulta</label>
+  <textarea id="sql" spellcheck="false">SELECT a.id, b.nome
+FROM exemplo AS a JOIN exemplo AS b ON a.id = b.id
+ORDER BY a.id</textarea>
+  <button id="run" disabled>Executar</button>
+  <p id="status" role="status">Abrindo o banco…</p>
+  <div id="output"></div>
+</main>
+<script type="module">
+  import { openEmbedded } from '../src/index.js'
+  const sql = document.querySelector('#sql'), run = document.querySelector('#run')
+  const status = document.querySelector('#status'), output = document.querySelector('#output')
+  let db
+  async function execute() {
+    run.disabled = true
+    output.replaceChildren()
+    try {
+      const { columns, rows, affected } = await db.query(sql.value)
+      const table = document.createElement('table')
+      const header = table.createTHead().insertRow()
+      for (const name of columns) {
+        const th = document.createElement('th')
+        th.textContent = name
+        header.append(th)
+      }
+      const body = table.createTBody()
+      for (const row of rows) {
+        const tr = body.insertRow()
+        for (const value of row) tr.insertCell().textContent = typeof value === 'string' ? value : JSON.stringify(value)
+      }
+      output.append(table)
+      status.textContent = rows.length + ' linha(s) no resultado · ' + JSON.stringify(affected) + ' afetada(s)'
+    } catch (error) { status.textContent = error.message }
+    finally { run.disabled = false }
+  }
+  try {
+    const initialSql = [
+      'CREATE TABLE exemplo (id INTEGER PRIMARY KEY, nome TEXT)',
+      "INSERT INTO exemplo (id,nome) VALUES (1,'Ada'),(2,'Linus')",
+    ]
+    try { db = await openEmbedded({ name: 'preview-embedded', create: true, initialSql }) }
+    catch (error) {
+      if (error.code !== 'STORAGE_UNSUPPORTED') throw error
+      db = await openEmbedded({ initialSql })
+      document.querySelector('#storage').textContent = 'Console em memória. Os dados desta sessão se perdem ao fechar a página.'
+    }
+    run.onclick = execute
+    await execute()
+  } catch (error) { status.textContent = error.message }
+</script>
+</html>

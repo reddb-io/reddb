@@ -94,6 +94,7 @@ pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn acknowledge_replica_cursor(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
@@ -153,10 +154,12 @@ fn rebootstrap_ready_message(
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn should_fallback_to_legacy_wal(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::Unimplemented
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn pull_wal_chunk(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
@@ -759,6 +762,7 @@ impl RedDBRuntime {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn run_replica_loop(&self, primary_addr: String) {
         let endpoint = if primary_addr.starts_with("http") {
             primary_addr
@@ -833,7 +837,7 @@ impl RedDBRuntime {
                 match RedDbClient::connect(endpoint.clone()).await {
                     Ok(client) => {
                         self.persist_replication_health("connecting", "", None, None);
-                        let max_message_bytes = crate::grpc::RedDBGrpcServer::max_message_bytes();
+                        let max_message_bytes = crate::transport::grpc_max_message_bytes();
                         break client
                             .max_decoding_message_size(max_message_bytes)
                             .max_encoding_message_size(max_message_bytes);

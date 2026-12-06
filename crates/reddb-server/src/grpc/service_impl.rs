@@ -3291,7 +3291,7 @@ impl RedDb for GrpcRuntime {
         if request.max_count == 0 {
             return Err(Status::invalid_argument("max_count must be positive"));
         }
-        let server_budget = crate::grpc::RedDBGrpcServer::max_message_bytes()
+        let server_budget = crate::transport::grpc_max_message_bytes()
             .saturating_sub(WAL_STREAM_ENVELOPE_RESERVE);
         let requested_chunk_bytes = usize::try_from(request.max_chunk_bytes)
             .map_err(|_| Status::invalid_argument("max_chunk_bytes is too large"))?;
@@ -3577,7 +3577,7 @@ impl RedDb for GrpcRuntime {
         let mut max_sent_lsn = since_lsn;
         // JSON hex doubles each payload; reserve envelope/protobuf/routing
         // overhead and never split a transaction record across replies.
-        let budget = crate::grpc::RedDBGrpcServer::max_message_bytes().saturating_sub(64 * 1024);
+        let budget = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024);
         let mut response_bytes = 0usize;
         for (lsn, data) in &records {
             let bytes = data.len().saturating_mul(2).saturating_add(96);

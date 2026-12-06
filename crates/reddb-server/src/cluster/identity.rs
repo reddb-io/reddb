@@ -1,5 +1,6 @@
 //! Per-node cluster identities shared by replication and voting.
 
+#[cfg(not(target_family = "wasm"))]
 use rustls::pki_types::CertificateDer;
 
 /// Stable identity for a node participating in cluster protocols.
@@ -41,6 +42,7 @@ impl NodeIdentity {
         Ok(Self(subject.to_string()))
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn from_peer_certificate_der(cert: &CertificateDer<'_>) -> Result<Self, NodeIdentityError> {
         let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
             .map_err(|err| NodeIdentityError::CertificateParse(format!("{err:?}")))?;

@@ -3,7 +3,6 @@
 use super::native_lock;
 use super::*;
 use crate::vfs::BorrowedStdFile as NativeFile;
-use fs2::FileExt;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -99,8 +98,8 @@ impl EmbeddedRdbWriterLock {
                 .read(true)
                 .write(true)
                 .open(&path)?;
-            if let Err(err) = file.try_lock_exclusive() {
-                if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            if let Err(err) = native_lock::try_lock_sidecar(&file) {
+                if err.kind() == std::io::ErrorKind::WouldBlock {
                     return Err(RdbFileError::InvalidOperation(format!(
                         "{} is already open for writing by another process; an embedded \
                          single-file store has exactly one writer process",

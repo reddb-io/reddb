@@ -545,7 +545,7 @@ fn lease_holder_id() -> String {
     let host = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("HOST"))
         .unwrap_or_else(|_| "unknown-host".to_string());
-    format!("{}-{}", host, std::process::id())
+    format!("{}-{}", host, reddb_file::host::instance_id())
 }
 
 #[cfg(test)]

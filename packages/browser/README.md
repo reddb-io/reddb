@@ -1,5 +1,66 @@
 # RedDB Browser — persistence and query engine
 
+The browser package compiles the embedded Rust driver (`reddb-ffi` and
+`RedDBRuntime`) to WebAssembly. `connect` uses the same JavaScript SDK class
+as Node. The Worker hosts WASI file I/O, clocks and Web Crypto. Named
+databases hold an exclusive OPFS access handle until close.
+
+```js
+import { connect } from '@reddb-io/browser'
+
+const db = await connect('file:///example.rdb')
+try {
+  await db.query('CREATE TABLE IF NOT EXISTS notes (id INTEGER, body TEXT)')
+  await db.query('INSERT INTO notes (id, body) VALUES ($1, $2)', 1, 'hello')
+  const { rows } = await db.query('SELECT body, COUNT(*) AS n FROM notes GROUP BY body')
+  console.log(rows)
+} finally {
+  await db.close()
+}
+```
+
+Use `memory://` for an isolated in-memory session, `tmp://` for a temporary
+file, or `file:///folder/name.rdb` for persistence within this browser origin.
+`openEmbedded({ name, create: true })` exposes the same session as raw JSON-RPC
+through `invoke(method, params)`. Its `query(sql, params)` returns projected
+columns and positional rows. The same handle provides `db.cache('fares')`.
+For a named database, `await db.exportBackup()` copies the .rdb under its
+existing file lock. Restore the image with `openEmbedded({ name, backup })`
+using a new name. The existing `openDatabase` API provides local
+Vault and scoped inspection. Native TCP listeners and remote gRPC connections
+require a host outside the browser.
+
+For larger files, pass `{ memoryBudgetBytes }` to `connect` or `openEmbedded` to
+set the native memory budget for the Worker.
+
+For SQL that sends text to a remote embedding provider, open a trusted database
+with `{ allowProviderRequests: true }`. Configure the provider endpoint and
+credentials through the regular embedded API. The worker uses browser HTTP
+rules, including CORS, redirects, same-origin cookies and the site's
+`connect-src` policy. The default session keeps provider requests disabled.
+
+For a persisted time series use `connect('file:///fares.rdb')`. Bind timestamps
+as `bigint`. An integer millisecond timestamp converts exactly with
+`BigInt(timestampMs) * 1_000_000n`. The database accepts metric, value, tags
+and timestamp as parameters to `INSERT INTO fare_ticks (metric, value, tags,
+timestamp) VALUES ($1,$2,$3,$4)`. Use `WHERE metric = $1 AND timestamp >= $2
+AND timestamp <= $3 ORDER BY timestamp DESC` for a closed interval.
+
+`db.cache('fares')` uses the native Blob Cache. `get('GIG-LHR')` returns bytes
+on a hit and `null` on a miss. Store the response for 30 seconds with
+`put('GIG-LHR', bytes, { ttl_ms: 30_000 })`. Invalidate the key after editing a
+fare. Expiry uses the Worker's wall clock. The engine's
+`cache.blob.l2_bytes_max` setting controls durable cache storage. To exercise
+L1 alone, set it to zero with `SET CONFIG cache.blob.l2_bytes_max = 0` and
+reopen the database.
+
+To build from source, install the pinned Rust toolchain, the
+`wasm32-unknown-unknown` target and wasm-bindgen 0.2.120. Run
+`pnpm --filter @reddb-io/browser build`. The build adds the WASI target and
+caches checksummed WASI SDK 34 under the Cargo target directory. Set
+`WASI_SDK_PATH` to reuse an installed toolchain. The package includes the Rust
+binaries and their JavaScript host for offline deployment.
+
 The `@reddb-io/browser` package runs the canonical Rust `.rdb` artifact publication/recovery code, RQL parser and shared
 query evaluator in a dedicated WebAssembly worker, persisting through a real
 OPFS sync access handle.
@@ -14,9 +75,8 @@ application cache. Sync is optional and must never gate local reads or writes.
 
 Version `0.7.0` adds persisted catalog inspection and read-only, host-scoped SELECT, retaining local Dart/Flutter Web database sessions and reusable Workers. Native `.rdb` backup export and restore remain available. It exposes local table SELECT, CREATE TABLE, INSERT, UPDATE, DELETE
 and explicit BEGIN/COMMIT/ROLLBACK transactions through `openDatabase`.
-Other models, synchronization, conflict
-resolution and forwarding between tabs remain pending. The browser package
-does not replace the remote `@reddb-io/client`.
+For multimodel owner queries use `connect` or `openEmbedded`. Remote connections
+use `@reddb-io/client`.
 
 ## Use from JS/TS
 
@@ -129,9 +189,10 @@ COALESCE, ABS, JSON_PARSE, JSON_EXTRACT/JSON_EXTRACT_TEXT and CONTAINS. Unknown
 fields/functions are rejected even on empty tables. Functions and operators use
 the canonical Rust evaluators; exact values retain `reddb-json-v1` tags.
 
-DISTINCT, grouping/aggregates, windows, joins/subqueries,
-universal/system sources, other collection models, TTL and retention are rejected
-explicitly. Materialization is capped at 100,000 visible source rows, independently
+Use `connect` or `openEmbedded` for the embedded engine, including joins,
+grouping, window functions, subqueries and multimodel queries. On the
+scoped local API (`openDatabase`), these operations are unsupported.
+Materialization is capped at 100,000 visible source rows, independently
 of LIMIT. Superseded and moderated rows use the shared committed-scan visibility;
 secret values in `SELECT *` keep the canonical redacted JSON representation.
 Writes currently require ordinary table contracts without AI/event policies,
@@ -225,6 +286,16 @@ pnpm --filter @reddb-io/browser exec playwright install --with-deps chromium fir
 pnpm --filter @reddb-io/browser test
 cargo test --locked -p reddb-io-file
 cargo test --locked -p reddb-io-engine
+```
+
+To run the native SQLLogicTest corpora through `openEmbedded().query()` in
+an OPFS database, build the SDK and run the command below. Chromium is the
+default. Set `REDDB_CONFORMANCE_BROWSER` to `firefox` or `webkit` to select
+a different browser. Set `REDDB_CONFORMANCE_STORAGE=memory` to run the same
+corpus in memory on a host without OPFS.
+
+```sh
+cargo test --locked -p reddb-io --test grouped_surface_contracts public_browser_sdk_matches_embedded_corpora -- --ignored
 ```
 
 The `WASM_BINDGEN` environment variable can point at the pinned CLI executable.

@@ -3856,6 +3856,12 @@ impl RedDBRuntime {
         }
     }
 
+    #[cfg(target_family = "wasm")]
+    fn forward_ask_side_effects_to_primary(&self, _payload: crate::json::Value) -> RedDBResult<()> {
+        Err(crate::RedDBError::InvalidConfig("ASK forwarding requires a server transport".into()))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn forward_ask_side_effects_to_primary(&self, payload: crate::json::Value) -> RedDBResult<()> {
         let endpoint = self.ask_primary_sync_endpoint().ok_or_else(|| {
             RedDBError::Internal("ASK primary-sync requested outside replica role".to_string())

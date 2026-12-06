@@ -24,6 +24,9 @@ mod regress;
 #[path = "grouped/surface_contracts/rql_conformance.rs"]
 mod rql_conformance;
 
+#[path = "grouped/surface_contracts/rql_browser_conformance.rs"]
+mod rql_browser_conformance;
+
 #[path = "grouped/surface_contracts/rql_reddb_conformance.rs"]
 mod rql_reddb_conformance;
 

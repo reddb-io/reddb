@@ -18,9 +18,6 @@
  * Remote URIs belong to @reddb-io/client. This SDK is embedded-only.
  */
 
-import { spawnRed } from './spawn.js'
-import { NativeRpcClient, openNativeEngine, resolveNativeAddon } from './native-engine.js'
-import { resolveSdkBinary } from './binary.js'
 import { RpcClient, RedDBError } from './protocol.js'
 import { parseUri } from './url.js'
 import { CacheClient } from './cache.js'
@@ -98,12 +95,15 @@ export async function connect(uri, options = {}) {
     // In-process addon when one is installed for this host (and the caller
     // did not ask for a specific binary); otherwise the `red rpc --stdio`
     // subprocess. Both serve the same JSON-RPC protocol.
+    const { NativeRpcClient, openNativeEngine, resolveNativeAddon } = await import('./native-engine.js')
     const addon = options.binary ? null : resolveNativeAddon()
     if (addon) {
       const client = new NativeRpcClient(openNativeEngine(parsed.path || undefined, addon))
       await client.call('version', {})
       return new RedDB(client, { transport: 'embedded' })
     }
+    const { resolveSdkBinary } = await import('./binary.js')
+    const { spawnRed } = await import('./spawn.js')
     const args = embeddedArgs(parsed)
     const binary = options.binary ?? resolveSdkBinary()
     const child = await spawnRed(binary, args)
@@ -473,7 +473,7 @@ export class RedDB {
     this.client = client
     this.transport = opts.transport ?? null
     this.helperSpecVersion = HELPER_SPEC_VERSION
-    const cacheClient = new CacheClient(client, this.transport)
+    const cacheClient = new CacheClient(client)
     this.cache = callableClient(cacheClient, (namespace) => cacheClient.scope(namespace))
     const queueClient = new QueueClient(client)
     this.queue = callableClient(queueClient, (queue) => queueClient.scope(queue))

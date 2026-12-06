@@ -563,13 +563,15 @@ fn result_cache_format_fences_both_paged_storage_profiles() {
             .expect("fence both copies");
         let bytes = pager
             .with_file(|file| file.durable.borrow().clone())
-            .unwrap();
+            .expect("read the fenced superblock copies");
         for copy in 0..PAGED_SUPERBLOCK_SLOT_COUNT {
             let start = copy * PAGED_SUPERBLOCK_SLOT_SIZE;
             let slot = &bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE];
             assert!(reddb_file::paged_superblock_slot_generation(slot, copy).is_some());
             assert_eq!(
-                reddb_file::decode_database_header(slot).unwrap().version,
+                reddb_file::decode_database_header(slot)
+                    .expect("decode fenced header")
+                    .version,
                 version
             );
         }

@@ -28,7 +28,6 @@ reddb-types = { workspace = true }
 # server for its conformance harness — a dev-only edge, so no build cycle.)
 reddb-rql = { workspace = true }
 reddb-wire = { workspace = true }
-reddb-grpc-proto = { workspace = true }
 reddb-file = { workspace = true }
 # Canonical per-page encryption-at-rest envelope + params (#1053, ADR 0054).
 reddb-crypto = { workspace = true }
@@ -48,14 +47,6 @@ zstd = { version = "0.14.3", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
 sha2 = "0.11"
 hex = "0.4"
-# Browser credential layer — hybrid token (issue #936, PRD #930).
-# `auth::browser_token` mints + verifies the short-lived HS256 access
-# JWT and the refresh JWT with this vetted library (RedDB is both issuer
-# and verifier, so the symmetric HS256 path is sufficient — the
-# asymmetric RS256/JWKS machinery of `auth::oauth` exists to trust a
-# *foreign* IdP). AWS-LC avoids RustCrypto's affected crypto-bigint
-# dependency (RUSTSEC-2026-0387); OAuth tests use the same backend.
-jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 # Ed25519 signature verification for Signed Writes (issue #520 / #522).
 # Used by `storage::signed_writes` to validate that an INSERT's
 # `signature` column was produced by a key in the collection's
@@ -64,12 +55,8 @@ jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 # 2.x line that the rest of the workspace's transitive graph
 # already resolved to in Cargo.lock.
 ed25519-dalek = "3"
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
-tokio-stream = { version = "0.1", features = ["net", "sync"] }
-tonic = { workspace = true, features = ["transport", "codegen", "router", "gzip", "zstd", "tls-ring"] }
 prost = "0.14"
 snap = "1"
-ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 # `red ui` bundle resolver (issue #1043, ADR 0050): tgz extraction for the
 # pinned red-ui release asset. `flate2` decompresses the gz layer; `tar`
 # iterates the archive entries. Both are already transitive in Cargo.lock;
@@ -92,8 +79,49 @@ rayon = "1.12"
 h3o = { version = "0.10", features = ["geo"] }
 geo = "0.33"
 regex = "1"
-fs2 = "0.4"
 tempfile = "3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "env-filter",
+    "fmt",
+    "json",
+    "ansi",
+    "registry",
+] }
+# `http::HeaderValue` is the typed return of `HeaderEscapeGuard`
+# (issue #176, ADR 0010). Using the same type the wider Rust HTTP
+# ecosystem agrees on means future swaps to hyper / axum inherit
+# the guard's contract for free. The crate is already in the
+# transitive graph via tonic; pinning it here makes the dep
+# explicit and survives if tonic ever drops it.
+http = "1"
+bytes = "1"
+strsim = "0.11"
+lru = "0.18"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+# Insertion-order-preserving map used by the GROUP BY / parallel-aggregate
+# paths (#630) so partial group state never carries HashMap's
+# randomized iteration order into the merge or sort step.
+indexmap = "2"
+argon2 = "0.6.0"
+zeroize = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+reddb-grpc-proto = { workspace = true }
+# Browser credential layer — hybrid token (issue #936, PRD #930).
+# `auth::browser_token` mints + verifies the short-lived HS256 access
+# JWT and the refresh JWT with this vetted library (RedDB is both issuer
+# and verifier, so the symmetric HS256 path is sufficient — the
+# asymmetric RS256/JWKS machinery of `auth::oauth` exists to trust a
+# *foreign* IdP). AWS-LC avoids RustCrypto's affected crypto-bigint
+# dependency (RUSTSEC-2026-0387); OAuth tests use the same backend.
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tonic = { workspace = true, features = ["transport", "codegen", "router", "gzip", "zstd", "tls-ring"] }
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+fs2 = "0.4"
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
@@ -104,22 +132,7 @@ rustls-pemfile = "2"
 webpki-roots = "1"
 x509-parser = "0.18"
 rcgen = "0.14"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = [
-    "env-filter",
-    "fmt",
-    "json",
-    "ansi",
-    "registry",
-] }
 tracing-appender = "0.2"
-# `http::HeaderValue` is the typed return of `HeaderEscapeGuard`
-# (issue #176, ADR 0010). Using the same type the wider Rust HTTP
-# ecosystem agrees on means future swaps to hyper / axum inherit
-# the guard's contract for free. The crate is already in the
-# transitive graph via tonic; pinning it here makes the dep
-# explicit and survives if tonic ever drops it.
-http = "1"
 # Async HTTP edge (issue #931, PRD #930, ADR 0036) — the HTTP transport
 # moved off thread-per-connection onto an axum/hyper service on tokio.
 # All four crates already resolved in Cargo.lock via the tonic/tower
@@ -133,18 +146,12 @@ http = "1"
 # channel is bridged into the transport-agnostic RedWire session (#932).
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
-bytes = "1"
-strsim = "0.11"
-lru = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
-serde_json = "1"
-serde = { version = "1", features = ["derive"] }
-# Insertion-order-preserving map used by the GROUP BY / parallel-aggregate
-# paths (#630) so partial group state never carries HashMap's
-# randomized iteration order into the merge or sort step.
-indexmap = "2"
-argon2 = "0.6.0"
-zeroize = "1"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+tonic = { workspace = true }
+ureq = { version = "3.3", default-features = false }
+tokio = { version = "1.53.3", default-features = false, features = ["sync", "time", "macros", "rt"] }
 
 [features]
 default = []

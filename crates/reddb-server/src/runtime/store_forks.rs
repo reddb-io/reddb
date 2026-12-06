@@ -515,7 +515,7 @@ impl RedDBRuntime {
         };
         if lock.is_none() {
             if let Some(file) = &file {
-                fs2::FileExt::try_lock_exclusive(file).map_err(failure)?;
+                file.try_lock().map_err(std::io::Error::from).map_err(failure)?;
             }
         }
         for owned in [

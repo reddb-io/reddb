@@ -141,7 +141,7 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       assert.match(await execute(page, 'SELECT id, body FROM notes', true), /ROLLBACK/)
       await transaction(page, 'ROLLBACK')
       assert.deepEqual((await preset(page, 'Ler')).rows, [[1, 'Confirmada offline']])
-      assert.match(await execute(page, 'SELECT COUNT(*) FROM notes', true), /QUERY_UNSUPPORTED/)
+      assert.match(await execute(page, 'SELECT FROM WHERE', true), /QUERY_PARSE_ERROR/)
       await preset(page, 'Ler')
 
       const second = await context.newPage()

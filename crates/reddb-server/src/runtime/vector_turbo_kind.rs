@@ -377,16 +377,24 @@ pub fn spawn_background_rebuild(
             let Some(store) = store_weak.upgrade() else {
                 return;
             };
-            if let Err(error) = state.background_rebuild(&store, &collection) {
-                tracing::warn!(collection, %error, "vector.turbo rebuild failed");
-                return;
-            }
-            store.set_config_tree(
-                &format!("collection.{collection}.vector.turbo.ready"),
-                &crate::serde_json::Value::Bool(true),
-            );
+            rebuild_and_publish(&store, &collection, &state);
         })
         .expect("spawn turbo background rebuild thread")
+}
+
+pub(crate) fn rebuild_and_publish(
+    store: &UnifiedStore,
+    collection: &str,
+    state: &TurboCollectionState,
+) {
+    if let Err(error) = state.background_rebuild(store, collection) {
+        tracing::warn!(collection, %error, "vector.turbo rebuild failed");
+        return;
+    }
+    store.set_config_tree(
+        &format!("collection.{collection}.vector.turbo.ready"),
+        &crate::serde_json::Value::Bool(true),
+    );
 }
 
 /// Read the persisted readiness flag from the catalog. Used by

@@ -745,7 +745,7 @@ fn scalar_arithmetic_and_cast() {
         (
             "DIV",
             vec![Value::Integer(6), Value::Integer(2)],
-            Value::Float(3.0),
+            Value::Integer(3),
         ),
         (
             "MOD",
@@ -1641,7 +1641,7 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
         0,
         "the recovered query executes through canonical typed evaluation"
     );
-    let query = super::record_filters::table_query("SELECT o.rid AS identity, quantity * 2 AS doubled, (quantity + 1) * 2 AS nested, total / quantity AS unit_price, quantity / 0 AS zero_divisor FROM orders AS o WHERE total >= 10 ORDER BY total DESC LIMIT 2 OFFSET 1");
+    let query = super::record_filters::table_query("SELECT o.rid AS identity, quantity * 2 AS doubled, (quantity + 1) * 2 AS nested, total / quantity AS unit_price FROM orders AS o WHERE total >= 10 ORDER BY total DESC LIMIT 2 OFFSET 1");
     let columns = reddb_rql::sql_lowering::effective_table_projections(&query);
     let selected = super::record_ordering::ordered_records(records, &query, Some(contract), false);
     for (index, source) in selected.iter().enumerate() {
@@ -1656,13 +1656,14 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
             projected.get("nested"),
             Some(&Value::Integer(doubled[index] + 2))
         );
-        assert_eq!(projected.get("unit_price"), Some(&Value::Float(5.0)));
-        assert_eq!(projected.get("zero_divisor"), Some(&Value::Null));
+        assert_eq!(projected.get("unit_price"), Some(&Value::Integer(5)));
+        let zero = projections("SELECT quantity / 0 AS zero_divisor FROM orders");
+        assert_eq!(project(&host, source, &zero).expect_err("division by zero after recovery"), EvalError::DivisionByZero.to_string());
     }
     assert_eq!(
         host.fallback_calls.get(),
-        10,
-        "five legacy operations including nested arguments per recovered row"
+        6,
+        "three legacy operations including nested arguments per recovered row"
     );
     let columns = projections("SELECT CASE WHEN quantity > 2 THEN quantity * 2 ELSE quantity + 100 END AS adjusted, CONCAT(LOWER(COALESCE(nickname, 'none')), ':', CAST(quantity AS TEXT)) AS caption FROM orders");
     for (index, source) in selected.iter().enumerate() {

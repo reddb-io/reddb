@@ -191,7 +191,7 @@ fn is_ephemeral_owner_dir(dir: &Path) -> bool {
         return false;
     }
     dir.parent()
-        .map(|grandparent| grandparent == std::env::temp_dir())
+        .map(|grandparent| grandparent == reddb_file::host::temp_dir())
         .unwrap_or(false)
 }
 

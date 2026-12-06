@@ -366,6 +366,17 @@ impl RedDB {
         Ok(options.remote_key.clone())
     }
 
+    #[cfg(target_family = "wasm")]
+    fn bootstrap_replica_snapshot(
+        _primary_addr: &str,
+        _local_path: &Path,
+        _replica_id: &str,
+        _request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+        Err("replica bootstrap requires a server transport".into())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn bootstrap_replica_snapshot(
         primary_addr: &str,
         local_path: &Path,
@@ -388,7 +399,7 @@ impl RedDB {
         );
         let payload = runtime.block_on(async move {
             use crate::grpc::proto::red_db_client::RedDbClient;
-            let max_message_bytes = crate::grpc::RedDBGrpcServer::max_message_bytes();
+            let max_message_bytes = crate::transport::grpc_max_message_bytes();
             let mut client = RedDbClient::connect(endpoint)
                 .await?
                 .max_decoding_message_size(max_message_bytes)
@@ -484,7 +495,7 @@ impl RedDB {
         // for writable opens: native writers hold the data lock for their lifetime.
         let _read_only_open_lock = if options.read_only {
             let file = File::open(options.resolved_path(reddb_file::default_database_path()))?;
-            fs2::FileExt::try_lock_shared(&file)?;
+            file.try_lock_shared().map_err(std::io::Error::from)?;
             Some(file)
         } else {
             None
