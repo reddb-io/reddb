@@ -207,10 +207,22 @@ fn assert_packed_log_queries(server: &RedDBServer, token: &str, tenant: &str, ex
 fn assert_packed_blocks(runtime: &RedDBRuntime, collection: &str, rows: usize, blocks: usize) {
     use reddb_file::btree_value_layout::SEALED_SERIES_MAGIC;
 
-    let state = runtime.native_physical_state().expect("physical state");
-    let root = u32::try_from(state.collection_roots[collection]).expect("page ID");
     let store = runtime.db().store();
     let pager = store.pager().expect("pager");
+    let catalog = pager.read_manifest_page().expect("paged catalog");
+    let content = catalog.content();
+    let header = reddb_file::decode_native_paged_metadata_header(content)
+        .expect("decode paged catalog")
+        .expect("native catalog header");
+    let mut offset = reddb_file::METADATA_HEADER_BYTES;
+    let root = (0..header.collection_count)
+        .map(|_| {
+            reddb_file::decode_native_paged_collection_root(content, &mut offset)
+                .expect("decode collection root")
+        })
+        .find(|entry| entry.collection == collection)
+        .expect("published collection tree")
+        .root_page;
     let tree = BTree::with_root(pager.clone(), root);
     let mut cursor = tree.cursor_first().expect("read packed tree");
     let mut groups = std::collections::HashSet::new();
@@ -219,7 +231,10 @@ fn assert_packed_blocks(runtime: &RedDBRuntime, collection: &str, rows: usize, b
         let frame = reddb_file::decode_native_entity_record_frame(&bytes)
             .expect("decode packed frame")
             .expect("framed record");
-        assert!(frame.reference_names.starts_with(SEALED_SERIES_MAGIC));
+        assert!(
+            frame.reference_names.starts_with(SEALED_SERIES_MAGIC),
+            "expected a packed record in {collection}"
+        );
         assert_eq!(frame.entity.len(), 1, "record value contains its selector");
         groups.insert(frame.reference_names.to_vec());
         count += 1;
