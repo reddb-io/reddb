@@ -12,7 +12,7 @@
   import { fetchFare, prepareFareWorker, priceHistory, serveFareRequests } from './docs-fares'
   import * as engine from './docs-engine'
   import type { ExplorerCollection } from './docs-collections'
-  import { isFlightMode, planFlight } from './docs-flights'
+  import { isFlightMode, flightQuery, flightLegs, flightDetailsQuery, flightResult } from './docs-flights'
 
   import type { TimeInterval } from '../vendor/docs-ds/kits/data/dist/src/intervals'
   import type { RequestPhase } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
@@ -31,7 +31,7 @@
     if (!open) toolsEdge.querySelector<HTMLButtonElement>('[data-navigation-item="console"]')?.focus()
   }
 
-  type Entry = DeveloperRequest & { sql: string; mode: string; start: string; end: string; startedAt?: number }
+  type Entry = DeveloperRequest & { sql: string; mode: string; start: string; end: string; preset?: boolean; startedAt?: number }
   const historyKey = 'reddb-docs-query-history-v1'
   function readHistory(): Entry[] {
     try {
@@ -42,6 +42,7 @@
   let history = $state<Entry[]>(readHistory()), storageNote = $state('')
   let consoleOpen = $state(false), drawerOpen = $state(false), busy = $state(false)
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
+  let preset = $state(false)
   let title = $state('Query result'), error = $state(''), status = $state('')
   let result = $state.raw<Result>(), edges = $state.raw<Rows>(), collections = $state.raw<ExplorerCollection[]>()
   let setup = $state<{ note: string; resume: () => Promise<void> }>()
@@ -91,7 +92,9 @@
   async function execute(inline = false) {
     if (busy || !sql.trim()) return
     busy = true; error = ''; edges = undefined; result = undefined; drawerOpen = true
-    const statement = sql, algorithm = mode, start = source, end = target
+    const algorithm = mode, start = source, end = target
+    let statement = sql
+    const statements: string[] = []
     const time = new Date(), began = performance.now()
     let summary = ''
     const phases: RequestPhase[] = []
@@ -106,20 +109,34 @@
     try {
       if (flight) {
         phase = 'Load airport catalog'
+        statements.push(engine.catalogSql)
         const catalog = await engine.flightCatalog(report)
         airports = catalog.airports; cityCountries = catalog.cityCountries
+        const codes = (city: string) => [...airports].filter(([, name]) => name === city).map(([code]) => code)
+        const origins = codes(start), destinations = codes(end)
+        if (!origins.length || !destinations.length) throw new Error('Choose cities served by the airport catalog.')
+        sql = statement = flightQuery(algorithm, origins, destinations, preset)
         finishPhase()
       }
-      phase = 'Wasm query'
+      phase = flight ? (algorithm === 'flight-fare' ? 'Dijkstra · lowest fare' : 'BFS · fewest connections') : 'Wasm query'
+      statements.push(statement)
       const data = await engine.query(statement, report)
       if (/^(CREATE|DROP|ALTER)\b/i.test(statement.trim())) collections = undefined
       finishPhase()
       const mutation = /^(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b/i.test(statement.trim()) && data.columns[0] === 'affectedRows'
       summary = mutation ? String(data.rows[0]?.[0] ?? 0) + ' rows affected' : data.rows.length + ' rows returned'
       if (flight) {
-        phase = algorithm === 'flight-fare' ? 'Dijkstra · lowest fare' : 'BFS · fewest connections'
-        result = planFlight(data, airports, start, end, algorithm)
-        finishPhase()
+        phase = 'Read flight details'
+        const legs = flightLegs(data)
+        let details: Rows = { columns: [], rows: [] }
+        if (legs.length) {
+          const lookup = flightDetailsQuery(legs)
+          statements.push(lookup)
+          details = await engine.query(lookup, report)
+          edges = details
+          finishPhase()
+        }
+        result = flightResult(legs, details, start, end)
       } else if (algorithm === 'fareHistory') {
         phase = 'Format the quoted fares and SQL averages'
         result = await priceHistory(data)
@@ -156,11 +173,11 @@
     } finally { busy = false; progress = undefined }
     status = error ? 'Failed' : summary
     save([...history, {
-      id: crypto.randomUUID(), sql: statement, mode: algorithm, start, end, method: statement.trim().split(/\s+/)[0].toUpperCase(),
+      id: crypto.randomUUID(), sql: statement, mode: algorithm, start, end, preset: flight && preset, method: statement.trim().split(/\s+/)[0].toUpperCase(),
       target: flight ? start + ' → ' + end + ' · ' + criterion : statement.trim().replace(/^\S+\s*/, ''),
       source: engine.databaseName() || 'Wasm', timeLabel: time.toLocaleTimeString(),
       startedAt: performance.timeOrigin + began, durationMs: performance.now() - began, phases,
-      status: error ? 'Error' : 'OK', requestBody: flight ? engine.catalogSql + ';\n\n' + statement : statement,
+      status: error ? 'Error' : 'OK', requestBody: statements.join(';\n\n'),
       responseBody: flight && result ? summary + '\n' + result.summary : summary,
       error: error || undefined,
     }])
@@ -228,7 +245,8 @@
     if (request) {
       const entry = history.find(item => item.id === request.id)
       if (!entry) return
-      sql = entry.sql; mode = entry.mode; source = entry.start; target = entry.end
+      sql = entry.sql; mode = entry.mode; source = entry.start; target = entry.end; preset = Boolean(entry.preset)
+      if (isFlightMode(mode) && !sql.includes('directed_path_edges(')) mode = ''
     }
     if (!editor?.isConnected) panelVersion++
     composing = true; drawerOpen = false; consoleOpen = true
@@ -247,6 +265,7 @@
     title = figure.querySelector('figcaption span')?.textContent?.replace('›_', '').trim() || 'Example'
     mode = figure.dataset.graph || ['fareHistory', 'coordinates'].includes(figure.dataset.example!) ? figure.dataset.example! : ''
     if (button.dataset.from && button.dataset.to) {
+      preset = figure.dataset.example === 'cityTrips'
       mode = 'flight-stops'; source = button.dataset.from; target = button.dataset.to
     } else { source = 'LIS'; target = 'FCO' }
     void execute(button.hasAttribute('data-native-load'))
@@ -300,7 +319,7 @@
         {#if composing}
           <div class="tools-form">
             <textarea aria-label="SQL editor" bind:this={editor} bind:value={sql} spellcheck="false"
-              oninput={() => { if (['graph', 'documents', 'kv'].includes(mode)) mode = '' }} onkeydown={e => {
+              oninput={() => { if (isFlightMode(mode) || ['graph', 'documents', 'kv'].includes(mode)) mode = '' }} onkeydown={e => {
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); title = 'Query result'; void execute() }
             }}></textarea>
             <div class="tools-row"><Button size="sm" disabled={busy || !sql.trim()} onclick={() => { title = 'Query result'; void execute() }}>Run query</Button>

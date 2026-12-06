@@ -1,4 +1,5 @@
 import { fareHistorySql } from '../browser-example/src/fare-series.ts'
+import { flightQuery } from '../browser-example/src/docs-flights.ts'
 
 export const sections = [
   { path: '', label: 'Overview', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
@@ -18,13 +19,11 @@ const lisbonDistance = '(latitude - 38.781)*(latitude - 38.781) + (longitude + 9
 const madridDistance = '(latitude - 40.493)*(latitude - 40.493) + (longitude + 3.572)*(longitude + 3.572)'
 const routeAirports = "FROM flight_airport_locations\nWHERE code IN ('LIS', 'MAD', 'FCO') ORDER BY code"
 
-const flightQuery = 'SELECT origin, destination, minutes, fare_cents\nFROM flight_network\nWHERE label = \'flight\' ORDER BY route_id'
-const tripNetwork = "('MCO', 'GRU', 'GIG', 'LHR', 'JFK', 'MAD')"
 const tripAirports = "('MCO', 'GRU', 'GIG', 'LHR')"
 
 export const examples = {
-  itinerary: ['Plan a flight itinerary', flightQuery, [['Run example', 'Lisbon', 'Rome']]],
-  cityTrips: ['Choose a trip', `SELECT origin, destination, minutes, fare_cents\nFROM flight_network\nWHERE label = 'flight' AND origin IN ${tripNetwork}\n  AND destination IN ${tripNetwork}\nORDER BY route_id`, [
+  itinerary: ['Plan a flight itinerary', flightQuery('flight-stops', ['LIS'], ['CIA', 'FCO']), [['Run example', 'Lisbon', 'Rome']]],
+  cityTrips: ['Choose a trip', flightQuery('flight-stops', ['MCO'], ['GRU'], true), [
     ['Orlando → São Paulo', 'Orlando · US-FL', 'São Paulo · BR-SP'],
     ['São Paulo → Rio', 'São Paulo · BR-SP', 'Rio De Janeiro · BR-RJ'],
     ['Rio → London', 'Rio De Janeiro · BR-RJ', 'London · GB-ENG'],

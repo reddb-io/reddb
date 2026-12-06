@@ -9,6 +9,7 @@ import { chromium, firefox } from 'playwright'
 import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
 import { migrateFlightModels } from '../src/flight-models.ts'
 import { populateFlights } from '../src/flight-directory.ts'
+import { flightDetailsQuery, flightLegs, flightQuery, flightResult } from '../src/docs-flights.ts'
 import { families } from '../../docs-site/catalog.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
 
@@ -251,6 +252,20 @@ test('four airport records, arrival guides and three route presets use the local
   } finally { await page.close() }
 })
 
+test('itinerary details follow the exact parallel edges returned by Wasm', () => {
+  const large = { $uint: '9007199254740993' }
+  const legs = flightLegs({ columns: ['step', 'edge_rid', 'from_label', 'to_label', 'weight'],
+    rows: [[1, large, 'A', "O'Hare", 900], [2, 20, "O'Hare", 'B', 0]] })
+  assert.match(flightQuery('flight-fare', ['A', 'AX'], ["O'Hare"]), /'dijkstra', '\["A","AX"\]', '\["O''Hare"\]'/)
+  assert.match(flightDetailsQuery(legs), /rid IN \(9007199254740993, 20\)/)
+  const details = { columns: ['rid', 'origin', 'destination', 'minutes', 'weight'], rows: [
+    [19, 'A', "O'Hare", 10, 1200], [20, "O'Hare", 'B', 8, 0], [large, 'A', "O'Hare", 30, 900],
+  ] }
+  const result = flightResult(legs, details, 'Origin', 'Destination')
+  assert.deepEqual(result.pathEdges, [2, 1])
+  assert.deepEqual(result.rows, [['A', "O'Hare", 30, '€9.00'], ["O'Hare", 'B', 8, '€0.00']])
+})
+
 test('Lisbon to Rome reads local flights, compares city itineraries and records query and routing timings', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   try {
@@ -275,10 +290,10 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await drawer.getByRole('button', { name: 'View query in console' }).click()
     const panel = page.locator('[data-developer-panel]')
     assert.match(await panel.innerText(), /Lisbon → Rome · Lowest fare/)
-    await panel.getByText(/SELECT origin, destination, minutes, fare_cents\s+FROM flight_network/, { exact: false }).first().waitFor()
+    await panel.getByText(/SELECT \* FROM directed_path_edges\(\s+flight_network, 'dijkstra'/).first().waitFor()
     await panel.getByRole('tab', { name: 'Timing', exact: true }).click()
     const phases = panel.getByRole('table', { name: 'Measured phases' })
-    for (const label of ['Load airport catalog', 'Wasm query', 'Dijkstra · lowest fare']) {
+    for (const label of ['Load airport catalog', 'Dijkstra · lowest fare', 'Read flight details']) {
       const row = phases.getByRole('row', { name: new RegExp(label) })
       assert.match(await row.innerText(), /ms|\bs\b/)
     }
@@ -334,7 +349,7 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     // A saved fare edit must drive planning after reload, without reinstalling the sample.
     await page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
-      await engine.query('UPDATE flight_network EDGES SET weight = 8000, fare_cents = 8000 WHERE route_id = 1')
+      await engine.query('UPDATE flight_network EDGES SET weight = 8000 WHERE route_id = 1')
     }, url)
     await page.reload()
     await run.click()
@@ -342,6 +357,11 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await criterion.selectOption('flight-fare')
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€80.00'])
+    await drawer.getByRole('button', { name: 'Edit SQL', exact: true }).click()
+    await page.getByLabel('SQL editor').fill('SELECT 42 AS answer')
+    await page.getByLabel('SQL editor').press('Control+Enter')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['42'])
   } finally { await page.close() }
 })
 

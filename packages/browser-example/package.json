@@ -16,7 +16,6 @@
     "bits-ui": "^2.19.5",
     "graphology": "^0.26.0",
     "layerchart": "^2.5.1",
-    "mnemonist": "0.39.8",
     "sigma": "^3.0.3",
     "svelte": "5.57.1",
     "tailwind-variants": "^3.1.1"

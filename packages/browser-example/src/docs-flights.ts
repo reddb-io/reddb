@@ -1,4 +1,3 @@
-import Heap from 'mnemonist/heap.js'
 import type { Result, Rows } from './docs-graph'
 
 export type FlightMode = 'flight-stops' | 'flight-fare'
@@ -6,65 +5,69 @@ export function isFlightMode(mode: string): mode is FlightMode {
   return mode === 'flight-stops' || mode === 'flight-fare'
 }
 
-type Leg = { origin: string; destination: string; minutes: number; cents: number; index: number }
+const tripAirports = ['MCO', 'GRU', 'GIG', 'LHR', 'JFK', 'MAD']
 const eur = new Intl.NumberFormat('en-IE', { style: 'currency', currency: 'EUR' })
+const literal = (value: string) => "'" + value.replaceAll("'", "''") + "'"
 
-export function planFlight(data: Rows, airports: ReadonlyMap<string, string>, from: string, to: string, mode: FlightMode): Result {
-  const fields = ['origin', 'destination', 'minutes', 'fare_cents'].map(name => data.columns.indexOf(name))
-  if (fields.includes(-1)) throw new Error('The flight query must return origin, destination, minutes and fare_cents.')
-  const outgoing = new Map<string, Leg[]>()
-  for (const [index, row] of data.rows.entries()) {
-    const [origin, destination, minutes, cents] = fields.map(i => row[i])
-    if (typeof origin !== 'string' || typeof destination !== 'string' || !airports.has(origin) || !airports.has(destination)) {
-      throw new Error('Each flight endpoint must be a code in flight_airports.')
-    }
-    if (typeof cents !== 'number' || !Number.isSafeInteger(cents) || cents < 0 ||
-        typeof minutes !== 'number' || !Number.isSafeInteger(minutes) || minutes < 0) {
-      throw new Error('Fares in cents and durations in minutes must be non-negative integers.')
-    }
-    const legs = outgoing.get(origin) ?? []
-    legs.push({ origin, destination, cents, minutes, index })
-    outgoing.set(origin, legs)
-  }
+export function flightQuery(mode: FlightMode, origins: string[], destinations: string[], preset = false) {
+  const sets = preset ? [origins, destinations, tripAirports] : [origins, destinations]
+  const algorithm = mode === 'flight-fare' ? 'dijkstra' : 'bfs'
+  return "SELECT * FROM directed_path_edges(\n  flight_network, '" + algorithm + "', " +
+    sets.map(set => literal(JSON.stringify(set))).join(', ') + '\n) ORDER BY step'
+}
 
-  // Start at every airport serving the departure city. Changing airports mid-trip requires an edge.
-  const queue: string[] = []
-  let head = 0, sequence = 0
-  const heap = new Heap<{ code: string; cost: number; order: number }>((a, b) => a.cost - b.cost || a.order - b.order)
-  function enqueue(code: string, cost: number) {
-    if (mode === 'flight-stops') queue.push(code)
-    else heap.push({ code, cost, order: sequence++ })
-  }
-  const cost = new Map<string, number>(), previous = new Map<string, Leg>()
-  for (const [code, city] of airports) {
-    if (city === from) { enqueue(code, 0); cost.set(code, 0) }
-  }
-  if (!cost.size || ![...airports.values()].includes(to)) throw new Error('Choose cities served by the airport catalog.')
+// The embedded driver tags integers outside JavaScript's exact range.
+function rid(value: unknown): string {
+  const id = typeof value === 'object' && value !== null && '$uint' in value ? value.$uint : value
+  if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) return String(id)
+  if (typeof id === 'string' && /^\d+$/.test(id)) return id
+  throw new Error('Expected a native edge record ID.')
+}
+
+export function flightLegs(data: Rows) {
+  const [id, source, target, weight] = ['edge_rid', 'from_label', 'to_label', 'weight'].map(key => data.columns.indexOf(key))
+  return data.rows.map(row => {
+    const from = row[source], to = row[target], cents = row[weight]
+    if (typeof from !== 'string' || typeof to !== 'string' || typeof cents !== 'number' || !Number.isSafeInteger(cents) || cents < 0) {
+      throw new Error('Expected airport labels and a non-negative fare in cents for each flight.')
+    }
+    return { id: rid(row[id]), from, to, cents }
+  })
+}
+
+type Legs = ReturnType<typeof flightLegs>
+
+// Include alternative flights between the displayed stops for the graph's context view.
+export function flightDetailsQuery(legs: Legs) {
+  const codes = [...new Set(legs.flatMap(leg => [leg.from, leg.to]))].map(literal).join(', ')
+  return 'SELECT rid, origin, destination, minutes, weight FROM flight_network\nWHERE rid IN (' +
+    legs.map(leg => leg.id).join(', ') + ") OR (label = 'flight' AND origin IN (" + codes +
+    ') AND destination IN (' + codes + ')) ORDER BY rid'
+}
+
+export function flightResult(legs: Legs, details: Rows, from: string, to: string): Result {
   const columns = ['From', 'To', 'Flight (min)', 'Fare']
   if (from === to) return { columns, rows: [], summary: 'Already in ' + to + ' · 0 flights · ' + eur.format(0) }
+  if (!legs.length) return { columns, rows: [], summary: 'No flight route from ' + from + ' to ' + to + ' in this dataset.' }
 
-  while (head < queue.length || heap.size) {
-    const cheapest = heap.pop()
-    if (cheapest && cheapest.cost !== cost.get(cheapest.code)) continue
-    const current = cheapest ? cheapest.code : queue[head++]
-    if (airports.get(current) === to) {
-      const legs: Leg[] = []
-      for (let leg = previous.get(current); leg; leg = previous.get(leg.origin)) legs.push(leg)
-      legs.reverse()
-      const path = [legs[0].origin, ...legs.map(leg => leg.destination)]
-      const connections = legs.length - 1
-      const fare = eur.format(legs.reduce((sum, leg) => sum + leg.cents, 0) / 100)
-      return { columns, path, pathEdges: legs.map(leg => leg.index),
-        rows: legs.map(leg => [leg.origin, leg.destination, leg.minutes, eur.format(leg.cents / 100)]),
-        summary: path.join(' → ') + ' · ' + connections + (connections === 1 ? ' connection' : ' connections') + ' · ' + fare }
-    }
-    for (const leg of outgoing.get(current) ?? []) {
-      const nextCost = cost.get(current)! + (mode === 'flight-fare' ? leg.cents : 1)
-      if (nextCost >= (cost.get(leg.destination) ?? Infinity)) continue
-      cost.set(leg.destination, nextCost)
-      previous.set(leg.destination, leg)
-      enqueue(leg.destination, nextCost)
-    }
-  }
-  return { columns, rows: [], summary: 'No flight route from ' + from + ' to ' + to + ' in this dataset.' }
+  const id = details.columns.indexOf('rid'), minutes = details.columns.indexOf('minutes')
+  const indices = new Map(details.rows.map((row, index) => [rid(row[id]), index]))
+  const pathEdges = legs.map(leg => {
+    const index = indices.get(leg.id)
+    if (index === undefined) throw new Error('A flight changed while reading the itinerary. Run the query again.')
+    return index
+  })
+  // Endpoint labels come from the traversed nodes, even if a local edge annotation was edited.
+  const origin = details.columns.indexOf('origin'), destination = details.columns.indexOf('destination')
+  const rows = legs.map((leg, i) => {
+    const row = details.rows[pathEdges[i]]
+    row[origin] = leg.from
+    row[destination] = leg.to
+    return [leg.from, leg.to, row[minutes] ?? '—', eur.format(leg.cents / 100)]
+  })
+  const path = [legs[0].from, ...legs.map(leg => leg.to)]
+  const connections = legs.length - 1
+  const fare = eur.format(legs.reduce((sum, leg) => sum + leg.cents, 0) / 100)
+  return { columns, rows, path, pathEdges,
+    summary: path.join(' → ') + ' · ' + connections + (connections === 1 ? ' connection' : ' connections') + ' · ' + fare }
 }
