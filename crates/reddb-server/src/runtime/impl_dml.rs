@@ -3550,9 +3550,13 @@ impl RedDBRuntime {
             .index_store_ref()
             .collection_topology_lock(&query.table);
         let mut effective_filter = effective_delete_filter(query);
-        if let Some(filter) = &mut effective_filter {
+        let exists = if let Some(filter) = &mut effective_filter {
+            let plan = super::having_exists::DeleteExists::prepare(self, &query.table, filter)?;
             super::query_exec::bind_typed_filter(&self.db(), &query.table, &query.table, filter);
-        }
+            plan
+        } else {
+            None
+        };
 
         // Find the rows that match the WHERE clause. The "find target
         // rows" loop lives in DmlTargetScan so UPDATE (#52) can reuse
@@ -3562,7 +3566,8 @@ impl RedDBRuntime {
             &query.table,
             effective_filter.as_ref(),
             maintenance_limit,
-        );
+        )
+        .with_delete_exists(exists.as_ref());
         let (ids_to_delete, batch_size) = {
             let _topology_guard = topology_lock.read();
             let ids = scan.find_target_ids()?;
@@ -3601,7 +3606,12 @@ impl RedDBRuntime {
             &query.table,
             &ids_to_delete,
             batch_size,
-            effective_filter.as_ref(),
+            effective_filter
+                .as_ref()
+                .map(|filter| super::having_exists::DeletePredicate {
+                    filter,
+                    exists: exists.as_ref(),
+                }),
             needs_delete_events,
         )?;
         Ok(RuntimeQueryResult::dml_result(
@@ -3617,7 +3627,7 @@ impl RedDBRuntime {
         table: &str,
         ids: &[EntityId],
         batch_size: usize,
-        filter: Option<&Filter>,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
         needs_delete_events: bool,
     ) -> RedDBResult<u64> {
         let topology_lock = self.index_store_ref().collection_topology_lock(table);

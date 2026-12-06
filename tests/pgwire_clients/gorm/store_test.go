@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -362,4 +363,39 @@ func TestStaleInstances(t *testing.T) {
 			t.Fatalf("sweep(%v) returned %d rows, want %d", tc.secs, n, tc.want)
 		}
 	}
+}
+
+func TestDeleteOrphanedConnections(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, err := pgx.Connect(ctx, dsn(t))
+	must(t, err)
+	defer c.Close(ctx)
+	for _, sql := range []string{
+		"CREATE TABLE peer_connections (id INTEGER PRIMARY KEY, account_id TEXT, peer_id TEXT)",
+		"CREATE TABLE peers (id TEXT, account_id TEXT)",
+		"INSERT INTO peers (id,account_id) VALUES ('live','a'),('other','b'),(NULL,'a')",
+		"INSERT INTO peer_connections (id,account_id,peer_id) VALUES (1,'a','live'),(2,'a','other'),(3,'a',NULL),(4,'b','missing')",
+	} {
+		_, err = c.Exec(ctx, sql)
+		must(t, err)
+	}
+	const cleanup = "DELETE FROM peer_connections WHERE account_id = $1 AND NOT EXISTS (SELECT 1 FROM peers WHERE peers.id = peer_connections.peer_id AND peers.account_id = peer_connections.account_id)"
+	check := func(want []int32) {
+		rows, err := c.Query(ctx, "SELECT id FROM peer_connections ORDER BY id")
+		must(t, err)
+		got, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+		must(t, err)
+		if !slices.Equal(got, want) { t.Fatalf("remaining ids %v, want %v", got, want) }
+	}
+	tx, err := c.Begin(ctx)
+	must(t, err)
+	tag, err := tx.Exec(ctx, cleanup, "a")
+	must(t, err)
+	if tag.RowsAffected() != 2 { t.Fatalf("deleted %d, want 2", tag.RowsAffected()) }
+	must(t, tx.Rollback(ctx))
+	check([]int32{1,2,3,4})
+	_, err = c.Exec(ctx, cleanup, "a")
+	must(t, err)
+	check([]int32{1,4})
 }

@@ -311,11 +311,11 @@ impl<'a> Parser<'a> {
     fn parse_expr_factor(&mut self) -> Result<Expr, ParseError> {
         let start = self.position();
 
-        if self.allow_having_exists && self.consume(&Token::Exists)? {
+        if self.allow_exists && self.consume(&Token::Exists)? {
             self.expect(Token::LParen)?;
-            self.allow_having_exists = false;
+            self.allow_exists = false;
             let query = self.parse_select_query();
-            self.allow_having_exists = true;
+            self.allow_exists = true;
             let query = query?;
             self.expect(Token::RParen)?;
             let span = Span::new(start, self.position());

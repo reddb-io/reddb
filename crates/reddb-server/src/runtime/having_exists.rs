@@ -21,7 +21,7 @@ use reddb_rql::ast::{
 use reddb_rql::sql_lowering::effective_table_projections;
 use reddb_types::Value;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 fn query_error(message: impl Into<String>) -> RedDBError {
@@ -84,7 +84,7 @@ impl RedDBRuntime {
             let QueryExpr::Table(inner) = query.query.as_mut() else {
                 return Err(query_error("HAVING EXISTS requires a single inner table"));
             };
-            let bindings = self.bind_having_exists(inner, &outer, &groups, frame)?;
+            let bindings = self.bind_exists(inner, &outer, Some(&groups), frame)?;
             for binding in &bindings {
                 collect_expr_columns(
                     binding,
@@ -167,11 +167,11 @@ impl RedDBRuntime {
         Ok(!records.is_empty())
     }
 
-    fn bind_having_exists(
+    fn bind_exists(
         &self,
         inner: &mut TableQuery,
         outer: &Relation,
-        groups: &[AggregateGroupBinding],
+        groups: Option<&[AggregateGroupBinding]>,
         frame: &dyn ReadFrame,
     ) -> RedDBResult<Vec<Expr>> {
         if (inner.source.is_some() && !matches!(inner.source, Some(TableSource::Name(_))))
@@ -190,26 +190,58 @@ impl RedDBRuntime {
             return Err(query_error("unsupported SELECT shape in HAVING EXISTS"));
         }
         let local = Relation::new(self, inner);
+        if groups.is_none() && local.columns.is_empty() {
+            return Err(query_error(format!(
+                "DELETE EXISTS requires a declared inner table: {}",
+                inner.table
+            )));
+        }
         let mut parameters = Vec::new();
         if let Some(predicate) = &mut inner.where_expr {
             rewrite_expr(predicate, &mut |expr| {
                 let span = expr.span();
+                if groups.is_none() {
+                    if let Expr::Column { field, .. } = expr {
+                        let relation = if is_outer_column(&local, outer, field)? {
+                            outer
+                        } else {
+                            &local
+                        };
+                        if let FieldRef::TableColumn { column, .. } = field {
+                            if !relation.columns.contains(column) {
+                                return Err(query_error(format!(
+                                    "unknown column {}.{}",
+                                    relation.name, column
+                                )));
+                            }
+                        }
+                    }
+                }
                 let outer_arg = match expr {
                     Expr::Column { field, .. } if is_outer_column(&local, outer, field)? => {
                         let FieldRef::TableColumn { column, .. } = field else {
                             unreachable!("relation binding requires table columns");
                         };
-                        let group = groups.iter().find(|group| {
-                            matches!(&group.expression, Expr::Column {
+                        if let Some(groups) = groups {
+                            let group = groups.iter().find(|group| {
+                                matches!(&group.expression, Expr::Column {
                                 field: FieldRef::TableColumn { column: name, .. }, ..
                             } if name == column)
-                        });
-                        let group = group.ok_or_else(|| {
-                            query_error(format!("subquery uses ungrouped column {column}"))
-                        })?;
-                        group.expression.clone()
+                            });
+                            let group = group.ok_or_else(|| {
+                                query_error(format!("subquery uses ungrouped column {column}"))
+                            })?;
+                            group.expression.clone()
+                        } else {
+                            expr.clone()
+                        }
                     }
                     Expr::FunctionCall { name, args, .. } if is_aggregate_function(name) => {
+                        if groups.is_none() {
+                            return Err(query_error(
+                                "aggregate functions are not allowed in WHERE",
+                            ));
+                        }
                         let mut outer_only = true;
                         let mut contains_column = false;
                         for arg in args {
@@ -285,6 +317,175 @@ impl RedDBRuntime {
         inner.distinct = false;
         inner.limit = Some(inner.limit.unwrap_or(1).min(1));
         Ok(parameters)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DeletePredicate<'a> {
+    pub(super) filter: &'a Filter,
+    pub(super) exists: Option<&'a DeleteExists<'a>>,
+}
+
+impl DeletePredicate<'_> {
+    pub(super) fn matches(
+        &self,
+        runtime: &RedDBRuntime,
+        table: &str,
+        entity: &crate::storage::UnifiedEntity,
+    ) -> RedDBResult<bool> {
+        let Some(plan) = self.exists else {
+            return super::query_exec::evaluate_entity_filter_result_with_db(
+                Some(runtime.db().as_ref()),
+                entity,
+                self.filter,
+                table,
+                table,
+            );
+        };
+        let record = super::record_search::runtime_table_record_from_entity(entity.clone())
+            .ok_or_else(|| query_error("DELETE EXISTS requires a table row"))?;
+        super::join_filter::evaluate_runtime_filter_with_exists(
+            Some(runtime.db().as_ref()),
+            &record,
+            self.filter,
+            Some(table),
+            Some(table),
+            Some(&|query, params| plan.matches(query, params)),
+        )
+    }
+}
+
+pub(super) struct DeleteExists<'a> {
+    rows: HashMap<String, Vec<UnifiedRecord>>,
+    memory: super::memory_admission::MutationMemoryReservations<'a>,
+    runtime: &'a RedDBRuntime,
+}
+
+impl<'a> DeleteExists<'a> {
+    pub(super) fn prepare(
+        runtime: &'a RedDBRuntime,
+        table: &str,
+        filter: &mut Filter,
+    ) -> RedDBResult<Option<Self>> {
+        use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
+        let mut predicate = filter_to_expr(filter);
+        let mut found = false;
+        visit_expr(&predicate, &mut |expr| {
+            if matches!(expr, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR) {
+                found = true;
+            }
+        });
+        if !found {
+            return Ok(None);
+        }
+        let scope = runtime.ai_scope();
+        let mut outer_query = TableQuery::new(table);
+        outer_query.select_items = vec![SelectItem::Expr {
+            expr: Expr::lit(Value::Integer(1)),
+            alias: None,
+        }];
+        let outer = Relation::new(runtime, &outer_query);
+        let mut outer_columns = BTreeSet::new();
+        let mut plan = Self {
+            rows: HashMap::new(),
+            memory: super::memory_admission::MutationMemoryReservations::new(runtime),
+            runtime,
+        };
+        rewrite_expr(&mut predicate, &mut |expr| {
+            let Expr::FunctionCall { name, args, .. } = expr else {
+                return Ok(false);
+            };
+            if name != EXISTS_EXPR {
+                return Ok(false);
+            }
+            let [Expr::Subquery { query, .. }] = args.as_mut_slice() else {
+                return Err(query_error("EXISTS requires a subquery"));
+            };
+            let QueryExpr::Table(inner) = query.query.as_mut() else {
+                return Err(query_error("DELETE EXISTS requires one inner table"));
+            };
+            let bindings = runtime.bind_exists(inner, &outer, None, &scope)?;
+            for binding in &bindings {
+                collect_expr_columns(binding, table, None, &mut outer_columns);
+            }
+            if inner.limit != Some(0) && !plan.rows.contains_key(&inner.table) {
+                // Materialize the statement snapshot before acquiring target row locks.
+                // Each bound inner predicate below still includes its own SELECT policies.
+                let db = &runtime.inner.db;
+                let contract = db.collection_contract_arc(&inner.table);
+                let retained = super::retention_filter::retained_rows(contract.as_deref());
+                let tombstones = runtime.integrity_tombstone_ranges()?;
+                let rows = scan_runtime_table_source_records_matching(
+                    db,
+                    &inner.table,
+                    0,
+                    usize::MAX,
+                    |record| {
+                        if retained.as_ref().is_some_and(|test| !test(record))
+                            || super::integrity_tombstone::record_tombstoned(&tombstones, record)
+                        {
+                            return Ok(false);
+                        }
+                        plan.memory.admit_growth(
+                            (record.retained_heap_bytes()
+                                + 2 * std::mem::size_of::<UnifiedRecord>())
+                                as u64,
+                            "delete exists",
+                        )?;
+                        Ok(true)
+                    },
+                )?;
+                plan.rows.insert(inner.table.clone(), rows);
+            }
+            args.extend(bindings);
+            Ok(true)
+        })?;
+        if !outer_columns.is_empty() {
+            runtime.check_table_column_projection_authz_with_columns(
+                &outer_query,
+                &scope,
+                outer_columns,
+            )?;
+        }
+        *filter = expr_to_filter(&predicate);
+        Ok(Some(plan))
+    }
+
+    pub(super) fn matches(&self, query: &QueryExpr, params: &[Value]) -> RedDBResult<bool> {
+        let QueryExpr::Table(inner) =
+            bind(query, params).map_err(|err| query_error(err.to_string()))?
+        else {
+            return Err(query_error("DELETE EXISTS requires one inner table"));
+        };
+        if inner.limit == Some(0) {
+            return Ok(false);
+        }
+        let predicate = inner.where_expr.map(|lhs| Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs: Expr::lit(Value::Boolean(true)),
+        });
+        let mut offset = inner.offset.unwrap_or(0);
+        for record in &self.rows[&inner.table] {
+            super::function_budget::charge(1)?;
+            super::query_budget::charge(1)?;
+            if let Some(filter) = &predicate {
+                if !evaluate_runtime_filter_result_with_db(
+                    Some(&self.runtime.inner.db),
+                    record,
+                    filter,
+                    Some(&inner.table),
+                    inner.alias.as_deref(),
+                )? {
+                    continue;
+                }
+            }
+            if offset == 0 {
+                return Ok(true);
+            }
+            offset -= 1;
+        }
+        Ok(false)
     }
 }
 

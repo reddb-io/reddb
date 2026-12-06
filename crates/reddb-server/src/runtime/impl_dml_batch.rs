@@ -30,7 +30,7 @@ impl RedDBRuntime {
         collection: &str,
         ids: &[EntityId],
         _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
-        filter: Option<&Filter>,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
     ) -> RedDBResult<DeleteBatchResult> {
         if ids.is_empty() {
@@ -262,7 +262,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         entity: &UnifiedEntity,
-        filter: Option<&Filter>,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
     ) -> RedDBResult<bool> {
         if let Some(now_ms) = super::retention_sweeper::ttl_expiry_now_ms() {
             if !self
@@ -276,13 +276,7 @@ impl RedDBRuntime {
         let Some(filter) = filter else {
             return Ok(true);
         };
-        crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
-            Some(self.db().as_ref()),
-            entity,
-            filter,
-            collection,
-            collection,
-        )
+        filter.matches(self, collection, entity)
     }
 
     /// Flushes context-index updates and CDC for each applied mutation.

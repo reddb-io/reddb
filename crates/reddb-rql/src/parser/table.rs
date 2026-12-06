@@ -510,7 +510,8 @@ impl<'a> Parser<'a> {
             Token::String(text) => text.trim().parse::<u64>().ok(),
             Token::Integer(n) => u64::try_from(*n).ok(),
             _ => None,
-        }.ok_or_else(|| ParseError::new("expected a nonnegative row count", self.position()))?;
+        }
+        .ok_or_else(|| ParseError::new("expected a nonnegative row count", self.position()))?;
         self.advance()?;
         Ok(count)
     }
@@ -836,9 +837,9 @@ impl<'a> Parser<'a> {
 
         // Without GROUP BY, HAVING filters the single implicit group.
         if self.consume_ident_ci("HAVING")? {
-            let previous = std::mem::replace(&mut self.allow_having_exists, true);
+            let previous = std::mem::replace(&mut self.allow_exists, true);
             let having = self.parse_filter();
-            self.allow_having_exists = previous;
+            self.allow_exists = previous;
             let having = having?;
             query.having_expr = Some(filter_to_expr(&having));
             query.having = Some(having);
