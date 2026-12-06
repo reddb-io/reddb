@@ -453,6 +453,9 @@ impl RedDBRuntime {
                 let crate::storage::EntityData::TimeSeries(point) = &entity.data else {
                     continue;
                 };
+                if !point.value.is_finite() {
+                    continue;
+                }
                 let bucket_ns = (point.timestamp_ns / policy.bucket_ns) * policy.bucket_ns;
                 let mut tags = point
                     .tags

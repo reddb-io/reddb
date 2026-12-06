@@ -3,6 +3,13 @@ use crate::storage::timeseries::retention::DownsamplePolicy;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
 
+// Prometheus Remote Write uses this exact NaN payload as a staleness marker.
+const PROMETHEUS_STALE_MARKER_BITS: u64 = 0x7ff0_0000_0000_0002;
+
+fn is_prometheus_stale_marker(value: f64) -> bool {
+    value.to_bits() == PROMETHEUS_STALE_MARKER_BITS
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct PromWriteRequest {
     #[prost(message, repeated, tag = "1")]
@@ -312,7 +319,18 @@ impl RedDBServer {
             },
             Err(err) => {
                 let (status, msg) = map_runtime_error(&err);
-                json_error(status, msg)
+                if status == 500 {
+                    tracing::error!(
+                        operation = "prometheus_remote_write",
+                        status,
+                        request_bytes = body.len(),
+                        error = %err,
+                        "metrics write failed"
+                    );
+                    json_error(status, "Metrics write failed. Check the RedDB server logs.")
+                } else {
+                    json_error(status, msg)
+                }
             }
         }
     }
@@ -382,6 +400,7 @@ impl RedDBServer {
     fn prometheus_instant_vector(
         &self,
         selector: PromSelector,
+        eval_time_ns: Option<u64>,
         scope: &MetricsRequestScope,
     ) -> RedDBResult<Vec<PromVectorSample>> {
         let mut latest_by_series: BTreeMap<Vec<(String, String)>, PromVectorSample> =
@@ -393,20 +412,16 @@ impl RedDBServer {
             .into_iter()
             .filter(|contract| contract.declared_model == CollectionModel::Metrics)
         {
-            let entities = visible_metrics_points(&self.runtime, &contract.name)?;
-            for entity in entities {
-                let EntityData::TimeSeries(point) = entity.data else {
-                    continue;
-                };
-                if point.metric != selector.metric {
-                    continue;
+            for_each_visible_metrics_point(&self.runtime, &contract.name, |point| {
+                if point.metric != selector.metric
+                    || eval_time_ns.is_some_and(|time| point.timestamp_ns > time)
+                    || !point_in_metrics_scope(point, scope)
+                {
+                    return;
                 }
-                if !point_in_metrics_scope(&point, scope) {
-                    continue;
-                }
-                let labels = prometheus_labels_for_point(&point);
+                let labels = prometheus_labels_for_point(point);
                 if !selector_matches(&selector, &labels) {
-                    continue;
+                    return;
                 }
                 let series_key = labels
                     .iter()
@@ -423,10 +438,13 @@ impl RedDBServer {
                         latest_by_series.insert(series_key, candidate);
                     }
                 }
-            }
+            })?;
         }
 
-        Ok(latest_by_series.into_values().collect())
+        Ok(latest_by_series
+            .into_values()
+            .filter(|sample| !is_prometheus_stale_marker(sample.value))
+            .collect())
     }
 
     fn prometheus_range_matrix(
@@ -455,26 +473,22 @@ impl RedDBServer {
                 metrics_range_sources(store.as_ref(), &contract, range)
             };
             for source in sources {
-                let entities = visible_metrics_points(&self.runtime, &source.collection)?;
-                for entity in entities {
-                    let EntityData::TimeSeries(point) = entity.data else {
-                        continue;
-                    };
+                for_each_visible_metrics_point(&self.runtime, &source.collection, |point| {
                     if !source.contains(point.timestamp_ns) {
-                        continue;
+                        return;
                     }
                     if point.metric != selector.metric {
-                        continue;
+                        return;
                     }
                     if point.timestamp_ns < range.start_ns || point.timestamp_ns > range.end_ns {
-                        continue;
+                        return;
                     }
-                    if !point_in_metrics_scope(&point, scope) {
-                        continue;
+                    if !point_in_metrics_scope(point, scope) {
+                        return;
                     }
-                    let labels = prometheus_labels_for_point(&point);
+                    let labels = prometheus_labels_for_point(point);
                     if !selector_matches(&selector, &labels) {
-                        continue;
+                        return;
                     }
                     let series_key = labels
                         .iter()
@@ -491,7 +505,7 @@ impl RedDBServer {
                             timestamp_ns: point.timestamp_ns,
                             value: point.value,
                         });
-                }
+                })?;
             }
         }
 
@@ -515,7 +529,7 @@ impl RedDBServer {
         match expression {
             PromExpression::Scalar(value) => Ok(PromInstantEval::Scalar(value)),
             PromExpression::Selector(selector) => self
-                .prometheus_instant_vector(selector, scope)
+                .prometheus_instant_vector(selector, eval_time_ns, scope)
                 .map(PromInstantEval::Vector),
             PromExpression::CounterFunction {
                 function,
@@ -718,23 +732,19 @@ impl RedDBServer {
             .into_iter()
             .filter(|contract| contract.declared_model == CollectionModel::Metrics)
         {
-            let entities = visible_metrics_points(&self.runtime, &contract.name)?;
-            for entity in entities {
-                let EntityData::TimeSeries(point) = entity.data else {
-                    continue;
-                };
+            for_each_visible_metrics_point(&self.runtime, &contract.name, |point| {
                 if point.metric != selector.metric {
-                    continue;
+                    return;
                 }
                 if point.timestamp_ns < start_ns || point.timestamp_ns > end_ns {
-                    continue;
+                    return;
                 }
-                if !point_in_metrics_scope(&point, scope) {
-                    continue;
+                if !point_in_metrics_scope(point, scope) {
+                    return;
                 }
-                let labels = prometheus_labels_for_point(&point);
+                let labels = prometheus_labels_for_point(point);
                 if !selector_matches(selector, &labels) {
-                    continue;
+                    return;
                 }
                 let series_key = labels
                     .iter()
@@ -751,7 +761,7 @@ impl RedDBServer {
                         timestamp_ns: point.timestamp_ns,
                         value: point.value,
                     });
-            }
+            })?;
         }
         Ok(samples_by_series)
     }
@@ -1366,7 +1376,7 @@ fn align_range_values_to_steps(
             latest = Some(samples[sample_index]);
             sample_index += 1;
         }
-        if let Some(sample) = latest {
+        if let Some(sample) = latest.filter(|sample| !is_prometheus_stale_marker(sample.value)) {
             aligned.push(PromRangeValue {
                 timestamp_ns: step,
                 value: sample.value,
@@ -1390,7 +1400,9 @@ fn evaluate_counter_function(
         .iter()
         .copied()
         .filter(|sample| {
-            sample.timestamp_ns >= window_start_ns && sample.timestamp_ns <= eval_time_ns
+            sample.timestamp_ns >= window_start_ns
+                && sample.timestamp_ns <= eval_time_ns
+                && !is_prometheus_stale_marker(sample.value)
         })
         .collect::<Vec<_>>();
     if window.len() < 2 {
@@ -2026,7 +2038,11 @@ fn decode_metric_batch(
     let mut cardinality_budget_rejected_series = 0_u64;
     let series_budget = metrics_series_budget_per_metric();
     let mut admitted_counts: HashMap<String, usize> = HashMap::new();
-    let mut known_series = existing_metrics_series_keys(runtime, collection)?;
+    let mut known_series = if series_budget.is_some() {
+        existing_metrics_series_keys(runtime, collection)?
+    } else {
+        HashSet::new()
+    };
 
     for series in request.timeseries {
         if !series.histograms.is_empty() {
@@ -2086,10 +2102,11 @@ fn decode_metric_batch(
                     "remote_write sample timestamp must be non-negative".to_string(),
                 ));
             }
-            if !sample.value.is_finite() {
-                return Err(RedDBError::Query(
-                    "remote_write sample value must be finite".to_string(),
-                ));
+            if !sample.value.is_finite() && !is_prometheus_stale_marker(sample.value) {
+                return Err(RedDBError::Query(format!(
+                    "remote_write sample at {} ms must be finite or a Prometheus stale marker",
+                    sample.timestamp
+                )));
             }
             let timestamp_ns = (sample.timestamp as u64)
                 .checked_mul(1_000_000)
@@ -2165,41 +2182,37 @@ impl RedDBRuntime {
     }
 }
 
-fn visible_metrics_points(
+fn for_each_visible_metrics_point(
     runtime: &RedDBRuntime,
     collection: &str,
-) -> RedDBResult<Vec<UnifiedEntity>> {
+    mut visit: impl FnMut(&crate::storage::TimeSeriesData),
+) -> RedDBResult<()> {
     let store = runtime.db().store();
     let Some(manager) = store.get_collection(collection) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let (snapshot, _retention) = runtime.native_read_snapshot()?;
-    let mut points = Vec::new();
     manager.try_for_each_entity(usize::MAX, |entity| {
-        if matches!(entity.data, EntityData::TimeSeries(_))
-            && crate::runtime::execution_context::entity_visible_with_context(
-                Some(&snapshot),
-                entity,
-            )
-        {
-            points.push(entity.clone());
+        let EntityData::TimeSeries(point) = &entity.data else {
+            return true;
+        };
+        if crate::runtime::execution_context::entity_visible_with_context(Some(&snapshot), entity) {
+            visit(point);
         }
         true
     })?;
-    Ok(points)
+    Ok(())
 }
 
 fn existing_metrics_series_keys(
     runtime: &RedDBRuntime,
     collection: &str,
 ) -> RedDBResult<HashSet<String>> {
-    Ok(visible_metrics_points(runtime, collection)?
-        .into_iter()
-        .filter_map(|entity| match entity.data {
-            EntityData::TimeSeries(point) => Some(metrics_series_key(&point.metric, &point.tags)),
-            _ => None,
-        })
-        .collect())
+    let mut keys = HashSet::new();
+    for_each_visible_metrics_point(runtime, collection, |point| {
+        keys.insert(metrics_series_key(&point.metric, &point.tags));
+    })?;
+    Ok(keys)
 }
 
 #[derive(Debug, Clone)]
@@ -2294,6 +2307,9 @@ fn materialize_metrics_rollups(
             let EntityData::TimeSeries(point) = &entity.data else {
                 continue;
             };
+            if !point.value.is_finite() {
+                continue;
+            }
             let bucket_ns = (point.timestamp_ns / policy.bucket_ns) * policy.bucket_ns;
             let mut tags = point
                 .tags
