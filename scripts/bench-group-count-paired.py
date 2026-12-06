@@ -13,9 +13,12 @@ def compare(binaries):
     writer = csv.writer(sys.stdout)
     writer.writerow(["groups", "block", "position", "strategy", "iteration", "ms"])
     env = dict(os.environ, REDDB_BENCH_SINGLE="1")
-    env.pop("REDDB_BENCH_REVERSE", None)
+    reverse = "REDDB_BENCH_REVERSE" in env
     env.pop("REDDB_BENCH_RSS_GROUPS", None)
     groups = [64, 1024, 8192, 16384, 32768, 131072, 262144, 524288]
+
+    if reverse:
+        groups.reverse()
 
     def advance(mode, group, kind, last, keep=(), block=0, position=0):
         child, proc = children[mode]
@@ -48,7 +51,7 @@ def compare(binaries):
                 advance(mode, group, "time", 0)
             for block, (last, keep) in enumerate([(3, (2, 3)), (6, (5, 6)), (8, (8,))]):
                 order = list(binaries)
-                if (index + block) % 2:
+                if (index + block + int(reverse)) % 2:
                     order.reverse()
                 for position, mode in enumerate(order):
                     advance(mode, group, "time", last, keep, block, position)
