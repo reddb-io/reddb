@@ -693,6 +693,11 @@ where
 
         match frame {
             FrontendMessage::Query(sql) => {
+                let statement_id = prepared.remove("").and_then(|stmt| stmt.prepared_id);
+                let portal_id = portals.remove("").and_then(|portal| portal.prepared_id);
+                for id in [statement_id, portal_id] {
+                    release_prepared_if_unreferenced(&prepared_registry, id, &prepared, &portals);
+                }
                 if let Some(db) = logical_db.filter(|_| {
                     sql.split_ascii_whitespace()
                         .next()
@@ -867,6 +872,10 @@ async fn handle_parse<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    if msg.statement.is_empty() {
+        let id = prepared.remove("").and_then(|stmt| stmt.prepared_id);
+        release_prepared_if_unreferenced(prepared_registry, id, prepared, portals);
+    }
     let query = match pg_query_body(&msg.query) {
         Ok(body) => body,
         Err(message) => {
@@ -874,6 +883,15 @@ where
             return Ok(false);
         }
     };
+    if query.contains(';') && pg_query_statements(query).len() > 1 {
+        send_error(
+            stream,
+            "42601",
+            "cannot insert multiple commands into a prepared statement",
+        )
+        .await?;
+        return Ok(false);
+    }
     let expanded = pg_insert_columns(runtime, query);
     let query = expanded.as_deref().unwrap_or(query);
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
@@ -897,6 +915,18 @@ where
             return Ok(false);
         }
     };
+    if prepared.contains_key(&msg.statement) {
+        if let Some(plan) = prepared_query {
+            prepared_registry.release(plan.id);
+        }
+        send_error(
+            stream,
+            "42P05",
+            &format!("prepared statement {:?} already exists", msg.statement),
+        )
+        .await?;
+        return Ok(false);
+    }
     let mut param_type_oids = msg.param_type_oids;
     let count = metadata.map_or_else(
         || prepared_query.map_or(0, |query| query.parameter_count),
@@ -935,7 +965,7 @@ where
             })
         });
     }
-    let replaced = prepared.insert(
+    prepared.insert(
         msg.statement,
         PgPreparedStatement {
             metadata,
@@ -945,16 +975,16 @@ where
             result_columns,
         },
     );
-    if let Some(replaced) = replaced {
-        release_prepared_if_unreferenced(
-            prepared_registry,
-            replaced.prepared_id,
-            prepared,
-            portals,
-        );
-    }
     write_frame(stream, &BackendMessage::ParseComplete).await?;
     Ok(true)
+}
+
+fn missing_prepared_statement(name: &str) -> String {
+    if name.is_empty() {
+        "unnamed prepared statement does not exist".to_owned()
+    } else {
+        format!("prepared statement {name:?} does not exist")
+    }
 }
 
 async fn handle_bind<S>(
@@ -968,12 +998,7 @@ where
     S: AsyncWrite + Unpin,
 {
     let Some(stmt) = prepared.get(&msg.statement) else {
-        send_error(
-            stream,
-            "26000",
-            &format!("prepared statement {:?} does not exist", msg.statement),
-        )
-        .await?;
+        send_error(stream, "26000", &missing_prepared_statement(&msg.statement)).await?;
         return Ok(false);
     };
     if msg.params.len() != stmt.param_type_oids.len() {
@@ -981,6 +1006,15 @@ where
             stream,
             "08P01",
             "Bind parameter count differs from prepared statement",
+        )
+        .await?;
+        return Ok(false);
+    }
+    if !msg.portal.is_empty() && portals.contains_key(&msg.portal) {
+        send_error(
+            stream,
+            "42P03",
+            &format!("cursor {:?} already exists", msg.portal),
         )
         .await?;
         return Ok(false);
@@ -1057,12 +1091,7 @@ where
     match msg.target {
         DescribeTarget::Statement => {
             let Some(stmt) = prepared.get(&msg.name) else {
-                send_error(
-                    stream,
-                    "26000",
-                    &format!("prepared statement {:?} does not exist", msg.name),
-                )
-                .await?;
+                send_error(stream, "26000", &missing_prepared_statement(&msg.name)).await?;
                 return Ok(false);
             };
             write_frame(
@@ -1511,10 +1540,9 @@ fn pg_scalar_select_param_index(sql: &str) -> Option<usize> {
     let lower = trimmed.to_ascii_lowercase();
     let body = lower.strip_prefix("select ")?;
     let param = if let Some(inner) = body.strip_prefix("cast(") {
-        let end = inner.find(" as ")?;
-        &inner[..end]
+        inner.strip_suffix(')')?.split_once(" as ")?.0
     } else {
-        body.split_whitespace().next()?
+        body.trim()
     };
     let digits = param.strip_prefix('$')?;
     let n = digits.parse::<usize>().ok()?;
@@ -1861,15 +1889,7 @@ fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
     }
 }
 
-async fn handle_simple_query<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    runtime: &RedDBRuntime,
-    auth_context: Option<&PgAuthContext>,
-    logical_db: Option<&str>,
-    snapshot: &mut super::replication::SyncSnapshot,
-    sql: &str,
-) -> Result<(), PgWireError> {
-    let body = sql.trim_end().trim_end_matches(';').trim_end();
+fn pg_query_statements(body: &str) -> Vec<&str> {
     let mut statements = Vec::new();
     if body.contains(';') {
         // Use byte offsets from the SQL lexer so separators inside literals and comments stay data.
@@ -1878,13 +1898,19 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
             for token in tokens {
                 if token.token == reddb_rql::Token::Semi {
                     let end = token.start.offset as usize;
-                    if let Some(stmt) = body.get(start..end).filter(|s| !s.trim().is_empty()) {
+                    if let Some(stmt) = body
+                        .get(start..end)
+                        .filter(|s| !pg_query_body(s).is_ok_and(str::is_empty))
+                    {
                         statements.push(stmt);
                     }
                     start = end + 1;
                 }
             }
-            if let Some(stmt) = body.get(start..).filter(|s| !s.trim().is_empty()) {
+            if let Some(stmt) = body
+                .get(start..)
+                .filter(|s| !pg_query_body(s).is_ok_and(str::is_empty))
+            {
                 statements.push(stmt);
             }
         }
@@ -1892,6 +1918,18 @@ async fn handle_simple_query<S: AsyncWrite + Unpin>(
     if statements.is_empty() {
         statements.push(body);
     }
+    statements
+}
+
+async fn handle_simple_query<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    runtime: &RedDBRuntime,
+    auth_context: Option<&PgAuthContext>,
+    logical_db: Option<&str>,
+    snapshot: &mut super::replication::SyncSnapshot,
+    sql: &str,
+) -> Result<(), PgWireError> {
+    let statements = pg_query_statements(sql.trim_end().trim_end_matches(';').trim_end());
     let multi = statements.len() > 1;
     let mut implicit = false;
     let control = |sql| {
@@ -3199,6 +3237,103 @@ mod tests {
         );
         write_frontend_frame(&mut client, b'X', vec![]).await;
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn extended_names_follow_postgres_lifetimes() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let (server_io, mut client) = tokio::io::duplex(8192);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        let original = parse_body("known", "SELECT $1", &[23]);
+        let replacement = parse_body("known", "SELECT $1 AS replacement", &[23]);
+        write_frontend_frame(&mut client, b'P', original.clone()).await;
+        write_frontend_frame(&mut client, b'P', replacement.clone()).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"1EZ"
+        );
+        assert_eq!(error_response_field(&frames[1].1, b'C'), Some("42P05"));
+        write_frontend_frame(&mut client, b'D', describe_body(b'S', "known")).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            decode_row_description(&frames[1].1),
+            vec![("?column?".into(), 23)]
+        );
+
+        let bind = bind_body("p", "known", &[], &[Some(b"42")], &[]);
+        write_frontend_frame(&mut client, b'B', bind.clone()).await;
+        write_frontend_frame(&mut client, b'B', bind).await;
+        write_frontend_frame(&mut client, b'E', execute_body("p", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"2EZ"
+        );
+        assert_eq!(error_response_field(&frames[1].1, b'C'), Some("42P03"));
+
+        write_frontend_frame(&mut client, b'C', describe_body(b'S', "known")).await;
+        write_frontend_frame(&mut client, b'P', replacement).await;
+        write_frontend_frame(
+            &mut client,
+            b'B',
+            bind_body("", "known", &[], &[Some(b"7")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut client, b'D', describe_body(b'P', "")).await;
+        write_frontend_frame(&mut client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut client, b'S', vec![]).await;
+        let frames = read_until_ready(&mut client).await;
+        assert_eq!(
+            frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"312TDCZ"
+        );
+        assert_eq!(
+            decode_row_description(&frames[3].1),
+            vec![("replacement".into(), 23)]
+        );
+        assert_eq!(decode_data_row(&frames[4].1), vec![Some(b"7".to_vec())]);
+
+        for reset in [b'P', b'Q'] {
+            write_frontend_frame(&mut client, b'P', parse_body("", "SELECT $1", &[23])).await;
+            if reset == b'P' {
+                let invalid = parse_body("", "SELECT 1; SELECT 2", &[]);
+                write_frontend_frame(&mut client, b'P', invalid).await;
+                write_frontend_frame(&mut client, b'S', vec![]).await;
+                let frames = read_until_ready(&mut client).await;
+                assert_eq!(error_response_field(&frames[1].1, b'C'), Some("42601"));
+                assert_eq!(
+                    error_response_field(&frames[1].1, b'M'),
+                    Some("cannot insert multiple commands into a prepared statement")
+                );
+            } else {
+                write_frontend_frame(&mut client, b'Q', cstring_body("SELECT 1")).await;
+                read_until_ready(&mut client).await;
+            }
+            write_frontend_frame(
+                &mut client,
+                b'B',
+                bind_body("", "", &[], &[Some(b"7")], &[]),
+            )
+            .await;
+            write_frontend_frame(&mut client, b'S', vec![]).await;
+            let frames = read_until_ready(&mut client).await;
+            assert_eq!(error_response_field(&frames[0].1, b'C'), Some("26000"));
+        }
+        write_frontend_frame(&mut client, b'X', vec![]).await;
+        server.await.expect("server task").expect("connection");
     }
 
     #[tokio::test]
