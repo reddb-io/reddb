@@ -350,7 +350,7 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     await closeExplorer(page)
     await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
-      await e.query("UPDATE flight_fare_quotes SET fare_cents = 90000 WHERE quoted_at_ms = 1780790400000")
+      await e.query("UPDATE flight_prices SET fare = 'EUR 900.00' WHERE quoted_at_ms = 1780790400000")
     }, url)
     const [hit] = await Promise.all([endpointResponse(), send.click()])
     assert.equal(await hit.headerValue('Server-Timing'), null)
@@ -378,17 +378,60 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     const switched = await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
       await e.restore(new File([await e.backup()], 'fare-copy.rdb'))
-      await e.query("UPDATE flight_fare_quotes SET fare_cents = 81500 WHERE quoted_at_ms = 1780790400000")
+      await e.query("UPDATE flight_prices SET fare = 'EUR 815.00' WHERE quoted_at_ms = 1780790400000")
       const get = async cache => {
         const res = await fetch('./api/latest-fare', { cache })
         return [res.status, res.headers.get('X-Fare-Cache'), await res.json()]
       }
       const fresh = await get('no-store')
-      await e.query("DELETE FROM flight_fare_quotes WHERE route = 'GIG-LHR'")
+      await e.query("DELETE FROM flight_prices WHERE route = 'GIG-LHR'")
       return [fresh, await get('reload')]
     }, url)
     assert.deepEqual(switched[0], [200, 'MISS', { route: 'GIG-LHR', quoted_at_ms: 1780790400000, fare_cents: 81500 }])
     assert.deepEqual(switched[1], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
+  } finally { await page.close() }
+})
+
+test('clicking a quote or airport in the article reads its current native value into the drawer', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
+  try {
+    await page.goto(url + 'types/flight-fares/')
+    await page.getByRole('button', { name: 'Load daily quotes' }).click()
+    await page.getByRole('button', { name: 'Create local database' }).click()
+    const quotes = page.locator('[data-native-values=fareHistory]')
+    const price = quotes.getByRole('button', { name: /06-01.*1,080.00/ })
+    await price.waitFor()
+    await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.query("UPDATE flight_prices SET fare = 'EUR 1080.25' WHERE quoted_at_ms = 1780272000000")
+    }, url)
+    await price.click()
+    const money = page.getByRole('region', { name: 'Native MONEY value' }).locator('code')
+    assert.deepEqual(JSON.parse(await money.innerText()), { asset_code: 'EUR', minor_units: 108025, scale: 2 })
+    await closeExplorer(page)
+    const slider = quotes.getByRole('slider')
+    await slider.focus()
+    await slider.press('Home')
+    await slider.press('Enter')
+    assert.equal(JSON.parse(await money.innerText()).minor_units, 108025)
+    await closeExplorer(page)
+    await page.getByRole('button', { name: 'Load airport map' }).click()
+    const map = page.locator('[data-native-values=coordinates]')
+    const pin = map.locator('[data-mark-id=LHR]')
+    await pin.waitFor()
+    assert.equal(await map.locator('[data-mark-id]').count(), 8)
+    await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.query("UPDATE flight_airport_points SET position = '51.472,-0.454' WHERE code = 'LHR'")
+    }, url)
+    await pin.press('Enter')
+    const point = page.getByRole('region', { name: 'Native GEOPOINT value' }).locator('code')
+    assert.equal(await point.innerText(), '51.472000,-0.454000')
+    await closeExplorer(page)
+    await map.locator('[data-mark-id=MCO] circle').last().click()
+    assert.equal(await point.innerText(), '28.429000,-81.309000')
+    await page.getByRole('button', { name: 'View query in console' }).click()
+    await page.getByRole('region', { name: 'Request list', exact: true }).getByText(/position FROM flight_airport_points WHERE code = 'MCO'/).first().waitFor()
   } finally { await page.close() }
 })
 
@@ -402,16 +445,16 @@ test('confirmed setup installs the complete flight database before a city or gra
     const counts = root => page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
       const counts = []
-      for (const [table, key] of [['flight_countries','code'], ['flight_cities','name'], ['flight_airports','code'], ['flight_airport_locations','code'], ['flight_routes','id']]) {
+      for (const [table, key] of [['flight_countries','code'], ['flight_cities','name'], ['flight_airports','code'], ['flight_airport_locations','code'], ['flight_airport_points','code'], ['flight_routes','id']]) {
         counts.push((await engine.query('SELECT ' + key + ' FROM ' + table)).rows.length)
       }
       return counts
     }, root)
-    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 72220])
+    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 72220])
     await page.reload()
     await page.route('**/flight-directory*.json', route => route.abort())
     await page.route('**/flight-sample*.gz', route => route.abort())
-    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 72220])
+    assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 72220])
   } finally { await page.close() }
 })
 
@@ -480,6 +523,29 @@ test('canceling setup from a stored example leaves the database and the query hi
     await closeExplorer(page)
     await page.getByText('1 query this session').waitFor()
   } finally { await page.close() }
+})
+
+test('native value migration copies the existing rows once, preserving edits and deletions', async () => {
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
+    const tables = new Set(['flight_sample_import', 'flight_airport_locations', 'flight_fare_quotes'])
+    await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
+    await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1'), ('fare-quotes-v1'), ('airport-guides-v2'), ('airport-locales-v1')")
+    await db.query('CREATE TABLE flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT, fare_cents INTEGER)')
+    await db.query("INSERT INTO flight_fare_quotes VALUES (1, 'GIG-LHR', 12345), (2, 'GIG-LHR', 0)")
+    await db.query('CREATE TABLE flight_airport_locations (code TEXT PRIMARY KEY, latitude FLOAT, longitude FLOAT)')
+    await db.query("INSERT INTO flight_airport_locations VALUES ('MCO', 28.429, -81.309)")
+    const upgrade = () => populateFlights(db, tables, () => assert.fail('must use the local coordinates'))
+    await upgrade()
+    assert.deepEqual((await db.query('SELECT fare FROM flight_prices ORDER BY quoted_at_ms')).rows, [
+      [{ asset_code: 'EUR', minor_units: 12345, scale: 2 }], [{ asset_code: 'EUR', minor_units: 0, scale: 0 }],
+    ])
+    assert.deepEqual((await db.query('SELECT code, position FROM flight_airport_points')).rows, [['MCO', '28.429000,-81.309000']])
+    await db.query("DELETE FROM flight_prices WHERE quoted_at_ms = 1")
+    await db.query("DELETE FROM flight_airport_points WHERE code = 'MCO'")
+    await upgrade()
+    assert.deepEqual((await db.query('SELECT quoted_at_ms FROM flight_prices')).rows, [[2]])
+    assert.deepEqual((await db.query('SELECT code FROM flight_airport_points')).rows, [])
+  })
 })
 
 test('an existing network gains guides once and keeps local changes', async () => {

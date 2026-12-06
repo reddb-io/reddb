@@ -5,7 +5,10 @@ import { svelte } from '@sveltejs/vite-plugin-svelte'
 import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
-  plugins: [{ name: 'flight-sample', async configResolved(config) { await prepareFlightSample(config.root) } }, tailwindcss(), svelte({ configFile: fileURLToPath(new URL('../../svelte.config.js', import.meta.url)) })],
+  plugins: [{ name: 'flight-sample', async config() {
+    const sizes = await prepareFlightSample(fileURLToPath(new URL('.', import.meta.url)))
+    return { define: { __FLIGHT_SAMPLE_SIZE__: JSON.stringify(sizes) } }
+  } }, tailwindcss(), svelte({ configFile: fileURLToPath(new URL('../../svelte.config.js', import.meta.url)) })],
   build: {
     assetsInlineLimit: 0,
     rolldownOptions: {

@@ -8,6 +8,10 @@
 @source '../vendor/docs-ds/kits';
 @source '../../../vendor/ds/kits/data/src/TimeSeries.svelte';
 @source '../../../vendor/ds/kits/data/src/chart.variants.ts';
+@source '../../../vendor/ds/kits/data/src/geo-map.variants.ts';
+@source '../../../vendor/ds/kits/data/src/PanZoomViewport.svelte';
+@source '../../../vendor/ds/kits/data/src/pan-zoom.variants.ts';
+@source '../../../vendor/ds/kits/data/src/GeoMap.svelte';
 
 :host { font: 1rem/1.45 var(--reddb-font-family-sans); --tw-border-style: solid; }
 [data-density="tiny"] {
@@ -65,7 +69,9 @@ dialog.explorer::backdrop { background: rgb(16 18 24 / 14%); }
 [data-chart-kind="time-series"] .lc-text-svg { overflow: visible; }
 [data-chart-kind="time-series"] .lc-axis-tick-label { font: 10px var(--mono); fill: var(--reddb-color-neutral-600); }
 .json-document { margin: 0; padding: var(--inset); font: .78rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.visualization { margin: var(--inset); border: 1px solid var(--edge); min-width: 0; }
+.visualization { margin: var(--inset, .5rem) 0; border: 1px solid var(--edge, var(--reddb-color-neutral-300)); min-width: 0; }
+dialog .visualization { margin-inline: var(--inset); }
+.native-quotes { gap: .3rem; padding: .4rem; }
 .view-toolbar { padding: var(--gap) var(--inset); background: var(--surface); }
 .view-toolbar h3 { margin-right: auto; }
 .view-toolbar button[aria-pressed="true"] { color: white; background: var(--reddb-color-neutral-800); }

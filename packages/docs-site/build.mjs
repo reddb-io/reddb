@@ -35,10 +35,12 @@ function example(id) {
   const [name, sql, trips] = examples[id]
   const code = escape(sql).replace(/\b(SELECT|AS|FROM|WHERE|ORDER BY|LIMIT|CAST|true|false)\b/g, '<b>$1</b>')
   const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
+  const native = id === 'coordinates' ? 'Load airport map' : id === 'fareHistory' ? 'Load daily quotes' : ''
   const buttons = trips ? trips.map(([label, from, to]) =>
     `<button data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
-    : '<button data-run disabled>▷ &nbsp; Run example</button>'
-  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span>${buttons}</div></figure>`
+    : '<button data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span>${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
+    + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
 const searchPages = []
@@ -92,6 +94,7 @@ for (const page of pages) {
       : page.family === 'vectors' ? 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
       : id === 'secrets' ? 'Try masking a query result. The encrypted column types described below require the RedDB server.'
       : id === 'locale' ? 'Compare the COUNTRY2, COUNTRY3 and CURRENCY columns for four airports. <a href="../#airport-country-codes">Try the typed insert</a> to see how RedDB stores lowercase input.'
+      : id === 'coordinates' ? 'Load the airport map and select a marker to read its native GEOPOINT in the drawer. The first coordinate is latitude and the second is longitude.'
       : id === 'temperature' ? 'Try a numerical unit conversion. The native TEMPERATURE type below requires a newer engine than the browser package.'
       : 'Try this SQL alongside the type reference.'
     article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + '<p class="companion">' + note + '</p>'

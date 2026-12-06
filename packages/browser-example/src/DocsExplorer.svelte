@@ -1,3 +1,6 @@
+<script module lang="ts">
+  declare const __FLIGHT_SAMPLE_SIZE__: { downloadMB: number; storageMB: number }
+</script>
 <script lang="ts">
   import Input from '../vendor/docs-ds/kits/base/dist/src/Input.svelte'
   import Drawer from '../vendor/docs-ds/kits/base/dist/src/Drawer.svelte'
@@ -5,11 +8,13 @@
   import EmptyState from '../vendor/docs-ds/kits/base/dist/src/EmptyState.svelte'
   import { Database } from '@lucide/svelte'
   import TableExplorer from '../vendor/docs-ds/kits/data/dist/src/TableExplorer.svelte'
-  import type { Result, Rows } from './docs-graph'
+  import type { Result, Rows, NativeType } from './docs-graph'
+  import DocsNativeValues from './DocsNativeValues.svelte'
   import { isFlightMode } from './docs-flights'
-  let { open = $bindable(false), result, edges, title, error, busy, tables, setup, progress, confirmSetup, closed, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, edit, viewQuery, rerun }: {
+  let { open = $bindable(false), result, edges, title, error, busy, tables, setup, progress, confirmSetup, closed, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, inspectNative, edit, viewQuery, rerun }: {
     open: boolean; result?: Result; edges?: Rows; title: string; error: string; busy: boolean; tables: string[]
     setup?: { note: string }; progress?: { label: string; fraction?: number }; confirmSetup: () => void; closed: () => void
+    inspectNative: (type: NativeType, key: string | number) => void
     mode: string; source: string; target: string; airports: ReadonlyMap<string, string>
     cityCountries: ReadonlyMap<string, string>
     browse: () => void; inspect: (table: string) => void; edit: () => void; viewQuery: () => void; rerun: () => void
@@ -95,7 +100,7 @@
     {:else if setup}
       <div class="explorer-setup">
         <EmptyState title="Create a local airport database?" bordered={false}
-          description="Explore airports, routes and fares with RedDB running in your browser. The sample downloads about 9 MB and uses about 34 MB of local storage. You can return to it after reloading the page.">
+          description={`Explore airports, routes and fares with RedDB running in your browser. The sample downloads about ${__FLIGHT_SAMPLE_SIZE__.downloadMB} MB and uses about ${__FLIGHT_SAMPLE_SIZE__.storageMB} MB of local storage. You can return to it after reloading the page.`}>
           {#snippet media()}<Database size={28}/>{/snippet}
           {#snippet actions()}
             {#if setup.note}<p>{setup.note}</p>{/if}
@@ -144,15 +149,14 @@
       {#if flight}<p class="result-summary" role="status"><strong>{source} → {target}</strong><br>{result.summary}</p>
       {:else}<p class="result-summary"><strong>{title}</strong> · {result.rows.length} {result.rows.length === 1 ? 'row' : 'rows'}
         {#if result.path} · {result.path.join(' → ')} ({result.path.length - 1} hops){/if}</p>{/if}
-      {#if result.series && result.rows.length}
-        <section class="visualization" aria-label="Fare history chart">
-          {#await import('../../../vendor/ds/kits/data/src/TimeSeries.svelte') then chart}
-            <chart.default label="Rio–London quotes and forecast in euros" data={result.series} curve="linear" height={170}
-              format={n => '€' + n.toFixed(0)} formatX={n => new Date(n).toISOString().slice(5, 10)} />
-          {/await}
+      {#if result.series || result.points}<DocsNativeValues {result} inspect={inspectNative}/>{/if}
+      {#if result.nativeType}
+        <section class="visualization" aria-label={'Native ' + result.nativeType + ' value'}>
+          <div class="view-toolbar"><h3>{result.nativeType}</h3></div>
+          {#if singleCell !== undefined}<pre class="json-document"><code>{json ?? String(singleCell)}</code></pre>
+          {:else}<p class="tool-message">This record is no longer in the local database.</p>{/if}
         </section>
-      {/if}
-      {#if !flight || result.rows.length}
+      {:else if !flight || result.rows.length}
       <section class="visualization" aria-label={view === 'document' ? 'Document visualization' : view === 'graph' ? 'Graph visualization' : 'Table visualization'}>
       <div class="tools-row view-toolbar"><h3>{view === 'document' ? 'JSON document' : view === 'graph' ? 'Graph canvas' : 'Result table'}</h3>
       {#if edges || json}

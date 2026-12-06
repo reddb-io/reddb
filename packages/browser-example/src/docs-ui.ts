@@ -1,6 +1,8 @@
 import { mount, type ComponentProps } from 'svelte'
 import { BookOpen, Database, Home, Network } from '@lucide/svelte'
 import DocsTools from './DocsTools.svelte'
+import DocsNativeValues from './DocsNativeValues.svelte'
+import type { Result } from './docs-graph'
 import DocsNavigation from './DocsNavigation.svelte'
 import styles from './docs-tools.css?inline'
 
@@ -36,4 +38,14 @@ for (const nav of document.querySelectorAll<HTMLElement>('.rail, #sidebar .nav-g
   mount(DocsNavigation, { target: surface(host, 'comfortable'), props })
   nav.replaceWith(host)
 }
-mount(DocsTools, { target: surface(document.querySelector('#docs-tools')!, 'tiny'), props: { navigation } })
+const inline = new Map<string, (value?: Result) => void>()
+const tools = mount(DocsTools, { target: surface(document.querySelector('#docs-tools')!, 'tiny'), props: {
+  navigation, showInline(example, value) {
+    if (example) inline.get(example)?.(value)
+    else for (const show of inline.values()) show()
+  },
+} })
+for (const host of document.querySelectorAll<HTMLElement>('[data-native-values]')) {
+  const lab = mount(DocsNativeValues, { target: surface(host, 'comfortable'), props: { inspect: tools.inspectNative } })
+  inline.set(host.dataset.nativeValues!, lab.show)
+}

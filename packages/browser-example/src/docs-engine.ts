@@ -2,6 +2,7 @@ import { BrowserError, createRuntime, openDatabase, restoreDatabase, type Databa
 import RedDBWorker from '@reddb-io/browser/worker?worker'
 
 import { populateFlights, seedStations } from './flight-directory'
+import { euroCents } from './flight-money'
 
 const selectionKey = 'reddb-docs-selected-database'
 const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
@@ -145,7 +146,7 @@ export async function flightCatalog(report?: Progress) {
   return { airports, cityCountries }
 }
 
-export const latestFareSql = "SELECT quoted_at_ms, fare_cents FROM flight_fare_quotes WHERE route = 'GIG-LHR' ORDER BY quoted_at_ms DESC LIMIT 1"
+export const latestFareSql = "SELECT quoted_at_ms, fare FROM flight_prices WHERE route = 'GIG-LHR' ORDER BY quoted_at_ms DESC LIMIT 1"
 let cachedFare: { db: Database; expires: number; quote: { route: string; quoted_at_ms: number; fare_cents: number } } | undefined
 
 export async function latestFare(refresh: boolean) {
@@ -154,17 +155,15 @@ export async function latestFare(refresh: boolean) {
     return { status: 200, cache: 'HIT', body: cachedFare.quote }
   }
   const began = performance.now()
-  const { rows } = await db.readQuery(latestFareSql, [], [{ table: 'flight_fare_quotes', field: 'route', value: 'GIG-LHR' }])
+  const { rows } = await db.readQuery(latestFareSql, [], [{ table: 'flight_prices', field: 'route', value: 'GIG-LHR' }])
   const queryMs = performance.now() - began
   if (!rows.length) {
     cachedFare = undefined
     return { status: 404, cache: 'MISS', queryMs, body: { error: 'No quotes for GIG-LHR' } }
   }
-  const [timestamp, cents] = rows[0]
-  if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || typeof cents !== 'number' || !Number.isSafeInteger(cents)) {
-    throw new Error('A fare quote requires integer UTC milliseconds and euro cents.')
-  }
-  const quote = { route: 'GIG-LHR', quoted_at_ms: timestamp, fare_cents: cents }
+  const [timestamp, fare] = rows[0]
+  if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp)) throw new Error('Expected UTC milliseconds.')
+  const quote = { route: 'GIG-LHR', quoted_at_ms: timestamp, fare_cents: euroCents(fare) }
   cachedFare = { db, expires: performance.now() + 30_000, quote }
   return { status: 200, cache: 'MISS', queryMs, body: quote }
 }

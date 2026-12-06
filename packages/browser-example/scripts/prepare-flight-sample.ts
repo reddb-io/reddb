@@ -43,5 +43,7 @@ export async function prepareFlightSample(root: string) {
   })
   const generated = join(root, '.generated')
   await mkdir(generated, { recursive: true })
-  await writeFile(join(generated, 'flight-sample.rdb.gz'), gzipSync(image))
+  const compressed = gzipSync(image)
+  await writeFile(join(generated, 'flight-sample.rdb.gz'), compressed)
+  return { downloadMB: Math.round(compressed.length / 1e6), storageMB: Math.round(image.length / 1e6) }
 }

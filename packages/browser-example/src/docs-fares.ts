@@ -1,15 +1,14 @@
 import { latestFare } from './docs-engine'
+import { euroCents } from './flight-money'
 import type { Rows, Result } from './docs-graph'
 
 export async function priceHistory(data: Rows): Promise<Result> {
-  const timeCol = data.columns.indexOf('quoted_at_ms'), priceCol = data.columns.indexOf('fare_cents')
-  if (timeCol < 0 || priceCol < 0) throw new Error('Select quoted_at_ms and fare_cents to fit the moving average.')
+  const timeCol = data.columns.indexOf('quoted_at_ms'), priceCol = data.columns.indexOf('fare')
+  if (timeCol < 0 || priceCol < 0) throw new Error('Select quoted_at_ms and fare to fit the moving average.')
   const samples = data.rows.map(row => {
-    const time = row[timeCol], cents = row[priceCol]
-    if (typeof time !== 'number' || !Number.isFinite(new Date(time).getTime()) || typeof cents !== 'number' || !Number.isSafeInteger(cents)) {
-      throw new Error('Expected UTC milliseconds and an integer price in cents.')
-    }
-    return { x: time, y: cents / 100 }
+    const time = row[timeCol]
+    if (typeof time !== 'number' || !Number.isFinite(new Date(time).getTime())) throw new Error('Expected UTC milliseconds.')
+    return { x: time, y: euroCents(row[priceCol]) / 100 }
   }).sort((a, b) => a.x - b.x)
   const { instance } = await WebAssembly.instantiateStreaming(fetch(new URL('./fare-stats.wasm', import.meta.url)))
   const average = instance.exports.mean_of_three as (a: number, b: number, c: number) => number

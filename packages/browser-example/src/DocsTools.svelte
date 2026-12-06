@@ -8,7 +8,7 @@
   import type { DeveloperRequest } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
   import DocsDatabase from './DocsDatabase.svelte'
   import DocsExplorer from './DocsExplorer.svelte'
-  import { analyzeGraph, type Rows, type Result } from './docs-graph'
+  import { analyzeGraph, type Rows, type Result, type NativeType } from './docs-graph'
   import { fetchFare, priceHistory, serveFareRequests } from './docs-fares'
   import * as engine from './docs-engine'
   import { isFlightMode, planFlight } from './docs-flights'
@@ -16,7 +16,8 @@
   import type { TimeInterval } from '../vendor/docs-ds/kits/data/dist/src/intervals'
   import type { RequestPhase } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
 
-  let { navigation }: { navigation?: Pick<ComponentProps<typeof BottomNavigation>, 'items' | 'label' | 'currentId'> } = $props()
+  let { navigation, showInline }: { navigation?: Pick<ComponentProps<typeof BottomNavigation>, 'items' | 'label' | 'currentId'>
+    showInline: (example?: string, value?: Result) => void } = $props()
   let toolsEdge: HTMLDivElement
   async function toggleConsole() {
     consoleOpen = !consoleOpen
@@ -86,7 +87,7 @@
     if (drawerOpen) await resume()
   }
 
-  async function execute() {
+  async function execute(inline = false) {
     if (busy || !sql.trim()) return
     busy = true; error = ''; edges = undefined; result = undefined; drawerOpen = true
     const statement = sql, algorithm = mode, start = source, end = target
@@ -122,14 +123,31 @@
         phase = 'RedDB AVG · three preceding quotes'
         result = await priceHistory(data)
         finishPhase()
+      } else if (algorithm === 'coordinates') {
+        const code = data.columns.indexOf('code'), position = data.columns.indexOf('position')
+        if (code < 0 || position < 0) throw new Error('Select code and position to map the airports.')
+        const points = data.rows.slice(0, 100).map(row => {
+          const id = row[code], point = row[position]
+          if (typeof id !== 'string' || typeof point !== 'string') throw new Error('Expected an airport code and a GEOPOINT.')
+          const coords = point.split(',')
+          const [latitude, longitude] = coords.map(Number)
+          if (coords.length !== 2 || !coords.every(v => v.trim()) || !Number.isFinite(latitude) || Math.abs(latitude) > 90
+            || !Number.isFinite(longitude) || Math.abs(longitude) > 180) throw new Error('Expected a valid latitude,longitude pair.')
+          return { id, label: id, latitude, longitude }
+        })
+        if (new Set(points.map(p => p.id)).size !== points.length) throw new Error('Select one point per airport code.')
+        result = { ...data, points }
+      } else if (algorithm === 'MONEY' || algorithm === 'GEOPOINT') {
+        result = { ...data, nativeType: algorithm }
       } else if (algorithm) {
         phase = 'Graph analysis'
         result = analyzeGraph(algorithm, data, start, end)
         finishPhase()
       } else result = data
       if (data.columns.includes('origin') && data.columns.includes('destination')) edges = data
+      if (inline) { showInline(algorithm, result); drawerOpen = false }
     } catch (e) {
-      if (needsSetup(e, execute)) return
+      if (needsSetup(e, () => execute(inline))) return
       finishPhase()
       error = e instanceof Error ? e.message : String(e)
     } finally { busy = false; progress = undefined }
@@ -187,6 +205,20 @@
     mode = ''; title = table
     void execute()
   }
+  export function inspectNative(type: NativeType, key: string | number) {
+    if (busy) return
+    if (type === 'MONEY') {
+      if (typeof key !== 'number' || !Number.isSafeInteger(key)) return
+      sql = 'SELECT fare FROM flight_prices WHERE quoted_at_ms = ' + key
+      title = 'Fare · ' + new Date(key).toISOString().slice(0, 10)
+    } else {
+      if (typeof key !== 'string') return
+      sql = "SELECT position FROM flight_airport_points WHERE code = '" + key.replaceAll("'", "''") + "'"
+      title = 'Airport · ' + key
+    }
+    mode = type
+    void execute()
+  }
   async function editEntry(request?: DeveloperRequest) {
     if (request) {
       const entry = history.find(item => item.id === request.id)
@@ -208,11 +240,11 @@
     if (busy) return
     sql = figure.querySelector('code')!.textContent ?? ''
     title = figure.querySelector('figcaption span')?.textContent?.replace('›_', '').trim() || 'Example'
-    mode = figure.dataset.graph || figure.dataset.example === 'fareHistory' ? figure.dataset.example! : ''
+    mode = figure.dataset.graph || ['fareHistory', 'coordinates'].includes(figure.dataset.example!) ? figure.dataset.example! : ''
     if (button.dataset.from && button.dataset.to) {
       mode = 'flight-stops'; source = button.dataset.from; target = button.dataset.to
     } else { source = 'LIS'; target = 'FCO' }
-    void execute()
+    void execute(button.hasAttribute('data-native-load'))
   }
   onMount(() => {
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
@@ -222,7 +254,7 @@
     const examples = (event: MouseEvent) => {
       const api = (event.target as Element).closest<HTMLButtonElement>('[data-fare-request]')
       if (api) { void requestFare(api.dataset.fareRequest === 'refresh'); return }
-      const button = (event.target as Element).closest<HTMLButtonElement>('[data-run]')
+      const button = (event.target as Element).closest<HTMLButtonElement>('[data-run], [data-native-load]')
       const figure = button?.closest<HTMLElement>('[data-example]')
       if (figure && button) openExample(figure, button)
     }
@@ -235,7 +267,7 @@
     }
   })
   $effect(() => { document.querySelector('[data-explore]')?.setAttribute('aria-expanded', String(drawerOpen)) })
-  $effect(() => { for (const button of document.querySelectorAll<HTMLButtonElement>('[data-run], [data-fare-request]')) button.disabled = busy })
+  $effect(() => { for (const button of document.querySelectorAll<HTMLButtonElement>('[data-run], [data-fare-request], [data-native-load]')) button.disabled = busy })
 </script>
 
 {#snippet outcomeFilter()}
@@ -279,7 +311,7 @@
           <chart.default label="Query waterfall" data={intervals} formatTime={ms} formatDuration={ms} height={Math.max(90, intervals.length * 19 + 48)}/>
         {/await}
       {:else}<p class="tool-message">Run a matching query to see its timing.</p>{/if}
-    {:else}<DocsDatabase bind:busy changed={resetResult} openExplorer={() => { drawerOpen = true; void browse() }}/>{/if}
+    {:else}<DocsDatabase bind:busy changed={(deleted, last) => { resetResult(deleted, last); showInline() }} openExplorer={() => { drawerOpen = true; void browse() }}/>{/if}
   {/snippet}
 </DeveloperPanel>
 {/key}
@@ -295,4 +327,4 @@
 </div>
 <DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} {setup} {progress} {confirmSetup}
   closed={() => { if (!busy) { setup = undefined; error = '' } }}
-  bind:mode bind:source bind:target {airports} {cityCountries} {browse} {inspect} {viewQuery} edit={() => editEntry()} rerun={execute}/>
+  bind:mode bind:source bind:target {airports} {cityCountries} {browse} {inspect} {inspectNative} {viewQuery} edit={() => editEntry()} rerun={() => execute()}/>

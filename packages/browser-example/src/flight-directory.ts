@@ -18,11 +18,11 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
   const hasMarker = tables.has('flight_sample_import')
   const done = hasMarker ? new Set((await db.query('SELECT step FROM flight_sample_import')).rows.map(row => row[0])) : new Set()
   if (done.has('routes-v1')) {
-    if (done.has('airport-guides-v2') && done.has('fare-quotes-v1') && done.has('airport-locales-v1')) return
+    if (done.has('airport-guides-v2') && done.has('native-flight-values-v1') && done.has('airport-locales-v1')) return
     await db.query('BEGIN')
     try {
       if (!done.has('airport-guides-v2')) await writeAirportGuides(db, done.has('airport-guides-v1'))
-      if (!done.has('fare-quotes-v1')) await writeFareQuotes(db)
+      if (!done.has('native-flight-values-v1')) await writeNativeValues(db, tables.has('flight_airport_locations'), tables.has('flight_fare_quotes'), done.has('fare-quotes-v1'))
       if (!done.has('airport-locales-v1')) await writeAirportLocales(db)
       await db.query('COMMIT')
     } catch (error) { await db.query('ROLLBACK'); throw error }
@@ -83,13 +83,20 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
       await db.query('COMMIT')
     } catch (error) { await db.query('ROLLBACK'); throw error }
   }
+  // Store the points before the larger route graph so the extra snapshot stays small.
+  if (!done.has('native-flight-values-v1')) {
+    await db.query('BEGIN')
+    try {
+      await writeNativeValues(db, true, tables.has('flight_fare_quotes'), done.has('fare-quotes-v1'))
+      await db.query('COMMIT')
+    } catch (error) { await db.query('ROLLBACK'); throw error }
+  }
   await db.query('BEGIN')
   try {
     await db.query('CREATE TABLE IF NOT EXISTS flight_routes (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, destination TEXT NOT NULL, minutes INTEGER NOT NULL, fare_cents INTEGER NOT NULL)')
     await insertMissing(db, 'flight_routes', 'id', routes)
     await db.query("INSERT INTO flight_sample_import VALUES ('routes-v1')")
     await writeAirportGuides(db, done.has('airport-guides-v1'))
-    await writeFareQuotes(db)
     await writeAirportLocales(db)
     await db.query('COMMIT')
   } catch (error) { await db.query('ROLLBACK'); throw error }
@@ -110,12 +117,29 @@ async function writeAirportLocales(db: SeedDatabase) {
   await db.query("INSERT INTO flight_sample_import VALUES ('airport-locales-v1')")
 }
 
-async function writeFareQuotes(db: SeedDatabase) {
-  await db.query('CREATE TABLE IF NOT EXISTS flight_fare_quotes (quoted_at_ms INTEGER PRIMARY KEY, route TEXT NOT NULL, fare_cents INTEGER NOT NULL)')
+async function writeNativeValues(db: SeedDatabase, hasLocations: boolean, hasQuotes: boolean, previouslySeeded: boolean) {
+  await db.query('CREATE TABLE IF NOT EXISTS flight_prices (quoted_at_ms INTEGER PRIMARY KEY, route TEXT NOT NULL, fare MONEY NOT NULL)')
   const fares = [108000, 110000, 106000, 112000, 105800, 109000, 112800]
-  const quotes = fares.map((cents, i) => [Date.UTC(2026, 5, 1 + i), 'GIG-LHR', cents])
-  await insertMissing(db, 'flight_fare_quotes', 'quoted_at_ms', quotes)
-  await db.query("INSERT INTO flight_sample_import VALUES ('fare-quotes-v1')")
+  const quotes = hasQuotes ? (await db.query('SELECT quoted_at_ms, route, fare_cents FROM flight_fare_quotes')).rows
+    : previouslySeeded ? [] : fares.map((cents, i) => [Date.UTC(2026, 5, 1 + i), 'GIG-LHR', cents])
+  const prices: Row[] = quotes.map(([time, route, cents]) => {
+    if (typeof time !== 'number' || typeof route !== 'string' || typeof cents !== 'number' || !Number.isSafeInteger(cents)) throw new Error('Invalid local fare quote.')
+    const digits = String(Math.abs(cents)).padStart(3, '0')
+    return [time, route, 'EUR ' + (cents < 0 ? '-' : '') + digits.slice(0, -2) + '.' + digits.slice(-2)]
+  })
+  await insertMissing(db, 'flight_prices', 'quoted_at_ms', prices)
+  await db.query('CREATE TABLE IF NOT EXISTS flight_airport_points (code TEXT PRIMARY KEY, position GEOPOINT NOT NULL)')
+  if (hasLocations) {
+    const locations = await db.query('SELECT code, latitude, longitude FROM flight_airport_locations')
+    const points: Row[] = []
+    for (const [code, lat, lon] of locations.rows) {
+      if (typeof code === 'string' && typeof lat === 'number' && Math.abs(lat) <= 90 && typeof lon === 'number' && Math.abs(lon) <= 180) {
+        points.push([code, lat.toFixed(6) + ',' + lon.toFixed(6)])
+      }
+    }
+    await insertMissing(db, 'flight_airport_points', 'code', points)
+  }
+  await db.query("INSERT INTO flight_sample_import VALUES ('native-flight-values-v1')")
 }
 
 // Fictional passenger guides share airport codes with the directory and the route graph.
