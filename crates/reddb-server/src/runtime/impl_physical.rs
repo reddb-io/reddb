@@ -420,6 +420,8 @@ impl RedDBRuntime {
                     )?;
                 }
             }
+            // Also retry projection cleanup if a prior sweep already removed the rows.
+            self.prune_expired_sealed_timeseries(&contract.name, cutoff_ns)?;
         }
 
         Ok(())

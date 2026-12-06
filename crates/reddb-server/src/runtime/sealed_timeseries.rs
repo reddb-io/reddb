@@ -219,12 +219,7 @@ impl RedDBRuntime {
         };
         let replaced = locations.is_empty().then_some(previous);
         locations.push(location);
-        let descriptor =
-            ::serde_json::to_string(&locations).expect("sealed archive catalog serializes");
-        store.try_set_storage_metadata(
-            &archive_key(collection),
-            &crate::serde_json::Value::String(descriptor),
-        )?;
+        self.publish_sealed_archive_locations(collection, &locations)?;
         seal_crash_point("after_publish");
         self.inner.sealed_series.write().insert(
             collection.to_owned(),
@@ -234,6 +229,24 @@ impl RedDBRuntime {
             self.retire_sealed_archives(collection, replaced);
         }
         Ok(blocks)
+    }
+
+    fn publish_sealed_archive_locations(
+        &self,
+        collection: &str,
+        locations: &[ArchiveLocation],
+    ) -> RedDBResult<()> {
+        let descriptor = if locations.is_empty() {
+            crate::serde_json::Value::Null
+        } else {
+            let document =
+                ::serde_json::to_string(locations).expect("sealed archive catalog serializes");
+            crate::serde_json::Value::String(document)
+        };
+        self.db()
+            .store()
+            .try_set_storage_metadata(&archive_key(collection), &descriptor)?;
+        Ok(())
     }
 
     fn sealed_archive_locations(&self, collection: &str) -> Option<Vec<ArchiveLocation>> {
@@ -306,11 +319,38 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         self.inner.sealed_series.write().remove(collection);
         if let Some(locations) = self.sealed_archive_locations(collection) {
-            store.try_set_storage_metadata(
-                &archive_key(collection),
-                &crate::serde_json::Value::Null,
-            )?;
+            self.publish_sealed_archive_locations(collection, &[])?;
             self.retire_sealed_archives(collection, locations);
+        }
+        Ok(())
+    }
+
+    pub(super) fn prune_expired_sealed_timeseries(
+        &self,
+        collection: &str,
+        cutoff_ns: u64,
+    ) -> RedDBResult<()> {
+        let store = self.db().store();
+        if store.pager().is_none() {
+            return Ok(());
+        }
+        let _publication = store.vault_publication_lock.lock();
+        let Some(locations) = self.sealed_archive_locations(collection) else {
+            return Ok(());
+        };
+        let Some(_scratch) = self.try_reserve_query_buffer(SEAL_SCRATCH_BYTES) else {
+            return Ok(());
+        };
+        let (expired, retained): (Vec<_>, Vec<_>) = locations.into_iter().partition(|location| {
+            self.read_sealed_archive(collection, location)
+                .and_then(|archive| archive.decode())
+                .is_some_and(|samples| samples.iter().any(|sample| sample.timestamp_ns < cutoff_ns))
+        });
+        if !expired.is_empty() {
+            // Any surviving samples in a retired batch still have authoritative rows.
+            self.publish_sealed_archive_locations(collection, &retained)?;
+            self.inner.sealed_series.write().remove(collection);
+            self.retire_sealed_archives(collection, expired);
         }
         Ok(())
     }

@@ -112,6 +112,12 @@ reopen can verify and use the new batch. Replica base backups carry logical
 rows and discard source pager addresses during restore. The replica can
 answer queries from those rows and replay later samples from the logical WAL.
 
+Metrics retention removes expired raw samples through the existing policy.
+It then unpublishes each sealed batch containing an expired sample and queues
+its pages for reuse through the normal checkpoint lifecycle. Unaffected batches stay
+published. Queries read any surviving samples from a retired batch through
+their durable rows, which can be sealed again at a later checkpoint.
+
 At 10,000 series scraped every ten seconds, a day has 86.4 million samples.
 At eight bytes each for timestamp and float, that is about 1.38 GB of logical
 input before row overhead, labels, WAL, or indexes. Record actual allocated
