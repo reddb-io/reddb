@@ -7,15 +7,38 @@ PG-Wire traffic for frame auditing, and runs three real PostgreSQL clients:
 - `pgx_client.go` in the pinned `PGX_IMAGE`
 - `JdbcClient.java` in the pinned `PGJDBC_IMAGE`
 
-The script ends by running `assert_extended.py` against the proxy log, so a
+The script runs `assert_extended.py` against the proxy log, so a
 green run proves that each client completed successfully and that the extended
-protocol frames were observed.
+protocol frames were observed. It then runs official libpq clients from
+PostgreSQL 17, 18 and 19 through both TLS negotiation paths and checks SCRAM
+with an incorrect password as well as a valid login.
 
 Run it locally after building `red`:
 
 ```sh
 cargo build --locked --bin red
 bash tests/pgwire_clients/run.sh
+```
+
+## Logical subscription contract
+
+Run this separately as a non-root user with PostgreSQL server and client
+binaries in `PATH`. It creates the publisher and subscriber in a temporary
+directory. The RedDB invocation reports the first unsupported operation.
+
+```sh
+sh tests/pgwire_clients/logical_subscription.sh /absolute/path/to/red
+```
+
+The control starts a PostgreSQL publisher and matching subscriber in an isolated
+network namespace. It checks initial table synchronization, transactional
+changes, rollback, a primary-key update, deletion and catch-up after reconnect.
+
+```sh
+for version in 17.12 18.7 19.0; do
+  docker run --rm -i --network none --user postgres --entrypoint sh \
+    "postgres:$version-alpine" < tests/pgwire_clients/logical_subscription.sh || exit 1
+done
 ```
 
 ## Adding a client

@@ -6,9 +6,8 @@
 //!
 //! # Scope (Phase 3.1)
 //!
-//! * Startup message negotiation (protocol version 3.0 / 196608).
-//! * Authentication: `trust` only (no password). Clients that send an
-//!   actual password are accepted — the password is ignored.
+//! * Startup negotiation for versions 3.0 and 3.2.
+//! * Loopback trust, password, SCRAM-SHA-256 and SCRAM-SHA-256-PLUS authentication.
 //! * Simple query protocol (`Q` frames): parse → execute → stream rows.
 //! * Extended query protocol (`Parse` / `Bind` / `Describe` / `Execute` /
 //!   `Close` / `Sync`), including prepared statements, portals,
@@ -25,7 +24,7 @@
 //!   (see `authenticate_startup`).
 //!
 //! Not in this phase (future 3.1.x):
-//! * SASL / SCRAM auth, GSSAPI encryption.
+//! * GSSAPI encryption.
 //! * Function-call protocol.
 //! * COPY protocol.
 //! * NOTIFY / LISTEN.
@@ -35,6 +34,10 @@ pub mod server;
 pub mod types;
 
 mod catalog_views;
+mod parameters;
+mod replication;
+mod scram;
+mod session;
 
 pub use protocol::{BackendMessage, FrontendMessage, PgWireError};
 pub use server::{start_pg_wire_listener, start_pg_wire_listener_on, PgWireConfig};

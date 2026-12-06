@@ -9,6 +9,7 @@ conn = psycopg.connect(
     autocommit=True,
 )
 cur = conn.cursor()
+cur.execute("/* pool health check */", prepare=True)
 cur.execute("CREATE TABLE psy_items (id INT, name TEXT)")
 cur.execute(
     "INSERT INTO psy_items (id, name) VALUES (%s::int, %s::text)",

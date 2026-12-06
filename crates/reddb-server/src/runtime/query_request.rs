@@ -31,6 +31,7 @@ pub enum ParamValue {
     Vector(Vec<f32>),
     Json(Vec<u8>),
     Timestamp(i64),
+    TimestampMs(i64),
     Uuid([u8; 16]),
 }
 
@@ -48,6 +49,7 @@ impl From<ParamValue> for Value {
             ParamValue::Vector(value) => Self::Vector(value),
             ParamValue::Json(value) => Self::Json(value),
             ParamValue::Timestamp(value) => Self::Timestamp(value),
+            ParamValue::TimestampMs(value) => Self::TimestampMs(value),
             ParamValue::Uuid(value) => Self::Uuid(value),
         }
     }
@@ -449,6 +451,13 @@ impl PreparedRegistry {
     /// own wire error text instead of inheriting an execution error's.
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Inspect the parsed statement for transport metadata without reparsing SQL.
+    pub(crate) fn with_shape(&self, id: PreparedId, inspect: impl FnOnce(&QueryExpr)) {
+        if let Some(statement) = self.statements.read().get(&id) {
+            inspect(&statement.shape);
+        }
     }
 
     /// DDL epoch captured when `id` was prepared, or `None` when the entry is
