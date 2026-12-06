@@ -41,7 +41,7 @@ fn parse(sql: &str) -> Option<Result<CopyCommand<'_>, &'static str>> {
     let marker = |name: &str, t: &Token| matches!(t, Token::Ident(value) if value.eq_ignore_ascii_case(name));
     let last = tokens
         .iter()
-        .position(|t| marker("stdout", &t.token) || marker("stdin", &t.token))?;
+        .rposition(|t| marker("stdout", &t.token) || marker("stdin", &t.token))?;
     let result = (|| {
         let [with, open, format, csv, close] = &tokens[last + 1..] else {
             return Err("PG-wire COPY currently requires WITH (FORMAT csv)");
@@ -242,6 +242,15 @@ fn decode_rows(bytes: &[u8], columns: usize) -> Result<Vec<Vec<Value>>, &'static
     let mut input = text.chars().peekable();
     let mut rows = Vec::new();
     while input.peek().is_some() {
+        // Older psql versions can send the marker in a CopyData frame.
+        // It is special only outside quotes and at the start of a record.
+        let mut marker = input.clone();
+        if marker.next() == Some('\\')
+            && marker.next() == Some('.')
+            && matches!(marker.next(), None | Some('\r' | '\n'))
+        {
+            break;
+        }
         if rows.len() >= MAX_IMPORT_CELLS / columns {
             return Err("COPY exceeds the input cell limit");
         }
@@ -365,6 +374,10 @@ mod tests {
                 Value::text("a,b\nnext"),
                 Value::text("quoted\" text")
             ]
+        );
+        assert_eq!(
+            decode_rows(b"\"\\.\"\n\\.\n", 1).expect("quoted data and a legacy end marker"),
+            vec![vec![Value::text("\\.")]],
         );
         assert!(decode_rows(b"1,2,3", 2).is_err());
         assert!(decode_rows(b"1,\"unterminated", 2).is_err());
