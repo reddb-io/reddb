@@ -710,10 +710,8 @@ impl<'rt> MutationEngine<'rt> {
             return;
         }
         index_store.register(descriptor);
-        // Plan-cache invalidation so subsequent SELECT/UPDATE/DELETE
-        // pickers see the new index when planning. Mirrors the explicit
-        // `CREATE INDEX` path in `impl_ddl::execute_create_index`.
-        self.runtime.invalidate_plan_cache();
+        // An optional access path changes planning cost, but leaves prepared SQL valid.
+        self.runtime.clear_cached_query_plans();
     }
 }
 

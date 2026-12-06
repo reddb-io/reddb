@@ -2,6 +2,11 @@ name: PG-Wire Client Conformance
 
 on:
   workflow_dispatch:
+    inputs:
+      export_server:
+        description: Upload the tested server for local client qualification
+        type: boolean
+        default: false
 
 concurrency:
   group: pgwire-clients-${{ github.workflow }}-${{ github.ref }}
@@ -40,6 +45,17 @@ jobs:
 
       - name: Build RedDB server
         run: cargo build --locked --bin red
+
+      - name: Package the server for local qualification
+        if: inputs.export_server
+        run: tar -czf "$RUNNER_TEMP/pgwire-server.tgz" -C target/debug red
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: inputs.export_server
+        with:
+          name: pgwire-server-linux
+          path: ${{ runner.temp }}/pgwire-server.tgz
+          retention-days: 1
 
       - name: Run real-client PG-Wire conformance
         env:
