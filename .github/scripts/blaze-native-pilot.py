@@ -33,6 +33,8 @@ def run(tool, stage, source, alias="", limit=480):
     if tool == "cargo":
         cmd.append("--locked")
     cmd.extend(["-p", "reddb-io-types", "--lib"])
+    if tool == "blaze":
+        cmd.extend(["--", "--run-all", "--format", "json"])
     logfile = OUT / f"{tool}-{stage}.log"
     env = dict(os.environ, REDDB_PILOT_ALIAS=alias, BLAZE_TESTS="all")
     print(f"Starting {tool} {stage}", flush=True)
@@ -43,6 +45,14 @@ def run(tool, stage, source, alias="", limit=480):
     seconds = time.perf_counter() - start
     log = logfile.read_text(errors="replace")
     cases = CASES.findall(log)
+    if tool == "blaze":
+        for line in log.splitlines():
+            if not line.startswith('{"event":'):
+                continue
+            event = json.loads(line)
+            if event.get("event") == "test" and event["outcome"] in ("passed", "failed"):
+                status = "ok" if event["outcome"] == "passed" else "FAILED"
+                cases.append((event["path"], status))
     passed = {name for name, status in cases if status == "ok"}
     failed = {name for name, status in cases if status == "FAILED"}
     names = passed | failed
@@ -92,7 +102,7 @@ for tool in eligible.copy():
     if not green(row, names, reference):
         eligible.remove(tool)
 for i in range(1, 6):
-    alias = f"PILOT_ARM_{i}"
+    alias = f"PILOT_X64_{i}"
     order = eligible.copy() if i % 2 else eligible[::-1]
     for tool in order:
         row, names, _ = run(tool, f"edit-{i}", alias_source(alias), alias)
@@ -100,7 +110,7 @@ for i in range(1, 6):
             eligible.remove(tool)
 
 with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-    summary.write("## Native ARM64 results\n\n| Tool | Stage | Exit | Passed | Failed | Seconds |\n")
+    summary.write("## Company x64 results\n\n| Tool | Stage | Exit | Passed | Failed | Seconds |\n")
     summary.write("|---|---|---:|---:|---:|---:|\n")
     for r in results:
         summary.write(f'| {r["tool"]} | {r["stage"]} | {r["exit"]} | {r["passed"]} | '

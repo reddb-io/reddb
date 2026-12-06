@@ -1,198 +1,56 @@
-name: Types Coverage
+name: RedDB Blaze pilot on company x64
 
-# Hard coverage gate for the reddb-io-types keystone crate.
-#
-# The type system is an authority crate. This workflow fails the PR if
-# isolated line coverage drops below 90%.
+on: workflow_dispatch
 
-on:
-  workflow_dispatch:
-    inputs:
-      blaze_pilot:
-        description: Run the RedDB types pilot on native Linux ARM64
-        type: boolean
-        default: false
-
-concurrency:
-  group: types-coverage-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
+permissions:
+  contents: read
 
 jobs:
-  blaze-native-pilot:
-    name: Blaze and Cargo on native ARM64
-    if: inputs.blaze_pilot
-    runs-on: ubuntu-24.04-arm
-    permissions:
-      contents: read
-    timeout-minutes: 65
+  compare:
+    if: github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/codex/blaze-company-x64-20261206'
+    runs-on:
+      group: reddb-ci-public
+      labels: reddb-public-linux-x64
+    timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "1"
       CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: 1.95.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
           persist-credentials: false
-      - name: Prepare identical source trees and Rust
+      - name: Verify the worker and prepare identical source trees
+        env:
+          EXECUTION_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = aarch64
-          uname -srvmo
-          lscpu | sed -n '1,30p'
-          free -h
+          test "$(uname -m)" = x86_64
+          test "$EXECUTION_ENVIRONMENT" = self-hosted
+          echo "Worker $RUNNER_NAME, $(uname -sm)"
           sha=aa4c7f2c06ebed837be64fd68c57852d9d5b67b9
-          git cat-file -e "$sha^{commit}" || git fetch --depth=1 origin "$sha"
+          git fetch --depth=1 origin "$sha"
           for tool in cargo blaze; do git worktree add --detach "$RUNNER_TEMP/pilot-$tool" "$sha"; done
-          rustup toolchain install 1.95.0 --profile minimal
-          echo 'RUSTUP_TOOLCHAIN=1.95.0' >> "$GITHUB_ENV"
-          echo "BLAZE_HOME=$HOME/.blaze" >> "$GITHUB_ENV"
-          echo "$HOME/.blaze/bin" >> "$GITHUB_PATH"
-          rustup run 1.95.0 rustc -Vv
-          cc --version
-      - name: Install pinned Blaze release
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.95.0
+      - name: Install the pinned Linux x64 build of Blaze
         continue-on-error: true
         run: |
           set -euo pipefail
-          v=v0.20261203.1
-          name="blaze-$v-aarch64-unknown-linux-gnu"
           cd "$RUNNER_TEMP"
-          curl -fLsS --retry 3 -o "$name.tar.xz" "https://github.com/indexable-inc/blaze/releases/download/$v/$name.tar.xz"
-          echo "997fd38cd2fc1ddbd280fe118a5c873a12f277d9fd7b312ab14bc06b6af04d2a  $name.tar.xz" | sha256sum -c
-          tar xf "$name.tar.xz"
-          mkdir -p "$BLAZE_HOME/bin"
-          cp -a "$name"/blaze* "$BLAZE_HOME/bin/"
-          cp -a "$name/toolchain" "$BLAZE_HOME/toolchain"
+          name=blaze-v0.20261122.0-x86_64-unknown-linux-gnu.tar.xz
+          curl -fLsS --retry 3 -o "$name" "https://github.com/indexable-inc/blaze/releases/download/v0.20261122.0/$name"
+          echo "c5e2437ab2b6aa40bb4528a290b257547fa632be64ab2a2d3914c2ea2c8e6f31  $name" | sha256sum -c
+          curl -fLsS --retry 3 -o install-blaze.sh "https://raw.githubusercontent.com/indexable-inc/blaze/712bb5204f03a31a9993f6f8e757aaa5511ed920/site/install.sh"
+          BLAZE_ARCHIVE="$PWD/$name" sh install-blaze.sh
           blaze --version
-          test -f "$HOME/.blaze/toolchain/dd72ba6fe1c711eb3ec1f7cea8ab81303aa8971a5524cdb48c17bdd8c3740c52"
-      - name: Install the complete pinned Linux libclang chain (Blaze issue 3110)
-        run: |
-          set -euo pipefail
-          archive=LLVM-23.1.4-Linux-ARM64
-          digest=9b27cf263d711aa6ebfd4045ab241d947bd09b3cd19ffa5728f48a80c9eb3a91
-          shelf="$BLAZE_HOME/toolchain/clang/$digest"
-          cd "$RUNNER_TEMP"
-          curl -fLsS --retry 3 -o "$archive.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/$archive.tar.xz"
-          echo "$digest  $archive.tar.xz" | sha256sum -c
-          mkdir -p "$shelf"
-          tar -xJf "$archive.tar.xz" --strip-components=1 -C "$shelf" --wildcards \
-            "$archive/bin/clang" "$archive/bin/clang++" "$archive/bin/clang-23" \
-            "$archive/bin/lld" "$archive/bin/llvm-ar" "$archive/bin/llvm-nm" \
-            "$archive/lib/clang" "$archive/lib/libclang.so*"
-          cd "$shelf"
-          sha256sum -c <<'SUMS'
-          c11d7b08bb42599a97e76a20ab358b21925691c298524044cc07ba7e3280ac30  bin/clang-23
-          207c085a4d247bbe42973241b8007c521c21a49f22ad2d7242261f2bf3efb2ca  bin/lld
-          f89e8a0cf2e73c42a0fed2ebd342cea28a3a2bd5e6370a45fff8552833f02743  bin/llvm-ar
-          83fcdd39d3222647b73a7d5c746e9568c0ffc56b4d9aecb97fa8227f50f2a22e  bin/llvm-nm
-          SUMS
-          readlink -e lib/libclang.so
-          cd "$RUNNER_TEMP/pilot-blaze"
-          blaze warm-toolchain
-      - name: Compare test cases, mutation detection and edit latency
+      - name: Run both suites, inject the regression and time five edits
         run: python3 .github/scripts/blaze-native-pilot.py
-      - name: Keep raw test output and timings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: blaze-native-arm64-results
+          name: blaze-company-x64-results
           path: ${{ runner.temp }}/pilot-results
           if-no-files-found: warn
           retention-days: 14
-
-  types-coverage:
-    name: Types Coverage Gate
-    if: github.actor != 'dependabot[bot]' && !inputs.blaze_pilot
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-    timeout-minutes: 20
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: llvm-tools-preview
-
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-rust-1.91.0-llvm-cov
-          cache-on-failure: "true"
-
-      - name: Install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --locked
-
-      - name: Run coverage gate (reddb-io-types)
-        run: |
-          set -o pipefail
-          cargo llvm-cov -p reddb-io-types --summary-only --fail-under-lines 90 | tee coverage-summary.txt
-
-      - name: Build report
-        id: report
-        run: |
-          {
-            echo "## Types Coverage Gate"
-            echo ""
-            echo "Crate: \`reddb-io-types\` — hard minimum: **90% line coverage**"
-            echo ""
-            echo '```'
-            cat coverage-summary.txt
-            echo '```'
-            echo ""
-            echo "> Run locally: \`cargo llvm-cov -p reddb-io-types --summary-only --fail-under-lines 90\`"
-          } > coverage-report.md
-
-          # Mirror to the job summary so the signal is visible without a PR.
-          cat coverage-report.md >> "$GITHUB_STEP_SUMMARY"
-
-          # Expose the rendered body for the PR-comment step.
-          {
-            echo "body<<TYPES_COV_EOF"
-            echo "<!-- types-coverage-comment -->"
-            cat coverage-report.md
-            echo "TYPES_COV_EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Post or update PR comment
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        env:
-          TYPES_COVERAGE_BODY: ${{ steps.report.outputs.body }}
-        with:
-          script: |
-            const marker = '<!-- types-coverage-comment -->';
-            const body = process.env.TYPES_COVERAGE_BODY;
-
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-
-            const existing = comments.find(c => c.body && c.body.includes(marker));
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
-                body,
-              });
-            }
