@@ -962,7 +962,7 @@ fn bind_validated_parameters(
             let folded = row
                 .iter()
                 .cloned()
-                .map(fold_expr_to_value)
+                .map(reddb_rql::sql_lowering::fold_insert_template_value)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| UserParamError::UnsupportedShape)?;
             new_values.push(folded);

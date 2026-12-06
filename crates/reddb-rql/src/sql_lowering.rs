@@ -265,6 +265,20 @@ pub fn effective_update_filter(query: &UpdateQuery) -> Option<Filter> {
         .or_else(|| query.where_expr.as_ref().map(expr_to_filter))
 }
 
+pub fn is_insert_current_timestamp(expr: &Expr) -> bool {
+    matches!(expr, Expr::FunctionCall { name, args, .. }
+        if name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") && args.is_empty())
+}
+
+/// The expression tree retains the clock until the executor has a transaction.
+pub fn fold_insert_template_value(expr: Expr) -> Result<Value, String> {
+    if is_insert_current_timestamp(&expr) {
+        Ok(Value::Null)
+    } else {
+        fold_expr_to_value(expr)
+    }
+}
+
 pub fn effective_insert_rows(query: &InsertQuery) -> Result<Vec<Vec<Value>>, String> {
     if !query.value_exprs.is_empty() {
         return query

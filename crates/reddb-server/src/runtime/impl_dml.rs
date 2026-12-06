@@ -444,6 +444,32 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &InsertQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        use reddb_rql::sql_lowering::is_insert_current_timestamp;
+        let mut resolved;
+        let query = if query
+            .value_exprs
+            .iter()
+            .flatten()
+            .any(is_insert_current_timestamp)
+        {
+            resolved = query.clone();
+            let timestamp = Value::TimestampMs(super::sql_transaction_timestamp_ms());
+            for expr in resolved
+                .value_exprs
+                .iter_mut()
+                .flatten()
+                .filter(|expr| is_insert_current_timestamp(expr))
+            {
+                *expr = reddb_rql::ast::Expr::Literal {
+                    value: timestamp.clone(),
+                    span: expr.span(),
+                };
+            }
+            resolved.values = effective_insert_rows(&resolved).map_err(RedDBError::Query)?;
+            &resolved
+        } else {
+            query
+        };
         self.with_graph_insert_for_dml(query, || self.execute_insert_inner(raw_query, query))
     }
 

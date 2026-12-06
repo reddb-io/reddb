@@ -265,7 +265,11 @@ func TestCurrentTimestampDefault(t *testing.T) {
 	must(t, err)
 	defer tx.Rollback(ctx)
 	for _, id := range []int32{1, 2} {
-		_, err = tx.Exec(ctx, "INSERT INTO clock_defaults(id) VALUES ($1)", id)
+		if id == 1 {
+			_, err = tx.Exec(ctx, "INSERT INTO clock_defaults(id) VALUES ($1)", id)
+		} else {
+			_, err = tx.Exec(ctx, "INSERT INTO clock_defaults(id, stamp) VALUES ($1, CURRENT_TIMESTAMP)", id)
+		}
 		must(t, err)
 		time.Sleep(20 * time.Millisecond)
 	}
