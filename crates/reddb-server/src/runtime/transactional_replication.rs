@@ -130,6 +130,29 @@ impl PendingLogicalChanges {
 }
 
 impl RedDBRuntime {
+    /// Under the store publication fence, an explicit transaction with logical
+    /// changes consumes exactly one LSN. Its receipt can be included in that
+    /// same transaction before the outbox is written.
+    pub(crate) fn next_logical_transaction_lsn(&self) -> RedDBResult<Option<u64>> {
+        self.inner
+            .db
+            .replication
+            .as_ref()
+            .map(|_| {
+                assert!(self
+                    .db()
+                    .store()
+                    .vault_publication_lock
+                    .is_owned_by_current_thread());
+                self.inner
+                    .logical_allocated_lsn
+                    .load(Ordering::Acquire)
+                    .checked_add(1)
+                    .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))
+            })
+            .transpose()
+    }
+
     pub(super) fn stage_or_publish_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
         self.stage_logical_record(record, false)
     }

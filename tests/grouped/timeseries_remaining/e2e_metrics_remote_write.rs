@@ -111,12 +111,22 @@ fn http_post_remote_write(rt: RedDBRuntime, collection: &str, body: Vec<u8>) -> 
 }
 
 fn send_post_remote_write(addr: &str, collection: &str, body: Vec<u8>) -> (u16, String) {
+    send_tenant_remote_write(addr, collection, "default", body)
+}
+
+fn send_tenant_remote_write(
+    addr: &str,
+    collection: &str,
+    tenant: &str,
+    body: Vec<u8>,
+) -> (u16, String) {
     let mut request = format!(
         "POST /api/v1/write?collection={collection} HTTP/1.1\r\n\
          Host: localhost\r\n\
          Content-Encoding: snappy\r\n\
          Content-Type: application/x-protobuf\r\n\
          X-Prometheus-Remote-Write-Version: 0.1.0\r\n\
+         X-RedDB-Tenant: {tenant}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\
          \r\n",
@@ -125,6 +135,124 @@ fn send_post_remote_write(addr: &str, collection: &str, body: Vec<u8>) -> (u16, 
     .into_bytes();
     request.extend_from_slice(&body);
     http_request(addr, request)
+}
+
+#[test]
+fn prometheus_remote_write_retries_original_replica_commit() {
+    use reddb::replication::cdc::ChangeRecord;
+    use reddb::replication::logical::{ApplyMode, LogicalChangeApplier};
+    use reddb::replication::primary::LogicalWalSpool;
+    use reddb::replication::ReplicationConfig;
+    use reddb::RedDBOptions;
+
+    const CHILD: &str = "REDDB_METRICS_REPLICA_ACK_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "e2e_metrics_remote_write::prometheus_remote_write_retries_original_replica_commit",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RED_PRIMARY_COMMIT_POLICY", "ack_n=1")
+            .env("RED_REPLICATION_ACK_TIMEOUT_MS", "10")
+            .output()
+            .expect("run isolated replica test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let primary_path = support::temp_db_file("metrics-ack-primary");
+    let open_primary = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&*primary_path).with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary")
+    };
+    let primary = open_primary();
+    exec(&primary, "CREATE METRICS telemetry");
+    let payload = remote_write_body(&WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![label("__name__", "queue_depth"), label("queue", "billing")],
+            samples: vec![sample(3.0, 1_704_067_200_000)],
+        }],
+    });
+    let send = |primary: &RedDBRuntime, tenant| {
+        with_one_request_server(primary.clone(), |addr| {
+            send_tenant_remote_write(addr, "telemetry", tenant, payload.clone())
+        })
+    };
+    let (status, error) = send(&primary, "org_a");
+    assert_eq!(status, 504, "{error}");
+    assert!(error.contains("commit_uncertain"), "{error}");
+    let original_lsn = primary.primary_logical_head_lsn();
+    assert!(original_lsn > 0);
+    assert_eq!(send(&primary, "org_a").0, 504);
+    assert_eq!(primary.primary_logical_head_lsn(), original_lsn);
+    assert_eq!(
+        exec(&primary, "SELECT value FROM telemetry")
+            .result
+            .records
+            .len(),
+        1
+    );
+
+    // Identical bytes under a different tenant are a different write.
+    let (status, error) = send(&primary, "org_b");
+    assert_eq!(status, 504, "{error}");
+    assert!(error.contains("commit_uncertain"), "{error}");
+    let second_lsn = primary.primary_logical_head_lsn();
+    assert!(second_lsn > original_lsn);
+    primary.checkpoint().expect("checkpoint primary");
+    drop(primary);
+
+    let primary = open_primary();
+    let replica_path = support::temp_db_file("metrics-ack-replica");
+    let replica = RedDBRuntime::with_options(RedDBOptions::persistent(&*replica_path))
+        .expect("replica store");
+    exec(&replica, "CREATE METRICS telemetry");
+    let spool = LogicalWalSpool::open(&primary_path).expect("primary logical WAL");
+    let records = spool.read_since(0, 20).expect("read logical WAL");
+    let applier = LogicalChangeApplier::new(0);
+    for (lsn, bytes) in records {
+        let record = ChangeRecord::decode(&bytes).expect("logical record");
+        applier
+            .apply(&replica.db(), &record, ApplyMode::Replica)
+            .expect("replica replay");
+        if lsn >= original_lsn {
+            // Only acknowledge after the real replica apply path has persisted the writes.
+            replica.checkpoint().expect("durable replica apply");
+            primary
+                .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)
+                .expect("replica acknowledgement");
+            if lsn == original_lsn {
+                let (status, error) = send(&primary, "org_a");
+                assert_eq!(status, 204, "{error}");
+                assert_eq!(send(&primary, "org_b").0, 504);
+            }
+        }
+    }
+    assert_eq!(send(&primary, "org_b").0, 204);
+    assert_eq!(primary.primary_logical_head_lsn(), second_lsn);
+    assert_eq!(
+        exec(&primary, "SELECT value FROM telemetry")
+            .result
+            .records
+            .len(),
+        2
+    );
+    assert_eq!(
+        exec(&replica, "SELECT value FROM telemetry")
+            .result
+            .records
+            .len(),
+        2
+    );
 }
 
 fn http_get(rt: RedDBRuntime, path: &str) -> (u16, String) {

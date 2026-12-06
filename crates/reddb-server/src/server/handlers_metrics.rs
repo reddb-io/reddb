@@ -1,4 +1,9 @@
 use super::*;
+use crate::replication::cdc::ChangeOperation;
+use crate::runtime::batch_insert::{
+    insert_receipt_by_digest, lookup_receipt_by_digest, unix_time_ms, BatchTransaction,
+    RECEIPT_COLLECTION,
+};
 use crate::storage::timeseries::retention::DownsamplePolicy;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
@@ -342,6 +347,7 @@ impl RedDBServer {
         body: &[u8],
     ) -> RedDBResult<()> {
         validate_remote_write_headers(headers)?;
+        let policy = self.runtime.validated_request_commit_policy(None)?;
         let collection = resolve_metrics_collection(&self.runtime, query)?;
         let contract = self
             .runtime
@@ -359,6 +365,40 @@ impl RedDBServer {
         let decoded = snap::raw::Decoder::new()
             .decompress_vec(body)
             .map_err(|err| RedDBError::Query(format!("invalid remote_write snappy body: {err}")))?;
+        self.runtime
+            .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let store = self.runtime.db().store();
+        let publication = self
+            .runtime
+            .db()
+            .replication
+            .is_some()
+            .then(|| store.vault_publication_lock.lock());
+        let replication_lsn = self.runtime.next_logical_transaction_lsn()?;
+        let receipt_key = replication_lsn.map(|_| {
+            prometheus_receipt_key(&collection, contract.created_at_unix_ms, &scope, &decoded)
+        });
+        if let Some(key) = &receipt_key {
+            if let Some(receipt) = lookup_receipt_by_digest(&self.runtime, key, unix_time_ms())? {
+                let bookmark = std::str::from_utf8(&receipt.body)
+                    .ok()
+                    .and_then(|body| crate::replication::CausalBookmark::decode(body).ok())
+                    .ok_or_else(|| RedDBError::Internal("invalid metrics receipt".into()))?;
+                let lsn = bookmark.commit_lsn();
+                if bookmark.term() != self.runtime.current_replication_term() {
+                    return Err(RedDBError::CommitUncertain {
+                        lsn,
+                        detail: "metrics receipt belongs to a previous replication term".into(),
+                    });
+                }
+                self.runtime.recover_transactional_replication()?;
+                materialize_metrics_rollups(&self.runtime, &collection, &contract)?;
+                drop(publication);
+                self.runtime.enforce_commit_policy_for_policy(lsn, policy)?;
+                return Ok(());
+            }
+        }
+
         let request = PromWriteRequest::decode(decoded.as_slice()).map_err(|err| {
             RedDBError::Query(format!("invalid remote_write protobuf body: {err}"))
         })?;
@@ -378,9 +418,68 @@ impl RedDBServer {
         };
         self.runtime
             .record_metrics_tenant_activity(&scope.tenant, &scope.namespace, "ingest");
+        let mut commit_lsn = 0;
         if !batch.entities.is_empty() {
-            self.runtime
-                .insert_metrics_samples(&collection, batch.entities)?;
+            if let (Some(lsn), Some(key)) = (replication_lsn, receipt_key) {
+                let expires_at_ms =
+                    contract
+                        .metrics_raw_retention_ms
+                        .map_or(u64::MAX, |retention| {
+                            batch
+                                .entities
+                                .iter()
+                                .filter_map(|entity| match &entity.data {
+                                    EntityData::TimeSeries(point) => {
+                                        Some(point.timestamp_ns / 1_000_000)
+                                    }
+                                    _ => None,
+                                })
+                                .max()
+                                .unwrap_or(0)
+                                .max(unix_time_ms())
+                                .saturating_add(retention)
+                        });
+                let transaction = BatchTransaction::begin(&self.runtime)?;
+                self.runtime.with_deferred_store_wal_if_transaction(|| {
+                    self.runtime
+                        .insert_metrics_samples(&collection, batch.entities)?;
+                    let receipt = crate::replication::CausalBookmark::new(
+                        self.runtime.current_replication_term(),
+                        lsn,
+                    )
+                    .encode();
+                    let id = insert_receipt_by_digest(
+                        &self.runtime,
+                        &collection,
+                        key,
+                        204,
+                        receipt.as_bytes(),
+                        expires_at_ms,
+                    )?;
+                    self.runtime.cdc_emit_no_cache_invalidate(
+                        ChangeOperation::Insert,
+                        RECEIPT_COLLECTION,
+                        id.raw(),
+                        "entity",
+                    )?;
+                    Ok(())
+                })?;
+                let result = transaction.commit()?;
+                let actual_lsn = result
+                    .bookmark
+                    .as_deref()
+                    .and_then(|bookmark| crate::replication::CausalBookmark::decode(bookmark).ok())
+                    .map(|bookmark| bookmark.commit_lsn());
+                if actual_lsn != Some(lsn) {
+                    return Err(RedDBError::Internal(
+                        "metrics commit did not publish its receipt position".into(),
+                    ));
+                }
+                commit_lsn = lsn;
+            } else {
+                self.runtime
+                    .insert_metrics_samples(&collection, batch.entities)?;
+            }
             materialize_metrics_rollups(&self.runtime, &collection, &contract)?;
         }
         self.runtime.record_metrics_ingest(
@@ -394,6 +493,9 @@ impl RedDBServer {
                 batch.cardinality_budget_rejected_series,
             );
         }
+        drop(publication);
+        self.runtime
+            .enforce_commit_policy_for_policy(commit_lsn, policy)?;
         Ok(())
     }
 
@@ -765,6 +867,22 @@ impl RedDBServer {
         }
         Ok(samples_by_series)
     }
+}
+
+fn prometheus_receipt_key(
+    collection: &str,
+    collection_created_at_ms: u128,
+    scope: &MetricsRequestScope,
+    payload: &[u8],
+) -> String {
+    let mut material = b"prometheus_remote_write".to_vec();
+    material.extend_from_slice(&collection_created_at_ms.to_be_bytes());
+    for part in [collection, scope.tenant.as_str(), scope.namespace.as_str()] {
+        material.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        material.extend_from_slice(part.as_bytes());
+    }
+    material.extend_from_slice(&crate::crypto::sha256(payload));
+    hex::encode(crate::crypto::sha256(&material))
 }
 
 fn prometheus_query_param(
@@ -2160,7 +2278,14 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let store = self.db().store();
-        if self.vcs_is_versioned(collection)? {
+        if let Some(xid) = self.current_xid() {
+            for entity in &mut entities {
+                entity.set_xmin(xid);
+                self.stamp_vcs_creation(collection, entity)?;
+            }
+            let ids = store.bulk_insert(collection, entities)?;
+            self.cdc_emit_insert_batch_no_cache_invalidate(collection, &ids, "timeseries")?;
+        } else if self.vcs_is_versioned(collection)? {
             let _publication = store.vault_publication_lock.lock();
             self.with_versioned_graph_insert(|| {
                 let xid = self

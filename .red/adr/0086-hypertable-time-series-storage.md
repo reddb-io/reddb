@@ -24,6 +24,13 @@ a missing reading, a staleness marker, and a counter reset remain distinct.
 SQL can join stable IDs to ordinary RedDB collections for dashboard names and
 other mutable metadata.
 
+For a shared hosted telemetry collection, the authenticated organization is
+the tenant. A database identifier is a dimension inside that tenant. Store both
+identities on the fact or in its series metadata. Enforce organization scope in
+the runtime on scans, joins, and replica reads. A caller-supplied predicate
+refines the result inside that scope. Use the same tenant boundary for retries
+and for lookups of database names.
+
 ## WAL and publication
 
 1. Validate and scope a write batch before publication. The normal durable

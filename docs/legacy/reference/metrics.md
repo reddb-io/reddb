@@ -16,6 +16,17 @@ Prometheus request and response shapes stay at the adapter boundary.
 | `GET /api/v1/query` | Instant selectors such as `metric_name`, `metric_name{label="value"}`, and counter functions `rate(metric[window])`, `irate(metric[window])`, `increase(metric[window])`. |
 | `GET /api/v1/query_range` | Range selectors and the same counter functions with `start`, `end`, and `step`. |
 
+On a replicated primary, `remote_write` uses the same configured commit
+policy as SQL. A missed replica acknowledgement returns HTTP `504` with
+`commit_uncertain`. Retry the same protobuf payload with the same collection,
+tenant, and namespace. RedDB keeps a receipt in the same source transaction as
+the samples and waits for the original logical commit position on retry.
+Matching uses the decoded payload, so the Snappy encoding can differ. Repacked
+requests are separate batches. Receipts for collections with raw retention
+live through the retention horizon of the accepted samples. A receipt from a
+previous replication term still prevents a duplicate write. Its old commit
+position alone cannot establish a new-term acknowledgement.
+
 Counter functions use strict v0 window semantics. RedDB evaluates only samples
 inside `[evaluation_time - window, evaluation_time]`; if fewer than two samples
 exist in that window, the series is absent from the result. Counter resets are
