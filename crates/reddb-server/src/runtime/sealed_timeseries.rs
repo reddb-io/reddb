@@ -121,17 +121,33 @@ pub(super) struct CachedSealedSeries {
 }
 
 impl RedDBRuntime {
+    /// Rewrite the checkpoint for a paged time-series collection using native
+    /// sealed blocks, with the usual checkpoint and reader retirement fences.
+    pub fn compact_timeseries_history(&self, collection: &str) -> RedDBResult<()> {
+        self.check_write(super::write_gate::WriteKind::Maintenance)?;
+        let contract = self
+            .inner
+            .db
+            .collection_contract_arc(collection)
+            .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
+        if !matches!(
+            contract.declared_model,
+            CollectionModel::Metrics | CollectionModel::TimeSeries
+        ) || self.db().store().pager().is_none()
+        {
+            return Err(RedDBError::InvalidOperation(
+                "time-series compaction requires a paged metrics or time-series collection".into(),
+            ));
+        }
+        // Legacy descriptors are optional projections. Removing one before
+        // checkpoint leaves the last durable tree available on failure.
+        self.clear_sealed_timeseries(&contract.name)?;
+        self.checkpoint_and_publish(Some(&contract.name))
+    }
+
     /// Persist a derived projection for a bounded scalar time-series collection.
     /// Returns the number of newly sealed per-series blocks.
     pub fn seal_timeseries_blocks(&self, collection: &str) -> RedDBResult<usize> {
-        self.seal_timeseries_blocks_with_budget(collection, usize::MAX)
-    }
-
-    fn seal_timeseries_blocks_with_budget(
-        &self,
-        collection: &str,
-        max_blocks: usize,
-    ) -> RedDBResult<usize> {
         if self.inner.db.options().mode != crate::StorageMode::Persistent
             || self.inner.db.options().read_only
             || self.vcs_is_versioned(collection)?
@@ -182,7 +198,7 @@ impl RedDBRuntime {
             return Ok(0);
         }
         let source = SealedSource::capture(&manager);
-        let samples = collect_new_samples(&manager, &covered, max_blocks.min(MAX_SEALED_SAMPLES))?;
+        let samples = collect_new_samples(&manager, &covered, MAX_SEALED_SAMPLES)?;
         if samples.is_empty() {
             return Ok(0);
         }
@@ -351,31 +367,6 @@ impl RedDBRuntime {
             self.publish_sealed_archive_locations(collection, &retained)?;
             self.inner.sealed_series.write().remove(collection);
             self.retire_sealed_archives(collection, expired);
-        }
-        Ok(())
-    }
-
-    pub(super) fn seal_metrics_blocks_for_checkpoint(
-        &self,
-        mut remaining: usize,
-    ) -> RedDBResult<()> {
-        if remaining == 0 || self.inner.db.options().mode != crate::StorageMode::Persistent {
-            return Ok(());
-        }
-        let store = self.inner.db.store();
-        for contract in self.inner.db.collection_contracts() {
-            if contract.declared_model != CollectionModel::Metrics
-                || !store.get_collection(&contract.name).is_some_and(|manager| {
-                    (self.inner.columnar_projection_size_floor_rows..=MAX_HYBRID_ROWS)
-                        .contains(&manager.count())
-                })
-            {
-                continue;
-            }
-            remaining -= self.seal_timeseries_blocks_with_budget(&contract.name, remaining)?;
-            if remaining == 0 {
-                break;
-            }
         }
         Ok(())
     }

@@ -362,6 +362,138 @@ fn prometheus_replica_restores_rows_and_replays_tail_without_primary_block_addre
 }
 
 #[test]
+fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
+    use reddb::replication::cdc::ChangeRecord;
+    use reddb::replication::logical::{ApplyMode, LogicalChangeApplier};
+    use reddb::replication::primary::LogicalWalSpool;
+    use reddb::replication::ReplicationConfig;
+    use reddb_file::btree_value_layout::SEALED_SERIES_MAGIC;
+
+    const WRITER_PATH: &str = "REDDB_NATIVE_METRICS_TEST_WRITER_PATH";
+    let primary_options =
+        |path: &Path| sensor_options(path).with_replication(ReplicationConfig::primary());
+    let assert_packed = |rt: &RedDBRuntime| {
+        let store = rt.db().store();
+        let manager = store.get_collection("sensors").expect("sensor collection");
+        let source = manager.backing_source().expect("published metrics tree");
+        let mut cursor = source.cursor().expect("scan metrics backing");
+        let mut count = 0;
+        while let Some(record) = cursor.next_record(4096).expect("physical metrics record") {
+            let frame = reddb_file::decode_native_entity_record_frame(&record.bytes)
+                .expect("read packed frame")
+                .expect("framed record");
+            assert!(frame.reference_names.starts_with(SEALED_SERIES_MAGIC));
+            assert_eq!(frame.entity.len(), 1, "leaf value contains only a selector");
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        let root = manager.backing_root_page().expect("metrics root");
+        let pager = store.pager().expect("pager");
+        let page = pager.read_page(root).expect("metrics leaf");
+        let stored_blocks = page
+            .as_bytes()
+            .windows(SEALED_SERIES_MAGIC.len())
+            .filter(|bytes| *bytes == SEALED_SERIES_MAGIC)
+            .count();
+        assert_eq!(stored_blocks, 1, "three selectors share one block on disk");
+    };
+
+    if let Some(path) = std::env::var_os(WRITER_PATH) {
+        let primary = RedDBRuntime::with_options(primary_options(Path::new(&path)))
+            .expect("open metrics writer");
+        exec(&primary, "CREATE METRICS sensors");
+        write_sensors(&primary, "lab", vec![sample(20.0, SENSOR_START_MS)]);
+        primary.checkpoint().expect("publish the original row");
+        let store = primary.db().store();
+        let manager = store.get_collection("sensors").expect("sensor collection");
+        let row_root = manager.backing_root_page().expect("original row root");
+        let pager = store.pager().expect("pager");
+        pager
+            .validate_owned_pages(&[row_root])
+            .expect("old root starts allocated");
+        write_sensors(
+            &primary,
+            "lab",
+            vec![
+                sample(
+                    f64::from_bits(0x7ff0_0000_0000_0002),
+                    SENSOR_START_MS + 2_000,
+                ),
+                sample(23.0, SENSOR_START_MS + 3_000),
+            ],
+        );
+        assert_eq!(lab_query(&primary), lab_expected("20"));
+        assert_eq!(
+            primary
+                .seal_timeseries_blocks("sensors")
+                .expect("legacy projection"),
+            1
+        );
+        primary
+            .compact_timeseries_history("sensors")
+            .expect("publish native history");
+        assert_ne!(manager.backing_root_page(), Some(row_root));
+        assert_packed(&primary);
+        assert_eq!(lab_query(&primary), lab_expected("20"));
+        primary.checkpoint().expect("release retired row root");
+        assert!(pager.validate_owned_pages(&[row_root]).is_err());
+        assert!(!matches!(
+            store
+                .try_get_storage_metadata(SEALED_CATALOG_KEY)
+                .expect("projection metadata"),
+            Some(reddb_types::Value::Text(_))
+        ));
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("temporary replication directory");
+    let primary_path = dir.path().join("primary.rdb");
+    let replica_path = dir.path().join("replica.rdb");
+    let writer = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "e2e_metrics_prometheus_query_range::prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica",
+        ])
+        .env(WRITER_PATH, &primary_path)
+        .status()
+        .expect("run native-history writer");
+    assert!(writer.success(), "native-history writer failed: {writer}");
+
+    let primary = RedDBRuntime::with_options(primary_options(&primary_path))
+        .expect("reopen native metrics primary");
+    assert_packed(&primary);
+    assert_eq!(lab_query(&primary), lab_expected("20"));
+    let manifest = primary
+        .create_primary_replica_basebackup(64 * 1024)
+        .expect("write primary backup")
+        .expect("backup manifest");
+    let plan = primary
+        .primary_replica_file_plan()
+        .expect("primary file plan");
+    let checkpoint_lsn = primary
+        .materialize_primary_replica_basebackup_snapshot(
+            &manifest,
+            plan.basebackup_dir(),
+            &replica_path,
+        )
+        .expect("restore logical backup");
+    let replica = RedDBRuntime::with_options(RedDBOptions::persistent(&replica_path))
+        .expect("open replica snapshot");
+    assert_eq!(lab_query(&replica), lab_expected("20"));
+
+    write_late_sample(&primary);
+    let spool = LogicalWalSpool::open(&primary_path).expect("primary logical WAL");
+    let records = spool.read_since(checkpoint_lsn, 8).expect("read late WAL");
+    assert_eq!(records.len(), 1);
+    let change = ChangeRecord::decode(&records[0].1).expect("decode late sample");
+    LogicalChangeApplier::new(checkpoint_lsn)
+        .apply(&replica.db(), &change, ApplyMode::Replica)
+        .expect("replay late sample");
+    assert_eq!(lab_query(&primary), lab_expected("21.5"));
+    assert_eq!(lab_query(&replica), lab_expected("21.5"));
+}
+
+#[test]
 fn prometheus_retention_retires_affected_sealed_batches() {
     const WRITER_PATH: &str = "REDDB_SEALED_RETENTION_TEST_WRITER_PATH";
     const CLOCK: &str = "REDDB_SEALED_RETENTION_TEST_CLOCK";

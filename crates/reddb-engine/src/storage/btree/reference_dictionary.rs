@@ -2,7 +2,9 @@
 //! Splits, merges and compaction unpack records before interning them in the
 //! destination leaf. Logical WAL, replication and cursors see portable RER2.
 use super::*;
-use reddb_file::btree_value_layout::{btree_reference_parts, BTREE_REFERENCE_VOCABULARY};
+use reddb_file::btree_value_layout::{
+    btree_reference_parts, leaf_vocabulary, BTREE_REFERENCE_VOCABULARY,
+};
 use std::{borrow::Cow, collections::HashMap};
 
 fn corrupt() -> BTreeError {
@@ -15,13 +17,15 @@ fn entry(page: &Page, at: usize) -> BTreeResult<(usize, &[u8])> {
         return Err(corrupt());
     }
     let bytes = page.as_bytes().get(at..).ok_or_else(corrupt)?;
-    let header = bytes.get(..3).ok_or_else(corrupt)?;
-    let next = usize::from(u16::from_le_bytes([header[0], header[1]]));
-    let len = usize::from(header[2]);
-    if !(1..128).contains(&len) || (next != 0 && next < at + 3 + len) {
+    let [low, high, vocabulary @ ..] = bytes else {
+        return Err(corrupt());
+    };
+    let next = usize::from(u16::from_le_bytes([*low, *high]));
+    let names = leaf_vocabulary(vocabulary).ok_or_else(corrupt)?;
+    if next != 0 && next < at + 2 + names.len() {
         return Err(corrupt());
     }
-    Ok((next, bytes.get(2..3 + len).ok_or_else(corrupt)?))
+    Ok((next, names))
 }
 
 // On a leaf the low half of right_child is the dictionary head. The high

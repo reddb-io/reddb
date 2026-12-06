@@ -1,8 +1,11 @@
 //! Canonical native metadata bytes and entity-record adapter, shared with WASM.
 #[path = "metadata_codec/budget.rs"]
 mod budget;
+#[path = "metadata_codec/sealed_series.rs"]
+mod sealed_series;
 use super::entity::{EntityId, UnifiedEntity};
 use super::metadata::{Metadata, MetadataValue};
+pub use sealed_series::pack_timeseries_records;
 
 fn read_entity(data: &[u8], version: u32) -> Result<UnifiedEntity, String> {
     super::entity_codec::read_entity_binary(data, &mut 0, version).map_err(invalid)
@@ -66,6 +69,15 @@ pub fn deserialize_entity_record(
     let Some(frame) = reddb_file::decode_native_entity_record_frame(data).map_err(invalid)? else {
         return read_entity(data, version).map(|entity| (entity, None));
     };
+    if sealed_series::is_sealed(&frame) {
+        let block = sealed_series::decompress(
+            frame,
+            &mut reddb_file::native_value::DecodeBudget::new(usize::MAX),
+        )
+        .map_err(invalid)?;
+        let selected = sealed_series::select_record(&block, frame.entity[0]).map_err(invalid)?;
+        return deserialize_entity_frame(selected, version);
+    }
     deserialize_entity_frame(frame, version)
 }
 
@@ -377,6 +389,13 @@ pub fn deserialize_entity_record_with_budget(
 ) -> Result<(UnifiedEntity, Option<Metadata>), super::error::StoreError> {
     use super::error::StoreError;
     let frame = reddb_file::decode_native_entity_record_frame(data).map_err(decode_error)?;
+    let unpacked;
+    let frame = if let Some(frame) = frame.filter(sealed_series::is_sealed) {
+        unpacked = sealed_series::decompress(frame, budget)?;
+        Some(sealed_series::select_record(&unpacked, frame.entity[0])?)
+    } else {
+        frame
+    };
     let (entity_bytes, metadata_bytes, names) = frame.map_or((data, &[][..], &[][..]), |f| {
         (f.entity, f.metadata, f.reference_names)
     });
