@@ -125,11 +125,11 @@ const lab = 'types/flight-fares/'
 const worker = lab + 'fare-api-worker.js'
 const template = await readFile(resolve(output, worker), 'utf8')
 const revision = createHash('sha256').update(template)
-const assets = [lab + 'index.html', lab + 'fare-db-worker.js', 'docs.css', 'workspace.js', 'search.js']
+const assets = [lab + 'index.html', lab + 'fare-db-worker.js', 'docs.css', 'workspace.js', 'search.js',
+  'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
 for (const [source, prefix] of [
   [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
   [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],
-  [resolve(output, 'pagefind'), 'pagefind/'],
 ]) {
   for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
     if (entry.isFile()) assets.push(prefix + relative(source, resolve(entry.parentPath, entry.name)).split(sep).join('/'))

@@ -4,9 +4,26 @@ const prefix = 'reddb-fare-lab:' + self.registration.scope + ':'
 const cacheName = prefix + '__FARE_REVISION__'
 const shell = new URL('index.html', self.registration.scope).href
 const assets = new Set(__FARE_ASSETS__.map(path => new URL(path, self.registration.scope).href))
-self.addEventListener('install', event => event.waitUntil(caches.open(cacheName).then(cache =>
-  cache.addAll([...assets].map(url => new Request(url, { cache: 'reload' })))
-)))
+self.addEventListener('install', event => event.waitUntil((async () => {
+  const cache = await caches.open(cacheName)
+  const requests = [...assets].map(url => new Request(url, { cache: 'reload' }))
+  try {
+    // Chromium can reject cache.addAll for the sample while OPFS is seeding it.
+    const sample = requests.find(request => new URL(request.url).pathname.endsWith('.gz'))
+    if (sample) {
+      const response = await fetch(sample)
+      if (!response.ok) throw new Error('Could not cache the fare sample: ' + response.status)
+      await cache.put(sample, new Response(await response.arrayBuffer(), {
+        headers: { 'Content-Type': 'application/gzip' },
+      }))
+    }
+    const remaining = requests.filter(request => request !== sample)
+    for (let i = 0; i < remaining.length; i += 8) await cache.addAll(remaining.slice(i, i + 8))
+  } catch (error) {
+    await caches.delete(cacheName)
+    throw error
+  }
+})()))
 self.addEventListener('activate', event => event.waitUntil((async () => {
   for (const key of await caches.keys()) if (key.startsWith(prefix) && key !== cacheName) await caches.delete(key)
   await self.clients.claim()
