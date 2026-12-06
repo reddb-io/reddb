@@ -635,6 +635,86 @@ mod receipt_tests {
     use super::*;
 
     #[test]
+    fn published_keys_survive_reopen_and_private_updates_keep_the_legacy_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("keys.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .unwrap()
+        };
+        {
+            let rt = open();
+            for table in ["items", "private_items"] {
+                rt.execute_query(&format!(
+                    "CREATE TABLE {table} (tenant_id TEXT, id INT, PRIMARY KEY (tenant_id,id))"
+                ))
+                .unwrap();
+            }
+            rt.db()
+                .change_pg_publication("p", Some(&["items".into()]))
+                .unwrap();
+            for table in ["items", "private_items"] {
+                rt.execute_query(&format!(
+                    "INSERT INTO {table} (tenant_id,id) VALUES ('a',1),('b',1)"
+                ))
+                .unwrap();
+            }
+            for sql in [
+                "BEGIN",
+                "SAVEPOINT s",
+                "UPDATE items SET id=9 WHERE tenant_id='a'",
+                "ROLLBACK TO s",
+                "UPDATE items SET id=2 WHERE tenant_id='a'",
+                "UPDATE items SET tenant_id='c' WHERE id=2",
+                "DELETE FROM items WHERE tenant_id='c'",
+                "UPDATE private_items SET id=2 WHERE tenant_id='a'",
+                "DELETE FROM private_items WHERE id=2",
+                "COMMIT",
+            ] {
+                rt.execute_query(sql).unwrap();
+            }
+        }
+        let rt = open();
+        let db = rt.db();
+        assert_eq!(
+            db.collection_contract_arc("items").unwrap().pg_publications,
+            ["p"]
+        );
+        let primary = db.replication.as_ref().unwrap();
+        let spool = primary.logical_wal_spool.as_ref().unwrap();
+        let mut keys = Vec::new();
+        let mut private_changes = 0;
+        for (_, bytes) in spool.read_since(0, 100).unwrap() {
+            let record = ChangeRecord::decode(&bytes).unwrap();
+            if record.operation != ChangeOperation::Transaction {
+                continue;
+            }
+            for nested in record.refresh_records.unwrap() {
+                let member = ChangeRecord::decode(&nested).unwrap();
+                if member.collection == "items" {
+                    assert_eq!(member.publication.unwrap().names, ["p"]);
+                    keys.push(member.old_key.unwrap());
+                } else if member.collection == "private_items" {
+                    private_changes += 1;
+                    assert!(member.old_key.is_none());
+                    assert!(member.publication.is_none());
+                }
+            }
+        }
+        let key = |tenant: &str, id: &str| {
+            vec![
+                ("tenant_id".to_string(), tenant.to_string()),
+                ("id".to_string(), id.to_string()),
+            ]
+        };
+        assert_eq!(keys, vec![key("a", "1"), key("a", "2"), key("c", "2")]);
+        assert_eq!(private_changes, 2);
+    }
+
+    #[test]
     fn retained_outbox_keeps_the_original_wire_encoding() {
         let payload = r#"{ "lsn": 1, "operation":"delete", "collection":"keys", "rid":12, "kind":"kv", "timestamp":7, "term":1 }"#;
         let record = DurableLogicalRecord::decode(payload.to_string()).expect("valid outbox");
