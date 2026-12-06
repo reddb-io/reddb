@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.49.3
+
+### Patch Changes
+
+- [#3198](https://github.com/reddb-io/reddb/pull/3198) [`e494453`](https://github.com/reddb-io/reddb/commit/e494453f2d14d141be173b17e3da31cbe2b620bb) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Improve PostgreSQL wire compatibility for clients that use prepared statements, transaction savepoints, catalog introspection, CSV COPY, and logical subscriptions. Add protocol fixtures and a live comparison matrix against PostgreSQL 17, 18, and 19.
+
+- [#3200](https://github.com/reddb-io/reddb/pull/3200) [`516d44a`](https://github.com/reddb-io/reddb/commit/516d44aece5cec7b32f9ab472168a7562c485f1a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve Prometheus staleness markers through restart so raw Grafana queries show missing readings as gaps, and honor the requested time on instant selectors.
+
 ## 1.49.2
 
 ### Patch Changes
