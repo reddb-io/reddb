@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-mcu"
-version = "1.48.10"
+version = "1.49.0"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
