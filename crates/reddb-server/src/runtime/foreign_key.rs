@@ -102,6 +102,10 @@ impl RedDBRuntime {
             }
             if self.vcs_is_versioned(parent_name)?
                 || db.collection_default_ttl_ms(parent_name).is_some()
+                || catalog
+                    .get(parent_name)
+                    .is_some_and(|p| p.retention_duration_ms.is_some())
+                || (parent_name == contract.name && contract.default_ttl_ms.is_some())
             {
                 return Err(RedDBError::Query(
                     "foreign key requires an unversioned referenced table without expiration"
@@ -285,7 +289,20 @@ impl RedDBRuntime {
         let store = self.db().store();
         let _publish = store.vault_publication_lock.lock();
         let nested = self.current_xid().is_some();
-        let savepoint = "reddb_internal_fk_delete";
+        let mut savepoint = "reddb_internal_fk_delete".to_owned();
+        if let Some(context) = self
+            .inner
+            .transaction_state
+            .context(super::execution_context::current_connection_id())
+        {
+            while context
+                .savepoints
+                .iter()
+                .any(|(name, _)| name == &savepoint)
+            {
+                savepoint.push('_');
+            }
+        }
         if nested {
             self.execute_query(&format!("SAVEPOINT {savepoint}"))?;
         } else {
@@ -299,10 +316,7 @@ impl RedDBRuntime {
             (false, true) => self.execute_query("COMMIT")?,
             (false, false) => self.execute_query("ROLLBACK")?,
             (true, true) => self.execute_query(&format!("RELEASE SAVEPOINT {savepoint}"))?,
-            (true, false) => {
-                self.execute_query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?;
-                self.execute_query(&format!("RELEASE SAVEPOINT {savepoint}"))?
-            }
+            (true, false) => self.execute_query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?,
         };
         result
     }
@@ -416,8 +430,7 @@ impl RedDBRuntime {
             let mut ids: Vec<_> = ids.into_iter().collect();
             ids.sort_unstable();
             let events = !suppress_events && self.collection_has_delete_subscriptions(&child);
-            let affected =
-                self.delete_target_rows(&child, &ids, ids.len(), None, events)?;
+            let affected = self.delete_target_rows(&child, &ids, ids.len(), None, events)?;
             if affected != ids.len() as u64 {
                 return Err(RedDBError::Query(
                     "concurrent row change during cascading delete".into(),

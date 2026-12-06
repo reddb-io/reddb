@@ -1712,9 +1712,15 @@ impl UnifiedStore {
                 .map_err(StoreError::Io)?,
         ));
 
+        let resident = reddb_engine::storage::resident_store::ResidentStore::new();
+        resident.foreign_keys_required.store(
+            header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS
+                != 0,
+            Ordering::Release,
+        );
         let store = Self {
             config,
-            resident: reddb_engine::storage::resident_store::ResidentStore::new(),
+            resident,
             format_version: AtomicU32::new(STORE_VERSION_V11),
             pager: Some(Arc::new(pager)),
             db_path: Some(path.to_path_buf()),

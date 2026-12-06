@@ -62,6 +62,7 @@ jobs:
         run: |
           cargo check --locked
           cargo test --locked --test grouped_general_multimodel e2e_reserved_system_fields
+          cargo test --locked --test grouped_sql_core e2e_table_foreign_keys
 
       - name: Run real-client PG-Wire conformance
         env:

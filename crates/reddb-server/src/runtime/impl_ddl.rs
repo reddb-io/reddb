@@ -42,6 +42,11 @@ impl RedDBRuntime {
                     "schema expressions currently require TABLE collections".to_string(),
                 ));
             }
+            if !query.foreign_keys.is_empty() {
+                return Err(RedDBError::Query(
+                    "foreign keys require a declared SQL table".into(),
+                ));
+            }
             return self.execute_create_keyed_collection(raw_query, query);
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
@@ -985,6 +990,9 @@ impl RedDBRuntime {
                         return Err(RedDBError::Query(format!(
                             "column '{col}' is used by a foreign key"
                         )))
+                    }
+                    AlterOperation::SetRetention { .. } => {
+                        self.refuse_referenced_table_ddl(&query.name)?;
                     }
                     AlterOperation::SetVersioned(true) => {
                         return Err(RedDBError::Query(
