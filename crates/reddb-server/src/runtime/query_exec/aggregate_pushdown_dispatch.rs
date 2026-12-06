@@ -39,16 +39,6 @@ use std::sync::Arc;
 
 use super::TableQuery;
 
-/// One aggregate slot we lowered out of the SQL AST plus the
-/// resolver that reads its input from a `UnifiedEntity`. The
-/// resolver is built once at plan time so the per-row scan does no
-/// string compares.
-struct LoweredAggregate {
-    expr: AggregateExpr,
-    /// `None` for `COUNT(*)` — there is no input column.
-    input_kind: Option<EntityFieldKind>,
-}
-
 /// Try to execute `query` via the push-down planner. Returns
 /// `Ok(None)` when the AST shape is outside the supported envelope
 /// — the caller (`execute_aggregate_query`) then runs the legacy
@@ -94,32 +84,29 @@ pub(super) fn try_execute_pushdown_aggregate(
         return Ok(None);
     }
 
-    let mut lowered: Vec<LoweredAggregate> = Vec::with_capacity(plan_pieces.aggregates.len());
-    for piece in plan_pieces.aggregates {
-        let input_kind = match piece.input_column.as_deref() {
-            None => None,
-            Some(col) => {
-                let field = FieldRef::TableColumn {
-                    table: String::new(),
-                    column: col.to_string(),
-                };
-                let kind = classify_field(&field, table_name, table_alias);
-                if !is_fast_kind(&kind) {
-                    return Ok(None);
-                }
-                Some(kind)
+    let mut aggregates = Vec::with_capacity(plan_pieces.aggregates.len());
+    let mut input_kinds = Vec::new();
+    for mut piece in plan_pieces.aggregates {
+        if let Some(column) = piece.input_column {
+            let field = FieldRef::TableColumn {
+                table: String::new(),
+                column,
+            };
+            let kind = classify_field(&field, table_name, table_alias);
+            if !is_fast_kind(&kind) {
+                return Ok(None);
             }
-        };
-        lowered.push(LoweredAggregate {
-            expr: piece.expr,
-            input_kind,
-        });
+            // COUNT(*) consumes no input slot. Other aggregates index only resolved columns.
+            piece.expr.input_index = input_kinds.len();
+            input_kinds.push(kind);
+        }
+        aggregates.push(piece.expr);
     }
 
     // ── Build the AST the planner consumes ──────────────────────
     let ast = AggregateQueryAst {
         group_by_output_name: group_column.to_owned(),
-        aggregates: lowered.iter().map(|l| l.expr.clone()).collect(),
+        aggregates,
     };
 
     // Fold each input while scanning: O(groups * aggregate slots) retained
@@ -141,7 +128,7 @@ pub(super) fn try_execute_pushdown_aggregate(
 
     let groups_max = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let mut planner = AggregateQueryPlanner::new(&ast, groups_max).map_err(planner_error)?;
-    let mut agg_inputs = Vec::with_capacity(lowered.len());
+    let mut agg_inputs = Vec::with_capacity(input_kinds.len());
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
@@ -160,13 +147,10 @@ pub(super) fn try_execute_pushdown_aggregate(
                 None => Value::Null,
             };
             agg_inputs.clear();
-            for slot in &lowered {
-                let value = match &slot.input_kind {
+            for kind in &input_kinds {
+                let value = match resolve_kind(kind, entity) {
+                    Some(v) => v.into_owned(),
                     None => Value::Null,
-                    Some(kind) => match resolve_kind(kind, entity) {
-                        Some(v) => v.into_owned(),
-                        None => Value::Null,
-                    },
                 };
                 agg_inputs.push(value);
             }
@@ -286,14 +270,6 @@ fn lower_projections(projections: &[Projection], group_column: &str) -> Option<L
         return None;
     }
 
-    // Re-index the aggregate input slots so they match the
-    // ScanRow.agg_inputs order (one slot per aggregate, in AST
-    // order). The legacy path used a separate slot indirection;
-    // for our narrow scope a positional layout is fine.
-    for (idx, piece) in aggregates.iter_mut().enumerate() {
-        piece.expr.input_index = idx;
-    }
-
     Some(LoweredPlan { aggregates })
 }
 
@@ -332,7 +308,7 @@ fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPi
     Some(LoweredPiece {
         expr: AggregateExpr {
             op,
-            // Re-indexed by the caller after collection.
+            // The caller assigns a slot when this aggregate reads a column.
             input_index: 0,
             output_name,
         },

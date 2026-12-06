@@ -54,18 +54,18 @@ unsafe impl GlobalAlloc for Heap {
     }
 }
 
-const ROWS: usize = 524_288;
+const DEFAULT_ROWS: usize = 524_288;
 const SQL: &str = "SELECT user_id, COUNT(*) FROM events GROUP BY user_id";
 
-fn load(groups: usize) -> RedDBRuntime {
+fn load(groups: usize, rows: usize) -> RedDBRuntime {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("cache");
     rt.execute_query("CREATE TABLE events (user_id INTEGER)")
         .expect("table");
-    let mut keys: Vec<_> = (0..ROWS).map(|i| i % groups).collect();
+    let mut keys: Vec<_> = (0..rows).map(|i| i % groups).collect();
     let mut seed = 0x5265_6444_4201_u64;
-    for i in (1..ROWS).rev() {
+    for i in (1..rows).rev() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
@@ -97,8 +97,12 @@ fn main() {
         .expect("group count")
         .parse()
         .unwrap();
-    assert!(groups > 0 && ROWS % groups == 0);
-    let rt = load(groups);
+    let rows = std::env::args()
+        .nth(2)
+        .map(|n| n.parse().expect("row count"))
+        .unwrap_or(DEFAULT_ROWS);
+    assert!(groups > 0 && rows >= groups && rows % groups == 0);
+    let rt = load(groups, rows);
     let hits = rt.result_cache_metrics().0;
     println!("ready");
     std::io::stdout().flush().unwrap();
@@ -127,7 +131,7 @@ fn main() {
             seen[index] = true;
             assert_eq!(
                 row.get("COUNT(*)"),
-                Some(&Value::Integer((ROWS / groups) as i64))
+                Some(&Value::Integer((rows / groups) as i64))
             );
         }
         assert_eq!(rt.result_cache_metrics().0, hits);
