@@ -1,7 +1,8 @@
 export type Rows = { columns: string[]; rows: unknown[][] }
 export type NativeType = 'MONEY' | 'GEOPOINT'
 export type Result = Rows & { path?: string[]; summary?: string; pathEdges?: number[]; series?: { id: string; label: string; data: { x: number; y: number }[] }[]
-  points?: { id: string; label: string; latitude: number; longitude: number }[]; nativeType?: NativeType }
+  points?: { id: string; label: string; latitude: number; longitude: number }[]; nativeType?: NativeType
+  collectionView?: 'graph' | 'documents' | 'kv' }
 export function analyzeGraph(mode: string, { columns, rows }: Rows, start: string, end: string): Result {
   const from = columns.indexOf('origin'), to = columns.indexOf('destination')
   if (from < 0 || to < 0) throw new Error('The query must return origin and destination columns.')

@@ -10,15 +10,20 @@
   import TableExplorer from '../vendor/docs-ds/kits/data/dist/src/TableExplorer.svelte'
   import type { Result, Rows, NativeType } from './docs-graph'
   import DocsNativeValues from './DocsNativeValues.svelte'
+  import DocsCollectionValues from './DocsCollectionValues.svelte'
+  import { collectionViews, type ExplorerCollection } from './docs-collections'
   import { isFlightMode } from './docs-flights'
-  let { open = $bindable(false), result, edges, title, error, busy, tables, setup, progress, confirmSetup, closed, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, inspectNative, edit, viewQuery, rerun }: {
-    open: boolean; result?: Result; edges?: Rows; title: string; error: string; busy: boolean; tables: string[]
+  let { open = $bindable(false), result, edges, title, error, busy, collections, setup, progress, confirmSetup, closed, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, inspectNative, edit, viewQuery, rerun }: {
+    open: boolean; result?: Result; edges?: Rows; title: string; error: string; busy: boolean; collections?: ExplorerCollection[]
     setup?: { note: string }; progress?: { label: string; fraction?: number }; confirmSetup: () => void; closed: () => void
     inspectNative: (type: NativeType, key: string | number) => void
     mode: string; source: string; target: string; airports: ReadonlyMap<string, string>
     cityCountries: ReadonlyMap<string, string>
-    browse: () => void; inspect: (table: string) => void; edit: () => void; viewQuery: () => void; rerun: () => void
+    browse: () => void; inspect: (collection: string) => void; edit: () => void; viewQuery: () => void; rerun: () => void
   } = $props()
+  const groups = $derived(Object.entries(collectionViews).map(([view, label]) => ({
+    label, items: collections?.filter(item => item.view === view) ?? [],
+  })).filter(group => group.items.length))
   const flight = $derived(isFlightMode(mode))
   let cityFilter = $state('')
   const fold = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
@@ -53,10 +58,14 @@
   const singleCell = $derived(result?.columns.length === 1 && result.rows.length === 1 ? result.rows[0][0] : undefined)
   const json = $derived(singleCell !== null && typeof singleCell === 'object' ? JSON.stringify(singleCell, null, 2) : undefined)
   const view = $derived.by(() => {
-    if (json && preferredView !== 'table') return 'document'
-    if (edges && (preferredView === 'graph' || (preferredView === 'auto' && result?.path))) return 'graph'
+    if (preferredView === 'table') return 'table'
+    if (result?.collectionView === 'documents' || result?.collectionView === 'kv') return result.collectionView
+    if (json) return 'document'
+    if (edges && (preferredView === 'graph' || result?.path || result?.collectionView === 'graph')) return 'graph'
     return 'table'
   })
+  const headings = { document: 'JSON document', documents: 'Document browser', kv: 'Key–value entries', graph: 'Graph canvas', table: 'Result table' }
+  const labels = { document: 'Document', documents: 'Document', kv: 'Key–value', graph: 'Graph', table: 'Table' }
   $effect(() => { if (!open) { wide = false; preferredView = 'auto'; cityFilter = '' } })
   $effect(() => { pathOnly = Boolean(result?.path) })
   const columns = $derived(result?.columns.map((header, index) => ({ key: String(index), header })) ?? [])
@@ -70,6 +79,7 @@
       const visible = pathOnly && result?.pathEdges ? result.pathEdges : edges.rows.slice(0, 1000).map((_, i) => i)
       for (const i of visible) {
         const row = edges.rows[i]
+        if (row[from] == null || row[to] == null) continue
         const source = String(row[from]), target = String(row[to])
         const step = path.indexOf(source)
         const onPath = result?.pathEdges ? result.pathEdges.includes(i) : step >= 0 && path[step + 1] === target
@@ -112,15 +122,21 @@
     {:else}
     <section class="explorer-controls" aria-label="Data source">
     <div class="tools-row">
-      <Button variant="secondary" disabled={busy} onclick={browse}>Browse tables</Button>
-      {#if tables.length}
-        <label>Table <select aria-label="Table" disabled={busy} onchange={e => { if (e.currentTarget.value) inspect(e.currentTarget.value); e.currentTarget.value = '' }}>
-          <option value="">Choose a table</option>{#each tables as table}<option value={table}>{table}</option>{/each}
+      <Button variant="secondary" disabled={busy} onclick={browse}>{collections ? 'Refresh collections' : 'Browse collections'}</Button>
+      {#if groups.length}
+        <label>Collection <select aria-label="Collection" disabled={busy} value={collections?.some(item => item.name === title) ? title : ''} onchange={e => { preferredView = 'auto'; inspect(e.currentTarget.value) }}>
+          <option value="" disabled>Choose a collection</option>
+          {#each groups as group}
+            <optgroup label={group.label + ' view'}>
+              {#each group.items as item}<option value={item.name}>{item.name}</option>{/each}
+            </optgroup>
+          {/each}
         </select></label>
       {/if}
       {#if result}<Button variant="secondary" disabled={busy} onclick={viewQuery}>View query in console</Button>{/if}
       <Button variant="ghost" disabled={busy} onclick={edit}>Edit SQL</Button>
     </div>
+    {#if collections}<p>The browser stores these collections in SQL tables. Choose one by view.</p>{/if}
     {#if flight && cityCount}
       <label class="city-search">Find a city or airport
         <Input size="sm" type="search" bind:value={cityFilter} placeholder="City, country or airport code" />
@@ -157,19 +173,23 @@
           {:else}<p class="tool-message">This record is no longer in the local database.</p>{/if}
         </section>
       {:else if !flight || result.rows.length}
-      <section class="visualization" aria-label={view === 'document' ? 'Document visualization' : view === 'graph' ? 'Graph visualization' : 'Table visualization'}>
-      <div class="tools-row view-toolbar"><h3>{view === 'document' ? 'JSON document' : view === 'graph' ? 'Graph canvas' : 'Result table'}</h3>
-      {#if edges || json}
+      <section class="visualization" aria-label={labels[view] + ' visualization'}>
+      <div class="tools-row view-toolbar"><h3>{headings[view]}</h3>
+      {#if edges || json || result.collectionView}
         <Button variant="secondary" aria-pressed={view === 'table'} onclick={() => preferredView = 'table'}>Table view</Button>
       {/if}
-      {#if json}
+      {#if result.collectionView === 'documents' || result.collectionView === 'kv'}
+        <Button variant="secondary" aria-pressed={view === result.collectionView} onclick={() => preferredView = 'auto'}>{labels[result.collectionView]} view</Button>
+      {:else if json}
         <Button variant="secondary" aria-pressed={view === 'document'} onclick={() => preferredView = 'document'}>Document view</Button>
       {/if}
       {#if edges}
         <Button variant="secondary" aria-pressed={view === 'graph'} onclick={() => preferredView = 'graph'}>Graph view</Button>
         {#if result.path && view === 'graph'}<label><input type="checkbox" bind:checked={pathOnly} style="width:auto"> Route only</label>{/if}
       {/if}</div>
-      {#if view === 'document'}
+      {#if view === 'documents' || view === 'kv'}
+        {#key result}<DocsCollectionValues {result} {view}/>{/key}
+      {:else if view === 'document'}
         <pre class="json-document"><code>{json}</code></pre>
       {:else if view === 'graph' && edges}
         {#if edges.rows.length > 1000 && !pathOnly}<p>Showing the first 1,000 edges.</p>{/if}
@@ -184,7 +204,7 @@
       </section>
       {/if}
     {:else if !error && !busy}
-      <p class="tool-message">Choose a table or run an example to explore its data.</p>
+      <p class="tool-message">{collections?.length === 0 ? 'This database has no collections.' : 'Choose a collection or run an example to explore its data.'}</p>
     {/if}
     {/if}
   {/if}

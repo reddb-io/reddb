@@ -12,6 +12,8 @@
 @source '../../../vendor/ds/kits/data/src/PanZoomViewport.svelte';
 @source '../../../vendor/ds/kits/data/src/pan-zoom.variants.ts';
 @source '../../../vendor/ds/kits/data/src/GeoMap.svelte';
+@source '../../../vendor/ds/kits/data/src/TreeView.svelte';
+@source '../../../vendor/ds/kits/base/src/description-list.appearance.ts';
 
 :host { font: 1rem/1.45 var(--reddb-font-family-sans); --tw-border-style: solid; }
 [data-density="tiny"] {
@@ -72,6 +74,8 @@ dialog.explorer::backdrop { background: rgb(16 18 24 / 14%); }
 .visualization { margin: var(--inset, .5rem) 0; border: 1px solid var(--edge, var(--reddb-color-neutral-300)); min-width: 0; }
 dialog .visualization { margin-inline: var(--inset); }
 .native-quotes { gap: .3rem; padding: .4rem; }
+.collection-pairs { padding: var(--inset); }
+.collection-pairs [data-description-item] { display: grid; grid-template-columns: minmax(4rem, 1fr) 3fr; gap: var(--inset); overflow-wrap: anywhere; }
 .view-toolbar { padding: var(--gap) var(--inset); background: var(--surface); }
 .view-toolbar h3 { margin-right: auto; }
 .view-toolbar button[aria-pressed="true"] { color: white; background: var(--reddb-color-neutral-800); }

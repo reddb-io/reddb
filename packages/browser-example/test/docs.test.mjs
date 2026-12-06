@@ -435,13 +435,62 @@ test('clicking a quote or airport in the article reads its current native value 
   } finally { await page.close() }
 })
 
+test('collection picker opens graph, document, key–value, table, map and time series views from local data', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url)
+    await page.getByRole('button', { name: 'Explore data' }).click()
+    await page.getByRole('button', { name: 'Create local database' }).click()
+    const picker = page.getByLabel('Collection', { exact: true })
+    await picker.waitFor()
+    const group = name => picker.locator('option').evaluateAll((options, name) =>
+      options.find(option => option.value === name)?.parentElement.label, name)
+    for (const [name, view] of [
+      ['flight_routes', 'Graph'], ['flight_airport_guides', 'Documents'], ['flight_countries', 'Key–value'],
+      ['stations', 'Table'], ['flight_airport_points', 'Map'], ['flight_prices', 'Time series'],
+    ]) assert.equal(await group(name), view + ' view', name)
+
+    await picker.selectOption('flight_routes')
+    await page.locator('[data-graph-explorer]').waitFor()
+    await page.getByRole('button', { name: 'Table view' }).click()
+    assert.ok((await cells(page)).length > 0)
+    await picker.selectOption('flight_airport_guides')
+    await page.getByLabel('Document', { exact: true }).selectOption({ label: 'GIG' })
+    const fields = page.getByRole('tree', { name: 'Document fields' })
+    await fields.getByRole('treeitem', { name: 'arrival', exact: true }).press('ArrowRight')
+    await fields.getByText('meeting_point: "Mosaic wall"', { exact: true }).waitFor()
+    await picker.selectOption('flight_countries')
+    const brazil = page.locator('[data-description-item]').filter({ has: page.getByText('BR', { exact: true }) })
+    assert.equal(await brazil.locator('dd').innerText(), 'Brazil')
+
+    await picker.selectOption('flight_airport_points')
+    await page.getByRole('region', { name: 'Airport map' }).locator('[data-mark-id]').first().waitFor()
+    await picker.selectOption('flight_prices')
+    await page.getByRole('region', { name: 'Fare history chart' }).getByRole('slider').waitFor()
+
+    await page.evaluate(async root => {
+      const e = await import(new URL('browser/docs-engine.js', root))
+      await e.query('CREATE TABLE my_pairs ("key" TEXT PRIMARY KEY, "value" TEXT)')
+      await e.query('CREATE TABLE my_notes (id INTEGER PRIMARY KEY, note TEXT)')
+    }, url)
+    await page.getByRole('button', { name: 'Refresh collections' }).click()
+    await picker.locator('option[value=my_pairs]').waitFor({ state: 'attached' })
+    assert.equal(await group('my_notes'), 'Table view')
+    await picker.selectOption('my_pairs')
+    await page.getByRole('region', { name: 'Key–value visualization' }).getByText('This collection is empty.').waitFor()
+    await picker.selectOption('stations')
+    await page.locator('[data-table-explorer]').waitFor()
+    assert.ok((await cells(page)).includes('Harbor'))
+  } finally { await page.close() }
+})
+
 test('confirmed setup installs the complete flight database before a city or graph is selected', async () => {
   const page = await browser.newPage()
   try {
     await page.goto(url + 'getting-started/')
     await page.getByRole('button', { name: 'Explore data' }).click()
     await page.getByRole('button', { name: 'Create local database' }).click()
-    await page.getByLabel('Table', { exact: true }).waitFor()
+    await page.getByLabel('Collection', { exact: true }).waitFor()
     const counts = root => page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
       const counts = []
@@ -486,8 +535,8 @@ test('a missing remembered file requires confirmation, retries a failed download
     await create.click()
     try { await page.getByRole('progressbar', { name: 'Downloading the airport sample…' }).waitFor() }
     finally { release() }
-    const table = page.getByLabel('Table', { exact: true })
-    await table.waitFor()
+    const collection = page.getByLabel('Collection', { exact: true })
+    await collection.waitFor()
     const installed = await files()
     assert.equal(installed.length, 1)
     await page.reload()
@@ -501,7 +550,7 @@ test('a missing remembered file requires confirmation, retries a failed download
     await open()
     await page.getByRole('progressbar', { name: 'Waiting for the previous connection to close…' }).waitFor()
     await page.evaluate(() => window.releasePreviousPage())
-    await table.waitFor()
+    await collection.waitFor()
     assert.deepEqual(await files(), installed)
     assert.equal(downloads.length, 2)
   } finally { await page.close() }
@@ -800,7 +849,7 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.goto(url)
   await page.getByRole('button', { name: 'Explore data' }).click()
   await page.getByRole('button', { name: 'Create local database' }).click()
-  await page.getByLabel('Table', { exact: true }).selectOption('stations')
+  await page.getByLabel('Collection', { exact: true }).selectOption('stations')
   await finished(page)
   assert.ok((await cells(page)).includes('Harbor'))
   await closeExplorer(page)
@@ -823,7 +872,7 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   assert.notEqual(restored, original)
   await page.reload()
   await page.getByRole('button', { name: 'Explore data' }).click()
-  await page.getByLabel('Table', { exact: true }).selectOption('stations')
+  await page.getByLabel('Collection', { exact: true }).selectOption('stations')
   await finished(page)
   assert.ok((await cells(page)).includes('Harbor'))
   await closeExplorer(page)

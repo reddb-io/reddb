@@ -3,6 +3,7 @@ import RedDBWorker from '@reddb-io/browser/worker?worker'
 
 import { populateFlights, seedStations } from './flight-directory'
 import { euroCents } from './flight-money'
+import { explorerCollections } from './docs-collections'
 
 const selectionKey = 'reddb-docs-selected-database'
 const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
@@ -104,7 +105,7 @@ async function openExample(report?: Progress, create = false) {
       db = await openFile(name)
     }
     try {
-      report?.('Preparing local tables…')
+      report?.('Preparing local collections…')
       await prepareFile(db, name)
       remember(name)
       return db
@@ -124,8 +125,8 @@ export async function connect(report?: Progress, create = false) {
 
 export async function openSample(report?: Progress) {
   const db = await connect(report)
-  report?.('Reading table names…')
-  return { name: selected, tables: [...new Set((await db.catalog()).rows.map(row => String(row[0])))] }
+  report?.('Reading the collection catalog…')
+  return explorerCollections((await db.catalog()).rows)
 }
 
 const countryQuery = 'SELECT code, name FROM flight_countries'

@@ -11,6 +11,7 @@
   import { analyzeGraph, type Rows, type Result, type NativeType } from './docs-graph'
   import { fetchFare, priceHistory, serveFareRequests } from './docs-fares'
   import * as engine from './docs-engine'
+  import type { ExplorerCollection } from './docs-collections'
   import { isFlightMode, planFlight } from './docs-flights'
 
   import type { TimeInterval } from '../vendor/docs-ds/kits/data/dist/src/intervals'
@@ -42,7 +43,7 @@
   let consoleOpen = $state(false), drawerOpen = $state(false), busy = $state(false)
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let title = $state('Query result'), error = $state(''), status = $state('')
-  let result = $state.raw<Result>(), edges = $state.raw<Rows>(), tables = $state<string[]>([])
+  let result = $state.raw<Result>(), edges = $state.raw<Rows>(), collections = $state.raw<ExplorerCollection[]>()
   let setup = $state<{ note: string; resume: () => Promise<void> }>()
   let progress = $state<{ label: string; fraction?: number }>()
   const report: engine.Progress = (label, fraction) => { progress = { label, fraction } }
@@ -66,7 +67,7 @@
     catch { storageNote = 'Session storage is unavailable or full. New queries are kept on this page.' }
   }
   function resetResult(deleted?: string, lastFile = false) {
-    result = undefined; edges = undefined; tables = []; error = ''; status = ''
+    result = undefined; edges = undefined; collections = undefined; error = ''; status = ''
     setup = undefined; progress = undefined
     if (deleted) save(lastFile ? [] : history.filter(entry => entry.source !== deleted))
     if (isFlightMode(mode)) { mode = ''; airports = new Map(); cityCountries = new Map() }
@@ -111,7 +112,7 @@
       }
       phase = 'Wasm query'
       const data = await engine.query(statement, report)
-      if (/^(CREATE|DROP|ALTER)\b/i.test(statement.trim())) tables = []
+      if (/^(CREATE|DROP|ALTER)\b/i.test(statement.trim())) collections = undefined
       finishPhase()
       const mutation = /^(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b/i.test(statement.trim()) && data.columns[0] === 'affectedRows'
       summary = mutation ? String(data.rows[0]?.[0] ?? 0) + ' rows affected' : data.rows.length + ' rows returned'
@@ -139,6 +140,8 @@
         result = { ...data, points }
       } else if (algorithm === 'MONEY' || algorithm === 'GEOPOINT') {
         result = { ...data, nativeType: algorithm }
+      } else if (algorithm === 'graph' || algorithm === 'documents' || algorithm === 'kv') {
+        result = { ...data, collectionView: algorithm }
       } else if (algorithm) {
         phase = 'Graph analysis'
         result = analyzeGraph(algorithm, data, start, end)
@@ -195,14 +198,16 @@
   async function browse() {
     if (busy) return
     busy = true; error = ''
-    try { tables = (await engine.openSample(report)).tables }
+    try { collections = await engine.openSample(report) }
     catch (e) { if (!needsSetup(e, browse)) error = e instanceof Error ? e.message : String(e) }
     finally { busy = false; progress = undefined }
   }
-  function inspect(table: string) {
-    if (!tables.includes(table) || busy) return
-    sql = 'SELECT * FROM "' + table.replaceAll('"', '""') + '" LIMIT 100'
-    mode = ''; title = table
+  function inspect(name: string) {
+    const collection = collections?.find(item => item.name === name)
+    if (!collection || busy) return
+    sql = collection.sql
+    mode = collection.view === 'table' ? '' : collection.view
+    title = name
     void execute()
   }
   export function inspectNative(type: NativeType, key: string | number) {
@@ -248,7 +253,7 @@
   }
   onMount(() => {
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
-    const open = () => { drawerOpen = true; if (!tables.length && !busy && !setup) void browse() }
+    const open = () => { drawerOpen = true; if (!collections && !busy && !setup) void browse() }
     const fareLab = Boolean(document.querySelector('[data-fare-request]'))
     if (fareLab) navigator.serviceWorker?.addEventListener('message', serveFareRequests)
     const examples = (event: MouseEvent) => {
@@ -290,7 +295,8 @@
         </div>
         {#if composing}
           <div class="tools-form">
-            <textarea aria-label="SQL editor" bind:this={editor} bind:value={sql} spellcheck="false" onkeydown={e => {
+            <textarea aria-label="SQL editor" bind:this={editor} bind:value={sql} spellcheck="false"
+              oninput={() => { if (['graph', 'documents', 'kv'].includes(mode)) mode = '' }} onkeydown={e => {
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); title = 'Query result'; void execute() }
             }}></textarea>
             <div class="tools-row"><Button size="sm" disabled={busy || !sql.trim()} onclick={() => { title = 'Query result'; void execute() }}>Run query</Button>
@@ -325,6 +331,6 @@
   </div>
 {/if}
 </div>
-<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {tables} {setup} {progress} {confirmSetup}
+<DocsExplorer bind:open={drawerOpen} {result} {edges} {title} {error} {busy} {collections} {setup} {progress} {confirmSetup}
   closed={() => { if (!busy) { setup = undefined; error = '' } }}
   bind:mode bind:source bind:target {airports} {cityCountries} {browse} {inspect} {inspectNative} {viewQuery} edit={() => editEntry()} rerun={() => execute()}/>
