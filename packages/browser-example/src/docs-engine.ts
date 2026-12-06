@@ -67,21 +67,33 @@ async function prepareFile(db: Database, name: string, report?: Progress) {
   }
 }
 
+async function downloadSample(report?: Progress) {
+  const url = new URL('../.generated/flight-sample.rdb.gz', import.meta.url)
+  for (const cache of ['default', 'no-store'] as const) {
+    const label = cache === 'default' ? 'Downloading the airport sample…' : 'Download interrupted. Retrying the airport sample…'
+    report?.(label)
+    try {
+      const response = await fetch(url, { cache })
+      if (!response.ok || !response.body) break
+      const length = response.headers.get('Content-Encoding') ? 0 : Number(response.headers.get('Content-Length'))
+      let received = 0
+      const stream = response.body.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+        transform(chunk, controller) {
+          received += chunk.byteLength
+          if (length > 0) report?.(label, Math.min(1, received / length))
+          controller.enqueue(chunk)
+        },
+      }))
+      return new Uint8Array(await new Response(stream.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
+    } catch (error) {
+      if (!(error instanceof TypeError || (error instanceof DOMException && ['AbortError', 'NetworkError', 'DataError'].includes(error.name)))) throw error
+    }
+  }
+  throw new Error('Could not download the airport sample. Check your connection and try again.')
+}
+
 async function installSample(names: string[], report?: Progress) {
-  const downloading = 'Downloading the airport sample…'
-  report?.(downloading)
-  const response = await fetch(new URL('../.generated/flight-sample.rdb.gz', import.meta.url))
-  if (!response.ok || !response.body) throw new Error('Could not download the airport sample. Check your connection and try again.')
-  const length = response.headers.get('Content-Encoding') ? 0 : Number(response.headers.get('Content-Length'))
-  let received = 0
-  const stream = response.body.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
-    transform(chunk, controller) {
-      received += chunk.byteLength
-      if (length > 0) report?.(downloading, Math.min(1, received / length))
-      controller.enqueue(chunk)
-    },
-  }))
-  const backup = new Uint8Array(await new Response(stream.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
+  const backup = await downloadSample(report)
   report?.('Creating your local database…')
   for (let slot = 1; ; slot++) {
     const name = 'reddb-docs-samples-v1-' + slot
