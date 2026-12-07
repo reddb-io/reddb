@@ -352,6 +352,22 @@ fn eval_binary(
     // and short-circuit on Null *after* type-checking; arithmetic /
     // comparison / concat short-circuit before dispatch.
     let l = evaluate_with_literal_decoder(lhs, row, decode_literal)?;
+    if op == BinOp::Eq {
+        if let Some(array) = rhs.any_array_operand() {
+            let array = evaluate_with_literal_decoder(array, row, decode_literal)?;
+            if !matches!(array, Value::Null | Value::Array(_)) {
+                return Err(EvalError::OperatorMismatch {
+                    op,
+                    lhs: l.data_type(),
+                    rhs: array.data_type(),
+                });
+            }
+            let result = super::runtime::values::equal_any(&l, &array, |left, right| {
+                Ok::<_, EvalError>(super::runtime::values::runtime_values_equal(left, right))
+            })?;
+            return Ok(result.map_or(Value::Null, Value::Boolean));
+        }
+    }
     let r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
 
     match op {

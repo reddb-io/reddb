@@ -1635,11 +1635,7 @@ fn rewrite_pg_parameter_casts(sql: &str) -> String {
             let param_end = pos;
             pos += 2;
             let type_start = pos;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'.'))
-            {
-                pos += 1;
-            }
+            pos = pg_parameter_cast_end(bytes, pos);
             if type_start != pos {
                 out.push_str(&sql[cursor..param_start]);
                 out.push_str(&sql[param_start..param_end]);
@@ -1681,11 +1677,7 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
         }
         pos += 2;
         let type_start = pos;
-        while pos < bytes.len()
-            && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'.'))
-        {
-            pos += 1;
-        }
+        pos = pg_parameter_cast_end(bytes, pos);
         if type_start == pos {
             continue;
         }
@@ -1696,7 +1688,23 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
     out
 }
 
+fn pg_parameter_cast_end(bytes: &[u8], mut pos: usize) -> usize {
+    let start = pos;
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'.'))
+    {
+        pos += 1;
+    }
+    if pos != start && bytes[pos..].starts_with(b"[]") {
+        pos += 2;
+    }
+    pos
+}
+
 pub(super) fn pg_cast_type_oid(ty: &str) -> Option<u32> {
+    if let Some(element) = ty.strip_suffix("[]") {
+        return super::types::pg_array_oid(pg_cast_type_oid(element)?);
+    }
     let lower = ty.to_ascii_lowercase();
     let short = lower.rsplit('.').next().unwrap_or(lower.as_str());
     let oid = match short {

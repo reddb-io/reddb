@@ -9,6 +9,7 @@
 //!
 //! Reference: PostgreSQL source `src/include/catalog/pg_type_d.h`.
 
+pub(super) use super::arrays::pg_array_oid;
 use crate::runtime::query_request::ParamValue;
 use reddb_types::Value;
 
@@ -104,6 +105,9 @@ pub fn pg_param_to_param_value(
     let Some(bytes) = bytes else {
         return Ok(ParamValue::Null);
     };
+    if let Some(element_oid) = super::arrays::pg_array_element_oid(oid) {
+        return super::arrays::decode_array(element_oid, format_code, bytes).map(ParamValue::Array);
+    }
     match format_code {
         0 => pg_text_param_to_value(PgOid::from_u32(oid), bytes),
         1 => pg_binary_param_to_value(PgOid::from_u32(oid), bytes),
