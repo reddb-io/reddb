@@ -30,6 +30,7 @@ use std::collections::HashMap;
 thread_local! {
     static DELETE_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
     static TTL_EXPIRY_NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    static EXPLICIT_RETENTION_NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
     static TIMESTAMP_CONTEXT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static DELETE_CANDIDATES: RefCell<Option<Vec<crate::storage::EntityId>>> = const { RefCell::new(None) };
 }
@@ -53,6 +54,34 @@ pub(crate) fn with_ttl_delete_candidates<T>(
 
 pub(crate) fn ttl_expiry_now_ms() -> Option<u64> {
     TTL_EXPIRY_NOW_MS.with(Cell::get)
+}
+
+pub(crate) fn with_explicit_retention_delete_candidates<T>(
+    candidates: Vec<crate::storage::EntityId>,
+    collection: &str,
+    now_ms: u64,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPLICIT_RETENTION_NOW_MS.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = EXPLICIT_RETENTION_NOW_MS.with(|slot| slot.replace(Some(now_ms)));
+    let _restore = Restore(previous);
+    with_delete_candidates(candidates, collection, "rid", f)
+}
+
+pub(crate) fn explicit_retention_now_ms(collection: &str) -> Option<u64> {
+    let same_collection = TIMESTAMP_CONTEXT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|(name, _)| name == collection)
+    });
+    same_collection
+        .then(|| EXPLICIT_RETENTION_NOW_MS.with(Cell::get))
+        .flatten()
 }
 
 pub(crate) fn with_delete_candidates<T>(

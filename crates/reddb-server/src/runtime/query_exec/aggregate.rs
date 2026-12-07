@@ -629,6 +629,7 @@ fn aggregate_rows(
         manager.metadata_expiry_projection_ready() && manager.scheduled_metadata_expiry_count() == 0
     });
     if count_projection_has_no_ttl
+        && !db.has_explicit_retention(table_name)
         && effective_filter.is_none()
         && scalar_count
         && effective_table_having_filter(query).is_none()
@@ -975,7 +976,7 @@ fn aggregate_rows(
                 })
             },
             |entity| {
-                if RedDB::entity_visible_in_collection_at_read(table_name, &manager, entity) {
+                if db.entity_visible_in_collection_at_read(table_name, &manager, entity) {
                     consume(entity)
                 } else {
                     Ok(true)

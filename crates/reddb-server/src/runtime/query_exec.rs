@@ -219,6 +219,7 @@ fn execute_runtime_table_query_materialized_with_exists(
         if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
             if let Some(entity) =
                 resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?
+                    .filter(|entity| db.entity_visible_at_read(&query.table, entity))
             {
                 let json = execute_runtime_serialize_single_entity(&entity);
                 // Honor explicit column projections on the fast
