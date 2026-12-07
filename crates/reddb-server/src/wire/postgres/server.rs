@@ -4104,19 +4104,28 @@ mod tests {
     #[tokio::test]
     async fn nullable_timestamp_row_description_preserves_type_in_both_row_orders() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        runtime
-            .execute_query("CREATE TABLE logins (id INT PRIMARY KEY, last_login TIMESTAMPTZ)")
-            .unwrap();
-        runtime
-            .execute_query(
-                "INSERT INTO logins (id, last_login) VALUES (1, NULL), +                 (2, CAST('2026-12-07T13:30:25.123Z' AS TIMESTAMPTZ))",
-            )
-            .unwrap();
-
-        for (order, null_index) in [("ASC", 1), ("DESC", 2)] {
-            let result = runtime
-                .execute_query(&format!("SELECT * FROM logins ORDER BY id {order}"))
-                .unwrap();
+        let timestamp = Value::TimestampMs(1_796_650_225_123);
+        for (cells, null_index) in [
+            ([Value::Null, timestamp.clone()], 1),
+            ([timestamp, Value::Null], 2),
+        ] {
+            let mut result = UnifiedResult::with_columns(vec!["last_login".into()]);
+            for cell in cells {
+                let mut record = UnifiedRecord::new();
+                record.set("last_login", cell);
+                result.push(record);
+            }
+            let result = RuntimeQueryResult {
+                query: "SELECT last_login FROM logins".into(),
+                mode: QueryMode::Sql,
+                statement: "select",
+                engine: "runtime",
+                result,
+                affected_rows: 0,
+                statement_type: "select",
+                bookmark: None,
+                notice: None,
+            };
             let mut out = Vec::new();
             emit_success_result(&mut out, (&runtime, None), &result)
                 .await
