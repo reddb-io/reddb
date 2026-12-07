@@ -145,11 +145,13 @@ def qualify(red, tls=False):
             app_options = ["--env-file", root / "management.env",
                            "--mount", mount(root / "root.crt", "/root.crt")]
         if red:
+            # Give the Management query fan-out room to queue on small CI runners.
             db = start(stack, "--network", "none", "--tmpfs", "/data", "-w", "/data",
                        "--mount", mount(red.resolve(strict=True), "/red"), *server_options, "--entrypoint", "/red",
                        POSTGRES, "server", "--pg-bind", "127.0.0.1:15432",
                        "--http-bind", "127.0.0.1:0", "--wire-bind", "127.0.0.1:0",
-                       "--grpc-bind", "127.0.0.1:0", *server_auth, "--no-log-file",
+                       "--grpc-bind", "127.0.0.1:0", "--http-max-handlers", "32",
+                       *server_auth, "--no-log-file",
                        "--path", "/data/test.rdb")
         else:
             db = start(stack, "--network", "none", "--tmpfs", "/var/lib/postgresql/data",
