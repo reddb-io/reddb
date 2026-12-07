@@ -218,6 +218,16 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
             .as_deref(),
         Some("1")
     );
+    let result = rt
+        .execute_query("SELECT COUNT(*) AS count FROM business_events WHERE id = 1")
+        .unwrap();
+    assert_eq!(
+        result.result.records[0]
+            .get("count")
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("0")
+    );
     rt.sweep_retention_tick(1024);
     rt.execute_query("ALTER COLLECTION business_events UNSET RETENTION")
         .unwrap();
