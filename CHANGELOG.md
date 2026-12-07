@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.49.5
+
+### Patch Changes
+
+- [`c3b98d3`](https://github.com/reddb-io/reddb/commit/c3b98d3569c0907af9801d0c99f67a87d8ade7a1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep failed SQL statements out of SELECT latency metrics.
+
+- [`cb85b3d`](https://github.com/reddb-io/reddb/commit/cb85b3d35e6f5834dbe4b9d58b003e92293dd8c6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Compute checksums while decoding the main WAL to reduce replay decoding work and preserve compatibility with existing WAL files.
+
 ## 1.49.4
 
 ### Patch Changes

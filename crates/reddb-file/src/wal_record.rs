@@ -461,10 +461,12 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
     format_version: u8,
     default_authority: MainWalRecordAuthority,
 ) -> io::Result<Option<(MainWalRecordAuthority, MainWalRecordFrame)>> {
-    let mut checksum_bytes = Vec::new();
+    // Hash the encoded bytes as the parser consumes them. Large records
+    // already own their decoded payloads and do not need a second copy.
+    let mut checksum = crc32fast::Hasher::new();
     let mut type_buf = [0u8; 1];
     match reader.read_exact(&mut type_buf) {
-        Ok(()) => checksum_bytes.extend_from_slice(&type_buf),
+        Ok(()) => checksum.update(&type_buf),
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(err) => return Err(err),
     }
@@ -474,8 +476,8 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
 
     let authority = match format_version {
         WAL_FILE_VERSION => {
-            let term = read_u64_tracked(reader, &mut checksum_bytes)?;
-            let ownership_epoch = read_u64_tracked(reader, &mut checksum_bytes)?;
+            let term = read_u64_tracked(reader, &mut checksum)?;
+            let ownership_epoch = read_u64_tracked(reader, &mut checksum)?;
             MainWalRecordAuthority {
                 term,
                 ownership_epoch: if ownership_epoch == 0 {
@@ -504,25 +506,25 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             }
             let payload = read_array_tracked::<_, { crate::page_ownership_journal::RECORD_SIZE }>(
                 reader,
-                &mut checksum_bytes,
+                &mut checksum,
             )?;
             MainWalRecordFrame::PageOwnership {
                 record: crate::page_ownership_journal::decode(&payload)?,
             }
         }
         MainWalRecordType::Begin => MainWalRecordFrame::Begin {
-            tx_id: read_u64_tracked(reader, &mut checksum_bytes)?,
+            tx_id: read_u64_tracked(reader, &mut checksum)?,
         },
         MainWalRecordType::Commit => MainWalRecordFrame::Commit {
-            tx_id: read_u64_tracked(reader, &mut checksum_bytes)?,
+            tx_id: read_u64_tracked(reader, &mut checksum)?,
         },
         MainWalRecordType::Rollback => MainWalRecordFrame::Rollback {
-            tx_id: read_u64_tracked(reader, &mut checksum_bytes)?,
+            tx_id: read_u64_tracked(reader, &mut checksum)?,
         },
         MainWalRecordType::PageWrite => {
-            let tx_id = read_u64_tracked(reader, &mut checksum_bytes)?;
-            let page_id = read_u32_tracked(reader, &mut checksum_bytes)?;
-            let data = read_bytes_tracked(reader, &mut checksum_bytes)?;
+            let tx_id = read_u64_tracked(reader, &mut checksum)?;
+            let page_id = read_u32_tracked(reader, &mut checksum)?;
+            let data = read_bytes_tracked(reader, &mut checksum)?;
             MainWalRecordFrame::PageWrite {
                 tx_id,
                 page_id,
@@ -530,12 +532,12 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             }
         }
         MainWalRecordType::PageWriteCompressed => {
-            let tx_id = read_u64_tracked(reader, &mut checksum_bytes)?;
-            let page_id = read_u32_tracked(reader, &mut checksum_bytes)?;
-            let compression = read_compression_tracked(reader, &mut checksum_bytes)?;
-            let original_len = read_u32_tracked(reader, &mut checksum_bytes)? as usize;
+            let tx_id = read_u64_tracked(reader, &mut checksum)?;
+            let page_id = read_u32_tracked(reader, &mut checksum)?;
+            let compression = read_compression_tracked(reader, &mut checksum)?;
+            let original_len = read_u32_tracked(reader, &mut checksum)? as usize;
             validate_len(original_len, "main WAL original page length")?;
-            let compressed = read_bytes_tracked(reader, &mut checksum_bytes)?;
+            let compressed = read_bytes_tracked(reader, &mut checksum)?;
             let data = match compression {
                 MainWalCompression::Zstd => {
                     let mut out = vec![0u8; original_len];
@@ -556,20 +558,20 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             }
         }
         MainWalRecordType::TxCommitBatch => {
-            let tx_id = read_u64_tracked(reader, &mut checksum_bytes)?;
-            let count = read_u32_tracked(reader, &mut checksum_bytes)? as usize;
+            let tx_id = read_u64_tracked(reader, &mut checksum)?;
+            let count = read_u32_tracked(reader, &mut checksum)? as usize;
             validate_count(count, "main WAL action count")?;
             let mut actions = Vec::with_capacity(count);
             for _ in 0..count {
-                actions.push(read_bytes_tracked(reader, &mut checksum_bytes)?);
+                actions.push(read_bytes_tracked(reader, &mut checksum)?);
             }
             MainWalRecordFrame::TxCommitBatch { tx_id, actions }
         }
         MainWalRecordType::FullPageImage => {
-            let tx_id = read_u64_tracked(reader, &mut checksum_bytes)?;
-            let page_id = read_u32_tracked(reader, &mut checksum_bytes)?;
-            let ckpt_epoch = read_u64_tracked(reader, &mut checksum_bytes)?;
-            let data = read_bytes_tracked(reader, &mut checksum_bytes)?;
+            let tx_id = read_u64_tracked(reader, &mut checksum)?;
+            let page_id = read_u32_tracked(reader, &mut checksum)?;
+            let ckpt_epoch = read_u64_tracked(reader, &mut checksum)?;
+            let data = read_bytes_tracked(reader, &mut checksum)?;
             MainWalRecordFrame::FullPageImage {
                 tx_id,
                 page_id,
@@ -578,22 +580,26 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             }
         }
         MainWalRecordType::VectorInsert => {
-            let collection = String::from_utf8(read_bytes_tracked(reader, &mut checksum_bytes)?)
+            let collection = String::from_utf8(read_bytes_tracked(reader, &mut checksum)?)
                 .map_err(|err| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid collection utf8: {err}"),
                     )
                 })?;
-            let entity_id = read_u64_tracked(reader, &mut checksum_bytes)?;
-            let count = read_u32_tracked(reader, &mut checksum_bytes)? as usize;
+            let entity_id = read_u64_tracked(reader, &mut checksum)?;
+            let count = read_u32_tracked(reader, &mut checksum)? as usize;
             validate_count(count, "main WAL vector length")?;
             let mut vector = Vec::with_capacity(count);
-            for _ in 0..count {
-                vector.push(f32::from_le_bytes(read_array_tracked(
-                    reader,
-                    &mut checksum_bytes,
-                )?));
+            let mut buffer = [0u8; 1024];
+            while vector.len() < count {
+                let values = (count - vector.len()).min(buffer.len() / size_of::<f32>());
+                let chunk = &mut buffer[..values * size_of::<f32>()];
+                reader.read_exact(chunk)?;
+                checksum.update(chunk);
+                vector.extend(chunk.chunks_exact(size_of::<f32>()).map(|bytes| {
+                    f32::from_le_bytes(bytes.try_into().expect("chunks match the WAL float width"))
+                }));
             }
             MainWalRecordFrame::VectorInsert {
                 collection,
@@ -602,20 +608,20 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             }
         }
         MainWalRecordType::ProbabilisticDelta => {
-            let kind = read_u8_tracked(reader, &mut checksum_bytes)?;
-            let operation = read_u8_tracked(reader, &mut checksum_bytes)?;
-            let name = String::from_utf8(read_bytes_tracked(reader, &mut checksum_bytes)?)
-                .map_err(|err| {
+            let kind = read_u8_tracked(reader, &mut checksum)?;
+            let operation = read_u8_tracked(reader, &mut checksum)?;
+            let name =
+                String::from_utf8(read_bytes_tracked(reader, &mut checksum)?).map_err(|err| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid probabilistic name utf8: {err}"),
                     )
                 })?;
-            let count = read_u32_tracked(reader, &mut checksum_bytes)? as usize;
+            let count = read_u32_tracked(reader, &mut checksum)? as usize;
             validate_count(count, "main WAL probabilistic operand count")?;
             let mut operands = Vec::with_capacity(count);
             for _ in 0..count {
-                operands.push(read_bytes_tracked(reader, &mut checksum_bytes)?);
+                operands.push(read_bytes_tracked(reader, &mut checksum)?);
             }
             MainWalRecordFrame::ProbabilisticDelta {
                 kind,
@@ -625,12 +631,12 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             }
         }
         MainWalRecordType::Checkpoint => MainWalRecordFrame::Checkpoint {
-            lsn: read_u64_tracked(reader, &mut checksum_bytes)?,
+            lsn: read_u64_tracked(reader, &mut checksum)?,
         },
     };
 
     let stored_crc = read_u32_untracked(reader)?;
-    if crc32(&checksum_bytes) != stored_crc {
+    if checksum.finalize() != stored_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "WAL record checksum mismatch",
@@ -669,9 +675,9 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 fn read_compression_tracked<R: Read>(
     reader: &mut R,
-    checksum_bytes: &mut Vec<u8>,
+    checksum: &mut crc32fast::Hasher,
 ) -> io::Result<MainWalCompression> {
-    let value = read_array_tracked::<_, 1>(reader, checksum_bytes)?[0];
+    let value = read_array_tracked::<_, 1>(reader, checksum)?[0];
     MainWalCompression::from_u8(value).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -682,13 +688,13 @@ fn read_compression_tracked<R: Read>(
 
 fn read_bytes_tracked<R: Read>(
     reader: &mut R,
-    checksum_bytes: &mut Vec<u8>,
+    checksum: &mut crc32fast::Hasher,
 ) -> io::Result<Vec<u8>> {
-    let len = read_u32_tracked(reader, checksum_bytes)? as usize;
+    let len = read_u32_tracked(reader, checksum)? as usize;
     validate_len(len, "main WAL payload length")?;
     let mut bytes = vec![0u8; len];
     reader.read_exact(&mut bytes)?;
-    checksum_bytes.extend_from_slice(&bytes);
+    checksum.update(&bytes);
     Ok(bytes)
 }
 
@@ -712,31 +718,25 @@ fn validate_count(count: usize, label: &'static str) -> io::Result<()> {
     Ok(())
 }
 
-fn read_u64_tracked<R: Read>(reader: &mut R, checksum_bytes: &mut Vec<u8>) -> io::Result<u64> {
-    Ok(u64::from_le_bytes(read_array_tracked(
-        reader,
-        checksum_bytes,
-    )?))
+fn read_u64_tracked<R: Read>(reader: &mut R, checksum: &mut crc32fast::Hasher) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(read_array_tracked(reader, checksum)?))
 }
 
-fn read_u32_tracked<R: Read>(reader: &mut R, checksum_bytes: &mut Vec<u8>) -> io::Result<u32> {
-    Ok(u32::from_le_bytes(read_array_tracked(
-        reader,
-        checksum_bytes,
-    )?))
+fn read_u32_tracked<R: Read>(reader: &mut R, checksum: &mut crc32fast::Hasher) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array_tracked(reader, checksum)?))
 }
 
-fn read_u8_tracked<R: Read>(reader: &mut R, checksum_bytes: &mut Vec<u8>) -> io::Result<u8> {
-    Ok(read_array_tracked::<_, 1>(reader, checksum_bytes)?[0])
+fn read_u8_tracked<R: Read>(reader: &mut R, checksum: &mut crc32fast::Hasher) -> io::Result<u8> {
+    Ok(read_array_tracked::<_, 1>(reader, checksum)?[0])
 }
 
 fn read_array_tracked<R: Read, const N: usize>(
     reader: &mut R,
-    checksum_bytes: &mut Vec<u8>,
+    checksum: &mut crc32fast::Hasher,
 ) -> io::Result<[u8; N]> {
     let mut bytes = [0u8; N];
     reader.read_exact(&mut bytes)?;
-    checksum_bytes.extend_from_slice(&bytes);
+    checksum.update(&bytes);
     Ok(bytes)
 }
 
@@ -901,6 +901,33 @@ mod tests {
                 .to_string(),
             "WAL record checksum mismatch"
         );
+    }
+
+    #[test]
+    fn main_wal_vector_checksums_the_final_partial_chunk() {
+        let frame = MainWalRecordFrame::VectorInsert {
+            collection: String::from("embeddings"),
+            entity_id: 42,
+            vector: (0..1025).map(|index| index as f32).collect(),
+        };
+        let mut encoded = encode_main_wal_record_frame(&frame, 1).expect("encode vector");
+        let decoded = decode_main_wal_record_frame(&mut Cursor::new(&encoded), WAL_FILE_VERSION, 0)
+            .expect("decode vector");
+        assert_eq!(decoded, Some((1, frame)));
+
+        let last_value = encoded.len() - size_of::<u32>() - size_of::<f32>();
+        let error = decode_main_wal_record_frame(
+            &mut Cursor::new(&encoded[..last_value + 1]),
+            WAL_FILE_VERSION,
+            0,
+        )
+        .expect_err("reject partial vector value");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+        encoded[last_value] ^= 1;
+        let error = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 0)
+            .expect_err("reject a modified last value");
+        assert_eq!(error.to_string(), "WAL record checksum mismatch");
     }
 
     #[test]
