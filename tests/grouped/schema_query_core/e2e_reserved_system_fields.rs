@@ -240,6 +240,13 @@ fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
         row.get("updated_at").expect("update time").to_string(),
         "22"
     );
+    let wildcard = rt
+        .execute_query("SELECT * FROM recorded WHERE id = 1 LIMIT 1")
+        .expect("read wildcard after reopen");
+    assert_eq!(wildcard.result.records.len(), 1);
+    let wildcard_row = &wildcard.result.records[0];
+    assert_eq!(wildcard_row.get("created_at"), row.get("created_at"));
+    assert_eq!(wildcard_row.get("updated_at"), row.get("updated_at"));
     let manager = rt
         .db()
         .store()
