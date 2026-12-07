@@ -20,6 +20,23 @@ cargo build --locked --bin red
 bash tests/pgwire_clients/run.sh
 ```
 
+## Array parameters and NetBird networks
+
+The real-client checks cover prepared `= ANY(...)` queries with Go `pgx`,
+Python psycopg, and Java pgJDBC. The pgx contract covers array OID inference,
+empty and NULL arrays, NULL elements, and precise BIGINT matches.
+
+Run the NetBird Management network lifecycle with Docker and Python's
+`cryptography` package from a Linux checkout:
+
+```sh
+python3 tests/pgwire_clients/netbird_management.py --postgres-control
+python3 tests/pgwire_clients/netbird_management.py --red target/debug/red
+```
+
+Both runs authenticate with local fixture credentials, list networks, create a
+network, read it back by ID, and check that it appears in the list.
+
 ## Compare the RedDB server against PostgreSQL
 
 Run with Docker and Python 3.9 or later after building a Linux `red` binary.

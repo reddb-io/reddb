@@ -33,6 +33,32 @@ pub fn compare_runtime_values(
     }
 }
 
+/// Evaluate SQL equality against a one-dimensional array, including NULL elements.
+pub(crate) fn equal_any<E>(
+    left: &Value,
+    array: &Value,
+    mut equal: impl FnMut(&Value, &Value) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let Value::Array(elements) = array else {
+        return Ok(None);
+    };
+    if elements.is_empty() {
+        return Ok(Some(false));
+    }
+    if left.is_null() {
+        return Ok(None);
+    }
+    let mut has_null = false;
+    for element in elements {
+        if element.is_null() {
+            has_null = true;
+        } else if equal(left, element)? {
+            return Ok(Some(true));
+        }
+    }
+    Ok((!has_null).then_some(false))
+}
+
 pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
     if let (Value::Uuid(left), Value::Uuid(right)) = (left, right) {
         return left == right;

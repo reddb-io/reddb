@@ -83,7 +83,7 @@ run_client() {
 }
 
 run_client "psycopg" "$PSYCOPG_IMAGE" 'pip install -q "psycopg[binary]" && python psycopg_client.py'
-run_client "pgx" "$PGX_IMAGE" 'export PATH=/usr/local/go/bin:$PATH; go mod download && go run pgx_client.go'
+run_client "pgx" "$PGX_IMAGE" 'export PATH=/usr/local/go/bin:$PATH; go mod download && go test -v any_array_test.go && go run pgx_client.go'
 run_client "pgjdbc" "$PGJDBC_IMAGE" 'mkdir -p /tmp/pgwire360-classes && mvn -q dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=/tmp/pgwire360-deps && javac -d /tmp/pgwire360-classes -cp "/tmp/pgwire360-deps/*" JdbcClient.java && java -cp "/tmp/pgwire360-classes:/tmp/pgwire360-deps/*" JdbcClient'
 
 python3 "$ROOT/tests/pgwire_clients/assert_extended.py" "$LOG_FILE"

@@ -60,11 +60,11 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
         }
     }
     if let Some(contract) = runtime.db().collection_contract_arc(table) {
-        let mut infer = |expr: &Expr, name: &str| {
+        let mut infer = |expr: &Expr, name: &str, array: bool| {
             let Expr::Parameter { index, .. } = expr else {
                 return;
             };
-            let Some(oid) = contract
+            let Some(mut oid) = contract
                 .declared_columns
                 .iter()
                 .find(|column| column.name == name)
@@ -72,6 +72,16 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
             else {
                 return;
             };
+            if array {
+                // PostgreSQL resolves varchar equality through its text operator.
+                if oid == PgOid::Varchar.as_u32() {
+                    oid = PgOid::Text.as_u32();
+                }
+                let Some(array_oid) = super::types::pg_array_oid(oid) else {
+                    return;
+                };
+                oid = array_oid;
+            }
             let hint = &mut hints[*index];
             if *hint == 0 {
                 *hint = oid;
@@ -83,19 +93,21 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
             QueryExpr::Insert(q) => {
                 for row in &q.value_exprs {
                     for (value, name) in row.iter().zip(&q.columns) {
-                        infer(value, name);
+                        infer(value, name, false);
                     }
                 }
             }
             QueryExpr::Update(q) => {
                 for (name, value) in &q.assignment_exprs {
-                    infer(value, name);
+                    infer(value, name, false);
                 }
             }
             _ => {}
         }
         if let Some(predicate) = predicate {
-            infer_comparisons(predicate, table, alias, &mut infer);
+            infer_comparisons(predicate, table, alias, &mut |expr, name| {
+                infer(expr, name, false)
+            });
             reddb_engine::query::parameters::visit_expr(predicate, &mut |expr| {
                 let Expr::InList { target, values, .. } = expr else {
                     return;
@@ -114,12 +126,39 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
                         || Some(qualifier.as_str()) == alias
                     {
                         for value in values {
-                            infer(value, column);
+                            infer(value, column, false);
                         }
                     }
                 }
             });
         }
+        reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
+            let Expr::BinaryOp {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } = expr
+            else {
+                return;
+            };
+            let Some(array) = rhs.any_array_operand() else {
+                return;
+            };
+            if let Expr::Column {
+                field:
+                    FieldRef::TableColumn {
+                        table: qualifier,
+                        column,
+                    },
+                ..
+            } = lhs.as_ref()
+            {
+                if qualifier.is_empty() || qualifier == table || Some(qualifier.as_str()) == alias {
+                    infer(array, column, true);
+                }
+            }
+        });
     }
     for (slot, hint) in oids.iter_mut().zip(hints) {
         if (*slot == 0 || *slot == PgOid::Unknown.as_u32()) && hint != 0 {
