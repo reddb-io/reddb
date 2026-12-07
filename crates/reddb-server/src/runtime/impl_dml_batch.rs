@@ -273,6 +273,17 @@ impl RedDBRuntime {
                 return Ok(false);
             }
         }
+        if let Some(now_ms) = super::retention_sweeper::explicit_retention_now_ms(collection) {
+            let expired = self
+                .db()
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| {
+                    super::retention_filter::explicit_policy_expired(&contract, entity, now_ms)
+                });
+            if !expired {
+                return Ok(false);
+            }
+        }
         let Some(filter) = filter else {
             return Ok(true);
         };

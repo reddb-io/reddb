@@ -1265,6 +1265,7 @@ fn hypertable_collection_contract(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: analytical_storage_for(query.columnar, time_key),
 
         ai_policy: None,
@@ -1313,6 +1314,7 @@ fn timeseries_collection_contract(
         session_key: query.session_key.clone(),
         session_gap_ms: query.session_gap_ms,
         retention_duration_ms: None,
+        retention_column: None,
         // Plain timeseries store points under the `timestamp` axis
         // convention (the `value` column carries the measurement).
         analytical_storage: analytical_storage_for(query.columnar, "timestamp"),

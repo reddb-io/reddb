@@ -1285,10 +1285,22 @@ fn collection_contract_json_value(contract: &PhysicalCollectionContract) -> serd
         "session_gap_ms".to_string(),
         optional_u64_json(contract.session_gap_ms),
     );
-    object.insert(
-        "retention_duration_ms".to_string(),
-        optional_u64_json(contract.retention_duration_ms),
-    );
+    if let (Some(column), Some(duration_ms)) = (
+        contract.retention_column.as_ref(),
+        contract.retention_duration_ms,
+    ) {
+        // Older readers ignore this policy. An inferred fallback could delete
+        // rows based on a different column.
+        object.insert(
+            "retention_on".to_string(),
+            serde_json::json!({ "column": column, "duration_ms": duration_ms }),
+        );
+    } else {
+        object.insert(
+            "retention_duration_ms".to_string(),
+            optional_u64_json(contract.retention_duration_ms),
+        );
+    }
     object.insert(
         "analytical_storage".to_string(),
         contract
@@ -1321,6 +1333,16 @@ fn collection_contract_from_json_value(
     value: &serde_json::Value,
 ) -> RdbFileResult<PhysicalCollectionContract> {
     let object = expect_object(value, "physical collection contract")?;
+    let (retention_duration_ms, retention_column) = match object.get("retention_on") {
+        Some(value) => {
+            let policy = expect_object(value, "explicit retention policy")?;
+            (
+                Some(json_u64_required(policy, "duration_ms")?),
+                Some(json_string_required(policy, "column")?),
+            )
+        }
+        None => (optional_u64_field(object, "retention_duration_ms")?, None),
+    };
     Ok(PhysicalCollectionContract {
         name: json_string_required(object, "name")?,
         description: optional_string_field(object, "description")?,
@@ -1377,7 +1399,8 @@ fn collection_contract_from_json_value(
         )?,
         session_key: optional_string_field(object, "session_key")?,
         session_gap_ms: optional_u64_field(object, "session_gap_ms")?,
-        retention_duration_ms: optional_u64_field(object, "retention_duration_ms")?,
+        retention_duration_ms,
+        retention_column,
         analytical_storage: match object.get("analytical_storage") {
             Some(serde_json::Value::Null) | None => None,
             Some(value) => Some(analytical_storage_from_json_value(value)?),
