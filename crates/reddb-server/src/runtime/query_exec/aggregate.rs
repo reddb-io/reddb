@@ -625,11 +625,8 @@ fn aggregate_rows(
         .map(Some)
     };
 
-    let count_projection_has_no_ttl = db.store().get_collection(table_name).is_none_or(|manager| {
-        manager.metadata_expiry_projection_ready() && manager.scheduled_metadata_expiry_count() == 0
-    });
-    if count_projection_has_no_ttl
-        && !db.has_explicit_retention(table_name)
+    let count_projection_has_no_expiry = !db.collection_has_timed_visibility(table_name);
+    if count_projection_has_no_expiry
         && effective_filter.is_none()
         && scalar_count
         && effective_table_having_filter(query).is_none()
@@ -695,7 +692,7 @@ fn aggregate_rows(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(compare) = integer_equality
         .as_ref()
-        .filter(|_| scalar_count && count_projection_has_no_ttl)
+        .filter(|_| scalar_count && count_projection_has_no_expiry)
     {
         let snapshot = snapshot.as_ref();
         if let Some((counts, complete)) = manager.try_parallel_resident_count(|| {

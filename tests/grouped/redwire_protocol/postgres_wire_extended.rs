@@ -906,21 +906,31 @@ async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
         if index == 0 {
             let columns = &frames.iter().find(|(tag, _)| *tag == b'T').unwrap().1;
             assert_eq!(
-                decode_row_description(columns)
-                    .into_iter()
-                    .map(|(name, _)| name)
-                    .collect::<Vec<_>>(),
+                decode_row_description(columns),
                 ["id", "created_at", "updated_at"]
+                    .into_iter()
+                    .map(|name| (name.to_owned(), PgOid::Int8.as_u32()))
+                    .collect::<Vec<_>>()
             );
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0][0].as_deref(), Some(b"42".as_slice()));
         } else if index == 2 {
             assert_eq!(rows, vec![vec![Some(b"2".to_vec())]]);
         } else if index == 3 {
+            let columns = &frames.iter().find(|(tag, _)| *tag == b'T').unwrap().1;
+            let columns = decode_row_description(columns);
+            let name = columns
+                .iter()
+                .position(|(name, _)| name == "column_name")
+                .unwrap();
+            let sql_type = columns
+                .iter()
+                .position(|(name, _)| name == "data_type")
+                .unwrap();
             assert!(
                 rows.iter().any(|row| {
-                    row[0].as_deref() == Some(b"created_at".as_slice())
-                        && row[1].as_deref() == Some(b"bigint".as_slice())
+                    row[name].as_deref() == Some(b"created_at".as_slice())
+                        && row[sql_type].as_deref() == Some(b"bigint".as_slice())
                 }),
                 "{rows:?}"
             );
