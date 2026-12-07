@@ -50,7 +50,7 @@ pub fn decode_stored_tag_value(stored: &str) -> crate::json::Value {
 }
 
 /// Per-thread cache of composite schemas `[<user columns…>, rid, collection,
-/// kind, tenant, created_at, updated_at]`, keyed on the `Arc<Vec<String>>`
+/// kind, tenant, optional envelope timestamps]`, keyed on the `Arc<Vec<String>>`
 /// identity of the underlying row schema. A 4.5k-row scan hits this
 /// cache on every row after the first, so the Arc<Vec<Arc<str>>>
 /// result is refcount-cloned instead of rebuilt.
@@ -58,16 +58,16 @@ fn sys_schema_with_row_columns(
     schema: &std::sync::Arc<Vec<String>>,
 ) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
     use std::cell::RefCell;
+    use std::sync::Arc;
+    type Layout = (Arc<Vec<String>>, Arc<Vec<Arc<str>>>);
     thread_local! {
-        static CACHE: RefCell<Option<(usize, std::sync::Arc<Vec<std::sync::Arc<str>>>)>> =
-            const { RefCell::new(None) };
+        static CACHE: RefCell<Option<Layout>> = const { RefCell::new(None) };
     }
-    let key = std::sync::Arc::as_ptr(schema) as usize;
     CACHE.with(|c| {
         let mut slot = c.borrow_mut();
-        if let Some((k, v)) = slot.as_ref() {
-            if *k == key {
-                return std::sync::Arc::clone(v);
+        if let Some((cached_schema, layout)) = slot.as_ref() {
+            if Arc::ptr_eq(cached_schema, schema) {
+                return Arc::clone(layout);
             }
         }
         let mut out: Vec<std::sync::Arc<str>> = Vec::with_capacity(6 + schema.len());
@@ -78,10 +78,16 @@ fn sys_schema_with_row_columns(
         out.push(sys_key_collection());
         out.push(sys_key_kind());
         out.push(sys_key_tenant());
-        out.push(sys_key_created_at());
-        out.push(sys_key_updated_at());
+        // Declared row timestamps take precedence over the public envelope.
+        // Adding a duplicate would shadow the typed value in UnifiedRecord.
+        if !schema.iter().any(|name| name == "created_at") {
+            out.push(sys_key_created_at());
+        }
+        if !schema.iter().any(|name| name == "updated_at") {
+            out.push(sys_key_updated_at());
+        }
         let arc = std::sync::Arc::new(out);
-        *slot = Some((key, std::sync::Arc::clone(&arc)));
+        *slot = Some((Arc::clone(schema), Arc::clone(&arc)));
         arc
     })
 }
@@ -204,8 +210,15 @@ pub fn runtime_table_record_lean_ref(entity: &UnifiedEntity) -> Option<UnifiedRe
         values.push(Value::text(entity.kind.collection().to_string()));
         values.push(Value::text(public_row_kind(row).to_string()));
         values.push(runtime_row_tenant_value(row));
-        values.push(Value::UnsignedInteger(created_at));
-        values.push(Value::UnsignedInteger(updated_at));
+        for timestamp in &sys_schema[schema.len() + 4..] {
+            values.push(Value::UnsignedInteger(
+                if timestamp.as_ref() == "created_at" {
+                    created_at
+                } else {
+                    updated_at
+                },
+            ));
+        }
         let mut record = UnifiedRecord::from_columnar(sys_schema, values);
         fill_document_body_fields(&mut record, None, document_row_body_bytes(row).as_deref());
         Some(record)
