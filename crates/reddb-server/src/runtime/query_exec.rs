@@ -1,6 +1,6 @@
 use super::*;
 use crate::storage::query::evaluator;
-use reddb_rql::ast::{Expr, SelectItem};
+use reddb_rql::ast::{BinOp, Expr, SelectItem};
 use reddb_rql::sql_lowering::{
     effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
     effective_table_projections,
@@ -323,8 +323,24 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
             continue;
         };
         let mut unknown = None;
+        let mut quantified_operands = Vec::new();
         reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
             if unknown.is_some() {
+                return;
+            }
+            if let Expr::BinaryOp {
+                op: BinOp::Eq, rhs, ..
+            } = expr
+            {
+                if rhs.any_array_operand().is_some() {
+                    // ANY is part of the comparison syntax, rather than a scalar function.
+                    quantified_operands.push(rhs.as_ref());
+                }
+            }
+            if quantified_operands
+                .iter()
+                .any(|operand| std::ptr::eq(*operand, expr))
+            {
                 return;
             }
             if let Expr::FunctionCall { name, .. } = expr {
