@@ -177,3 +177,63 @@ fn retention_policy_persists_across_restart() {
         }
     }
 }
+
+#[test]
+fn explicit_retention_uses_the_named_column_after_reopen() {
+    let path = support::PersistentDbPath::new("explicit-retention");
+    let rt = path.open_runtime();
+    for sql in [
+        "CREATE TABLE business_events (id INT, received_at TIMESTAMP NOT NULL, occurred_at TIMESTAMP NOT NULL, nullable_at TIMESTAMP)",
+        "INSERT INTO business_events (id, received_at, occurred_at) VALUES (1, 4000000000, 1), (2, 1, 4000000000)",
+    ] {
+        rt.execute_query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    for column in ["nullable_at", "missing", "id"] {
+        let sql = format!("ALTER COLLECTION business_events SET RETENTION 30 d ON {column}");
+        let error = rt
+            .execute_query(&sql)
+            .expect_err("invalid retention column");
+        assert!(error.to_string().contains("temporal NOT NULL"), "{error}");
+    }
+    rt.execute_query("ALTER COLLECTION business_events SET RETENTION 30 d ON occurred_at")
+        .expect("set explicit policy");
+    rt.execute_query("ALTER TABLE business_events RENAME COLUMN occurred_at TO event_time")
+        .expect_err("active retention column cannot be renamed");
+
+    let rt = support::checkpoint_and_reopen(&path, rt);
+    rt.execute_query("ALTER COLLECTION business_events SET RETENTION 60 d")
+        .expect("change duration without changing the configured column");
+    let result = rt
+        .execute_query("SELECT id FROM business_events ORDER BY id LIMIT 1")
+        .unwrap();
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
+    let result = rt
+        .execute_query("SELECT COUNT(*) AS count FROM business_events")
+        .unwrap();
+    assert_eq!(
+        result.result.records[0]
+            .get("count")
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("1")
+    );
+    let result = rt
+        .execute_query("SELECT COUNT(*) AS count FROM business_events WHERE id = 1")
+        .unwrap();
+    assert_eq!(
+        result.result.records[0]
+            .get("count")
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("0")
+    );
+    rt.sweep_retention_tick(1024);
+    rt.execute_query("ALTER COLLECTION business_events UNSET RETENTION")
+        .unwrap();
+    let result = rt
+        .execute_query("SELECT id FROM business_events ORDER BY id")
+        .unwrap();
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
+}

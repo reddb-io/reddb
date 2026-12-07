@@ -70,13 +70,17 @@ impl RedDBRuntime {
     /// Scans inspect at most `batch_size` physical positions across
     /// collections and resume from their previous position on the next tick.
     pub fn sweep_retention_tick(&self, batch_size: usize) {
-        if batch_size == 0 {
-            return;
-        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        self.sweep_retention_tick_at(batch_size, now_ms);
+    }
+
+    pub(crate) fn sweep_retention_tick_at(&self, batch_size: usize, now_ms: u64) {
+        if batch_size == 0 {
+            return;
+        }
 
         let store = self.inner.db.store();
         let mut collections = store.list_collections();
@@ -162,23 +166,28 @@ impl RedDBRuntime {
 
             // Quoted like the TTL sweep so system collections such as
             // `red.control_events` bypass the virtual `red.*` rewrite.
-            let stmt = format!(
-                "DELETE FROM {} WHERE {} < {}",
-                quote_maintenance_identifier(name),
-                ts_column,
-                cutoff
-            );
+            let table = quote_maintenance_identifier(name);
             // When the scan read every candidate as expired, a statement that
             // removes none of them is a fault. It used to go unseen: the
             // ledger of a store kept every event.
             let submitted = candidates.len();
             let first = candidates.first().copied();
-            let result = super::retention_sweeper::with_delete_candidates(
-                candidates,
-                name,
-                &ts_column,
-                || self.execute_query(&stmt),
-            );
+            let result = if contract.retention_column.is_some() {
+                super::retention_sweeper::with_explicit_retention_delete_candidates(
+                    candidates,
+                    name,
+                    now_ms,
+                    || self.execute_query(&format!("DELETE FROM {table} WHERE rid IS NOT NULL")),
+                )
+            } else {
+                let stmt = format!("DELETE FROM {table} WHERE {ts_column} < {cutoff}");
+                super::retention_sweeper::with_delete_candidates(
+                    candidates,
+                    name,
+                    &ts_column,
+                    || self.execute_query(&stmt),
+                )
+            };
             let unremoved = match &result {
                 Ok(r) if r.affected_rows == 0 && all_expired => Some(None),
                 Ok(_) => None,

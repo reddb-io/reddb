@@ -1,5 +1,4 @@
 use super::*;
-use crate::storage::unified::metadata::MetadataValue;
 use crate::storage::unified::SegmentManager;
 
 const PHYSICAL_METADATA_KEY: &str = "physical";
@@ -113,21 +112,49 @@ impl RedDB {
         Ok(())
     }
 
+    pub(crate) fn has_explicit_retention(&self, collection: &str) -> bool {
+        self.collection_contract_arc(collection)
+            .is_some_and(|contract| contract.retention_column.is_some())
+    }
+
+    pub(crate) fn collection_has_timed_visibility(&self, collection: &str) -> bool {
+        self.has_explicit_retention(collection)
+            || self
+                .store
+                .get_collection(collection)
+                .is_some_and(|manager| {
+                    !manager.metadata_expiry_projection_ready()
+                        || manager.scheduled_metadata_expiry_count() != 0
+                })
+    }
+
     pub fn entity_visible_at_read(
         &self,
         collection: &str,
         entity: &crate::storage::UnifiedEntity,
     ) -> bool {
         self.store.get_collection(collection).is_none_or(|manager| {
-            Self::entity_visible_in_collection_at_read(collection, &manager, entity)
+            self.entity_visible_in_collection_at_read(collection, &manager, entity)
         })
     }
 
     pub(crate) fn entity_visible_in_collection_at_read(
+        &self,
         collection: &str,
         manager: &SegmentManager,
         entity: &crate::storage::UnifiedEntity,
     ) -> bool {
+        if let Some(contract) = self.collection_contract_arc(collection) {
+            if contract.retention_column.is_some()
+                && crate::runtime::retention_filter::explicit_policy_expired(
+                    &contract,
+                    entity,
+                    current_unix_ms(),
+                )
+            {
+                return false;
+            }
+        }
         if manager.metadata_expiry_projection_ready()
             && manager.scheduled_metadata_expiry_count() == 0
         {
@@ -171,49 +198,8 @@ impl RedDB {
         metadata: &crate::storage::unified::metadata::Metadata,
         now_ms: u64,
     ) -> bool {
-        if metadata
-            .get("_expires_at")
-            .and_then(Self::metadata_u64)
-            .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
-        {
-            return true;
-        }
-
-        let ttl_ms = metadata.get("_ttl_ms").and_then(Self::metadata_u64);
-        let ttl_secs = if ttl_ms.is_none() {
-            metadata.get("_ttl").and_then(|value| {
-                Self::metadata_u64(value).and_then(|value_secs| value_secs.checked_mul(1000))
-            })
-        } else {
-            None
-        };
-
-        let Some(ttl_ms) = ttl_ms.or(ttl_secs) else {
-            return false;
-        };
-        entity
-            .created_at
-            .saturating_mul(1000)
-            .saturating_add(ttl_ms)
-            <= now_ms
-    }
-
-    fn metadata_u64(value: &MetadataValue) -> Option<u64> {
-        match value {
-            MetadataValue::Int(v) if *v >= 0 => Some(*v as u64),
-            MetadataValue::Timestamp(v) => Some(*v),
-            MetadataValue::Float(v) => {
-                if !v.is_finite() || !v.is_sign_positive() || v.fract().abs() >= f64::EPSILON {
-                    return None;
-                }
-                if *v > u64::MAX as f64 {
-                    return None;
-                }
-                Some(v.trunc() as u64)
-            }
-            MetadataValue::String(v) => v.parse::<u64>().ok(),
-            _ => None,
-        }
+        reddb_engine::storage::manager::metadata_expiry_deadline_ms(entity, metadata)
+            .is_some_and(|deadline_ms| deadline_ms <= now_ms)
     }
 
     // ========================================================================

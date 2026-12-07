@@ -2474,7 +2474,10 @@ pub enum AlterOperation {
     /// Stores a declarative retention policy on the collection contract.
     /// Enforcement is lazy-on-scan: reads silently filter out rows older
     /// than `now - duration_ms` by the collection's timestamp column.
-    SetRetention { duration_ms: u64 },
+    SetRetention {
+        duration_ms: u64,
+        column: Option<String>,
+    },
     /// Issue #580 — `ALTER COLLECTION name UNSET RETENTION`.
     /// Removes the policy. Previously-hidden expired rows become
     /// readable again — the slice never physically dropped them.

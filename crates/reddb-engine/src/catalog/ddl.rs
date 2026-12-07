@@ -83,6 +83,7 @@ pub fn collection_contract_from_create_table(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
         ai_policy: query.ai_policy.clone(),
     })

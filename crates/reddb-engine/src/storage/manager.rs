@@ -261,7 +261,8 @@ fn metadata_u64(value: &MetadataValue) -> Option<u64> {
     }
 }
 
-fn metadata_expiry_deadline_ms(entity: &UnifiedEntity, metadata: &Metadata) -> Option<u64> {
+/// Calculate the absolute expiration deadline for legacy relative or absolute TTL metadata.
+pub fn metadata_expiry_deadline_ms(entity: &UnifiedEntity, metadata: &Metadata) -> Option<u64> {
     let absolute_ms = metadata.get("_expires_at").and_then(metadata_u64);
     let ttl_ms = metadata.get("_ttl_ms").and_then(metadata_u64).or_else(|| {
         metadata
