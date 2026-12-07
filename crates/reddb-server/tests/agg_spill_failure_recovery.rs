@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use reddb_server::storage::query::executors::agg_spill::{
-    CountState, Mergeable, SpillCodec, SpillError, SpilledHashAgg,
+    CountState, Mergeable, SpillCodec, SpillError, SpilledHashAgg, SumState,
 };
 
 fn batches(limit: usize) -> (tempfile::TempDir, SpilledHashAgg<u64, CountState>) {
@@ -211,6 +211,154 @@ fn repeated_failures_and_successes_reuse_one_directory_without_growth() {
         }
         assert_no_owned_files(directory.path());
     }
+}
+
+#[test]
+fn partition_drain_merges_each_key_once_across_batches_and_residual() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
+    for batch in 1..=4 {
+        for key in 0..128 {
+            // Key zero is present even in the residual, and some keys are
+            // absent from alternate batches.
+            if key == 0 || (key + batch) % 3 != 0 {
+                aggregation
+                    .accumulate(key, CountState(batch))
+                    .expect("accumulate");
+            }
+        }
+        if batch < 4 {
+            aggregation.spill_partition().expect("write batch");
+        }
+    }
+    let mut seen = std::collections::HashMap::new();
+    let mut partitions = 0;
+    aggregation
+        .try_drain_partitions(
+            128,
+            |groups| {
+                partitions += 1;
+                for (key, count) in groups {
+                    assert!(seen.insert(key, count.0).is_none(), "duplicate group {key}");
+                }
+                Ok(())
+            },
+            std::convert::identity,
+        )
+        .expect("drain partitioned groups");
+    assert!(partitions > 1);
+    assert_eq!(seen.len(), 128);
+    for key in 0..128 {
+        let expected: u64 = (1..=4)
+            .filter(|batch| key == 0 || (key + batch) % 3 != 0)
+            .sum();
+        assert_eq!(seen[&key], expected);
+    }
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
+fn partition_drain_releases_files_when_merge_exceeds_its_limit() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
+    for key in 0_u64..128 {
+        aggregation
+            .accumulate(key, CountState(1))
+            .expect("accumulate");
+    }
+    aggregation.spill_partition().expect("write batch");
+    let result = aggregation.try_drain_partitions(1, |_| Ok(()), std::convert::identity);
+    assert!(matches!(
+        result,
+        Err(SpillError::PartitionTooLarge { limit: 1 })
+    ));
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
+fn partition_drain_preserves_the_float_fold_order() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
+    for value in [-1e16_f64, 1.0] {
+        aggregation
+            .accumulate(7_u64, SumState(value))
+            .expect("partial sum");
+        aggregation.spill_partition().expect("write batch");
+    }
+    aggregation
+        .accumulate(7, SumState(1e16))
+        .expect("residual sum");
+    let groups = aggregation.drain().expect("merge partial sums");
+    assert_eq!(groups[&7].0, 1.0, "residual, first batch, second batch");
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
+fn partition_drain_admits_a_batch_larger_than_its_decoded_window() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 3000, 1);
+    let fail = Arc::new(AtomicBool::new(false));
+    for key in 0_u64..128 {
+        aggregation
+            .accumulate(
+                key,
+                FlakyState {
+                    value: key,
+                    fail: Arc::clone(&fail),
+                },
+            )
+            .expect("partial state");
+    }
+    // The file encodes 2048 bytes, and decoding all at once charges 4096.
+    aggregation.spill_partition().expect("write batch");
+    assert_eq!(aggregation.total_spilled_bytes, 2048);
+    let mut count = 0;
+    aggregation
+        .try_drain_partitions(
+            128,
+            |groups| {
+                count += groups.len();
+                for (key, state) in groups {
+                    assert_eq!(key, state.value);
+                }
+                Ok(())
+            },
+            std::convert::identity,
+        )
+        .expect("the budget covers each decoded partition");
+    assert_eq!(count, 128);
+    assert_no_owned_files(directory.path());
+}
+
+#[test]
+fn partition_drain_budgets_decoding_per_input_range() {
+    let directory = tempfile::tempdir().expect("private spill");
+    let mut aggregation = SpilledHashAgg::new(directory.path(), 48, 1);
+    let fail = Arc::new(AtomicBool::new(false));
+    for value in [5, 6] {
+        aggregation
+            .accumulate(
+                7_u64,
+                FlakyState {
+                    value,
+                    fail: Arc::clone(&fail),
+                },
+            )
+            .expect("partial state");
+        aggregation.spill_partition().expect("write batch");
+    }
+    aggregation
+        .try_drain_partitions(
+            1,
+            |groups| {
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[&7].value, 11);
+                Ok(())
+            },
+            std::convert::identity,
+        )
+        .expect("each range fits the decode budget, and their key merges in place");
+    assert_no_owned_files(directory.path());
 }
 
 #[test]

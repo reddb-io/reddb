@@ -1,46 +1,15 @@
-//! Hash-aggregation spill helper — Fase 4 P4 building block.
+//! Hash aggregation with query-local spill files.
 //!
-//! Provides a `SpilledHashAgg` data structure that holds an
-//! in-memory hash table plus zero or more on-disk batch files.
-//! When the in-memory table exceeds `mem_limit_bytes`, callers
-//! invoke `spill_partition` to write a batch to a temporary file
-//! and free the corresponding entries from the hash map. The
-//! `drain` step reads all spilled batches back, merges them with
-//! whatever is still in memory, and produces the final aggregated
-//! output.
-//!
-//! Mirrors PostgreSQL's `nodeAgg.c::hashagg_spill_*` family
-//! modulo features we don't have:
-//!
-//! - No tape-based recursion: PG does N-way repartitioning when a
-//!   spilled batch itself doesn't fit. Week 4 here just rewinds and
-//!   reads each batch back in full. If a single batch exceeds
-//!   memory we return an error so the caller can switch to
-//!   sort-based aggregation.
-//! - No parallel spill: single producer, single consumer.
-//! - No on-disk hash format: each spill batch is a plain
-//!   serialised `Vec<(GroupKey, AggState)>` — small overhead but
-//!   simple to read back.
-//!
-//! The module is **not yet wired** into `executors/aggregation.rs`.
-//! Wiring happens in a follow-up commit when the aggregation
-//! executor learns to track its current memory footprint and
-//! call `spill_partition` from inside its insert loop.
-//!
-//! ## Type parameters
-//!
-//! - `K` — the group key. Must be `Hash + Eq + Clone + Serialize`
-//!   so it can both index the hash map and round-trip through
-//!   the spill file.
-//! - `S` — the aggregation state per group. Must be `Clone +
-//!   Serialize + Mergeable` so spilled batches can be combined
-//!   with the in-memory state during drain.
+//! Each batch file stores the same hash partitions in contiguous ranges.
+//! The query executor merges and emits one partition at a time.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::hash::Hash;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::hash::{BuildHasher, Hash, RandomState};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+const PARTITION_COUNT: usize = 32;
 
 /// Trait implemented by any aggregation state that can absorb
 /// another value of its own type. Used by the drain step to merge
@@ -68,6 +37,8 @@ pub enum SpillError {
     /// even after offloading. Caller should fall back to
     /// sort-based aggregation.
     BatchTooLarge { size: usize, limit: usize },
+    /// The partition merge exceeded its group budget.
+    PartitionTooLarge { limit: usize },
     /// Encoding / decoding of a key / state failed during
     /// round-trip.
     Codec(String),
@@ -86,6 +57,9 @@ impl std::fmt::Display for SpillError {
             Self::BatchTooLarge { size, limit } => {
                 write!(f, "spill batch {size} bytes exceeds limit {limit}")
             }
+            Self::PartitionTooLarge { limit } => {
+                write!(f, "spill partition exceeds its {limit}-group memory limit")
+            }
             Self::Codec(msg) => write!(f, "spill codec: {msg}"),
         }
     }
@@ -97,6 +71,13 @@ impl std::error::Error for SpillError {}
 /// the aggregator through every read/error path; readers close before cleanup.
 struct SpillBatch {
     path: PathBuf,
+    bytes: u64,
+    partitions: [SpillRange; PARTITION_COUNT],
+}
+
+#[derive(Clone, Copy, Default)]
+struct SpillRange {
+    offset: u64,
     bytes: u64,
     entries: usize,
 }
@@ -316,6 +297,8 @@ where
 {
     /// In-memory hash table. Cleared after each spill.
     table: HashMap<K, S>,
+    // A query-local seed routes equal keys to the same partition in every batch.
+    partition_hash: RandomState,
     /// Estimated bytes-per-(key, state) pair. Used to compute
     /// when to spill — a rough proxy for actual heap usage.
     /// Callers can tune by passing a more accurate value.
@@ -372,6 +355,7 @@ where
     ) -> Self {
         Self {
             table: HashMap::new(),
+            partition_hash: RandomState::new(),
             avg_entry_bytes,
             mem_limit_bytes,
             spill_dir,
@@ -384,8 +368,7 @@ where
 
     /// Insert or update an aggregation state for the given key.
     /// `accumulate` triggers a spill when the in-memory table's
-    /// estimated footprint exceeds the configured limit. Returns
-    /// the key/state pair after the merge so callers can chain.
+    /// estimated footprint exceeds the configured limit.
     pub fn accumulate(&mut self, key: K, increment: S) -> Result<(), SpillError> {
         match self.table.get_mut(&key) {
             Some(existing) => existing.merge(increment),
@@ -411,6 +394,10 @@ where
         estimated > self.mem_limit_bytes
     }
 
+    fn partition_index(hash: &RandomState, key: &K) -> usize {
+        (hash.hash_one(key) % PARTITION_COUNT as u64) as usize
+    }
+
     /// Write the entire in-memory table to a new spill batch file
     /// and clear the table. Updates the spill diagnostics. Caller
     /// is free to keep accumulating after this returns — the
@@ -431,23 +418,32 @@ where
         let mut batch = SpillBatch {
             path,
             bytes: 0,
-            entries: self.table.len(),
+            partitions: [SpillRange::default(); PARTITION_COUNT],
         };
         let mut writer = BufWriter::new(file);
+        let mut partitions: [Vec<_>; PARTITION_COUNT] = std::array::from_fn(|_| Vec::new());
+        // Borrow the entries so a failed encode or flush leaves the groups available for retry.
+        for (key, state) in &self.table {
+            partitions[Self::partition_index(&self.partition_hash, key)].push((key, state));
+        }
         let mut bytes_written = 0usize;
-        // Borrow rather than clone or drain: a failed encoder/flush leaves the
-        // original groups available for retry, and the partial file is removed.
-        for (k, s) in &self.table {
-            bytes_written = bytes_written
-                .checked_add(k.encode(&mut writer)?)
-                .ok_or_else(|| SpillError::Codec("spill byte count overflow".into()))?;
-            bytes_written = bytes_written
-                .checked_add(s.encode(&mut writer)?)
-                .ok_or_else(|| SpillError::Codec("spill byte count overflow".into()))?;
+        let overflow = || SpillError::Codec("spill byte count overflow".into());
+        for (range, entries) in batch.partitions.iter_mut().zip(partitions) {
+            let offset = bytes_written;
+            range.entries = entries.len();
+            for (key, state) in entries {
+                bytes_written = bytes_written
+                    .checked_add(key.encode(&mut writer)?)
+                    .ok_or_else(overflow)?;
+                bytes_written = bytes_written
+                    .checked_add(state.encode(&mut writer)?)
+                    .ok_or_else(overflow)?;
+            }
+            range.offset = u64::try_from(offset).map_err(|_| overflow())?;
+            range.bytes = u64::try_from(bytes_written - offset).map_err(|_| overflow())?;
         }
         writer.flush()?;
-        batch.bytes = u64::try_from(bytes_written)
-            .map_err(|_| SpillError::Codec("spill byte count overflow".into()))?;
+        batch.bytes = u64::try_from(bytes_written).map_err(|_| overflow())?;
         let total_bytes = self
             .total_spilled_bytes
             .checked_add(batch.bytes)
@@ -459,64 +455,143 @@ where
         Ok(())
     }
 
-    /// Consume the aggregator and return the final merged state
-    /// for every group. Reads every spilled batch back into a
-    /// new in-memory hash table, merges with whatever the
-    /// accumulator left in place, and yields the unified set.
-    ///
-    /// Both encoded size and cumulative decoded allocations of each batch must
-    /// fit `mem_limit_bytes`. Decoding shares one allowance across all entries,
-    /// not one per entry. The running merge table still needs separate shared
-    /// accounting; this local decode allowance does not bound its growth.
-    pub fn drain(mut self) -> Result<HashMap<K, S>, SpillError> {
-        // The current `table` is the most recent in-memory chunk
-        // that hasn't been spilled — start the merge from it.
-        let mut merged = std::mem::take(&mut self.table);
-        for batch in self.spilled_batches {
-            let file = File::open(&batch.path)?;
-            let metadata = file.metadata()?;
-            let file_bytes = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-            if self.mem_limit_bytes > 0 && file_bytes > self.mem_limit_bytes {
-                return Err(SpillError::BatchTooLarge {
-                    size: file_bytes,
-                    limit: self.mem_limit_bytes,
-                });
-            }
-            if metadata.len() != batch.bytes {
-                return Err(SpillError::Codec(
-                    "spill batch length changed after publication".into(),
-                ));
-            }
-            let mut reader = BufReader::new(file);
-            let mut budget = SpillDecodeBudget::new(if self.mem_limit_bytes == 0 {
-                DEFAULT_SPILL_DECODE_BYTES
-            } else {
-                self.mem_limit_bytes
+    /// Collect all groups for callers that require an owned map.
+    pub fn drain(self) -> Result<HashMap<K, S>, SpillError> {
+        if self.spilled_batches.is_empty() {
+            return Ok(self.table);
+        }
+        let mut groups = HashMap::new();
+        self.drain_partitions(
+            None,
+            |partition| {
+                groups.extend(partition);
+                Ok(())
+            },
+            std::convert::identity,
+        )?;
+        Ok(groups)
+    }
+
+    /// Merge one partition at a time, checking the group ceiling before growing
+    /// its map. A group keeps the original fold order: residual state first,
+    /// then older spill batches in creation order.
+    pub fn try_drain_partitions<E>(
+        self,
+        groups_max: usize,
+        visit: impl FnMut(HashMap<K, S>) -> Result<(), E>,
+        spill_error: impl Fn(SpillError) -> E,
+    ) -> Result<(), E> {
+        self.drain_partitions(Some(groups_max), visit, spill_error)
+    }
+
+    fn drain_partitions<E>(
+        self,
+        groups_max: Option<usize>,
+        mut visit: impl FnMut(HashMap<K, S>) -> Result<(), E>,
+        spill_error: impl Fn(SpillError) -> E,
+    ) -> Result<(), E> {
+        if self.spilled_batches.is_empty() {
+            return visit(self.table);
+        }
+
+        let mut residual: [Vec<_>; PARTITION_COUNT] = std::array::from_fn(|_| Vec::new());
+        for (key, state) in self.table {
+            residual[Self::partition_index(&self.partition_hash, &key)].push((key, state));
+        }
+        let decode_limit = if self.mem_limit_bytes == 0 {
+            DEFAULT_SPILL_DECODE_BYTES
+        } else {
+            self.mem_limit_bytes
+        };
+        // Collecting the entire map keeps the legacy per-file allowance. A
+        // partition visitor bounds its merge map by group count and budgets
+        // each input range independently, since decoding can allocate scratch.
+        let partitioned = groups_max.is_some();
+        let groups_max = groups_max.unwrap_or(usize::MAX);
+        let mut batch_budgets = Vec::new();
+        if !partitioned {
+            batch_budgets.resize_with(self.spilled_batches.len(), || {
+                SpillDecodeBudget::new(decode_limit)
             });
-            for _ in 0..batch.entries {
-                let key = K::decode_with_budget(&mut reader, &mut budget)?.ok_or_else(|| {
-                    SpillError::Codec("spill batch ended before its published entry count".into())
-                })?;
-                let state = match S::decode_with_budget(&mut reader, &mut budget)? {
-                    Some(s) => s,
-                    None => {
-                        return Err(SpillError::Codec(
-                            "spill batch ended mid-entry: state missing".to_string(),
-                        ))
-                    }
-                };
-                match merged.get_mut(&key) {
-                    Some(existing) => existing.merge(state),
-                    None => {
-                        merged.insert(key, state);
-                    }
-                }
+        }
+        for (index, residual) in residual.into_iter().enumerate() {
+            if residual.len() > groups_max {
+                return Err(spill_error(SpillError::PartitionTooLarge {
+                    limit: groups_max,
+                }));
             }
-            if read_spill_header::<_, 1>(&mut reader)?.is_some() {
-                return Err(SpillError::Codec("spill batch has trailing entries".into()));
+            let mut groups = HashMap::<K, S>::from_iter(residual);
+            for (batch_index, batch) in self.spilled_batches.iter().enumerate() {
+                let mut range_budget = SpillDecodeBudget::new(decode_limit);
+                let budget = batch_budgets
+                    .get_mut(batch_index)
+                    .unwrap_or(&mut range_budget);
+                let size = if partitioned {
+                    batch.partitions[index].bytes
+                } else {
+                    batch.bytes
+                };
+                let size = usize::try_from(size).unwrap_or(usize::MAX);
+                if self.mem_limit_bytes > 0 && size > self.mem_limit_bytes {
+                    return Err(spill_error(SpillError::BatchTooLarge {
+                        size,
+                        limit: self.mem_limit_bytes,
+                    }));
+                }
+                Self::merge_range(batch, index, groups_max, budget, &mut groups)
+                    .map_err(&spill_error)?;
+            }
+            if !groups.is_empty() {
+                visit(groups)?;
             }
         }
-        Ok(merged)
+        Ok(())
+    }
+
+    fn merge_range(
+        batch: &SpillBatch,
+        index: usize,
+        groups_max: usize,
+        budget: &mut SpillDecodeBudget,
+        groups: &mut HashMap<K, S>,
+    ) -> Result<(), SpillError> {
+        use std::collections::hash_map::Entry;
+
+        let range = batch.partitions[index];
+        if range.entries == 0 {
+            return Ok(());
+        }
+        let mut file = File::open(&batch.path)?;
+        let file_bytes = file.metadata()?.len();
+        if file_bytes != batch.bytes {
+            return Err(SpillError::Codec(
+                "spill batch length changed after publication".into(),
+            ));
+        }
+        file.seek(SeekFrom::Start(range.offset))?;
+        let mut reader = BufReader::new(file.take(range.bytes));
+        for _ in 0..range.entries {
+            let key = K::decode_with_budget(&mut reader, budget)?.ok_or_else(|| {
+                SpillError::Codec("spill batch ended before its published entry count".into())
+            })?;
+            let state = S::decode_with_budget(&mut reader, budget)?.ok_or_else(|| {
+                SpillError::Codec("spill batch ended mid-entry: state missing".into())
+            })?;
+            let full = groups.len() >= groups_max;
+            match groups.entry(key) {
+                Entry::Occupied(mut entry) => entry.get_mut().merge(state),
+                Entry::Vacant(_) if full => {
+                    return Err(SpillError::PartitionTooLarge { limit: groups_max });
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(state);
+                }
+            }
+        }
+        if read_spill_header::<_, 1>(&mut reader)?.is_some() {
+            return Err(SpillError::Codec("spill batch has trailing entries".into()));
+        }
+        Ok(())
     }
 
     /// Number of spill batches currently on disk. Diagnostic
