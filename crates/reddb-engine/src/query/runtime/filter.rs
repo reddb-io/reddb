@@ -37,6 +37,56 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
     table_name: Option<&str>,
     table_alias: Option<&str>,
 ) -> Result<bool, H::Error> {
+    evaluate_filter_truth(host, record, filter, table_name, table_alias)
+        .map(|truth| truth == Some(true))
+}
+
+fn evaluate_filter_truth<H: FilterHost>(
+    host: &H,
+    record: &UnifiedRecord,
+    filter: &Filter,
+    table_name: Option<&str>,
+    table_alias: Option<&str>,
+) -> Result<Option<bool>, H::Error> {
+    let evaluate = |child| evaluate_filter_truth(host, record, child, table_name, table_alias);
+    match filter {
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            let decisive = matches!(filter, Filter::Or(..));
+            let left = evaluate(left)?;
+            if left == Some(decisive) {
+                return Ok(left);
+            }
+            let right = evaluate(right)?;
+            Ok(if right == Some(decisive) {
+                right
+            } else {
+                left.zip(right).map(|_| !decisive)
+            })
+        }
+        Filter::Not(inner) => evaluate(inner).map(|truth| truth.map(|value| !value)),
+        Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs,
+        } if rhs.any_array_operand().is_some() => {
+            let array = rhs.any_array_operand().expect("ANY operand checked");
+            let left = host.evaluate_expression(lhs)?.unwrap_or(Value::Null);
+            let array = host.evaluate_expression(array)?.unwrap_or(Value::Null);
+            super::values::equal_any(&left, &array, |left, right| {
+                host.try_compare_values(left, right, CompareOp::Eq)
+            })
+        }
+        _ => evaluate_filter_leaf(host, record, filter, table_name, table_alias).map(Some),
+    }
+}
+
+fn evaluate_filter_leaf<H: FilterHost>(
+    host: &H,
+    record: &UnifiedRecord,
+    filter: &Filter,
+    table_name: Option<&str>,
+    table_alias: Option<&str>,
+) -> Result<bool, H::Error> {
     let resolve_filter_field = |record: &UnifiedRecord,
                                 field: &FieldRef,
                                 table_name: Option<&str>,
@@ -76,39 +126,9 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
                 _ => false,
             },
         ),
-        Filter::And(left, right) => Ok(evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            left,
-            table_name,
-            table_alias,
-        )? && evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            right,
-            table_name,
-            table_alias,
-        )?),
-        Filter::Or(left, right) => Ok(evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            left,
-            table_name,
-            table_alias,
-        )? || evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            right,
-            table_name,
-            table_alias,
-        )?),
-        Filter::Not(inner) => Ok(!evaluate_runtime_filter_result_with_host(
-            host,
-            record,
-            inner,
-            table_name,
-            table_alias,
-        )?),
+        Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
+            unreachable!("boolean filter is handled before leaf evaluation")
+        }
         Filter::IsNull(field) => Ok(
             resolve_filter_field(record, field, table_name, table_alias)?
                 .map(|value| value == Value::Null)

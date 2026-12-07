@@ -76,6 +76,13 @@ jobs:
           LOG_FILE: ${{ runner.temp }}/reddb-pgwire360.log
         run: bash tests/pgwire_clients/run.sh
 
+      - name: Exercise NetBird network operations against RedDB and PostgreSQL
+        run: |
+          python3 -m venv "$RUNNER_TEMP/netbird-probe"
+          "$RUNNER_TEMP/netbird-probe/bin/pip" install cryptography
+          "$RUNNER_TEMP/netbird-probe/bin/python" tests/pgwire_clients/netbird_management.py --postgres-control
+          "$RUNNER_TEMP/netbird-probe/bin/python" tests/pgwire_clients/netbird_management.py --red target/debug/red
+
       - name: Compare live PostgreSQL clients and server replies
         if: inputs.compare_postgres
         run: python3 -B tests/pgwire_clients/client_matrix.py --red target/debug/red --json "$RUNNER_TEMP/pgwire-matrix.json"

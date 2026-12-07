@@ -1135,8 +1135,13 @@ impl<'a> Parser<'a> {
                 // `30 m`, `1 h`, `90 d` all parse identically.
                 let value = self.parse_float()?;
                 let unit = self.parse_duration_unit()?;
+                let column = self
+                    .consume(&Token::On)?
+                    .then(|| self.expect_ident_or_keyword())
+                    .transpose()?;
                 Ok(AlterOperation::SetRetention {
                     duration_ms: (value * unit) as u64,
+                    column,
                 })
             } else {
                 Err(ParseError::expected(
@@ -2409,7 +2414,7 @@ mod tests {
         ));
         assert!(matches!(
             &alter.operations[12],
-            AlterOperation::SetRetention { duration_ms } if *duration_ms == 7_200_000
+            AlterOperation::SetRetention { duration_ms, column: None } if *duration_ms == 7_200_000
         ));
         assert!(matches!(
             &alter.operations[13],

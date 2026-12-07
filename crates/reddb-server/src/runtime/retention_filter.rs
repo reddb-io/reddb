@@ -39,6 +39,9 @@ pub(super) fn retained_rows(
     contract: Option<&CollectionContract>,
 ) -> Option<impl Fn(&UnifiedRecord) -> bool> {
     let contract = contract?;
+    if contract.retention_column.is_some() {
+        return None;
+    }
     let retention_ms = contract.retention_duration_ms?;
     let ts_column = resolve_timestamp_column(contract)?;
     let now_ms = current_unix_ms();
@@ -57,8 +60,39 @@ pub(super) fn retained_rows(
     })
 }
 
+/// Apply the explicit policy to the source row before projection and aggregation.
+pub(crate) fn explicit_policy_expired(
+    contract: &CollectionContract,
+    entity: &crate::storage::UnifiedEntity,
+    now_ms: u64,
+) -> bool {
+    let Some((column, retention_ms)) = contract
+        .retention_column
+        .as_deref()
+        .zip(contract.retention_duration_ms)
+    else {
+        return false;
+    };
+    let timestamp = entity
+        .data
+        .as_row()
+        .and_then(|row| row.get_field(column))
+        .and_then(|value| match value {
+            Value::Timestamp(seconds) => Some(i128::from(*seconds) * 1_000),
+            Value::TimestampMs(millis) => Some(i128::from(*millis)),
+            Value::Date(days) => Some(i128::from(*days) * 86_400_000),
+            _ => None,
+        });
+    // An older row may predate the addition of the NOT NULL column.
+    // An absent value does not provide evidence that it is safe to delete.
+    timestamp.is_some_and(|ts| ts + i128::from(retention_ms) <= i128::from(now_ms))
+}
+
 /// Resolve which column carries the row's timestamp for retention.
 pub(crate) fn resolve_timestamp_column(contract: &CollectionContract) -> Option<String> {
+    if let Some(column) = &contract.retention_column {
+        return Some(column.clone());
+    }
     if contract.timestamps_enabled {
         return Some("created_at".to_string());
     }
@@ -106,6 +140,75 @@ mod tests {
     use crate::storage::query::unified::{sys_key_created_at, UnifiedRecord};
     use std::sync::Arc;
 
+    #[test]
+    fn explicit_retention_sweeps_at_the_deadline() {
+        let runtime = crate::RedDBRuntime::in_memory().unwrap();
+        let now_ms = super::current_unix_ms() as u64;
+        let event_time = now_ms + 3_600_000;
+        for sql in [
+            "CREATE TABLE retention_boundary (id INT, occurred_at TIMESTAMPMS NOT NULL)"
+                .to_string(),
+            format!("INSERT INTO retention_boundary (id, occurred_at) VALUES (1, {event_time})"),
+            "ALTER COLLECTION retention_boundary SET RETENTION 1500 ms ON occurred_at".to_string(),
+        ] {
+            runtime
+                .execute_query(&sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let select = "SELECT id FROM retention_boundary";
+        runtime.sweep_retention_tick_at(1024, event_time + 1_499);
+        assert_eq!(
+            runtime.execute_query(select).unwrap().result.records.len(),
+            1
+        );
+        runtime.sweep_retention_tick_at(1024, event_time + 1_500);
+        runtime
+            .execute_query("ALTER COLLECTION retention_boundary UNSET RETENTION")
+            .unwrap();
+        assert!(runtime
+            .execute_query(select)
+            .unwrap()
+            .result
+            .records
+            .is_empty());
+    }
+
+    #[test]
+    fn per_row_ttl_sweeps_at_the_projected_deadline() {
+        let runtime = crate::RedDBRuntime::in_memory().unwrap();
+        runtime
+            .execute_query("CREATE TABLE ttl_boundary (id INT)")
+            .unwrap();
+        runtime
+            .execute_query("INSERT INTO ttl_boundary (id) VALUES (1) WITH TTL 1 h")
+            .unwrap();
+        runtime
+            .execute_query("INSERT INTO ttl_boundary (id) VALUES (2)")
+            .unwrap();
+        let db = runtime.db();
+        let manager = db.store().get_collection("ttl_boundary").unwrap();
+        let entries = manager.metadata_expiry_entries();
+        assert_eq!(entries.len(), 1);
+        let (deadline, id) = entries[0];
+        let entity = manager.get(id).unwrap();
+        assert_eq!(deadline, entity.created_at * 1_000 + 3_600_000);
+        assert!(!db
+            .try_entity_expired_at("ttl_boundary", &entity, deadline - 1)
+            .unwrap());
+        assert!(db
+            .try_entity_expired_at("ttl_boundary", &entity, deadline)
+            .unwrap());
+        assert_eq!(runtime.sweep_individual_ttl_tick_at(1024, deadline - 1), 0);
+        assert_eq!(runtime.sweep_individual_ttl_tick_at(1024, deadline), 1);
+        let rows = runtime
+            .execute_query("SELECT id FROM ttl_boundary")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
+    }
+
     fn base_contract() -> CollectionContract {
         CollectionContract {
             graph_contract: None,
@@ -136,7 +239,8 @@ mod tests {
             analytics_config: Vec::new(),
             session_key: None,
             session_gap_ms: None,
-            retention_duration_ms: Some(60_000), // 1 minute
+            retention_duration_ms: Some(60_000),
+            retention_column: None, // 1 minute
             analytical_storage: None,
 
             ai_policy: None,

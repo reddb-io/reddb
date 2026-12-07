@@ -1053,6 +1053,47 @@ impl RedDBRuntime {
 
         let mut messages = Vec::new();
         let existing_contract = self.inner.db.collection_contract(&query.name);
+        let mut proposed_contract = existing_contract
+            .clone()
+            .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
+        apply_alter_operations_to_contract(&mut proposed_contract, &query.operations);
+        if let Some(column) = proposed_contract.retention_column.as_ref() {
+            if proposed_contract.declared_model != crate::catalog::CollectionModel::Table
+                || self.inner.db.hypertables().get(&query.name).is_some()
+            {
+                return Err(RedDBError::Query(
+                    "SET RETENTION ... ON applies to tables with declared temporal columns"
+                        .to_string(),
+                ));
+            }
+            let valid = proposed_contract.declared_columns.iter().any(|declared| {
+                declared.name == *column
+                    && declared.not_null
+                    && matches!(
+                        reddb_types::DataType::from_sql_name(&declared.data_type),
+                        Some(
+                            reddb_types::DataType::Timestamp
+                                | reddb_types::DataType::TimestampMs
+                                | reddb_types::DataType::Date
+                        )
+                    )
+            });
+            if !valid {
+                return Err(RedDBError::Query(format!(
+                    "retention column '{column}' in '{}' must be a declared temporal NOT NULL column",
+                    query.name
+                )));
+            }
+            if query.operations.iter().any(|operation| match operation {
+                AlterOperation::DropColumn(name) => name == column,
+                AlterOperation::RenameColumn { from, to } => from == column || to == column,
+                _ => false,
+            }) {
+                return Err(RedDBError::Query(format!(
+                    "unset retention before dropping or renaming its column '{column}'"
+                )));
+            }
+        }
         for operation in &query.operations {
             if let AlterOperation::SetDescription {
                 column: Some(name), ..
@@ -1312,7 +1353,10 @@ impl RedDBRuntime {
                         query.name
                     ));
                 }
-                AlterOperation::SetRetention { duration_ms } => {
+                AlterOperation::SetRetention {
+                    duration_ms,
+                    column,
+                } => {
                     // Issue #580 — validate that the collection has a
                     // timestamp column the lazy-on-scan filter can key
                     // off. Without one there is no anchor for "older
@@ -1323,7 +1367,10 @@ impl RedDBRuntime {
                         .as_ref()
                         .map(retention_timestamp_column_exists)
                         .unwrap_or(false);
-                    if !has_ts_column {
+                    if column.is_none()
+                        && proposed_contract.retention_column.is_none()
+                        && !has_ts_column
+                    {
                         return Err(RedDBError::Query(format!(
                             "ALTER COLLECTION SET RETENTION: '{}' has no timestamp \
                              column — declare a TIMESTAMP/TIMESTAMPMS/DATETIME column \
@@ -1332,8 +1379,11 @@ impl RedDBRuntime {
                             query.name
                         )));
                     }
+                    let anchor = column
+                        .as_ref()
+                        .map_or_else(String::new, |name| format!(" using '{name}'"));
                     messages.push(format!(
-                        "retention set to {duration_ms} ms on '{}'",
+                        "retention set to {duration_ms} ms on '{}'{anchor}",
                         query.name
                     ));
                 }
@@ -2346,6 +2396,7 @@ fn default_collection_contract_for_existing_table(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -2388,6 +2439,7 @@ fn keyed_collection_contract(
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -2431,6 +2483,7 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -2469,6 +2522,7 @@ fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::Col
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,
@@ -2671,11 +2725,18 @@ fn apply_alter_operations_to_contract(
             // `signed_writes_kind::{add,revoke}_signer`. Nothing to fold
             // into the column-shaped contract.
             AlterOperation::AddSigner { .. } | AlterOperation::RevokeSigner { .. } => {}
-            AlterOperation::SetRetention { duration_ms } => {
+            AlterOperation::SetRetention {
+                duration_ms,
+                column,
+            } => {
                 contract.retention_duration_ms = Some(*duration_ms);
+                if let Some(column) = column {
+                    contract.retention_column = Some(column.clone());
+                }
             }
             AlterOperation::UnsetRetention => {
                 contract.retention_duration_ms = None;
+                contract.retention_column = None;
             }
             // Issue #801 — fold analytics lifecycle into the WAL-backed
             // `analytics_config` so the change is durable and the
@@ -3059,6 +3120,7 @@ fn event_queue_collection_contract(queue: &str) -> crate::physical::CollectionCo
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
 
         ai_policy: None,

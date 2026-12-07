@@ -957,6 +957,7 @@ fn mcp_client_param(value: &reddb::json::Value) -> Result<reddb_client::Value, S
         ParamValue::Text(value) => Ok(Value::Text(value)),
         ParamValue::Bytes(value) => Ok(Value::Bytes(value)),
         ParamValue::Vector(value) => Ok(Value::Vector(value)),
+        ParamValue::Array(_) => Err("remote MCP parameters do not support SQL arrays".to_string()),
         ParamValue::Json(value) => {
             let json = reddb::json::from_slice(&value)
                 .map_err(|error| format!("invalid JSON parameter: {error}"))?;

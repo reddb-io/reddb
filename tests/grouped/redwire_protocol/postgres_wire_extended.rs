@@ -599,16 +599,22 @@ async fn postgres_extended_ask_binds_question_and_returns_canonical_row() {
 }
 
 async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
     // The ASK fixture provides a synthesis response. Configure its runtime
     // directly because PG session SET commands only receive an acknowledgement.
     runtime
         .execute_query("SET CONFIG ai.ask.planner = false")
         .expect("configure the ASK synthesis fixture");
+    start_server_with_runtime(runtime).await
+}
+
+async fn start_server_with_runtime(
+    runtime: Arc<RedDBRuntime>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
         ..PgWireConfig::default()
@@ -848,4 +854,89 @@ fn decode_error_message(body: &[u8]) -> Option<String> {
 fn push_pg_cstring(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(value.as_bytes());
     out.push(0);
+}
+
+#[tokio::test]
+async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("retention.rdb");
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE legacy_retention (id INT, event_time TIMESTAMP) WITH timestamps = true",
+        "INSERT INTO legacy_retention (id, event_time) VALUES (42, 1) WITH TTL 1 h",
+        "ALTER TABLE legacy_retention SET RETENTION 30 d",
+        "CREATE TABLE explicit_retention (id INT, first_time TIMESTAMP NOT NULL, event_time TIMESTAMP NOT NULL)",
+        "INSERT INTO explicit_retention (id, first_time, event_time) VALUES (1, 4000000000, 1), (2, 1, 4000000000)",
+    ] {
+        runtime.execute_query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    runtime.checkpoint().unwrap();
+    drop(runtime);
+
+    let (address, server) = start_server_with_runtime(Arc::new(open())).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    write_startup(&mut stream).await;
+    read_until_ready(&mut stream).await;
+    let queries = [
+        "SELECT id, created_at, updated_at FROM legacy_retention",
+        "ALTER TABLE explicit_retention SET RETENTION 30 d ON event_time",
+        "SELECT id FROM explicit_retention ORDER BY id LIMIT 1",
+        "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'legacy_retention'",
+    ];
+    for (index, sql) in queries.into_iter().enumerate() {
+        write_frontend_frame(&mut stream, b'Q', query_body(sql)).await;
+        let frames = read_until_ready(&mut stream).await;
+        assert!(
+            !frames.iter().any(|(tag, _)| *tag == b'E'),
+            "{sql}: {frames:?}"
+        );
+        let rows: Vec<_> = frames
+            .iter()
+            .filter(|(tag, _)| *tag == b'D')
+            .map(|(_, body)| decode_data_row(body))
+            .collect();
+        if index == 0 {
+            let columns = &frames.iter().find(|(tag, _)| *tag == b'T').unwrap().1;
+            assert_eq!(
+                decode_row_description(columns),
+                ["id", "created_at", "updated_at"]
+                    .into_iter()
+                    .map(|name| (name.to_owned(), PgOid::Int8.as_u32()))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][0].as_deref(), Some(b"42".as_slice()));
+        } else if index == 2 {
+            assert_eq!(rows, vec![vec![Some(b"2".to_vec())]]);
+        } else if index == 3 {
+            let columns = &frames.iter().find(|(tag, _)| *tag == b'T').unwrap().1;
+            let columns = decode_row_description(columns);
+            let name = columns
+                .iter()
+                .position(|(name, _)| name == "column_name")
+                .unwrap();
+            let sql_type = columns
+                .iter()
+                .position(|(name, _)| name == "data_type")
+                .unwrap();
+            assert!(
+                rows.iter().any(|row| {
+                    row[name].as_deref() == Some(b"created_at".as_slice())
+                        && row[sql_type].as_deref() == Some(b"bigint".as_slice())
+                }),
+                "{rows:?}"
+            );
+        }
+    }
+    write_frontend_frame(&mut stream, b'X', Vec::new()).await;
+    server.abort();
+    let _ = server.await;
 }

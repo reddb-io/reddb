@@ -567,6 +567,13 @@ impl RedDBRuntime {
             entry.result.engine,
             "runtime-table" | "runtime-table-rls" | "runtime-join" | "runtime-join-rls"
         ) && !entry.scopes.is_empty();
+        if entry
+            .scopes
+            .iter()
+            .any(|scope| self.inner.db.collection_has_timed_visibility(scope))
+        {
+            return false;
+        }
         if runtime_table_entry
             && entry
                 .scopes

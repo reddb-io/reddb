@@ -716,7 +716,11 @@ impl StatementExecutionFrame {
         scopes: HashSet<String>,
         range: Option<crate::storage::unified::store::ResultCacheRange>,
     ) {
-        if self.should_write_result_cache(result) {
+        if self.should_write_result_cache(result)
+            && !scopes
+                .iter()
+                .any(|scope| runtime.db().collection_has_timed_visibility(scope))
+        {
             runtime.put_result_cache_entry(
                 self.cache_key(),
                 RuntimeResultCacheEntry {

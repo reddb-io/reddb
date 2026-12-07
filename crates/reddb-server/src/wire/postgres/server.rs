@@ -1635,11 +1635,7 @@ fn rewrite_pg_parameter_casts(sql: &str) -> String {
             let param_end = pos;
             pos += 2;
             let type_start = pos;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'.'))
-            {
-                pos += 1;
-            }
+            pos = pg_parameter_cast_end(bytes, pos);
             if type_start != pos {
                 out.push_str(&sql[cursor..param_start]);
                 out.push_str(&sql[param_start..param_end]);
@@ -1681,11 +1677,7 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
         }
         pos += 2;
         let type_start = pos;
-        while pos < bytes.len()
-            && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'.'))
-        {
-            pos += 1;
-        }
+        pos = pg_parameter_cast_end(bytes, pos);
         if type_start == pos {
             continue;
         }
@@ -1696,7 +1688,23 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
     out
 }
 
+fn pg_parameter_cast_end(bytes: &[u8], mut pos: usize) -> usize {
+    let start = pos;
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'.'))
+    {
+        pos += 1;
+    }
+    if pos != start && bytes[pos..].starts_with(b"[]") {
+        pos += 2;
+    }
+    pos
+}
+
 pub(super) fn pg_cast_type_oid(ty: &str) -> Option<u32> {
+    if let Some(element) = ty.strip_suffix("[]") {
+        return super::types::pg_array_oid(pg_cast_type_oid(element)?);
+    }
     let lower = ty.to_ascii_lowercase();
     let short = lower.rsplit('.').next().unwrap_or(lower.as_str());
     let oid = match short {
@@ -2866,16 +2874,16 @@ where
         Vec::new()
     };
 
-    // Peek at the first record for per-column type OIDs. When there's no
-    // data row we fall back to TEXT for every column — clients render
-    // empty result sets happily.
+    // A NULL cell carries no type. Use the first typed cell in each column so
+    // reordering a nullable result cannot turn a timestamp into text.
     let type_oids: Vec<PgOid> = columns
         .iter()
         .map(|col| {
             result
                 .records
-                .first()
-                .and_then(|r| record_get(r, col))
+                .iter()
+                .filter_map(|r| record_get(r, col))
+                .find(|value| !matches!(value, Value::Null))
                 .map(PgOid::from_value)
                 .unwrap_or(PgOid::Text)
         })
@@ -4099,6 +4107,54 @@ mod tests {
             Some("SET")
         );
         assert_eq!(pg_session_compat_command_tag("SELECT 1"), None);
+    }
+
+    #[tokio::test]
+    async fn nullable_timestamp_row_description_preserves_type_in_both_row_orders() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let timestamp = Value::TimestampMs(1_796_650_225_123);
+        for (cells, null_index) in [
+            ([Value::Null, timestamp.clone()], 1),
+            ([timestamp, Value::Null], 2),
+        ] {
+            let mut result = UnifiedResult::with_columns(vec!["last_login".into()]);
+            for cell in cells {
+                let mut record = UnifiedRecord::new();
+                record.set("last_login", cell);
+                result.push(record);
+            }
+            let result = RuntimeQueryResult {
+                query: "SELECT last_login FROM logins".into(),
+                mode: QueryMode::Sql,
+                statement: "select",
+                engine: "runtime",
+                result,
+                affected_rows: 0,
+                statement_type: "select",
+                bookmark: None,
+                notice: None,
+            };
+            let mut out = Vec::new();
+            emit_success_result(&mut out, (&runtime, None), &result)
+                .await
+                .unwrap();
+            let frames = decode_frames(&out);
+            assert_eq!(
+                frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+                b"TDDC"
+            );
+            let columns = decode_row_description(frames[0].1);
+            let timestamp_column = columns
+                .iter()
+                .position(|(name, _)| name == "last_login")
+                .unwrap();
+            assert_eq!(columns[timestamp_column].1, PgOid::TimestampTz.as_u32());
+            assert_eq!(
+                decode_data_row(frames[null_index].1)[timestamp_column],
+                None
+            );
+            assert!(decode_data_row(frames[3 - null_index].1)[timestamp_column].is_some());
+        }
     }
 
     #[tokio::test]

@@ -297,6 +297,9 @@ pub(crate) fn stream_runtime_table_source_scan(
         if let Some(cursor) = cursor {
             let schema = schema.clone();
             let table = table_name.clone();
+            let policy = db
+                .collection_contract_arc(&table)
+                .filter(|contract| contract.retention_column.is_some());
             let mut source = cursor.filter_map(move |entry| {
                 let (entity, metadata) = match entry {
                     Ok(record) => record,
@@ -305,7 +308,13 @@ pub(crate) fn stream_runtime_table_source_scan(
                 if let Err(error) = crate::runtime::function_budget::charge(1) {
                     return Some(Err(error));
                 }
-                if metadata.as_ref().is_some_and(|metadata| {
+                if policy.as_ref().is_some_and(|contract| {
+                    super::retention_filter::explicit_policy_expired(
+                        contract,
+                        &entity,
+                        crate::utils::now_unix_millis(),
+                    )
+                }) || metadata.as_ref().is_some_and(|metadata| {
                     RedDB::entity_metadata_expired_at(
                         &entity,
                         metadata,

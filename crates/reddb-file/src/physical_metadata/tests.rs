@@ -406,6 +406,8 @@ fn physical_collection_contract_round_trips() {
         session_key: Some("session_id".to_string()),
         session_gap_ms: Some(10_000),
         retention_duration_ms: Some(86_400_000),
+        retention_column: None,
+        retention_column: None,
         analytical_storage: Some(PhysicalAnalyticalStorageConfig {
             columnar: true,
             time_key: "ts".to_string(),
@@ -462,6 +464,7 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         session_key: None,
         session_gap_ms: None,
         retention_duration_ms: None,
+        retention_column: None,
         analytical_storage: None,
         ai_policy: Some(PhysicalAiPolicy {
             embed: Some(PhysicalAiEmbedPolicy {
