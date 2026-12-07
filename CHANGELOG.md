@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.49.6
+
+### Patch Changes
+
+- [`dfdcdc3`](https://github.com/reddb-io/reddb/commit/dfdcdc3a68a3cad8816e792368b5c93f60293c1f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Let tables opt into retention based on a declared timestamp column without changing existing schemas or row TTL behavior.
+
+- [`e6cfbf2`](https://github.com/reddb-io/reddb/commit/e6cfbf267c7788e54b3bc3274de9079453af2f5c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep PostgreSQL wire column types consistent when the first result row contains NULL and a later row contains a typed value.
+
+- [`3b9534f`](https://github.com/reddb-io/reddb/commit/3b9534f8eeb51137fc3fb1da13285ee7e3ac32f4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve declared SQL timestamp values in wildcard reads after reopening a stored database.
+
+- [`8c7b75f`](https://github.com/reddb-io/reddb/commit/8c7b75f1e8a5c3f5ed70d43bb8b1c6da53ee14cc) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept one-dimensional PostgreSQL bind arrays in equality predicates using `ANY`, including type inference for pgx and SQL NULL semantics.
+
 ## 1.49.5
 
 ### Patch Changes
