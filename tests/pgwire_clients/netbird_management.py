@@ -84,7 +84,14 @@ group = request("POST", "groups", {"name": "RedDB local qualification", "peers":
 assert any(item["id"] == group["id"] for item in request("GET", "groups"))
 request("DELETE", "groups/" + group["id"])
 assert all(item["id"] != group["id"] for item in request("GET", "groups")), "deleted group still listed"
-print("Management API passed: account read and group created, listed and deleted")
+networks = request("GET", "networks")
+assert isinstance(networks, list), "expected a list of networks"
+network = request("POST", "networks", {"name": "RedDB local qualification network"})
+network_path = "networks/" + network["id"]
+assert request("GET", network_path)["id"] == network["id"], "created network could not be read"
+assert any(item["id"] == network["id"] for item in request("GET", "networks"))
+request("DELETE", network_path)
+print("Management API passed: account read, group CRUD, network listing, creation and read-back")
 """
 
 
@@ -102,7 +109,7 @@ def tls_credentials(root):
                                       serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     password = secrets.token_hex(24)
     (root / "database.env").write_text(f"REDDB_USERNAME=wiretest\nREDDB_PASSWORD={password}\n")
-    dsn = f"postgres://wiretest:{password}@127.0.0.1:15432/reddb?sslmode=verify-full&sslrootcert=/root.crt"
+    dsn = f"postgres://wiretest:{password}@127.0.0.1:15432/reddb?sslmode=verify-full&sslrootcert=/root.crt&default_query_exec_mode=describe_exec"
     (root / "management.env").write_text(f"NETBIRD_STORE_ENGINE_POSTGRES_DSN={dsn}\n")
 
 
@@ -120,7 +127,7 @@ def qualify(red, tls=False):
         conf.write_text(json.dumps(config))
         server_options = []
         server_auth = ["--no-auth"]
-        app_options = ["-e", "NETBIRD_STORE_ENGINE_POSTGRES_DSN=postgres://reddb@127.0.0.1:15432/reddb"]
+        app_options = ["-e", "NETBIRD_STORE_ENGINE_POSTGRES_DSN=postgres://reddb@127.0.0.1:15432/reddb?sslmode=disable&default_query_exec_mode=describe_exec"]
         if tls:
             tls_credentials(root)
             server_options = ["--env-file", root / "database.env",

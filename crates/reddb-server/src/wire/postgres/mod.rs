@@ -35,6 +35,7 @@ pub mod protocol;
 pub mod server;
 pub mod types;
 
+mod arrays;
 mod catalog_views;
 mod copy_csv;
 mod parameters;

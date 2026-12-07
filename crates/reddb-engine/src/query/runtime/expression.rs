@@ -123,6 +123,15 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
         }
         Expr::BinaryOp { op, lhs, rhs, .. } => {
             let left = resolved!(evaluate(lhs)?);
+            if *op == BinOp::Eq {
+                if let Some(array) = rhs.any_array_operand() {
+                    let array = resolved!(evaluate(array)?);
+                    let result = super::values::equal_any(&left, &array, |left, right| {
+                        compare_values(host, left, right, CompareOp::Eq)
+                    })?;
+                    return Ok(Some(result.map_or(Value::Null, Value::Boolean)));
+                }
+            }
             if matches!((op, &left), (BinOp::And, Value::Boolean(false))) {
                 return Ok(Some(Value::Boolean(false)));
             }
