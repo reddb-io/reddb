@@ -23,6 +23,9 @@ fn unique_dir(prefix: &str) -> support::TempDataDir {
 #[test]
 fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    // This fixture gives each tick's two-position budget to the events table.
+    rt.execute_query("SET CONFIG control_events.retention = 'off'")
+        .expect("disable retention on the control-event ledger");
     let q = &rt;
 
     q.execute(ExecuteQueryInput {
