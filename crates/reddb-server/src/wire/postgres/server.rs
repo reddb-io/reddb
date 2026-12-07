@@ -2866,16 +2866,16 @@ where
         Vec::new()
     };
 
-    // Peek at the first record for per-column type OIDs. When there's no
-    // data row we fall back to TEXT for every column — clients render
-    // empty result sets happily.
+    // A NULL cell carries no type. Use the first typed cell in each column so
+    // reordering a nullable result cannot turn a timestamp into text.
     let type_oids: Vec<PgOid> = columns
         .iter()
         .map(|col| {
             result
                 .records
-                .first()
-                .and_then(|r| record_get(r, col))
+                .iter()
+                .filter_map(|r| record_get(r, col))
+                .find(|value| !matches!(value, Value::Null))
                 .map(PgOid::from_value)
                 .unwrap_or(PgOid::Text)
         })
@@ -4099,6 +4099,45 @@ mod tests {
             Some("SET")
         );
         assert_eq!(pg_session_compat_command_tag("SELECT 1"), None);
+    }
+
+    #[tokio::test]
+    async fn nullable_timestamp_row_description_preserves_type_in_both_row_orders() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        runtime
+            .execute_query("CREATE TABLE logins (id INT PRIMARY KEY, last_login TIMESTAMPTZ)")
+            .unwrap();
+        runtime
+            .execute_query(
+                "INSERT INTO logins (id, last_login) VALUES (1, NULL), +                 (2, CAST('2026-12-07T13:30:25.123Z' AS TIMESTAMPTZ))",
+            )
+            .unwrap();
+
+        for (order, null_index) in [("ASC", 1), ("DESC", 2)] {
+            let result = runtime
+                .execute_query(&format!("SELECT * FROM logins ORDER BY id {order}"))
+                .unwrap();
+            let mut out = Vec::new();
+            emit_success_result(&mut out, (&runtime, None), &result)
+                .await
+                .unwrap();
+            let frames = decode_frames(&out);
+            assert_eq!(
+                frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+                b"TDDC"
+            );
+            let columns = decode_row_description(frames[0].1);
+            let timestamp_column = columns
+                .iter()
+                .position(|(name, _)| name == "last_login")
+                .unwrap();
+            assert_eq!(columns[timestamp_column].1, PgOid::TimestampTz.as_u32());
+            assert_eq!(
+                decode_data_row(frames[null_index].1)[timestamp_column],
+                None
+            );
+            assert!(decode_data_row(frames[3 - null_index].1)[timestamp_column].is_some());
+        }
     }
 
     #[tokio::test]
