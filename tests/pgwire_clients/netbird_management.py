@@ -68,15 +68,19 @@ def identity(root):
 
 
 API = """
-import json, time, urllib.request
+import json, time, urllib.error, urllib.request
 def request(method, path, data=None):
     req = urllib.request.Request("http://127.0.0.1/api/" + path, method=method,
         data=json.dumps(data).encode() if data else None,
         headers={"Authorization": "Bearer " + open("/token").read(),
                  "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=5) as res:
-        body = res.read()
-        return json.loads(body) if body else None
+    try:
+        with urllib.request.urlopen(req, timeout=5) as res:
+            body = res.read()
+            return json.loads(body) if body else None
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode(errors="replace")
+        raise RuntimeError(f"{method} /api/{path}: HTTP {exc.code}: {body}") from exc
 
 accounts = request("GET", "accounts")
 assert accounts, "expected an account for the signed identity"
@@ -141,11 +145,13 @@ def qualify(red, tls=False):
             app_options = ["--env-file", root / "management.env",
                            "--mount", mount(root / "root.crt", "/root.crt")]
         if red:
+            # Give the Management query fan-out room to queue on small CI runners.
             db = start(stack, "--network", "none", "--tmpfs", "/data", "-w", "/data",
                        "--mount", mount(red.resolve(strict=True), "/red"), *server_options, "--entrypoint", "/red",
                        POSTGRES, "server", "--pg-bind", "127.0.0.1:15432",
                        "--http-bind", "127.0.0.1:0", "--wire-bind", "127.0.0.1:0",
-                       "--grpc-bind", "127.0.0.1:0", *server_auth, "--no-log-file",
+                       "--grpc-bind", "127.0.0.1:0", "--http-max-handlers", "32",
+                       *server_auth, "--no-log-file",
                        "--path", "/data/test.rdb")
         else:
             db = start(stack, "--network", "none", "--tmpfs", "/var/lib/postgresql/data",
@@ -189,8 +195,13 @@ def qualify(red, tls=False):
                 time.sleep(.5)
             else:
                 raise RuntimeError("Management HTTP listener did not start")
-            print(docker("run", "--rm", "--network", network, "--mount", mount(root / "token", "/token"),
-                         "--entrypoint", "python", PYTHON, "-c", API))
+            try:
+                print(docker("run", "--rm", "--network", network, "--mount", mount(root / "token", "/token"),
+                             "--entrypoint", "python", PYTHON, "-c", API))
+            except subprocess.CalledProcessError:
+                subprocess.run(["docker", "logs", "--tail", "140", app], check=False)
+                subprocess.run(["docker", "logs", "--tail", "60", db], check=False)
+                raise
 
 
 if __name__ == "__main__":
