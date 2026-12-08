@@ -50,6 +50,7 @@ use std::sync::Arc;
 pub(crate) enum ConnectionTransport {
     Http,
     Https,
+    Grpc,
     PgWire,
     RedWire,
     RedWireTls,
@@ -62,6 +63,7 @@ impl ConnectionTransport {
         match self {
             Self::Http => "http",
             Self::Https => "https",
+            Self::Grpc => "grpc",
             Self::PgWire => "pgwire",
             Self::RedWire => "redwire",
             Self::RedWireTls => "redwire_tls",
@@ -74,6 +76,7 @@ impl ConnectionTransport {
 const CONNECTION_TRANSPORTS: &[ConnectionTransport] = &[
     ConnectionTransport::Http,
     ConnectionTransport::Https,
+    ConnectionTransport::Grpc,
     ConnectionTransport::PgWire,
     ConnectionTransport::RedWire,
     ConnectionTransport::RedWireTls,
@@ -210,6 +213,12 @@ impl NodeLoadTelemetry {
             let _ = writeln!(body, "# HELP {name} {help}");
             let _ = writeln!(body, "# TYPE {name} {kind}");
             for &transport in CONNECTION_TRANSPORTS {
+                // Tonic owns gRPC TLS negotiation and has no connection admission cap.
+                if name == "reddb_connections_rejected_total"
+                    && matches!(transport, ConnectionTransport::Grpc)
+                {
+                    continue;
+                }
                 let counters = &self.connections[transport as usize];
                 if !counters.observed.load(Ordering::Relaxed) {
                     continue;

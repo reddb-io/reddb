@@ -24,8 +24,8 @@ precisa de pelo menos duas amostras da série na janela.
 | --- | --- | --- | --- |
 | Disponibilidade do scrape, pelo Prometheus, e fase do engine em [`handle_metrics`](../../crates/reddb-server/src/server/handlers_admin_metrics.rs) | `up`, gauge 0/1, `job,instance`. `reddb_health_status`, gauge 0 iniciando/parado, 1 drenando, 2 pronto, com labels do scrape. | Disponível em 1.50.1. Falha de autenticação ou da ponte também produz `up=0`. | `up{job="reddb-native"}`. Indicador de pronto `reddb_health_status{job="reddb-native"} == bool 2`. |
 | Uptime de runtime, em `handle_metrics` | `reddb_uptime_seconds`, gauge em segundos, sem labels do engine. | Disponível em 1.50.1. | `reddb_uptime_seconds{job="reddb-native"}` |
-| Conexões abertas agora e pico amostral, nos listeners HTTP(S), PostgreSQL wire e RedWire | `reddb_connections_active{transport}`, gauge em conexões. | Exige instrumentação no release. Disponível no patch local. | `reddb_connections_active{job="reddb-native"}` e `max_over_time(reddb_connections_active{job="reddb-native"}[1h])`. O pico considera os valores coletados. |
-| Conexões aceitas, nos listeners e na classificação HTTP/RedWire do roteador | `reddb_connections_accepted_total{transport}`, counter em conexões aceitas ou classificadas. | Exige instrumentação no release. Disponível no patch local. | `rate(reddb_connections_accepted_total{job="reddb-native"}[5m])` |
+| Conexões abertas agora e pico amostral, nos listeners HTTP(S), gRPC, PostgreSQL wire e RedWire | `reddb_connections_active{transport}`, gauge em conexões. | Exige instrumentação no release. Disponível no patch local. | `reddb_connections_active{job="reddb-native"}` e `max_over_time(reddb_connections_active{job="reddb-native"}[1h])`. O pico considera os valores coletados. |
+| Conexões aceitas, nos listeners e na classificação HTTP/gRPC/RedWire do roteador | `reddb_connections_accepted_total{transport}`, counter em conexões aceitas ou classificadas. | Exige instrumentação no release. Disponível no patch local. | `rate(reddb_connections_accepted_total{job="reddb-native"}[5m])` |
 | Conexões recusadas após o aceite, pelo cap do listener dedicado PostgreSQL wire/RedWire ou falha/timeout de TLS no listener HTTPS/RedWire TLS | `reddb_connections_rejected_total{transport}`, counter em conexões. | Exige instrumentação no release. Disponível no patch local. Para recusa anterior ao aceite TCP, a fonte é o kernel ou o balanceador. | `rate(reddb_connections_rejected_total{job="reddb-native"}[5m])` |
 | Requests e erros HTTP por rota no [router](../../crates/reddb-server/src/server/routing.rs) | `reddb_http_requests_total{method,route,status}`, counter em respostas despachadas pelo router. `route` é um template estático ou `__unmatched__`, `status` é a classe. | Disponível em 1.50.1. Use para rotas. Rejeições anteriores ao despacho e caminhos servidos diretamente pela borda ficam fora desse contador. | `sum by (instance,route) (rate(reddb_http_requests_total{job="reddb-native"}[5m]))`. Para a série de erros acrescente `status=~"4xx\|5xx"` ao seletor. |
 | Requests e erros HTTP na [borda](../../crates/reddb-server/src/server/axum_edge.rs) | `reddb_http_edge_responses_total{transport,status}`, counter em respostas prontas para envio, incluindo erros na leitura do corpo, rejeições de capacidade, streaming e respostas do router. | Exige instrumentação no release. Disponível no patch local. Mede as respostas criadas pelo fallback HTTP, inclusive seus retornos antecipados. O upgrade RedWire/WSS e erros de protocolo tratados diretamente pelo Hyper ficam fora. | `sum by (instance,transport) (rate(reddb_http_edge_responses_total{job="reddb-native"}[5m]))`. Taxa fracionária abaixo. |
@@ -40,9 +40,11 @@ A medição de conexões do patch é global por runtime/instância. Inclui socke
 ociosos, sockets em handshake e a conexão do próprio scrape, quando chegam ao
 transporte instrumentado. A série aparece após iniciar o listener dedicado ou
 classificar o primeiro socket pelo roteador. O rótulo `transport` usa o conjunto
-fixo `http`, `https`, `pgwire`, `redwire`, `redwire_tls` e `redwire_unix`
-(em Unix). gRPC e conexões ainda não classificadas pelo roteador exigem
-instrumentação adicional. A recusa por capacidade é observada onde existe
+fixo `http`, `https`, `grpc`, `pgwire`, `redwire`, `redwire_tls` e `redwire_unix`
+(em Unix). No gRPC o socket entra na contagem quando é entregue ao Tonic, tanto
+no listener dedicado quanto na porta compartilhada. Recusas TLS internas ao
+Tonic e sockets ainda não classificados pelo roteador ficam fora dessa medição.
+A recusa por capacidade é observada onde existe
 cap de conexão dedicado. Erro de autenticação PgWire/RedWire não conta como
 recusa de ingresso. As métricas de rede e de execução são de servidor.
 Filas do cliente, pool do cliente e round trip exigem medição no cliente/proxy.
@@ -105,6 +107,7 @@ python scripts/reddb_native_metrics_smoke.py C:\caminho\red-windows-x86_64.exe
 # Compilar e conferir as séries novas com o binário deste checkout
 cargo build --locked --bin red
 python scripts/reddb_native_metrics_smoke.py target\debug\red.exe --expect-ingress
+python scripts/reddb_native_metrics_smoke.py target\debug\red.exe --expect-ingress --shared-port
 ```
 
 Configuração de referência para o coletor privado. Substitua o alvo pelo
@@ -112,30 +115,32 @@ endereço da instância de teste ou da ponte. Para um scraper que fala
 diretamente com o engine, monte o arquivo de credencial fora do repositório.
 Use a autorização do endpoint da ponte quando ele for o alvo.
 
-```yaml
-scrape_configs:
-  - job_name: reddb-native
-    metrics_path: /metrics
-    scrape_interval: 15s
-    scrape_timeout: 5s
-    authorization:
-      type: Bearer
-      credentials_file: /run/secrets/reddb-metrics-token
-    static_configs:
-      - targets: ['reddb-monitoring.internal:5000']
-        labels:
-          instance: reddb-test-01
-    metric_relabel_configs:
-      - source_labels: [__name__]
-        action: keep
-        regex: 'reddb_(health_status|uptime_seconds|connections_(active|accepted_total|rejected_total)|http_(requests_total|edge_responses_total)|query_(failures_total|duration_seconds_(bucket|sum|count)))|http_(active_handler_threads|handler_cap|handler_rejected_total|handler_duration_seconds_(bucket|sum|count))'
-```
+[Configuração do Prometheus](reddb-native-metrics.prometheus.yml).
 
-O allowlist inclui apenas as famílias de P0. O scrape bruto do operador tem
+A lista de coleta inclui o P0 e séries agregadas do P1 para tamanho do
+arquivo, cache, filas HTTP, função de replicação, progresso do WAL e sinais
+de checkpoint. O scrape bruto do operador tem
 outras famílias legadas, algumas com identificadores operacionais. SQL,
 argumentos, chaves, payload e IDs de usuários ficam fora das séries coletadas
 para o dashboard. As estatísticas de uma instância compartilhada ficam no
 plano de monitoramento, com agregação por instância, sem atribuição a tenants.
+
+## Piloto em loopback
+
+Com Docker em execução, este comando sobe um RedDB temporário, inicia
+Prometheus em `127.0.0.1:19090` e gera consultas bem-sucedidas, falhas e uma
+conexão gRPC ociosa. Os dados recebem `instance="reddb-pilot"`.
+
+```powershell
+python scripts/reddb_native_metrics_pilot.py target\debug\red.exe
+```
+
+Abra [Prometheus local](http://127.0.0.1:19090/graph) e execute as consultas da
+tabela. Aguarde duas coletas para ver taxas. Já dá para conferir tamanho do
+arquivo com `reddb_db_size_bytes`, cache agregado com
+`rate(reddb_cache_blob_get_total{namespace="__all__"}[1m])` e a profundidade
+da fila HTTP com `http_execution_queued`. Pressione Ctrl+C no terminal do
+piloto para remover o container e encerrar o RedDB temporário.
 
 ## Verificação local
 
@@ -145,6 +150,9 @@ labels estáveis. No patch, confirmou três sockets HTTP ociosos sem aumento
 dos handlers em andamento e o aceite, a recusa por capacidade e a queda do
 gauge ao fechar sockets PostgreSQL wire e RedWire. Um teste separado
 confirmou falha de negociação e liberação de sockets HTTPS e RedWire TLS.
+O smoke de gRPC confirmou o contador de aceite, a subida e descida do
+gauge e uma chamada Health bem-sucedida no listener dedicado e na porta
+compartilhada.
 
 Prometheus 3.16.0 coletou os dois binários com a configuração de referência
 em uma janela local de 30 segundos. A média SQL bateu com o delta de

@@ -71,6 +71,7 @@ use proto::{
 pub(crate) mod catalog_dispatch;
 pub(crate) mod control_support;
 mod entity_ops;
+mod ingress_connection;
 mod input_support;
 pub(crate) mod scan_json;
 
@@ -272,18 +273,9 @@ impl RedDBGrpcServer {
 
     pub async fn serve(&self) -> Result<(), Box<dyn std::error::Error>> {
         let addr = self.options.bind_addr.parse()?;
-        let mut builder = configured_transport_builder();
-        if let Some(tls) = &self.options.tls {
-            // Constant-time SHA256 fingerprint logged for ops triage —
-            // never the bytes of cert/key themselves.
-            log_grpc_tls_identity(tls);
-            builder = builder.tls_config(tls.to_tonic_config()?)?;
-        }
-        builder
-            .add_service(Self::configured_service(self.grpc_runtime()))
-            .serve(addr)
-            .await?;
-        Ok(())
+        // Keep the socket options previously applied by tonic::Router::serve.
+        let incoming = tonic::transport::server::TcpIncoming::bind(addr)?.with_nodelay(Some(true));
+        self.serve_incoming(incoming).await
     }
 
     pub async fn serve_on(
@@ -292,36 +284,39 @@ impl RedDBGrpcServer {
     ) -> Result<(), Box<dyn std::error::Error>> {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        let incoming = TcpListenerStream::new(listener);
-        let mut builder = configured_transport_builder();
-        if let Some(tls) = &self.options.tls {
-            log_grpc_tls_identity(tls);
-            builder = builder.tls_config(tls.to_tonic_config()?)?;
-        }
-        builder
-            .add_service(Self::configured_service(self.grpc_runtime()))
-            .serve_with_incoming(incoming)
-            .await?;
-        Ok(())
+        self.serve_incoming(TcpListenerStream::new(listener)).await
     }
 
-    /// Serve gRPC over a stream of already-accepted connections fed by the
-    /// in-process protocol demux (issue #933). The demux classifies each
-    /// inbound connection on the shared port and hands the HTTP/2 ones
-    /// straight in through `rx` — there is no loopback socket and no
-    /// `copy_bidirectional` hop. The server runs until `rx` closes (the
-    /// demux acceptor dropped its sender) and all in-flight RPCs drain.
+    /// Serve the already-classified sockets delivered by the shared port.
     pub(crate) async fn serve_router_demux(
         &self,
         rx: tokio::sync::mpsc::Receiver<tokio::net::TcpStream>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use tokio_stream::StreamExt;
-        let incoming = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok::<_, std::io::Error>);
+        self.serve_incoming(tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok))
+            .await
+    }
+
+    async fn serve_incoming(
+        &self,
+        incoming: impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::runtime::node_load_telemetry::ConnectionTransport;
+        use tokio_stream::StreamExt;
+
         let mut builder = configured_transport_builder();
         if let Some(tls) = &self.options.tls {
             log_grpc_tls_identity(tls);
             builder = builder.tls_config(tls.to_tonic_config()?)?;
         }
+        let telemetry = Arc::clone(self.runtime.node_load_telemetry());
+        telemetry.listen(ConnectionTransport::Grpc);
+        let incoming = incoming.map(move |item| {
+            item.map(|stream| ingress_connection::GrpcConnection {
+                stream,
+                _connection: telemetry.accept(ConnectionTransport::Grpc),
+            })
+        });
         builder
             .add_service(Self::configured_service(self.grpc_runtime()))
             .serve_with_incoming(incoming)

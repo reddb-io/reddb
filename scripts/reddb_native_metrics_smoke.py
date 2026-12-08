@@ -101,7 +101,21 @@ def check_wire_admission(scrape, port, transport):
     wait_for_sample(scrape, gauge, 0, transport=transport)
 
 
-def exercise(port, pg_port, wire_port, password, patched):
+def check_grpc(scrape, port):
+    gauge = "reddb_connections_active"
+    accepted = "reddb_connections_accepted_total"
+    before = sample(scrape(), accepted, transport="grpc")
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+        # HTTP/2 connection preface and an empty SETTINGS frame. The
+        # shared-port router uses the same preface to classify gRPC.
+        connection.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes((0, 0, 0, 4, 0, 0, 0, 0, 0)))
+        wait_for_sample(scrape, gauge, 1, transport="grpc")
+        assert sample(scrape(), accepted, transport="grpc") == before + 1
+    wait_for_sample(scrape, gauge, 0, transport="grpc")
+    assert 'reddb_connections_rejected_total{transport="grpc"}' not in scrape()
+
+
+def exercise(port, pg_port, wire_port, grpc_port, password, patched, shared):
     def post(path, payload, token=None, expected=200):
         return request(port, path, payload=payload, token=token, expected=expected)
 
@@ -124,9 +138,11 @@ def exercise(port, pg_port, wire_port, password, patched):
         return request(port, "/metrics", token=admin)
 
     if patched:
-        check_connections(scrape, port)
-        check_wire_admission(scrape, pg_port, "pgwire")
-        check_wire_admission(scrape, wire_port, "redwire")
+        if not shared:
+            check_connections(scrape, port)
+            check_wire_admission(scrape, pg_port, "pgwire")
+            check_wire_admission(scrape, wire_port, "redwire")
+        check_grpc(scrape, grpc_port)
     before = scrape()
     post("/query", {"query": "SELECT 1 AS native_metrics_private_marker"}, admin)
     post("/query", {"query": "SELECT id FROM native_metrics_missing_fixture"}, admin, expected=404)
@@ -162,6 +178,7 @@ def main():
     parser.add_argument("--expect-ingress", action="store_true",
                         help="require the local P0 patch's additional series")
     parser.add_argument("--save-scrape", type=Path)
+    parser.add_argument("--shared-port", action="store_true")
     args = parser.parse_args()
     red = args.red.resolve()
     print(subprocess.check_output([red, "--version"], text=True).strip(), flush=True)
@@ -174,12 +191,16 @@ def main():
                if not key.startswith(("RED_", "REDDB_"))}
         env["REDDB_VAULT_PASSPHRASE_FILE"] = str(state / "vault")
         env["REDDB_WIRE_MAX_CONNECTIONS"] = "1"
-        port, pg_port, wire_port = loopback_ports(3)
+        port, pg_port, wire_port, grpc_port = loopback_ports(4)
+        if args.shared_port:
+            addresses = ["--bind", f"127.0.0.1:{port}"]
+            grpc_port = port
+        else:
+            addresses = ["--http-bind", f"127.0.0.1:{port}", "--pg-bind", f"127.0.0.1:{pg_port}",
+                         "--wire-bind", f"127.0.0.1:{wire_port}", "--grpc-bind", f"127.0.0.1:{grpc_port}"]
         with (state / "server.log").open("w", encoding="utf-8") as log:
             process = subprocess.Popen(
-                [red, "server", "--http", "--http-bind", f"127.0.0.1:{port}",
-                 "--pg-bind", f"127.0.0.1:{pg_port}", "--wire-bind", f"127.0.0.1:{wire_port}",
-                 "--path", str(state / "db.rdb"),
+                [red, "server", *addresses, "--path", str(state / "db.rdb"),
                  "--require-auth", "--vault", "--bootstrap-preset", "production",
                  "--bootstrap-admin", "metrics_admin", "--bootstrap-admin-password-file",
                  str(state / "admin")], env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -194,14 +215,19 @@ def main():
                         time.sleep(0.15)
                 else:
                     raise RuntimeError("RedDB did not become ready.")
-                scrape = exercise(port, pg_port, wire_port, password, args.expect_ingress)
+                scrape = exercise(port, pg_port, wire_port, grpc_port, password,
+                                  args.expect_ingress, args.shared_port)
                 if args.save_scrape:
                     args.save_scrape.write_text(scrape, encoding="utf-8")
             finally:
                 process.terminate()
                 process.wait(timeout=10)
-    print("PASS: authenticated scrape, request and SQL load, bounded labels"
-          + (", idle connections and PostgreSQL/RedWire admission" if args.expect_ingress else ""))
+    checks = "PASS: authenticated scrape, request and SQL load, bounded labels"
+    if args.expect_ingress:
+        checks += ", gRPC connection lifecycle"
+        if not args.shared_port:
+            checks += ", idle HTTP and PostgreSQL/RedWire admission"
+    print(checks)
 
 
 if __name__ == "__main__":
