@@ -1,5 +1,12 @@
 # @reddb-io/client-bun
 
+## 1.50.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.50.2
+
 ## 1.50.1
 
 ### Patch Changes
