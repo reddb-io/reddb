@@ -1034,7 +1034,7 @@ fn prepare_statement(
                 result_columns = super::returning::describe(runtime, shape)
                     .or_else(|| {
                         locking_select(query)?;
-                        super::returning::describe_locking_star(runtime, shape)
+                        super::returning::describe_table_fields(runtime, shape)
                     })
                     .or_else(|| {
                         super::returning::describe_parameter_projection(shape, &param_type_oids)
@@ -2944,37 +2944,17 @@ where
     S: AsyncWrite + Unpin,
 {
     let result = &response.result;
-    if result.records.is_empty() && result.columns.is_empty() {
+    if response.statement_type == "select" && result.records.is_empty() {
         let (runtime, auth) = catalog;
         let columns = execute_with_pg_auth_context(auth, || {
             let shape = reddb_rql::modes::parse_multi(&response.query).ok()?;
-            let reddb_rql::ast::QueryExpr::Table(q) = &shape else {
-                return None;
-            };
-            if !matches!(q.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
-                || !matches!(
-                    reddb_rql::sql_lowering::effective_table_projections(q).as_slice(),
-                    [reddb_rql::ast::Projection::All]
-                )
-                || runtime.check_query_privilege(&shape).is_err()
-            {
-                return None;
-            }
-            let contract = runtime.db().collection_contract_arc(&q.table)?;
-            if contract.declared_columns.is_empty() {
-                return None;
-            }
-            Some(
-                contract
-                    .declared_columns
+            let columns = super::returning::describe_table_fields(runtime, &shape)?;
+            (result.columns.is_empty()
+                || result
+                    .columns
                     .iter()
-                    .map(|column| {
-                        let oid = super::parameters::declared_type_oid(&column.data_type)
-                            .unwrap_or(PgOid::Text.as_u32());
-                        super::returning::column_descriptor(&column.name, oid)
-                    })
-                    .collect(),
-            )
+                    .eq(columns.iter().map(|column| &column.name)))
+            .then_some(columns)
         });
         if let Some(columns) = columns {
             return write_frame(stream, &BackendMessage::RowDescription(columns)).await;

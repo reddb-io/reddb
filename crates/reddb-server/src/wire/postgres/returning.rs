@@ -59,36 +59,67 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
     Some(columns)
 }
 
-pub(super) fn describe_locking_star(
+/// Describe direct columns of a declared relation even when no rows exist.
+pub(super) fn describe_table_fields(
     runtime: &RedDBRuntime,
     shape: &QueryExpr,
 ) -> Option<Vec<ColumnDescriptor>> {
+    use reddb_rql::ast::{FieldRef, Projection, TableSource};
     let QueryExpr::Table(query) = shape else {
         return None;
     };
-    if !matches!(
-        query.source,
-        None | Some(reddb_rql::ast::TableSource::Name(_))
-    ) || !matches!(query.select_items.as_slice(), [SelectItem::Wildcard])
-    {
+    if !matches!(query.source, None | Some(TableSource::Name(_))) {
         return None;
     }
     runtime.check_query_privilege(shape).ok()?;
     let contract = runtime.db().collection_contract_arc(&query.table)?;
-    let columns = &contract.table_def.as_ref()?.columns;
+    let available = &contract.declared_columns;
+    if available.is_empty() {
+        return None;
+    }
+    let relation = query.alias.as_ref().unwrap_or(&query.table);
+    let fields: Vec<_> = if matches!(
+        reddb_rql::sql_lowering::effective_table_projections(query).as_slice(),
+        [Projection::All]
+    ) {
+        available
+            .iter()
+            .map(|column| (column.name.as_str(), column.name.as_str()))
+            .collect()
+    } else {
+        query
+            .select_items
+            .iter()
+            .map(|item| match item {
+                SelectItem::Expr {
+                    expr:
+                        Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        },
+                    alias,
+                } if table.is_empty() || table == relation => {
+                    Some((column.as_str(), alias.as_deref().unwrap_or(column)))
+                }
+                _ => None,
+            })
+            .collect::<Option<_>>()?
+    };
+    if fields.is_empty() {
+        return None;
+    }
     runtime
         .check_insert_conflict_select_columns(
             &query.table,
-            columns.iter().map(|column| column.name.clone()).collect(),
+            fields.iter().map(|(name, _)| (*name).to_owned()).collect(),
         )
         .ok()?;
-    columns
-        .iter()
-        .map(|column| {
-            Some(column_descriptor(
-                &column.name,
-                declared_type_oid(&column.data_type.to_string())?,
-            ))
+    fields
+        .into_iter()
+        .map(|(name, label)| {
+            let column = available.iter().find(|column| column.name == name)?;
+            let oid = declared_type_oid(&column.data_type).unwrap_or(PgOid::Text.as_u32());
+            Some(column_descriptor(label, oid))
         })
         .collect()
 }
