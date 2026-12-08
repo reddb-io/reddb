@@ -1,6 +1,6 @@
 //! Evaluate a correlated scalar result against each row in one SELECT snapshot.
 
-use super::authz::policy_columns::collect_expr_columns;
+use super::authz::policy_columns::collect_field_ref_column;
 use super::impl_core_outer_scope::{first_column_values, query_references_outer_scope};
 use super::query_exec::execute_runtime_table_query;
 use super::query_exec::lateral::{bind_outer_row, outer_column};
@@ -11,7 +11,7 @@ use crate::{RedDBError, RedDBResult};
 use reddb_engine::query::parameters::{visit_expr, visit_query_expr};
 use reddb_engine::query::runtime::aggregation::has_aggregate_projections;
 use reddb_rql::ast::{Expr, FieldRef, QueryExpr, SelectItem, TableQuery, TableSource};
-use reddb_rql::sql_lowering::{effective_table_projections, filter_to_expr};
+use reddb_rql::sql_lowering::effective_table_projections;
 use reddb_types::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -71,39 +71,33 @@ impl RedDBRuntime {
                 });
 
             let mut inner_columns = BTreeSet::new();
-            if let Some(predicate) = inner
-                .where_expr
-                .clone()
-                .or_else(|| inner.filter.as_ref().map(filter_to_expr))
-            {
-                collect_expr_columns(
-                    &predicate,
-                    &inner.table,
-                    inner.alias.as_deref(),
-                    &mut inner_columns,
-                );
-            }
-            let mut note_outer = |field: &FieldRef| {
+            let mut invalid_scope = false;
+            let local = inner.alias.as_deref().unwrap_or(&inner.table);
+            let mut classify_column = |field: &FieldRef| {
                 if let Some(column) = outer_column(table, &inner, field) {
                     outer_columns.insert(column.to_owned());
+                } else if let FieldRef::TableColumn { table, .. } = field {
+                    if table.is_empty() || table == local {
+                        collect_field_ref_column(
+                            field,
+                            &inner.table,
+                            inner.alias.as_deref(),
+                            &mut inner_columns,
+                        );
+                    } else {
+                        invalid_scope = true;
+                    }
                 }
             };
             let mut nested = false;
-            let mut invalid_scope = false;
-            let local = inner.alias.as_deref().unwrap_or(&inner.table);
             visit_query_expr(&QueryExpr::Table(inner.clone()), &mut |part| match part {
                 Expr::Subquery { .. } => nested = true,
-                Expr::Column { field, .. } => {
-                    note_outer(field);
-                    if let FieldRef::TableColumn { table, .. } = field {
-                        invalid_scope |= !table.is_empty() && table != local && table != relation;
-                    }
-                }
+                Expr::Column { field, .. } => classify_column(field),
                 _ => {}
             });
             for order in &inner.order_by {
                 if order.expr.is_none() {
-                    note_outer(&order.field);
+                    classify_column(&order.field);
                 }
             }
             if !ordinary_table(&inner) || nested || invalid_scope || inner.as_of.is_some() {

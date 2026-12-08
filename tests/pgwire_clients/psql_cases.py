@@ -61,6 +61,14 @@ CASES = [
             SELECT l.id WHERE l.id > $1::integer
         ) AS x ON true ORDER BY l.id \bind 1 \g
     """),
+    ("correlated_scalar_cardinality", """
+        CREATE TABLE matrix_scalar_outer (id integer PRIMARY KEY);
+        CREATE TABLE matrix_scalar_inner (id integer PRIMARY KEY, parent integer);
+        INSERT INTO matrix_scalar_outer VALUES (1);
+        INSERT INTO matrix_scalar_inner VALUES (2,1),(3,1);
+        SELECT (SELECT i.id FROM matrix_scalar_inner AS i WHERE i.parent=o.id) AS scalar
+        FROM matrix_scalar_outer AS o;
+    """, "21000"),
     ("connect", "SELECT 42 AS answer;"),
     ("pagination_unbounded", """
         CREATE TABLE matrix_page (id INTEGER PRIMARY KEY, bucket INTEGER);

@@ -949,7 +949,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse comma-separated identifiers (accepts keywords as column names in DML context)
-    fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
+    pub(super) fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
         let mut idents = Vec::new();
         loop {
             idents.push(self.expect_ident_or_keyword()?);

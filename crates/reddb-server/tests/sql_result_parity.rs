@@ -15,6 +15,59 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn correlated_scalar_respects_row_policies_on_both_tables_and_refreshes_inner_writes() {
+    let runtime = runtime_with_rows();
+    for sql in [
+        "SET CONFIG runtime.result_cache.enabled = true",
+        "CREATE POLICY outer_visible ON compat_l FOR SELECT USING (row_no <= 2)",
+        "ALTER TABLE compat_l ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY inner_visible ON compat_r FOR SELECT USING (r_no = 10)",
+        "ALTER TABLE compat_r ENABLE ROW LEVEL SECURITY",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let query = "SELECT l.row_no, (SELECT COUNT(*) FROM compat_r AS r
+                                  WHERE r.join_code = l.join_code) AS visible_count
+                 FROM compat_l AS l ORDER BY l.row_no";
+    let counts = || {
+        runtime
+            .execute_query(query)
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                (
+                    row.get("row_no").cloned(),
+                    row.get("visible_count").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        counts(),
+        [(1, 1), (2, 0)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+    runtime
+        .execute_query("INSERT INTO compat_r (r_no, join_code) VALUES (10,8)")
+        .unwrap();
+    assert_eq!(
+        counts(),
+        [(1, 1), (2, 1)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+    runtime
+        .execute_query("DROP POLICY inner_visible ON compat_r")
+        .unwrap();
+    assert_eq!(
+        counts(),
+        [(1, 0), (2, 0)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+}
+
+#[test]
 fn is_distinct_from_returns_a_boolean_for_nulls_and_values() {
     let runtime = runtime_with_rows();
     let result = runtime
