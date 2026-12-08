@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use crate::storage::query::unified::UnifiedRecord;
 use crate::storage::RedDB;
 use reddb_rql::ast::{Expr, FieldRef};
+use reddb_types::conditional::ConditionalFunction;
 use reddb_types::Value;
 
 /// Evaluate typed scalar-subquery literals without changing the original AST.
@@ -155,7 +156,8 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
                     "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART"
-                ) {
+                ) || ConditionalFunction::from_name(name).is_some()
+                {
                     return true;
                 }
                 pending.extend(args);
@@ -261,6 +263,14 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
         if matches!(name, "CHR" | "SPLIT_PART") {
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
                 .map_err(|message| crate::RedDBError::Query(message.into()));
+        }
+        if let Some(function) = ConditionalFunction::from_name(name) {
+            return function.evaluate(args).map(Some).ok_or_else(|| {
+                let argument_types: Vec<_> = args.iter().map(Value::data_type).collect();
+                crate::RedDBError::Query(format!(
+                    "{name} cannot compare arguments of types {argument_types:?}",
+                ))
+            });
         }
         Ok(
             reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(

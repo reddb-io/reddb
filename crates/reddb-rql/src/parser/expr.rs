@@ -851,6 +851,14 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
         let end = self.position();
+        if reddb_types::conditional::ConditionalFunction::from_name(&function_name)
+            .is_some_and(|function| !function.accepts_arity(args.len()))
+        {
+            return Err(ParseError::new(
+                format!("invalid number of arguments to {function_name}"),
+                end,
+            ));
+        }
         Ok(Expr::FunctionCall {
             name: function_name,
             args,

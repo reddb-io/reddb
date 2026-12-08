@@ -819,6 +819,14 @@ fn eval_function(
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(function) = reddb_types::conditional::ConditionalFunction::from_name(name) {
+        return function
+            .evaluate(&arg_values)
+            .ok_or_else(|| EvalError::UnknownFunction {
+                name: name.to_owned(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            });
+    }
     if name.eq_ignore_ascii_case("REGEXP_LIKE") {
         return match arg_values.as_slice() {
             [Value::Text(text), Value::Text(pattern)] => row
