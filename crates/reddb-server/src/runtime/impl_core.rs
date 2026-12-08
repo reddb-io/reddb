@@ -1726,7 +1726,8 @@ impl RedDBRuntime {
                     // onto the per-txn stack so subsequent writes can
                     // be selectively rolled back. RELEASE pops without
                     // aborting; ROLLBACK TO aborts the sub-xid (and
-                    // any nested ones) + revives their tombstones.
+                    // any nested ones), revives their tombstones and starts
+                    // the named savepoint again with a fresh sub-xid.
                     TxnControl::Savepoint(name) => {
                         match self.inner.transaction_state.savepoint(conn_id, name) {
                             Some(sub) => ("savepoint", format!("SAVEPOINT {name} — sub_xid={sub}")),
@@ -1756,7 +1757,7 @@ impl RedDBRuntime {
                         match self
                             .inner
                             .transaction_state
-                            .rollback_to_savepoint_with(conn_id, name, |rollback| {
+                            .restart_savepoint_with(conn_id, name, |rollback| {
                                 self.rollback_vault_savepoint(conn_id, rollback.savepoint_xid);
                                 let reverted_updates = self.revive_versioned_updates_since(
                                     conn_id,
