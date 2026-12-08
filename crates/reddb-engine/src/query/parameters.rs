@@ -1257,6 +1257,10 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                 Some(reddb_rql::ast::TableSource::Subquery(inner)) => {
                     visit_query_expr(inner, visit)
                 }
+                Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) => {
+                    visit_query_expr(left, visit);
+                    visit_query_expr(right, visit);
+                }
                 Some(reddb_rql::ast::TableSource::Recursive { anchor, term, .. }) => {
                     visit_query_expr(anchor, visit);
                     visit_query_expr(term, visit);

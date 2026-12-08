@@ -38,15 +38,18 @@ fn query_expr_references_outer_scope(
 ) -> bool {
     match query {
         QueryExpr::Table(table) => {
-            table.select_items.iter().any(|item| match item {
-                reddb_rql::ast::SelectItem::Wildcard => false,
-                reddb_rql::ast::SelectItem::Expr { expr, .. } => {
+            matches!(&table.source, Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) if
+                query_references_outer_scope(left, outer_scopes) ||
+                query_references_outer_scope(right, outer_scopes))
+                || table.select_items.iter().any(|item| match item {
+                    reddb_rql::ast::SelectItem::Wildcard => false,
+                    reddb_rql::ast::SelectItem::Expr { expr, .. } => {
+                        expr_references_outer_scope(expr, outer_scopes, inner_scopes)
+                    }
+                })
+                || table.where_expr.as_ref().is_some_and(|expr| {
                     expr_references_outer_scope(expr, outer_scopes, inner_scopes)
-                }
-            }) || table
-                .where_expr
-                .as_ref()
-                .is_some_and(|expr| expr_references_outer_scope(expr, outer_scopes, inner_scopes))
+                })
                 || table.filter.as_ref().is_some_and(|filter| {
                     filter_references_outer_scope(filter, outer_scopes, inner_scopes)
                 })

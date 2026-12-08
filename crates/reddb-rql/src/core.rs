@@ -1146,6 +1146,12 @@ pub enum TableSource {
     Name(String),
     /// A subquery in FROM position: `FROM (SELECT …) AS alias`.
     Subquery(Box<QueryExpr>),
+    /// A relation combining the output columns of two SELECTs by position.
+    SetOperation {
+        left: Box<QueryExpr>,
+        right: Box<QueryExpr>,
+        operator: SqlSetOperator,
+    },
     /// A relation defined by VALUES.
     Values {
         columns: Vec<String>,
@@ -1186,6 +1192,13 @@ pub enum TableSource {
         edges: Box<QueryExpr>,
         named_args: Vec<(String, f64)>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlSetOperator {
+    Union { all: bool },
+    Intersect { all: bool },
+    Except { all: bool },
 }
 
 /// Options for WITH EXPAND clause on SELECT queries.

@@ -671,6 +671,7 @@ pub(super) fn execute_runtime_canonical_expr_node(
                     table.source,
                     Some(
                         reddb_rql::ast::TableSource::Subquery(_)
+                            | reddb_rql::ast::TableSource::SetOperation { .. }
                             | reddb_rql::ast::TableSource::Values { .. }
                     )
                 )
