@@ -307,6 +307,24 @@ CASES.extend([
 ])
 
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
+
+CASES.append(("table_set_operations", """
+    CREATE TABLE matrix_set_left (item INTEGER);
+    CREATE TABLE matrix_set_right (item INTEGER);
+    INSERT INTO matrix_set_left VALUES (2), (1), (2), (NULL);
+    INSERT INTO matrix_set_right VALUES (2), (3), (NULL);
+    SELECT item AS value FROM matrix_set_left
+    UNION SELECT item AS other_name FROM matrix_set_right ORDER BY value;
+    SELECT item FROM matrix_set_left
+    UNION ALL SELECT item FROM matrix_set_right ORDER BY 1;
+    SELECT item FROM matrix_set_left
+    INTERSECT ALL SELECT item FROM matrix_set_right ORDER BY 1;
+    SELECT item FROM matrix_set_left
+    EXCEPT ALL SELECT item FROM matrix_set_right ORDER BY 1;
+    SELECT 1 UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1;
+    SELECT 1 UNION SELECT 2 EXCEPT SELECT 1 ORDER BY 1;
+    SELECT 1 UNION ALL (SELECT 2 ORDER BY 1 LIMIT 1) ORDER BY 1 DESC LIMIT 1;
+"""))
 CASES.extend([
     ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
     ("greatest_incompatible_types", "SELECT GREATEST(1, true);", "42804"),

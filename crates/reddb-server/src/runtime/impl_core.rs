@@ -2741,6 +2741,11 @@ impl RedDBRuntime {
                     **body = self.rewrite_view_refs_inner((**body).clone());
                     return QueryExpr::Table(tq);
                 }
+                if let Some(TableSource::SetOperation { left, right, .. }) = &mut tq.source {
+                    **left = self.rewrite_view_refs_inner((**left).clone());
+                    **right = self.rewrite_view_refs_inner((**right).clone());
+                    return QueryExpr::Table(tq);
+                }
                 if matches!(
                     tq.source,
                     Some(TableSource::Values { .. } | TableSource::Recursive { .. })
@@ -2852,6 +2857,18 @@ impl RedDBRuntime {
                 term,
             }) => {
                 table.source = Some(self.materialize_recursive_cte(name, columns, *anchor, *term)?);
+            }
+            Some(TableSource::SetOperation {
+                left,
+                right,
+                operator,
+            }) => {
+                table.source = Some(self.materialize_sql_set_operation(
+                    *left,
+                    *right,
+                    operator,
+                    &mut table.order_by,
+                )?);
             }
             other => table.source = other,
         }

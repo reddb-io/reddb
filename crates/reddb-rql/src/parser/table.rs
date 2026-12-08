@@ -117,9 +117,191 @@ impl<'a> Parser<'a> {
         // the SELECT-shaped recursion in addition to the expr Pratt
         // climb guarded in `parse_expr_prec`.
         self.enter_depth()?;
-        let result = self.parse_select_query_inner();
+        let result = self.parse_select_set_query();
         self.exit_depth();
         result
+    }
+
+    pub(super) fn parse_recursive_select_term(&mut self) -> Result<QueryExpr, ParseError> {
+        self.enter_depth()?;
+        let result = self
+            .parse_select_query_inner()
+            .and_then(|query| self.bind_select_order(query));
+        self.exit_depth();
+        result
+    }
+
+    fn parse_select_set_query(&mut self) -> Result<QueryExpr, ParseError> {
+        let first = self.parse_select_query_inner()?;
+        if self.select_set_operator().is_none() {
+            return self.bind_select_order(first);
+        }
+        self.parse_select_set_tail(first)
+    }
+
+    fn bind_select_order(&self, mut query: QueryExpr) -> Result<QueryExpr, ParseError> {
+        match &mut query {
+            QueryExpr::Table(table) => {
+                self.bind_select_order_by(&mut table.order_by, &table.select_items, false)?;
+            }
+            QueryExpr::Join(join) if join.group_by.is_empty() => {
+                self.bind_select_order_by(&mut join.order_by, &join.return_items, true)?;
+            }
+            _ => {}
+        }
+        Ok(query)
+    }
+
+    fn select_set_operator(&self) -> Option<crate::ast::SqlSetOperator> {
+        use crate::ast::SqlSetOperator;
+        match self.peek() {
+            Token::Union => Some(SqlSetOperator::Union { all: false }),
+            Token::Ident(name) if name.eq_ignore_ascii_case("INTERSECT") => {
+                Some(SqlSetOperator::Intersect { all: false })
+            }
+            Token::Ident(name) if name.eq_ignore_ascii_case("EXCEPT") => {
+                Some(SqlSetOperator::Except { all: false })
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_select_set_tail(&mut self, first: QueryExpr) -> Result<QueryExpr, ParseError> {
+        use crate::ast::SqlSetOperator;
+        // Each operator adds a layer to the tree that the planner walks.
+        const MAX_SET_OPERATORS: usize = 64;
+        let mut output = TableQuery::new("__subq_set");
+        let mut intersect_term = first;
+        self.take_set_output_clauses(&mut intersect_term, &mut output)?;
+        let mut lower_precedence: Option<(QueryExpr, SqlSetOperator)> = None;
+        let mut operators = 0;
+        while let Some(operator) = self.select_set_operator() {
+            if !output.order_by.is_empty()
+                || output.limit.is_some()
+                || output.limit_param.is_some()
+                || output.offset.is_some()
+                || output.offset_param.is_some()
+            {
+                return Err(ParseError::new(
+                    "parenthesize a set-operation operand with ORDER BY or pagination",
+                    self.position(),
+                ));
+            }
+            operators += 1;
+            if operators > MAX_SET_OPERATORS {
+                return Err(ParseError::new(
+                    "too many SQL set operators",
+                    self.position(),
+                ));
+            }
+            self.advance()?;
+            let all = self.consume(&Token::All)?;
+            if !all {
+                self.consume(&Token::Distinct)?;
+            }
+            let parenthesized = self.consume(&Token::LParen)?;
+            let right = if parenthesized {
+                let right = self.parse_select_query()?;
+                self.expect(Token::RParen)?;
+                self.parse_select_output_clauses(&mut output)?;
+                right
+            } else {
+                let mut right = self.parse_select_query_inner()?;
+                self.take_set_output_clauses(&mut right, &mut output)?;
+                right
+            };
+            if !matches!(right, QueryExpr::Table(_) | QueryExpr::Join(_)) {
+                return Err(ParseError::new(
+                    "set operations require SELECT operands",
+                    self.position(),
+                ));
+            }
+            if matches!(operator, SqlSetOperator::Intersect { .. }) {
+                intersect_term =
+                    Self::build_set_query(intersect_term, right, SqlSetOperator::Intersect { all });
+            } else {
+                if let Some((left, previous)) = lower_precedence.take() {
+                    intersect_term = Self::build_set_query(left, intersect_term, previous);
+                }
+                let operator = match operator {
+                    SqlSetOperator::Union { .. } => SqlSetOperator::Union { all },
+                    _ => SqlSetOperator::Except { all },
+                };
+                lower_precedence = Some((intersect_term, operator));
+                intersect_term = right;
+            }
+        }
+        let combined = match lower_precedence {
+            Some((left, operator)) => Self::build_set_source(left, intersect_term, operator),
+            None => {
+                let QueryExpr::Table(table) = intersect_term else {
+                    unreachable!("INTERSECT builds a table query")
+                };
+                return Ok(QueryExpr::Table(TableQuery {
+                    source: table.source,
+                    ..output
+                }));
+            }
+        };
+        output.source = Some(combined);
+        Ok(QueryExpr::Table(output))
+    }
+
+    fn build_set_source(
+        left: QueryExpr,
+        right: QueryExpr,
+        operator: crate::ast::SqlSetOperator,
+    ) -> crate::ast::TableSource {
+        crate::ast::TableSource::SetOperation {
+            left: Box::new(left),
+            right: Box::new(right),
+            operator,
+        }
+    }
+
+    fn build_set_query(
+        left: QueryExpr,
+        right: QueryExpr,
+        operator: crate::ast::SqlSetOperator,
+    ) -> QueryExpr {
+        let mut table = TableQuery::new("__subq_set");
+        table.source = Some(Self::build_set_source(left, right, operator));
+        QueryExpr::Table(table)
+    }
+
+    fn take_set_output_clauses(
+        &self,
+        query: &mut QueryExpr,
+        output: &mut TableQuery,
+    ) -> Result<(), ParseError> {
+        let (order, limit, limit_param, offset, offset_param) = match query {
+            QueryExpr::Table(t) => (
+                &mut t.order_by,
+                &mut t.limit,
+                &mut t.limit_param,
+                &mut t.offset,
+                &mut t.offset_param,
+            ),
+            QueryExpr::Join(j) => (
+                &mut j.order_by,
+                &mut j.limit,
+                &mut j.limit_param,
+                &mut j.offset,
+                &mut j.offset_param,
+            ),
+            _ => {
+                return Err(ParseError::new(
+                    "set operations require SELECT operands",
+                    self.position(),
+                ));
+            }
+        };
+        output.order_by = std::mem::take(order);
+        output.limit = limit.take();
+        output.limit_param = limit_param.take();
+        output.offset = offset.take();
+        output.offset_param = offset_param.take();
+        Ok(())
     }
 
     /// Parse the comma-separated argument list of a table-valued function
@@ -476,9 +658,7 @@ impl<'a> Parser<'a> {
             let return_ = std::mem::take(&mut query.columns);
             let mut expr = self.parse_join_query(QueryExpr::Table(query))?;
             if let QueryExpr::Join(join) = &mut expr {
-                if join.group_by.is_empty() {
-                    self.bind_select_order_by(&mut join.order_by, &return_items, true)?;
-                } else if distinct {
+                if !join.group_by.is_empty() && distinct {
                     return Err(ParseError::new(
                         "SELECT DISTINCT with GROUP BY on joins is unsupported",
                         self.position(),
@@ -506,7 +686,6 @@ impl<'a> Parser<'a> {
 
         // Parse optional clauses
         self.parse_table_clauses(&mut query)?;
-        self.bind_select_order_by(&mut query.order_by, &query.select_items, false)?;
 
         Ok(QueryExpr::Table(query))
     }
@@ -697,6 +876,7 @@ impl<'a> Parser<'a> {
     /// Check if current identifier is a clause keyword
     pub fn is_clause_keyword(&self) -> bool {
         matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("HAVING"))
+            || self.select_set_operator().is_some()
             || matches!(
                 self.peek(),
                 Token::Where
@@ -930,6 +1110,17 @@ impl<'a> Parser<'a> {
             query.having = Some(having);
         }
 
+        self.parse_select_output_clauses(query)?;
+
+        // WITH EXPAND clause
+        if self.consume(&Token::With)? && self.consume_ident_ci("EXPAND")? {
+            query.expand = Some(self.parse_expand_options()?);
+        }
+
+        Ok(())
+    }
+
+    fn parse_select_output_clauses(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
         // ORDER BY clause
         if self.consume(&Token::Order)? {
             self.expect(Token::By)?;
@@ -946,11 +1137,6 @@ impl<'a> Parser<'a> {
         }
         if !leading_offset && self.consume(&Token::Offset)? {
             (query.offset, query.offset_param) = self.parse_offset_rows()?;
-        }
-
-        // WITH EXPAND clause
-        if self.consume(&Token::With)? && self.consume_ident_ci("EXPAND")? {
-            query.expand = Some(self.parse_expand_options()?);
         }
 
         Ok(())
@@ -1707,6 +1893,32 @@ mod tests {
         assert!(crate::parser::parse("SELECT 'IN' fetch").is_err());
         let grouped = parse_table("SELECT COUNT(*) HAVING COUNT(*) > 0");
         assert!(grouped.having_expr.is_some());
+    }
+
+    #[test]
+    fn select_set_operations_precedence_and_output_order() {
+        use crate::ast::{SqlSetOperator, TableSource};
+        let query = parse_table("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3 ORDER BY 1");
+        assert_eq!(query.order_by.len(), 1);
+        let Some(TableSource::SetOperation {
+            operator, right, ..
+        }) = query.source
+        else {
+            panic!("expected SQL set operation");
+        };
+        assert_eq!(operator, SqlSetOperator::Union { all: false });
+        let QueryExpr::Table(right) = right.as_ref() else {
+            panic!("expected the right SELECT operand");
+        };
+        assert!(matches!(
+            right.source,
+            Some(TableSource::SetOperation {
+                operator: SqlSetOperator::Intersect { all: false },
+                ..
+            })
+        ));
+        assert!(right.order_by.is_empty());
+        assert!(crate::parser::parse("SELECT 1 ORDER BY 1 UNION SELECT 2").is_err());
     }
 
     #[test]

@@ -140,6 +140,8 @@ impl<'a> Parser<'a> {
                 rows,
             });
             QueryExpr::Table(table)
+        } else if is_recursive && self.check(&Token::Select) {
+            self.parse_recursive_select_term()?
         } else {
             self.parse_query_expr()?
         };
@@ -151,7 +153,11 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-            let term = self.parse_query_expr()?;
+            let term = if self.check(&Token::Select) {
+                self.parse_recursive_select_term()?
+            } else {
+                self.parse_query_expr()?
+            };
             if !matches!(term, QueryExpr::Table(_) | QueryExpr::Join(_)) {
                 return Err(ParseError::new(
                     "recursive term must be a SELECT",

@@ -107,6 +107,7 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             parameterize_query_expr_inner(inner, next_index)?,
         ))),
+        Some(TableSource::SetOperation { .. }) => return None,
         // Table-valued functions have no parameterizable subexpressions
         // (identifier args only); preserve them verbatim (issue #795). The
         // inline-graph form (issue #799) is likewise preserved verbatim — its
@@ -1259,6 +1260,15 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             bind_query_expr_inner(inner, binds)?,
         ))),
+        Some(TableSource::SetOperation {
+            left,
+            right,
+            operator,
+        }) => Some(TableSource::SetOperation {
+            left: Box::new(bind_available_parameters(left, binds).ok()?),
+            right: Box::new(bind_available_parameters(right, binds).ok()?),
+            operator: *operator,
+        }),
         Some(TableSource::Recursive {
             name,
             columns,
