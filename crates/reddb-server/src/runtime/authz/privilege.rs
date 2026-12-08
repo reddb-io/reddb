@@ -110,11 +110,17 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
             }
         }
         QueryExpr::Update(u) => {
+            if let Some(source) = &u.source {
+                push_table(&source.table, out);
+            }
             if let Some(e) = &u.where_expr {
                 collect_expr_subqueries(e, out);
             }
         }
         QueryExpr::Delete(d) => {
+            if let Some(source) = &d.source {
+                push_table(&source.table, out);
+            }
             if let Some(e) = &d.where_expr {
                 collect_expr_subqueries(e, out);
             }
