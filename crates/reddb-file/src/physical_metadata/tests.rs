@@ -407,7 +407,6 @@ fn physical_collection_contract_round_trips() {
         session_gap_ms: Some(10_000),
         retention_duration_ms: Some(86_400_000),
         retention_column: None,
-        retention_column: None,
         analytical_storage: Some(PhysicalAnalyticalStorageConfig {
             columnar: true,
             time_key: "ts".to_string(),
