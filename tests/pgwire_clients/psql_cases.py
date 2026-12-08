@@ -13,6 +13,8 @@ CASES = [
         SELECT ALL bucket FROM matrix_page ORDER BY id LIMIT NULL;
         SELECT id FROM matrix_page ORDER BY id LIMIT 1 OFFSET NULL ROWS;
         SELECT id FROM matrix_page ORDER BY id FETCH FIRST NULL ROWS ONLY OFFSET 1;
+        SELECT ALL l.bucket FROM matrix_page l INNER JOIN matrix_page r ON l.id = r.id
+            ORDER BY l.id OFFSET NULL LIMIT ALL;
         SELECT l.id FROM matrix_page l INNER JOIN matrix_page r ON l.id = r.id
             ORDER BY l.id LIMIT ALL OFFSET 2;
         PREPARE page(bigint, bigint) AS
@@ -20,6 +22,11 @@ CASES = [
         EXECUTE page(NULL, 1);
         EXECUTE page(1, NULL);
         EXECUTE page(0, NULL);
+        PREPARE joined_page(bigint, bigint) AS
+            SELECT l.id FROM matrix_page l INNER JOIN matrix_page r ON l.id = r.id
+            ORDER BY l.id FETCH NEXT $1 ROWS ONLY OFFSET $2;
+        EXECUTE joined_page(NULL, 1);
+        EXECUTE joined_page(1, NULL);
     """),
     ("pagination_duplicate_limit", "SELECT 1 LIMIT ALL FETCH FIRST ROW ONLY;", "42601"),
     ("pagination_duplicate_offset", "SELECT 1 OFFSET NULL FETCH FIRST ROW ONLY OFFSET 0;", "42601"),
@@ -27,6 +34,11 @@ CASES = [
         CREATE TABLE matrix_page_invalid (id INTEGER PRIMARY KEY);
         SELECT l.id FROM matrix_page_invalid l INNER JOIN matrix_page_invalid r ON l.id = r.id
             LIMIT ALL FETCH FIRST ROW ONLY;
+    """, "42601"),
+    ("pagination_duplicate_join_offset", """
+        CREATE TABLE matrix_page_invalid_offset (id INTEGER PRIMARY KEY);
+        SELECT l.id FROM matrix_page_invalid_offset l INNER JOIN matrix_page_invalid_offset r
+            ON l.id = r.id OFFSET NULL OFFSET 1;
     """, "42601"),
     ("crud", """
         CREATE TABLE matrix_items (id INTEGER PRIMARY KEY, name TEXT);
