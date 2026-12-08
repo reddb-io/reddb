@@ -118,7 +118,12 @@ impl RedDBRuntime {
         // so table-read authorization does not apply. Secret/KV/CONFIG
         // scalars carry their own action gates enforced at execution time,
         // so skipping the table gate here does not weaken those.
-        if super::super::query_exec::table_query_is_implicit_scalar_select(table) {
+        if super::super::query_exec::table_query_is_implicit_scalar_select(table)
+            || matches!(
+                table.source,
+                Some(TableSource::Values { .. } | TableSource::Recursive { .. })
+            )
+        {
             return Ok(());
         }
         let Some((username, role)) = frame.identity() else {

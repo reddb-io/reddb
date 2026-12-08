@@ -47,7 +47,18 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
                     walk_nested(nodes, out);
                     walk_nested(edges, out);
                 }
-                Some(TableSource::Recursive { anchor, .. }) => walk_nested(anchor, out),
+                Some(TableSource::Recursive {
+                    name, anchor, term, ..
+                }) => {
+                    walk_nested(anchor, out);
+                    let mut term_tables = Vec::new();
+                    walk_nested(term, &mut term_tables);
+                    for table in term_tables {
+                        if table != *name {
+                            push_table(&table, out);
+                        }
+                    }
+                }
                 Some(TableSource::Name(name)) => push_table(name, out),
                 Some(TableSource::Function { name, args, .. })
                     if name.eq_ignore_ascii_case("directed_path_edges") =>
@@ -442,16 +453,7 @@ impl RedDBRuntime {
                     }
                 }
             }
-            QueryExpr::Table(t)
-                if super::super::query_exec::table_query_is_storage_free(t)
-                    || matches!(
-                        t.source,
-                        Some(
-                            reddb_rql::ast::TableSource::Values { .. }
-                                | reddb_rql::ast::TableSource::Recursive { .. }
-                        )
-                    ) =>
-            {
+            QueryExpr::Table(t) if super::super::query_exec::table_query_is_storage_free(t) => {
                 return Ok(())
             }
             QueryExpr::Table(t) => {

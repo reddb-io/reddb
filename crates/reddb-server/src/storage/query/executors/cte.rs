@@ -587,6 +587,9 @@ pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
     let mut resolved: HashMap<String, QueryExpr> = HashMap::new();
     for cte in &with_clause.ctes {
         let mut body = (*cte.query).clone();
+        if !matches!(body, QueryExpr::Table(_) | QueryExpr::Join(_)) {
+            return Err(ExecutionError::new("CTE body must be a SELECT"));
+        }
         rewrite(&mut body, &resolved);
         if let Some(term) = &cte.recursive_term {
             let mut term = (**term).clone();

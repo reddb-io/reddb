@@ -1017,9 +1017,14 @@ fn execute_runtime_canonical_table_query_inner(
             for (column, expr) in columns.iter().zip(row) {
                 let value = if reddb_rql::sql_lowering::is_insert_current_timestamp(expr) {
                     Value::TimestampMs(crate::runtime::sql_transaction_timestamp_ms())
+                } else if let Expr::Literal { value, .. } = expr {
+                    value.clone()
                 } else {
-                    reddb_rql::sql_lowering::fold_expr_to_value(expr.clone())
-                        .map_err(RedDBError::Query)?
+                    let empty_row = |_: &FieldRef| None;
+                    crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(
+                        expr, &empty_row,
+                    )
+                    .map_err(|error| RedDBError::Query(error.to_string()))?
                 };
                 record.set(column, value);
             }

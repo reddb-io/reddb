@@ -2924,9 +2924,13 @@ impl RedDBRuntime {
             working =
                 recursive_cte_values(self.execute_query_expr(iteration)?.result, columns.len())?;
         }
-        Err(RedDBError::Query(format!(
-            "recursive CTE {name:?} exceeded {MAX_RECURSION_DEPTH} iterations"
-        )))
+        if working.is_empty() {
+            Ok(TableSource::Values { columns, rows })
+        } else {
+            Err(RedDBError::Query(format!(
+                "recursive CTE {name:?} exceeded {MAX_RECURSION_DEPTH} iterations"
+            )))
+        }
     }
 
     fn resolve_values_subqueries(
@@ -2970,16 +2974,18 @@ impl RedDBRuntime {
             }
         }
 
+        let mut template = table.clone();
+        template.source = None;
+        template.limit = None;
+        template.offset = None;
+        template.distinct = false;
         let mut output_rows = Vec::new();
         for row in rows {
-            let mut current = table.clone();
+            let mut current = template.clone();
             current.source = Some(TableSource::Values {
                 columns: columns.clone(),
                 rows: vec![row.clone()],
             });
-            current.limit = None;
-            current.offset = None;
-            current.distinct = false;
             let outer = table.alias.as_deref().unwrap_or(&table.table);
             let bind = |expr: &mut Expr| {
                 self.resolve_values_subquery_expr(expr, outer, columns, row, frame)
@@ -3068,6 +3074,8 @@ impl RedDBRuntime {
             if exists {
                 inner.limit = Some(inner.limit.unwrap_or(1).min(1));
             }
+            self.check_query_privilege(&subquery.query)
+                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
             let mut values =
                 self.execute_expr_subquery_values(subquery, &[relation.to_owned()], frame)?;
             if !exists && values.len() > 1 {
