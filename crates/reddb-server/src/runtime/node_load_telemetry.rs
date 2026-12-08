@@ -90,6 +90,7 @@ struct ConnectionCounters {
     active: AtomicU64,
     accepted: AtomicU64,
     rejected: AtomicU64,
+    tracks_rejections: AtomicBool,
 }
 
 #[must_use = "hold the guard until the connection closes"]
@@ -174,6 +175,13 @@ impl NodeLoadTelemetry {
             .store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn listen_with_rejections(&self, transport: ConnectionTransport) {
+        self.connections[transport as usize]
+            .tracks_rejections
+            .store(true, Ordering::Relaxed);
+        self.listen(transport);
+    }
+
     pub(crate) fn accept(self: &Arc<Self>, transport: ConnectionTransport) -> ConnectionGuard {
         let counters = &self.connections[transport as usize];
         counters.accepted.fetch_add(1, Ordering::Relaxed);
@@ -213,14 +221,13 @@ impl NodeLoadTelemetry {
             let _ = writeln!(body, "# HELP {name} {help}");
             let _ = writeln!(body, "# TYPE {name} {kind}");
             for &transport in CONNECTION_TRANSPORTS {
-                // Tonic owns gRPC TLS negotiation and has no connection admission cap.
-                if name == "reddb_connections_rejected_total"
-                    && matches!(transport, ConnectionTransport::Grpc)
-                {
-                    continue;
-                }
                 let counters = &self.connections[transport as usize];
-                if !counters.observed.load(Ordering::Relaxed) {
+                let available = if name == "reddb_connections_rejected_total" {
+                    counters.tracks_rejections.load(Ordering::Relaxed)
+                } else {
+                    counters.observed.load(Ordering::Relaxed)
+                };
+                if !available {
                     continue;
                 }
                 let _ = writeln!(

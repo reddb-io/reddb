@@ -65,7 +65,7 @@ caminho de consulta.
 | --- | --- | --- | --- | --- | --- |
 | `reddb_connections_active` | gauge | `transport` | Sim | Sim | Conexões abertas na camada de transporte do servidor. |
 | `reddb_connections_accepted_total` | counter | `transport` | Sim | Sim | Conexões aceitas ou classificadas pelo listener. |
-| `reddb_connections_rejected_total` | counter | `transport` | Sim | Sim | Conexões recusadas após o aceite do socket em caminhos que medem a recusa. Sem série para gRPC. |
+| `reddb_connections_rejected_total` | counter | `transport` | Sim | Sim | Conexões recusadas após o aceite do socket em caminhos que medem a recusa. Sem série para HTTP sem TLS, gRPC ou RedWire servido apenas na porta compartilhada. |
 | `reddb_http_edge_responses_total` | counter | `status`, `transport` | Sim | Sim | Respostas HTTP prontas para envio na borda. |
 | `reddb_http_requests_total` | counter | `method`, `route`, `status` | Sim | Sim | Respostas do roteador HTTP, por método, rota normalizada e classe de status. |
 | `http_active_handler_threads` | gauge | `transport` | Sim | Sim | Requests admitidos no handler HTTP/HTTPS. O valor do limitador é compartilhado entre os transportes. |

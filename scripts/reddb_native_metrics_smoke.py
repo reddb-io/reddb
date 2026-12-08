@@ -143,6 +143,7 @@ def exercise(port, pg_port, wire_port, grpc_port, password, patched, shared):
             check_wire_admission(scrape, pg_port, "pgwire")
             check_wire_admission(scrape, wire_port, "redwire")
         check_grpc(scrape, grpc_port)
+        assert 'reddb_connections_rejected_total{transport="http"}' not in scrape()
     before = scrape()
     post("/query", {"query": "SELECT 1 AS native_metrics_private_marker"}, admin)
     post("/query", {"query": "SELECT id FROM native_metrics_missing_fixture"}, admin, expected=404)

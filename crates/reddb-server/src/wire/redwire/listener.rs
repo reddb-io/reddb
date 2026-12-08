@@ -96,7 +96,7 @@ async fn serve_redwire_tcp(
     let admission = crate::wire::admission::ConnectionAdmission::new("redwire");
     let telemetry = runtime.node_load_telemetry();
     let transport = ConnectionTransport::RedWire;
-    telemetry.listen(transport);
+    telemetry.listen_with_rejections(transport);
     loop {
         let (stream, peer) = listener.accept().await?;
         let connection = telemetry.accept(transport);
@@ -144,7 +144,7 @@ pub async fn start_redwire_unix_listener(
     let admission = crate::wire::admission::ConnectionAdmission::new("redwire-unix");
     let telemetry = runtime.node_load_telemetry();
     let transport = ConnectionTransport::RedWireUnix;
-    telemetry.listen(transport);
+    telemetry.listen_with_rejections(transport);
     loop {
         let (stream, _addr) = listener.accept().await?;
         let connection = telemetry.accept(transport);
@@ -195,7 +195,7 @@ async fn serve_redwire_tls(
     let admission = crate::wire::admission::ConnectionAdmission::new("redwire+tls");
     let telemetry = runtime.node_load_telemetry();
     let transport = ConnectionTransport::RedWireTls;
-    telemetry.listen(transport);
+    telemetry.listen_with_rejections(transport);
     loop {
         let (tcp_stream, peer) = listener.accept().await?;
         let connection = telemetry.accept(transport);

@@ -235,7 +235,7 @@ impl RedDBServer {
     ) -> io::Result<()> {
         let router = self.build_edge_router(transport);
         let telemetry = self.runtime.node_load_telemetry();
-        telemetry.listen(ConnectionTransport::Https);
+        telemetry.listen_with_rejections(ConnectionTransport::Https);
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,

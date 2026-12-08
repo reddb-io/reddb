@@ -358,7 +358,7 @@ pub async fn start_pg_wire_listener_on(
     let admission = crate::wire::admission::ConnectionAdmission::new("pg-wire");
     let telemetry = runtime.node_load_telemetry();
     let transport = ConnectionTransport::PgWire;
-    telemetry.listen(transport);
+    telemetry.listen_with_rejections(transport);
     loop {
         let (stream, peer) = listener.accept().await?;
         let connection = telemetry.accept(transport);
