@@ -57,7 +57,7 @@ if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
     }
   })
   document.querySelector('[data-signup]').addEventListener('click', () => {
-    if (allowed) gtag('event', 'docs_signup_click', { placement: 'navbar', transport_type: 'beacon' })
+    if (allowed) gtag('event', 'docs_signup_click', { send_to: 'G-VN07HK084H', placement: 'navbar', transport_type: 'beacon' })
   })
   measure()
 }
