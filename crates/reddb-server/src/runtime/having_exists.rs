@@ -57,6 +57,9 @@ impl RedDBRuntime {
         let mut has_exists = false;
         visit_exists(table.having_expr.as_ref(), |_| has_exists = true);
         let _where_memory = self.resolve_where_exists(&mut table, frame)?;
+        if let Some(result) = self.execute_correlated_scalar_projection(&table, frame)? {
+            return Ok(result);
+        }
         let index_store = Some(&self.inner.index_store);
         if !has_exists {
             return execute_runtime_table_query_with_exists(

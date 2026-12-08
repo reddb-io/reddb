@@ -2911,7 +2911,9 @@ impl RedDBRuntime {
         let outer_scopes = relation_scopes_for_query(&QueryExpr::Table(table.clone()));
         for item in &mut table.select_items {
             if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
-                *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
+                if !super::correlated_scalar::is_correlated(expr, &outer_scopes) {
+                    *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
+                }
             }
         }
         if let Some(where_expr) = table.where_expr.take() {

@@ -78,6 +78,15 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
     match expr {
         QueryExpr::Table(query) => {
             collect_table_source_scopes(scopes, query);
+            for item in &query.select_items {
+                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                    reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
+                        if let reddb_rql::ast::Expr::Subquery { query, .. } = expr {
+                            collect_query_expr_result_cache_scopes(scopes, &query.query);
+                        }
+                    });
+                }
+            }
             super::having_exists::visit_table_exists(query, |inner| {
                 collect_query_expr_result_cache_scopes(scopes, inner);
             });

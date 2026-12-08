@@ -1733,6 +1733,7 @@ mod graph_dsl;
 mod directed_path;
 mod graph_tvf;
 mod having_exists;
+mod correlated_scalar;
 mod health_connection;
 mod impl_audit_control;
 mod impl_backup;

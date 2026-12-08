@@ -113,6 +113,85 @@ func TestNetBirdReadOnlySnapshot(t *testing.T) {
 	}
 }
 
+func TestNetBirdNetworkMapGroups(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	for _, statement := range []string{
+		"DROP TABLE IF EXISTS nb_group_peers",
+		"DROP TABLE IF EXISTS nb_groups",
+		"CREATE TABLE nb_groups (id TEXT PRIMARY KEY, account_id TEXT, name TEXT, public_id TEXT, resources JSONB)",
+		"CREATE TABLE nb_group_peers (group_id TEXT, peer_id TEXT, PRIMARY KEY (group_id, peer_id))",
+		`INSERT INTO nb_groups (id, account_id, name, public_id, resources) VALUES
+			('a','account','Network admins',NULL,'[]'::jsonb),
+			('b','account','Empty group','b-public','[]'::jsonb),
+			('z','other','Hidden group',NULL,'[]'::jsonb)`,
+		`INSERT INTO nb_group_peers (group_id, peer_id) VALUES
+			('a','peer-1'), ('a','peer,2'), ('z','invisible')`,
+	} {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// NetBird 0.84.1 management/internals/network_map_db/pgsql/group.go
+	// reads this projection with pgx and collects peers directly as []string.
+	const groups = `SELECT id, name, public_id, resources,
+		(SELECT array_agg(nb_group_peers.peer_id) FROM nb_group_peers
+		 WHERE nb_group_peers.group_id = nb_groups.id) AS peers
+		FROM nb_groups WHERE account_id=$1 ORDER BY nb_groups.id`
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	assertPeers := func(want []string) {
+		t.Helper()
+		rows, err := tx.Query(ctx, groups, "account")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for _, wantID := range []string{"a", "b"} {
+			if !rows.Next() {
+				t.Fatalf("missing group %s: %v", wantID, rows.Err())
+			}
+			var id, name string
+			var publicID *string
+			var resources []byte
+			var peers []string
+			if err := rows.Scan(&id, &name, &publicID, &resources, &peers); err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(peers)
+			if id != wantID || string(resources) != "[]" ||
+				(id == "a" && (publicID != nil || !slices.Equal(peers, want))) ||
+				(id == "b" && (publicID == nil || *publicID != "b-public" || peers != nil)) {
+				t.Fatalf("group %s read as %s, public=%v resources=%s peers=%v", wantID, id, publicID, resources, peers)
+			}
+		}
+		if rows.Next() || rows.Err() != nil {
+			t.Fatalf("unexpected group outside account: %v", rows.Err())
+		}
+	}
+	assertPeers([]string{"peer,2", "peer-1"})
+	writer, err := pgx.ConnectConfig(ctx, conn.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close(ctx)
+	if _, err = writer.Exec(ctx, "INSERT INTO nb_group_peers (group_id, peer_id) VALUES ('a','peer-3')"); err != nil {
+		t.Fatal(err)
+	}
+	assertPeers([]string{"peer,2", "peer-1"})
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	assertPeers([]string{"peer,2", "peer-1", "peer-3"})
+}
+
 func TestNetBirdPeerSession(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	// NetBird 0.84.1 UpsertPeerConnection, with fixture table names.

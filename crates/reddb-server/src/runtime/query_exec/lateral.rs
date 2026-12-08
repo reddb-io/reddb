@@ -44,7 +44,7 @@ pub(in crate::runtime) fn outer_column<'a>(
         .then_some(column.as_str())
 }
 
-fn bind_outer_row(
+pub(in crate::runtime) fn bind_outer_row(
     left: &TableQuery,
     inner: &TableQuery,
     row: &UnifiedRecord,
