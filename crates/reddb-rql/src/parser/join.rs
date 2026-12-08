@@ -470,8 +470,8 @@ impl<'a> Parser<'a> {
         let mut group_by = Vec::new();
         let mut having = None;
         let mut order_by = Vec::new();
-        let mut limit = (None, None);
-        let mut offset = (None, None);
+        let mut limit = None;
+        let mut offset = None;
         let mut return_items = Vec::new();
         let mut return_ = Vec::new();
 
@@ -504,24 +504,19 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Order)? {
                 self.expect(Token::By)?;
                 order_by = self.parse_order_by_list()?;
-            } else if self.consume(&Token::Limit)? {
-                if limit != (None, None) {
+            } else if let Some(parsed_limit) = self.parse_limit_clause()? {
+                if limit.is_some() {
                     return Err(ParseError::new(
                         "multiple LIMIT or FETCH clauses",
                         self.position(),
                     ));
                 }
-                limit = self.parse_pagination("LIMIT")?;
-            } else if self.is_fetch_clause()? {
-                if limit != (None, None) {
-                    return Err(ParseError::new(
-                        "multiple LIMIT or FETCH clauses",
-                        self.position(),
-                    ));
-                }
-                limit = self.parse_fetch_only()?;
+                limit = Some(parsed_limit);
             } else if self.consume(&Token::Offset)? {
-                offset = self.parse_offset_rows()?;
+                if offset.is_some() {
+                    return Err(ParseError::new("multiple OFFSET clauses", self.position()));
+                }
+                offset = Some(self.parse_offset_rows()?);
             } else if self.consume(&Token::Return)? {
                 return_ = self.parse_return_list()?;
                 return_items = return_
@@ -538,8 +533,8 @@ impl<'a> Parser<'a> {
             group_by,
             having,
             order_by,
-            limit,
-            offset,
+            limit.unwrap_or_default(),
+            offset.unwrap_or_default(),
             return_items,
             return_,
         ))

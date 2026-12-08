@@ -410,7 +410,7 @@ impl<'a> Parser<'a> {
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
             if self.rhs_looks_like_expression()? {
-                let rhs = self.parse_filter_operand_expr()?;
+                let rhs = self.parse_comparison_rhs(35, op == CompareOp::Eq)?;
                 return Ok(Filter::CompareExpr { lhs, op, rhs });
             }
             let value = self.parse_value()?;
@@ -418,7 +418,7 @@ impl<'a> Parser<'a> {
         }
 
         let rhs = if self.rhs_looks_like_bare_field_ref()? || self.rhs_looks_like_expression()? {
-            self.parse_filter_operand_expr()?
+            self.parse_comparison_rhs(35, op == CompareOp::Eq)?
         } else {
             Expr::Literal {
                 value: self.parse_value()?,

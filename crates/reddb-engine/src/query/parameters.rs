@@ -1085,16 +1085,17 @@ fn bind_validated_parameters(
                         expected: index + 1,
                         got: params.len(),
                     })?;
-                    *slot = Some(match value {
-                        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => *n as u64,
-                        Value::UnsignedInteger(n) => *n,
+                    *slot = match value {
+                        Value::Null => None,
+                        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                        Value::UnsignedInteger(n) => Some(*n),
                         _ => {
                             return Err(UserParamError::TypeMismatch {
                                 slot: name,
                                 got: value_variant_name(value),
                             })
                         }
-                    });
+                    };
                 }
             }
             return Ok(QueryExpr::Join(bound));
@@ -1116,8 +1117,9 @@ fn bind_validated_parameters(
                     got: params.len(),
                 })?;
                 let n = match value {
-                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => *n as u64,
-                    Value::UnsignedInteger(n) => *n,
+                    Value::Null => None,
+                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                    Value::UnsignedInteger(n) => Some(*n),
                     Value::Integer(_) | Value::BigInt(_) => {
                         return Err(UserParamError::TypeMismatch {
                             slot: "SELECT LIMIT parameter (must be >= 0)",
@@ -1131,7 +1133,7 @@ fn bind_validated_parameters(
                         });
                     }
                 };
-                bound_table.limit = Some(n);
+                bound_table.limit = n;
                 bound_table.limit_param = None;
             }
             if let Some(idx) = table.offset_param {
@@ -1140,9 +1142,9 @@ fn bind_validated_parameters(
                     got: params.len(),
                 })?;
                 let n = match value {
-                    Value::Integer(n) if *n >= 0 => *n as u64,
-                    Value::UnsignedInteger(n) => *n,
-                    Value::BigInt(n) if *n >= 0 => *n as u64,
+                    Value::Null => None,
+                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                    Value::UnsignedInteger(n) => Some(*n),
                     Value::Integer(_) | Value::BigInt(_) => {
                         return Err(UserParamError::TypeMismatch {
                             slot: "SELECT OFFSET parameter (must be >= 0)",
@@ -1156,7 +1158,7 @@ fn bind_validated_parameters(
                         });
                     }
                 };
-                bound_table.offset = Some(n);
+                bound_table.offset = n;
                 bound_table.offset_param = None;
             }
             return Ok(QueryExpr::Table(bound_table));

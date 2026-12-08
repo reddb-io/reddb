@@ -196,10 +196,30 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
             }
             Some(Value::Null)
         }
+        "NULLIF" | "GREATEST" | "LEAST" => {
+            let function = reddb_types::conditional::ConditionalFunction::from_name(func_name)?;
+            let arguments = args
+                .iter()
+                .map(|arg| {
+                    host.resolve_argument(arg, source).or_else(|| match arg {
+                        // An outer join can leave a column absent from the runtime row.
+                        Projection::Field(_, _) => Some(Value::Null),
+                        Projection::Column(column) | Projection::Alias(column, _)
+                            if !column.starts_with("LIT:") =>
+                        {
+                            Some(Value::Null)
+                        }
+                        _ => None,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            function.evaluate(&arguments)
+        }
         "CRON" | "CRON_NEXT" | "CRON_OVERLAPS" | "TEMPERATURE" | "TEMPERATURE_UNIT"
         | "TEMPERATURE_VALUE" | "JSON_PARSE" | "JSON_EXTRACT" | "JSON_EXTRACT_TEXT"
         | "CONTAINS" | "JSON_SET" | "JSON_ARRAY_LENGTH" | "JSON_TYPEOF" | "JSON_VALID"
-        | "JSON_ARRAY" | "JSON_OBJECT" | "STARTS_WITH" | "STRPOS" => {
+        | "JSON_ARRAY" | "JSON_OBJECT" | "STARTS_WITH" | "STRPOS" | "ASCII" | "CHR"
+        | "TRANSLATE" | "SPLIT_PART" => {
             let values = (0..args.len())
                 .map(|index| resolve_scalar_arg(args, index, source))
                 .collect::<Option<Vec<_>>>()?;

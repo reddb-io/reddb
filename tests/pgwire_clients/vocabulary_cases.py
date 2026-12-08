@@ -1,5 +1,32 @@
 """Stable identifiers for SQL forms compared through PGWire."""
 
+CONDITIONAL_FORMS = [
+    ("expressions", "nullif", """
+        SELECT NULLIF(3,3), NULLIF(3,4), NULLIF(3,NULL), NULLIF(NULL,3), NULLIF(NULL,NULL);
+        SELECT NULLIF('same', 'same'), NULLIF('left', 'right'), NULLIF(true, false);
+        SELECT NULLIF(9007199254740992::bigint, 9007199254740993::bigint);
+        SELECT NULLIF(9007199254740992::bigint, 9007199254740992::bigint);
+        CREATE TABLE vocabulary_nullif (id INTEGER PRIMARY KEY, score INTEGER);
+        INSERT INTO vocabulary_nullif VALUES (1,3),(2,4),(3,NULL);
+        SELECT id, NULLIF(score,3) FROM vocabulary_nullif ORDER BY id;
+        SELECT id FROM vocabulary_nullif WHERE NULLIF(score,3) IS NULL ORDER BY id;
+    """),
+    ("expressions", "greatest_least", """
+        SELECT GREATEST(1,NULL,3), LEAST(3,1,NULL), GREATEST(NULL,NULL), LEAST(3);
+        SELECT GREATEST('z','a'), LEAST(true,false), GREATEST(5, 2.5::float8);
+        SELECT GREATEST(9007199254740992::bigint, 9007199254740993::bigint);
+        CREATE TABLE vocabulary_extremes (id INTEGER PRIMARY KEY, score INTEGER);
+        INSERT INTO vocabulary_extremes VALUES (1,3),(2,4),(3,NULL);
+        SELECT id, GREATEST(score,2), LEAST(score,3) FROM vocabulary_extremes ORDER BY id;
+        SELECT id FROM vocabulary_extremes WHERE GREATEST(score,2) >= 3 ORDER BY id;
+        CREATE TABLE vocabulary_extreme_join (id INTEGER PRIMARY KEY, score INTEGER);
+        INSERT INTO vocabulary_extreme_join VALUES (1,3),(2,4);
+        SELECT l.id, NULLIF(r.score,3), GREATEST(r.score,2)
+        FROM vocabulary_extremes AS l LEFT JOIN vocabulary_extreme_join AS r ON l.id=r.id
+        ORDER BY l.id;
+    """),
+]
+
 STRING_SEARCH_FORMS = [
     ("text", "starts_with", """
         CREATE TABLE vocabulary_prefix (id INTEGER PRIMARY KEY, label TEXT);
@@ -23,8 +50,7 @@ FETCH_FIRST_FORM = ("select", "fetch_first", """
 """)
 
 SQL_FORMS = [
-    ("expressions", "nullif", "SELECT NULLIF(3,3), NULLIF(3,4), NULLIF(3,NULL);"),
-    ("expressions", "greatest_least", "SELECT GREATEST(1,NULL,3), LEAST(3,1,NULL);"),
+    *CONDITIONAL_FORMS,
     ("expressions", "coalesce", "SELECT COALESCE(NULL,3,4), COALESCE(NULL::text, 'x');"),
     ("expressions", "distinct_from", "SELECT NULL IS DISTINCT FROM 1, NULL IS NOT DISTINCT FROM NULL;"),
     ("expressions", "searched_case", "SELECT CASE WHEN 3 > 2 THEN 'yes' ELSE 'no' END;"),

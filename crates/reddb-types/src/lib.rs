@@ -37,6 +37,7 @@ pub mod cast_catalog;
 pub mod catalog;
 pub mod coerce;
 pub mod coercion_spine;
+pub mod conditional;
 mod conversions;
 pub mod distance;
 pub mod document_body_codec;

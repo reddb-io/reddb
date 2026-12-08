@@ -81,6 +81,11 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             }
         }
         "STARTS_WITH" | "STRPOS" => super::text::postgres_text_search(name, args),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
+            super::text::postgres_text_function(name, args)
+                .ok()
+                .flatten()
+        }
         "POSITION" => {
             let needle = match args.first()? {
                 Value::Text(text) => text,
@@ -205,6 +210,9 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             .find(|v| !matches!(v, Value::Null))
             .cloned()
             .or(Some(Value::Null)),
+        "NULLIF" | "GREATEST" | "LEAST" => {
+            reddb_types::conditional::ConditionalFunction::from_name(name)?.evaluate(args)
+        }
         "MAKE_INTERVAL_SECS" if args.len() == 1 => super::temporal::interval_seconds(&args[0]),
         "NOW" | "CURRENT_TIMESTAMP" => Some(Value::TimestampMs(host.current_unix_ms())),
         "CURRENT_DATE" => Some(Value::Date((host.current_unix_ms() / 86_400_000) as i32)),

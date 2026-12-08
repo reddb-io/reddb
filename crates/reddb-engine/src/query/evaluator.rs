@@ -178,6 +178,7 @@ pub enum EvalError {
         reason: String,
     },
     InvalidRegularExpression,
+    InvalidTextFunctionArgument(&'static str),
     RegexArgumentType,
     CronFailed(String),
     ExistsFailed(String),
@@ -227,6 +228,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
             }
             EvalError::InvalidRegularExpression => f.write_str("invalid regular expression"),
+            EvalError::InvalidTextFunctionArgument(message) => f.write_str(message),
             EvalError::RegexArgumentType => f.write_str("operator ~ requires text operands"),
             EvalError::ReadLimitExceeded {
                 required_bytes,
@@ -817,6 +819,14 @@ fn eval_function(
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(function) = reddb_types::conditional::ConditionalFunction::from_name(name) {
+        return function
+            .evaluate(&arg_values)
+            .ok_or_else(|| EvalError::UnknownFunction {
+                name: name.to_owned(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            });
+    }
     if name.eq_ignore_ascii_case("REGEXP_LIKE") {
         return match arg_values.as_slice() {
             [Value::Text(text), Value::Text(pattern)] => row
@@ -924,6 +934,14 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
                 name: name.into(),
                 args: args.iter().map(Value::data_type).collect(),
             }),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
+            super::runtime::text::postgres_text_function(name, args)
+                .map_err(EvalError::InvalidTextFunctionArgument)?
+                .ok_or_else(|| EvalError::UnknownFunction {
+                    name: name.into(),
+                    args: args.iter().map(Value::data_type).collect(),
+                })
+        }
         "OCTET_LENGTH" => match &args[0] {
             Value::Text(s) => Ok(Value::Integer(s.len() as i64)),
             Value::Blob(b) => Ok(Value::Integer(b.len() as i64)),

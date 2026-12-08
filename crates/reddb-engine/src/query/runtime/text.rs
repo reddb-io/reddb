@@ -2,6 +2,7 @@
 //! Wide SQL bounds saturate on wasm32 to preserve native 64-bit results.
 use reddb_types::Value;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Reuse the last pattern during a scan without keeping it after the query.
@@ -89,6 +90,79 @@ pub(crate) fn postgres_text_search(name: &str, arguments: &[Value]) -> Option<Va
     }
 }
 
+pub fn postgres_text_function(
+    name: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, &'static str> {
+    use Value::{BigInt, Integer, Null, Text};
+
+    let value = match (name, arguments) {
+        ("ASCII", [Text(text)]) => {
+            Integer(text.chars().next().map_or(0, |ch| i64::from(u32::from(ch))))
+        }
+        ("CHR", [Integer(code) | BigInt(code)]) => Value::text(postgres_chr(*code)?.to_string()),
+        ("TRANSLATE", [Text(text), Text(from), Text(to)]) => {
+            Value::text(translate_text(text, from, to))
+        }
+        ("SPLIT_PART", [Text(text), Text(delimiter), Integer(position) | BigInt(position)]) => {
+            Value::text(split_part_text(text, delimiter, *position)?)
+        }
+        ("ASCII" | "CHR", [Null]) => Null,
+        ("TRANSLATE" | "SPLIT_PART", [_, _, _]) if arguments.iter().any(Value::is_null) => Null,
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+fn postgres_chr(code: i64) -> Result<char, &'static str> {
+    match code {
+        ..0 => Err("character number must be positive"),
+        0 => Err("null character not permitted"),
+        0x110000.. => Err("requested character too large for encoding"),
+        _ => u32::try_from(code)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or("requested character not valid for encoding"),
+    }
+}
+
+fn translate_text(text: &str, from: &str, to: &str) -> String {
+    let mut replacements = HashMap::new();
+    let mut targets = to.chars();
+    for source in from.chars() {
+        // The first mapping for a repeated source character wins.
+        let target = targets.next();
+        replacements.entry(source).or_insert(target);
+    }
+    text.chars()
+        .filter_map(|ch| replacements.get(&ch).copied().unwrap_or(Some(ch)))
+        .collect()
+}
+
+fn split_part_text<'a>(
+    text: &'a str,
+    delimiter: &str,
+    position: i64,
+) -> Result<&'a str, &'static str> {
+    if position == 0 {
+        return Err("field position must not be zero");
+    }
+    if delimiter.is_empty() {
+        return Ok(if matches!(position, -1 | 1) { text } else { "" });
+    }
+    let mut fields = text.split(delimiter);
+    let offset = usize::try_from(position.unsigned_abs()).unwrap_or(usize::MAX);
+    let index = if position > 0 {
+        Some(offset - 1)
+    } else {
+        // The delimiter matches from the left even for negative positions.
+        fields.clone().count().checked_sub(offset)
+    };
+    Ok(index
+        .and_then(|index| fields.nth(index))
+        .unwrap_or_default())
+}
+
 pub fn position_text(needle: &str, haystack: &str) -> i64 {
     if needle.is_empty() {
         return 1;
@@ -146,5 +220,34 @@ pub fn trim_text(text: &str, chars: Option<&str>, left: bool, right: bool) -> St
             (false, true) => text.trim_end().to_string(),
             (false, false) => text.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translate_uses_first_mapping_and_removes_unpaired_characters() {
+        assert_eq!(translate_text("abaç🙂", "aabç🙂", "xY🧡"), "x🧡x");
+        assert_eq!(translate_text("ação", "", "x"), "ação");
+    }
+
+    #[test]
+    fn split_part_keeps_forward_delimiter_matches() {
+        assert_eq!(split_part_text("aaa", "aa", -1), Ok("a"));
+        assert_eq!(split_part_text("a🙂b🙂", "🙂", -1), Ok(""));
+        assert_eq!(split_part_text("a🙂b🙂", "🙂", 2), Ok("b"));
+        assert_eq!(split_part_text("abc", "", -1), Ok("abc"));
+        assert_eq!(split_part_text("abc", "/", i64::MIN), Ok(""));
+        assert!(split_part_text("", "", 0).is_err());
+    }
+
+    #[test]
+    fn chr_bounds_are_unicode_scalar_values_without_nul() {
+        assert_eq!(postgres_chr(129505), Ok('🧡'));
+        for code in [-1, 0, 0xd800, 0x110000] {
+            assert!(postgres_chr(code).is_err(), "accepted {code}");
+        }
     }
 }

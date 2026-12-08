@@ -158,6 +158,24 @@ impl<'a> Parser<'a> {
         self.parse_expr_prec(min_prec)
     }
 
+    pub(super) fn parse_comparison_rhs(
+        &mut self,
+        min_prec: u8,
+        equality: bool,
+    ) -> Result<Expr, ParseError> {
+        let some_quantifier = equality
+            && matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("SOME"));
+        let mut expression = self.parse_expr_prec(min_prec)?;
+        if some_quantifier {
+            if let Expr::FunctionCall { name, .. } = &mut expression {
+                if name.eq_ignore_ascii_case("SOME") {
+                    *name = "ANY".into();
+                }
+            }
+        }
+        Ok(expression)
+    }
+
     /// Continue parsing an expression after the caller has already
     /// materialized the left-hand side atom.
     pub(crate) fn continue_expr(&mut self, left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
@@ -259,7 +277,7 @@ impl<'a> Parser<'a> {
             }
             self.advance()?; // consume the operator token
             let start_span = self.span_start_of(&left);
-            let rhs = self.parse_expr_prec(prec + 1)?;
+            let rhs = self.parse_comparison_rhs(prec + 1, op == BinOp::Eq)?;
             let end_span = self.span_end_of(&rhs);
             left = Expr::BinaryOp {
                 op,
@@ -851,6 +869,14 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
         let end = self.position();
+        if reddb_types::conditional::ConditionalFunction::from_name(&function_name)
+            .is_some_and(|function| !function.accepts_arity(args.len()))
+        {
+            return Err(ParseError::new(
+                format!("invalid number of arguments to {function_name}"),
+                end,
+            ));
+        }
         Ok(Expr::FunctionCall {
             name: function_name,
             args,
@@ -1910,6 +1936,24 @@ mod tests {
             panic!("root must be Eq");
         };
         assert!(matches!(*rhs, Expr::Parameter { index: 0, .. }));
+    }
+
+    #[test]
+    fn some_quantifier_keeps_quoted_function_calls() {
+        for (sql, quantified) in [("id = SOME($1)", true), (r#"id = "SOME"($1)"#, false)] {
+            let Expr::BinaryOp { rhs, .. } = parse(sql) else {
+                panic!("expected comparison expression");
+            };
+            assert_eq!(rhs.any_array_operand().is_some(), quantified);
+
+            let mut parser = Parser::new(sql).expect("lexer");
+            let crate::ast::Filter::CompareExpr { rhs, .. } =
+                parser.parse_filter().expect("comparison filter")
+            else {
+                panic!("expected comparison filter");
+            };
+            assert_eq!(rhs.any_array_operand().is_some(), quantified);
+        }
     }
 
     #[test]

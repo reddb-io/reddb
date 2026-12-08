@@ -105,6 +105,8 @@ const ARGS_FLOAT: &[DataType] = &[DataType::Float];
 const ARGS_BIGINT: &[DataType] = &[DataType::BigInt];
 const ARGS_TEXT: &[DataType] = &[DataType::Text];
 const ARGS_TWO_TEXT: &[DataType] = &[DataType::Text, DataType::Text];
+const ARGS_THREE_TEXT: &[DataType] = &[DataType::Text, DataType::Text, DataType::Text];
+const ARGS_TWO_TEXT_INT: &[DataType] = &[DataType::Text, DataType::Text, DataType::Integer];
 const ARGS_TEXT_INT: &[DataType] = &[DataType::Text, DataType::Integer];
 const ARGS_TEXT_TWO_INT: &[DataType] = &[DataType::Text, DataType::Integer, DataType::Integer];
 const ARGS_NONE: &[DataType] = &[];
@@ -320,6 +322,28 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
         false,
     ),
     entry(
+        "ASCII",
+        ARGS_TEXT,
+        DataType::Integer,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry("CHR", ARGS_INT, DataType::Text, FunctionKind::Scalar, false),
+    entry(
+        "TRANSLATE",
+        ARGS_THREE_TEXT,
+        DataType::Text,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "SPLIT_PART",
+        ARGS_TWO_TEXT_INT,
+        DataType::Text,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
         "LOWER",
         ARGS_TEXT,
         DataType::Text,
@@ -509,6 +533,27 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
         "COALESCE",
         ARGS_TEXT,
         DataType::Text,
+        FunctionKind::Scalar,
+        true,
+    ),
+    entry(
+        "NULLIF",
+        &[DataType::Unknown, DataType::Unknown],
+        DataType::Unknown,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "GREATEST",
+        &[DataType::Unknown],
+        DataType::Unknown,
+        FunctionKind::Scalar,
+        true,
+    ),
+    entry(
+        "LEAST",
+        &[DataType::Unknown],
+        DataType::Unknown,
         FunctionKind::Scalar,
         true,
     ),

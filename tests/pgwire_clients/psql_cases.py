@@ -1,11 +1,45 @@
 """Portable SQL and psql actions shared by RedDB and PostgreSQL controls."""
 
-from vocabulary_cases import FETCH_FIRST_FORM, STRING_SEARCH_FORMS
+from vocabulary_cases import CONDITIONAL_FORMS, FETCH_FIRST_FORM, STRING_SEARCH_FORMS
 
 # Each case has its own table names and runs in its own psql session.
 # The optional third tuple field is the expected SQLSTATE for an error case.
 CASES = [
     ("connect", "SELECT 42 AS answer;"),
+    ("pagination_unbounded", """
+        CREATE TABLE matrix_page (id INTEGER PRIMARY KEY, bucket INTEGER);
+        INSERT INTO matrix_page VALUES (1, 0), (2, 0), (3, 1);
+        SELECT ALL bucket FROM matrix_page ORDER BY id OFFSET 1 LIMIT ALL;
+        SELECT ALL bucket FROM matrix_page ORDER BY id LIMIT NULL;
+        SELECT id FROM matrix_page ORDER BY id LIMIT 1 OFFSET NULL ROWS;
+        SELECT id FROM matrix_page ORDER BY id FETCH FIRST NULL ROWS ONLY OFFSET 1;
+        SELECT ALL l.bucket FROM matrix_page l INNER JOIN matrix_page r ON l.id = r.id
+            ORDER BY l.id OFFSET NULL LIMIT ALL;
+        SELECT l.id FROM matrix_page l INNER JOIN matrix_page r ON l.id = r.id
+            ORDER BY l.id LIMIT ALL OFFSET 2;
+        PREPARE page(bigint, bigint) AS
+            SELECT id FROM matrix_page ORDER BY id LIMIT $1 OFFSET $2;
+        EXECUTE page(NULL, 1);
+        EXECUTE page(1, NULL);
+        EXECUTE page(0, NULL);
+        PREPARE joined_page(bigint, bigint) AS
+            SELECT l.id FROM matrix_page l INNER JOIN matrix_page r ON l.id = r.id
+            ORDER BY l.id FETCH NEXT $1 ROWS ONLY OFFSET $2;
+        EXECUTE joined_page(NULL, 1);
+        EXECUTE joined_page(1, NULL);
+    """),
+    ("pagination_duplicate_limit", "SELECT 1 LIMIT ALL FETCH FIRST ROW ONLY;", "42601"),
+    ("pagination_duplicate_offset", "SELECT 1 OFFSET NULL FETCH FIRST ROW ONLY OFFSET 0;", "42601"),
+    ("pagination_duplicate_join_limit", """
+        CREATE TABLE matrix_page_invalid (id INTEGER PRIMARY KEY);
+        SELECT l.id FROM matrix_page_invalid l INNER JOIN matrix_page_invalid r ON l.id = r.id
+            LIMIT ALL FETCH FIRST ROW ONLY;
+    """, "42601"),
+    ("pagination_duplicate_join_offset", """
+        CREATE TABLE matrix_page_invalid_offset (id INTEGER PRIMARY KEY);
+        SELECT l.id FROM matrix_page_invalid_offset l INNER JOIN matrix_page_invalid_offset r
+            ON l.id = r.id OFFSET NULL OFFSET 1;
+    """, "42601"),
     ("crud", """
         CREATE TABLE matrix_items (id INTEGER PRIMARY KEY, name TEXT);
         INSERT INTO matrix_items VALUES (1, 'first'), (2, 'second');
@@ -108,6 +142,33 @@ CASES = [
         SHOW application_name;
         RESET application_name;
     """),
+    ("text_translation", """
+        SELECT translate('abaç🙂', 'aabç🙂', 'xY🧡'), translate('ab', 'ab', ''),
+               translate('ação', '', 'x'), translate('abc', NULL::text, 'x'),
+               translate('abc', 'a', NULL::text);
+    """),
+    ("split_part_positions", r"""
+        CREATE TABLE matrix_text_parts (id INTEGER PRIMARY KEY, label TEXT);
+        INSERT INTO matrix_text_parts VALUES (1, 'á🙂💛'), (2, 'x🙂💚'), (3, NULL);
+        SELECT id, split_part(label, '🙂', -1), translate(label, '🙂', ''), ascii(''),
+               translate(label, '🙂', '123'), chr(id + 64)
+        FROM matrix_text_parts ORDER BY id;
+        SELECT id FROM matrix_text_parts WHERE split_part(label, '🙂', 2) = '💚';
+        SELECT split_part('aaa', 'aa', -1), split_part('abc', '', -1),
+               split_part('a..b..', '..', -1), split_part('a..b', '..', -8),
+               split_part('a', '', 2), split_part('', '', 1),
+               split_part(NULL::text, '/', 1), split_part('abc', '/', NULL::integer);
+        SELECT split_part($1::text, $2::text, $3::integer) \bind a/b/c / -2 \g
+    """),
+    ("unicode_code_points", """
+        SELECT ascii('éx'), ascii(''), ascii('🧡'), chr(129505), chr(233),
+               ascii(NULL::text), chr(NULL::integer);
+    """),
+    ("split_part_zero_position", "SELECT split_part('a/b', '/', 0);", "22023"),
+    ("chr_negative", "SELECT chr(-1);", "22023"),
+    ("chr_null_character", "SELECT chr(0);", "54000"),
+    ("chr_surrogate", "SELECT chr(55296);", "54000"),
+    ("chr_outside_unicode", "SELECT chr(1114112);", "54000"),
 ]
 
 CASES.extend((name, sql) for _, name, sql in [*STRING_SEARCH_FORMS, FETCH_FIRST_FORM])
@@ -121,3 +182,17 @@ CASES.append(("fetch_variants", r"""
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 0 \g
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 2 \g
 """))
+
+CASES.append(("some_array_parameter", r"""
+    CREATE TABLE matrix_some (id INTEGER PRIMARY KEY, label TEXT);
+    INSERT INTO matrix_some VALUES (1, 'alice'), (2, 'bob'), (3, NULL);
+    SELECT id FROM matrix_some WHERE label = SOME($1) ORDER BY id \bind '{bob,NULL}' \g
+    SELECT id, label = SOME($1::text[]) FROM matrix_some ORDER BY id \bind '{bob,NULL}' \g
+    SELECT id, label = SOME($1::text[]) FROM matrix_some ORDER BY id \bind '{}' \g
+"""))
+
+CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
+CASES.extend([
+    ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
+    ("greatest_incompatible_types", "SELECT GREATEST(1, true);", "42804"),
+])

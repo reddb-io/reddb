@@ -3195,7 +3195,20 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         "22003" // numeric_value_out_of_range
     } else if detail == "invalid regular expression" {
         "2201B" // invalid_regular_expression
+    } else if matches!(
+        detail,
+        "field position must not be zero" | "character number must be positive"
+    ) {
+        "22023" // invalid_parameter_value
+    } else if matches!(
+        detail,
+        "null character not permitted"
+            | "requested character not valid for encoding"
+            | "requested character too large for encoding"
+    ) {
+        "54000" // program_limit_exceeded
     } else if detail == "operator ~ requires text operands"
+        || detail.starts_with("nullif cannot compare arguments of types ")
         || detail.starts_with("operator isdistinctfrom not defined for ")
         || detail.starts_with("operator isnotdistinctfrom not defined for ")
         || detail.starts_with("unary neg not defined for ")
@@ -3208,6 +3221,8 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     {
         "42803" // grouping_error
     } else if detail == "having requires a boolean expression"
+        || detail.starts_with("greatest cannot compare arguments of types ")
+        || detail.starts_with("least cannot compare arguments of types ")
         || lower.contains("filter requires a boolean expression")
     {
         "42804" // datatype_mismatch
