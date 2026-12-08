@@ -501,7 +501,7 @@ fn array_agg_applies_order_and_distinct_per_projection() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
         "CREATE TABLE agg_entries (id INT PRIMARY KEY, entry TEXT, sort_rank INT)",
-        "INSERT INTO agg_entries VALUES (1,'z',NULL),(2,'a',2),(3,'z',2),(4,NULL,1),(5,NULL,3)",
+        "INSERT INTO agg_entries (id, entry, sort_rank) VALUES (1,'z',NULL),(2,'a',2),(3,'z',2),(4,NULL,1),(5,NULL,3)",
     ] {
         runtime.execute_query(sql).expect(sql);
     }
