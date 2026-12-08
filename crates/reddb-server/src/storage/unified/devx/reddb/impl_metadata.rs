@@ -35,6 +35,17 @@ impl RedDB {
         Ok(())
     }
 
+    pub(super) fn persist_sql_alter_with_rows(
+        &self,
+        metadata: &PhysicalMetadataFile,
+        rows: crate::storage::unified::store::RowPublication,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
+        self.store
+            .publish_storage_metadata_and_rows(PHYSICAL_METADATA_KEY, &value, rows)?;
+        Ok(())
+    }
+
     fn load_internal_physical_metadata(
         &self,
     ) -> Result<Option<PhysicalMetadataFile>, Box<dyn std::error::Error>> {

@@ -15,6 +15,51 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn sql_identity_and_added_defaults_survive_reopen() {
+    let directory = tempfile::tempdir().expect("database directory");
+    let path = directory.path().join("schema_defaults.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE schema_defaults (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label TEXT)",
+        "INSERT INTO schema_defaults (label) VALUES ('first')",
+        "BEGIN",
+        "INSERT INTO schema_defaults (label) VALUES ('discarded')",
+        "ROLLBACK",
+        "ALTER TABLE schema_defaults ADD COLUMN score INT DEFAULT 7",
+        "INSERT INTO schema_defaults (label, score) VALUES ('null', NULL)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    runtime.checkpoint().expect("checkpoint");
+    drop(runtime);
+
+    let runtime = open();
+    let inserted = runtime
+        .execute_query("INSERT INTO schema_defaults (label) VALUES ('later') RETURNING id")
+        .expect("allocation after reopen");
+    assert_eq!(
+        inserted.result.records[0].get("id"),
+        Some(&Value::Integer(4))
+    );
+    let rows = runtime
+        .execute_query("SELECT id, score FROM schema_defaults ORDER BY id")
+        .expect("read persisted rows")
+        .result
+        .records;
+    assert_eq!(rows.len(), 3);
+    let expected = [
+        (1, Value::Integer(7)),
+        (3, Value::Null),
+        (4, Value::Integer(7)),
+    ];
+    for (row, (id, score)) in rows.iter().zip(expected) {
+        assert_eq!(row.get("id"), Some(&Value::Integer(id)));
+        assert_eq!(row.get("score"), Some(&score));
+    }
+}
+
+#[test]
 fn is_distinct_from_returns_a_boolean_for_nulls_and_values() {
     let runtime = runtime_with_rows();
     let result = runtime
