@@ -1679,6 +1679,8 @@ impl RedDBRuntime {
             row.columns.clear();
             row.schema = None;
             row.named = Some(fields);
+            entity.field_bloom =
+                reddb_engine::storage::entity::compute_entity_field_bloom(&entity.data);
             let metadata = store.try_get_metadata(table, entity.id, usize::MAX)?;
             rows.replacements.push((table.to_owned(), entity, metadata));
         }
