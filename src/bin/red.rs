@@ -3038,6 +3038,7 @@ fn run_cli() {
                     columns: cols,
                     value_exprs: Vec::new(),
                     values: vec![values],
+                    source: None,
                     on_conflict: None,
                     returning: None,
                     ttl_ms: None,
