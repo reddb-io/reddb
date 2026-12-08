@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.49.8
+
+### Patch Changes
+
+- [#3229](https://github.com/reddb-io/reddb/pull/3229) Fix PostgreSQL queries used by NetBird to register and re-read peer sessions, preserve newer sessions, and find orphaned management instances.
+
 ## 1.49.7
 
 ### Patch Changes

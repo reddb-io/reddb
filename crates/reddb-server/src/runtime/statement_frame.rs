@@ -742,9 +742,8 @@ impl StatementExecutionFrame {
         // and result cache (rare workload — perf optimization is a
         // follow-up). Inlining substitutes every CTE reference with
         // its body as a subquery in FROM, after which the existing
-        // subquery-in-FROM machinery handles execution. Recursive
-        // CTEs are rejected explicitly until fixpoint execution wires
-        // through the runtime.
+        // subquery-in-FROM machinery handles execution. Recursive CTEs
+        // retain a source that the executor materializes in this snapshot.
         if !has_with_prefix(query) {
             return Ok(None);
         }

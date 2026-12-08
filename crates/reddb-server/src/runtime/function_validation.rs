@@ -120,9 +120,11 @@ pub(crate) fn validate_statement(statement: &QueryExpr, effect: FunctionEffect) 
             }
             QueryExpr::Insert(insert) if effect == FunctionEffect::Write => {
                 if insert.auto_embed.is_some() { return Err(error("external embedding calls are not admitted in functions")); }
+                if let Some(source) = &insert.source { pending.push((source, depth + 1)); }
                 for row in &insert.value_exprs { expressions.extend(row.iter()); }
-                if let Some(OnConflictClause { action: OnConflictAction::DoUpdate { assignments }, .. }) = &insert.on_conflict {
+                if let Some(OnConflictClause { action: OnConflictAction::DoUpdate { assignments, predicate }, .. }) = &insert.on_conflict {
                     expressions.extend(assignments.iter().map(|(_, expression)| expression));
+                    expressions.extend(predicate.iter());
                 }
             }
             QueryExpr::Update(update) if effect == FunctionEffect::Write => {

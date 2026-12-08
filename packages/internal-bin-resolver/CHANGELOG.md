@@ -1,5 +1,7 @@
 # @reddb-io/internal-bin-resolver
 
+## 1.49.8
+
 ## 1.49.7
 
 ## 1.49.6

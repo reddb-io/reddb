@@ -143,7 +143,10 @@ fn render_insert(iq: &InsertQuery) -> String {
                     );
                 }
             }
-            crate::ast::OnConflictAction::DoUpdate { assignments } => {
+            crate::ast::OnConflictAction::DoUpdate {
+                assignments,
+                predicate,
+            } => {
                 sql.push_str(" DO UPDATE SET ");
                 sql.push_str(
                     &assignments
@@ -154,6 +157,10 @@ fn render_insert(iq: &InsertQuery) -> String {
                         .collect::<Vec<_>>()
                         .join(", "),
                 );
+                if let Some(predicate) = predicate {
+                    sql.push_str(" WHERE ");
+                    sql.push_str(&render_expr_sql(predicate));
+                }
             }
         }
     }

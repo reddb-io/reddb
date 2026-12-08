@@ -567,10 +567,20 @@ pub(crate) struct JoinTableSide {
 
 pub(crate) fn table_side_context(expr: &QueryExpr) -> Option<JoinTableSide> {
     match expr {
-        QueryExpr::Table(table) => Some(JoinTableSide {
-            table: table.table.clone(),
-            alias: table.alias.clone().unwrap_or_else(|| table.table.clone()),
-        }),
+        QueryExpr::Table(table)
+            if !matches!(
+                table.source,
+                Some(
+                    reddb_rql::ast::TableSource::Values { .. }
+                        | reddb_rql::ast::TableSource::Recursive { .. }
+                )
+            ) =>
+        {
+            Some(JoinTableSide {
+                table: table.table.clone(),
+                alias: table.alias.clone().unwrap_or_else(|| table.table.clone()),
+            })
+        }
         _ => None,
     }
 }
