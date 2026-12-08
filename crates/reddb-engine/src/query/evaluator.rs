@@ -178,6 +178,7 @@ pub enum EvalError {
         reason: String,
     },
     InvalidRegularExpression,
+    InvalidTextFunctionArgument(String),
     RegexArgumentType,
     CronFailed(String),
     ExistsFailed(String),
@@ -227,6 +228,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
             }
             EvalError::InvalidRegularExpression => f.write_str("invalid regular expression"),
+            EvalError::InvalidTextFunctionArgument(message) => f.write_str(message),
             EvalError::RegexArgumentType => f.write_str("operator ~ requires text operands"),
             EvalError::ReadLimitExceeded {
                 required_bytes,
@@ -924,6 +926,14 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
                 name: name.into(),
                 args: args.iter().map(Value::data_type).collect(),
             }),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
+            super::runtime::text::postgres_text_function(name, args)
+                .map_err(EvalError::InvalidTextFunctionArgument)?
+                .ok_or_else(|| EvalError::UnknownFunction {
+                    name: name.into(),
+                    args: args.iter().map(Value::data_type).collect(),
+                })
+        }
         "OCTET_LENGTH" => match &args[0] {
             Value::Text(s) => Ok(Value::Integer(s.len() as i64)),
             Value::Blob(b) => Ok(Value::Integer(b.len() as i64)),

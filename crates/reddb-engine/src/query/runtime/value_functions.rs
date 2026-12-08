@@ -81,6 +81,11 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             }
         }
         "STARTS_WITH" | "STRPOS" => super::text::postgres_text_search(name, args),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
+            super::text::postgres_text_function(name, args)
+                .ok()
+                .flatten()
+        }
         "POSITION" => {
             let needle = match args.first()? {
                 Value::Text(text) => text,

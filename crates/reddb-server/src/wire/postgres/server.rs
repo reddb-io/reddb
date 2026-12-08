@@ -3195,6 +3195,16 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         "22003" // numeric_value_out_of_range
     } else if detail == "invalid regular expression" {
         "2201B" // invalid_regular_expression
+    } else if matches!(
+        detail,
+        "field position must not be zero" | "character number must be positive"
+    ) {
+        "22023" // invalid_parameter_value
+    } else if detail == "null character not permitted"
+        || detail.starts_with("requested character not valid for encoding:")
+        || detail.starts_with("requested character too large for encoding:")
+    {
+        "54000" // program_limit_exceeded
     } else if detail == "operator ~ requires text operands"
         || detail.starts_with("operator isdistinctfrom not defined for ")
         || detail.starts_with("operator isnotdistinctfrom not defined for ")
