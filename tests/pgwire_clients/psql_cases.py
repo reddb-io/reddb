@@ -31,6 +31,36 @@ CASES = [
             SELECT l.id - $1::integer AS delta WHERE l.id > $1::integer
         ) AS x ORDER BY l.id \bind 1 \g
     """),
+    ("select_using_two_keys_and_wildcard", r"""
+        \pset tuples_only off
+        CREATE TABLE matrix_using_left (label text, bucket integer, item integer);
+        CREATE TABLE matrix_using_right (label text, bucket integer, item integer);
+        INSERT INTO matrix_using_left VALUES ('left',1,1),('null left',1,NULL),('left only',2,1);
+        INSERT INTO matrix_using_right VALUES ('right',1,1),('null right',1,NULL),('right only',3,1);
+        SELECT * FROM matrix_using_left l JOIN matrix_using_right r USING (item,bucket) ORDER BY item;
+        SELECT l.label AS outer_label, r.label AS inner_label
+        FROM matrix_using_left l JOIN matrix_using_right r USING (item,bucket);
+    """),
+    ("select_full_join_null_extension", """
+        CREATE TABLE matrix_full_left (id integer PRIMARY KEY, label text, item integer);
+        CREATE TABLE matrix_full_right (id integer PRIMARY KEY, label text, item integer);
+        INSERT INTO matrix_full_left VALUES (1,'left',NULL),(2,'shared left',7),(4,'left only',8);
+        INSERT INTO matrix_full_right VALUES (1,'right',NULL),(2,'shared right',7),(3,'right only',9);
+        SELECT l.id AS l_id, r.id AS r_id, l.label AS l_label, r.label AS r_label
+        FROM matrix_full_left l FULL OUTER JOIN matrix_full_right r ON l.item=r.item
+        ORDER BY l.id NULLS LAST, r.id NULLS LAST;
+        SELECT l.id AS l_id, r.id AS r_id
+        FROM matrix_full_left l FULL OUTER JOIN matrix_full_right r ON l.item=r.item
+        WHERE l.id IS NULL ORDER BY r.id;
+    """),
+    ("select_left_lateral_null_extension", r"""
+        CREATE TABLE matrix_left_lateral (id integer PRIMARY KEY);
+        INSERT INTO matrix_left_lateral VALUES (1),(2),(3);
+        SELECT l.id AS l_id, x.id AS x_id
+        FROM matrix_left_lateral l LEFT JOIN LATERAL (
+            SELECT l.id WHERE l.id > $1::integer
+        ) AS x ON true ORDER BY l.id \bind 1 \g
+    """),
     ("connect", "SELECT 42 AS answer;"),
     ("pagination_unbounded", """
         CREATE TABLE matrix_page (id INTEGER PRIMARY KEY, bucket INTEGER);

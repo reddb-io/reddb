@@ -12,7 +12,9 @@
 use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
-use crate::runtime::record_search::{JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS};
+use crate::runtime::record_search::{
+    JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
+};
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
 use reddb_engine::query::parameters::visit_expr;
@@ -38,8 +40,58 @@ pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<UnifiedResult> {
+    let using_layout = join_using_layout(&runtime.inner.db, query)?;
     let records = execute_runtime_canonical_join_query(runtime, query)?;
     let effective_projections = effective_join_projections(query);
+    if let Some(layout) = using_layout {
+        if effective_projections.is_empty()
+            || matches!(effective_projections.as_slice(), [Projection::All])
+        {
+            let (left_name, left_alias, right_name, right_alias) =
+                runtime_join_table_context(query);
+            let columns: Vec<_> = layout.iter().map(|(_, column)| column.clone()).collect();
+            let schema = std::sync::Arc::new(
+                columns
+                    .iter()
+                    .map(|column| std::sync::Arc::from(column.as_str()))
+                    .collect(),
+            );
+            let records = records
+                .into_iter()
+                .map(|row| {
+                    let values = layout
+                        .iter()
+                        .map(|(relation, column)| {
+                            resolve_runtime_join_field(
+                                &row,
+                                &FieldRef::column(relation, column),
+                                left_name,
+                                left_alias,
+                                right_name,
+                                right_alias,
+                            )
+                            .unwrap_or(Value::Null)
+                        })
+                        .collect();
+                    UnifiedRecord::with_schema(std::sync::Arc::clone(&schema), values)
+                })
+                .collect();
+            return Ok(UnifiedResult {
+                columns,
+                records,
+                stats: Default::default(),
+                pre_serialized_json: None,
+            });
+        }
+        if effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::All))
+        {
+            return Err(RedDBError::Query(
+                "JOIN USING wildcard must be the only projection".into(),
+            ));
+        }
+    }
     let columns = projected_columns(&records, &effective_projections);
 
     Ok(UnifiedResult {
@@ -48,6 +100,60 @@ pub(crate) fn execute_runtime_join_query(
         stats: Default::default(),
         pre_serialized_json: None,
     })
+}
+
+fn join_using_layout(db: &RedDB, join: &JoinQuery) -> RedDBResult<Option<Vec<(String, String)>>> {
+    if join.using_columns.is_empty() {
+        return Ok(None);
+    }
+    let (QueryExpr::Table(left), QueryExpr::Table(right)) =
+        (join.left.as_ref(), join.right.as_ref())
+    else {
+        return Err(RedDBError::Query(
+            "JOIN USING requires two table relations".into(),
+        ));
+    };
+    let mut layout = Vec::new();
+    for (side, input) in [left, right].into_iter().enumerate() {
+        let name = input.alias.as_deref().unwrap_or(&input.table);
+        let declared = match &input.source {
+            Some(reddb_rql::ast::TableSource::Values { columns, .. }) => columns.clone(),
+            None | Some(reddb_rql::ast::TableSource::Name(_)) => db
+                .collection_contract_arc(&input.table)
+                .ok_or_else(|| RedDBError::NotFound(input.table.clone()))?
+                .declared_columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            _ => {
+                return Err(RedDBError::Query(
+                    "JOIN USING requires declared or VALUES input columns".into(),
+                ))
+            }
+        };
+        for column in &join.using_columns {
+            if !declared.contains(column) {
+                return Err(RedDBError::Query(format!(
+                    "column {name}.{column} is missing from JOIN USING input"
+                )));
+            }
+        }
+        if side == 0 {
+            layout.extend(
+                join.using_columns
+                    .iter()
+                    .cloned()
+                    .map(|column| (name.to_owned(), column)),
+            );
+        }
+        layout.extend(
+            declared
+                .into_iter()
+                .filter(|column| !join.using_columns.contains(column))
+                .map(|column| (name.to_owned(), column)),
+        );
+    }
+    Ok(Some(layout))
 }
 
 pub(crate) fn execute_runtime_canonical_join_query(
@@ -1042,7 +1148,7 @@ pub(crate) fn execute_runtime_canonical_join_base(
     }
 
     if query.lateral {
-        return super::lateral::execute_cross_join(runtime, &node.children[0], query);
+        return super::lateral::execute_lateral_join(runtime, &node.children[0], query);
     }
 
     let join_type = canonical_join_type(node)?;
@@ -1120,6 +1226,48 @@ pub(crate) fn execute_runtime_canonical_join_base(
             )?;
         }
     }
+    // A SQL equality key that is NULL can never match. A full join still
+    // returns each of these input rows once, with its opposite side absent.
+    let mut unmatched = Vec::new();
+    if matches!(join_type, JoinType::FullOuter)
+        && matches!(query.left.as_ref(), QueryExpr::Table(_))
+        && matches!(query.right.as_ref(), QueryExpr::Table(_))
+    {
+        let right_prefix = right_table_alias.or(right_table_name);
+        for (side, records, key, table, alias) in [
+            (
+                0,
+                &mut left_records,
+                &left_join_field,
+                left_table_name,
+                left_table_alias,
+            ),
+            (
+                1,
+                &mut right_records,
+                &right_join_field,
+                right_table_name,
+                right_table_alias,
+            ),
+        ] {
+            for record in records.extract_if(.., |record| {
+                resolve_runtime_field(record, key, table, alias).is_none_or(|value| value.is_null())
+            }) {
+                super::super::function_budget::charge(1)?;
+                let (left, right) = if side == 0 {
+                    (Some(&record), None)
+                } else {
+                    (None, Some(&record))
+                };
+                unmatched.push(super::super::record_search::merge_join_records(
+                    left,
+                    right,
+                    left_query,
+                    right_prefix,
+                ));
+            }
+        }
+    }
     // Auto-upgrade to hash join for large datasets
     let join_strategy = if matches!(join_strategy, CanonicalJoinStrategy::NestedLoop)
         && left_records.len() * right_records.len() > 10_000
@@ -1134,7 +1282,7 @@ pub(crate) fn execute_runtime_canonical_join_base(
             left = left_records.len(), right = right_records.len(),
             input_us = start.elapsed().as_micros(), "join inputs ready");
     }
-    match join_strategy {
+    let mut joined = match join_strategy {
         CanonicalJoinStrategy::IndexedNestedLoop => execute_runtime_indexed_join(
             left_query,
             &left_records,
@@ -1183,7 +1331,9 @@ pub(crate) fn execute_runtime_canonical_join_base(
             &right_join_field,
             join_type,
         ),
-    }
+    }?;
+    joined.extend(unmatched);
+    Ok(joined)
 }
 
 pub(crate) fn execute_runtime_canonical_join_child(
@@ -1341,6 +1491,19 @@ pub(crate) fn resolve_runtime_join_field(
             }
             if let Some(value) = record.get(format!("{table}.{column}").as_str()) {
                 return Some(value.clone());
+            }
+            let source = if matches_left {
+                left_table_alias.or(left_table_name)
+            } else if matches_right {
+                right_table_alias.or(right_table_name)
+            } else {
+                None
+            };
+            if record.contains_column(&format!(
+                "{JOIN_ABSENT_RELATION}{}",
+                source.unwrap_or(table)
+            )) {
+                return None;
             }
 
             if !(matches_left || matches_right) {

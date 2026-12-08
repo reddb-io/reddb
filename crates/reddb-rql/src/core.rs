@@ -1498,6 +1498,8 @@ pub struct JoinQuery {
     pub join_type: JoinType,
     /// The right subquery may reference the current left row.
     pub lateral: bool,
+    /// Shared join key columns, in SQL USING-list order.
+    pub using_columns: Vec<String>,
     /// Join condition
     pub on: JoinCondition,
     /// Post-join filter condition
@@ -1528,6 +1530,7 @@ impl JoinQuery {
             right: Box::new(right),
             join_type: JoinType::Inner,
             lateral: false,
+            using_columns: Vec::new(),
             on,
             filter: None,
             group_by: Vec::new(),

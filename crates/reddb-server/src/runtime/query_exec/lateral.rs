@@ -1,4 +1,6 @@
-use reddb_rql::ast::{Expr, FieldRef, JoinQuery, QueryExpr, SelectItem, TableQuery, TableSource};
+use reddb_rql::ast::{
+    Expr, FieldRef, JoinQuery, JoinType, QueryExpr, SelectItem, TableQuery, TableSource,
+};
 use reddb_rql::sql_lowering::{filter_to_expr, render_expr_label};
 
 use super::super::having_exists::rewrite_expr;
@@ -11,17 +13,17 @@ pub(in crate::runtime) fn inputs(
 ) -> RedDBResult<(&TableQuery, &TableQuery, &TableQuery)> {
     let (QueryExpr::Table(left), QueryExpr::Table(right)) = (&*join.left, &*join.right) else {
         return Err(RedDBError::Query(
-            "CROSS JOIN LATERAL requires a single relation on its left".into(),
+            "LATERAL JOIN requires a single relation on its left".into(),
         ));
     };
     let Some(TableSource::Subquery(inner)) = &right.source else {
         return Err(RedDBError::Query(
-            "CROSS JOIN LATERAL requires a SELECT on its right".into(),
+            "LATERAL JOIN requires a SELECT on its right".into(),
         ));
     };
     let QueryExpr::Table(inner) = &**inner else {
         return Err(RedDBError::Query(
-            "CROSS JOIN LATERAL requires a SELECT over at most one relation on its right".into(),
+            "LATERAL JOIN requires a SELECT over at most one relation on its right".into(),
         ));
     };
     Ok((left, right, inner))
@@ -114,13 +116,13 @@ pub(in crate::runtime) fn bind_outer_row(
         && !super::table_query_is_storage_free(&bound)
     {
         return Err(RedDBError::Query(
-            "CROSS JOIN LATERAL could not bind the source-free SELECT".into(),
+            "LATERAL JOIN could not bind the source-free SELECT".into(),
         ));
     }
     Ok(bound)
 }
 
-pub(super) fn execute_cross_join(
+pub(super) fn execute_lateral_join(
     runtime: &RedDBRuntime,
     left_plan: &CanonicalLogicalNode,
     query: &JoinQuery,
@@ -133,7 +135,7 @@ pub(super) fn execute_cross_join(
         ))
     {
         return Err(RedDBError::Query(
-            "aggregation over CROSS JOIN LATERAL is unsupported".into(),
+            "aggregation over LATERAL JOIN is unsupported".into(),
         ));
     }
     let left_rows = super::execute_runtime_canonical_expr_node(runtime, left_plan, &query.left)?;
@@ -144,11 +146,22 @@ pub(super) fn execute_cross_join(
         // through the usual privilege, column authorization and RLS gates.
         let bound = QueryExpr::Table(bind_outer_row(left, inner, row)?);
         let right_rows = runtime.execute_query_expr(bound)?.result.records;
+        let unmatched = right_rows.is_empty() && matches!(query.join_type, JoinType::LeftOuter);
         crate::runtime::materialization_limit::guard(
             &runtime.inner.db,
             "LATERAL join",
-            output.len().saturating_add(right_rows.len()),
+            output
+                .len()
+                .saturating_add(right_rows.len() + usize::from(unmatched)),
         )?;
+        if unmatched {
+            output.push(merge_join_records(
+                Some(row),
+                None,
+                left,
+                right.alias.as_deref(),
+            ));
+        }
         for result in &right_rows {
             output.push(merge_join_records(
                 Some(row),

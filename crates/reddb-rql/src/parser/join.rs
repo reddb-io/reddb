@@ -199,6 +199,7 @@ impl<'a> Parser<'a> {
             right: Box::new(QueryExpr::Graph(graph_query)),
             join_type,
             lateral: false,
+            using_columns: Vec::new(),
             on,
             filter,
             group_by,
@@ -221,9 +222,9 @@ impl<'a> Parser<'a> {
         let lateral =
             matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("lateral"));
         let (source, table) = if lateral {
-            if !matches!(join_type, JoinType::Cross) {
+            if !matches!(join_type, JoinType::Cross | JoinType::LeftOuter) {
                 return Err(ParseError::new(
-                    "LATERAL currently requires CROSS JOIN",
+                    "LATERAL requires CROSS JOIN or LEFT JOIN",
                     self.position(),
                 ));
             }
@@ -247,16 +248,72 @@ impl<'a> Parser<'a> {
 
         // CROSS JOIN has no ON clause — emit a sentinel JoinCondition
         // that the runtime join loops treat as "always matches".
+        let mut using_columns = Vec::new();
+        let mut on_filter = None;
         let on = if matches!(join_type, JoinType::Cross) {
             cross_join_sentinel()
+        } else if lateral {
+            self.expect(Token::On)?;
+            self.expect(Token::True)?;
+            cross_join_sentinel()
+        } else if self.consume(&Token::Using)? {
+            let QueryExpr::Table(left) = &left else {
+                return Err(ParseError::new(
+                    "JOIN USING requires two relations",
+                    self.position(),
+                ));
+            };
+            if !matches!(join_type, JoinType::Inner) {
+                return Err(ParseError::new(
+                    "USING currently requires INNER JOIN",
+                    self.position(),
+                ));
+            }
+            self.expect(Token::LParen)?;
+            using_columns = self.parse_ident_list()?;
+            self.expect(Token::RParen)?;
+            let left_name = left.alias.as_deref().unwrap_or(&left.table);
+            let right_name = alias.as_deref().unwrap_or(&table);
+            let Some(first) = using_columns.first() else {
+                return Err(ParseError::new(
+                    "USING requires at least one column",
+                    self.position(),
+                ));
+            };
+            let mut seen = std::collections::HashSet::new();
+            for (index, column) in using_columns.iter().enumerate() {
+                if !seen.insert(column) {
+                    return Err(ParseError::new(
+                        "duplicate column in USING",
+                        self.position(),
+                    ));
+                }
+                let left_field = FieldRef::column(left_name, column);
+                let right_field = FieldRef::column(right_name, column);
+                extend_join_filter(&mut on_filter, Filter::IsNotNull(left_field.clone()));
+                extend_join_filter(&mut on_filter, Filter::IsNotNull(right_field.clone()));
+                if index > 0 {
+                    extend_join_filter(
+                        &mut on_filter,
+                        Filter::CompareFields {
+                            left: left_field,
+                            op: CompareOp::Eq,
+                            right: right_field,
+                        },
+                    );
+                }
+            }
+            JoinCondition {
+                left_field: FieldRef::column(left_name, first),
+                right_field: FieldRef::column(right_name, first),
+            }
         } else {
             self.expect(Token::On)?;
             self.parse_table_join_condition()?
         };
         // Keep the first equality as the join key. The remaining
         // conjuncts are equivalent to a post-filter for inner joins.
-        let mut on_filter = None;
-        if matches!(join_type, JoinType::Inner) {
+        if matches!(join_type, JoinType::Inner) && using_columns.is_empty() {
             while self.consume(&Token::And)? {
                 let condition = self.parse_table_join_condition()?;
                 let conjunct = Filter::CompareFields {
@@ -264,10 +321,7 @@ impl<'a> Parser<'a> {
                     op: CompareOp::Eq,
                     right: condition.right_field,
                 };
-                on_filter = Some(match on_filter {
-                    Some(previous) => Filter::And(Box::new(previous), Box::new(conjunct)),
-                    None => conjunct,
-                });
+                extend_join_filter(&mut on_filter, conjunct);
             }
         }
         let table_query = if let Some(inner) = source {
@@ -283,6 +337,7 @@ impl<'a> Parser<'a> {
             right: Box::new(QueryExpr::Table(table_query)),
             join_type,
             lateral,
+            using_columns,
             on,
             filter: on_filter,
             group_by: Vec::new(),
@@ -361,6 +416,7 @@ impl<'a> Parser<'a> {
             right: Box::new(QueryExpr::Vector(right)),
             join_type,
             lateral: false,
+            using_columns: Vec::new(),
             on,
             filter,
             group_by,
@@ -403,6 +459,7 @@ impl<'a> Parser<'a> {
             right: Box::new(QueryExpr::Path(right)),
             join_type,
             lateral: false,
+            using_columns: Vec::new(),
             on,
             filter,
             group_by,
@@ -445,6 +502,7 @@ impl<'a> Parser<'a> {
             right: Box::new(QueryExpr::Hybrid(right)),
             join_type,
             lateral: false,
+            using_columns: Vec::new(),
             on,
             filter,
             group_by,
@@ -637,6 +695,13 @@ fn normalize_table_join_return_projections(projections: Vec<Projection>) -> Vec<
             other => other,
         })
         .collect()
+}
+
+fn extend_join_filter(filter: &mut Option<Filter>, conjunct: Filter) {
+    *filter = Some(match filter.take() {
+        Some(previous) => Filter::And(Box::new(previous), Box::new(conjunct)),
+        None => conjunct,
+    });
 }
 
 /// Sentinel JoinCondition used for CROSS JOIN — neither field references
