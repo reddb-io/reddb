@@ -168,7 +168,7 @@ impl TransactionState {
         let position = context
             .savepoints
             .iter()
-            .position(|(savepoint_name, _)| savepoint_name == name)
+            .rposition(|(savepoint_name, _)| savepoint_name == name)
             .ok_or_else(|| SavepointError {
                 name: name.to_string(),
             })?;
@@ -192,6 +192,21 @@ impl TransactionState {
             .map(|rollback| rollback.map(|(rollback, ())| rollback))
     }
 
+    /// SQL rollback keeps the target available for another rollback or release.
+    /// Restart it only after undo has finished and the old XIDs are aborted.
+    pub fn restart_savepoint_with<T, E: From<SavepointError>>(
+        &self,
+        connection_id: u64,
+        name: &str,
+        prepare: impl FnOnce(&RollbackToSavepoint) -> Result<T, E>,
+    ) -> Result<Option<(RollbackToSavepoint, T)>, E> {
+        let undone = self.rollback_to_savepoint_with(connection_id, name, prepare)?;
+        if undone.is_some() {
+            self.savepoint(connection_id, name);
+        }
+        Ok(undone)
+    }
+
     /// Keep subtransactions active while the host restores rows and indexes.
     /// Failed undo still aborts their visibility before returning the error.
     pub fn rollback_to_savepoint_with<T, E: From<SavepointError>>(
@@ -207,7 +222,7 @@ impl TransactionState {
         let position = context
             .savepoints
             .iter()
-            .position(|(savepoint_name, _)| savepoint_name == name)
+            .rposition(|(savepoint_name, _)| savepoint_name == name)
             .ok_or_else(|| SavepointError {
                 name: name.to_string(),
             })?;

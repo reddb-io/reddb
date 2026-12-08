@@ -3350,6 +3350,11 @@ mod tests {
         assert_eq!(error_response_field(&blocked[0].1, b'C'), Some("25P02"));
         query(&mut a, "ROLLBACK TO SAVEPOINT here", b'T').await;
         query(&mut a, "INSERT INTO session_tx (id) VALUES (7)", b'T').await;
+        query(&mut a, "ROLLBACK TO here", b'T').await;
+        let undone = query(&mut a, "SELECT id FROM session_tx", b'T').await;
+        assert!(!undone.iter().any(|(tag, _)| *tag == b'D'));
+        query(&mut a, "RELEASE SAVEPOINT here", b'T').await;
+        query(&mut a, "INSERT INTO session_tx (id) VALUES (9)", b'T').await;
         drop(a);
         one.await.expect("first task").expect("disconnect");
         query(&mut b, "ROLLBACK", b'I').await;

@@ -316,7 +316,10 @@ impl RedDBRuntime {
             (false, true) => self.execute_query("COMMIT")?,
             (false, false) => self.execute_query("ROLLBACK")?,
             (true, true) => self.execute_query(&format!("RELEASE SAVEPOINT {savepoint}"))?,
-            (true, false) => self.execute_query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?,
+            (true, false) => {
+                self.execute_query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?;
+                self.execute_query(&format!("RELEASE SAVEPOINT {savepoint}"))?
+            }
         };
         result
     }
