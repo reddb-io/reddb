@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.51.4
+
+### Patch Changes
+
+- [#3270](https://github.com/reddb-io/reddb/pull/3270) [`80c8619`](https://github.com/reddb-io/reddb/commit/80c8619a9f09f27f96b371d35537c92cf6294e9b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Throttle password logins with per-principal and per-source token buckets that answer `429` with `Retry-After` before hashing, and cut the per-login cost of persistent session issuance by writing the credential record in one buffered write.
+
 ## 1.51.3
 
 ### Patch Changes
