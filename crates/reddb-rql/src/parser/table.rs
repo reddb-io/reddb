@@ -315,6 +315,9 @@ impl<'a> Parser<'a> {
         // projection list, so it never collides with the aggregate-argument
         // form `COUNT(DISTINCT x)`, which is parsed inside the call args.
         let distinct = self.consume(&Token::Distinct)?;
+        if !distinct {
+            self.consume(&Token::All)?;
+        }
 
         // Parse column list
         let (select_items, columns) = self.parse_select_items_and_projections()?;
@@ -508,14 +511,32 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::Table(query))
     }
 
-    pub(super) fn parse_pagination(
+    fn parse_pagination(
         &mut self,
         clause: &'static str,
     ) -> Result<(Option<u64>, Option<usize>), ParseError> {
-        if matches!(self.peek(), Token::Dollar | Token::Question) {
+        if self.consume(&Token::Null)? {
+            Ok((None, None))
+        } else if matches!(self.peek(), Token::Dollar | Token::Question) {
             Ok((None, Some(self.parse_param_slot(clause)?)))
         } else {
             Ok((Some(self.parse_row_count()?), None))
+        }
+    }
+
+    pub(super) fn parse_limit_clause(
+        &mut self,
+    ) -> Result<Option<(Option<u64>, Option<usize>)>, ParseError> {
+        if self.consume(&Token::Limit)? {
+            if self.consume(&Token::All)? {
+                Ok(Some((None, None)))
+            } else {
+                self.parse_pagination("LIMIT").map(Some)
+            }
+        } else if self.is_fetch_clause()? {
+            self.parse_fetch_only().map(Some)
+        } else {
+            Ok(None)
         }
     }
 
@@ -536,7 +557,7 @@ impl<'a> Parser<'a> {
         Ok(offset)
     }
 
-    pub(super) fn parse_fetch_only(&mut self) -> Result<(Option<u64>, Option<usize>), ParseError> {
+    fn parse_fetch_only(&mut self) -> Result<(Option<u64>, Option<usize>), ParseError> {
         self.expect_ident_ci("FETCH")?;
         if !self.consume(&Token::First)? {
             self.expect_ident_ci("NEXT")?;
@@ -906,26 +927,16 @@ impl<'a> Parser<'a> {
             query.order_by = self.parse_order_by_list()?;
         }
 
-        if self.consume(&Token::Limit)? {
-            (query.limit, query.limit_param) = self.parse_pagination("LIMIT")?;
-        }
-        if self.consume(&Token::Offset)? {
+        // PostgreSQL allows OFFSET before or after LIMIT or FETCH.
+        let leading_offset = self.consume(&Token::Offset)?;
+        if leading_offset {
             (query.offset, query.offset_param) = self.parse_offset_rows()?;
         }
-        if self.is_fetch_clause()? {
-            if query.limit.is_some() || query.limit_param.is_some() {
-                return Err(ParseError::new(
-                    "LIMIT and FETCH cannot both be specified",
-                    self.position(),
-                ));
-            }
-            (query.limit, query.limit_param) = self.parse_fetch_only()?;
-            if query.offset.is_none()
-                && query.offset_param.is_none()
-                && self.consume(&Token::Offset)?
-            {
-                (query.offset, query.offset_param) = self.parse_offset_rows()?;
-            }
+        if let Some(limit) = self.parse_limit_clause()? {
+            (query.limit, query.limit_param) = limit;
+        }
+        if !leading_offset && self.consume(&Token::Offset)? {
+            (query.offset, query.offset_param) = self.parse_offset_rows()?;
         }
 
         // WITH EXPAND clause

@@ -6,6 +6,28 @@ from vocabulary_cases import FETCH_FIRST_FORM, STRING_SEARCH_FORMS
 # The optional third tuple field is the expected SQLSTATE for an error case.
 CASES = [
     ("connect", "SELECT 42 AS answer;"),
+    ("pagination_unbounded", """
+        CREATE TABLE matrix_page (id INTEGER PRIMARY KEY, bucket INTEGER);
+        INSERT INTO matrix_page VALUES (1, 0), (2, 0), (3, 1);
+        SELECT ALL bucket FROM matrix_page ORDER BY id OFFSET 1 LIMIT ALL;
+        SELECT ALL bucket FROM matrix_page ORDER BY id LIMIT NULL;
+        SELECT id FROM matrix_page ORDER BY id LIMIT 1 OFFSET NULL ROWS;
+        SELECT id FROM matrix_page ORDER BY id FETCH FIRST NULL ROWS ONLY OFFSET 1;
+        SELECT l.id FROM matrix_page l INNER JOIN matrix_page r ON l.id = r.id
+            ORDER BY l.id LIMIT ALL OFFSET 2;
+        PREPARE page(bigint, bigint) AS
+            SELECT id FROM matrix_page ORDER BY id LIMIT $1 OFFSET $2;
+        EXECUTE page(NULL, 1);
+        EXECUTE page(1, NULL);
+        EXECUTE page(0, NULL);
+    """),
+    ("pagination_duplicate_limit", "SELECT 1 LIMIT ALL FETCH FIRST ROW ONLY;", "42601"),
+    ("pagination_duplicate_offset", "SELECT 1 OFFSET NULL FETCH FIRST ROW ONLY OFFSET 0;", "42601"),
+    ("pagination_duplicate_join_limit", """
+        CREATE TABLE matrix_page_invalid (id INTEGER PRIMARY KEY);
+        SELECT l.id FROM matrix_page_invalid l INNER JOIN matrix_page_invalid r ON l.id = r.id
+            LIMIT ALL FETCH FIRST ROW ONLY;
+    """, "42601"),
     ("crud", """
         CREATE TABLE matrix_items (id INTEGER PRIMARY KEY, name TEXT);
         INSERT INTO matrix_items VALUES (1, 'first'), (2, 'second');
