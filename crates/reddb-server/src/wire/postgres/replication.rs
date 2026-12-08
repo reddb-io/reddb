@@ -66,6 +66,15 @@ pub(super) async fn publication_ddl<S: AsyncWrite + Unpin>(
         .await?;
         return Ok(true);
     }
+    if runtime.check_transaction_write().is_err() {
+        send_error(
+            stream,
+            "25006",
+            "cannot execute publication DDL in a read-only transaction",
+        )
+        .await?;
+        return Ok(true);
+    }
     if status != super::protocol::TransactionStatus::Idle {
         send_error(stream, "25001", "publication DDL requires autocommit").await?;
         return Ok(true);

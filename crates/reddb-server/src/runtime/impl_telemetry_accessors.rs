@@ -35,6 +35,7 @@ impl RedDBRuntime {
     /// the store directly and never calls this method, so legitimate
     /// replica catch-up still works.
     pub fn check_write(&self, kind: crate::runtime::write_gate::WriteKind) -> RedDBResult<()> {
+        self.check_transaction_write()?;
         self.inner.write_gate.check(kind)?;
         self.inner
             .db

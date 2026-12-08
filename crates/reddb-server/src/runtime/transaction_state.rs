@@ -2,6 +2,28 @@
 use reddb_engine::transaction::state::SavepointError;
 pub(crate) use reddb_engine::transaction::state::TransactionState;
 
+impl super::RedDBRuntime {
+    pub(crate) fn transaction_characteristics(
+        &self,
+    ) -> Option<(crate::storage::transaction::IsolationLevel, bool)> {
+        self.inner
+            .transaction_state
+            .characteristics(super::execution_context::current_connection_id())
+    }
+
+    pub(crate) fn check_transaction_write(&self) -> crate::RedDBResult<()> {
+        if self
+            .transaction_characteristics()
+            .is_some_and(|(_, read_only)| read_only)
+        {
+            return Err(crate::RedDBError::ReadOnly(
+                "cannot execute a write in a read-only transaction".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl From<SavepointError> for crate::api::RedDBError {
     fn from(error: SavepointError) -> Self {
         Self::Internal(error.to_string())

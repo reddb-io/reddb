@@ -118,6 +118,7 @@ impl RedDBRuntime {
         use reddb_rql::ast::{Expr, FieldRef, Projection, QueryExpr, SelectItem, TableSource};
         use reddb_types::Value;
 
+        self.check_transaction_write()?;
         let unsupported =
             || RedDBError::Query("FOR UPDATE requires SELECT * on one declared table".into());
         let joined;

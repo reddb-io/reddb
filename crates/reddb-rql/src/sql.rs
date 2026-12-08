@@ -1293,6 +1293,22 @@ mod tests {
         assert!(sql_command_result("BEGIN ISOLATION LEVEL READ").is_err());
         assert!(sql_command_result("BEGIN ISOLATION LEVEL REPEATABLE").is_err());
         assert!(sql_command_result("BEGIN ISOLATION LEVEL CHAOS").is_err());
+        for input in [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            "START TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ",
+        ] {
+            assert!(matches!(
+                sql_command(input),
+                SqlCommand::TransactionControl(TxnControl::BeginReadOnly(Some(
+                    IsolationLevel::SnapshotIsolation
+                )))
+            ));
+        }
+        assert!(matches!(
+            sql_command("BEGIN READ ONLY READ WRITE"),
+            SqlCommand::TransactionControl(TxnControl::Begin(None))
+        ));
+        assert!(sql_command_result("BEGIN READ ONLY,").is_err());
     }
 
     #[test]
@@ -1983,6 +1999,43 @@ impl SqlCommand {
 }
 
 impl<'a> Parser<'a> {
+    fn parse_begin_isolation_level(&mut self) -> Result<IsolationLevel, ParseError> {
+        if self.consume_ident_ci("READ")? {
+            if self.consume_ident_ci("UNCOMMITTED")? {
+                return Ok(IsolationLevel::ReadUncommitted);
+            }
+            if self.consume_ident_ci("COMMITTED")? {
+                return Ok(IsolationLevel::ReadCommitted);
+            }
+            return Err(ParseError::expected(
+                vec!["UNCOMMITTED", "COMMITTED"],
+                self.peek(),
+                self.position(),
+            ));
+        }
+        if self.consume_ident_ci("REPEATABLE")? {
+            if !self.consume_ident_ci("READ")? {
+                return Err(ParseError::expected(
+                    vec!["READ"],
+                    self.peek(),
+                    self.position(),
+                ));
+            }
+            return Ok(IsolationLevel::SnapshotIsolation);
+        }
+        if self.consume_ident_ci("SNAPSHOT")? {
+            return Ok(IsolationLevel::SnapshotIsolation);
+        }
+        if self.consume_ident_ci("SERIALIZABLE")? {
+            return Ok(IsolationLevel::Serializable);
+        }
+        Err(ParseError::expected(
+            vec!["READ", "REPEATABLE", "SNAPSHOT", "SERIALIZABLE"],
+            self.peek(),
+            self.position(),
+        ))
+    }
+
     fn parse_events_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect_ident()?; // EVENTS
         if self.consume_ident_ci("STATUS")? {
@@ -4491,60 +4544,45 @@ impl<'a> Parser<'a> {
                     ))
                 }
             }
-            // Transaction control statements (Phase 1.1 PG parity).
-            // BEGIN [WORK | TRANSACTION] [ISOLATION LEVEL <mode>]
-            // START TRANSACTION [ISOLATION LEVEL <mode>]
-            //
-            // SNAPSHOT ISOLATION is the default. READ UNCOMMITTED /
-            // READ COMMITTED / REPEATABLE READ are accepted for
-            // PG-compatible syntax; SERIALIZABLE requests the SSI path.
+            // Transaction modes are accepted in either order, with or without commas.
             Token::Begin | Token::Start => {
                 self.advance()?;
                 let _ = self.consume(&Token::Work)? || self.consume(&Token::Transaction)?;
-                // Optional ISOLATION LEVEL clause.
-                if self.consume_ident_ci("ISOLATION")? {
-                    self.expect(Token::Level)?;
-                    // The level identifier can span multiple words
-                    // (READ UNCOMMITTED / READ COMMITTED / REPEATABLE
-                    // READ). Collect them case-insensitively.
-                    let isolation = if self.consume_ident_ci("READ")? {
-                        if self.consume_ident_ci("UNCOMMITTED")? {
-                            IsolationLevel::ReadUncommitted
-                        } else if self.consume_ident_ci("COMMITTED")? {
-                            IsolationLevel::ReadCommitted
+                let mut isolation = None;
+                let mut read_only = false;
+                let mut needs_mode = false;
+                loop {
+                    if self.consume_ident_ci("ISOLATION")? {
+                        self.expect(Token::Level)?;
+                        isolation = Some(self.parse_begin_isolation_level()?);
+                    } else if self.consume_ident_ci("READ")? {
+                        if self.consume_ident_ci("ONLY")? {
+                            read_only = true;
+                        } else if self.consume_ident_ci("WRITE")? {
+                            read_only = false;
                         } else {
                             return Err(ParseError::expected(
-                                vec!["UNCOMMITTED", "COMMITTED"],
+                                vec!["ONLY", "WRITE"],
                                 self.peek(),
                                 self.position(),
                             ));
                         }
-                    } else if self.consume_ident_ci("REPEATABLE")? {
-                        if !self.consume_ident_ci("READ")? {
-                            return Err(ParseError::expected(
-                                vec!["READ"],
-                                self.peek(),
-                                self.position(),
-                            ));
-                        }
-                        IsolationLevel::SnapshotIsolation
-                    } else if self.consume_ident_ci("SNAPSHOT")? {
-                        IsolationLevel::SnapshotIsolation
-                    } else if self.consume_ident_ci("SERIALIZABLE")? {
-                        IsolationLevel::Serializable
-                    } else {
+                    } else if needs_mode {
                         return Err(ParseError::expected(
-                            vec!["READ", "REPEATABLE", "SNAPSHOT", "SERIALIZABLE"],
+                            vec!["ISOLATION LEVEL", "READ ONLY", "READ WRITE"],
                             self.peek(),
                             self.position(),
                         ));
-                    };
-                    Ok(SqlCommand::TransactionControl(TxnControl::Begin(Some(
-                        isolation,
-                    ))))
-                } else {
-                    Ok(SqlCommand::TransactionControl(TxnControl::Begin(None)))
+                    } else {
+                        break;
+                    }
+                    needs_mode = self.consume(&Token::Comma)?;
                 }
+                Ok(SqlCommand::TransactionControl(if read_only {
+                    TxnControl::BeginReadOnly(isolation)
+                } else {
+                    TxnControl::Begin(isolation)
+                }))
             }
             // COMMIT [WORK | TRANSACTION]
             Token::Commit => {

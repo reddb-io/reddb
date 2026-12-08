@@ -124,6 +124,34 @@ CASES = [
         CLOSE matrix_cursor;
         COMMIT;
     """),
+    ("read_only_transaction_modes", """
+        BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+        SHOW transaction_read_only;
+        SHOW transaction_isolation;
+        SELECT 42 AS answer;
+        COMMIT;
+        SHOW transaction_read_only;
+        START TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ;
+        SHOW transaction_read_only;
+        ROLLBACK;
+        BEGIN READ ONLY READ WRITE;
+        SHOW transaction_read_only;
+        COMMIT;
+    """),
+    ("read_only_transaction_insert", """
+        CREATE TABLE matrix_snapshot_write (id INTEGER PRIMARY KEY);
+        BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+        INSERT INTO matrix_snapshot_write VALUES (1);
+    """, "25006"),
+    ("read_only_transaction_ddl", """
+        BEGIN READ ONLY;
+        CREATE TABLE matrix_snapshot_ddl (id INTEGER PRIMARY KEY);
+    """, "25006"),
+    ("read_only_transaction_lock", """
+        CREATE TABLE matrix_snapshot_lock (id INTEGER PRIMARY KEY);
+        BEGIN READ ONLY;
+        SELECT * FROM matrix_snapshot_lock FOR UPDATE;
+    """, "25006"),
     ("row_lock", """
         CREATE TABLE matrix_lock (id INTEGER PRIMARY KEY, label TEXT);
         INSERT INTO matrix_lock VALUES (1, 'locked');

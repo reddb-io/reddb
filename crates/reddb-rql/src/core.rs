@@ -664,6 +664,8 @@ pub struct DropSequenceQuery {
 pub enum TxnControl {
     /// `BEGIN [WORK | TRANSACTION]`, `START TRANSACTION`
     Begin(Option<IsolationLevel>),
+    /// `BEGIN ... READ ONLY`, `START TRANSACTION ... READ ONLY`
+    BeginReadOnly(Option<IsolationLevel>),
     /// `COMMIT [WORK | TRANSACTION]`, `END`
     Commit,
     /// `ROLLBACK [WORK | TRANSACTION]`

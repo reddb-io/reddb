@@ -127,6 +127,14 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
     columns: Vec<String>,
 ) -> Result<(), PgWireError> {
     use crate::RedDBError;
+    if runtime.check_transaction_write().is_err() {
+        return send_error(
+            stream,
+            "25006",
+            "cannot execute COPY FROM in a read-only transaction",
+        )
+        .await;
+    }
     let insert = execute_with_pg_auth_context(auth, || {
         let contract = runtime
             .db()
