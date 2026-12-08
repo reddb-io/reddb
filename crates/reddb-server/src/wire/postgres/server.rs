@@ -1886,6 +1886,12 @@ where
         send_error(stream, "28P01", "password authentication failed").await?;
         return Ok(None);
     };
+    // Throttled before the Argon2 verification; the error names neither
+    // the account nor whether it exists.
+    if let Err(err) = auth_store.admit_login(tenant, username, None) {
+        send_error(stream, "53400", &err.to_string()).await?;
+        return Ok(None);
+    }
     // A missing user and a wrong password both surface as the same error
     // class below — no user-existence oracle leaks over the wire.
     let (session, lease) = match auth_store.authenticate_connection(tenant, username, &password) {

@@ -201,7 +201,11 @@ impl RedDBServer {
     /// `tenant_id` is optional: omitted = platform tenant. Two users
     /// with the same `username` but different `tenant_id`s are
     /// distinct identities.
-    pub(crate) fn handle_auth_login(&self, body: Vec<u8>) -> HttpResponse {
+    pub(crate) fn handle_auth_login(
+        &self,
+        body: Vec<u8>,
+        source: Option<std::net::IpAddr>,
+    ) -> HttpResponse {
         let auth_store = match &self.auth_store {
             Some(store) => store,
             None => return json_error(501, "authentication is not configured"),
@@ -221,6 +225,12 @@ impl RedDBServer {
             None => return json_error(400, "missing 'password' field"),
         };
         let tenant_id = json_string_field(&payload, "tenant_id");
+
+        if let Err(crate::auth::AuthError::RateLimited(limited)) =
+            auth_store.admit_login(tenant_id.as_deref(), &username, source)
+        {
+            return login_rate_limited_response(&limited);
+        }
 
         let caller_id = UserId::from_parts(tenant_id.as_deref(), &username);
         match auth_store.authenticate_active(tenant_id.as_deref(), &username, &password) {
@@ -1298,6 +1308,60 @@ pub(crate) fn bootstrap_token_matches(presented: Option<&str>) -> bool {
         // A configured token that cannot be loaded must never authorize bootstrap.
         _ => !configured,
     }
+}
+
+/// Pseudo-header carrying the TCP peer address of a password-login request.
+/// Only the HTTP edge sets it; a client cannot send a header name that
+/// starts with `:`, and the edge drops any such entry before inserting.
+pub(crate) const LOGIN_PEER_HEADER: &str = ":login-peer";
+
+/// Paths whose handler admits a password login against the login buckets.
+pub(crate) fn is_password_login_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/auth/login" | "/v1/auth/login" | "/auth/browser/login" | "/v1/auth/browser/login"
+    )
+}
+
+/// The peer address the edge recorded for a login request, if any.
+pub(crate) fn login_peer(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Option<std::net::IpAddr> {
+    headers.get(LOGIN_PEER_HEADER)?.parse().ok()
+}
+
+/// `429 Too Many Requests` for a throttled password login. Body:
+/// `{"ok":false,"error":"...","error_code":"AUTH_LOGIN_RATE_LIMITED",
+///   "scope":"principal"|"source","retry_after_secs":N}` plus a
+/// `Retry-After: N` header (whole seconds, rounded up).
+pub(crate) fn login_rate_limited_response(
+    limited: &crate::auth::login_rate_limit::LoginRateLimited,
+) -> HttpResponse {
+    let mut object = Map::new();
+    object.insert("ok".to_string(), JsonValue::Bool(false));
+    object.insert(
+        "error".to_string(),
+        JsonValue::String(crate::auth::AuthError::RateLimited(*limited).to_string()),
+    );
+    object.insert(
+        "error_code".to_string(),
+        JsonValue::String(crate::auth::login_rate_limit::LOGIN_RATE_LIMITED_CODE.to_string()),
+    );
+    object.insert(
+        "scope".to_string(),
+        JsonValue::String(limited.scope.as_str().to_string()),
+    );
+    object.insert(
+        "retry_after_secs".to_string(),
+        JsonValue::Number(limited.retry_after_secs as f64),
+    );
+    let mut response = json_response(429, JsonValue::Object(object));
+    if let Ok(retry_after) = crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
+        &limited.retry_after_secs.to_string(),
+    ) {
+        response = response.with_header("Retry-After", retry_after);
+    }
+    response
 }
 
 fn bootstrap_token_gate(presented: Option<&String>) -> Option<HttpResponse> {

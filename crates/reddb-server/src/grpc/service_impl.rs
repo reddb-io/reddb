@@ -3291,8 +3291,8 @@ impl RedDb for GrpcRuntime {
         if request.max_count == 0 {
             return Err(Status::invalid_argument("max_count must be positive"));
         }
-        let server_budget = crate::transport::grpc_max_message_bytes()
-            .saturating_sub(WAL_STREAM_ENVELOPE_RESERVE);
+        let server_budget =
+            crate::transport::grpc_max_message_bytes().saturating_sub(WAL_STREAM_ENVELOPE_RESERVE);
         let requested_chunk_bytes = usize::try_from(request.max_chunk_bytes)
             .map_err(|_| Status::invalid_argument("max_chunk_bytes is too large"))?;
         let max_chunk_bytes = if requested_chunk_bytes == 0 {
@@ -3933,12 +3933,22 @@ impl RedDb for GrpcRuntime {
             return Err(Status::failed_precondition("authentication is disabled"));
         }
 
+        let source = request.remote_addr().map(|addr| addr.ip());
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let username = json_string_field(&payload, "username")
             .ok_or_else(|| Status::invalid_argument("missing field: username"))?;
         let password = json_string_field(&payload, "password")
             .ok_or_else(|| Status::invalid_argument("missing field: password"))?;
 
+        if let Err(err) = self.auth_store.admit_login(None, &username, source) {
+            let mut status = Status::resource_exhausted(err.to_string());
+            if let crate::auth::AuthError::RateLimited(limited) = err {
+                if let Ok(value) = limited.retry_after_secs.to_string().parse() {
+                    status.metadata_mut().insert("retry-after", value);
+                }
+            }
+            return Err(status);
+        }
         let session = self
             .auth_store
             .authenticate_active(None, &username, &password)

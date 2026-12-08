@@ -190,8 +190,12 @@ impl CredentialRegistry {
                         .revision
                         .checked_add(1)
                         .ok_or("credential revision exhausted")?;
-                    let tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-                    ::serde_json::to_writer(tmp.as_file(), &record).map_err(|e| e.to_string())?;
+                    // Serialize in memory and write once: `to_writer` on the
+                    // bare file issued one write(2) per JSON token, ~40 per
+                    // live grant, on every login.
+                    let bytes = ::serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+                    let mut tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+                    std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
                     let cond = version.map_or(ConditionalPut::IfAbsent, ConditionalPut::IfVersion);
                     match backend.upload_conditional(tmp.path(), &key, cond) {
                         Ok(_) => return Ok(true),

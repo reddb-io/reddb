@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::crypto::os_random;
@@ -20,6 +20,7 @@ use super::credential_registry::{
     owner_key, session_keys, CredentialRegistry, Grant as SessionGrant,
 };
 use super::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
+use super::login_rate_limit::{LoginRateLimitConfig, LoginRateLimiter};
 use super::managed_policy::{ManagedPolicyDecision, ManagedPolicyGate, PolicyOp};
 use super::policies::{self as iam_policies, EvalContext, Policy, ResourceRef, SimulationOutcome};
 use super::privileges::{
@@ -219,6 +220,11 @@ pub struct AuthStore {
     /// POLICY/DROP COLLECTION.
     visible_collections_cache: super::scope_cache::AuthCache,
     control_events: RwLock<Option<AuthStoreControlEvents>>,
+    /// Token buckets consulted by every password-login transport before
+    /// the Argon2 verification. See [`super::login_rate_limit`].
+    login_rate_limiter: parking_lot::RwLock<Arc<LoginRateLimiter>>,
+    /// Password verifications run by login since construction.
+    password_verifications: AtomicU64,
 }
 
 /// RAII reservation for a long-lived wire connection. Dropping the lease
@@ -475,7 +481,44 @@ impl AuthStore {
                 super::scope_cache::DEFAULT_TTL,
             ),
             control_events: RwLock::new(None),
+            login_rate_limiter: parking_lot::RwLock::new(Arc::new(LoginRateLimiter::new(
+                LoginRateLimitConfig::from_env(),
+            ))),
+            password_verifications: AtomicU64::new(0),
         }
+    }
+
+    /// The login token buckets shared by every password-login transport.
+    pub fn login_rate_limiter(&self) -> Arc<LoginRateLimiter> {
+        Arc::clone(&self.login_rate_limiter.read())
+    }
+
+    /// Replace the login token buckets (tests, or a config reload).
+    pub fn set_login_rate_limiter(&self, limiter: LoginRateLimiter) {
+        *self.login_rate_limiter.write() = Arc::new(limiter);
+    }
+
+    /// Admit one password-login attempt for `(tenant_id, username)` from
+    /// `source`. Transports call this before any credential work so a
+    /// throttled attempt costs neither an Argon2 verification nor a
+    /// control-event ledger append. Never bans: an empty bucket refills.
+    pub fn admit_login(
+        &self,
+        tenant_id: Option<&str>,
+        username: &str,
+        source: Option<std::net::IpAddr>,
+    ) -> Result<(), AuthError> {
+        let principal = UserId::from_parts(tenant_id, username).to_string();
+        self.login_rate_limiter
+            .read()
+            .check(&principal, source)
+            .map_err(AuthError::RateLimited)
+    }
+
+    /// Password verifications run by login since construction.
+    #[doc(hidden)]
+    pub fn password_verification_count(&self) -> u64 {
+        self.password_verifications.load(Ordering::Relaxed)
     }
 
     pub fn configure_control_events(
@@ -2323,23 +2366,34 @@ impl AuthStore {
         // policy-graph anchor (see `crate::auth::self_lock_guard`); it
         // must never authenticate via any transport.
         if crate::auth::self_lock_guard::is_synthetic_principal(username) {
+            self.password_verifications.fetch_add(1, Ordering::Relaxed);
             let _ = verify_password(password, dummy_hash);
             return Err(AuthError::InvalidCredentials);
         }
         let id = UserId::from_parts(tenant_id, username);
-        let users = self.users.read().map_err(lock_err)?;
-        let (stored_hash, account_enabled) = match users.get(&id) {
+        // Verify outside the user-map lock: Argon2 takes tens of ms, and a
+        // queued writer (user/password/key change) would otherwise stall
+        // every token validation behind each in-flight login.
+        let (stored_hash, account_enabled) = match self.users.read().map_err(lock_err)?.get(&id) {
             Some(user) => (user.password_hash.clone(), user.enabled),
             None => (dummy_hash.to_string(), false),
         };
+        self.password_verifications.fetch_add(1, Ordering::Relaxed);
         let password_matches = verify_password(password, &stored_hash);
         if !account_enabled || !password_matches {
             return Err(AuthError::InvalidCredentials);
         }
 
-        let user = users
+        // Re-read under the lock and issue only if the verified hash is
+        // still current: a password change, disable or delete that landed
+        // during the verification wins.
+        let users = self.users.read().map_err(lock_err)?;
+        let Some(user) = users
             .get(&id)
-            .expect("an enabled account came from the user map");
+            .filter(|user| user.enabled && user.password_hash == stored_hash)
+        else {
+            return Err(AuthError::InvalidCredentials);
+        };
 
         // Generate token: signed if keypair is available, random otherwise.
         let token = match self.keypair.read().ok().and_then(|g| {
