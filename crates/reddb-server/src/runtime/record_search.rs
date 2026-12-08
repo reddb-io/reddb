@@ -1166,6 +1166,7 @@ pub(super) fn merge_hybrid_records(
 
 pub(super) const JOIN_LEFT_AGGREGATE_INPUTS: &str = "_\0join_left_aggregate_inputs";
 pub(super) const JOIN_RIGHT_AGGREGATE_INPUTS: &str = "_\0join_right_aggregate_inputs";
+pub(super) const JOIN_ABSENT_RELATION: &str = "_\0join_absent_relation:";
 
 pub(super) fn merge_join_records(
     left: Option<&UnifiedRecord>,
@@ -1189,6 +1190,18 @@ pub(super) fn merge_join_records(
         if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
             merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
         }
+        if left_table_alias.is_empty() {
+            for (key, value) in left_record.iter_fields() {
+                if key.starts_with(JOIN_ABSENT_RELATION) {
+                    merged.set_arc(key.clone(), value.clone());
+                }
+            }
+        }
+    } else if !left_table_alias.is_empty() {
+        merged.set(
+            &format!("{JOIN_ABSENT_RELATION}{left_table_alias}"),
+            Value::Null,
+        );
     }
 
     if let Some(right_record) = right {
@@ -1198,7 +1211,9 @@ pub(super) fn merge_join_records(
             .collect();
         for (key, value) in pairs {
             let key_str: &str = &key;
-            if merged.contains_column(key_str) {
+            if key_str.starts_with(JOIN_ABSENT_RELATION) {
+                merged.set_arc(key, value);
+            } else if merged.contains_column(key_str) {
                 if let Some(prefix) = right_prefix {
                     merged.set_arc(std::sync::Arc::from(format!("{prefix}.{key_str}")), value);
                 }
@@ -1217,6 +1232,8 @@ pub(super) fn merge_join_records(
         merged
             .vector_results
             .extend(right_record.vector_results.clone());
+    } else if let Some(prefix) = right_prefix {
+        merged.set(&format!("{JOIN_ABSENT_RELATION}{prefix}"), Value::Null);
     }
 
     merged

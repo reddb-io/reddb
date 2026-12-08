@@ -89,7 +89,7 @@ pub(crate) fn execute_runtime_nested_loop_join(
                 Some(left_record),
                 None,
                 left_query,
-                None,
+                right_table_alias.or(right_table_name),
             ));
         }
     }
@@ -191,7 +191,7 @@ pub(crate) fn execute_runtime_hash_join(
                 Some(left_record),
                 None,
                 left_query,
-                None,
+                right_table_alias.or(right_table_name),
             ));
         }
     }
@@ -292,7 +292,7 @@ pub(crate) fn execute_runtime_graph_lookup_join(
                 Some(left_record),
                 None,
                 left_query,
-                None,
+                right_table_alias.or(right_table_name),
             ));
         }
     }
@@ -437,7 +437,7 @@ pub(crate) fn execute_runtime_indexed_join(
                 Some(left_record),
                 None,
                 left_query,
-                None,
+                right_table_alias.or(right_table_name),
             ));
         }
     }

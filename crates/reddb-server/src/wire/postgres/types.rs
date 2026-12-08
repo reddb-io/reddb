@@ -158,6 +158,9 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
         }
         PgOid::Uuid => parse_uuid_text(text).map(ParamValue::Uuid),
         PgOid::Vector => parse_vector_text(text).map(ParamValue::Vector),
+        PgOid::TextArray => {
+            super::arrays::decode_array(PgOid::Text.as_u32(), 0, bytes).map(ParamValue::Array)
+        }
         PgOid::Text | PgOid::Varchar | PgOid::Unknown | PgOid::Date | PgOid::Time => {
             Ok(ParamValue::Text(text.to_string()))
         }

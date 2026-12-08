@@ -645,6 +645,7 @@ mod tests {
             right: Box::new(small.clone()),
             join_type: JoinType::Inner,
             lateral: false,
+            using_columns: Vec::new(),
             on: JoinCondition {
                 left_field: FieldRef::TableColumn {
                     table: "large".to_string(),
@@ -697,6 +698,7 @@ mod tests {
             right: Box::new(small),
             join_type: JoinType::Inner,
             lateral: false,
+            using_columns: Vec::new(),
             on: JoinCondition {
                 left_field: FieldRef::TableColumn {
                     table: "large".to_string(),

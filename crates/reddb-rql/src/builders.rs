@@ -403,6 +403,7 @@ impl JoinQueryBuilder {
             right: Box::new(self.right),
             join_type: self.join_type,
             lateral: false,
+            using_columns: Vec::new(),
             on: self.on,
             filter: self.filter,
             group_by: Vec::new(),
