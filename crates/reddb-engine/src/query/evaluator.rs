@@ -847,6 +847,14 @@ fn eval_function(
             },
         );
     }
+    if sql_name == "ILIKE" {
+        return super::runtime::filter::evaluate_ilike(&arg_values).ok_or_else(|| {
+            EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }
+        });
+    }
     if sql_name == "__COLLATE_C" {
         return match arg_values.as_slice() {
             [value @ (Value::Text(_) | Value::Null)] => Ok(value.clone()),

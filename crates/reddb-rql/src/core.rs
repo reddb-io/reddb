@@ -1165,6 +1165,7 @@ pub enum TableSource {
     Unnest {
         column: String,
         array: Box<super::Expr>,
+        ordinality: Option<String>,
     },
     /// A recursive relation materialized before SELECT reads it.
     Recursive {

@@ -16,21 +16,14 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
         ("__SQL_JSON_GET" | "__SQL_JSON_GET_TEXT", [input, key]) => {
             get_json(&value_to_json(input)?, key, name == "__SQL_JSON_GET_TEXT")
         }
-        ("__SQL_JSONB_CONTAINS", [container, contents]) => {
-            let container = value_to_json(container)?;
-            let contents = value_to_json(contents)?;
-            // Nested array containment can revisit a subtree. Bound the
-            // number of inspected pairs, including comparisons that miss.
-            let mut comparisons_left = 1_000_000;
-            let matches = match (&container, &contents) {
-                (Json::Array(items), candidate)
-                    if !matches!(candidate, Json::Array(_) | Json::Object(_)) =>
-                {
-                    any_contains(items, candidate, &mut comparisons_left)?
-                }
-                _ => contains(&container, &contents, &mut comparisons_left)?,
-            };
-            Some(Value::Boolean(matches))
+        ("__SQL_ARRAY_OVERLAP", [Value::Array(left), Value::Array(right)]) => {
+            compare_sql_arrays(left, right, true).map(Value::Boolean)
+        }
+        ("__SQL_CONTAINED_BY", [contents, container]) => sql_contains(container, contents),
+        ("__SQL_JSONB_CONTAINS", [container, contents]) => sql_contains(container, contents),
+        ("__SQL_JSONB_TEXT_PATH", [input, Value::Array(path)]) => {
+            let json = value_to_json(input)?;
+            Some(json_text_at_path(&json, path))
         }
         ("__SQL_JSONB_TEXT", [input]) => Some(Value::text(render_jsonb(&value_to_json(input)?))),
         ("JSONB_SET", [input, Value::Array(path), replacement, options @ ..]) => {
@@ -53,6 +46,68 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
             Some(Value::Json(render_jsonb(&json).into_bytes()))
         }
         _ => None,
+    }
+}
+
+fn sql_contains(container: &Value, contents: &Value) -> Option<Value> {
+    if let (Value::Array(container), Value::Array(contents)) = (container, contents) {
+        return compare_sql_arrays(container, contents, false).map(Value::Boolean);
+    }
+    let container = value_to_json(container)?;
+    let contents = value_to_json(contents)?;
+    // Nested array containment can revisit a subtree. Count misses as well.
+    let mut comparisons_left = 1_000_000;
+    let matched = match (&container, &contents) {
+        (Json::Array(items), candidate)
+            if !matches!(candidate, Json::Array(_) | Json::Object(_)) =>
+        {
+            any_contains(items, candidate, &mut comparisons_left)?
+        }
+        _ => contains(&container, &contents, &mut comparisons_left)?,
+    };
+    Some(Value::Boolean(matched))
+}
+
+fn compare_sql_arrays(container: &[Value], contents: &[Value], any: bool) -> Option<bool> {
+    let mut comparisons_left = 1_000_000usize;
+    for item in contents {
+        let mut matches = false;
+        if !item.is_null() {
+            for candidate in container {
+                comparisons_left = comparisons_left.checked_sub(1)?;
+                if !candidate.is_null() && super::values::runtime_values_equal(item, candidate) {
+                    matches = true;
+                    break;
+                }
+            }
+        }
+        if matches == any {
+            return Some(any);
+        }
+    }
+    Some(!any)
+}
+
+fn json_text_at_path(root: &Json, path: &[Value]) -> Value {
+    let walk = || {
+        let mut current = root;
+        for step in path {
+            let key = step.as_text()?;
+            current = match current {
+                Json::Object(entries) => entries.get(key)?,
+                Json::Array(items) => {
+                    let index = json_index(items.len(), key.parse::<i64>().ok()?)?;
+                    items.get(index)?
+                }
+                _ => return None,
+            };
+        }
+        Some(current)
+    };
+    match walk() {
+        None | Some(Json::Null) => Value::Null,
+        Some(Json::String(text)) => Value::text(text.clone()),
+        Some(json) => Value::text(render_jsonb(json)),
     }
 }
 

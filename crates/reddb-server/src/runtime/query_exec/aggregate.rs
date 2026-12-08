@@ -16,8 +16,9 @@ use reddb_engine::query::planning::aggregation::{
     AggregateGroupBinding, AggregateShapeHost,
 };
 use reddb_engine::query::runtime::aggregation::{
-    aggregate_argument_key, aggregate_output_name, build_aggregate_group_key, sum_f64_to_value,
-    AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot, SlottedAggState,
+    aggregate_argument_key, aggregate_output_name, array_agg_order_keys, build_aggregate_group_key,
+    sum_f64_to_value, AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot,
+    SlottedAggState,
 };
 pub(crate) use reddb_engine::query::runtime::aggregation::{
     base_function_name, has_aggregate_projections, is_aggregate_function,
@@ -109,6 +110,18 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
             clauses,
             None,
             None,
+        )
+    }
+    fn evaluate_result_expression(
+        &self,
+        expr: &Expr,
+        record: &UnifiedRecord,
+    ) -> RedDBResult<Value> {
+        let projection = lower_expr_to_projection(expr)
+            .ok_or_else(|| RedDBError::Query("unsupported computed aggregate expression".into()))?;
+        Ok(
+            try_eval_projection_value_with_db(Some(self.db), &projection, record)?
+                .unwrap_or(Value::Null),
         )
     }
     fn secret_query_output(&self, value: Value) -> RedDBResult<Value> {
@@ -398,7 +411,7 @@ pub(super) fn aggregate_materialized_records(
             .iter()
             .zip(&slots.proj_slots)
         {
-            let Projection::Function(_, arguments) = projection else {
+            let Projection::Function(func, arguments) = projection else {
                 continue;
             };
             if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
@@ -441,7 +454,9 @@ pub(super) fn aggregate_materialized_records(
                 }
                 None => resolve_aggregate_argument_value(db, arguments.first(), record)?,
             };
-            if let Some(value) = value.map(try_secret_runtime_input).transpose()?.flatten() {
+            let value = value.map(try_secret_runtime_input).transpose()?.flatten();
+            let order = array_agg_order_keys(base_function_name(func), arguments);
+            if let Some(value) = with_array_agg_order(db, record, value, order)? {
                 group.state.accumulate(&NativeAggregateHost, slot, value);
             }
         }
@@ -1080,6 +1095,15 @@ fn aggregate_rows(
                 }
             };
             let val = val.map(try_secret_runtime_input).transpose()?.flatten();
+            let mut order = array_agg_order_keys(func_name, args).peekable();
+            let val = if order.peek().is_some() {
+                let Some(record) = get_or_make_record!() else {
+                    continue;
+                };
+                with_array_agg_order(db, record, val, order)?
+            } else {
+                val
+            };
             let Some(val) = val else { continue };
             state.accumulate(&NativeAggregateHost, slot, val);
         }
@@ -1208,6 +1232,30 @@ fn aggregate_rows(
 
 fn projection_from_expr(expr: &Expr) -> Option<Projection> {
     lower_expr_to_projection(expr)
+}
+
+// Store the value and its sort keys together through the existing spill codec.
+fn with_array_agg_order<'a>(
+    db: &RedDB,
+    record: &UnifiedRecord,
+    value: Option<Value>,
+    keys: impl Iterator<Item = (bool, bool, &'a Projection)>,
+) -> RedDBResult<Option<Value>> {
+    let mut keys = keys.peekable();
+    if keys.peek().is_none() {
+        return Ok(value);
+    }
+    let Some(value) = value else { return Ok(None) };
+    let mut row = vec![value];
+    for (_, _, key) in keys {
+        let key = resolve_aggregate_argument_value(db, Some(key), record)?
+            .map(try_secret_runtime_input)
+            .transpose()?
+            .flatten()
+            .unwrap_or(Value::Null);
+        row.push(key);
+    }
+    Ok(Some(Value::Array(row)))
 }
 
 fn resolve_aggregate_argument_value(

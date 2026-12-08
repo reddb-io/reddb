@@ -1318,8 +1318,13 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
                 .map(|row| row.iter().map(|expr| bind_expr(expr, binds)).collect())
                 .collect::<Option<_>>()?,
         }),
-        Some(TableSource::Unnest { column, array }) => Some(TableSource::Unnest {
+        Some(TableSource::Unnest {
+            column,
+            array,
+            ordinality,
+        }) => Some(TableSource::Unnest {
             column: column.clone(),
+            ordinality: ordinality.clone(),
             array: Box::new(bind_expr(array, binds)?),
         }),
         // Table-valued functions take identifier args only — nothing to bind;

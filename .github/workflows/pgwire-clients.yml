@@ -56,6 +56,7 @@ jobs:
           cache-on-failure: "true"
 
       - name: Build RedDB server
+        id: build_server
         run: cargo build --locked --bin red
 
       - name: Package the server for local qualification
@@ -69,23 +70,13 @@ jobs:
           path: ${{ runner.temp }}/pgwire-server.tgz
           retention-days: 1
 
-      - name: Check the native server and timestamp recovery
-        if: inputs.export_server
-        run: |
-          cargo check --locked
-          cargo test --locked --test grouped_general_multimodel e2e_reserved_system_fields
-          cargo test --locked --test grouped_sql_core e2e_table_foreign_keys
-          cargo test --locked --test grouped_sql_core e2e_returning
-          cargo test --locked -p reddb-io-server --test sql_result_parity
-          cargo test --locked -p reddb-io-server --lib wire::postgres::
-          cargo test --locked -p reddb-io-server --lib concurrent_btree_backfill_admits_sql_writes_and_survives_reopen
-
       - name: Run real-client PG-Wire conformance
         env:
           LOG_FILE: ${{ runner.temp }}/reddb-pgwire360.log
         run: bash tests/pgwire_clients/run.sh
 
       - name: Exercise NetBird network operations against RedDB and PostgreSQL
+        id: netbird_smoke
         run: |
           python3 -m venv "$RUNNER_TEMP/netbird-probe"
           "$RUNNER_TEMP/netbird-probe/bin/pip" install cryptography
@@ -102,13 +93,13 @@ jobs:
         run: |
           comparison_exit=0
           python3 -B tests/pgwire_clients/sql_vocabulary.py \
-            --red target/debug/red --postgres 17.12 --require-baseline --json "$RUNNER_TEMP/pgwire-vocabulary.json" \
+            --red target/debug/red --postgres 17.12 --require-all --json "$RUNNER_TEMP/pgwire-vocabulary.json" \
             | tee "$RUNNER_TEMP/pgwire-vocabulary.log" || comparison_exit=$?
           tail -n 1 "$RUNNER_TEMP/pgwire-vocabulary.log" >> "$GITHUB_STEP_SUMMARY"
           exit "$comparison_exit"
 
       - name: Compare NetBird Management with PostgreSQL
-        if: inputs.compare_netbird
+        if: inputs.compare_netbird && !cancelled() && steps.netbird_smoke.outcome == 'success'
         run: |
           "$RUNNER_TEMP/netbird-probe/bin/python" -B tests/pgwire_clients/netbird_parity.py \
             --red target/debug/red --report "$RUNNER_TEMP/netbird-parity.json"
@@ -144,3 +135,14 @@ jobs:
           name: pgwire-client-proxy-log
           path: ${{ runner.temp }}/reddb-pgwire360.log
           if-no-files-found: ignore
+
+      - name: Check the native server and timestamp recovery
+        if: inputs.export_server && !cancelled() && steps.build_server.outcome == 'success'
+        run: |
+          cargo check --locked
+          cargo test --locked --test grouped_general_multimodel e2e_reserved_system_fields
+          cargo test --locked --test grouped_sql_core e2e_table_foreign_keys
+          cargo test --locked --test grouped_sql_core e2e_returning
+          cargo test --locked -p reddb-io-server --test sql_result_parity
+          cargo test --locked -p reddb-io-server --lib wire::postgres::
+          cargo test --locked -p reddb-io-server --lib concurrent_btree_backfill_admits_sql_writes_and_survives_reopen

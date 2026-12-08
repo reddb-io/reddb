@@ -216,6 +216,7 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         "NULLIF" | "GREATEST" | "LEAST" => {
             reddb_types::conditional::ConditionalFunction::from_name(name)?.evaluate(args)
         }
+        "ILIKE" => super::filter::evaluate_ilike(args),
         "__COLLATE_C" => match args {
             [value @ (Value::Text(_) | Value::Null)] => Some(value.clone()),
             _ => None,
