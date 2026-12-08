@@ -1,0 +1,27 @@
+scrape_configs:
+  - job_name: reddb-native
+    metrics_path: /metrics
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/reddb-metrics-token
+    static_configs:
+      - targets: ['reddb-monitoring.internal:5000']
+        labels:
+          instance: reddb-test-01
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        action: keep
+        regex: "reddb_(health_status|uptime_seconds|connections_(active|accepted_total|rejected_total)|\
+          http_(requests_total|edge_responses_total)|query_(failures_total|duration_seconds_(bucket|sum|count))|\
+          (db_size|limit_db_size|limit_memory)_bytes|replication_role|replica_(count|apply_errors_total)|\
+          wal_(current_lsn|last_archived_lsn|archive_lag_records)|checkpoint_(reader_deferrals_total|\
+          forced_publications_total|deferred_collections|deferred_wal_bytes)|claim_skipped_locked_candidates_total|\
+          cache_blob_(get_total|evict_total|l1_bytes_(in_use|max)|l1_entries))|\
+          http_(active_handler_threads|handler_cap|handler_rejected_total|handler_duration_seconds_(bucket|sum|count)|\
+          execution_(workers|active|queued|queue_capacity|queue_wait_seconds_(bucket|sum|count)))"
+      # Cache panels use only the instance-wide aggregate.
+      - source_labels: [namespace]
+        action: keep
+        regex: '(|__all__)'
