@@ -94,13 +94,13 @@ and LISTEN/NOTIFY use autocommit.
 The `compare_vocabulary` workflow input compares the versioned corpus in
 `vocabulary_cases.py` with PostgreSQL 17.12 and attaches the JSON report.
 The summary counts matching SQL forms over valid comparisons in the corpus.
-Rejected SQL and different results appear in the report. A failed PostgreSQL
-control or client connection fails the measurement.
+The workflow requires every form to match. Rejected SQL, different results,
+and failed PostgreSQL controls or client connections appear in the report.
 
 To reproduce the report locally with Docker and a Linux `red` binary:
 
 ```sh
-python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --json /tmp/pgwire-vocabulary.json
+python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --require-all --json /tmp/pgwire-vocabulary.json
 ```
 
 ## Logical subscription contract

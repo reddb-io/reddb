@@ -45,6 +45,7 @@ def main():
     parser.add_argument("--red", type=Path, required=True, help="Linux red executable")
     parser.add_argument("--postgres", choices=IMAGES, default="17.12")
     parser.add_argument("--json", type=Path, help="write the full comparison")
+    parser.add_argument("--require-all", action="store_true", help="fail unless every SQL form matches")
     args = parser.parse_args()
 
     try:
@@ -60,7 +61,9 @@ def main():
     if args.json:
         report = {"postgresql": args.postgres, "matched": matched, "measured": valid, "cases": results}
         args.json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 0 if valid == len(results) else 2
+    if valid != len(results):
+        return 2
+    return 1 if args.require_all and matched != valid else 0
 
 
 if __name__ == "__main__":
