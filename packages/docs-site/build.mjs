@@ -56,7 +56,10 @@ function example(id) {
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
-const analyticsPreference = '<label data-analytics-preference hidden><input type="checkbox"> Allow usage analytics</label>'
+const footerNotices = `<label data-analytics-preference hidden><input type="checkbox"> Allow usage analytics</label>
+  <small class="recaptcha-disclosure">This site is protected by reCAPTCHA and the Google
+    <a href="https://policies.google.com/privacy">Privacy Policy</a> and
+    <a href="https://policies.google.com/terms">Terms of Service</a> apply.</small>`
 const searchPages = []
 const docsearch = [process.env.DOCSEARCH_APP_ID, process.env.DOCSEARCH_SEARCH_KEY, process.env.DOCSEARCH_INDEX]
 if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set DOCSEARCH_APP_ID, DOCSEARCH_SEARCH_KEY and DOCSEARCH_INDEX together.')
@@ -77,7 +80,7 @@ for (const page of pages) {
   let article
   if (page.file) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
-      .replace('{{analyticsPreference}}', analyticsPreference)
+      .replace('{{footerNotices}}', footerNotices)
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
       .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.path === path).icon))
@@ -146,7 +149,7 @@ for (const page of pages) {
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
     (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
   const rail = sections.map(s => `<a href="${href(s.path)}"${s.path === section.path ? ' class="selected"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
-  const readerParts = { root, article, analyticsPreference, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const readerParts = { root, article, footerNotices, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: sectionPath === 'getting-started' ? 'reader guide' : page.path ? 'reader' : 'landing',

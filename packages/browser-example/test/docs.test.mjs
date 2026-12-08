@@ -1131,10 +1131,33 @@ test('Getting started leads from the hero to the browser example and local setup
   } finally { await page.close() }
 })
 
+test('the reCAPTCHA badge moves to an inline disclosure when a widget is present', async () => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 640 } })
+  try {
+    for (const path of ['', 'getting-started/collection-models/']) {
+      await page.goto(url + path)
+      const notice = page.locator('footer .recaptcha-disclosure')
+      assert.equal(await notice.count(), 1)
+      assert.equal(await notice.isVisible(), false)
+      await page.evaluate(() => {
+        const badge = document.createElement('div')
+        badge.className = 'grecaptcha-badge'
+        document.body.append(badge)
+      })
+      assert.equal(await page.locator('.grecaptcha-badge').evaluate(el => getComputedStyle(el).visibility), 'hidden')
+      assert.ok(await notice.isVisible())
+      assert.equal(await notice.getByRole('link', { name: 'Privacy Policy' }).getAttribute('href'), 'https://policies.google.com/privacy')
+      assert.equal(await notice.getByRole('link', { name: 'Terms of Service' }).getAttribute('href'), 'https://policies.google.com/terms')
+      await page.locator('.grecaptcha-badge').evaluate(el => el.remove())
+      assert.equal(await notice.isVisible(), false)
+    }
+  } finally { await page.close() }
+})
+
 test('landing links enter the reader without requiring JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
   await page.goto(url)
-  const links = page.locator('main a')
+  const links = page.locator('main a:visible')
   const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
   assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './getting-started/collection-models/', './types/', './algorithms/'])
   for (let i = 0; i < paths.length; i++) {
