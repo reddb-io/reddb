@@ -1046,6 +1046,7 @@ test('Getting started leads from the hero to the browser example and local setup
     await guide.getByRole('link', { name: 'PostgreSQL connections' }).click()
     assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'PostgreSQL connections')
     await guide.getByRole('link', { name: 'Getting started' }).click()
+    await page.waitForLoadState('load')
     await page.setViewportSize({ width: 375, height: 780 })
     const mobileTopics = page.locator('article').getByRole('navigation', { name: 'On this page' })
     await mobileTopics.getByRole('link', { name: 'Install the CLI' }).click()
@@ -1062,10 +1063,11 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './types/', './algorithms/'])
   for (let i = 0; i < paths.length; i++) {
     await links.nth(i).click()
-    assert.equal(page.url(), new URL(paths[i], url).href)
+    await page.waitForURL(new URL(paths[i], url).href)
     assert.ok(await page.locator('.rail').isVisible())
     assert.equal(await page.locator('#sidebar').count(), 1)
     await page.getByRole('link', { name: 'RedDB documentation home' }).click()
+    await page.waitForURL(url)
     assert.equal(await page.locator('.rail, #sidebar, [data-menu]').count(), 0)
   }
   await page.close()
