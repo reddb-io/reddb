@@ -121,7 +121,11 @@ impl RedDBRuntime {
         if super::super::query_exec::table_query_is_implicit_scalar_select(table)
             || matches!(
                 table.source,
-                Some(TableSource::Values { .. } | TableSource::Recursive { .. })
+                Some(
+                    TableSource::Values { .. }
+                        | TableSource::Recursive { .. }
+                        | TableSource::Unnest { .. }
+                )
             )
         {
             return Ok(());

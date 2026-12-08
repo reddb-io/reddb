@@ -104,6 +104,9 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         Some(other @ (TableSource::Values { .. } | TableSource::Recursive { .. })) => {
             Some(other.clone())
         }
+        // The parameters of a FROM expression follow the SELECT arguments
+        // in SQL, while this legacy shape walker visits the source first.
+        Some(TableSource::Unnest { .. }) => return None,
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             parameterize_query_expr_inner(inner, next_index)?,
         ))),
@@ -240,7 +243,17 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| match arg {
+                .enumerate()
+                .map(|(index, arg)| match arg {
+                    _ if index == 0
+                        && matches!(
+                            name.as_str(),
+                            reddb_types::sql_array::ARRAY_CONSTRUCTOR
+                                | reddb_types::sql_array::ARRAY_CAST
+                        ) =>
+                    {
+                        arg.clone()
+                    }
                     Expr::Subquery { query, span } if name == reddb_rql::ast::EXISTS_EXPR => {
                         parameterize_query_expr_inner(&query.query, next_index)
                             .map(|query| Expr::Subquery {
@@ -1276,6 +1289,10 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
                 .iter()
                 .map(|row| row.iter().map(|expr| bind_expr(expr, binds)).collect())
                 .collect::<Option<_>>()?,
+        }),
+        Some(TableSource::Unnest { column, array }) => Some(TableSource::Unnest {
+            column: column.clone(),
+            array: Box::new(bind_expr(array, binds)?),
         }),
         // Table-valued functions take identifier args only — nothing to bind;
         // preserve them verbatim (issue #795). The inline-graph form (issue

@@ -2743,7 +2743,11 @@ impl RedDBRuntime {
                 }
                 if matches!(
                     tq.source,
-                    Some(TableSource::Values { .. } | TableSource::Recursive { .. })
+                    Some(
+                        TableSource::Values { .. }
+                            | TableSource::Recursive { .. }
+                            | TableSource::Unnest { .. }
+                    )
                 ) {
                     return QueryExpr::Table(tq);
                 }
@@ -2853,6 +2857,9 @@ impl RedDBRuntime {
             }) => {
                 table.source = Some(self.materialize_recursive_cte(name, columns, *anchor, *term)?);
             }
+            Some(TableSource::Unnest { column, array }) => {
+                table.source = Some(self.materialize_unnest(column, *array)?);
+            }
             other => table.source = other,
         }
 
@@ -2886,6 +2893,48 @@ impl RedDBRuntime {
             }
         }
         Ok(table)
+    }
+
+    fn materialize_unnest(
+        &self,
+        column: String,
+        array: reddb_rql::ast::Expr,
+    ) -> RedDBResult<TableSource> {
+        if !super::query_exec::expr_is_source_free(&array) {
+            return Err(RedDBError::Query(
+                "UNNEST requires a source-free array expression".into(),
+            ));
+        }
+        let empty_row = |_: &reddb_rql::ast::FieldRef| None;
+        let elements =
+            match super::expr_eval::evaluate_typed_expr_with_secret_literals(&array, &empty_row)
+                .map_err(|error| RedDBError::Query(error.to_string()))?
+            {
+                Value::Array(elements) => elements,
+                Value::Null => Vec::new(),
+                _ => {
+                    return Err(RedDBError::Query(
+                        "array function requires an array argument".into(),
+                    ))
+                }
+            };
+        if elements
+            .iter()
+            .any(|element| matches!(element, Value::Array(_)))
+        {
+            return Err(RedDBError::Query(
+                "multidimensional arrays are unsupported".into(),
+            ));
+        }
+        super::materialization_limit::guard(self.db(), "UNNEST", elements.len())?;
+        super::query_budget::charge(u64::try_from(elements.len()).unwrap_or(u64::MAX))?;
+        Ok(TableSource::Values {
+            columns: vec![column],
+            rows: elements
+                .into_iter()
+                .map(|element| vec![reddb_rql::ast::Expr::lit(element)])
+                .collect(),
+        })
     }
 
     fn materialize_recursive_cte(

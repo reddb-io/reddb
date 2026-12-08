@@ -629,6 +629,7 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
                 Some(
                     TableSource::Subquery(_)
                     | TableSource::Values { .. }
+                    | TableSource::Unnest { .. }
                     | TableSource::Recursive { .. },
                 ) => None,
                 Some(TableSource::Name(n)) => Some(n.clone()),

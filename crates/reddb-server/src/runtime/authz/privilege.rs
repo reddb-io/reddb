@@ -67,6 +67,7 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
                         push_table(graph, out);
                     }
                 }
+                Some(TableSource::Unnest { array, .. }) => collect_expr_subqueries(array, out),
                 Some(TableSource::Function { .. } | TableSource::Values { .. }) | None => {}
             }
             for item in &t.select_items {

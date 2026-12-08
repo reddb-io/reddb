@@ -572,6 +572,7 @@ pub(crate) fn table_side_context(expr: &QueryExpr) -> Option<JoinTableSide> {
                 table.source,
                 Some(
                     reddb_rql::ast::TableSource::Values { .. }
+                        | reddb_rql::ast::TableSource::Unnest { .. }
                         | reddb_rql::ast::TableSource::Recursive { .. }
                 )
             ) =>

@@ -469,7 +469,7 @@ fn select_item_is_source_free_scalar(item: &SelectItem) -> bool {
     }
 }
 
-fn expr_is_source_free(expr: &Expr) -> bool {
+pub(super) fn expr_is_source_free(expr: &Expr) -> bool {
     match expr {
         Expr::Literal { .. } | Expr::Parameter { .. } => true,
         Expr::Column { .. } => false,
@@ -672,6 +672,7 @@ pub(super) fn execute_runtime_canonical_expr_node(
                     Some(
                         reddb_rql::ast::TableSource::Subquery(_)
                             | reddb_rql::ast::TableSource::Values { .. }
+                            | reddb_rql::ast::TableSource::Unnest { .. }
                     )
                 )
             {
