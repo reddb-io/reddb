@@ -47,10 +47,14 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
     let mut hints = vec![0; oids.len()];
     reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
         if let Expr::FunctionCall { name, args, .. } = expr {
-            if name == "MAKE_INTERVAL_SECS" {
-                if let [Expr::Parameter { index, .. }] = args.as_slice() {
+            match (name.as_str(), args.as_slice()) {
+                ("MAKE_INTERVAL_SECS", [Expr::Parameter { index, .. }]) => {
                     hints[*index] = PgOid::Float8.as_u32();
                 }
+                ("LIKE", [_, Expr::Parameter { index, .. }]) => {
+                    hints[*index] = PgOid::Text.as_u32();
+                }
+                _ => {}
             }
         }
     });
