@@ -21,8 +21,10 @@ function syncPanels() {
 }
 
 function setMenu(open) {
-  if (mobile.matches) mobileMenu = open
-  else {
+  if (mobile.matches) {
+    mobileMenu = open
+    if (open) document.dispatchEvent(new Event('reddb:open-contents'))
+  } else {
     desktopMenu = open
     try { sessionStorage.setItem('reddb-docs-contents', desktopMenu ? 'open' : 'closed') } catch {}
   }
@@ -52,8 +54,12 @@ document.addEventListener('click', event => {
   }
 })
 mobile.addEventListener('change', () => { mobileMenu = false; syncPanels() })
+document.addEventListener('reddb:open-console', () => {
+  if (mobile.matches && mobileMenu) { mobileMenu = false; syncPanels() }
+})
 if (openOnArrival) setMenu(true)
 else syncPanels()
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && mobile.matches && mobileMenu) toggleMenu()
+  if (event.key === 'Escape' && mobile.matches && mobileMenu && !event.defaultPrevented &&
+    !event.composedPath().some(node => node instanceof HTMLDialogElement && node.open)) setMenu(false)
 })
