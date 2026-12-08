@@ -370,14 +370,21 @@ impl UnifiedStore {
         key: &str,
         last: i64,
     ) -> Result<(), StoreError> {
-        let _publication = self.vault_publication_lock.lock();
-        let mut rows = RowPublication::default();
-        self.try_set_key_value_tree(
-            "red.storage.metadata",
+        self.publish_storage_metadata_and_rows(
             key,
             &crate::serde_json::Value::String(last.to_string()),
-            Some(&mut rows),
-        )?;
+            RowPublication::default(),
+        )
+    }
+
+    pub(crate) fn publish_storage_metadata_and_rows(
+        &self,
+        key: &str,
+        metadata: &crate::serde_json::Value,
+        mut rows: RowPublication,
+    ) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        self.try_set_key_value_tree("red.storage.metadata", key, metadata, Some(&mut rows))?;
         self.publish_control_rows(rows, DeferredStoreWalActions::default())
     }
 

@@ -396,6 +396,32 @@ impl RedDB {
         self.save_collection_contract_locked(contract)
     }
 
+    pub(crate) fn save_sql_alter_with_row_backfill(
+        &self,
+        contract: crate::physical::CollectionContract,
+        rows: crate::storage::unified::store::RowPublication,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let _publication = self.store.vault_publication_lock.lock();
+        if self.options.mode == StorageMode::InMemory {
+            self.store.publish_rows(rows)?;
+            self.save_collection_contract_locked(contract)?;
+            return Ok(());
+        }
+        if !self.paged_mode {
+            return Err("adding a default to existing rows requires paged storage".into());
+        }
+        let mut metadata = self.load_or_bootstrap_physical_metadata(false)?;
+        let existing = metadata
+            .collection_contracts
+            .iter_mut()
+            .find(|existing| existing.name == contract.name)
+            .ok_or("missing collection contract for ALTER TABLE backfill")?;
+        *existing = contract;
+        self.persist_sql_alter_with_rows(&metadata, rows)?;
+        self.invalidate_collection_contract_cache();
+        Ok(())
+    }
+
     pub fn save_generated_descriptions_if_version(
         &self,
         collection: &str,
