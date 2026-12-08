@@ -71,6 +71,17 @@ func TestNetBirdReadOnlySnapshot(t *testing.T) {
 		}
 	}
 	readCount(2)
+	plan, err := tx.Query(ctx, "EXPLAIN ANALYZE SELECT count(*) FROM nb_peers", pgx.QueryExecModeSimpleProtocol)
+	if err != nil {
+		t.Fatalf("read-only EXPLAIN ANALYZE: %v", err)
+	}
+	if !plan.Next() {
+		t.Fatalf("read-only EXPLAIN ANALYZE did not return a plan: %v", plan.Err())
+	}
+	plan.Close()
+	if err := plan.Err(); err != nil {
+		t.Fatalf("read-only EXPLAIN ANALYZE: %v", err)
+	}
 	if _, err := writer.Exec(ctx, "INSERT INTO nb_peers VALUES ($1, $2)", "peer-3", "account"); err != nil {
 		t.Fatal(err)
 	}

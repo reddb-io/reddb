@@ -686,7 +686,6 @@ impl RedDBRuntime {
         // mutating statement inside a transaction that is always
         // rolled back, then reports the actual affected row count.
         if let Some(inner) = strip_explain_analyze_prefix(query) {
-            self.check_transaction_write()?;
             return self.explain_analyze_as_rows(query, inner);
         }
 
@@ -3972,6 +3971,7 @@ impl RedDBRuntime {
             ));
         }
 
+        self.check_transaction_write()?;
         self.check_explain_target_privilege(inner_sql)?;
         let explain = self.explain_query(inner_sql)?;
         let conn_id = current_connection_id();
