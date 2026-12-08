@@ -145,3 +145,45 @@ fn compare(left: &Value, right: &Value) -> Option<Ordering> {
         _ => crate::value_compare::partial_compare_values(left, right),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ConditionalFunction::*, DataType, Value};
+
+    #[test]
+    fn returns_the_type_selected_by_the_kind_of_comparison() {
+        let integer_and_bigint = [DataType::Integer, DataType::BigInt];
+        assert_eq!(
+            NullIf.result_type(integer_and_bigint),
+            Some(DataType::Integer)
+        );
+        assert_eq!(
+            Greatest.result_type(integer_and_bigint),
+            Some(DataType::BigInt)
+        );
+        assert_eq!(
+            NullIf.evaluate(&[Value::Integer(1), Value::Float(2.5)]),
+            Some(Value::Float(1.0))
+        );
+        assert_eq!(
+            Least.evaluate(&[Value::BigInt(10), Value::Integer(3)]),
+            Some(Value::BigInt(3))
+        );
+    }
+
+    #[test]
+    fn keeps_exact_numeric_comparisons_and_rejects_incompatible_arguments() {
+        let large = Value::BigInt(9_007_199_254_740_993);
+        let small = Value::BigInt(9_007_199_254_740_992);
+        assert_eq!(
+            Greatest.evaluate(&[large.clone(), Value::Null, small.clone()]),
+            Some(large)
+        );
+        assert_eq!(NullIf.evaluate(&[small.clone(), Value::Null]), Some(small));
+        assert_eq!(
+            NullIf.evaluate(&[Value::Integer(1), Value::Boolean(true)]),
+            None
+        );
+        assert_eq!(Least.evaluate(&[]), None);
+    }
+}
