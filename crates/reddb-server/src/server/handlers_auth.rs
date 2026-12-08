@@ -332,6 +332,21 @@ impl RedDBServer {
         );
         object.insert("sources".into(), JsonValue::Array(sources));
         object.insert("accounts".into(), JsonValue::Array(accounts));
+        let settings = auth_store
+            .login_settings()
+            .iter()
+            .map(|setting| {
+                let mut entry = Map::new();
+                entry.insert("key".into(), JsonValue::String(setting.key.to_string()));
+                entry.insert("value".into(), JsonValue::String(setting.value.clone()));
+                entry.insert(
+                    "source".into(),
+                    JsonValue::String(setting.source.as_str().to_string()),
+                );
+                JsonValue::Object(entry)
+            })
+            .collect();
+        object.insert("settings".into(), JsonValue::Array(settings));
         json_response(200, JsonValue::Object(object))
     }
 

@@ -1,0 +1,333 @@
+//! Login-protection settings in `red.config` (`auth.login.*`,
+//! `auth.session_ttl_secs`): validation and admin gating on write, and the
+//! hot reload that applies them to the auth store. See
+//! [`crate::auth::login_config`].
+
+use super::*;
+
+impl RedDBRuntime {
+    /// Gate `red.config` writes outside `SET CONFIG` (the HTTP config API):
+    /// each `(key, value)` is a leaf written, or deleted when the value is
+    /// `None`. Touching a login-protection setting needs an admin, and every
+    /// value written must pass its bounds. `Ok(false)` when no setting is
+    /// touched.
+    pub(crate) fn check_login_settings_write(
+        &self,
+        writes: &[(String, Option<Value>)],
+    ) -> RedDBResult<bool> {
+        let touched = writes
+            .iter()
+            .any(|(key, _)| crate::auth::login_config::setting(key).is_some());
+        if !touched {
+            return Ok(false);
+        }
+        self.check_config_write_privilege("auth.login")?;
+        for (key, value) in writes {
+            if let Some(value) = value {
+                crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// After an HTTP config write that touched login-protection settings:
+    /// audit each one with the actor and apply them.
+    pub(crate) fn finish_login_settings_write(&self, writes: &[(String, Option<Value>)]) {
+        for (key, value) in writes {
+            if crate::auth::login_config::setting(key).is_some() {
+                self.audit_login_settings_write(key, value.as_ref());
+            }
+        }
+        self.reload_login_settings();
+    }
+
+    /// Re-resolve the login-protection settings from the environment and
+    /// `red.config` and apply them in place. Runs on a config change, never
+    /// on the login path.
+    pub fn reload_login_settings(&self) {
+        let Some(auth_store) = self.auth_store() else {
+            return;
+        };
+        let store = self.inner.db.store();
+        let resolved = crate::auth::login_config::resolve(
+            |name| std::env::var(name).ok(),
+            |key| store.get_config(key),
+            auth_store.default_session_ttl_secs(),
+        );
+        auth_store.apply_login_settings(resolved);
+    }
+
+    /// Effective login-protection settings, from the auth store when one is
+    /// attached, otherwise resolved on the spot.
+    pub(crate) fn login_settings(&self) -> Vec<crate::auth::login_config::Effective> {
+        if let Some(auth_store) = self.auth_store() {
+            return auth_store.login_settings().as_ref().clone();
+        }
+        let store = self.inner.db.store();
+        crate::auth::login_config::resolve(
+            |name| std::env::var(name).ok(),
+            |key| store.get_config(key),
+            crate::auth::AuthConfig::default().session_ttl_secs,
+        )
+        .effective
+    }
+
+    /// Audit a login-protection change made outside `SET CONFIG` (which
+    /// audits every statement itself): one `config.write` event per key,
+    /// naming the actor.
+    pub(crate) fn audit_login_settings_write(&self, key: &str, value: Option<&Value>) {
+        use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
+        let mut fields = vec![("key".to_string(), Sensitivity::raw(key))];
+        if let Some(value) = value {
+            fields.push(("value".to_string(), Sensitivity::raw(value.to_string())));
+        }
+        let kind = if value.is_some() {
+            EventKind::ConfigWrite
+        } else {
+            EventKind::ConfigDelete
+        };
+        if let Err(err) = self.emit_control_event(
+            kind,
+            Outcome::Allowed,
+            "config:write",
+            Some(format!("config:red.config/{key}")),
+            None,
+            fields,
+        ) {
+            tracing::warn!(
+                target: "reddb::security",
+                key,
+                error = %err,
+                "control-event ledger refused a login settings change"
+            );
+        }
+    }
+
+    /// `SHOW CONFIG auth.login[...]`: `key`, `value`, `source` per setting.
+    pub(crate) fn show_login_settings(
+        &self,
+        query: &str,
+        mode: reddb_rql::modes::QueryMode,
+        prefix: &str,
+        as_json: bool,
+    ) -> RuntimeQueryResult {
+        let settings: Vec<_> = self
+            .login_settings()
+            .into_iter()
+            .filter(|e| e.key == prefix || e.key.starts_with(&format!("{prefix}.")))
+            .collect();
+        if as_json {
+            let mut map = crate::serde_json::Map::new();
+            for setting in &settings {
+                let mut entry = crate::serde_json::Map::new();
+                entry.insert(
+                    "value".to_string(),
+                    crate::serde_json::Value::String(setting.value.clone()),
+                );
+                entry.insert(
+                    "source".to_string(),
+                    crate::serde_json::Value::String(setting.source.as_str().to_string()),
+                );
+                map.insert(
+                    setting.key.to_string(),
+                    crate::serde_json::Value::Object(entry),
+                );
+            }
+            return super::impl_config_secret::show_config_json_result(
+                query,
+                mode,
+                &Some(prefix.to_string()),
+                crate::serde_json::Value::Object(map),
+            );
+        }
+        let mut result =
+            UnifiedResult::with_columns(vec!["key".into(), "value".into(), "source".into()]);
+        for setting in settings {
+            let mut record = UnifiedRecord::new();
+            record.set("key", Value::text(setting.key.to_string()));
+            record.set("value", Value::text(setting.value));
+            record.set("source", Value::text(setting.source.as_str().to_string()));
+            result.push(record);
+        }
+        RuntimeQueryResult {
+            query: query.to_string(),
+            mode,
+            statement: "show_config",
+            engine: "runtime-config",
+            result,
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::login_config::SettingSource;
+    use crate::auth::store::AuthStore;
+    use crate::auth::{AuthConfig, AuthError, Role};
+    use crate::runtime::execution_context::{
+        clear_current_auth_identity, set_current_auth_identity,
+    };
+
+    fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>) {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        runtime.set_auth_store(Arc::clone(&auth));
+        (runtime, auth)
+    }
+
+    fn effective(auth: &AuthStore, key: &str) -> (String, SettingSource) {
+        let settings = auth.login_settings();
+        let setting = settings.iter().find(|s| s.key == key).expect("listed");
+        (setting.value.clone(), setting.source)
+    }
+
+    #[test]
+    fn set_config_applies_login_settings_without_restart() {
+        let (runtime, auth) = runtime_with_auth();
+        assert_eq!(auth.login_rate_limiter().config().principal.burst, 10);
+        runtime
+            .execute_query("SET CONFIG auth.login.principal.burst = 2")
+            .expect("set burst");
+        runtime
+            .execute_query("SET CONFIG auth.login.ban.source = 'on'")
+            .expect("set source bans");
+        runtime
+            .execute_query("SET CONFIG auth.login.account_delay.mode = 'off'")
+            .expect("set delay mode");
+        assert_eq!(auth.login_rate_limiter().config().principal.burst, 2);
+        assert!(auth.login_guard().config().source.is_enabled());
+        assert_eq!(
+            effective(&auth, "auth.login.principal.burst"),
+            ("2".to_string(), SettingSource::Config)
+        );
+        assert_eq!(
+            effective(&auth, "auth.login.ban.max_retry"),
+            ("5".to_string(), SettingSource::Default)
+        );
+
+        let shown = runtime
+            .execute_query("SHOW CONFIG auth.login.principal")
+            .expect("show");
+        let row = shown
+            .result
+            .records
+            .iter()
+            .find(|r| {
+                matches!(r.get("key"), Some(Value::Text(k)) if k.as_ref() == "auth.login.principal.burst")
+            })
+            .expect("burst row");
+        assert!(matches!(row.get("value"), Some(Value::Text(v)) if v.as_ref() == "2"));
+        assert!(matches!(row.get("source"), Some(Value::Text(v)) if v.as_ref() == "config"));
+    }
+
+    #[test]
+    fn invalid_values_are_refused_at_set_time() {
+        let (runtime, auth) = runtime_with_auth();
+        for statement in [
+            "SET CONFIG auth.login.ban.max_retry = 5000",
+            "SET CONFIG auth.login.ban.ban_time_secs = 99999999",
+            "SET CONFIG auth.login.ban.source = 'maybe'",
+            "SET CONFIG auth.login.ban.ignore_cidrs = '10.0.0.0/8, nope'",
+            "SET CONFIG auth.session_ttl_secs = 10",
+        ] {
+            let error = runtime.execute_query(statement).expect_err(statement);
+            assert!(error.to_string().contains("invalid value"), "{error}");
+        }
+        assert_eq!(
+            auth.login_guard().config().source.max_retry,
+            crate::auth::login_guard::DEFAULT_SOURCE_MAX_RETRY
+        );
+        assert!(runtime
+            .db()
+            .store()
+            .get_config("auth.login.ban.max_retry")
+            .is_none());
+    }
+
+    #[test]
+    fn only_admins_change_login_settings() {
+        let (runtime, auth) = runtime_with_auth();
+        set_current_auth_identity("writer".to_string(), Role::Write);
+        let refused = runtime.execute_query("SET CONFIG auth.login.principal.burst = 0");
+        clear_current_auth_identity();
+        let error = refused.expect_err("write role refused");
+        assert!(error.to_string().contains("permission denied"), "{error}");
+        assert_eq!(auth.login_rate_limiter().config().principal.burst, 10);
+
+        set_current_auth_identity("root".to_string(), Role::Admin);
+        let allowed = runtime.execute_query("SET CONFIG auth.login.principal.burst = 20");
+        clear_current_auth_identity();
+        allowed.expect("admin allowed");
+        assert_eq!(auth.login_rate_limiter().config().principal.burst, 20);
+    }
+
+    #[test]
+    fn session_ttl_is_read_from_config() {
+        let (runtime, auth) = runtime_with_auth();
+        auth.create_user("alice", "pw", Role::Read).unwrap();
+        runtime
+            .execute_query("SET CONFIG auth.session_ttl_secs = 120")
+            .expect("set ttl");
+        let session = auth.authenticate("alice", "pw").unwrap();
+        assert_eq!(session.expires_at - session.created_at, 120_000);
+        assert_eq!(
+            effective(&auth, crate::auth::login_config::SESSION_TTL_KEY),
+            ("120".to_string(), SettingSource::Config)
+        );
+    }
+
+    #[test]
+    fn changing_limits_mid_flight_keeps_buckets_and_bans() {
+        let (runtime, auth) = runtime_with_auth();
+        runtime
+            .execute_query("SET CONFIG auth.login.principal.burst = 2")
+            .unwrap();
+        runtime
+            .execute_query("SET CONFIG auth.login.account_delay.mode = 'on'")
+            .unwrap();
+        runtime
+            .execute_query("SET CONFIG auth.login.account_delay.threshold = 1")
+            .unwrap();
+        // Slow enough that nothing refills or expires during the test.
+        runtime
+            .execute_query("SET CONFIG auth.login.principal.refill_per_sec = 0.001")
+            .unwrap();
+        runtime
+            .execute_query("SET CONFIG auth.login.account_delay.min_ms = 60000")
+            .unwrap();
+        runtime
+            .execute_query("SET CONFIG auth.login.account_delay.max_ms = 60000")
+            .unwrap();
+        // One failure: alice's delay starts. Then drain bob's bucket.
+        let attempt = auth.admit_login(None, "alice", None).unwrap();
+        auth.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
+        drop(auth.admit_login(None, "bob", None).unwrap());
+        drop(auth.admit_login(None, "bob", None).unwrap());
+        assert!(auth.admit_login(None, "bob", None).is_err());
+
+        // Raising limits does not hand out fresh tokens or lift the delay.
+        runtime
+            .execute_query("SET CONFIG auth.login.principal.burst = 100")
+            .unwrap();
+        runtime
+            .execute_query("SET CONFIG auth.login.account_delay.threshold = 50")
+            .unwrap();
+        assert!(matches!(
+            auth.admit_login(None, "bob", None),
+            Err(AuthError::RateLimited(_))
+        ));
+        assert!(matches!(
+            auth.admit_login(None, "alice", None),
+            Err(AuthError::RateLimited(_))
+        ));
+    }
+}

@@ -402,7 +402,8 @@ struct Maps {
 }
 
 pub struct LoginRateLimiter {
-    config: LoginRateLimitConfig,
+    /// Swapped whole by [`LoginRateLimiter::reconfigure`].
+    config: parking_lot::RwLock<Arc<LoginRateLimitConfig>>,
     clock: Arc<dyn LoginClock>,
     maps: Mutex<Maps>,
     rejected_principal: AtomicU64,
@@ -430,15 +431,27 @@ impl LoginRateLimiter {
                 scram: BucketMap::new(config.scram, now),
                 sources: BucketMap::new(config.source, now),
             }),
-            config,
+            config: parking_lot::RwLock::new(Arc::new(config)),
             clock,
             rejected_principal: AtomicU64::new(0),
             rejected_source: AtomicU64::new(0),
         }
     }
 
-    pub fn config(&self) -> &LoginRateLimitConfig {
-        &self.config
+    /// The configuration in force.
+    pub fn config(&self) -> Arc<LoginRateLimitConfig> {
+        Arc::clone(&self.config.read())
+    }
+
+    /// Apply new limits without dropping buckets: a bucket keeps its tokens,
+    /// capped at the new burst on its next refill, and refills at the new
+    /// rate from then on.
+    pub fn reconfigure(&self, config: LoginRateLimitConfig) {
+        let mut maps = self.maps.lock();
+        maps.principals.limit = config.principal;
+        maps.sources.limit = config.source;
+        maps.scram.limit = config.scram;
+        *self.config.write() = Arc::new(config);
     }
 
     /// Refusals since process start for `scope`. The failure-driven scopes
@@ -466,20 +479,15 @@ impl LoginRateLimiter {
     /// without consuming anything. The source bucket is checked first, so
     /// an attempt it refuses leaves no principal bucket behind.
     pub fn check(&self, principal: &str, source: Option<IpAddr>) -> Result<(), LoginRateLimited> {
-        let source = source
-            .filter(|_| self.config.source.is_enabled())
-            .map(source_key);
-        let principal = self
-            .config
-            .principal
-            .is_enabled()
-            .then(|| principal_key(principal));
+        let cfg = self.config();
+        let source = source.filter(|_| cfg.source.is_enabled()).map(source_key);
+        let principal = cfg.principal.is_enabled().then(|| principal_key(principal));
         if principal.is_none() && source.is_none() {
             return Ok(());
         }
         let now = self.clock.now();
-        let max_keys = self.config.max_tracked_keys.max(1);
-        let warn_interval = self.config.warn_interval;
+        let max_keys = cfg.max_tracked_keys.max(1);
+        let warn_interval = cfg.warn_interval;
         let mut guard = self.maps.lock();
         let maps = &mut *guard;
 
@@ -546,13 +554,14 @@ impl LoginRateLimiter {
     /// and the failed-login guard bans sources by failures). Refund the
     /// token with [`Self::refund_scram`] when the exchange succeeds.
     pub fn check_scram(&self, principal: &str) -> Result<(), LoginRateLimited> {
-        if !self.config.scram.is_enabled() {
+        let cfg = self.config();
+        if !cfg.scram.is_enabled() {
             return Ok(());
         }
         let key = principal_key(principal);
         let now = self.clock.now();
-        let max_keys = self.config.max_tracked_keys.max(1);
-        let warn_interval = self.config.warn_interval;
+        let max_keys = cfg.max_tracked_keys.max(1);
+        let warn_interval = cfg.warn_interval;
         let mut maps = self.maps.lock();
         let limit = maps.scram.limit;
         let bucket = maps.scram.bucket(&key, now, max_keys);
@@ -572,7 +581,7 @@ impl LoginRateLimiter {
     /// Give back the token of a SCRAM exchange that succeeded, so a pool's
     /// successful connections never drain the bucket; only failures do.
     pub fn refund_scram(&self, principal: &str) {
-        if !self.config.scram.is_enabled() {
+        if !self.config().scram.is_enabled() {
             return;
         }
         let key = principal_key(principal);
@@ -759,6 +768,26 @@ pub(crate) mod tests {
         limiter.check("fresh", ip(9)).unwrap();
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
         assert_eq!(limiter.tracked_keys(LoginRateScope::Source), 1);
+    }
+
+    #[test]
+    fn reconfigure_keeps_buckets_and_caps_them_at_the_new_burst() {
+        let clock = ManualClock::new();
+        let limiter = LoginRateLimiter::with_clock(config((2, 0.5), (0, 0.0)), clock.clone());
+        limiter.check("svc", None).unwrap();
+        limiter.check("svc", None).unwrap();
+        assert!(limiter.check("svc", None).is_err());
+        // A bigger burst hands out no fresh tokens.
+        limiter.reconfigure(config((100, 0.5), (0, 0.0)));
+        assert!(limiter.check("svc", None).is_err());
+        clock.advance(Duration::from_secs(2));
+        limiter.check("svc", None).expect("refilled at 0.5/s");
+        // A smaller burst caps what refills.
+        limiter.reconfigure(config((1, 0.5), (0, 0.0)));
+        clock.advance(Duration::from_secs(600));
+        limiter.check("svc", None).unwrap();
+        assert!(limiter.check("svc", None).is_err());
+        assert_eq!(limiter.config().principal.burst, 1);
     }
 
     #[test]

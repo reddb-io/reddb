@@ -1449,6 +1449,65 @@ mod tests {
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
 
+    /// The HTTP config API applies login settings like `SET CONFIG`: admin
+    /// only, bounds-checked, live, and listed with their source.
+    #[test]
+    fn http_config_api_guards_and_applies_login_settings() {
+        let (server, store) = server_with_open_store();
+        // A write-role user may change ordinary config, not login settings.
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &[u8], token: &str| {
+            let mut request = request_with_bearer(method, path, body.to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            server.route(request)
+        };
+        let key = "/config/auth.login.ban.max_retry";
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/durability.mode",
+                br#"{"value": "sync"}"#,
+                &writer
+            )
+            .status,
+            200,
+            "ordinary config is still writable by a write role"
+        );
+        assert_eq!(call("PUT", key, br#"{"value": 3}"#, &writer).status, 403);
+        assert_eq!(call("PUT", key, br#"{"value": 5000}"#, &boss).status, 400);
+        assert_eq!(call("PUT", key, br#"{"value": 3}"#, &boss).status, 200);
+        assert_eq!(store.login_guard().config().source.max_retry, 3);
+
+        let import = br#"{"config": {"auth": {"login": {"principal": {"burst": 4}}}}}"#;
+        assert_eq!(call("POST", "/config", import, &writer).status, 403);
+        assert_eq!(call("POST", "/config", import, &boss).status, 200);
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
+
+        // A write role cannot delete one either. (An admin's DELETE hits a
+        // pre-existing refusal of kv operations on red.config.)
+        assert_eq!(call("DELETE", key, b"", &writer).status, 403);
+        assert_eq!(store.login_guard().config().source.max_retry, 3);
+
+        let listed = server.handle_admin_login_guard();
+        let body: crate::json::Value = crate::json::from_slice(&listed.body).expect("json body");
+        let settings = body.get("settings").and_then(|v| v.as_array()).unwrap();
+        let burst = settings
+            .iter()
+            .find(|s| s.get("key").and_then(|k| k.as_str()) == Some("auth.login.principal.burst"))
+            .unwrap();
+        assert_eq!(burst.get("value").and_then(|v| v.as_str()), Some("4"));
+        assert_eq!(burst.get("source").and_then(|v| v.as_str()), Some("config"));
+    }
+
     /// Review of #3281: only an admin reads or releases the login guard.
     #[test]
     fn review_login_guard_admin_routes_require_admin() {

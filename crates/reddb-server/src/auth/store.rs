@@ -20,8 +20,8 @@ use super::credential_registry::{
     owner_key, session_keys, CredentialRegistry, Grant as SessionGrant,
 };
 use super::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
-use super::login_guard::{LoginBan, LoginBanTarget, LoginGuard, LoginGuardConfig, Reservation};
-use super::login_rate_limit::{LoginRateLimitConfig, LoginRateLimiter};
+use super::login_guard::{LoginBan, LoginBanTarget, LoginGuard, Reservation};
+use super::login_rate_limit::LoginRateLimiter;
 use super::managed_policy::{ManagedPolicyDecision, ManagedPolicyGate, PolicyOp};
 use super::policies::{self as iam_policies, EvalContext, Policy, ResourceRef, SimulationOutcome};
 use super::privileges::{
@@ -227,6 +227,13 @@ pub struct AuthStore {
     /// Failure-driven source bans and account delay, consulted before the
     /// rate limiter. See [`super::login_guard`].
     login_guard: parking_lot::RwLock<Arc<LoginGuard>>,
+    /// Session lifetime in force: `AuthConfig::session_ttl_secs` unless
+    /// `REDDB_AUTH_SESSION_TTL_SECS` or `auth.session_ttl_secs` says
+    /// otherwise. See [`super::login_config`].
+    session_ttl_secs: AtomicU64,
+    /// Effective login-protection settings and their sources, as last
+    /// resolved. Read by `SHOW CONFIG auth.login` and the admin listing.
+    login_settings: parking_lot::RwLock<Arc<Vec<super::login_config::Effective>>>,
     /// Password verifications run by login since construction.
     password_verifications: AtomicU64,
     /// Per-principal count of durable-grant revocations. Bumped under the
@@ -491,6 +498,9 @@ impl AuthStore {
     // -----------------------------------------------------------------
 
     pub fn new(config: AuthConfig) -> Self {
+        // The environment alone until the runtime layers `red.config` on
+        // top (see `apply_login_settings`).
+        let resolved = super::login_config::resolve_from_env(config.session_ttl_secs);
         Self {
             users: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
@@ -524,11 +534,11 @@ impl AuthStore {
             ),
             control_events: RwLock::new(None),
             login_rate_limiter: parking_lot::RwLock::new(Arc::new(LoginRateLimiter::new(
-                LoginRateLimitConfig::from_env(),
+                resolved.limiter,
             ))),
-            login_guard: parking_lot::RwLock::new(Arc::new(LoginGuard::new(
-                LoginGuardConfig::from_env(),
-            ))),
+            login_guard: parking_lot::RwLock::new(Arc::new(LoginGuard::new(resolved.guard))),
+            session_ttl_secs: AtomicU64::new(resolved.session_ttl_secs),
+            login_settings: parking_lot::RwLock::new(Arc::new(resolved.effective)),
             password_verifications: AtomicU64::new(0),
             durable_revocations: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -542,6 +552,33 @@ impl AuthStore {
     /// Replace the login token buckets (tests, or a config reload).
     pub fn set_login_rate_limiter(&self, limiter: LoginRateLimiter) {
         *self.login_rate_limiter.write() = Arc::new(limiter);
+    }
+
+    /// Apply resolved login-protection settings in place: the limiter and
+    /// the guard keep their buckets, bans and failures, and take the new
+    /// limits from the next attempt. Called on boot and whenever an
+    /// `auth.login.*` or `auth.session_ttl_secs` config value changes.
+    pub fn apply_login_settings(&self, resolved: super::login_config::Resolved) {
+        self.login_rate_limiter().reconfigure(resolved.limiter);
+        self.login_guard().reconfigure(resolved.guard);
+        self.session_ttl_secs
+            .store(resolved.session_ttl_secs, Ordering::Relaxed);
+        *self.login_settings.write() = Arc::new(resolved.effective);
+    }
+
+    /// Effective login-protection settings and where each came from.
+    pub fn login_settings(&self) -> Arc<Vec<super::login_config::Effective>> {
+        Arc::clone(&self.login_settings.read())
+    }
+
+    /// Default session lifetime, before the environment and `red.config`.
+    pub fn default_session_ttl_secs(&self) -> u64 {
+        self.config.session_ttl_secs
+    }
+
+    /// Session lifetime in force.
+    pub fn session_ttl_secs(&self) -> u64 {
+        self.session_ttl_secs.load(Ordering::Relaxed)
     }
 
     /// The failed-login guard shared by every password and SCRAM transport.
@@ -2728,7 +2765,7 @@ impl AuthStore {
             tenant_id: user.tenant_id.clone(),
             role: user.role,
             created_at: now,
-            expires_at: now + (self.config.session_ttl_secs as u128 * 1000),
+            expires_at: now + (u128::from(self.session_ttl_secs()) * 1000),
         };
 
         // The durable grant is stamped with the account and role read under

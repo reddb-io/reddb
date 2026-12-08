@@ -795,7 +795,9 @@ impl Counters {
 }
 
 pub struct LoginGuard {
-    config: LoginGuardConfig,
+    /// Swapped whole by [`LoginGuard::reconfigure`]; each call works on one
+    /// snapshot.
+    config: parking_lot::RwLock<Arc<LoginGuardConfig>>,
     clock: Arc<dyn LoginClock>,
     state: Mutex<State>,
     counters: Counters,
@@ -848,53 +850,61 @@ impl LoginGuard {
                 audit_updated: now,
                 audit_suppressed: 0,
             }),
-            config,
+            config: parking_lot::RwLock::new(Arc::new(config)),
             clock,
             counters: Counters::default(),
         }
     }
 
-    pub fn config(&self) -> &LoginGuardConfig {
-        &self.config
+    /// The configuration in force.
+    pub fn config(&self) -> Arc<LoginGuardConfig> {
+        Arc::clone(&self.config.read())
+    }
+
+    /// Apply a new configuration without touching tracked state: bans,
+    /// failures and delays already recorded stay, and the new limits apply
+    /// from the next attempt.
+    pub fn reconfigure(&self, config: LoginGuardConfig) {
+        *self.config.write() = Arc::new(config);
     }
 
     pub fn counter(&self, counter: LoginGuardCounter) -> u64 {
         self.counters.get(counter).load(Ordering::Relaxed)
     }
 
-    fn trusted_sources(&self) -> bool {
-        self.config.source.is_enabled()
+    fn trusted_sources(cfg: &LoginGuardConfig) -> bool {
+        cfg.source.is_enabled()
     }
 
     /// The source key for `source`, or `None` when peer addresses are not
     /// trusted, the address is unknown or it is ignored.
-    fn tracked_source(&self, source: Option<IpAddr>) -> Option<IpAddr> {
+    fn tracked_source(cfg: &LoginGuardConfig, source: Option<IpAddr>) -> Option<IpAddr> {
         let ip = source?;
-        (self.trusted_sources() && !self.config.source.is_ignored(ip)).then(|| source_key(ip))
+        (Self::trusted_sources(cfg) && !cfg.source.is_ignored(ip)).then(|| source_key(ip))
     }
 
-    fn subject(&self, principal: &str, source: Option<IpAddr>) -> Option<Subject> {
-        let config = &self.config.account;
-        let trusted = self.trusted_sources();
+    fn subject(cfg: &LoginGuardConfig, principal: &str, source: Option<IpAddr>) -> Option<Subject> {
+        let config = &cfg.account;
+        let trusted = Self::trusted_sources(cfg);
         let delay_on = config.delay_threshold > 0
             && match config.delay_mode {
                 AccountDelayMode::Auto => trusted,
                 AccountDelayMode::On => true,
                 AccountDelayMode::Off => false,
             };
-        let account_wide = self.all_sources_threshold() > 0 || config.lock_enabled();
+        let account_wide = Self::all_sources_threshold(cfg) > 0 || config.lock_enabled();
         (delay_on || account_wide).then(|| Subject {
-            source: self.tracked_source(source),
+            source: Self::tracked_source(cfg, source),
             account: principal_key(principal),
             pair: delay_on,
             account_wide,
         })
     }
 
-    fn all_sources_threshold(&self) -> u32 {
-        let config = &self.config.account;
+    fn all_sources_threshold(cfg: &LoginGuardConfig) -> u32 {
+        let config = &cfg.account;
         let delay_on = config.delay_threshold > 0 && config.delay_mode != AccountDelayMode::Off;
-        if self.trusted_sources() && delay_on {
+        if Self::trusted_sources(cfg) && delay_on {
             config.all_sources_threshold
         } else {
             0
@@ -928,13 +938,14 @@ impl LoginGuard {
         principal: &str,
         source: Option<IpAddr>,
     ) -> Result<Reservation, LoginRateLimited> {
-        let banned_source = self.tracked_source(source);
-        let subject = self.subject(principal, source);
+        let cfg = self.config();
+        let banned_source = Self::tracked_source(&cfg, source);
+        let subject = Self::subject(&cfg, principal, source);
         if banned_source.is_none() && subject.is_none() {
             return Ok(Reservation::NONE);
         }
         let now = self.clock.now();
-        let config = &self.config.account;
+        let config = &cfg.account;
         let mut state = self.state.lock();
         if let Some(ip) = banned_source {
             if let Some(until) = state
@@ -970,7 +981,7 @@ impl LoginGuard {
         // Look at every tier before reserving any, so a refusal leaves no
         // in-flight count behind.
         let known = Self::is_known(&state, &subject, config, now);
-        let all_sources = self.all_sources_threshold();
+        let all_sources = Self::all_sources_threshold(&cfg);
         if subject.account_wide {
             if let Some(entry) = state.accounts.get_mut(&subject.account) {
                 entry.expire(config, now);
@@ -1014,26 +1025,27 @@ impl LoginGuard {
         source: Option<IpAddr>,
         reservation: Reservation,
     ) -> Vec<LoginBan> {
-        let banned_source = self.tracked_source(source);
-        let subject = self.subject(principal, source);
+        let cfg = self.config();
+        let banned_source = Self::tracked_source(&cfg, source);
+        let subject = Self::subject(&cfg, principal, source);
         if banned_source.is_none() && subject.is_none() {
             return Vec::new();
         }
         self.counters.bump(LoginGuardCounter::Failures);
         let now = self.clock.now();
-        let max_keys = self.config.max_tracked_keys.max(1);
+        let max_keys = cfg.max_tracked_keys.max(1);
         let mut state = self.state.lock();
         if now.saturating_duration_since(state.last_sweep) >= SWEEP_INTERVAL {
-            self.sweep(&mut state, now);
+            self.sweep(&cfg, &mut state, now);
         }
         let mut bans = Vec::new();
         if let Some(ip) = banned_source {
-            if let Some(ban) = self.source_failure(&mut state, ip, now, max_keys) {
+            if let Some(ban) = self.source_failure(&cfg, &mut state, ip, now, max_keys) {
                 bans.push(ban);
             }
         }
         if let Some(subject) = subject {
-            let config = &self.config.account;
+            let config = &cfg.account;
             if subject.pair {
                 let key = PairKey {
                     account: subject.account,
@@ -1044,9 +1056,14 @@ impl LoginGuard {
                 entry.fail(config, config.delay_threshold, reservation.pair, now);
             }
             if subject.account_wide {
-                if let Some(ban) =
-                    self.account_failure(&mut state, subject.account, reservation, now, max_keys)
-                {
+                if let Some(ban) = self.account_failure(
+                    &cfg,
+                    &mut state,
+                    subject.account,
+                    reservation,
+                    now,
+                    max_keys,
+                ) {
                     bans.push(ban);
                 }
             }
@@ -1066,12 +1083,13 @@ impl LoginGuard {
         source: Option<IpAddr>,
         reservation: Reservation,
     ) {
-        let Some(subject) = self.subject(principal, source) else {
+        let cfg = self.config();
+        let Some(subject) = Self::subject(&cfg, principal, source) else {
             return;
         };
         let now = self.clock.now();
-        let max_keys = self.config.max_tracked_keys.max(1);
-        let config = &self.config.account;
+        let max_keys = cfg.max_tracked_keys.max(1);
+        let config = &cfg.account;
         let mut state = self.state.lock();
         state.pairs.remove(&PairKey {
             account: subject.account,
@@ -1091,7 +1109,7 @@ impl LoginGuard {
         let Some(ip) = subject.source else {
             return;
         };
-        if self.all_sources_threshold() == 0 {
+        if Self::all_sources_threshold(&cfg) == 0 {
             return;
         }
         if !state.known.contains_key(&subject.account) && state.known.len() >= max_keys {
@@ -1127,10 +1145,11 @@ impl LoginGuard {
         if reservation == Reservation::NONE {
             return;
         }
-        let Some(subject) = self.subject(principal, source) else {
+        let cfg = self.config();
+        let Some(subject) = Self::subject(&cfg, principal, source) else {
             return;
         };
-        let config = &self.config.account;
+        let config = &cfg.account;
         let mut state = self.state.lock();
         if reservation.pair {
             let key = PairKey {
@@ -1142,7 +1161,7 @@ impl LoginGuard {
             }
         }
         if reservation.account {
-            let threshold = self.all_sources_threshold();
+            let threshold = Self::all_sources_threshold(&cfg);
             if let Some(entry) = state.accounts.get_mut(&subject.account) {
                 entry.release(config, threshold);
             }
@@ -1151,12 +1170,13 @@ impl LoginGuard {
 
     fn source_failure(
         &self,
+        cfg: &LoginGuardConfig,
         state: &mut State,
         ip: IpAddr,
         now: Instant,
         max_keys: usize,
     ) -> Option<LoginBan> {
-        let config = &self.config.source;
+        let config = &cfg.source;
         if !state.sources.contains_key(&ip) && state.sources.len() >= max_keys {
             make_room(
                 &mut state.sources,
@@ -1219,14 +1239,15 @@ impl LoginGuard {
 
     fn account_failure(
         &self,
+        cfg: &LoginGuardConfig,
         state: &mut State,
         key: PrincipalKey,
         reservation: Reservation,
         now: Instant,
         max_keys: usize,
     ) -> Option<LoginBan> {
-        let config = &self.config.account;
-        let all_sources = self.all_sources_threshold();
+        let config = &cfg.account;
+        let all_sources = Self::all_sources_threshold(cfg);
         let entry = delay_entry(&mut state.accounts, key, config, now, max_keys);
         entry.expire(config, now);
         if entry.is_locked(now) {
@@ -1269,9 +1290,9 @@ impl LoginGuard {
         }
     }
 
-    fn sweep(&self, state: &mut State, now: Instant) {
-        let source = &self.config.source;
-        let account = &self.config.account;
+    fn sweep(&self, cfg: &LoginGuardConfig, state: &mut State, now: Instant) {
+        let source = &cfg.source;
+        let account = &cfg.account;
         state.sources.retain(|_, e| !e.is_idle(source, now));
         state.pairs.retain(|_, e| !e.is_idle(account, now));
         state.accounts.retain(|_, e| !e.is_idle(account, now));
@@ -1305,9 +1326,10 @@ impl LoginGuard {
 
     /// Every tracked entry that still restricts or counts against a caller.
     pub fn snapshot(&self) -> (Vec<SourceView>, Vec<AccountView>) {
+        let cfg = self.config();
         let now = self.clock.now();
         let state = self.state.lock();
-        let config = &self.config.account;
+        let config = &cfg.account;
         let remaining = |until: Option<Instant>| {
             until
                 .filter(|until| *until > now)
@@ -1316,7 +1338,7 @@ impl LoginGuard {
         let mut sources: Vec<SourceView> = state
             .sources
             .iter()
-            .filter(|(_, e)| !e.is_idle(&self.config.source, now))
+            .filter(|(_, e)| !e.is_idle(&cfg.source, now))
             .map(|(ip, e)| SourceView {
                 source: *ip,
                 banned_for_secs: remaining(e.banned_until),
@@ -1930,6 +1952,28 @@ mod tests {
         guard.check("alice", ip(9)).expect("released");
         fail(&guard, "bob", ip(10));
         assert!(guard.release_all() >= 2);
+    }
+
+    #[test]
+    fn reconfigure_keeps_bans_and_failures() {
+        let clock = ManualClock::new();
+        let guard = LoginGuard::with_clock(source_config(1), clock);
+        fail(&guard, "x", ip(1));
+        assert!(guard.check("x", ip(1)).is_err());
+        // New limits do not shorten a ban already in force...
+        let mut shorter = source_config(100);
+        shorter.source.ban_time = Duration::from_secs(1);
+        guard.reconfigure(shorter);
+        assert_eq!(guard.check("x", ip(1)).unwrap_err().retry_after_secs, 600);
+        // ...switching bans off admits, and switching them back on finds the
+        // ban where it was.
+        let mut off = source_config(1);
+        off.source.enabled = false;
+        guard.reconfigure(off);
+        guard.check("x", ip(1)).expect("bans off");
+        guard.reconfigure(source_config(1));
+        assert!(guard.check("x", ip(1)).is_err());
+        assert_eq!(guard.tracked_keys().0, 1);
     }
 
     #[test]

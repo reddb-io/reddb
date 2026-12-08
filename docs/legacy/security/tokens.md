@@ -161,8 +161,21 @@ refusals since the previous warning.
 | `REDDB_AUTH_LOGIN_SCRAM_REFILL_PER_SEC` | `1` | SCRAM tokens per second; `0` disables it |
 | `REDDB_AUTH_LOGIN_RATE_MAX_KEYS` | `10000` | Buckets kept per scope; refilled buckets are dropped first |
 
-The variables are read when the server starts. An invalid value keeps the
-default and logs a warning.
+Every variable has a `red.config` key (`auth.login.*`, listed in
+[Configuration](../getting-started/configuration.md#auth-auth)) that an admin
+can change with `SET CONFIG` or the HTTP config API, without a restart:
+
+```sql
+SET CONFIG auth.login.principal.burst = 20;
+SHOW CONFIG auth.login;   -- key, effective value, source (env | config | default)
+```
+
+The environment variable wins over `red.config`, so a platform operator can
+set a floor that a database admin cannot lower. A `red.config` value out of
+range is refused when it is written; an invalid environment variable is
+ignored with a warning. Changing a limit keeps existing buckets, bans and
+delays: a bucket keeps its tokens (capped at the new burst), and a ban keeps
+its end time.
 
 ### Failed-login guard: source bans and account delay
 
@@ -289,6 +302,10 @@ curl -X POST -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
 curl -X POST -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
   -d '{"all": true}' http://127.0.0.1:5000/admin/auth/login-guard/release
 ```
+
+Each setting below also has a `red.config` key under `auth.login.*`, with the
+same precedence and live reload as the rate limit (see above); the admin
+listing shows the effective value of each and its source under `settings`.
 
 The guard keeps its state in memory on each node. A restart clears it, and
 each node of a cluster counts on its own. Persisting failures would let an

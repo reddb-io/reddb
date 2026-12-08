@@ -19,6 +19,7 @@ pub mod column_policy_gate;
 pub(crate) mod credential_registry;
 pub mod enforcement_mode;
 pub mod locks;
+pub mod login_config;
 pub mod login_guard;
 pub mod login_rate_limit;
 pub mod managed_config;

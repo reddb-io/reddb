@@ -1578,6 +1578,9 @@ impl RedDBRuntime {
     pub fn set_auth_store(&self, store: Arc<crate::auth::store::AuthStore>) {
         *store.credential_registry.write() = self.persistent_credential_registry();
         *self.inner.auth_store.write() = Some(store);
+        // Layer `red.config` over the environment-only settings the store
+        // was built with.
+        self.reload_login_settings();
     }
 
     fn persistent_credential_registry(

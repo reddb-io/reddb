@@ -3565,6 +3565,14 @@ mod tests {
     async fn assert_pg_password_rejected(auth: Arc<AuthStore>, username: &str, password: &str) {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         runtime.set_auth_store(auth);
+        assert_pg_password_rejected_on(runtime, username, password).await;
+    }
+
+    async fn assert_pg_password_rejected_on(
+        runtime: Arc<RedDBRuntime>,
+        username: &str,
+        password: &str,
+    ) {
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -3645,12 +3653,10 @@ mod tests {
     /// wrong. Returns the SQLSTATE the server ends with and whether it sent
     /// a SASL challenge first.
     async fn pg_scram_bad_proof(
-        auth: Arc<AuthStore>,
+        runtime: Arc<RedDBRuntime>,
         peer: std::net::IpAddr,
         username: &str,
     ) -> (bool, String) {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
-        runtime.set_auth_store(auth);
         let config = Arc::new(PgWireConfig {
             scram_auth: true,
             ..PgWireConfig::default()
@@ -3713,6 +3719,10 @@ mod tests {
             ..AuthConfig::default()
         }));
         auth.create_user("alice", "secret", Role::Write).unwrap();
+        // Attaching the store applies the environment and red.config; the
+        // test's guard goes on afterwards.
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        runtime.set_auth_store(auth.clone());
         auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
             source: SourceBanConfig {
                 enabled: true,
@@ -3731,33 +3741,33 @@ mod tests {
         let other: std::net::IpAddr = "203.0.113.6".parse().unwrap();
 
         assert_eq!(
-            pg_scram_bad_proof(auth.clone(), attacker, "alice").await,
+            pg_scram_bad_proof(runtime.clone(), attacker, "alice").await,
             (true, "28P01".to_string())
         );
         // The attacker's (alice, address) is delayed: refused before any
         // challenge...
         assert_eq!(
-            pg_scram_bad_proof(auth.clone(), attacker, "alice").await,
+            pg_scram_bad_proof(runtime.clone(), attacker, "alice").await,
             (false, "53400".to_string())
         );
         // ...while alice from another address still gets her challenge.
         assert_eq!(
-            pg_scram_bad_proof(auth.clone(), other, "alice").await,
+            pg_scram_bad_proof(runtime.clone(), other, "alice").await,
             (true, "28P01".to_string())
         );
         // A second failure from the attacker (unknown account) bans it.
         assert_eq!(
-            pg_scram_bad_proof(auth.clone(), attacker, "nobody").await,
+            pg_scram_bad_proof(runtime.clone(), attacker, "nobody").await,
             (true, "28P01".to_string())
         );
         assert_eq!(
-            pg_scram_bad_proof(auth.clone(), attacker, "carol").await,
+            pg_scram_bad_proof(runtime.clone(), attacker, "carol").await,
             (false, "53400".to_string())
         );
         // Another address still gets its challenge (and, at its second
         // failure, its own ban).
         assert_eq!(
-            pg_scram_bad_proof(auth.clone(), other, "carol").await,
+            pg_scram_bad_proof(runtime.clone(), other, "carol").await,
             (true, "28P01".to_string())
         );
     }
@@ -3775,6 +3785,8 @@ mod tests {
             ..AuthConfig::default()
         }));
         auth.create_user("alice", "secret", Role::Write).unwrap();
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        runtime.set_auth_store(auth.clone());
         auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
             account: AccountGuardConfig {
                 delay_mode: AccountDelayMode::On,
@@ -3785,11 +3797,9 @@ mod tests {
             },
             ..LoginGuardConfig::default()
         }));
-        assert_pg_password_rejected(auth.clone(), "alice", "wrong").await;
+        assert_pg_password_rejected_on(runtime.clone(), "alice", "wrong").await;
         let hashes = auth.password_verification_count();
 
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
-        runtime.set_auth_store(auth.clone());
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
