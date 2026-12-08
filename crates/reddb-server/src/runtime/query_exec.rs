@@ -667,7 +667,13 @@ pub(super) fn execute_runtime_canonical_expr_node(
     match expr {
         QueryExpr::Table(table) => {
             if runtime.is_rls_enabled(&table.table)
-                || matches!(table.source, Some(reddb_rql::ast::TableSource::Subquery(_)))
+                || matches!(
+                    table.source,
+                    Some(
+                        reddb_rql::ast::TableSource::Subquery(_)
+                            | reddb_rql::ast::TableSource::Values { .. }
+                    )
+                )
             {
                 // HYBRID's structured lane and vector-source subqueries must
                 // not bypass the relational authorization entry point.

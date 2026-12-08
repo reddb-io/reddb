@@ -378,7 +378,14 @@ fn collect_join_side_policy(
     use reddb_rql::ast::{Filter, QueryExpr};
     match expr {
         QueryExpr::Table(t) => {
-            if !runtime.inner.rls_enabled_tables.read().contains(&t.table) {
+            if matches!(
+                t.source,
+                Some(
+                    reddb_rql::ast::TableSource::Values { .. }
+                        | reddb_rql::ast::TableSource::Recursive { .. }
+                )
+            ) || !runtime.inner.rls_enabled_tables.read().contains(&t.table)
+            {
                 return true;
             }
             let role = frame.identity().map(|(_, role)| role);

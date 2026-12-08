@@ -306,6 +306,20 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
         false,
     ),
     entry(
+        "STARTS_WITH",
+        ARGS_TWO_TEXT,
+        DataType::Boolean,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "STRPOS",
+        ARGS_TWO_TEXT,
+        DataType::Integer,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
         "LOWER",
         ARGS_TEXT,
         DataType::Text,

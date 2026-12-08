@@ -100,6 +100,9 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
     }
     let source = match &query.source {
         Some(TableSource::Name(name)) => Some(TableSource::Name(name.clone())),
+        Some(other @ (TableSource::Values { .. } | TableSource::Recursive { .. })) => {
+            Some(other.clone())
+        }
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             parameterize_query_expr_inner(inner, next_index)?,
         ))),
@@ -1255,6 +1258,24 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             bind_query_expr_inner(inner, binds)?,
         ))),
+        Some(TableSource::Recursive {
+            name,
+            columns,
+            anchor,
+            term,
+        }) => Some(TableSource::Recursive {
+            name: name.clone(),
+            columns: columns.clone(),
+            anchor: Box::new(bind_query_expr_inner(anchor, binds)?),
+            term: Box::new(bind_query_expr_inner(term, binds)?),
+        }),
+        Some(TableSource::Values { columns, rows }) => Some(TableSource::Values {
+            columns: columns.clone(),
+            rows: rows
+                .iter()
+                .map(|row| row.iter().map(|expr| bind_expr(expr, binds)).collect())
+                .collect::<Option<_>>()?,
+        }),
         // Table-valued functions take identifier args only — nothing to bind;
         // preserve them verbatim (issue #795). The inline-graph form (issue
         // #799) is preserved verbatim for the same reason (no plan params).

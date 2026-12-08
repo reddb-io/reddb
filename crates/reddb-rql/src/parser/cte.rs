@@ -2,7 +2,7 @@
 
 use super::error::{ParseError, SafeTokenDisplay};
 use super::Parser;
-use crate::ast::{CteDefinition, QueryExpr, QueryWithCte, WithClause};
+use crate::ast::{CteDefinition, QueryExpr, QueryWithCte, TableQuery, TableSource, WithClause};
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
@@ -93,7 +93,7 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
 
         // Optional column list
-        let columns = if self.consume(&Token::LParen)? {
+        let mut columns = if self.consume(&Token::LParen)? {
             let mut cols = Vec::new();
             loop {
                 cols.push(self.expect_ident()?);
@@ -112,7 +112,56 @@ impl<'a> Parser<'a> {
 
         // CTE query in parentheses
         self.expect(Token::LParen)?;
-        let query = self.parse_cte_query()?;
+        let query = if self.consume(&Token::Values)? {
+            let mut rows = Vec::new();
+            loop {
+                self.expect(Token::LParen)?;
+                let row = self.parse_dml_expr_list()?;
+                self.expect(Token::RParen)?;
+                if rows.is_empty() && columns.is_empty() {
+                    columns = (1..=row.len())
+                        .map(|index| format!("column{index}"))
+                        .collect();
+                }
+                if row.len() != columns.len() {
+                    return Err(ParseError::new(
+                        "VALUES row width does not match its columns",
+                        self.position(),
+                    ));
+                }
+                rows.push(row);
+                if !self.consume(&Token::Comma)? {
+                    break;
+                }
+            }
+            let mut table = TableQuery::new("__subq_values");
+            table.source = Some(TableSource::Values {
+                columns: columns.clone(),
+                rows,
+            });
+            QueryExpr::Table(table)
+        } else {
+            self.parse_query_expr()?
+        };
+        let recursive_term = if self.consume(&Token::Union)? {
+            self.expect(Token::All)?;
+            if !is_recursive || !matches!(query, QueryExpr::Table(_) | QueryExpr::Join(_)) {
+                return Err(ParseError::new(
+                    "UNION ALL requires a recursive SELECT CTE",
+                    self.position(),
+                ));
+            }
+            let term = self.parse_query_expr()?;
+            if !matches!(term, QueryExpr::Table(_) | QueryExpr::Join(_)) {
+                return Err(ParseError::new(
+                    "recursive term must be a SELECT",
+                    self.position(),
+                ));
+            }
+            Some(Box::new(term))
+        } else {
+            None
+        };
         self.expect(Token::RParen)?;
 
         let mut cte = if is_recursive {
@@ -125,28 +174,7 @@ impl<'a> Parser<'a> {
             cte = cte.with_columns(columns);
         }
 
+        cte.recursive_term = recursive_term;
         Ok(cte)
-    }
-
-    /// Parse a query within a CTE (supports UNION ALL for recursive CTEs)
-    fn parse_cte_query(&mut self) -> Result<QueryExpr, ParseError> {
-        // Parse the base query
-        let query = self.parse_query_expr()?;
-
-        // For recursive CTEs, we might have UNION ALL
-        // For now, we just return the base query
-        // Full UNION ALL support would require a UnionQuery variant
-        if self.check(&Token::Union) {
-            // Skip UNION ALL - the recursive part references the CTE by name
-            // Full implementation would parse both sides
-            self.advance()?;
-            if self.consume(&Token::All)? {
-                // Parse the recursive part
-                let _recursive_query = self.parse_query_expr()?;
-                // For now, return just the base - execution handles recursion
-            }
-        }
-
-        Ok(query)
     }
 }

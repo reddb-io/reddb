@@ -1008,6 +1008,68 @@ fn execute_runtime_canonical_table_query_inner(
     let uses_document_projection =
         runtime_projections_use_document_path(&effective_projections, query);
 
+    if let Some(reddb_rql::ast::TableSource::Values { columns, rows }) = &query.source {
+        crate::runtime::materialization_limit::guard(db, "VALUES", rows.len())?;
+        let alias = query.alias.as_deref();
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut record = UnifiedRecord::new();
+            for (column, expr) in columns.iter().zip(row) {
+                let value = if reddb_rql::sql_lowering::is_insert_current_timestamp(expr) {
+                    Value::TimestampMs(crate::runtime::sql_transaction_timestamp_ms())
+                } else if let Expr::Literal { value, .. } = expr {
+                    value.clone()
+                } else {
+                    let empty_row = |_: &FieldRef| None;
+                    crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(
+                        expr, &empty_row,
+                    )
+                    .map_err(|error| RedDBError::Query(error.to_string()))?
+                };
+                record.set(column, value);
+            }
+            if let Some(filter) = &effective_filter {
+                if !super::super::join_filter::evaluate_runtime_filter_result_with_db(
+                    Some(db),
+                    &record,
+                    filter,
+                    alias,
+                    alias,
+                )? {
+                    continue;
+                }
+            }
+            records.push(record);
+        }
+        if !query.order_by.is_empty() {
+            super::super::join_filter::try_sort_or_top_k_records_with_db(
+                Some(db),
+                &mut records,
+                &query.order_by,
+                query.offset,
+                query.limit,
+                alias,
+                alias,
+            )?;
+        }
+        return records
+            .iter()
+            .skip(query.offset.unwrap_or(0) as usize)
+            .take(query.limit.map_or(usize::MAX, |limit| limit as usize))
+            .map(|record| {
+                project_runtime_record_with_db(
+                    Some(db),
+                    record,
+                    &effective_projections,
+                    alias,
+                    alias,
+                    false,
+                    false,
+                )
+            })
+            .collect();
+    }
+
     // Hypertable chunk pruning (PRD #850, Phase 0): when this table is a
     // hypertable and the WHERE clause constrains the time column, consult
     // the per-chunk time bounds. If no chunk overlaps the predicate

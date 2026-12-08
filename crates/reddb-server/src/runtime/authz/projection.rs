@@ -26,8 +26,9 @@ impl RedDBRuntime {
         frame: &dyn super::super::statement_frame::ReadFrame,
         columns: BTreeSet<String>,
     ) -> RedDBResult<Option<TableQuery>> {
-        if let Some(TableSource::Subquery(inner)) = table.source.take() {
-            let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
+        if let Some(TableSource::Subquery(inner)) = &mut table.source {
+            let authorized_inner =
+                self.authorize_relational_select_expr((**inner).clone(), frame)?;
             table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
             return Ok(Some(table));
         }
@@ -59,8 +60,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<QueryExpr> {
         match expr {
             QueryExpr::Table(mut table) => {
-                if let Some(TableSource::Subquery(inner)) = table.source.take() {
-                    let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
+                if let Some(TableSource::Subquery(inner)) = &mut table.source {
+                    let authorized_inner =
+                        self.authorize_relational_select_expr((**inner).clone(), frame)?;
                     table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
                 }
                 Ok(QueryExpr::Table(table))
@@ -116,7 +118,12 @@ impl RedDBRuntime {
         // so table-read authorization does not apply. Secret/KV/CONFIG
         // scalars carry their own action gates enforced at execution time,
         // so skipping the table gate here does not weaken those.
-        if super::super::query_exec::table_query_is_implicit_scalar_select(table) {
+        if super::super::query_exec::table_query_is_implicit_scalar_select(table)
+            || matches!(
+                table.source,
+                Some(TableSource::Values { .. } | TableSource::Recursive { .. })
+            )
+        {
             return Ok(());
         }
         let Some((username, role)) = frame.identity() else {

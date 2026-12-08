@@ -621,7 +621,7 @@ fn is_outer_column(local: &Relation, outer: &Relation, field: &FieldRef) -> RedD
 
 // The replacement is visited at its original scope only. In particular a
 // nested SELECT never inherits correlation bindings from a sibling EXISTS.
-fn rewrite_expr(
+pub(super) fn rewrite_expr(
     expr: &mut Expr,
     replace: &mut impl FnMut(&mut Expr) -> RedDBResult<bool>,
 ) -> RedDBResult<()> {

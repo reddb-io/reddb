@@ -1,5 +1,6 @@
 //! Canonical native Unicode text helpers for typed and legacy scalar paths.
 //! Wide SQL bounds saturate on wasm32 to preserve native 64-bit results.
+use reddb_types::Value;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -72,6 +73,20 @@ pub fn substring_pattern_text(text: &str, pattern: &str) -> Option<String> {
         return captures.get(1).map(|capture| capture.as_str().to_string());
     }
     captures.get(0).map(|capture| capture.as_str().to_string())
+}
+
+pub(crate) fn postgres_text_search(name: &str, arguments: &[Value]) -> Option<Value> {
+    match arguments {
+        [Value::Text(text), Value::Text(pattern)] => match name {
+            "STARTS_WITH" => Some(Value::Boolean(text.starts_with(pattern.as_ref()))),
+            "STRPOS" => Some(Value::Integer(position_text(pattern, text))),
+            _ => None,
+        },
+        [Value::Null, Value::Text(_) | Value::Null] | [Value::Text(_), Value::Null] => {
+            Some(Value::Null)
+        }
+        _ => None,
+    }
 }
 
 pub fn position_text(needle: &str, haystack: &str) -> i64 {

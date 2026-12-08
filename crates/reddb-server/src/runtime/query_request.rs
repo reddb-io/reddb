@@ -355,7 +355,14 @@ impl PreparedRegistry {
         self.ensure_enabled()?;
         #[cfg(test)]
         self.parse_count.fetch_add(1, Ordering::Relaxed);
-        let shape = parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
+        let shape = if super::impl_core::has_with_prefix(sql) {
+            let parsed = reddb_rql::parser::parse(sql)
+                .map_err(|error| RedDBError::Query(error.to_string()))?;
+            crate::storage::query::executors::inline_ctes(parsed)
+                .map_err(|error| RedDBError::Query(error.to_string()))?
+        } else {
+            parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?
+        };
         let indices = user_params::collect_indices(&shape);
         self.prepare_placeholders(runtime, sql, shape, &indices)
     }

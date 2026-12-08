@@ -1144,6 +1144,18 @@ pub enum TableSource {
     Name(String),
     /// A subquery in FROM position: `FROM (SELECT …) AS alias`.
     Subquery(Box<QueryExpr>),
+    /// A relation defined by VALUES.
+    Values {
+        columns: Vec<String>,
+        rows: Vec<Vec<super::Expr>>,
+    },
+    /// A recursive relation materialized before SELECT reads it.
+    Recursive {
+        name: String,
+        columns: Vec<String>,
+        anchor: Box<QueryExpr>,
+        term: Box<QueryExpr>,
+    },
     /// A table-valued function call in FROM position, e.g.
     /// `FROM components(g)` (issue #795). `name` is the function
     /// identifier; `args` are its positional identifier arguments;
@@ -1957,6 +1969,7 @@ pub enum OnConflictAction {
     /// columns from the proposed row through the `EXCLUDED` qualifier.
     DoUpdate {
         assignments: Vec<(String, super::Expr)>,
+        predicate: Option<super::Expr>,
     },
     /// Return the conflicting row without updating it.
     DoSelect,
@@ -1975,6 +1988,8 @@ pub struct InsertQuery {
     pub value_exprs: Vec<Vec<super::Expr>>,
     /// Rows of values (each inner Vec is one row)
     pub values: Vec<Vec<Value>>,
+    /// SELECT that supplies values to a table INSERT.
+    pub source: Option<Box<QueryExpr>>,
     /// Optional PostgreSQL-compatible conflict action.
     pub on_conflict: Option<OnConflictClause>,
     /// Optional RETURNING clause items.
