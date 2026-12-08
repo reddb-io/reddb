@@ -11,6 +11,9 @@ RedWire também disponíveis pelo roteador de porta compartilhada. O código de
 1.50.1 não oferece um listener Redis/RESP. Os nomes abaixo descrevem o engine
 nativo. O Redis upstream fica como referência de interoperabilidade.
 
+O [catálogo completo](reddb-native-metrics-catalog.md) do candidato lista as famílias, os labels,
+as séries vistas no scrape local e a seleção do piloto.
+
 ## P0
 
 As consultas usam Prometheus completo. Use `job="reddb-native"` para selecionar
