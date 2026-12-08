@@ -1449,6 +1449,55 @@ mod tests {
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
 
+    /// Review of #3281: only an admin reads or releases the login guard.
+    #[test]
+    fn review_login_guard_admin_routes_require_admin() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        for (method, path, body) in [
+            ("GET", "/admin/auth/login-guard", b"".to_vec()),
+            ("GET", "/v1/admin/auth/login-guard", b"".to_vec()),
+            (
+                "POST",
+                "/admin/auth/login-guard/release",
+                br#"{"all":true}"#.to_vec(),
+            ),
+            (
+                "POST",
+                "/v1/admin/auth/login-guard/release",
+                br#"{"all":true}"#.to_vec(),
+            ),
+        ] {
+            let anon = server.route(request_with(method, path, body.clone()));
+            let mut r = request_with_bearer(method, path, body.clone(), &reader);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let as_reader = server.route(r);
+            let mut r = request_with_bearer(method, path, body.clone(), &boss);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let as_admin = server.route(r);
+            assert!(
+                anon.status == 401 || anon.status == 403,
+                "{method} {path} anon {}",
+                anon.status
+            );
+            assert!(
+                as_reader.status == 401 || as_reader.status == 403,
+                "{method} {path} reader {}",
+                as_reader.status
+            );
+            assert_eq!(as_admin.status, 200, "{method} {path} admin");
+        }
+    }
+
     #[test]
     fn failed_logins_ban_the_peer_with_429_and_admin_can_release_it() {
         use crate::auth::login_guard::{LoginGuard, LoginGuardConfig, SourceBanConfig};
@@ -1528,8 +1577,10 @@ mod tests {
             sources[0].get("source").and_then(|v| v.as_str()),
             Some("10.0.0.1")
         );
-        let released =
-            server.handle_admin_login_guard_release(br#"{"source":"10.0.0.1"}"#.to_vec());
+        let released = server.handle_admin_login_guard_release(
+            &BTreeMap::new(),
+            br#"{"source":"10.0.0.1"}"#.to_vec(),
+        );
         assert_eq!(released.status, 200);
         assert_eq!(
             server
@@ -1537,7 +1588,8 @@ mod tests {
                 .status,
             200
         );
-        let bad = server.handle_admin_login_guard_release(br#"{"source":"nope"}"#.to_vec());
+        let bad = server
+            .handle_admin_login_guard_release(&BTreeMap::new(), br#"{"source":"nope"}"#.to_vec());
         assert_eq!(bad.status, 400);
     }
 

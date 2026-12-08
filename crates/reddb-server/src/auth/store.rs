@@ -540,18 +540,6 @@ impl AuthStore {
             .map_err(AuthError::RateLimited)
     }
 
-    /// Admit one SCRAM exchange. Only the failed-login guard applies: the
-    /// server side of SCRAM is a few HMACs, not Argon2, so the volume
-    /// buckets would only refuse connection-pool bursts.
-    pub fn admit_scram_login(
-        &self,
-        tenant_id: Option<&str>,
-        username: &str,
-        source: Option<std::net::IpAddr>,
-    ) -> Result<(), AuthError> {
-        self.admit_guarded(tenant_id, username, source).map(|_| ())
-    }
-
     fn admit_guarded(
         &self,
         tenant_id: Option<&str>,
@@ -565,7 +553,7 @@ impl AuthStore {
         {
             return Err(AuthError::InvalidCredentials);
         }
-        let principal = UserId::from_parts(tenant_id, username).to_string();
+        let principal = super::login_rate_limit::login_principal(tenant_id, username);
         self.login_guard
             .read()
             .check(&principal, source)
@@ -586,10 +574,10 @@ impl AuthStore {
         outcome: &Result<T, AuthError>,
     ) {
         let id = UserId::from_parts(tenant_id, username);
-        let principal = id.to_string();
+        let principal = super::login_rate_limit::login_principal(tenant_id, username);
         let guard = self.login_guard();
         match outcome {
-            Ok(_) => guard.record_success(&principal),
+            Ok(_) => guard.record_success(&principal, source),
             Err(AuthError::InvalidCredentials) => {
                 for ban in guard.record_failure(&principal, source) {
                     self.report_login_ban(&ban, &id);
@@ -612,6 +600,56 @@ impl AuthStore {
         let outcome = login();
         self.record_login_outcome(tenant_id, username, source, &outcome);
         outcome
+    }
+
+    /// Record an operator lifting login bans: one warning and one ledger
+    /// event naming the actor and what was released.
+    pub fn report_login_guard_release(
+        &self,
+        actor: Option<&UserId>,
+        target: &str,
+        released: usize,
+    ) {
+        tracing::warn!(
+            target: "reddb::security",
+            actor = %actor.map_or_else(|| "admin-token".to_string(), UserId::to_string),
+            target,
+            released,
+            "operator released failed-login guard entries"
+        );
+        let Some(configured) = self.configured_control_events() else {
+            return;
+        };
+        let ctx = ControlEventCtx {
+            actor: match actor {
+                Some(id) => crate::runtime::control_events::ActorRef::User(id),
+                None => crate::runtime::control_events::ActorRef::System("admin_token"),
+            },
+            scope: actor.and_then(|id| id.tenant.as_deref()).map(Cow::Borrowed),
+            request_id: None,
+            trace_id: None,
+        };
+        let mut fields: HashMap<String, Sensitivity> = HashMap::new();
+        fields.insert(
+            "released".to_string(),
+            Sensitivity::raw(released.to_string()),
+        );
+        let event = ControlEvent {
+            kind: EventKind::AuthLoginBanRelease,
+            outcome: Outcome::Allowed,
+            action: Cow::Borrowed(EventKind::AuthLoginBanRelease.as_str()),
+            resource: Some(target.to_string()),
+            reason: None,
+            matched_policy_id: None,
+            fields,
+        };
+        if let Err(err) = configured.ledger.emit(&ctx, event) {
+            tracing::warn!(
+                target: "reddb::security",
+                error = %err,
+                "control-event ledger refused a login ban release event"
+            );
+        }
     }
 
     /// One warning and (rate-limited) one ledger event per ban started,
@@ -7022,7 +7060,7 @@ mod tests {
     mod login_guard_integration {
         use super::*;
         use crate::auth::login_guard::{
-            AccountGuardConfig, LoginGuard, LoginGuardConfig, SourceBanConfig,
+            AccountDelayMode, AccountGuardConfig, LoginGuard, LoginGuardConfig, SourceBanConfig,
         };
         use crate::auth::login_rate_limit::tests::ManualClock;
         use crate::auth::login_rate_limit::{
@@ -7059,6 +7097,7 @@ mod tests {
                         ..SourceBanConfig::default()
                     },
                     account: AccountGuardConfig {
+                        delay_mode: AccountDelayMode::On,
                         delay_threshold,
                         ..AccountGuardConfig::default()
                     },
@@ -7191,31 +7230,33 @@ mod tests {
             login(&store, "alice", "right", src(1)).expect("nothing counted");
         }
 
+        /// Review of #3281: `(None, "acme/alice")` rendered like
+        /// `(Some("acme"), "alice")`, so one account's success cleared the
+        /// other's delay.
         #[test]
-        fn scram_admission_skips_the_volume_buckets_but_not_the_guard() {
+        fn tenant_and_platform_namesakes_never_share_guard_state() {
             let clock = ManualClock::new();
-            let (store, _) = store_with_guard(clock, 0, 1);
-            store.set_login_rate_limiter(LoginRateLimiter::new(LoginRateLimitConfig {
-                principal: BucketLimit {
-                    burst: 1,
-                    refill_per_sec: 0.001,
-                },
-                ..LoginRateLimitConfig::default()
-            }));
-            // A pool of SCRAM connections is not throttled by volume...
-            for _ in 0..20 {
-                store.admit_scram_login(None, "alice", None).unwrap();
-                store.record_login_outcome::<()>(None, "alice", None, &Ok(()));
-            }
-            // ...but a failed proof starts the account delay.
-            store.record_login_outcome::<()>(
-                None,
-                "alice",
-                None,
-                &Err(AuthError::InvalidCredentials),
-            );
+            let (store, _) = store_with_guard(clock, 0, 2);
+            store
+                .create_user("acme/alice", "right", Role::Read)
+                .unwrap();
+            store
+                .create_user_in_tenant(Some("acme"), "alice", "right", Role::Read)
+                .unwrap();
+            let tenant_login = |password: &str| {
+                store.guarded_password_login(Some("acme"), "alice", None, || {
+                    store.authenticate_active(Some("acme"), "alice", password)
+                })
+            };
+            assert!(tenant_login("wrong").is_err());
+            assert!(tenant_login("wrong").is_err());
             assert!(matches!(
-                store.admit_scram_login(None, "alice", None),
+                tenant_login("right"),
+                Err(AuthError::RateLimited(_))
+            ));
+            login(&store, "acme/alice", "right", None).expect("platform namesake");
+            assert!(matches!(
+                tenant_login("right"),
                 Err(AuthError::RateLimited(_))
             ));
         }

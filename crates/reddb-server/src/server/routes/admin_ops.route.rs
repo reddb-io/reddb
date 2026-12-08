@@ -615,7 +615,7 @@ fn admin_login_guard(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Ht
 }
 
 fn admin_login_guard_release(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_login_guard_release(req.body.to_vec()))
+    Some(server.handle_admin_login_guard_release(req.headers, req.body.to_vec()))
 }
 
 fn admin_readonly(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

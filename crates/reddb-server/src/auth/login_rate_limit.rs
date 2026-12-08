@@ -325,11 +325,36 @@ impl<K: Eq + Hash + Clone> BucketMap<K> {
 /// Fixed-size digest of the presented `(tenant, username)`.
 pub(crate) type PrincipalKey = [u8; 16];
 
+/// The principal string the login limiters key on. Unambiguous, unlike
+/// `UserId`'s `tenant/user` rendering: `(None, "acme/alice")` and
+/// `(Some("acme"), "alice")` must never share a bucket, because a success
+/// on one account would otherwise clear the other's failures.
+pub fn login_principal(tenant: Option<&str>, username: &str) -> String {
+    match tenant {
+        Some(tenant) => format!("t{}:{tenant}{username}", tenant.len()),
+        None => format!("p:{username}"),
+    }
+}
+
+/// Keyed with a per-process random key, so a digest shown in a log or the
+/// admin listing cannot be reversed with a dictionary of likely names (or
+/// of passwords typed into the username field).
 pub(crate) fn principal_key(principal: &str) -> PrincipalKey {
-    let digest = blake3::hash(principal.as_bytes());
-    let mut key = [0u8; 16];
-    key.copy_from_slice(&digest.as_bytes()[..16]);
-    key
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        if crate::crypto::os_random::fill_bytes(&mut key).is_err() {
+            // No OS randomness: still unpredictable enough to defeat a
+            // precomputed dictionary, and never a reason to refuse logins.
+            let seed = format!("{:?}{}", Instant::now(), std::process::id());
+            key = *blake3::hash(seed.as_bytes()).as_bytes();
+        }
+        key
+    });
+    let digest = blake3::keyed_hash(key, principal.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_bytes()[..16]);
+    out
 }
 
 /// One source bucket per IPv4 address and per IPv6 /64 (what a single

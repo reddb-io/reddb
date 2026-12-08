@@ -1862,8 +1862,7 @@ where
             crate::auth::UserId::from_parts(params.get("tenant"), params.get("user").unwrap_or(""));
         let source = crate::wire::admission::connection_peer();
         // Refused before the SASL exchange starts: no salt, no proof check.
-        match auth_store.admit_scram_login(principal.tenant.as_deref(), &principal.username, source)
-        {
+        match auth_store.admit_login(principal.tenant.as_deref(), &principal.username, source) {
             Ok(()) => {}
             Err(err @ crate::auth::AuthError::RateLimited(_)) => {
                 send_error(stream, "53400", &err.to_string()).await?;
@@ -3696,7 +3695,8 @@ mod tests {
     }
 
     /// PG SCRAM had no throttle: a failed proof now counts, and a delayed
-    /// account or banned source is refused before the SASL exchange.
+    /// `(account, source)` or banned source is refused before the SASL
+    /// exchange, while the owner from another address is not.
     #[tokio::test]
     async fn pgwire_scram_failures_are_guarded_before_the_sasl_exchange() {
         use crate::auth::login_guard::{
@@ -3729,10 +3729,16 @@ mod tests {
             pg_scram_bad_proof(auth.clone(), attacker, "alice").await,
             (true, "28P01".to_string())
         );
-        // Alice is in her delay: refused before any challenge, from anywhere.
+        // The attacker's (alice, address) is delayed: refused before any
+        // challenge...
+        assert_eq!(
+            pg_scram_bad_proof(auth.clone(), attacker, "alice").await,
+            (false, "53400".to_string())
+        );
+        // ...while alice from another address still gets her challenge.
         assert_eq!(
             pg_scram_bad_proof(auth.clone(), other, "alice").await,
-            (false, "53400".to_string())
+            (true, "28P01".to_string())
         );
         // A second failure from the attacker (unknown account) bans it.
         assert_eq!(
@@ -3743,7 +3749,8 @@ mod tests {
             pg_scram_bad_proof(auth.clone(), attacker, "carol").await,
             (false, "53400".to_string())
         );
-        // Another address still gets its challenge.
+        // Another address still gets its challenge (and, at its second
+        // failure, its own ban).
         assert_eq!(
             pg_scram_bad_proof(auth.clone(), other, "carol").await,
             (true, "28P01".to_string())
@@ -3754,7 +3761,9 @@ mod tests {
     /// refusal comes before the Argon2 verification.
     #[tokio::test]
     async fn pgwire_cleartext_delay_refuses_before_the_hash() {
-        use crate::auth::login_guard::{AccountGuardConfig, LoginGuard, LoginGuardConfig};
+        use crate::auth::login_guard::{
+            AccountDelayMode, AccountGuardConfig, LoginGuard, LoginGuardConfig,
+        };
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -3763,6 +3772,7 @@ mod tests {
         auth.create_user("alice", "secret", Role::Write).unwrap();
         auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
             account: AccountGuardConfig {
+                delay_mode: AccountDelayMode::On,
                 delay_threshold: 1,
                 min_delay: std::time::Duration::from_secs(60),
                 max_delay: std::time::Duration::from_secs(60),

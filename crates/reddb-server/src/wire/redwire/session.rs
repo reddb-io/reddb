@@ -1811,7 +1811,7 @@ where
     // The failed-login guard runs before the verifier lookup, so a banned
     // source or a delayed account gets no salt and no proof check.
     let source = crate::wire::admission::connection_peer();
-    if let Err(err) = store.admit_scram_login(None, &username, source) {
+    if let Err(err) = store.admit_login(None, &username, source) {
         let reason = match err {
             crate::auth::AuthError::RateLimited(_) => err.to_string(),
             _ => "authentication refused".to_string(),
@@ -3649,12 +3649,15 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(login(attacker, "bob", "secret").await, Ok(true));
         }
-        // Two failed proofs on alice start her delay; the next attempt is
-        // refused before the challenge, even with the right password.
+        // Two failed proofs on alice from the attacker's address start the
+        // delay of (alice, that address): its next attempt is refused before
+        // the challenge, even with the right password...
         assert_eq!(login(attacker, "alice", "guess-1").await, Ok(false));
         assert_eq!(login(attacker, "alice", "guess-2").await, Ok(false));
-        let refused = login(other, "alice", "secret").await.unwrap_err();
+        let refused = login(attacker, "alice", "secret").await.unwrap_err();
         assert!(refused.contains("too many login attempts"), "{refused}");
+        // ...while alice from her own address gets in.
+        assert_eq!(login(other, "alice", "secret").await, Ok(true));
         // A third failure from the attacker's address (an unknown account,
         // indistinguishable from a known one) bans the source for everyone.
         assert_eq!(login(attacker, "nobody", "guess-3").await, Ok(false));

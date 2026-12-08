@@ -310,6 +310,11 @@ impl RedDBServer {
                 let mut object = Map::new();
                 object.insert("key".into(), JsonValue::String(view.key));
                 object.insert(
+                    "source".into(),
+                    view.source
+                        .map_or(JsonValue::Null, |ip| JsonValue::String(ip.to_string())),
+                );
+                object.insert(
                     "consecutive_failures".into(),
                     JsonValue::Number(f64::from(view.consecutive_failures)),
                 );
@@ -334,8 +339,13 @@ impl RedDBServer {
     ///
     /// Lift bans and forget failures. Body, one of:
     /// `{"source": "203.0.113.7"}`, `{"username": "alice", "tenant_id": "acme"}`
-    /// (`tenant_id` optional), or `{"all": true}`.
-    pub(crate) fn handle_admin_login_guard_release(&self, body: Vec<u8>) -> HttpResponse {
+    /// (`tenant_id` optional), or `{"all": true}`. Audited with the actor:
+    /// the admin bearer's principal, or the operator admin token.
+    pub(crate) fn handle_admin_login_guard_release(
+        &self,
+        headers: &BTreeMap<String, String>,
+        body: Vec<u8>,
+    ) -> HttpResponse {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
@@ -344,25 +354,31 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
         let guard = auth_store.login_guard();
-        let released = if payload.get("all").and_then(JsonValue::as_bool) == Some(true) {
-            guard.release_all()
+        let (target, released) = if payload.get("all").and_then(JsonValue::as_bool) == Some(true) {
+            ("all".to_string(), guard.release_all())
         } else if let Some(source) = json_string_field(&payload, "source") {
             match source.parse::<std::net::IpAddr>() {
-                Ok(ip) => usize::from(guard.release_source(ip)),
+                Ok(ip) => (
+                    format!("source:{ip}"),
+                    usize::from(guard.release_source(ip)),
+                ),
                 Err(_) => return json_error(400, "'source' is not an IP address"),
             }
         } else if let Some(username) = json_string_field(&payload, "username") {
             let tenant_id = json_string_field(&payload, "tenant_id");
-            let principal = UserId::from_parts(tenant_id.as_deref(), &username).to_string();
-            usize::from(guard.release_account(&principal))
+            let principal =
+                crate::auth::login_rate_limit::login_principal(tenant_id.as_deref(), &username);
+            let id = UserId::from_parts(tenant_id.as_deref(), &username);
+            (format!("principal:{id}"), guard.release_account(&principal))
         } else {
             return json_error(400, "expected 'source', 'username' or 'all': true");
         };
-        tracing::warn!(
-            target: "reddb::security",
-            released,
-            "operator released failed-login guard entries"
-        );
+        let actor = headers
+            .get("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .and_then(|token| auth_store.validate_token_full(token))
+            .map(|(id, _)| id);
+        auth_store.report_login_guard_release(actor.as_ref(), &target, released);
         let mut object = Map::new();
         object.insert("ok".into(), JsonValue::Bool(true));
         object.insert("released".into(), JsonValue::Number(released as f64));
