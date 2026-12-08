@@ -44,7 +44,9 @@ fn projection_operator_symbol(name: &str) -> Option<&'static str> {
 /// Render one argument of an unaliased function/operator projection back to
 /// its source-text label.
 fn projection_arg_label(projection: &Projection) -> String {
-    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection) {
+    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection)
+        .or_else(|| reddb_rql::sql_lowering::postgres_text_argument(projection))
+    {
         return reddb_rql::sql_lowering::render_expr_label(input);
     }
     match projection {

@@ -150,7 +150,8 @@ CASES = [
     ("split_part_positions", r"""
         CREATE TABLE matrix_text_parts (id INTEGER PRIMARY KEY, label TEXT);
         INSERT INTO matrix_text_parts VALUES (1, 'á🙂💛'), (2, 'x🙂💚'), (3, NULL);
-        SELECT id, split_part(label, '🙂', -1), translate(label, '🙂', '')
+        SELECT id, split_part(label, '🙂', -1), translate(label, '🙂', ''), ascii(''),
+               translate(label, '🙂', '123'), chr(id + 64)
         FROM matrix_text_parts ORDER BY id;
         SELECT id FROM matrix_text_parts WHERE split_part(label, '🙂', 2) = '💚';
         SELECT split_part('aaa', 'aa', -1), split_part('abc', '', -1),
