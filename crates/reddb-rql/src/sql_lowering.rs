@@ -663,6 +663,7 @@ pub fn effective_join_projections(query: &JoinQuery) -> Vec<Projection> {
 
 pub fn expr_to_filter(expr: &Expr) -> Filter {
     match expr {
+        Expr::Column { .. } => boolean_column_predicate(expr.clone()),
         Expr::BinaryOp { op, lhs, rhs, .. } => match op {
             BinOp::And => Filter::And(Box::new(expr_to_filter(lhs)), Box::new(expr_to_filter(rhs))),
             BinOp::Or => Filter::Or(Box::new(expr_to_filter(lhs)), Box::new(expr_to_filter(rhs))),
@@ -829,6 +830,18 @@ pub fn boolean_expr_projection(expr: Expr) -> Projection {
         }),
         None,
     )
+}
+
+pub(crate) fn boolean_column_predicate(column: Expr) -> Filter {
+    Filter::CompareExpr {
+        lhs: Expr::UnaryOp {
+            op: UnaryOp::Not,
+            operand: Box::new(column),
+            span: Span::synthetic(),
+        },
+        op: CompareOp::Eq,
+        rhs: Expr::lit(Value::Boolean(false)),
+    }
 }
 
 /// A strict column predicate encoded as a boolean comparison so it survives
