@@ -103,6 +103,7 @@ const fn entry(
 const ARGS_INT: &[DataType] = &[DataType::Integer];
 const ARGS_FLOAT: &[DataType] = &[DataType::Float];
 const ARGS_BIGINT: &[DataType] = &[DataType::BigInt];
+const ARGS_ARRAY: &[DataType] = &[DataType::Array];
 const ARGS_TEXT: &[DataType] = &[DataType::Text];
 const ARGS_TWO_TEXT: &[DataType] = &[DataType::Text, DataType::Text];
 const ARGS_THREE_TEXT: &[DataType] = &[DataType::Text, DataType::Text, DataType::Text];
@@ -374,6 +375,13 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     entry(
         "OCTET_LENGTH",
         ARGS_TEXT,
+        DataType::Integer,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "CARDINALITY",
+        ARGS_ARRAY,
         DataType::Integer,
         FunctionKind::Scalar,
         false,
@@ -812,6 +820,20 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
         "TIME_BUCKET",
         ARGS_TIME_BUCKET,
         DataType::TimestampMs,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "DATE_TRUNC",
+        &[DataType::Text, DataType::Unknown],
+        DataType::TimestampMs,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "EXTRACT",
+        &[DataType::Text, DataType::Unknown],
+        DataType::DecimalText,
         FunctionKind::Scalar,
         false,
     ),

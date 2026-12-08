@@ -1745,6 +1745,7 @@ mod impl_core_outer_scope;
 mod impl_core_result_cache_scopes;
 mod concurrent_index;
 mod impl_ddl;
+mod impl_sql_set_operations;
 mod row_reservation;
 pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;

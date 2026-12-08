@@ -5,6 +5,32 @@ from vocabulary_cases import CONDITIONAL_FORMS, FETCH_FIRST_FORM, STRING_SEARCH_
 # Each case has its own table names and runs in its own psql session.
 # The optional third tuple field is the expected SQLSTATE for an error case.
 CASES = [
+    ("select_distinct_on_rows_and_pagination", """
+        WITH items (account, score) AS (VALUES (1,10),(1,11),(2,7),(2,8),(NULL,4),(NULL,3))
+        SELECT DISTINCT ON (account) score AS chosen FROM items
+        ORDER BY account NULLS LAST, score DESC OFFSET 1 LIMIT 2;
+    """),
+    ("select_grouping_sets_totals", r"""
+        \pset tuples_only off
+        WITH items (account, score) AS (VALUES (1,10),(1,11),(2,7))
+        SELECT account, count(*), sum(score) AS total FROM items
+        GROUP BY GROUPING SETS ((account),()) ORDER BY account NULLS LAST;
+    """),
+    ("select_cross_join_lateral_rows", r"""
+        CREATE TABLE matrix_lateral_left (id INTEGER PRIMARY KEY);
+        CREATE TABLE matrix_lateral_right (id INTEGER PRIMARY KEY, parent_id INTEGER, score INTEGER);
+        INSERT INTO matrix_lateral_left VALUES (1), (2), (3);
+        INSERT INTO matrix_lateral_right VALUES (1,1,5), (2,1,8), (3,2,6);
+        SELECT l.id, x.chosen
+        FROM matrix_lateral_left AS l CROSS JOIN LATERAL (
+            SELECT r.score + l.id AS chosen FROM matrix_lateral_right AS r
+            WHERE r.parent_id = l.id ORDER BY r.score DESC LIMIT 1
+        ) AS x ORDER BY l.id;
+        SELECT l.id, x.delta
+        FROM matrix_lateral_left AS l CROSS JOIN LATERAL (
+            SELECT l.id - $1::integer AS delta WHERE l.id > $1::integer
+        ) AS x ORDER BY l.id \bind 1 \g
+    """),
     ("connect", "SELECT 42 AS answer;"),
     ("pagination_unbounded", """
         CREATE TABLE matrix_page (id INTEGER PRIMARY KEY, bucket INTEGER);
@@ -287,7 +313,72 @@ CASES.append(("some_array_parameter", r"""
     SELECT id, label = SOME($1::text[]) FROM matrix_some ORDER BY id \bind '{}' \g
 """))
 
+CASES.extend([
+    ("c_text_collation", """
+        SELECT 'a' COLLATE "C" < 'B' COLLATE "C" AS ascii,
+               'á' COLLATE pg_catalog."C" > 'z' AS utf8,
+               NULL::text COLLATE "C" < 'z' AS nullable;
+    """),
+    ("extract_fixed_interval_epoch", """
+        SELECT extract(epoch FROM make_interval(secs => 2.5))::text,
+               extract(epoch FROM make_interval(secs => -2.5))::text,
+               extract(epoch FROM make_interval(secs => NULL))::text;
+    """),
+    ("date_trunc_local_timestamps", """
+        SELECT date_trunc('day', TIMESTAMP '2025-02-10 12:30:22')::text,
+               CAST(date_trunc('week', TIMESTAMP '1969-12-31 12:30:22') AS text),
+               date_trunc('quarter', TIMESTAMP '2025-05-01')::text,
+               date_trunc('second', TIMESTAMP '1969-12-31 23:59:59.500')::text;
+    """),
+])
+
+CASES.append(("sql_array_scalar_and_row_forms", r"""
+    SELECT cardinality(ARRAY[1 + 2, NULL, 5]), cardinality(ARRAY[]::integer[]),
+        cardinality(NULL::integer[]);
+    SELECT 2 = ANY(ARRAY[1,2]), 3 = ANY(ARRAY[1,NULL]::integer[]),
+        NULL::integer = ANY(ARRAY[]::integer[]);
+    SELECT n FROM unnest(ARRAY[3,1,NULL]) AS vals(n) ORDER BY n NULLS LAST;
+    SELECT n FROM unnest(ARRAY[6]) AS n;
+    SELECT n FROM unnest(ARRAY[]::integer[]) AS vals(n);
+    SELECT n FROM unnest(NULL::integer[]) AS vals(n);
+    SELECT n + 7 FROM unnest(ARRAY[$1::integer, 2]) AS vals(n) ORDER BY n \bind 4 \g
+"""))
+
+CASES.append(("sql_array_rejects_mixed_element_types", """
+    SELECT cardinality(ARRAY[1, TRUE]);
+""", "42804"))
+
+CASES.append(("repeated_scalar_projection_labels", r"""
+    \pset tuples_only off
+    SELECT 1 AS repeated, 'two' AS repeated, NULL::integer AS repeated;
+    \pset tuples_only on
+    SELECT 1 = 1, 2 = 1;
+    SELECT $1::integer AS repeated, 'two' AS repeated \bind 1 \g
+"""))
+
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
+
+CASES.append(("table_set_operations", r"""
+    CREATE TABLE matrix_set_left (item INTEGER);
+    CREATE TABLE matrix_set_right (item INTEGER);
+    INSERT INTO matrix_set_left VALUES (2), (1), (2), (NULL);
+    INSERT INTO matrix_set_right VALUES (2), (3), (NULL);
+    SELECT item AS value FROM matrix_set_left
+    UNION SELECT item AS other_name FROM matrix_set_right ORDER BY value;
+    SELECT item FROM matrix_set_left
+    UNION ALL SELECT item FROM matrix_set_right ORDER BY 1;
+    SELECT item FROM matrix_set_left
+    INTERSECT ALL SELECT item FROM matrix_set_right ORDER BY 1;
+    SELECT item FROM matrix_set_left
+    EXCEPT ALL SELECT item FROM matrix_set_right ORDER BY 1;
+    SELECT 1 UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1;
+    SELECT 1 UNION SELECT 2 EXCEPT SELECT 1 ORDER BY 1;
+    SELECT 1 UNION ALL (SELECT 2 ORDER BY 1 LIMIT 1) ORDER BY 1 DESC LIMIT 1;
+    SELECT 1 AS z, 2 AS a UNION ALL SELECT 3 AS x, 4 AS y ORDER BY 2 DESC;
+    SELECT item FROM matrix_set_left WHERE item=$1::integer
+    UNION ALL SELECT item FROM matrix_set_right WHERE item=$2::integer
+    ORDER BY 1 \bind 1 3 \g
+"""))
 CASES.extend([
     ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
     ("greatest_incompatible_types", "SELECT GREATEST(1, true);", "42804"),

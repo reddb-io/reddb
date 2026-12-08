@@ -144,6 +144,15 @@ fn bare_zero_arg_function_name(name: &str) -> Option<&'static str> {
     }
 }
 
+fn sql_local_timestamp_result(expression: &Expr) -> bool {
+    let Expr::FunctionCall { name, args, .. } = expression else {
+        return false;
+    };
+    name == "__SQL_LOCAL_TIMESTAMP"
+        || (name.eq_ignore_ascii_case("date_trunc")
+            && matches!(args.as_slice(), [_, value] if sql_local_timestamp_result(value)))
+}
+
 impl<'a> Parser<'a> {
     /// Parse a complete expression at the lowest precedence level.
     /// Entry point for every caller that wants an `Expr` tree.
@@ -206,8 +215,10 @@ impl<'a> Parser<'a> {
             // the same generic operator precedence as concatenation.
             let regex_precedence = BinOp::Concat.precedence();
             let is_cast = self.check(&Token::DoubleColon);
+            let is_collation =
+                matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("COLLATE"));
             let is_regex = min_prec <= regex_precedence && self.check(&Token::Tilde);
-            if is_cast || is_regex {
+            if is_cast || is_collation || is_regex {
                 infix_chain += 1;
                 if infix_chain > max_infix_chain {
                     return Err(ParseError::token_limit(
@@ -219,10 +230,18 @@ impl<'a> Parser<'a> {
                 let start = self.span_start_of(&left);
                 self.advance()?;
                 left = if is_cast {
-                    let target = self.parse_cast_target()?;
-                    Expr::Cast {
-                        inner: Box::new(left),
-                        target,
+                    self.parse_cast_expression(left, start)?
+                } else if is_collation {
+                    let name = self.parse_collation_name()?;
+                    if name != "C" {
+                        return Err(ParseError::new(
+                            format!("unsupported collation {name:?}"),
+                            self.position(),
+                        ));
+                    }
+                    Expr::FunctionCall {
+                        name: "__COLLATE_C".into(),
+                        args: vec![left],
                         span: Span::new(start, self.position()),
                     }
                 } else {
@@ -422,6 +441,28 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ARRAY"))
+            && matches!(self.peek_next()?, Token::LBracket)
+        {
+            self.advance()?;
+            self.expect(Token::LBracket)?;
+            let mut arguments = vec![Expr::lit(Value::Null)];
+            if !self.check(&Token::RBracket) {
+                loop {
+                    arguments.push(self.parse_expr_prec(0)?);
+                    if !self.consume(&Token::Comma)? {
+                        break;
+                    }
+                }
+            }
+            self.expect(Token::RBracket)?;
+            return Ok(Expr::FunctionCall {
+                name: reddb_types::sql_array::ARRAY_CONSTRUCTOR.into(),
+                args: arguments,
+                span: Span::new(start, self.position()),
+            });
+        }
+
         // JSON object `{…}` and array `[…]` literals — delegate to the DML literal parser
         // which already handles the full JSON value grammar including nested objects.
         // `JsonLiteral` is the strict-JSON variant emitted by the lexer's sub-mode
@@ -559,6 +600,18 @@ impl<'a> Parser<'a> {
             }
 
             let saved_name = self.expect_ident()?;
+
+            if !quoted && name_upper == "TIMESTAMP" {
+                if let Token::String(text) = self.peek() {
+                    let literal = Expr::lit(Value::text(text.clone()));
+                    self.advance()?;
+                    return Ok(Expr::FunctionCall {
+                        name: "__SQL_LOCAL_TIMESTAMP".into(),
+                        args: vec![literal],
+                        span: Span::new(start, self.position()),
+                    });
+                }
+            }
 
             // Function call / CAST: IDENT (
             if matches!(self.peek(), Token::LParen) {
@@ -702,6 +755,25 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, ParseError> {
         self.expect(Token::LParen)?;
 
+        if function_name.eq_ignore_ascii_case("EXTRACT")
+            && matches!(self.peek(), Token::Ident(_) | Token::String(_))
+            && matches!(self.peek_next()?, Token::From)
+        {
+            let field = match self.peek() {
+                Token::Ident(field) | Token::String(field) => field.clone(),
+                _ => unreachable!("EXTRACT field checked"),
+            };
+            self.advance()?;
+            self.expect(Token::From)?;
+            let source = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: "EXTRACT".into(),
+                args: vec![Expr::lit(Value::text(field)), source],
+                span: Span::new(start, self.position()),
+            });
+        }
+
         // Keep the field name: the first positional argument of PostgreSQL
         // make_interval is years, whereas secs measures elapsed time.
         if function_name.eq_ignore_ascii_case("make_interval")
@@ -722,14 +794,12 @@ impl<'a> Parser<'a> {
         if function_name.eq_ignore_ascii_case("CAST") {
             let inner = self.parse_expr_prec(0)?;
             self.expect(Token::As)?;
-            let target = self.parse_cast_target()?;
+            let mut expression = self.parse_cast_expression(inner, start)?;
             self.expect(Token::RParen)?;
-            let end = self.position();
-            return Ok(Expr::Cast {
-                inner: Box::new(inner),
-                target,
-                span: Span::new(start, end),
-            });
+            if let Expr::Cast { span, .. } | Expr::FunctionCall { span, .. } = &mut expression {
+                *span = Span::new(start, self.position());
+            }
+            return Ok(expression);
         }
 
         // `GEO_WITHIN(<geo-column>, POLYGON(...))` — the composable form
@@ -884,15 +954,85 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_cast_target(&mut self) -> Result<DataType, ParseError> {
+    fn cast_expr(&self, start: crate::lexer::Position, inner: Expr, target: DataType) -> Expr {
+        let span = Span::new(start, self.position());
+        if target == DataType::Text && sql_local_timestamp_result(&inner) {
+            return Expr::FunctionCall {
+                name: "__SQL_LOCAL_TIMESTAMP_TEXT".into(),
+                args: vec![inner],
+                span,
+            };
+        }
+        Expr::Cast {
+            inner: Box::new(inner),
+            target,
+            span,
+        }
+    }
+
+    fn parse_cast_expression(
+        &mut self,
+        mut inner: Expr,
+        start: crate::lexer::Position,
+    ) -> Result<Expr, ParseError> {
+        use reddb_types::sql_array::{ARRAY_CAST, ARRAY_CONSTRUCTOR};
+
         let type_name = self.expect_ident_or_keyword()?;
-        DataType::from_sql_name(&type_name).ok_or_else(|| {
+        let target = DataType::from_sql_name(&type_name).ok_or_else(|| {
             // Quote caller-controlled type names in wire and log diagnostics.
             ParseError::new(
                 format!("unknown type name {type_name:?} in CAST"),
                 self.position(),
             )
-        })
+        })?;
+        if self.consume(&Token::LBracket)? {
+            self.expect(Token::RBracket)?;
+            let span = Span::new(start, self.position());
+            let element_type = Expr::lit(Value::Integer(i64::from(target.to_byte())));
+            // A target type resolves the otherwise ambiguous empty constructor.
+            if let Expr::FunctionCall {
+                name,
+                args,
+                span: constructor_span,
+            } = &mut inner
+            {
+                if name == ARRAY_CONSTRUCTOR
+                    && matches!(
+                        args.as_slice(),
+                        [Expr::Literal {
+                            value: Value::Null,
+                            ..
+                        }]
+                    )
+                {
+                    args[0] = element_type;
+                    *constructor_span = span;
+                    return Ok(inner);
+                }
+            }
+            return Ok(Expr::FunctionCall {
+                name: ARRAY_CAST.into(),
+                args: vec![element_type, inner],
+                span,
+            });
+        }
+        Ok(self.cast_expr(start, inner, target))
+    }
+
+    fn parse_collation_name(&mut self) -> Result<String, ParseError> {
+        let quoted = matches!(self.peek(), Token::QuotedIdent(_));
+        let mut name = self.expect_ident()?;
+        if !quoted {
+            name.make_ascii_lowercase();
+        }
+        if name == "pg_catalog" && self.consume(&Token::Dot)? {
+            let quoted = matches!(self.peek(), Token::QuotedIdent(_));
+            name = self.expect_ident()?;
+            if !quoted {
+                name.make_ascii_lowercase();
+            }
+        }
+        Ok(name)
     }
 
     /// Parse the geo-column argument of `GEO_WITHIN`: one or more

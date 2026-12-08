@@ -58,9 +58,10 @@ pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Pro
     if matches!(
         name.to_ascii_uppercase().as_str(),
         "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART"
-    ) {
+    ) || reddb_types::sql_array::is_array_function(name)
+    {
         // These functions need empty and numeric-looking text to stay text,
-        // and their numeric arguments can contain ordinary SQL expressions.
+        // and their arguments can contain ordinary SQL expressions.
         return Some(
             args.iter()
                 .map(|arg| {

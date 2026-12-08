@@ -14,6 +14,10 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
         Some(reddb_rql::ast::TableSource::Subquery(subquery)) => {
             collect_query_expr_result_cache_scopes(scopes, subquery);
         }
+        Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) => {
+            collect_query_expr_result_cache_scopes(scopes, left);
+            collect_query_expr_result_cache_scopes(scopes, right);
+        }
         // Graph-collection TVFs (e.g. `louvain(g)`) read the graph store
         // read-only. The result is now cached (issue #802) and scoped to the
         // graph collection named in the first argument, so any mutation on
@@ -39,7 +43,9 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
             collect_query_expr_result_cache_scopes(scopes, anchor);
             collect_query_expr_result_cache_scopes(scopes, term);
         }
-        Some(reddb_rql::ast::TableSource::Values { .. }) => {}
+        Some(
+            reddb_rql::ast::TableSource::Values { .. } | reddb_rql::ast::TableSource::Unnest { .. },
+        ) => {}
         None => cache_scope_insert(scopes, &query.table),
     }
 }

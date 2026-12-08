@@ -85,6 +85,8 @@ fn arb_table_query_no_filter() -> impl Strategy<Value = QueryExpr> {
                 as_of: None,
                 sessionize: None,
                 distinct: false,
+                distinct_on: Vec::new(),
+                grouping_sets: Vec::new(),
             })
         })
 }
@@ -127,6 +129,8 @@ fn arb_table_query_with_filter() -> impl Strategy<Value = QueryExpr> {
                 as_of: None,
                 sessionize: None,
                 distinct: false,
+                distinct_on: Vec::new(),
+                grouping_sets: Vec::new(),
             })
         })
 }

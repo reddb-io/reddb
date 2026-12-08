@@ -157,6 +157,7 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
                     name.to_ascii_uppercase().as_str(),
                     "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART"
                 ) || ConditionalFunction::from_name(name).is_some()
+                    || reddb_types::sql_array::is_array_function(name)
                 {
                     return true;
                 }
@@ -248,6 +249,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
         }
     }
     fn evaluate_function(&self, name: &str, args: &[Value]) -> crate::RedDBResult<Option<Value>> {
+        if reddb_types::sql_array::is_array_function(name) {
+            return reddb_types::sql_array::evaluate_array_function(name, args)
+                .map(Some)
+                .map_err(|message| crate::RedDBError::Query(message.into()));
+        }
         if name == "CRON_OCCURRENCES" {
             return Err(crate::RedDBError::Query(
                 "cron_occurrences requires a top-level SELECT projection".into(),

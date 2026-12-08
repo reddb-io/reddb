@@ -1102,6 +1102,10 @@ pub struct TableQuery {
     /// argument (`COUNT(DISTINCT x)`) is unrelated and lives on the
     /// aggregate call, not here.
     pub distinct: bool,
+    /// Expressions that identify the first output row to retain per group.
+    pub distinct_on: Vec<super::Expr>,
+    /// Explicit GROUPING SETS; an empty inner list represents the grand total.
+    pub grouping_sets: Vec<Vec<super::Expr>>,
 }
 
 /// `SESSIONIZE BY <actor_col> GAP <duration> [ORDER BY <ts_col>]`.
@@ -1146,10 +1150,21 @@ pub enum TableSource {
     Name(String),
     /// A subquery in FROM position: `FROM (SELECT …) AS alias`.
     Subquery(Box<QueryExpr>),
+    /// A relation combining the output columns of two SELECTs by position.
+    SetOperation {
+        left: Box<QueryExpr>,
+        right: Box<QueryExpr>,
+        operator: SqlSetOperator,
+    },
     /// A relation defined by VALUES.
     Values {
         columns: Vec<String>,
         rows: Vec<Vec<super::Expr>>,
+    },
+    /// A single array expression expanded into rows by UNNEST.
+    Unnest {
+        column: String,
+        array: Box<super::Expr>,
     },
     /// A recursive relation materialized before SELECT reads it.
     Recursive {
@@ -1186,6 +1201,13 @@ pub enum TableSource {
         edges: Box<QueryExpr>,
         named_args: Vec<(String, f64)>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlSetOperator {
+    Union { all: bool },
+    Intersect { all: bool },
+    Except { all: bool },
 }
 
 /// Options for WITH EXPAND clause on SELECT queries.
@@ -1225,6 +1247,8 @@ impl TableQuery {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         }
     }
 
@@ -1259,6 +1283,8 @@ impl TableQuery {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         }
     }
 }
@@ -1470,6 +1496,8 @@ pub struct JoinQuery {
     pub right: Box<QueryExpr>,
     /// Join type
     pub join_type: JoinType,
+    /// The right subquery may reference the current left row.
+    pub lateral: bool,
     /// Join condition
     pub on: JoinCondition,
     /// Post-join filter condition
@@ -1499,6 +1527,7 @@ impl JoinQuery {
             left: Box::new(left),
             right: Box::new(right),
             join_type: JoinType::Inner,
+            lateral: false,
             on,
             filter: None,
             group_by: Vec::new(),

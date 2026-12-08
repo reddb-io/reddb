@@ -104,9 +104,13 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         Some(other @ (TableSource::Values { .. } | TableSource::Recursive { .. })) => {
             Some(other.clone())
         }
+        // The parameters of a FROM expression follow the SELECT arguments
+        // in SQL, while this legacy shape walker visits the source first.
+        Some(TableSource::Unnest { .. }) => return None,
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             parameterize_query_expr_inner(inner, next_index)?,
         ))),
+        Some(TableSource::SetOperation { .. }) => return None,
         // Table-valued functions have no parameterizable subexpressions
         // (identifier args only); preserve them verbatim (issue #795). The
         // inline-graph form (issue #799) is likewise preserved verbatim — its
@@ -182,6 +186,20 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         as_of: query.as_of.clone(),
         sessionize: query.sessionize.clone(),
         distinct: query.distinct,
+        distinct_on: query
+            .distinct_on
+            .iter()
+            .map(|expr| parameterize_expr(expr, next_index))
+            .collect(),
+        grouping_sets: query
+            .grouping_sets
+            .iter()
+            .map(|set| {
+                set.iter()
+                    .map(|expr| parameterize_expr(expr, next_index))
+                    .collect()
+            })
+            .collect(),
     })
 }
 
@@ -240,7 +258,17 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| match arg {
+                .enumerate()
+                .map(|(index, arg)| match arg {
+                    _ if index == 0
+                        && matches!(
+                            name.as_str(),
+                            reddb_types::sql_array::ARRAY_CONSTRUCTOR
+                                | reddb_types::sql_array::ARRAY_CAST
+                        ) =>
+                    {
+                        arg.clone()
+                    }
                     Expr::Subquery { query, span } if name == reddb_rql::ast::EXISTS_EXPR => {
                         parameterize_query_expr_inner(&query.query, next_index)
                             .map(|query| Expr::Subquery {
@@ -694,6 +722,7 @@ fn parameterize_join_query(query: &JoinQuery, next_index: &mut usize) -> Option<
         left: Box::new(parameterize_query_expr_inner(&query.left, next_index)?),
         right: Box::new(parameterize_query_expr_inner(&query.right, next_index)?),
         join_type: query.join_type,
+        lateral: query.lateral,
         on: query.on.clone(),
         group_by: query.group_by.clone(),
         having: query
@@ -731,6 +760,7 @@ fn bind_join_query(query: &JoinQuery, binds: &[Value]) -> Option<JoinQuery> {
         left: Box::new(bind_query_expr_inner(&query.left, binds)?),
         right: Box::new(bind_query_expr_inner(&query.right, binds)?),
         join_type: query.join_type,
+        lateral: query.lateral,
         on: query.on.clone(),
         group_by: query.group_by.clone(),
         having: match &query.having {
@@ -1259,6 +1289,15 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             bind_query_expr_inner(inner, binds)?,
         ))),
+        Some(TableSource::SetOperation {
+            left,
+            right,
+            operator,
+        }) => Some(TableSource::SetOperation {
+            left: Box::new(bind_available_parameters(left, binds).ok()?),
+            right: Box::new(bind_available_parameters(right, binds).ok()?),
+            operator: *operator,
+        }),
         Some(TableSource::Recursive {
             name,
             columns,
@@ -1276,6 +1315,10 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
                 .iter()
                 .map(|row| row.iter().map(|expr| bind_expr(expr, binds)).collect())
                 .collect::<Option<_>>()?,
+        }),
+        Some(TableSource::Unnest { column, array }) => Some(TableSource::Unnest {
+            column: column.clone(),
+            array: Box::new(bind_expr(array, binds)?),
         }),
         // Table-valued functions take identifier args only — nothing to bind;
         // preserve them verbatim (issue #795). The inline-graph form (issue
@@ -1323,6 +1366,20 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         as_of: query.as_of.clone(),
         sessionize: query.sessionize.clone(),
         distinct: query.distinct,
+        distinct_on: query
+            .distinct_on
+            .iter()
+            .map(|expr| bind_expr(expr, binds))
+            .collect::<Option<Vec<_>>>()?,
+        grouping_sets: query
+            .grouping_sets
+            .iter()
+            .map(|set| {
+                set.iter()
+                    .map(|expr| bind_expr(expr, binds))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()?,
     })
 }
 
@@ -1509,6 +1566,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         });
 
         let prepared = parameterize_query_expr(&query).unwrap();

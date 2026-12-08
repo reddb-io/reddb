@@ -2741,9 +2741,18 @@ impl RedDBRuntime {
                     **body = self.rewrite_view_refs_inner((**body).clone());
                     return QueryExpr::Table(tq);
                 }
+                if let Some(TableSource::SetOperation { left, right, .. }) = &mut tq.source {
+                    **left = self.rewrite_view_refs_inner((**left).clone());
+                    **right = self.rewrite_view_refs_inner((**right).clone());
+                    return QueryExpr::Table(tq);
+                }
                 if matches!(
                     tq.source,
-                    Some(TableSource::Values { .. } | TableSource::Recursive { .. })
+                    Some(
+                        TableSource::Values { .. }
+                            | TableSource::Recursive { .. }
+                            | TableSource::Unnest { .. }
+                    )
                 ) {
                     return QueryExpr::Table(tq);
                 }
@@ -2772,6 +2781,10 @@ impl RedDBRuntime {
                 // views. The recursion yields the final QueryExpr we need
                 // to merge the outer's filter / limit / offset into.
                 let inner_expr = self.rewrite_view_refs_inner((*view.query).clone());
+                if !tq.distinct_on.is_empty() || !tq.grouping_sets.is_empty() {
+                    tq.source = Some(TableSource::Subquery(Box::new(inner_expr)));
+                    return QueryExpr::Table(tq);
+                }
 
                 // Phase 5: when the body is a Table we merge the outer
                 // TableQuery's WHERE / LIMIT / OFFSET into it so stacked
@@ -2853,6 +2866,36 @@ impl RedDBRuntime {
             }) => {
                 table.source = Some(self.materialize_recursive_cte(name, columns, *anchor, *term)?);
             }
+            Some(TableSource::SetOperation {
+                left,
+                right,
+                operator,
+            }) => {
+                let (columns, rows) = self.materialize_sql_set_operation(
+                    *left,
+                    *right,
+                    operator,
+                    &mut table.order_by,
+                )?;
+                // Preserve the left operand's positional schema, including
+                // when the compound returns no rows.
+                table.columns = columns
+                    .iter()
+                    .map(|column| {
+                        Projection::Field(
+                            FieldRef::TableColumn {
+                                table: String::new(),
+                                column: column.clone(),
+                            },
+                            None,
+                        )
+                    })
+                    .collect();
+                table.source = Some(TableSource::Values { columns, rows });
+            }
+            Some(TableSource::Unnest { column, array }) => {
+                table.source = Some(self.materialize_unnest(column, *array)?);
+            }
             other => table.source = other,
         }
 
@@ -2877,7 +2920,12 @@ impl RedDBRuntime {
                 Some(self.resolve_expr_subqueries(having_expr, &outer_scopes, frame)?);
             table.having = None;
         }
-        for expr in &mut table.group_by_exprs {
+        for expr in table
+            .group_by_exprs
+            .iter_mut()
+            .chain(table.distinct_on.iter_mut())
+            .chain(table.grouping_sets.iter_mut().flatten())
+        {
             *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
         }
         for clause in &mut table.order_by {
@@ -2886,6 +2934,48 @@ impl RedDBRuntime {
             }
         }
         Ok(table)
+    }
+
+    fn materialize_unnest(
+        &self,
+        column: String,
+        array: reddb_rql::ast::Expr,
+    ) -> RedDBResult<TableSource> {
+        if !super::query_exec::expr_is_source_free(&array) {
+            return Err(RedDBError::Query(
+                "UNNEST requires a source-free array expression".into(),
+            ));
+        }
+        let empty_row = |_: &reddb_rql::ast::FieldRef| None;
+        let elements =
+            match super::expr_eval::evaluate_typed_expr_with_secret_literals(&array, &empty_row)
+                .map_err(|error| RedDBError::Query(error.to_string()))?
+            {
+                Value::Array(elements) => elements,
+                Value::Null => Vec::new(),
+                _ => {
+                    return Err(RedDBError::Query(
+                        "array function requires an array argument".into(),
+                    ))
+                }
+            };
+        if elements
+            .iter()
+            .any(|element| matches!(element, Value::Array(_)))
+        {
+            return Err(RedDBError::Query(
+                "multidimensional arrays are unsupported".into(),
+            ));
+        }
+        super::materialization_limit::guard(&self.db(), "UNNEST", elements.len())?;
+        super::query_budget::charge(u64::try_from(elements.len()).unwrap_or(u64::MAX))?;
+        Ok(TableSource::Values {
+            columns: vec![column],
+            rows: elements
+                .into_iter()
+                .map(|element| vec![reddb_rql::ast::Expr::lit(element)])
+                .collect(),
+        })
     }
 
     fn materialize_recursive_cte(
@@ -2972,7 +3062,12 @@ impl RedDBRuntime {
         if !has_subquery {
             return Ok(None);
         }
-        if !table.group_by.is_empty() || table.having.is_some() || !table.order_by.is_empty() {
+        if !table.group_by.is_empty()
+            || !table.grouping_sets.is_empty()
+            || !table.distinct_on.is_empty()
+            || table.having.is_some()
+            || !table.order_by.is_empty()
+        {
             return Err(RedDBError::Query(
                 "GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"
                     .into(),

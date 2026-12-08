@@ -459,10 +459,18 @@ fn resolve_function_return_type(name: &str, arg_types: &[DataType]) -> DataType 
     }
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
+        reddb_types::sql_array::ARRAY_CONSTRUCTOR | reddb_types::sql_array::ARRAY_CAST => {
+            DataType::Array
+        }
         // CONCAT stringifies every non-null argument at runtime, so the
         // return type is always text even when the catalog match is
         // intentionally loose.
-        "CONCAT" | "CONCAT_WS" | "QUOTE_LITERAL" => DataType::Text,
+        "CONCAT" | "CONCAT_WS" | "QUOTE_LITERAL" | "__COLLATE_C" | "__SQL_LOCAL_TIMESTAMP_TEXT" => {
+            DataType::Text
+        }
+        "__SQL_LOCAL_TIMESTAMP" | "DATE_TRUNC" => DataType::TimestampMs,
+        "EXTRACT" => DataType::DecimalText,
+        "MAKE_INTERVAL_SECS" => DataType::Duration,
         "MONEY" => DataType::Money,
         "MONEY_ASSET" => DataType::AssetCode,
         "MONEY_MINOR" => DataType::BigInt,

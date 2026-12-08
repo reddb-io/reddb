@@ -179,6 +179,7 @@ pub enum EvalError {
     },
     InvalidRegularExpression,
     InvalidTextFunctionArgument(&'static str),
+    InvalidArrayFunctionArgument(&'static str),
     RegexArgumentType,
     CronFailed(String),
     ExistsFailed(String),
@@ -197,6 +198,7 @@ impl std::fmt::Display for EvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EvalError::UnknownColumn(field) => write!(f, "unknown column: {field:?}"),
+            EvalError::InvalidArrayFunctionArgument(reason) => f.write_str(reason),
             EvalError::UnboundParameter(idx) => {
                 write!(f, "unbound query parameter: ${idx}")
             }
@@ -819,6 +821,35 @@ fn eval_function(
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
+    let sql_name = name.to_ascii_uppercase();
+    if matches!(
+        sql_name.as_str(),
+        "__SQL_LOCAL_TIMESTAMP"
+            | "__SQL_LOCAL_TIMESTAMP_TEXT"
+            | "DATE_TRUNC"
+            | "EXTRACT"
+            | "MAKE_INTERVAL_SECS"
+    ) {
+        return super::runtime::temporal::sql_temporal_function(&sql_name, &arg_values).ok_or_else(
+            || EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            },
+        );
+    }
+    if sql_name == "__COLLATE_C" {
+        return match arg_values.as_slice() {
+            [value @ (Value::Text(_) | Value::Null)] => Ok(value.clone()),
+            _ => Err(EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }),
+        };
+    }
+    if reddb_types::sql_array::is_array_function(name) {
+        return reddb_types::sql_array::evaluate_array_function(name, &arg_values)
+            .map_err(EvalError::InvalidArrayFunctionArgument);
+    }
     if let Some(function) = reddb_types::conditional::ConditionalFunction::from_name(name) {
         return function
             .evaluate(&arg_values)

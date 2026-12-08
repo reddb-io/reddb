@@ -628,7 +628,9 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
             let lookup_name = match &tq.source {
                 Some(
                     TableSource::Subquery(_)
+                    | TableSource::SetOperation { .. }
                     | TableSource::Values { .. }
+                    | TableSource::Unnest { .. }
                     | TableSource::Recursive { .. },
                 ) => None,
                 Some(TableSource::Name(n)) => Some(n.clone()),
@@ -683,6 +685,10 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
 
             match tq.source.as_mut() {
                 Some(TableSource::Subquery(body)) => rewrite(body, ctes),
+                Some(TableSource::SetOperation { left, right, .. }) => {
+                    rewrite(left, ctes);
+                    rewrite(right, ctes);
+                }
                 Some(TableSource::InlineGraphFunction { nodes, edges, .. }) => {
                     rewrite(nodes, ctes);
                     rewrite(edges, ctes);

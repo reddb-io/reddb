@@ -49,11 +49,7 @@ impl ConditionalFunction {
             let result = common_type(first, second)?;
             return Some(text_if_untyped(result));
         }
-        let mut result = first;
-        for argument in arguments {
-            result = common_type(result, argument)?;
-        }
-        Some(text_if_untyped(result))
+        common_expression_type(std::iter::once(first).chain(arguments))
     }
 
     pub fn evaluate(self, arguments: &[Value]) -> Option<Value> {
@@ -106,6 +102,13 @@ fn text_if_untyped(result: DataType) -> DataType {
     } else {
         result
     }
+}
+
+/// Resolve the common type of the arguments of a SQL conditional or array constructor.
+pub fn common_expression_type(arguments: impl IntoIterator<Item = DataType>) -> Option<DataType> {
+    let mut arguments = arguments.into_iter();
+    let first = arguments.next()?;
+    arguments.try_fold(first, common_type).map(text_if_untyped)
 }
 
 fn common_type(left: DataType, right: DataType) -> Option<DataType> {

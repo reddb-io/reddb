@@ -11,6 +11,7 @@ pub(super) use aggregate::is_scalar_count_query;
 mod aggregate_planner;
 mod aggregate_pushdown_dispatch;
 mod cron_occurrences;
+mod enhanced_select;
 mod expression_residual;
 mod filter_compiled;
 mod helpers;
@@ -18,6 +19,7 @@ mod hybrid;
 mod indexed_scan;
 mod join;
 mod json_writers;
+pub(super) mod lateral;
 mod row_stream;
 pub(crate) mod table;
 mod vector;
@@ -133,6 +135,13 @@ fn execute_runtime_table_query_materialized_with_exists(
     let effective_filter = effective_table_filter(query);
     let effective_group_by = effective_table_group_by_exprs(query);
     let effective_having = effective_table_having_filter(query);
+
+    if !query.grouping_sets.is_empty() {
+        return enhanced_select::execute_grouping_sets(db, query, index_store, exists);
+    }
+    if !query.distinct_on.is_empty() && !table_query_is_implicit_scalar_select(query) {
+        return enhanced_select::execute_distinct_on(db, query, index_store);
+    }
 
     // Scalar SELECT without FROM: evaluate once against an empty row
     // instead of scanning implicit universal records.
@@ -359,6 +368,7 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
 
 fn is_projection_function(name: &str) -> bool {
     if name == reddb_rql::sql_lowering::AGGREGATE_FILTER
+        || reddb_types::sql_array::is_array_function(name)
         || reddb_types::function_catalog::FUNCTION_CATALOG
             .iter()
             .any(|entry| entry.name.eq_ignore_ascii_case(name))
@@ -373,6 +383,8 @@ fn is_projection_function(name: &str) -> bool {
             name.as_str(),
             "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
                 | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
+                | "__COLLATE_C" | "__SQL_LOCAL_TIMESTAMP" | "__SQL_LOCAL_TIMESTAMP_TEXT"
+                | "MAKE_INTERVAL_SECS"
                 | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
                 | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
                 | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"
@@ -469,7 +481,7 @@ fn select_item_is_source_free_scalar(item: &SelectItem) -> bool {
     }
 }
 
-fn expr_is_source_free(expr: &Expr) -> bool {
+pub(super) fn expr_is_source_free(expr: &Expr) -> bool {
     match expr {
         Expr::Literal { .. } | Expr::Parameter { .. } => true,
         Expr::Column { .. } => false,
@@ -531,7 +543,8 @@ fn project_scalar_via_evaluator(
     source: &UnifiedRecord,
 ) -> RedDBResult<UnifiedRecord> {
     let empty_row: &dyn evaluator::Row = &|_: &FieldRef| -> Option<Value> { None };
-    let mut record = UnifiedRecord::new();
+    let mut columns = Vec::with_capacity(projections.len());
+    let mut values = Vec::with_capacity(projections.len());
     for (item, proj) in items.iter().zip(projections.iter()) {
         let SelectItem::Expr { expr, .. } = item else {
             continue;
@@ -580,9 +593,15 @@ fn project_scalar_via_evaluator(
         } else {
             value
         };
-        record.set(&col_name, value);
+        columns.push(std::sync::Arc::from(col_name));
+        values.push(value);
     }
-    Ok(record)
+    // SQL projections can repeat a label. Keep each evaluated value in its
+    // own slot so positional consumers can return both without renaming them.
+    Ok(UnifiedRecord::with_schema(
+        std::sync::Arc::new(columns),
+        values,
+    ))
 }
 
 /// Resolve the PG session-context functions (`CURRENT_USER`, `CURRENT_ROLE`,
@@ -671,7 +690,9 @@ pub(super) fn execute_runtime_canonical_expr_node(
                     table.source,
                     Some(
                         reddb_rql::ast::TableSource::Subquery(_)
+                            | reddb_rql::ast::TableSource::SetOperation { .. }
                             | reddb_rql::ast::TableSource::Values { .. }
+                            | reddb_rql::ast::TableSource::Unnest { .. }
                     )
                 )
             {

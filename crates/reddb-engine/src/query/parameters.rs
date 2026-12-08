@@ -1245,6 +1245,9 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
             for e in &q.group_by_exprs {
                 visit_expr(e, visit);
             }
+            for e in q.distinct_on.iter().chain(q.grouping_sets.iter().flatten()) {
+                visit_expr(e, visit);
+            }
             if let Some(e) = &q.having_expr {
                 visit_expr(e, visit);
             }
@@ -1257,6 +1260,10 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                 Some(reddb_rql::ast::TableSource::Subquery(inner)) => {
                     visit_query_expr(inner, visit)
                 }
+                Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) => {
+                    visit_query_expr(left, visit);
+                    visit_query_expr(right, visit);
+                }
                 Some(reddb_rql::ast::TableSource::Recursive { anchor, term, .. }) => {
                     visit_query_expr(anchor, visit);
                     visit_query_expr(term, visit);
@@ -1266,6 +1273,7 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                         visit_expr(expr, visit);
                     }
                 }
+                Some(reddb_rql::ast::TableSource::Unnest { array, .. }) => visit_expr(array, visit),
                 _ => {}
             }
         }

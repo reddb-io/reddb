@@ -43,6 +43,10 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
         QueryExpr::Table(t) => {
             match &t.source {
                 Some(TableSource::Subquery(inner)) => walk_nested(inner, out),
+                Some(TableSource::SetOperation { left, right, .. }) => {
+                    walk_nested(left, out);
+                    walk_nested(right, out);
+                }
                 Some(TableSource::InlineGraphFunction { nodes, edges, .. }) => {
                     walk_nested(nodes, out);
                     walk_nested(edges, out);
@@ -67,6 +71,7 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
                         push_table(graph, out);
                     }
                 }
+                Some(TableSource::Unnest { array, .. }) => collect_expr_subqueries(array, out),
                 Some(TableSource::Function { .. } | TableSource::Values { .. }) | None => {}
             }
             for item in &t.select_items {

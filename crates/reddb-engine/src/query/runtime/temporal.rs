@@ -5,6 +5,58 @@ use reddb_types::Value;
 
 pub use crate::clock::current_unix_ms;
 
+pub(in crate::query) fn sql_temporal_function(name: &str, arguments: &[Value]) -> Option<Value> {
+    match (name, arguments) {
+        ("__SQL_LOCAL_TIMESTAMP" | "__SQL_LOCAL_TIMESTAMP_TEXT", [Value::Null])
+        | ("EXTRACT" | "DATE_TRUNC", [Value::Null, _] | [_, Value::Null]) => Some(Value::Null),
+        ("__SQL_LOCAL_TIMESTAMP", [Value::Text(input)]) => {
+            reddb_types::coerce::parse_sql_local_timestamp(input).map(Value::TimestampMs)
+        }
+        ("__SQL_LOCAL_TIMESTAMP_TEXT", [input]) => {
+            reddb_types::coerce::sql_local_timestamp_text(input).map(Value::text)
+        }
+        ("DATE_TRUNC", [Value::Text(field), input]) => {
+            reddb_types::coerce::truncate_sql_timestamp(field, timestamp_millis(input)?)
+                .map(Value::TimestampMs)
+        }
+        ("EXTRACT", [Value::Text(field), input]) if field.eq_ignore_ascii_case("epoch") => {
+            extract_epoch(input)
+        }
+        ("MAKE_INTERVAL_SECS", [seconds]) => interval_seconds(seconds),
+        _ => None,
+    }
+}
+
+fn timestamp_millis(value: &Value) -> Option<i64> {
+    match value {
+        Value::Timestamp(seconds) => seconds.checked_mul(1000),
+        Value::TimestampMs(millis) => Some(*millis),
+        Value::Date(days) => i64::from(*days).checked_mul(86_400_000),
+        _ => None,
+    }
+}
+
+fn extract_epoch(value: &Value) -> Option<Value> {
+    let millis = match value {
+        Value::Date(days) => {
+            let seconds = i64::from(*days) * 86_400;
+            return Some(Value::DecimalText(seconds.to_string()));
+        }
+        Value::Duration(millis) => i128::from(*millis),
+        Value::Time(millis) => i128::from(*millis),
+        Value::Timestamp(seconds) => i128::from(*seconds) * 1000,
+        Value::TimestampMs(millis) => i128::from(*millis),
+        _ => return None,
+    };
+    let sign = if millis < 0 { "-" } else { "" };
+    let magnitude = millis.abs();
+    Some(Value::DecimalText(format!(
+        "{sign}{}.{:06}",
+        magnitude / 1000,
+        magnitude % 1000 * 1000,
+    )))
+}
+
 /// Fixed elapsed seconds projected into the native millisecond duration.
 pub(super) fn interval_seconds(value: &Value) -> Option<Value> {
     let millis = match value {

@@ -382,6 +382,7 @@ fn collect_join_side_policy(
                 t.source,
                 Some(
                     reddb_rql::ast::TableSource::Values { .. }
+                        | reddb_rql::ast::TableSource::Unnest { .. }
                         | reddb_rql::ast::TableSource::Recursive { .. }
                 )
             ) || !runtime.inner.rls_enabled_tables.read().contains(&t.table)
