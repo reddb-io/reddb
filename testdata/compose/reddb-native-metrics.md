@@ -141,6 +141,8 @@ arquivo com `reddb_db_size_bytes`, cache agregado com
 `rate(reddb_cache_blob_get_total{namespace="__all__"}[1m])` e a profundidade
 da fila HTTP com `http_execution_queued`. Pressione Ctrl+C no terminal do
 piloto para remover o container e encerrar o RedDB temporário.
+Se uma consulta sintética expirar, o piloto registra a falha e tenta de novo.
+O Prometheus continua servindo as consultas e preserva o histórico da sessão.
 
 ## Verificação local
 

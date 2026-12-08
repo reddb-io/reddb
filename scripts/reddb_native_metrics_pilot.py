@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.request import urlopen
@@ -81,20 +83,28 @@ def run(args, state):
             )
             prometheus = True
             wait_for(lambda: prom_ready(args.port), server, "Prometheus scrape")
-            print(f"Prometheus: http://127.0.0.1:{args.port}/graph", flush=True)
+            print(f"Prometheus em http://127.0.0.1:{args.port}/query", flush=True)
             while not (args.stop_file and args.stop_file.exists()):
-                with closing(socket.create_connection(("127.0.0.1", grpc_port), timeout=3)) as connection:
-                    preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-                    connection.sendall(preface + bytes((0, 0, 0, 4, 0, 0, 0, 0, 0)))
-                    for count in range(30):
-                        if args.stop_file and args.stop_file.exists():
-                            return
-                        request(http_port, "/query", payload={"query": "SELECT 1"}, token=token)
-                        if count % 5 == 0:
-                            request(http_port, "/query",
-                                    payload={"query": "SELECT id FROM pilot_missing_table"},
-                                    token=token, expected=404)
-                        time.sleep(0.6)
+                if server.poll() is not None:
+                    raise RuntimeError(f"RedDB stopped with status {server.returncode}.")
+                try:
+                    with closing(socket.create_connection(("127.0.0.1", grpc_port), timeout=3)) as connection:
+                        preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                        connection.sendall(preface + bytes((0, 0, 0, 4, 0, 0, 0, 0, 0)))
+                        for count in range(30):
+                            if args.stop_file and args.stop_file.exists():
+                                return
+                            request(http_port, "/query", payload={"query": "SELECT 1"}, token=token)
+                            if count % 5 == 0:
+                                request(http_port, "/query",
+                                        payload={"query": "SELECT id FROM pilot_missing_table"},
+                                        token=token, expected=404)
+                            time.sleep(0.6)
+                except (OSError, HTTPException) as error:
+                    # A failed synthetic request must leave Prometheus and its history up.
+                    print(f"Tráfego de teste interrompido, tentando novamente ({error}).",
+                          file=sys.stderr, flush=True)
+                    time.sleep(1)
         finally:
             if prometheus:
                 subprocess.run(["docker", "stop", docker_name], stdout=subprocess.DEVNULL, check=False)
