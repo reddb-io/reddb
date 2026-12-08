@@ -31,9 +31,7 @@ RUN cargo fetch --locked
 COPY src/ src/
 
 # Bookworm's loader supports packed ELF relative relocations on x86-64.
-# Thin LTO reduces duplicate code in the binary shipped by this image.
-RUN CARGO_PROFILE_RELEASE_LTO=thin \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
+RUN CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
     cargo build --release --locked --bin red ${REDDB_CARGO_FEATURES:+--features ${REDDB_CARGO_FEATURES}} \
     && strip /app/target/release/red \
     && mkdir -p /image/data/red /image/etc/reddb \
