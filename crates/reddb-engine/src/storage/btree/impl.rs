@@ -1307,30 +1307,37 @@ impl<P: PageStore> BTree<P> {
 
         // The promoted separator does not stay in either side; each
         // resulting page is rebuilt through the shared slotted writer.
-        // Balance bytes, not keys: a count midpoint can put almost every
-        // long separator on one side.
-        let mut left_bytes = 0;
-        let total: usize = keys.iter().map(|key| 2 + interior_key_size(key)).sum();
-        let mut split = None;
-        let mut best_balance = usize::MAX;
-        for (mid, key) in keys.iter().enumerate() {
-            let right_bytes = total - left_bytes - (2 + interior_key_size(key));
-            if mid > 0
-                && mid + 1 < keys.len()
-                && INTERIOR_DATA_OFFSET + left_bytes <= PAGE_SIZE
-                && INTERIOR_DATA_OFFSET + right_bytes <= PAGE_SIZE
-            {
-                let balance = left_bytes.abs_diff(right_bytes);
-                if balance < best_balance {
-                    split = Some(mid);
-                    best_balance = balance;
+        // Keep the count midpoint whenever both halves fit, so trees that
+        // split before keep their layout. With keys of very different
+        // lengths it can put almost every long separator on one side; then
+        // balance bytes instead.
+        let mid = keys.len() / 2;
+        let mid = if interior_keys_fit(&keys[..mid]) && interior_keys_fit(&keys[mid + 1..]) {
+            mid
+        } else {
+            let mut left_bytes = 0;
+            let total: usize = keys.iter().map(|key| 2 + interior_key_size(key)).sum();
+            let mut split = None;
+            let mut best_balance = usize::MAX;
+            for (mid, key) in keys.iter().enumerate() {
+                let right_bytes = total - left_bytes - (2 + interior_key_size(key));
+                if mid > 0
+                    && mid + 1 < keys.len()
+                    && INTERIOR_DATA_OFFSET + left_bytes <= PAGE_SIZE
+                    && INTERIOR_DATA_OFFSET + right_bytes <= PAGE_SIZE
+                {
+                    let balance = left_bytes.abs_diff(right_bytes);
+                    if balance < best_balance {
+                        split = Some(mid);
+                        best_balance = balance;
+                    }
                 }
+                left_bytes += 2 + interior_key_size(key);
             }
-            left_bytes += 2 + interior_key_size(key);
-        }
-        let mid = split.ok_or_else(|| {
-            BTreeError::Corrupted("interior separators cannot fit in two pages".into())
-        })?;
+            split.ok_or_else(|| {
+                BTreeError::Corrupted("interior separators cannot fit in two pages".into())
+            })?
+        };
         let separator = keys[mid].clone();
 
         // Create new interior node
