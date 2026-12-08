@@ -31,11 +31,19 @@
 .guide-cards strong { margin: 1rem 0 .25rem; font-size: 1.18rem; letter-spacing: -.025em; }
 .guide-cards span { max-width: 34ch; color: var(--muted); font-size: .94rem; }
 .guide-cards a:hover { border-color: var(--accent); background: var(--reddb-color-red-50); }
+.landing-story { margin-top: 2rem; border-top: 1px solid var(--line); padding-top: 2rem; }
+.landing-story h2 { margin: 0 0 .6rem; }
+.landing-story > p, .landing-story dd { max-width: 64ch; color: var(--muted); }
+.landing-story dl { display: grid; grid-template-columns: minmax(12rem, 1fr) 2fr; gap: 1rem 2rem; margin: 1.5rem 0; }
+.landing-story dt { font-weight: 600; }
+.landing-story dd { margin: 0; }
 @container (max-width: 52rem) {
   .landing-hero { grid-template-columns: 1fr; gap: 1.7rem; }
   .query-stage { padding: 1.2rem; }
 }
 @container (max-width: 40rem) {
+  .landing-story dl { grid-template-columns: 1fr; gap: .25rem; }
+  .landing-story dd + dt { margin-top: .75rem; }
   .guide-cards { grid-template-columns: 1fr; gap: .65rem; }
   .guide-cards a { grid-template-columns: 1.5rem 1fr; gap: .15rem .8rem; padding: 1rem 2.4rem 1rem 1rem; }
   .guide-cards svg { grid-row: span 2; margin-top: .2rem; }

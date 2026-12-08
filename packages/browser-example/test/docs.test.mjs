@@ -92,7 +92,7 @@ test('every indexed result resolves to a published documentation section', async
         paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
       }
       for (const [path, anchors] of paths) {
-        if (!/^(types|algorithms)\//.test(path) && !['getting-started/postgresql/', 'reference/directed-path-edges/'].includes(path)) { failures.push(path); continue }
+        if (!/^(types|algorithms|getting-started)\//.test(path) && path !== 'reference/directed-path-edges/') { failures.push(path); continue }
         const response = await fetch(new URL(path, root))
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
         const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
@@ -100,7 +100,8 @@ test('every indexed result resolves to a published documentation section', async
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'getting-started/postgresql/', 'reference/directed-path-edges/']
+    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'getting-started/',
+      ...['collection-models', 'drivers', 'postgresql', 'embedded', 'server', 'cluster', 'serverless'].map(slug => 'getting-started/' + slug + '/')]
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
@@ -1030,10 +1031,13 @@ test('Getting started leads from the hero to the browser example and local setup
     const guide = sidebar.getByRole('navigation', { name: 'Guide', exact: true })
     const topics = sidebar.getByRole('navigation', { name: 'On this page' })
     await topics.waitFor()
-    assert.deepEqual(await guide.getByRole('link').allInnerTexts(), ['Getting started', 'PostgreSQL connections'])
+    assert.deepEqual(await guide.getByRole('link').allInnerTexts(), ['Getting started', 'Collection models', 'Language drivers', 'PostgreSQL connections'])
+    const deployments = sidebar.getByRole('navigation', { name: 'Deployment', exact: true })
+    assert.deepEqual(await deployments.getByRole('link').allInnerTexts(), ['Embedded', 'Server and read replicas', 'Cluster', 'Serverless'])
     assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'Getting started')
     const headings = await page.locator('article h2[id]').evaluateAll(nodes => nodes.map(h => [h.id, h.textContent]))
-    assert.equal(await sidebar.getByRole('link').count(), headings.length + 2)
+    assert.equal(headings[0][0], 'collections')
+    assert.equal(await sidebar.getByRole('link').count(), headings.length + 8)
     for (const [id, label] of headings) {
       await topics.getByRole('link', { name: label, exact: true }).click()
       assert.equal(await page.locator('article :target').getAttribute('id'), id)
@@ -1060,7 +1064,7 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   await page.goto(url)
   const links = page.locator('main a')
   const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
-  assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './types/', './algorithms/'])
+  assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './types/', './algorithms/', './getting-started/collection-models/'])
   for (let i = 0; i < paths.length; i++) {
     await links.nth(i).click()
     await page.waitForURL(new URL(paths[i], url).href)

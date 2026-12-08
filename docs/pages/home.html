@@ -3,7 +3,7 @@
     <section class="landing-hero" aria-labelledby="landing-title">
       <div>
         <h1 id="landing-title">RedDB <span>documentation</span></h1>
-        <p>Work with tables, documents, graphs, and vectors. Learn the data model and run your first query right in your browser.</p>
+        <p>Learn how RedDB collections work, choose where to run the engine and test queries in your browser.</p>
         <a class="start-guide" href="./getting-started/">Get started <span aria-hidden="true">→</span></a>
       </div>
       <div class="query-stage">
@@ -15,10 +15,20 @@
       <div class="guide-cards">
         <a href="./reference/">{{icon:reference}}<strong>Reference</strong><span>Look up query signatures, return values and execution behavior.</span></a>
         <a href="./lab/">{{icon:lab}}<strong>Lab</strong><span>Change inputs, run native queries and inspect their results.</span></a>
-        <a href="./getting-started/">{{icon:getting-started}}<strong>Getting started</strong><span>Run SQL in the browser, then connect with the CLI.</span></a>
+        <a href="./getting-started/">{{icon:getting-started}}<strong>Getting started</strong><span>Learn the collection model and choose how to run RedDB.</span></a>
         <a href="./types/">{{icon:types}}<strong>Data types</strong><span>Choose column types and see how RedDB handles values.</span></a>
         <a href="./algorithms/">{{icon:algorithms}}<strong>Algorithms</strong><span>Trace a path through a graph or find the nearest vectors.</span></a>
       </div>
+    </section>
+    <section class="landing-story" aria-labelledby="flight-title">
+      <h2 id="flight-title">What can you ask about a flight?</h2>
+      <p>The airport labs use a different model for each part of planning a trip.</p>
+      <dl>
+        <dt>Where is Lisbon airport?</dt><dd>A table maps the airport code <code>LIS</code> to a city and coordinates. A lookup returns the matching row.</dd>
+        <dt>Which flights connect Lisbon and Rome?</dt><dd>A graph stores airports as nodes and flights as edges. Breadth-first search finds the fewest legs. Dijkstra’s algorithm can minimize their total fare.</dd>
+        <dt>How has the Rio–London fare changed?</dt><dd>A time series keeps each quote with its timestamp. The fare lab uses those observations to calculate a moving average.</dd>
+      </dl>
+      <a href="./getting-started/collection-models/">See how to model the data</a>
     </section>
   </div>
 </main>
