@@ -370,6 +370,31 @@ SQL_FORMS += [
         SELECT json_array_elements_text('["g,1",2,true,null]'::json) AS peer_group;
         SELECT json_array_elements_text(NULL::json) AS no_group;
     """),
+    ("netbird", "allowed_user_auto_groups_json", r"""
+        CREATE TABLE vocab_nb_allowed_users (
+            id text PRIMARY KEY, account_id text, blocked boolean, is_service_user boolean, auto_groups text
+        );
+        INSERT INTO vocab_nb_allowed_users VALUES ('a0','a',false,false,NULL),
+            ('a1','a',false,false,'["g,1","g2","g2"]'), ('a2','a',false,false,'[]'),
+            ('blocked','a',true,false,'["g3"]'), ('service','a',false,true,'["g3"]'),
+            ('other','b',false,false,'["g3"]');
+        SELECT id, ARRAY (SELECT json_array_elements_text(auto_groups::json)) AS auto_groups
+        FROM vocab_nb_allowed_users WHERE account_id=$1 AND NOT blocked AND NOT is_service_user
+        ORDER BY id \bind a \g
+    """),
+    ("netbird", "service_access_groups_json", r"""
+        CREATE TABLE vocab_nb_service_groups (
+            domain text PRIMARY KEY, account_id text, enabled boolean, private boolean,
+            access_groups text, proxy_cluster text
+        );
+        INSERT INTO vocab_nb_service_groups VALUES
+            ('empty.test','a',true,false,'[]','main'),
+            ('private.test','a',true,true,'["g,1","g3"]','main'),
+            ('other.test','b',false,true,'["g3"]',NULL);
+        SELECT enabled, private, ARRAY (SELECT json_array_elements_text(access_groups::json))
+            AS access_groups, proxy_cluster, domain FROM vocab_nb_service_groups
+        WHERE account_id=$1 ORDER BY domain \bind a \g
+    """),
     ("netbird", "group_peers_array_parameter", r"""
         CREATE TABLE vocab_nb_members (
             account_id text, group_id text, peer_id text, PRIMARY KEY (group_id, peer_id)

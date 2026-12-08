@@ -269,6 +269,61 @@ func TestNetBirdNetworkMapRouters(t *testing.T) {
 	}
 }
 
+func TestNetBirdNetworkMapJSONGroupArrays(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	for _, statement := range []string{
+		`CREATE TABLE nb_allowed_users (id text PRIMARY KEY, account_id text, blocked boolean,
+			is_service_user boolean, auto_groups text)`,
+		`INSERT INTO nb_allowed_users VALUES ('empty','account',false,false,NULL),
+			('allowed','account',false,false,'["a,b","c"]'),
+			('blocked','account',true,false,'["blocked"]'),
+			('service','account',false,true,'["service"]')`,
+		`CREATE TABLE nb_map_services (domain text PRIMARY KEY, account_id text, enabled boolean,
+			private boolean, access_groups text, proxy_cluster text)`,
+		`INSERT INTO nb_map_services VALUES ('internal.test','account',true,true,'["a,b","c"]','proxy')`,
+	} {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const users = `SELECT id, ARRAY (SELECT json_array_elements_text(auto_groups::json)) AS auto_groups
+		FROM nb_allowed_users WHERE account_id=$1 AND NOT blocked AND NOT is_service_user ORDER BY id DESC`
+	rows, err := conn.Query(ctx, users, "account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for _, want := range []struct {
+		id     string
+		groups []string
+	}{{"empty", []string{}}, {"allowed", []string{"a,b", "c"}}} {
+		var id string
+		var groups []string
+		if !rows.Next() {
+			t.Fatalf("missing user %q: %v", want.id, rows.Err())
+		}
+		if err := rows.Scan(&id, &groups); err != nil || id != want.id || groups == nil || !slices.Equal(groups, want.groups) {
+			t.Fatalf("user %q: %s %v, %v", want.id, id, groups, err)
+		}
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatalf("unexpected allowed user row: %v", rows.Err())
+	}
+
+	const services = `SELECT enabled, private,
+		ARRAY (SELECT json_array_elements_text(access_groups::json)) AS access_groups, proxy_cluster, domain
+		FROM nb_map_services WHERE account_id=$1`
+	var enabled, private bool
+	var groups []string
+	var proxy, domain string
+	err = conn.QueryRow(ctx, services, "account").Scan(&enabled, &private, &groups, &proxy, &domain)
+	if err != nil || !enabled || !private || !slices.Equal(groups, []string{"a,b", "c"}) ||
+		proxy != "proxy" || domain != "internal.test" {
+		t.Fatalf("service = %v %v %v %q %q: %v", enabled, private, groups, proxy, domain, err)
+	}
+}
+
 func TestNetBirdPeerSession(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	// NetBird 0.84.1 UpsertPeerConnection, with fixture table names.

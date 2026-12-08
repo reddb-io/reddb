@@ -81,7 +81,7 @@ fn is_duration_unit(unit: &str) -> bool {
 
 // The array-backed projection is equivalent to quantified membership as
 // long as it has no clauses that change the generated rows.
-fn json_array_membership_operand(query: &QueryExpr) -> Option<Expr> {
+fn json_text_array_subquery(query: &QueryExpr) -> Option<Expr> {
     let QueryExpr::Table(table) = query else {
         return None;
     };
@@ -92,7 +92,7 @@ fn json_array_membership_operand(query: &QueryExpr) -> Option<Expr> {
 }
 
 pub(super) fn in_select_expr(left: Expr, query: QueryExpr, negated: bool, span: Span) -> Expr {
-    if let Some(array) = json_array_membership_operand(&query) {
+    if let Some(array) = json_text_array_subquery(&query) {
         let equality = Expr::BinaryOp {
             op: BinOp::Eq,
             lhs: Box::new(left),
@@ -865,6 +865,13 @@ impl<'a> Parser<'a> {
         function_name: String,
     ) -> Result<Expr, ParseError> {
         self.expect(Token::LParen)?;
+
+        if function_name.eq_ignore_ascii_case("ARRAY") && self.check(&Token::Select) {
+            let query = self.parse_select_query()?;
+            self.expect(Token::RParen)?;
+            return json_text_array_subquery(&query)
+                .ok_or_else(|| ParseError::new("unsupported ARRAY SELECT projection", start));
+        }
 
         if function_name.eq_ignore_ascii_case("EXTRACT")
             && matches!(self.peek(), Token::Ident(_) | Token::String(_))
