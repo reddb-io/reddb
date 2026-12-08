@@ -3747,13 +3747,54 @@ impl RedDBRuntime {
             crate::runtime::collection_contract::MutationKind::Delete,
         )?;
 
-        // RETURNING on DELETE: capture the pre-image via an internal
+        // Declared tables return the preimages selected under the mutation's row locks.
+        let declared_returning = query.returning.as_ref().filter(|_| {
+            self.db()
+                .collection_contract_arc(&query.table)
+                .is_some_and(|contract| contract.table_def.is_some())
+        });
+        if let Some(items) = declared_returning {
+            use super::authz::policy_columns::push_returning_policy_column;
+            let contract = self
+                .db()
+                .collection_contract_arc(&query.table)
+                .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
+            let mut columns = Vec::new();
+            for item in items {
+                match item {
+                    ReturningItem::Column(name) => push_returning_policy_column(&mut columns, name),
+                    ReturningItem::All => columns.extend(
+                        contract
+                            .declared_columns
+                            .iter()
+                            .map(|column| column.name.clone()),
+                    ),
+                }
+            }
+            if let Some(filter) = effective_delete_filter(query) {
+                let mut predicate_columns = std::collections::BTreeSet::new();
+                super::authz::policy_columns::collect_filter_columns(
+                    &filter,
+                    &query.table,
+                    None,
+                    &mut predicate_columns,
+                );
+                columns.extend(predicate_columns);
+            }
+            self.check_insert_conflict_select_columns(&query.table, columns)?;
+        }
+
+        // Legacy non-table RETURNING captures the pre-image via an internal
         // SELECT that reuses the same WHERE, then run the delete with
         // the RETURNING clause stripped, then project the captured
         // rows through the requested items. The extra SELECT is a
         // pragmatic MVP — a future pass can fuse the scan with the
         // delete to avoid the second pass over the heap.
-        if let Some(items) = query.returning.clone() {
+        if let Some(items) = query
+            .returning
+            .clone()
+            .filter(|_| declared_returning.is_none())
+        {
             let mut has_subquery = false;
             if let Some(expr) = &query.where_expr {
                 reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
@@ -3815,13 +3856,29 @@ impl RedDBRuntime {
                 &query.table,
                 reddb_rql::ast::PolicyAction::Delete,
             );
-            let Some(policy) = rls_filter else {
-                return Ok(RuntimeQueryResult::dml_result(
+            let policy = if declared_returning.is_some() {
+                let select_filter = crate::runtime::impl_core::rls_policy_filter(
+                    self,
+                    &query.table,
+                    reddb_rql::ast::PolicyAction::Select,
+                );
+                rls_filter.zip(select_filter).map(|(delete, select)| {
+                    reddb_rql::ast::Filter::And(Box::new(delete), Box::new(select))
+                })
+            } else {
+                rls_filter
+            };
+            let Some(policy) = policy else {
+                let mut response = RuntimeQueryResult::dml_result(
                     raw_query.to_string(),
                     0,
                     "delete",
                     "runtime-dml-rls",
-                ));
+                );
+                if let Some(items) = declared_returning {
+                    response.result = build_returning_result(items, &[], None);
+                }
+                return Ok(response);
             };
             // Fold the policy predicate into the user's WHERE before
             // dispatching — the remainder of this function reads the
@@ -3906,6 +3963,7 @@ impl RedDBRuntime {
         let _durable_publication = super::query_budget::begin_durable_publication()?;
         self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
         self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
+        let mut returned = Vec::new();
         let affected = self.delete_target_rows(
             &query.table,
             &ids_to_delete,
@@ -3917,13 +3975,27 @@ impl RedDBRuntime {
                     exists: exists.as_ref(),
                 }),
             needs_delete_events,
+            query.returning.as_ref().map(|_| &mut returned),
         )?;
-        Ok(RuntimeQueryResult::dml_result(
+        let mut response = RuntimeQueryResult::dml_result(
             raw_query.to_string(),
             affected,
             "delete",
             "runtime-dml",
-        ))
+        );
+        if let Some(items) = &query.returning {
+            let snapshots: Vec<_> = returned
+                .iter()
+                .map(|row| {
+                    row.iter_fields()
+                        .map(|(name, value)| (name.to_string(), value.clone()))
+                        .collect()
+                })
+                .collect();
+            response.engine = "runtime-dml-returning";
+            response.result = build_returning_result(items, &snapshots, None);
+        }
+        Ok(response)
     }
 
     pub(super) fn delete_target_rows(
@@ -3933,6 +4005,7 @@ impl RedDBRuntime {
         batch_size: usize,
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         needs_delete_events: bool,
+        mut returning: Option<&mut Vec<UnifiedRecord>>,
     ) -> RedDBResult<u64> {
         let topology_lock = self.index_store_ref().collection_topology_lock(table);
         let mut affected = 0;
@@ -3943,11 +4016,15 @@ impl RedDBRuntime {
                 topology_lock.read(),
                 filter,
                 needs_delete_events,
+                returning.is_some(),
             )?;
             #[cfg(test)]
             self.index_store_ref()
                 .mutation_test_hook(table, super::index_store::MutationTestPhase::BeforeEvents);
             affected += deleted.affected;
+            if let Some(rows) = returning.as_deref_mut() {
+                rows.extend(deleted.returned);
+            }
             if needs_delete_events && !deleted.changes.is_empty() {
                 let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
                 let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();

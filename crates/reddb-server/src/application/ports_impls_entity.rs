@@ -2879,6 +2879,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                 topology_guard,
                 None,
                 false,
+                false,
             )?;
             if deleted.affected > 0 {
                 self.invalidate_result_cache();

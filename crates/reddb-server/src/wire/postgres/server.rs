@@ -966,8 +966,9 @@ fn prepare_statement(
             "cannot insert multiple commands into a prepared statement".into(),
         ));
     }
-    let expanded =
-        pg_insert_columns(runtime, query).or_else(|| pg_qualified_wildcards(runtime, query));
+    let expanded = pg_insert_columns(runtime, query)
+        .or_else(|| pg_declared_table_star(runtime, query))
+        .or_else(|| pg_qualified_wildcards(runtime, query));
     let query = expanded.as_deref().unwrap_or(query);
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
     let sql = rewrite_pg_parameter_casts(query);
@@ -1020,7 +1021,7 @@ fn prepare_statement(
             }
         }
     }
-    let mut result_columns = None;
+    let mut result_columns = metadata.and_then(MetadataQuery::describe);
     if let Some(plan) = prepared_query {
         execute_with_pg_auth_context(auth_context, || {
             prepared_registry.with_shape(plan.id, |shape| {
@@ -1030,9 +1031,14 @@ fn prepare_statement(
                 {
                     super::parameters::infer_param_oids(runtime, shape, &mut param_type_oids);
                 }
-                result_columns = super::returning::describe(runtime, shape).or_else(|| {
-                    super::returning::describe_parameter_projection(shape, &param_type_oids)
-                });
+                result_columns = super::returning::describe(runtime, shape)
+                    .or_else(|| {
+                        locking_select(query)?;
+                        super::returning::describe_table_fields(runtime, shape)
+                    })
+                    .or_else(|| {
+                        super::returning::describe_parameter_projection(shape, &param_type_oids)
+                    });
             })
         });
     }
@@ -1199,6 +1205,11 @@ where
                 return Ok(true);
             }
             if let Some(metadata) = portal.metadata {
+                if let Some(columns) = &portal.result_columns {
+                    write_frame(stream, &BackendMessage::RowDescription(columns.clone())).await?;
+                    portal.row_description_sent = true;
+                    return Ok(true);
+                }
                 let result = match read_metadata(runtime, auth_context, metadata, portal) {
                     Ok(result) => result,
                     Err(err) => {
@@ -1981,6 +1992,46 @@ fn pg_insert_columns(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     Some(format!("{prefix}({columns}) {suffix}"))
 }
 
+/// Expand an unqualified wildcard for a single declared SQL table.
+fn pg_declared_table_star(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
+    use reddb_rql::{Lexer, Token};
+    if !sql.contains('*') || locking_select(sql).is_some() {
+        return None;
+    }
+    let tokens = Lexer::new(sql).tokenize().ok()?;
+    let [select, star, from, ..] = tokens.as_slice() else {
+        return None;
+    };
+    if select.token != Token::Select || star.token != Token::Star || from.token != Token::From {
+        return None;
+    }
+    let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).ok()? else {
+        return None;
+    };
+    if !matches!(
+        query.source,
+        None | Some(reddb_rql::ast::TableSource::Name(_))
+    ) {
+        return None;
+    }
+    let contract = runtime.db().collection_contract_arc(&query.table)?;
+    let columns = &contract.table_def.as_ref()?.columns;
+    if columns.is_empty() {
+        return None;
+    }
+    let projection = columns
+        .iter()
+        .map(|column| format!("\"{}\"", column.name.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut expanded = sql.to_owned();
+    expanded.replace_range(
+        star.start.offset as usize..star.end.offset as usize,
+        &projection,
+    );
+    Some(expanded)
+}
+
 /// Bind relation wildcards to the declared columns before handing the SQL to
 /// the native planner. The original join, filters and ACL checks still run.
 fn pg_qualified_wildcards(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
@@ -2243,7 +2294,9 @@ where
         return Ok(());
     }
 
-    let expanded = pg_insert_columns(runtime, sql).or_else(|| pg_qualified_wildcards(runtime, sql));
+    let expanded = pg_insert_columns(runtime, sql)
+        .or_else(|| pg_declared_table_star(runtime, sql))
+        .or_else(|| pg_qualified_wildcards(runtime, sql));
     let sql = expanded.as_deref().unwrap_or(sql);
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         match result {
@@ -2863,7 +2916,10 @@ where
 fn result_returns_rows(result: &crate::runtime::RuntimeQueryResult) -> bool {
     result.statement_type == "select"
         || (!result.result.columns.is_empty()
-            && (result.statement_type == "insert" || result.engine == "runtime-joined-dml"))
+            && matches!(
+                result.statement_type,
+                "insert" | "update" | "delete" | "merge"
+            ))
 }
 
 fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
@@ -2888,37 +2944,17 @@ where
     S: AsyncWrite + Unpin,
 {
     let result = &response.result;
-    if result.records.is_empty() && result.columns.is_empty() {
+    if response.statement_type == "select" && result.records.is_empty() {
         let (runtime, auth) = catalog;
         let columns = execute_with_pg_auth_context(auth, || {
             let shape = reddb_rql::modes::parse_multi(&response.query).ok()?;
-            let reddb_rql::ast::QueryExpr::Table(q) = &shape else {
-                return None;
-            };
-            if !matches!(q.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
-                || !matches!(
-                    reddb_rql::sql_lowering::effective_table_projections(q).as_slice(),
-                    [reddb_rql::ast::Projection::All]
-                )
-                || runtime.check_query_privilege(&shape).is_err()
-            {
-                return None;
-            }
-            let contract = runtime.db().collection_contract_arc(&q.table)?;
-            if contract.declared_columns.is_empty() {
-                return None;
-            }
-            Some(
-                contract
-                    .declared_columns
+            let columns = super::returning::describe_table_fields(runtime, &shape)?;
+            (result.columns.is_empty()
+                || result
+                    .columns
                     .iter()
-                    .map(|column| {
-                        let oid = super::parameters::declared_type_oid(&column.data_type)
-                            .unwrap_or(PgOid::Text.as_u32());
-                        super::returning::column_descriptor(&column.name, oid)
-                    })
-                    .collect(),
-            )
+                    .eq(columns.iter().map(|column| &column.name)))
+            .then_some(columns)
         });
         if let Some(columns) = columns {
             return write_frame(stream, &BackendMessage::RowDescription(columns)).await;

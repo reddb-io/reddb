@@ -3993,7 +3993,7 @@ fn cold_dml_delete_event_snapshots_follow_actual_ids_and_keep_admission() {
         .index_store_ref()
         .collection_topology_lock("cold_dml_probe");
     let deleted = runtime
-        .delete_entities_batch("cold_dml_probe", &ids, topology.read(), None, true)
+        .delete_entities_batch("cold_dml_probe", &ids, topology.read(), None, true, false)
         .expect("delete after a missing prefix");
     assert_eq!(deleted.affected, 1);
     assert_eq!(deleted.changes.len(), 1);
@@ -4147,7 +4147,7 @@ fn cold_dml_delete_late_point_failure_preserves_preimages_and_writer_horizon() {
             .index_store_ref()
             .collection_topology_lock("cold_dml_probe");
         let error = runtime
-            .delete_entities_batch("cold_dml_probe", &ids, topology.read(), None, false)
+            .delete_entities_batch("cold_dml_probe", &ids, topology.read(), None, false, false)
             .err()
             .expect("later delete read must fail");
         assert!(
@@ -4163,7 +4163,7 @@ fn cold_dml_delete_late_point_failure_preserves_preimages_and_writer_horizon() {
         );
         assert_eq!(
             runtime
-                .delete_entities_batch("cold_dml_probe", &ids, topology.read(), None, false)
+                .delete_entities_batch("cold_dml_probe", &ids, topology.read(), None, false, false)
                 .expect("retry delete")
                 .affected,
             3
