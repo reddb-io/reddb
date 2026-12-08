@@ -401,6 +401,9 @@ impl RedDB {
         contract: crate::physical::CollectionContract,
         rows: crate::storage::unified::store::RowPublication,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let required_capabilities =
+            reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(&contract);
+        self.fence_contract_capabilities(required_capabilities)?;
         let _publication = self.store.vault_publication_lock.lock();
         if !self.paged_mode
             && self.options.storage_profile.deploy_profile
