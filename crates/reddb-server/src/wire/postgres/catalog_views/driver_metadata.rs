@@ -426,18 +426,18 @@ impl MetadataQuery {
             };
             let values = match self {
                 Self::ColumnSummary => {
-                    let Some(ordinal) = def.and_then(|table| {
-                        table.columns.iter().position(|column| column.name == name)
-                    }) else {
+                    let Some(table) = def else {
                         continue;
                     };
+                    let Some(ordinal) = table.columns.iter().position(|column| column.name == name)
+                    else {
+                        continue;
+                    };
+                    let nullable =
+                        bool_value(&row, "nullable") && !table.primary_key.contains(&name);
                     vec![
                         Value::text(name),
-                        Value::text(if bool_value(&row, "nullable") {
-                            "YES"
-                        } else {
-                            "NO"
-                        }),
+                        Value::text(if nullable { "YES" } else { "NO" }),
                         Value::text(udt),
                         length,
                         Value::Integer((ordinal + 1) as i64),

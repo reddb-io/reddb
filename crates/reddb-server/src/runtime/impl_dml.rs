@@ -3771,6 +3771,16 @@ impl RedDBRuntime {
                     ),
                 }
             }
+            if let Some(filter) = effective_delete_filter(query) {
+                let mut predicate_columns = std::collections::BTreeSet::new();
+                super::authz::policy_columns::collect_filter_columns(
+                    &filter,
+                    &query.table,
+                    None,
+                    &mut predicate_columns,
+                );
+                columns.extend(predicate_columns);
+            }
             self.check_insert_conflict_select_columns(&query.table, columns)?;
         }
 
