@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.49.7
+
+### Patch Changes
+
+- [`d26dd21`](https://github.com/reddb-io/reddb/commit/d26dd21b5d5fbbbcd7544080bf355586a649e2ac) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support NetBird proxy cluster queries by evaluating conditional aggregate expressions and comparing timestamp values in prepared PostgreSQL queries.
+
+- [`325333f`](https://github.com/reddb-io/reddb/commit/325333f5c923fba3913aede2436d0fe73f526466) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept prepared LIKE patterns and FOR NO KEY UPDATE in PostgreSQL queries used by the NetBird store.
+
 ## 1.49.6
 
 ### Patch Changes
