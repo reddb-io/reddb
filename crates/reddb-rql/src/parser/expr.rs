@@ -144,6 +144,15 @@ fn bare_zero_arg_function_name(name: &str) -> Option<&'static str> {
     }
 }
 
+fn sql_local_timestamp_result(expression: &Expr) -> bool {
+    let Expr::FunctionCall { name, args, .. } = expression else {
+        return false;
+    };
+    name == "__SQL_LOCAL_TIMESTAMP"
+        || (name.eq_ignore_ascii_case("date_trunc")
+            && matches!(args.as_slice(), [_, value] if sql_local_timestamp_result(value)))
+}
+
 impl<'a> Parser<'a> {
     /// Parse a complete expression at the lowest precedence level.
     /// Entry point for every caller that wants an `Expr` tree.
@@ -206,8 +215,10 @@ impl<'a> Parser<'a> {
             // the same generic operator precedence as concatenation.
             let regex_precedence = BinOp::Concat.precedence();
             let is_cast = self.check(&Token::DoubleColon);
+            let is_collation =
+                matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("COLLATE"));
             let is_regex = min_prec <= regex_precedence && self.check(&Token::Tilde);
-            if is_cast || is_regex {
+            if is_cast || is_collation || is_regex {
                 infix_chain += 1;
                 if infix_chain > max_infix_chain {
                     return Err(ParseError::token_limit(
@@ -220,9 +231,18 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 left = if is_cast {
                     let target = self.parse_cast_target()?;
-                    Expr::Cast {
-                        inner: Box::new(left),
-                        target,
+                    self.cast_expr(start, left, target)
+                } else if is_collation {
+                    let name = self.parse_collation_name()?;
+                    if name != "C" {
+                        return Err(ParseError::new(
+                            format!("unsupported collation {name:?}"),
+                            self.position(),
+                        ));
+                    }
+                    Expr::FunctionCall {
+                        name: "__COLLATE_C".into(),
+                        args: vec![left],
                         span: Span::new(start, self.position()),
                     }
                 } else {
@@ -560,6 +580,18 @@ impl<'a> Parser<'a> {
 
             let saved_name = self.expect_ident()?;
 
+            if !quoted && name_upper == "TIMESTAMP" {
+                if let Token::String(text) = self.peek() {
+                    let literal = Expr::lit(Value::text(text.clone()));
+                    self.advance()?;
+                    return Ok(Expr::FunctionCall {
+                        name: "__SQL_LOCAL_TIMESTAMP".into(),
+                        args: vec![literal],
+                        span: Span::new(start, self.position()),
+                    });
+                }
+            }
+
             // Function call / CAST: IDENT (
             if matches!(self.peek(), Token::LParen) {
                 return self.parse_function_call_expr_with_name(start, saved_name);
@@ -702,6 +734,25 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, ParseError> {
         self.expect(Token::LParen)?;
 
+        if function_name.eq_ignore_ascii_case("EXTRACT")
+            && matches!(self.peek(), Token::Ident(_) | Token::String(_))
+            && matches!(self.peek_next()?, Token::From)
+        {
+            let field = match self.peek() {
+                Token::Ident(field) | Token::String(field) => field.clone(),
+                _ => unreachable!("EXTRACT field checked"),
+            };
+            self.advance()?;
+            self.expect(Token::From)?;
+            let source = self.parse_expr_prec(0)?;
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: "EXTRACT".into(),
+                args: vec![Expr::lit(Value::text(field)), source],
+                span: Span::new(start, self.position()),
+            });
+        }
+
         // Keep the field name: the first positional argument of PostgreSQL
         // make_interval is years, whereas secs measures elapsed time.
         if function_name.eq_ignore_ascii_case("make_interval")
@@ -724,12 +775,7 @@ impl<'a> Parser<'a> {
             self.expect(Token::As)?;
             let target = self.parse_cast_target()?;
             self.expect(Token::RParen)?;
-            let end = self.position();
-            return Ok(Expr::Cast {
-                inner: Box::new(inner),
-                target,
-                span: Span::new(start, end),
-            });
+            return Ok(self.cast_expr(start, inner, target));
         }
 
         // `GEO_WITHIN(<geo-column>, POLYGON(...))` — the composable form
@@ -884,6 +930,22 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn cast_expr(&self, start: crate::lexer::Position, inner: Expr, target: DataType) -> Expr {
+        let span = Span::new(start, self.position());
+        if target == DataType::Text && sql_local_timestamp_result(&inner) {
+            return Expr::FunctionCall {
+                name: "__SQL_LOCAL_TIMESTAMP_TEXT".into(),
+                args: vec![inner],
+                span,
+            };
+        }
+        Expr::Cast {
+            inner: Box::new(inner),
+            target,
+            span,
+        }
+    }
+
     fn parse_cast_target(&mut self) -> Result<DataType, ParseError> {
         let type_name = self.expect_ident_or_keyword()?;
         DataType::from_sql_name(&type_name).ok_or_else(|| {
@@ -893,6 +955,22 @@ impl<'a> Parser<'a> {
                 self.position(),
             )
         })
+    }
+
+    fn parse_collation_name(&mut self) -> Result<String, ParseError> {
+        let quoted = matches!(self.peek(), Token::QuotedIdent(_));
+        let mut name = self.expect_ident()?;
+        if !quoted {
+            name.make_ascii_lowercase();
+        }
+        if name == "pg_catalog" && self.consume(&Token::Dot)? {
+            let quoted = matches!(self.peek(), Token::QuotedIdent(_));
+            name = self.expect_ident()?;
+            if !quoted {
+                name.make_ascii_lowercase();
+            }
+        }
+        Ok(name)
     }
 
     /// Parse the geo-column argument of `GEO_WITHIN`: one or more
