@@ -418,7 +418,8 @@ fn read_statement_context_observes_tenant_config_auth_and_policy_state() {
     assert_eq!(
         row_count(
             &rt,
-            "WITHIN TENANT 'acme' SELECT id FROM docs WHERE id = 1 +             UNION ALL SELECT id FROM docs WHERE id >= 2"
+            "WITHIN TENANT 'acme' SELECT id FROM docs WHERE id = 1 \
+             UNION ALL SELECT id FROM docs WHERE id >= 2"
         ),
         2
     );
