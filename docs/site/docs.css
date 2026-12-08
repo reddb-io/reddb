@@ -135,9 +135,8 @@ th { background: var(--reddb-color-paper); }
 }
 body { --docsearch-primary-color: var(--accent); }
 @media (max-width: 32rem) {
-  #docs-search .pf-trigger-shortcut, #docs-search .DocSearch-Button-Keys { display: none !important; }
-  #docs-search .pf-trigger-text { position: absolute !important; clip-path: inset(50%); }
-  #docs-search .pf-trigger-btn { width: max(2.25rem, var(--reddb-spatial-target-min)) !important; padding: 0 !important; justify-content: center; }
+  #docs-search .pf-trigger-text, #docs-search .pf-trigger-shortcut, #docs-search .DocSearch-Button-Keys { display: none !important; }
+  #docs-search .pf-trigger-btn { width: max(2.25rem, var(--reddb-spatial-target-min)) !important; padding: 0 !important; justify-content: center !important; }
 }
 @media (max-width: 23rem) { .brand span { display: none; } }
 .mobile-repo { display: none; }
