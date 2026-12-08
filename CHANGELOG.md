@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.50.1
+
+### Patch Changes
+
+- [#3239](https://github.com/reddb-io/reddb/pull/3239) [`21c667a`](https://github.com/reddb-io/reddb/commit/21c667a79be96cd946aee807b6fe036a50e94531) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Set the source-built Docker image budget to 69 MiB and generate release notes from the last published stable tag.
+
 ## 1.50.0
 
 ### Minor Changes
