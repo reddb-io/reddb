@@ -33,11 +33,9 @@ impl RedDBRuntime {
         query: &CreateTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         if query.collection_model != CollectionModel::Table {
-            if query
-                .columns
-                .iter()
-                .any(|column| column.generated.is_some() || column.check.is_some())
-            {
+            if query.columns.iter().any(|column| {
+                column.generated.is_some() || column.check.is_some() || column.identity.is_some()
+            }) {
                 return Err(RedDBError::Query(
                     "schema expressions currently require TABLE collections".to_string(),
                 ));
@@ -88,7 +86,17 @@ impl RedDBRuntime {
 
         // Build and validate the contract before mutating storage so invalid
         // SQL types / duplicate columns do not leave partial side effects.
-        let contract = collection_contract_from_create_table(query)?;
+        let mut contract = collection_contract_from_create_table(query)?;
+        if let Some(table) = &mut contract.table_def {
+            for column in &mut table.columns {
+                if column.metadata.contains_key("identity_generation") {
+                    column.metadata.insert(
+                        "identity_sequence".into(),
+                        crate::crypto::uuid::Uuid::new_v4().to_string(),
+                    );
+                }
+            }
+        }
         self.validate_foreign_key_definition(&contract, query.tenant_by.as_deref())?;
         crate::application::collection_contract_enforcer::validate_contract_expressions(&contract)?;
         validate_event_subscriptions(self, &query.name, &contract.subscriptions)?;
@@ -1041,6 +1049,13 @@ impl RedDBRuntime {
             _ => false,
         }) {
             return Err(RedDBError::Query("ALTER of expression schemas requires validated backfill; create a new collection and import explicitly".to_string()));
+        }
+        if query.operations.iter().any(|operation| {
+            matches!(operation, AlterOperation::AddColumn(column) if column.identity.is_some())
+        }) {
+            return Err(RedDBError::Query(
+                "adding an identity column to an existing table is unsupported".into(),
+            ));
         }
 
         let store = self.inner.db.store();

@@ -58,6 +58,11 @@ pub(super) const UPDATE_APPLY_CHUNK_SIZE: usize = 2048;
 pub(super) const TREE_CHILD_EDGE_LABEL: &str = "TREE_CHILD";
 pub(super) const TREE_METADATA_PREFIX: &str = "red.tree.";
 
+struct SqlIdentityRange {
+    column: String,
+    first: i64,
+}
+
 #[derive(Clone)]
 pub(super) struct CompiledUpdateAssignment {
     column: String,
@@ -537,7 +542,97 @@ impl RedDBRuntime {
         } else {
             query
         };
-        self.with_graph_insert_for_dml(query, || self.execute_insert_inner(raw_query, query, false))
+        let identity = self.allocate_sql_identity_ranges(query)?;
+        self.with_graph_insert_for_dml(query, || {
+            self.execute_insert_inner(raw_query, query, false, &identity)
+        })
+    }
+
+    fn allocate_sql_identity_ranges(
+        &self,
+        query: &InsertQuery,
+    ) -> RedDBResult<Vec<SqlIdentityRange>> {
+        let Some(contract) = self.db().collection_contract_arc(&query.table) else {
+            return Ok(Vec::new());
+        };
+        let Some(table) = &contract.table_def else {
+            return Ok(Vec::new());
+        };
+        let mut generated = Vec::new();
+        for column in &table.columns {
+            let Some(generation) = column.metadata.get("identity_generation") else {
+                continue;
+            };
+            if query.columns.contains(&column.name) {
+                if generation == "ALWAYS" {
+                    return Err(RedDBError::Query(format!(
+                        "cannot insert a non-default value into identity column '{}'",
+                        column.name
+                    )));
+                }
+            } else {
+                generated.push(column);
+            }
+        }
+        if generated.is_empty() {
+            return Ok(Vec::new());
+        }
+        let row_count = if query.value_exprs.is_empty() {
+            query.values.len()
+        } else {
+            query.value_exprs.len()
+        };
+        if row_count == 0 {
+            return Ok(Vec::new());
+        }
+        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_insert_column_policy(query)?;
+        if UnifiedStore::deferred_store_wal_capture_active() {
+            return Err(RedDBError::InvalidOperation(
+                "cannot allocate a SQL identity inside an active store publication".into(),
+            ));
+        }
+        let row_count = i64::try_from(row_count).map_err(|_| {
+            RedDBError::Query("identity batch exceeds the sequence capacity".into())
+        })?;
+        let store = self.db().store();
+        let _publication = store.vault_publication_lock.lock();
+        let mut ranges = Vec::with_capacity(generated.len());
+        for column in generated {
+            let sequence = column.metadata.get("identity_sequence").ok_or_else(|| {
+                RedDBError::Internal("identity column is missing its sequence metadata".into())
+            })?;
+            let key = format!("sql.identity.{sequence}");
+            let previous = match store.try_get_storage_metadata(&key)? {
+                None => 0,
+                Some(Value::Text(value)) => value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&value| value > 0)
+                    .ok_or_else(|| RedDBError::Internal("invalid SQL identity counter".into()))?,
+                _ => return Err(RedDBError::Internal("invalid SQL identity counter".into())),
+            };
+            let maximum = match column.metadata.get("ddl_data_type").map(String::as_str) {
+                Some("SMALLINT" | "INT2") => i64::from(i16::MAX),
+                _ if column.data_type == reddb_types::DataType::BigInt => i64::MAX,
+                _ => i64::from(i32::MAX),
+            };
+            let last = previous
+                .checked_add(row_count)
+                .filter(|&last| last <= maximum)
+                .ok_or_else(|| {
+                    RedDBError::Query(format!(
+                        "identity sequence for '{}' is exhausted",
+                        column.name
+                    ))
+                })?;
+            store.publish_sql_identity_current(&key, last)?;
+            ranges.push(SqlIdentityRange {
+                column: column.name.clone(),
+                first: previous + 1,
+            });
+        }
+        Ok(ranges)
     }
 
     fn execute_insert_select_upsert(
@@ -561,7 +656,12 @@ impl RedDBRuntime {
             self.execute_query_inner(&format!("SAVEPOINT {savepoint}"))?;
         }
         let mutation = self
-            .with_graph_insert_for_dml(query, || self.execute_insert_inner(raw_query, query, true));
+            .allocate_sql_identity_ranges(query)
+            .and_then(|identity| {
+                self.with_graph_insert_for_dml(query, || {
+                    self.execute_insert_inner(raw_query, query, true, &identity)
+                })
+            });
         match mutation {
             Ok(result) => {
                 if autocommit {
@@ -588,6 +688,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &InsertQuery,
         batch_upsert: bool,
+        identity: &[SqlIdentityRange],
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         // A plain INSERT adds rows and index entries and removes none, so it
@@ -896,7 +997,7 @@ impl RedDBRuntime {
             let mut rows = Vec::with_capacity(effective_rows.len());
             let mut accepted_row_fields: Vec<Vec<(String, Value)>> = Vec::new();
             let mut updated_conflicts = std::collections::HashSet::new();
-            for row_values in &effective_rows {
+            for (position, row_values) in effective_rows.iter().enumerate() {
                 if row_values.len() != query.columns.len() {
                     return Err(RedDBError::Query(format!(
                         "INSERT column count ({}) does not match value count ({})",
@@ -906,6 +1007,12 @@ impl RedDBRuntime {
                 }
                 let (mut fields, mut metadata) =
                     split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                fields.extend(identity.iter().map(|range| {
+                    (
+                        range.column.clone(),
+                        Value::Integer(range.first + position as i64),
+                    )
+                }));
                 let visitor = super::execution_context::VisitorInsert::active();
                 // Probe uniqueness with the same declared types used by storage
                 // (e.g. a BIGINT key arriving as a pgwire int64 parameter).
@@ -2486,6 +2593,32 @@ impl RedDBRuntime {
         ensure_update_target_contract(self, &query.table, query.target)?;
         ensure_kv_key_update_target_allowed(query)?;
         ensure_graph_identity_update_target_allowed(query)?;
+        if let Some(contract) = self.db().collection_contract_arc(&query.table) {
+            if let Some(column) = contract
+                .table_def
+                .iter()
+                .flat_map(|table| &table.columns)
+                .find(|column| {
+                    column
+                        .metadata
+                        .get("identity_generation")
+                        .is_some_and(|mode| mode == "ALWAYS")
+                        && (query
+                            .assignment_exprs
+                            .iter()
+                            .any(|(name, _)| name == &column.name)
+                            || query
+                                .assignments
+                                .iter()
+                                .any(|(name, _)| name == &column.name))
+                })
+            {
+                return Err(RedDBError::Query(format!(
+                    "cannot update identity column '{}' to a non-default value",
+                    column.name
+                )));
+            }
+        }
 
         // Apply RLS augmentation first so every downstream path — plain
         // UPDATE, UPDATE...RETURNING, the inner scan — observes the
