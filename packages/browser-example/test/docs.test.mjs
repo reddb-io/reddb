@@ -1077,6 +1077,51 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   await page.close()
 })
 
+test('closing contents gives its column to the article on guide and reference pages', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  try {
+    for (const path of ['getting-started/drivers/', 'types/geo/']) {
+      await page.goto(url + path)
+      const article = page.locator('article')
+      const open = await article.boundingBox()
+      const column = await page.locator('#sidebar').boundingBox()
+      await page.getByRole('button', { name: 'Hide contents' }).click()
+      const closed = await article.boundingBox()
+      const rail = await page.locator('.rail').boundingBox()
+      assert.equal((await page.locator('main').boundingBox()).x, rail.x + rail.width, path)
+      assert.ok(closed.width >= open.width + column.width - 1, path)
+      await page.getByRole('button', { name: 'Toggle contents' }).click()
+      assert.equal((await article.boundingBox()).width, open.width, path)
+    }
+  } finally { await page.close() }
+})
+
+test('the rail and dock can reopen contents on the current page or in another section', async () => {
+  for (const width of [1280, 375]) {
+    const page = await browser.newPage({ viewport: { width, height: 800 } })
+    try {
+      const path = url + 'getting-started/drivers/#coverage'
+      await page.goto(path)
+      const menu = page.locator('#sidebar')
+      const rail = page.getByRole('navigation', { name: 'Documentation sections' })
+      const toggle = page.getByRole('button', { name: 'Toggle contents', includeHidden: true })
+      if (width === 375) await toggle.click()
+      await menu.getByRole('button', { name: 'Hide contents' }).click()
+      await rail.getByRole('link', { name: 'Guide' }).press('Enter')
+      assert.equal(page.url(), path)
+      assert.equal(await menu.isVisible(), true)
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+      await menu.getByRole('button', { name: 'Hide contents' }).click()
+      await rail.getByRole('link', { name: 'Types' }).click()
+      await page.waitForURL(url + 'types/')
+      await menu.getByRole('link', { name: 'Geo Types' }).waitFor()
+      await menu.getByRole('button', { name: 'Hide contents' }).click()
+      await page.reload()
+      assert.equal(await menu.isVisible(), false)
+    } finally { await page.close() }
+  }
+})
+
 test('reader controls, editable results, recovery and independent tabs', async () => {
   const context = await browser.newContext({ viewport: { width: 1366, height: 800 } })
   const page = await context.newPage()
@@ -1162,7 +1207,6 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
     assert.ok(rect && rect.y >= y && rect.y + rect.height <= 780)
   }
   await rail.getByRole('link', { name: 'Types' }).click()
-  await page.getByRole('button', { name: 'Toggle contents' }).click()
   await page.getByRole('navigation', { name: 'Documentation menu' }).getByRole('link', { name: 'Geo Types' }).click()
   await page.locator('[data-run]').click()
   await finished(page)
