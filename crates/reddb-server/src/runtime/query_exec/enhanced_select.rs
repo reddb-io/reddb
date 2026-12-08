@@ -183,6 +183,7 @@ pub(super) fn execute_distinct_on(
     let mut seen = HashSet::with_capacity(inputs.len());
     let mut first_rows = Vec::new();
     for record in inputs {
+        crate::runtime::function_budget::charge(1)?;
         let mut values = Vec::with_capacity(keys.len());
         for expression in &keys {
             values.push(

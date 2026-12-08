@@ -357,6 +357,7 @@ pub(super) fn aggregate_materialized_records(
     let mut sensitivity_source = UnifiedRecord::new();
     let regex_cache = RegexCache::default();
     for record in records {
+        crate::runtime::function_budget::charge(1)?;
         for (name, value) in record.iter_fields() {
             if matches!(value, Value::Secret(_)) && sensitivity_source.get(name).is_none() {
                 sensitivity_source.set(name, Value::Secret(Vec::new()));

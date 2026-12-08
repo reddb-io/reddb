@@ -221,17 +221,24 @@ impl RedDBRuntime {
 
             let (left, right, inner) = inputs(join)?;
             let left_name = left.alias.as_deref().unwrap_or(&left.table);
+            let mut authorize_outer = |field: &FieldRef| {
+                if let Some(column) = outer_column(left, inner, field) {
+                    projections.push(Projection::Field(FieldRef::column(left_name, column), None));
+                }
+            };
             reddb_engine::query::parameters::visit_query_expr(
                 &QueryExpr::Table(right.clone()),
                 &mut |expr| {
                     if let Expr::Column { field, .. } = expr {
-                        if let Some(column) = outer_column(left, inner, field) {
-                            projections
-                                .push(Projection::Field(FieldRef::column(left_name, column), None));
-                        }
+                        authorize_outer(field);
                     }
                 },
             );
+            for order in &inner.order_by {
+                if order.expr.is_none() {
+                    authorize_outer(&order.field);
+                }
+            }
         }
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
@@ -328,6 +335,20 @@ impl RedDBRuntime {
             .chain(table.grouping_sets.iter().flatten())
         {
             collect_expr_columns(expr, &table.table, table.alias.as_deref(), &mut columns);
+        }
+        if !table.distinct_on.is_empty() {
+            for order in &table.order_by {
+                if let Some(expr) = order.expr.as_ref() {
+                    collect_expr_columns(expr, &table.table, table.alias.as_deref(), &mut columns);
+                } else {
+                    collect_field_ref_column(
+                        &order.field,
+                        &table.table,
+                        table.alias.as_deref(),
+                        &mut columns,
+                    );
+                }
+            }
         }
         Ok(columns.into_iter().collect())
     }
