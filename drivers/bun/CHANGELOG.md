@@ -1,5 +1,12 @@
 # @reddb-io/client-bun
 
+## 1.51.4
+
+### Patch Changes
+
+- Updated dependencies [[`defaaa8`](https://github.com/reddb-io/reddb/commit/defaaa80a38692945e04409f2f0a2f04e2a0189e)]:
+  - @reddb-io/client@1.51.4
+
 ## 1.51.3
 
 ### Patch Changes
