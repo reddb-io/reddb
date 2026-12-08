@@ -52,6 +52,10 @@ div.rail { padding: 0; }
 .nav-group h3 { margin: 0 0 .4rem; font: 600 .69rem var(--mono); text-transform: uppercase; color: var(--muted); letter-spacing: .045em; }
 .nav-group a { display: block; padding: .36rem .6rem; border-radius: .25rem; font-size: .87rem; text-decoration: none; }
 .nav-group a[aria-current] { color: var(--accent); background: var(--reddb-color-red-100); font-weight: 600; }
+.guide-toc { display: none; }
+.reader.guide { --sidebar: 16rem; }
+.menu-closed .guide-toc { display: block; }
+.guide-toc ul { margin: .3rem 0 0; padding-inline-start: 1.25rem; }
 main { grid-column: 2; min-width: 0; }
 .reading { max-width: 52rem; margin: 0 auto; padding: var(--reddb-spatial-inset-lg) clamp(1.25rem, 3.5vw, var(--reddb-spatial-section-inset)) 2rem; }
 [data-density="comfortable"] { --top: 3.25rem; --bar: 2rem; }

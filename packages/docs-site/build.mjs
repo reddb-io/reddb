@@ -18,7 +18,7 @@ const pages = [
   { path: 'reference/directed-path-edges', file: 'directed-path-edges', title: 'directed_path_edges', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
   { path: 'lab', file: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
   { path: 'lab/route-selection', file: 'route-selection', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
-  { path: 'getting-started', file: 'getting-started', title: 'Run your first query', summary: 'Run SQL in your browser and with the RedDB CLI.' },
+  { path: 'getting-started', file: 'getting-started', title: 'Getting started', summary: 'Run SQL in the browser, install the RedDB CLI and query a local server.' },
   { path: 'getting-started/postgresql', file: 'postgresql', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
   { path: 'types', file: 'types', title: 'Data types', summary: 'Explore the RedDB type system and run typed queries.' },
   { path: 'types/flight-fares', file: 'flight-fares', title: 'Flight fare lab', summary: 'Explore fare history, a moving average, a local API and cache hits.' },
@@ -72,12 +72,18 @@ for (const page of pages) {
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
       .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.path === path).icon))
-    if (sectionPath === 'reference' || sectionPath === 'lab') {
+    if (sectionPath === 'getting-started' || sectionPath === 'reference' || sectionPath === 'lab') {
+      const guide = sectionPath === 'getting-started'
       const headings = [...article.matchAll(/<h2 id="([^"]+)">([^<]+)<\/h2>/g)]
-      const siblings = pages.filter(item => item.path.startsWith(sectionPath + '/'))
-      nav = '<div class="nav-group"><h3>' + section.label + '</h3>' + siblings.map(link).join('') + '</div>' + nav
-      if (headings.length) nav = '<div class="nav-group"><h3>On this page</h3>'
-        + headings.map(([, id, label]) => '<a href="#' + id + '">' + label + '</a>').join('') + '</div>' + nav
+      const anchors = headings.map(([, id, label]) => '<a href="#' + id + '">' + label + '</a>')
+      const toc = anchors.length ? '<div class="nav-group"><h3>On this page</h3>' + anchors.join('') + '</div>' : ''
+      const siblings = pages.filter(item => item.path.startsWith(sectionPath + '/') || (guide && item.path === sectionPath))
+      const sectionMenu = '<div class="nav-group"><h3>' + section.label + '</h3>' + siblings.map(link).join('') + '</div>'
+      nav = guide ? sectionMenu + toc : toc + sectionMenu + nav
+      if (page.file === 'getting-started') {
+        article = article.replace('{{guideContents}}', '<nav class="guide-toc" aria-label="On this page"><strong>On this page</strong><ul>'
+          + anchors.map(anchor => '<li>' + anchor + '</li>').join('') + '</ul></nav>')
+      }
     }
   } else {
     const headings = []
@@ -119,7 +125,8 @@ for (const page of pages) {
   const readerParts = { root, article, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
-    pageClass: page.path ? 'reader' : 'landing', density: page.path ? 'comfortable' : 'spacious', searchConfig,
+    pageClass: sectionPath === 'getting-started' ? 'reader guide' : page.path ? 'reader' : 'landing',
+    density: page.path ? 'comfortable' : 'spacious', searchConfig,
     pageStyles: page.path ? '' : '<link rel="stylesheet" href="./landing.css">',
     legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
   const dest = resolve(output, page.path, 'index.html')

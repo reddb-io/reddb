@@ -1018,6 +1018,42 @@ test('the expanded directory extends an existing flight database while preservin
   } finally { await page.close() }
 })
 
+test('Getting started leads from the hero to the browser example and local setup', async () => {
+  const page = await browser.newPage({ viewport: { width: 1366, height: 800 } })
+  try {
+    await page.goto(url)
+    const hero = page.locator('.landing-hero')
+    assert.equal(await hero.locator('.stage-mark').count(), 0)
+    await hero.getByRole('link', { name: /Get started/i }).click()
+    await page.getByRole('heading', { name: 'Getting started', level: 1 }).waitFor()
+    const sidebar = page.locator('#sidebar')
+    const guide = sidebar.getByRole('navigation', { name: 'Guide', exact: true })
+    const topics = sidebar.getByRole('navigation', { name: 'On this page' })
+    await topics.waitFor()
+    assert.deepEqual(await guide.getByRole('link').allInnerTexts(), ['Getting started', 'PostgreSQL connections'])
+    assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'Getting started')
+    const headings = await page.locator('article h2[id]').evaluateAll(nodes => nodes.map(h => [h.id, h.textContent]))
+    assert.equal(await sidebar.getByRole('link').count(), headings.length + 2)
+    for (const [id, label] of headings) {
+      await topics.getByRole('link', { name: label, exact: true }).click()
+      assert.equal(await page.locator('article :target').getAttribute('id'), id)
+    }
+    await topics.getByRole('link', { name: 'Run SQL in your browser' }).click()
+    await page.locator('article [data-example=first] [data-run]').click()
+    await page.locator('[data-table-explorer] tbody tr').first().waitFor()
+    assert.deepEqual(await cells(page), ['LIS'])
+    await closeExplorer(page)
+    await guide.getByRole('link', { name: 'PostgreSQL connections' }).click()
+    assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'PostgreSQL connections')
+    await guide.getByRole('link', { name: 'Getting started' }).click()
+    await page.setViewportSize({ width: 375, height: 780 })
+    const mobileTopics = page.locator('article').getByRole('navigation', { name: 'On this page' })
+    await mobileTopics.getByRole('link', { name: 'Install the CLI' }).click()
+    assert.equal(new URL(page.url()).hash, '#install')
+    assert.equal(await sidebar.isVisible(), false)
+  } finally { await page.close() }
+})
+
 test('landing links enter the reader without requiring JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
   await page.goto(url)
