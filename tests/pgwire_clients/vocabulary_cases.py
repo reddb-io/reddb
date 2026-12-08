@@ -248,6 +248,11 @@ SQL_FORMS += [
         INSERT INTO vocab_not_in_right VALUES (1,1), (2,NULL);
         SELECT id FROM vocab_not_in_left
         WHERE id NOT IN (SELECT lookup FROM vocab_not_in_right) ORDER BY id;
+        SELECT id, id NOT IN (SELECT lookup FROM vocab_not_in_right) AS absent
+        FROM vocab_not_in_left ORDER BY id;
+        SELECT id FROM vocab_not_in_left
+        WHERE id NOT IN (SELECT lookup FROM vocab_not_in_right WHERE lookup IS NOT NULL)
+        ORDER BY id;
     """),
     ("aggregates", "aggregate_filter", """
         CREATE TABLE vocab_filter_agg (id integer PRIMARY KEY, score integer);
@@ -335,7 +340,6 @@ KNOWN_GAPS = frozenset({
     "full_outer_join",
     "left_join_lateral",
     "correlated_scalar_aggregate",
-    "not_in_nullable_subquery",
     "jsonb_text_extraction",
     "jsonb_contains",
     "jsonb_set",

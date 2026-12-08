@@ -202,16 +202,24 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             ..
         } => {
             let target = resolved!(evaluate(target)?);
-            let mut hit = false;
+            if target.is_null() && !values.is_empty() {
+                return Ok(Some(Value::Null));
+            }
+            let mut saw_null = false;
             for value in values {
                 if let Some(candidate) = evaluate(value)? {
-                    if compare_values(host, &target, &candidate, CompareOp::Eq)? {
-                        hit = true;
-                        break;
+                    if candidate.is_null() {
+                        saw_null = true;
+                    } else if compare_values(host, &target, &candidate, CompareOp::Eq)? {
+                        return Ok(Some(Value::Boolean(!negated)));
                     }
                 }
             }
-            Ok(Some(Value::Boolean(if *negated { !hit } else { hit })))
+            Ok(Some(if saw_null {
+                Value::Null
+            } else {
+                Value::Boolean(*negated)
+            }))
         }
         Expr::Between {
             target,
