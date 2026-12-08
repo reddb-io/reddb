@@ -415,6 +415,13 @@ fn read_statement_context_observes_tenant_config_auth_and_policy_state() {
         row_count(&rt, "WITHIN TENANT 'globex' SELECT * FROM docs"),
         1
     );
+    assert_eq!(
+        row_count(
+            &rt,
+            "WITHIN TENANT 'acme' SELECT id FROM docs WHERE id = 1 +             UNION ALL SELECT id FROM docs WHERE id >= 2"
+        ),
+        2
+    );
 
     set_current_auth_identity("reader".to_string(), Role::Read);
     let read = rt.execute_query("SELECT 1");

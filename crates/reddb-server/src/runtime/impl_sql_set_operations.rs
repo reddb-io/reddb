@@ -27,7 +27,7 @@ impl RedDBRuntime {
         resolve_set_order_by(order_by, &columns)?;
 
         let materialized = left.records.len().saturating_add(right.records.len());
-        super::materialization_limit::guard(self.db(), "SQL set operation", materialized)?;
+        super::materialization_limit::guard(&self.db(), "SQL set operation", materialized)?;
         super::query_budget::charge(materialized as u64)?;
         let mut reservation = super::memory_admission::MutationMemoryReservations::new(self);
         let value_bytes = [&left, &right]
