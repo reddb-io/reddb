@@ -72,6 +72,21 @@ fn sql_identity_and_added_defaults_survive_reopen() {
     let directory = tempfile::tempdir().expect("database directory");
     let path = directory.path().join("schema_defaults.rdb");
     let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let matching_ids = |runtime: &RedDBRuntime| {
+        let mut ids: Vec<_> = runtime
+            .execute_query("SELECT id FROM schema_defaults WHERE score = 7")
+            .expect("read rows filtered on the added default")
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get("id") {
+                Some(Value::Integer(id)) => *id,
+                other => panic!("expected integer id, found {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
     let runtime = open();
     for sql in [
         "CREATE TABLE schema_defaults (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label TEXT)",
@@ -84,6 +99,11 @@ fn sql_identity_and_added_defaults_survive_reopen() {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
+    assert_eq!(matching_ids(&runtime), vec![1]);
+    runtime
+        .execute_query("CREATE INDEX schema_defaults_score_idx ON schema_defaults (score)")
+        .expect("create index on the backfilled column");
+    assert_eq!(matching_ids(&runtime), vec![1]);
     runtime.checkpoint().expect("checkpoint");
     drop(runtime);
 
@@ -95,6 +115,7 @@ fn sql_identity_and_added_defaults_survive_reopen() {
         inserted.result.records[0].get("id"),
         Some(&Value::Integer(4))
     );
+    assert_eq!(matching_ids(&runtime), vec![1, 4]);
     let rows = runtime
         .execute_query("SELECT id, score FROM schema_defaults ORDER BY id")
         .expect("read persisted rows")
