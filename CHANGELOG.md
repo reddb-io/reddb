@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.51.2
+
+### Patch Changes
+
+- [#3265](https://github.com/reddb-io/reddb/pull/3265) [`a69bf94`](https://github.com/reddb-io/reddb/commit/a69bf94a72ba2d22f42f7c78daf06646b1703241) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Return parameterized UPDATE and DELETE rows over PGWire, keep single-table wildcard results aligned with declared columns, and support bound PostgreSQL column, key, type, and relation metadata lookups.
+
+- [#3263](https://github.com/reddb-io/reddb/pull/3263) [`c42036d`](https://github.com/reddb-io/reddb/commit/c42036d4b28cb30ad60980970379efb98759cb56) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix PGWire queries that expand JSON peer-group IDs, including NetBird network router membership, allowed users, and service access groups.
+
 ## 1.51.1
 
 ### Patch Changes
