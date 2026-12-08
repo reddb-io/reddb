@@ -123,8 +123,14 @@ buckets.
 The buckets cover HTTP `POST /auth/login` and `/auth/browser/login` (and their
 `/v1/` aliases), gRPC `AuthLogin` and the PostgreSQL wire cleartext password
 login (principal and source), and the MCP `reddb_auth_login` tool (principal
-only), and SCRAM logins over RedWire and the PostgreSQL wire (principal and
-source).
+only).
+
+SCRAM logins over RedWire and the PostgreSQL wire take a token from their own
+per-principal bucket instead: 100 burst, refilled at 1 per second. A
+successful exchange gives its token back, so a connection pool can open all
+its connections at once and as often as it likes; only failed proofs drain
+the bucket. The source bucket does not apply to SCRAM, whose server side is a
+few HMACs rather than Argon2.
 
 A throttled HTTP login answers `429 Too Many Requests` with a `Retry-After`
 header in whole seconds (rounded up, at least 1):
@@ -151,6 +157,8 @@ refusals since the previous warning.
 | `REDDB_AUTH_LOGIN_PRINCIPAL_REFILL_PER_SEC` | `1` | Principal tokens per second; `0` disables it |
 | `REDDB_AUTH_LOGIN_SOURCE_BURST` | `0` | Source bucket size; `0` (the default) disables it |
 | `REDDB_AUTH_LOGIN_SOURCE_REFILL_PER_SEC` | `2` | Source tokens per second; `0` disables it |
+| `REDDB_AUTH_LOGIN_SCRAM_BURST` | `100` | SCRAM bucket size per principal; `0` disables it |
+| `REDDB_AUTH_LOGIN_SCRAM_REFILL_PER_SEC` | `1` | SCRAM tokens per second; `0` disables it |
 | `REDDB_AUTH_LOGIN_RATE_MAX_KEYS` | `10000` | Buckets kept per scope; refilled buckets are dropped first |
 
 The variables are read when the server starts. An invalid value keeps the
@@ -190,9 +198,14 @@ users and one of them can get all of them banned: add such ranges to
 from that source is admitted only after a delay that grows by 1 second per
 failure, capped at 30 seconds. An early attempt is refused with
 `Retry-After` instead of being held open, so a delayed login costs no
-thread, lock or connection slot. An attempt still in flight counts as a
-failure until its outcome is known, so a burst of parallel connections gets
-at most 5 attempts through. A successful login clears it. Failures are
+thread, lock or connection slot. Once the account has failed from that
+source, an attempt still in flight counts as a failure until its outcome is
+known, so parallel connections cannot run ahead of the delay. An attempt that
+ends without a verdict (refused by the rate limit, account expired,
+connection limit, client gone) stops counting. Before any failure, nothing
+counts as in flight, so a pool logging in with the right password is never
+delayed; the first burst of guesses is bounded by the rate limit. A
+successful login clears it. Failures are
 forgotten after 15 minutes without a new one. Because the delay belongs to
 the source, an attacker slows only their own attempts; the owner logging in
 from elsewhere is not affected.
@@ -200,7 +213,9 @@ from elsewhere is not affected.
 A distributed attacker gets 5 attempts per address. Once one account has 50
 consecutive failures from all sources together, the delay also applies to
 every source that has not logged in to that account successfully in the last
-30 days. Addresses that have logged in successfully keep working.
+30 days, one admission at a time. Addresses that have logged in successfully
+keep working; they are remembered apart from failures, so a spray of failures
+cannot make the engine forget them.
 
 Without `REDDB_AUTH_BAN_SOURCE=on` the account delay is off. Keyed by account
 alone, it would let anyone who knows a username keep its owner out by taking
@@ -225,9 +240,10 @@ The guard and the rate limit cover these transports:
 |:----------|:-----------|:-------------------|
 | HTTP `POST /auth/login`, `/auth/browser/login` | principal, source | all |
 | gRPC `AuthLogin` | principal, source | all |
-| PostgreSQL wire, cleartext password and SCRAM | principal, source | all |
-| RedWire SCRAM (TCP and TLS listeners) | principal, source | all |
-| RedWire over the WebSocket bridge, Unix sockets | principal | account only (no peer address) |
+| PostgreSQL wire, cleartext password | principal, source | all |
+| PostgreSQL wire, SCRAM | SCRAM bucket | all |
+| RedWire SCRAM (TCP and TLS listeners) | SCRAM bucket | all |
+| RedWire over the WebSocket bridge, Unix sockets | SCRAM bucket | account only (no peer address) |
 | MCP `reddb_auth_login` | principal | account only (no peer address) |
 
 API keys, session tokens, OAuth JWTs and client certificates are not

@@ -1862,8 +1862,12 @@ where
             crate::auth::UserId::from_parts(params.get("tenant"), params.get("user").unwrap_or(""));
         let source = crate::wire::admission::connection_peer();
         // Refused before the SASL exchange starts: no salt, no proof check.
-        match auth_store.admit_login(principal.tenant.as_deref(), &principal.username, source) {
-            Ok(()) => {}
+        let attempt = match auth_store.admit_scram_login(
+            principal.tenant.as_deref(),
+            &principal.username,
+            source,
+        ) {
+            Ok(attempt) => attempt,
             Err(err @ crate::auth::AuthError::RateLimited(_)) => {
                 send_error(stream, "53400", &err.to_string()).await?;
                 return Ok(None);
@@ -1872,13 +1876,14 @@ where
                 send_error(stream, "28P01", "password authentication failed").await?;
                 return Ok(None);
             }
-        }
+        };
+        // An exchange that errors out drops `attempt`, which releases it.
         let context = super::scram::authenticate(
             stream,
             &auth_store,
             principal,
             tls.and_then(|tls| tls.0),
-            source,
+            attempt,
         )
         .await?;
         return Ok(context.map(Some));

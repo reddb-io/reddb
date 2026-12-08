@@ -27,9 +27,11 @@
 //!   admitted no earlier than `min_delay * (failures - threshold + 1)`,
 //!   capped at `max_delay`. An early attempt is refused with `Retry-After`
 //!   instead of being held, so a delayed login costs no thread, lock or
-//!   connection slot. An attempt in flight counts as a failure until its
-//!   outcome is recorded, so a parallel burst gets no more than `threshold`
-//!   attempts through. Because the key includes the source, an attacker
+//!   connection slot. Once the key has failed, an attempt in flight counts
+//!   as a failure until its outcome arrives or it is released, so parallel
+//!   attempts cannot run ahead of the delay; the first burst before any
+//!   failure is bounded by the rate limit. Because the key includes the
+//!   source, an attacker
 //!   slows only their own attempts: the owner logging in from elsewhere is
 //!   not affected.
 //!
@@ -37,7 +39,8 @@
 //!   attempts per source. Once one account has `all_sources_threshold`
 //!   consecutive failures from all sources together, the same delay applies
 //!   to every source that has not logged in to that account successfully
-//!   within `known_source_ttl`.
+//!   within `known_source_ttl`. Known sources live in their own map, which
+//!   only successful logins fill, so failures cannot evict them.
 //!
 //! Without trusted peer addresses (the default), keying by source is
 //! meaningless and keying by account alone would let anyone who knows a
@@ -119,10 +122,6 @@ const MAX_SOURCE_MAX_RETRY: u32 = 1_000;
 const MAX_REMEMBERED_BANS: usize = 64;
 /// Known sources remembered per account.
 const MAX_KNOWN_SOURCES: usize = 8;
-/// An admitted attempt whose outcome never arrives (the client hung up
-/// mid-exchange) stops counting as in flight after this long. Longer than
-/// any handshake deadline.
-const PENDING_TTL: Duration = Duration::from_secs(60);
 /// Ban audit events: at most this many in a burst, then one per 10 s.
 const BAN_AUDIT_BURST: f64 = 30.0;
 const BAN_AUDIT_REFILL_PER_SEC: f64 = 0.1;
@@ -592,121 +591,136 @@ struct PairKey {
     source: Option<IpAddr>,
 }
 
-/// Delay state of one `(account, source)`.
+/// Consecutive failures and the delay they impose, for one
+/// `(account, source)` or for one account across all sources.
 #[derive(Debug, Clone)]
-struct PairEntry {
+struct DelayEntry {
     consecutive: u32,
-    /// Admitted attempts whose outcome has not been recorded yet.
+    /// Admitted attempts still in flight, each presumed to fail until its
+    /// outcome arrives. Only counted once the key has a real failure.
     pending: u32,
-    pending_since: Instant,
     last_failure: Instant,
     not_before: Option<Instant>,
+    /// Account lock; only used by the account-wide entry.
+    locked_until: Option<Instant>,
 }
 
-impl PairEntry {
+impl DelayEntry {
     fn new(now: Instant) -> Self {
         Self {
             consecutive: 0,
             pending: 0,
-            pending_since: now,
             last_failure: now,
             not_before: None,
+            locked_until: None,
         }
     }
 
     fn is_delayed(&self, now: Instant) -> bool {
         self.not_before.is_some_and(|t| t > now)
-    }
-
-    /// Drop abandoned in-flight attempts and failures past the reset window.
-    fn expire(&mut self, config: &AccountGuardConfig, now: Instant) {
-        if now.saturating_duration_since(self.pending_since) >= PENDING_TTL {
-            self.pending = 0;
-        }
-        let stale = now.saturating_duration_since(self.last_failure) >= config.effective_reset();
-        if stale && self.pending == 0 && !self.is_delayed(now) {
-            self.consecutive = 0;
-            self.not_before = None;
-        }
-    }
-
-    fn is_idle(&self, config: &AccountGuardConfig, now: Instant) -> bool {
-        let mut probe = self.clone();
-        probe.expire(config, now);
-        probe.consecutive == 0 && probe.pending == 0 && !probe.is_delayed(now)
-    }
-
-    /// Delay the next attempt after `consecutive + pending` presumed failures.
-    fn push_back_next(&mut self, config: &AccountGuardConfig, now: Instant) {
-        let presumed = self.consecutive.saturating_add(self.pending);
-        let delay = config.delay_after(config.delay_threshold, presumed);
-        if !delay.is_zero() {
-            let next = deadline(now, delay);
-            self.not_before = Some(self.not_before.map_or(next, |t| t.max(next)));
-        }
-    }
-}
-
-/// Account-wide state: failures from every source, the lock, and the
-/// sources that logged in successfully.
-#[derive(Debug, Clone)]
-struct AccountEntry {
-    consecutive: u32,
-    last_failure: Instant,
-    not_before: Option<Instant>,
-    locked_until: Option<Instant>,
-    /// Source keys with their last successful login, at most
-    /// `MAX_KNOWN_SOURCES`.
-    known: Vec<(IpAddr, Instant)>,
-}
-
-impl AccountEntry {
-    fn new(now: Instant) -> Self {
-        Self {
-            consecutive: 0,
-            last_failure: now,
-            not_before: None,
-            locked_until: None,
-            known: Vec::new(),
-        }
     }
 
     fn is_locked(&self, now: Instant) -> bool {
         self.locked_until.is_some_and(|until| until > now)
     }
 
-    fn is_delayed(&self, now: Instant) -> bool {
-        self.not_before.is_some_and(|t| t > now)
-    }
-
-    /// Forget a served lock, stale failures and expired known sources.
+    /// Forget a served lock and failures past the reset window.
     fn expire(&mut self, config: &AccountGuardConfig, now: Instant) {
         let lock_served = self.locked_until.is_some_and(|until| until <= now);
         let stale = now.saturating_duration_since(self.last_failure) >= config.effective_reset();
-        if lock_served || (stale && !self.is_locked(now)) {
+        if lock_served || (stale && self.pending == 0 && !self.is_locked(now)) {
             self.consecutive = 0;
             self.not_before = None;
             self.locked_until = None;
         }
-        self.known
-            .retain(|(_, at)| now.saturating_duration_since(*at) < config.known_source_ttl);
-    }
-
-    fn is_known(&self, source: IpAddr) -> bool {
-        self.known.iter().any(|(known, _)| *known == source)
     }
 
     fn is_idle(&self, config: &AccountGuardConfig, now: Instant) -> bool {
         let mut probe = self.clone();
         probe.expire(config, now);
-        probe.consecutive == 0 && probe.known.is_empty() && !probe.is_locked(now)
+        probe.consecutive == 0 && probe.pending == 0 && !probe.is_locked(now)
+    }
+
+    /// Delay after `consecutive + pending` presumed failures, from `base`.
+    fn delay_from(
+        &self,
+        config: &AccountGuardConfig,
+        threshold: u32,
+        base: Instant,
+    ) -> Option<Instant> {
+        let presumed = self.consecutive.saturating_add(self.pending);
+        let delay = config.delay_after(threshold, presumed);
+        (!delay.is_zero()).then(|| deadline(base, delay))
+    }
+
+    /// Admit one attempt: refused inside the window; otherwise, once the
+    /// key has failed before, counted as in flight and the window pushed
+    /// out as if it failed. Returns whether it was counted.
+    fn admit(
+        &mut self,
+        config: &AccountGuardConfig,
+        threshold: u32,
+        now: Instant,
+    ) -> Result<bool, Instant> {
+        if let Some(not_before) = self.not_before.filter(|t| *t > now) {
+            return Err(not_before);
+        }
+        if self.consecutive == 0 {
+            return Ok(false);
+        }
+        self.pending = self.pending.saturating_add(1);
+        if let Some(next) = self.delay_from(config, threshold, now) {
+            self.not_before = Some(self.not_before.map_or(next, |t| t.max(next)));
+        }
+        Ok(true)
+    }
+
+    fn fail(&mut self, config: &AccountGuardConfig, threshold: u32, counted: bool, now: Instant) {
+        if counted {
+            self.pending = self.pending.saturating_sub(1);
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.last_failure = now;
+        if let Some(next) = self.delay_from(config, threshold, now) {
+            self.not_before = Some(self.not_before.map_or(next, |t| t.max(next)));
+        }
+    }
+
+    /// An attempt ended without a credential verdict: it no longer counts,
+    /// and the window shrinks back to what the real failures impose.
+    fn release(&mut self, config: &AccountGuardConfig, threshold: u32) {
+        self.pending = self.pending.saturating_sub(1);
+        self.not_before = self.delay_from(config, threshold, self.last_failure);
     }
 }
 
+/// Which in-flight counters an admitted attempt incremented. Hand it back
+/// with the outcome (or to [`LoginGuard::release`]) so exactly those are
+/// decremented.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reservation {
+    pair: bool,
+    account: bool,
+}
+
+impl Reservation {
+    /// No in-flight counter (an outcome recorded without an admission).
+    pub const NONE: Self = Self {
+        pair: false,
+        account: false,
+    };
+}
+
+/// Sources that logged in successfully to one account, with when.
+type KnownSources = Vec<(IpAddr, Instant)>;
+
 struct State {
     sources: HashMap<IpAddr, SourceEntry>,
-    pairs: HashMap<PairKey, PairEntry>,
-    accounts: HashMap<PrincipalKey, AccountEntry>,
+    pairs: HashMap<PairKey, DelayEntry>,
+    accounts: HashMap<PrincipalKey, DelayEntry>,
+    /// Kept apart from `accounts` so a spray of failures cannot evict an
+    /// owner's known sources.
+    known: HashMap<PrincipalKey, KnownSources>,
     last_sweep: Instant,
     audit_tokens: f64,
     audit_updated: Instant,
@@ -828,6 +842,7 @@ impl LoginGuard {
                 sources: HashMap::new(),
                 pairs: HashMap::new(),
                 accounts: HashMap::new(),
+                known: HashMap::new(),
                 last_sweep: now,
                 audit_tokens: BAN_AUDIT_BURST,
                 audit_updated: now,
@@ -867,8 +882,7 @@ impl LoginGuard {
                 AccountDelayMode::On => true,
                 AccountDelayMode::Off => false,
             };
-        let all_sources = trusted && delay_on && config.all_sources_threshold > 0;
-        let account_wide = all_sources || config.lock_enabled();
+        let account_wide = self.all_sources_threshold() > 0 || config.lock_enabled();
         (delay_on || account_wide).then(|| Subject {
             source: self.tracked_source(source),
             account: principal_key(principal),
@@ -878,26 +892,48 @@ impl LoginGuard {
     }
 
     fn all_sources_threshold(&self) -> u32 {
-        if self.trusted_sources() && self.config.account.delay_mode != AccountDelayMode::Off {
-            self.config.account.all_sources_threshold
+        let config = &self.config.account;
+        let delay_on = config.delay_threshold > 0 && config.delay_mode != AccountDelayMode::Off;
+        if self.trusted_sources() && delay_on {
+            config.all_sources_threshold
         } else {
             0
         }
     }
 
+    fn is_known(
+        state: &State,
+        subject: &Subject,
+        config: &AccountGuardConfig,
+        now: Instant,
+    ) -> bool {
+        let Some(ip) = subject.source else {
+            return false;
+        };
+        state.known.get(&subject.account).is_some_and(|known| {
+            known.iter().any(|(known, at)| {
+                *known == ip && now.saturating_duration_since(*at) < config.known_source_ttl
+            })
+        })
+    }
+
     /// Admit one login attempt. Refuses a banned source, a locked account,
     /// or an attempt inside its delay window, before any credential work.
-    /// An admitted attempt is counted as in flight (a presumed failure)
-    /// until its outcome is recorded, so parallel attempts cannot run ahead
-    /// of the delay.
-    pub fn check(&self, principal: &str, source: Option<IpAddr>) -> Result<(), LoginRateLimited> {
+    /// Once a key has failed, an admitted attempt counts as in flight (a
+    /// presumed failure) until its outcome or [`Self::release`] hands the
+    /// returned [`Reservation`] back, so parallel attempts cannot run ahead
+    /// of the delay. Creates no entry.
+    pub fn check(
+        &self,
+        principal: &str,
+        source: Option<IpAddr>,
+    ) -> Result<Reservation, LoginRateLimited> {
         let banned_source = self.tracked_source(source);
         let subject = self.subject(principal, source);
         if banned_source.is_none() && subject.is_none() {
-            return Ok(());
+            return Ok(Reservation::NONE);
         }
         let now = self.clock.now();
-        let max_keys = self.config.max_tracked_keys.max(1);
         let config = &self.config.account;
         let mut state = self.state.lock();
         if let Some(ip) = banned_source {
@@ -915,54 +951,69 @@ impl LoginGuard {
             }
         }
         let Some(subject) = subject else {
-            return Ok(());
+            return Ok(Reservation::NONE);
         };
+        let refuse = |counters: &Counters, scope, until: Instant| {
+            counters.bump(match scope {
+                LoginRateScope::AccountLock => LoginGuardCounter::RefusedAccountLock,
+                _ => LoginGuardCounter::RefusedAccountDelay,
+            });
+            Err(LoginRateLimited {
+                scope,
+                retry_after_secs: ceil_secs(until - now),
+            })
+        };
+        let pair_key = PairKey {
+            account: subject.account,
+            source: subject.source,
+        };
+        // Look at every tier before reserving any, so a refusal leaves no
+        // in-flight count behind.
+        let known = Self::is_known(&state, &subject, config, now);
+        let all_sources = self.all_sources_threshold();
         if subject.account_wide {
             if let Some(entry) = state.accounts.get_mut(&subject.account) {
                 entry.expire(config, now);
                 if let Some(until) = entry.locked_until.filter(|until| *until > now) {
-                    self.counters.bump(LoginGuardCounter::RefusedAccountLock);
-                    return Err(LoginRateLimited {
-                        scope: LoginRateScope::AccountLock,
-                        retry_after_secs: ceil_secs(until - now),
-                    });
+                    return refuse(&self.counters, LoginRateScope::AccountLock, until);
                 }
-                let known = subject.source.is_some_and(|ip| entry.is_known(ip));
-                if let Some(not_before) = entry.not_before.filter(|t| *t > now && !known) {
-                    self.counters.bump(LoginGuardCounter::RefusedAccountDelay);
-                    return Err(LoginRateLimited {
-                        scope: LoginRateScope::AccountDelay,
-                        retry_after_secs: ceil_secs(not_before - now),
-                    });
+                if let Some(until) = entry.not_before.filter(|t| *t > now && !known) {
+                    return refuse(&self.counters, LoginRateScope::AccountDelay, until);
                 }
             }
         }
-        if !subject.pair {
-            return Ok(());
+        if subject.pair {
+            if let Some(entry) = state.pairs.get_mut(&pair_key) {
+                entry.expire(config, now);
+                if let Some(until) = entry.not_before.filter(|t| *t > now) {
+                    return refuse(&self.counters, LoginRateScope::AccountDelay, until);
+                }
+            }
         }
-        let key = PairKey {
-            account: subject.account,
-            source: subject.source,
-        };
-        let entry = pair_entry(&mut state.pairs, key, config, now, max_keys);
-        entry.expire(config, now);
-        if let Some(not_before) = entry.not_before.filter(|t| *t > now) {
-            self.counters.bump(LoginGuardCounter::RefusedAccountDelay);
-            return Err(LoginRateLimited {
-                scope: LoginRateScope::AccountDelay,
-                retry_after_secs: ceil_secs(not_before - now),
-            });
+        let mut reservation = Reservation::NONE;
+        if subject.pair {
+            if let Some(entry) = state.pairs.get_mut(&pair_key) {
+                let threshold = config.delay_threshold;
+                reservation.pair = entry.admit(config, threshold, now).unwrap_or(false);
+            }
         }
-        entry.pending = entry.pending.saturating_add(1);
-        entry.pending_since = now;
-        entry.push_back_next(config, now);
-        Ok(())
+        if subject.account_wide && all_sources > 0 && !known {
+            if let Some(entry) = state.accounts.get_mut(&subject.account) {
+                reservation.account = entry.admit(config, all_sources, now).unwrap_or(false);
+            }
+        }
+        Ok(reservation)
     }
 
     /// Record a failed login (bad password or proof, unknown or disabled
-    /// account) for an attempt `check` admitted. Returns the bans it
-    /// started, at most one per scope.
-    pub fn record_failure(&self, principal: &str, source: Option<IpAddr>) -> Vec<LoginBan> {
+    /// account). `reservation` is what [`Self::check`] returned for it.
+    /// Returns the bans it started, at most one per scope.
+    pub fn record_failure(
+        &self,
+        principal: &str,
+        source: Option<IpAddr>,
+        reservation: Reservation,
+    ) -> Vec<LoginBan> {
         let banned_source = self.tracked_source(source);
         let subject = self.subject(principal, source);
         if banned_source.is_none() && subject.is_none() {
@@ -988,15 +1039,13 @@ impl LoginGuard {
                     account: subject.account,
                     source: subject.source,
                 };
-                let entry = pair_entry(&mut state.pairs, key, config, now, max_keys);
+                let entry = delay_entry(&mut state.pairs, key, config, now, max_keys);
                 entry.expire(config, now);
-                entry.pending = entry.pending.saturating_sub(1);
-                entry.consecutive = entry.consecutive.saturating_add(1);
-                entry.last_failure = now;
-                entry.push_back_next(config, now);
+                entry.fail(config, config.delay_threshold, reservation.pair, now);
             }
             if subject.account_wide {
-                if let Some(ban) = self.account_failure(&mut state, subject.account, now, max_keys)
+                if let Some(ban) =
+                    self.account_failure(&mut state, subject.account, reservation, now, max_keys)
                 {
                     bans.push(ban);
                 }
@@ -1011,7 +1060,12 @@ impl LoginGuard {
     /// Record a successful login: the `(account, source)` delay and the
     /// account's consecutive failures are cleared, and a trusted source
     /// becomes known to the account. The source's ban failures are kept.
-    pub fn record_success(&self, principal: &str, source: Option<IpAddr>) {
+    pub fn record_success(
+        &self,
+        principal: &str,
+        source: Option<IpAddr>,
+        reservation: Reservation,
+    ) {
         let Some(subject) = self.subject(principal, source) else {
             return;
         };
@@ -1026,19 +1080,72 @@ impl LoginGuard {
         if !subject.account_wide {
             return;
         }
-        if subject.source.is_none() && !state.accounts.contains_key(&subject.account) {
+        if let Some(entry) = state.accounts.get_mut(&subject.account) {
+            if reservation.account {
+                entry.pending = entry.pending.saturating_sub(1);
+            }
+            entry.expire(config, now);
+            entry.consecutive = 0;
+            entry.not_before = None;
+        }
+        let Some(ip) = subject.source else {
+            return;
+        };
+        if self.all_sources_threshold() == 0 {
             return;
         }
-        let entry = account_entry(&mut state.accounts, subject.account, config, now, max_keys);
-        entry.expire(config, now);
-        entry.consecutive = 0;
-        entry.not_before = None;
-        if let Some(ip) = subject.source {
-            entry.known.retain(|(known, _)| *known != ip);
-            if entry.known.len() >= MAX_KNOWN_SOURCES {
-                entry.known.remove(0);
+        if !state.known.contains_key(&subject.account) && state.known.len() >= max_keys {
+            // Only successes create known sources: drop the stalest owner.
+            let ttl = config.known_source_ttl;
+            state.known.retain(|_, known| {
+                known.retain(|(_, at)| now.saturating_duration_since(*at) < ttl);
+                !known.is_empty()
+            });
+            if state.known.len() >= max_keys {
+                let stalest = state
+                    .known
+                    .iter()
+                    .min_by_key(|(_, known)| known.iter().map(|(_, at)| *at).max())
+                    .map(|(key, _)| *key);
+                if let Some(key) = stalest {
+                    state.known.remove(&key);
+                }
             }
-            entry.known.push((ip, now));
+        }
+        let known = state.known.entry(subject.account).or_default();
+        known.retain(|(known, _)| *known != ip);
+        if known.len() >= MAX_KNOWN_SOURCES {
+            known.remove(0);
+        }
+        known.push((ip, now));
+    }
+
+    /// An admitted attempt ended without a credential verdict (refused by
+    /// the rate limit, account expired, connection limit, ledger outage,
+    /// client hung up): it stops counting as in flight.
+    pub fn release(&self, principal: &str, source: Option<IpAddr>, reservation: Reservation) {
+        if reservation == Reservation::NONE {
+            return;
+        }
+        let Some(subject) = self.subject(principal, source) else {
+            return;
+        };
+        let config = &self.config.account;
+        let mut state = self.state.lock();
+        if reservation.pair {
+            let key = PairKey {
+                account: subject.account,
+                source: subject.source,
+            };
+            if let Some(entry) = state.pairs.get_mut(&key) {
+                entry.release(config, config.delay_threshold);
+            }
+        }
+        if reservation.account {
+            let threshold = self.all_sources_threshold();
+            if let Some(entry) = state.accounts.get_mut(&subject.account) {
+                entry.release(config, threshold);
+            }
         }
     }
 
@@ -1114,20 +1221,21 @@ impl LoginGuard {
         &self,
         state: &mut State,
         key: PrincipalKey,
+        reservation: Reservation,
         now: Instant,
         max_keys: usize,
     ) -> Option<LoginBan> {
         let config = &self.config.account;
         let all_sources = self.all_sources_threshold();
-        let entry = account_entry(&mut state.accounts, key, config, now, max_keys);
+        let entry = delay_entry(&mut state.accounts, key, config, now, max_keys);
         entry.expire(config, now);
         if entry.is_locked(now) {
+            if reservation.account {
+                entry.pending = entry.pending.saturating_sub(1);
+            }
             return None;
         }
-        entry.consecutive = entry.consecutive.saturating_add(1);
-        entry.last_failure = now;
-        let delay = config.delay_after(all_sources, entry.consecutive);
-        entry.not_before = (!delay.is_zero()).then(|| deadline(now, delay));
+        entry.fail(config, all_sources, reservation.account, now);
         if !config.lock_enabled() || entry.consecutive < config.lock_failures {
             return None;
         }
@@ -1167,10 +1275,15 @@ impl LoginGuard {
         state.sources.retain(|_, e| !e.is_idle(source, now));
         state.pairs.retain(|_, e| !e.is_idle(account, now));
         state.accounts.retain(|_, e| !e.is_idle(account, now));
+        let ttl = account.known_source_ttl;
+        state.known.retain(|_, known| {
+            known.retain(|(_, at)| now.saturating_duration_since(*at) < ttl);
+            !known.is_empty()
+        });
         state.last_sweep = now;
     }
 
-    /// Entries held: `(sources, accounts)`, where accounts counts both the
+    /// Entries held: `(sources, accounts)`, where accounts counts the
     /// per-source and the account-wide entries.
     pub fn tracked_keys(&self) -> (usize, usize) {
         let state = self.state.lock();
@@ -1216,25 +1329,22 @@ impl LoginGuard {
             .pairs
             .iter()
             .filter(|(_, e)| !e.is_idle(config, now))
-            .map(|(key, e)| AccountView {
-                key: hex::encode(key.account),
-                source: key.source,
-                consecutive_failures: e.consecutive,
-                delayed_for_secs: remaining(e.not_before),
-                locked_for_secs: None,
-            });
+            .map(|(key, e)| (key.account, key.source, e));
         let accounts = state
             .accounts
             .iter()
-            .filter(|(_, e)| e.consecutive > 0 || e.is_locked(now))
-            .map(|(key, e)| AccountView {
+            .filter(|(_, e)| !e.is_idle(config, now))
+            .map(|(key, e)| (*key, None, e));
+        let mut accounts: Vec<AccountView> = pairs
+            .chain(accounts)
+            .map(|(key, source, e)| AccountView {
                 key: hex::encode(key),
-                source: None,
+                source,
                 consecutive_failures: e.consecutive,
                 delayed_for_secs: remaining(e.not_before),
                 locked_for_secs: remaining(e.locked_until),
-            });
-        let mut accounts: Vec<AccountView> = pairs.chain(accounts).collect();
+            })
+            .collect();
         accounts.sort_by_key(|v| std::cmp::Reverse((v.locked_for_secs, v.consecutive_failures)));
         (sources, accounts)
     }
@@ -1251,71 +1361,42 @@ impl LoginGuard {
         let mut state = self.state.lock();
         let before = state.pairs.len();
         state.pairs.retain(|pair, _| pair.account != key);
-        let mut released = before - state.pairs.len();
-        if let Some(entry) = state.accounts.get_mut(&key) {
-            if entry.consecutive > 0 || entry.locked_until.is_some() {
-                released += 1;
-            }
-            entry.consecutive = 0;
-            entry.not_before = None;
-            entry.locked_until = None;
-        }
-        released
+        let released = before - state.pairs.len();
+        released + usize::from(state.accounts.remove(&key).is_some())
     }
 
-    /// Forget everything. Returns how many entries were dropped.
+    /// Forget everything, known sources included. Returns how many entries
+    /// were dropped.
     pub fn release_all(&self) -> usize {
         let mut state = self.state.lock();
         let dropped = state.sources.len() + state.pairs.len() + state.accounts.len();
         state.sources.clear();
         state.pairs.clear();
         state.accounts.clear();
+        state.known.clear();
         dropped
     }
 }
 
-fn pair_entry<'a>(
-    pairs: &'a mut HashMap<PairKey, PairEntry>,
-    key: PairKey,
+fn delay_entry<'a, K: Eq + Hash + Clone>(
+    map: &'a mut HashMap<K, DelayEntry>,
+    key: K,
     config: &AccountGuardConfig,
     now: Instant,
     max_keys: usize,
-) -> &'a mut PairEntry {
-    if !pairs.contains_key(&key) && pairs.len() >= max_keys {
+) -> &'a mut DelayEntry {
+    if !map.contains_key(&key) && map.len() >= max_keys {
         make_room(
-            pairs,
+            map,
             max_keys,
             |e| e.is_idle(config, now),
             |e| {
-                let active = e.is_delayed(now) || e.pending > 0;
+                let active = e.is_locked(now) || e.is_delayed(now) || e.pending > 0;
                 (active, e.consecutive, e.last_failure)
             },
         );
     }
-    pairs.entry(key).or_insert_with(|| PairEntry::new(now))
-}
-
-fn account_entry<'a>(
-    accounts: &'a mut HashMap<PrincipalKey, AccountEntry>,
-    key: PrincipalKey,
-    config: &AccountGuardConfig,
-    now: Instant,
-    max_keys: usize,
-) -> &'a mut AccountEntry {
-    if !accounts.contains_key(&key) && accounts.len() >= max_keys {
-        make_room(
-            accounts,
-            max_keys,
-            |e| e.is_idle(config, now),
-            |e| {
-                let active = e.is_locked(now) || e.is_delayed(now);
-                (active, e.consecutive, e.last_failure)
-            },
-        );
-    }
-    accounts
-        .entry(key)
-        .or_insert_with(|| AccountEntry::new(now))
+    map.entry(key).or_insert_with(|| DelayEntry::new(now))
 }
 
 /// Free room for one more key: drop idle entries first (lossless), then the
@@ -1409,13 +1490,13 @@ mod tests {
     }
 
     fn fail(guard: &LoginGuard, principal: &str, source: Option<IpAddr>) -> Vec<LoginBan> {
-        guard.check(principal, source).expect("admitted");
-        guard.record_failure(principal, source)
+        let reservation = guard.check(principal, source).expect("admitted");
+        guard.record_failure(principal, source, reservation)
     }
 
     fn succeed(guard: &LoginGuard, principal: &str, source: Option<IpAddr>) {
-        guard.check(principal, source).expect("admitted");
-        guard.record_success(principal, source);
+        let reservation = guard.check(principal, source).expect("admitted");
+        guard.record_success(principal, source, reservation);
     }
 
     #[test]
@@ -1429,8 +1510,8 @@ mod tests {
         let guard = LoginGuard::new(cfg);
         for i in 0..100 {
             let _ = guard.check("svc", ip(1));
-            guard.record_failure("svc", ip(1));
-            guard.record_failure(&format!("junk-{i}"), ip(1));
+            guard.record_failure("svc", ip(1), Reservation::NONE);
+            guard.record_failure(&format!("junk-{i}"), ip(1), Reservation::NONE);
         }
         guard
             .check("svc", ip(1))
@@ -1624,18 +1705,32 @@ mod tests {
     }
 
     #[test]
-    fn abandoned_attempts_stop_counting_after_the_pending_ttl() {
+    fn released_attempts_stop_counting_as_in_flight() {
         let clock = ManualClock::new();
         let guard = LoginGuard::with_clock(account_config(3, 0), clock.clone());
-        // Three admitted attempts that never report (client hung up).
-        for _ in 0..3 {
-            guard.check("alice", None).unwrap();
-        }
+        fail(&guard, "alice", None);
+        // Two in-flight attempts on top of a real failure reach the
+        // threshold: the next one waits.
+        let first = guard.check("alice", None).unwrap();
+        let second = guard.check("alice", None).unwrap();
         assert!(guard.check("alice", None).is_err(), "presumed failures");
-        clock.advance(PENDING_TTL + Duration::from_secs(1));
+        // Both end without a verdict (rate limit, connection limit, hang-up).
+        guard.release("alice", None, first);
+        guard.release("alice", None, second);
         guard
             .check("alice", None)
-            .expect("abandoned attempts expired");
+            .expect("only the real failure counts");
+    }
+
+    #[test]
+    fn attempts_before_any_failure_are_not_in_flight() {
+        // A pool opening many connections at once with the right password
+        // is never delayed by its own attempts.
+        let guard = LoginGuard::new(trusted_config());
+        for _ in 0..100 {
+            assert_eq!(guard.check("svc", ip(7)), Ok(Reservation::NONE));
+        }
+        assert_eq!(guard.tracked_keys(), (0, 0));
     }
 
     #[test]
@@ -1663,7 +1758,9 @@ mod tests {
         assert_eq!(refused.retry_after_secs, 300);
         clock.advance(Duration::from_secs(300));
         guard.check("alice", None).expect("lock served");
-        assert!(guard.record_failure("alice", None).is_empty());
+        assert!(guard
+            .record_failure("alice", None, Reservation::NONE)
+            .is_empty());
         guard
             .check("alice", None)
             .expect("one failure after the lock");
@@ -1678,10 +1775,13 @@ mod tests {
         for name in ["exists", "does-not-exist"] {
             let mut trace = Vec::new();
             for _ in 0..6 {
-                let refusal = guard.check(name, None).err();
-                if refusal.is_none() {
-                    guard.record_failure(name, None);
-                }
+                let refusal = match guard.check(name, None) {
+                    Ok(reservation) => {
+                        guard.record_failure(name, None, reservation);
+                        None
+                    }
+                    Err(refused) => Some(refused),
+                };
                 trace.push(refusal);
             }
             seen.push(trace);
@@ -1746,8 +1846,8 @@ mod tests {
         for i in 0..50_000u32 {
             let source = Some(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)));
             let name = format!("{i:08}{}", "x".repeat(1024));
-            if guard.check(&name, source).is_ok() {
-                guard.record_failure(&name, source);
+            if let Ok(reservation) = guard.check(&name, source) {
+                guard.record_failure(&name, source, reservation);
             }
         }
         let (sources, accounts) = guard.tracked_keys();
@@ -1770,7 +1870,11 @@ mod tests {
         fail(&guard, "x", ip(200));
         clock.advance(Duration::from_secs(1));
         for i in 0..10_000u32 {
-            guard.record_failure("x", Some(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i))));
+            guard.record_failure(
+                "x",
+                Some(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i))),
+                Reservation::NONE,
+            );
         }
         assert!(guard.tracked_keys().0 <= 64);
         assert!(guard.check("x", ip(200)).is_err(), "ban kept");
@@ -1783,7 +1887,10 @@ mod tests {
         let mut audited = 0;
         for i in 0..100u32 {
             let source = Some(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)));
-            let ban = guard.record_failure("x", source).pop().unwrap();
+            let ban = guard
+                .record_failure("x", source, Reservation::NONE)
+                .pop()
+                .unwrap();
             if ban.audit {
                 audited += 1;
             }
@@ -1792,7 +1899,11 @@ mod tests {
         assert_eq!(guard.counter(LoginGuardCounter::BanAuditsSuppressed), 70);
         clock.advance(Duration::from_secs(10));
         let next = guard
-            .record_failure("x", Some(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))))
+            .record_failure(
+                "x",
+                Some(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))),
+                Reservation::NONE,
+            )
             .pop()
             .unwrap();
         assert!(next.audit);
@@ -1885,23 +1996,27 @@ mod tests {
     mod review_adversarial {
         use super::*;
 
-        /// A parallel burst gets at most `threshold` attempts through per
-        /// reset window: in-flight attempts count as failures.
+        /// Once a key has failed, a parallel burst gets no more attempts
+        /// through than the threshold allows: in-flight attempts count as
+        /// failures. (The first burst before any failure is bounded by the
+        /// rate limit; see `adv_parallel_burst_below_threshold_then_reset`
+        /// in the store tests.)
         #[test]
-        fn adv_parallel_burst_below_threshold_then_reset() {
+        fn adv_parallel_burst_after_a_failure_is_bounded() {
             let clock = ManualClock::new();
             let mut cfg = LoginGuardConfig::default();
             cfg.account.delay_mode = AccountDelayMode::On;
             let g = LoginGuard::with_clock(cfg, clock.clone());
             let mut guesses = 0u64;
             for _cycle in 0..4 {
-                let admitted = (0..1_000)
-                    .filter(|_| g.check("alice", None).is_ok())
-                    .count();
-                for _ in 0..admitted {
-                    g.record_failure("alice", None);
+                fail(&g, "alice", None);
+                let reservations: Vec<Reservation> = (0..1_000)
+                    .filter_map(|_| g.check("alice", None).ok())
+                    .collect();
+                for reservation in &reservations {
+                    g.record_failure("alice", None, *reservation);
                 }
-                guesses += admitted as u64;
+                guesses += 1 + reservations.len() as u64;
                 assert!(g.check("alice", None).is_err(), "delay after the burst");
                 clock.advance(DEFAULT_ACCOUNT_FAILURE_RESET + Duration::from_secs(1));
             }
@@ -1915,14 +2030,14 @@ mod tests {
             let clock = ManualClock::new();
             let g = LoginGuard::with_clock(LoginGuardConfig::default(), clock.clone());
             for _ in 0..40 {
-                let _ = g.check("svc", None);
-                g.record_failure("svc", None);
+                let reservation = g.check("svc", None).unwrap_or_default();
+                g.record_failure("svc", None, reservation);
                 clock.advance(Duration::from_secs(31));
             }
             let mut owner_ok = 0;
             for _ in 0..120 {
-                if g.check("svc", None).is_ok() {
-                    g.record_failure("svc", None);
+                if let Ok(reservation) = g.check("svc", None) {
+                    g.record_failure("svc", None, reservation);
                 }
                 clock.advance(Duration::from_millis(1));
                 if g.check("svc", None).is_ok() {
@@ -1943,21 +2058,21 @@ mod tests {
             let owner = ip(7);
             succeed(&g, "svc", owner);
             for _ in 0..40 {
-                let _ = g.check("svc", attacker);
-                g.record_failure("svc", attacker);
+                let reservation = g.check("svc", attacker).unwrap_or_default();
+                g.record_failure("svc", attacker, reservation);
                 clock.advance(Duration::from_secs(31));
             }
             let mut owner_ok = 0;
             let mut attacker_admitted = 0;
             for _ in 0..120 {
-                if g.check("svc", attacker).is_ok() {
+                if let Ok(reservation) = g.check("svc", attacker) {
                     attacker_admitted += 1;
-                    g.record_failure("svc", attacker);
+                    g.record_failure("svc", attacker, reservation);
                 }
                 clock.advance(Duration::from_millis(1));
-                if g.check("svc", owner).is_ok() {
+                if let Ok(reservation) = g.check("svc", owner) {
                     owner_ok += 1;
-                    g.record_success("svc", owner);
+                    g.record_success("svc", owner, reservation);
                 }
                 clock.advance(Duration::from_secs(30) - Duration::from_millis(1));
             }
@@ -1974,14 +2089,14 @@ mod tests {
             cfg.account.delay_mode = AccountDelayMode::On;
             let g = LoginGuard::with_clock(cfg, clock.clone());
             for _ in 0..40 {
-                g.record_failure("victim", None);
+                g.record_failure("victim", None, Reservation::NONE);
             }
             assert!(g.check("victim", None).is_err());
             for i in 0..20_000u32 {
                 let name = format!("spray-{i}");
                 for _ in 0..DEFAULT_ACCOUNT_DELAY_THRESHOLD {
                     clock.advance(Duration::from_micros(1));
-                    g.record_failure(&name, None);
+                    g.record_failure(&name, None, Reservation::NONE);
                 }
             }
             assert!(g.check("victim", None).is_err(), "victim's delay kept");
@@ -1999,10 +2114,10 @@ mod tests {
             let tenant = login_principal(Some("acme"), "alice");
             assert_ne!(platform, tenant);
             for _ in 0..10 {
-                g.record_failure(&tenant, None);
+                g.record_failure(&tenant, None, Reservation::NONE);
             }
             assert!(g.check(&tenant, None).is_err());
-            g.record_success(&platform, None);
+            g.record_success(&platform, None, Reservation::NONE);
             assert!(g.check(&tenant, None).is_err(), "victim delay kept");
         }
 
@@ -2018,13 +2133,82 @@ mod tests {
             let mut longest = Duration::ZERO;
             for _ban in 0..5 {
                 for _ in 0..5 {
-                    for ban in g.record_failure("junk", nat) {
+                    for ban in g.record_failure("junk", nat, Reservation::NONE) {
                         longest = longest.max(ban.duration);
                     }
                 }
                 clock.advance(longest + Duration::from_secs(1));
             }
             assert_eq!(longest, DEFAULT_SOURCE_MAX_TIME);
+        }
+    }
+
+    /// Second round of the #3281 review, inverted.
+    mod review_delta_known_source {
+        use super::*;
+
+        fn nth(n: u32) -> Option<IpAddr> {
+            Some(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)))
+        }
+
+        /// A spray of one-failure accounts cannot evict the owner's known
+        /// source: the all-sources tier still exempts it.
+        #[test]
+        fn review_known_source_evicted_then_owner_delayed() {
+            let clock = ManualClock::new();
+            let mut cfg = LoginGuardConfig {
+                max_tracked_keys: 1_000,
+                ..LoginGuardConfig::default()
+            };
+            cfg.source.enabled = true;
+            let g = LoginGuard::with_clock(cfg, clock.clone());
+            let victim_ip = nth(1);
+            succeed(&g, "p:victim", victim_ip);
+            let mut n = 10;
+            for i in 0..2_000u32 {
+                clock.advance(Duration::from_micros(1));
+                n += 1;
+                let name = format!("p:spray-{i}");
+                if let Ok(reservation) = g.check(&name, nth(n)) {
+                    g.record_failure(&name, nth(n), reservation);
+                }
+            }
+            for _ in 0..DEFAULT_ALL_SOURCES_THRESHOLD {
+                n += 1;
+                clock.advance(Duration::from_micros(1));
+                if let Ok(reservation) = g.check("p:victim", nth(n)) {
+                    g.record_failure("p:victim", nth(n), reservation);
+                }
+            }
+            assert!(
+                g.check("p:victim", nth(n + 1)).is_err(),
+                "unknown sources are delayed"
+            );
+            g.check("p:victim", victim_ip)
+                .expect("the owner's known source survived the spray");
+        }
+
+        /// The all-sources tier reserves its window: when it opens, one
+        /// fresh source gets in, not all of them.
+        #[test]
+        fn review_all_sources_tier_parallel_at_window_open() {
+            let clock = ManualClock::new();
+            let mut cfg = LoginGuardConfig::default();
+            cfg.source.enabled = true;
+            let g = LoginGuard::with_clock(cfg, clock.clone());
+            let mut n = 100;
+            for _ in 0..DEFAULT_ALL_SOURCES_THRESHOLD + 30 {
+                n += 1;
+                if let Ok(reservation) = g.check("p:victim", nth(n)) {
+                    g.record_failure("p:victim", nth(n), reservation);
+                }
+                clock.advance(Duration::from_secs(31));
+            }
+            clock.advance(Duration::from_secs(31));
+            let admitted = (0..500u32)
+                .filter(|k| g.check("p:victim", nth(10_000 + k)).is_ok())
+                .count();
+            assert_eq!(admitted, 1);
         }
     }
 }

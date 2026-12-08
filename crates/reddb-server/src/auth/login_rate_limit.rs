@@ -56,6 +56,14 @@ pub const DEFAULT_PRINCIPAL_REFILL_PER_SEC: f64 = 1.0;
 pub const DEFAULT_SOURCE_BURST: u32 = 0;
 /// Refill for one source address (tokens per second) once its burst is set.
 pub const DEFAULT_SOURCE_REFILL_PER_SEC: f64 = 2.0;
+/// Default burst for SCRAM logins of one principal. SCRAM costs the server
+/// a few HMACs, not Argon2, and a connection pool opens all its
+/// connections at once; a successful exchange refunds its token, so only
+/// failures drain this bucket.
+pub const DEFAULT_SCRAM_BURST: u32 = 100;
+/// Refill for SCRAM logins of one principal (tokens per second): the
+/// sustained rate of failed SCRAM proofs one account accepts.
+pub const DEFAULT_SCRAM_REFILL_PER_SEC: f64 = 1.0;
 /// Default cap on tracked keys per scope.
 pub const DEFAULT_MAX_TRACKED_KEYS: usize = 10_000;
 /// Minimum spacing between two warnings for the same key.
@@ -67,6 +75,8 @@ pub const ENV_PRINCIPAL_BURST: &str = "REDDB_AUTH_LOGIN_PRINCIPAL_BURST";
 pub const ENV_PRINCIPAL_REFILL_PER_SEC: &str = "REDDB_AUTH_LOGIN_PRINCIPAL_REFILL_PER_SEC";
 pub const ENV_SOURCE_BURST: &str = "REDDB_AUTH_LOGIN_SOURCE_BURST";
 pub const ENV_SOURCE_REFILL_PER_SEC: &str = "REDDB_AUTH_LOGIN_SOURCE_REFILL_PER_SEC";
+pub const ENV_SCRAM_BURST: &str = "REDDB_AUTH_LOGIN_SCRAM_BURST";
+pub const ENV_SCRAM_REFILL_PER_SEC: &str = "REDDB_AUTH_LOGIN_SCRAM_REFILL_PER_SEC";
 pub const ENV_MAX_TRACKED_KEYS: &str = "REDDB_AUTH_LOGIN_RATE_MAX_KEYS";
 
 /// Stable machine-readable code carried by every throttled login.
@@ -89,6 +99,8 @@ impl BucketLimit {
 pub struct LoginRateLimitConfig {
     pub principal: BucketLimit,
     pub source: BucketLimit,
+    /// SCRAM logins per principal, refunded on success.
+    pub scram: BucketLimit,
     pub max_tracked_keys: usize,
     pub warn_interval: Duration,
 }
@@ -103,6 +115,10 @@ impl Default for LoginRateLimitConfig {
             source: BucketLimit {
                 burst: DEFAULT_SOURCE_BURST,
                 refill_per_sec: DEFAULT_SOURCE_REFILL_PER_SEC,
+            },
+            scram: BucketLimit {
+                burst: DEFAULT_SCRAM_BURST,
+                refill_per_sec: DEFAULT_SCRAM_REFILL_PER_SEC,
             },
             max_tracked_keys: DEFAULT_MAX_TRACKED_KEYS,
             warn_interval: DEFAULT_WARN_INTERVAL,
@@ -138,6 +154,16 @@ impl LoginRateLimitConfig {
             override_rate(
                 &mut config.source.refill_per_sec,
                 ENV_SOURCE_REFILL_PER_SEC,
+                &value,
+            );
+        }
+        if let Some(value) = read(ENV_SCRAM_BURST) {
+            override_value(&mut config.scram.burst, ENV_SCRAM_BURST, &value);
+        }
+        if let Some(value) = read(ENV_SCRAM_REFILL_PER_SEC) {
+            override_rate(
+                &mut config.scram.refill_per_sec,
+                ENV_SCRAM_REFILL_PER_SEC,
                 &value,
             );
         }
@@ -372,6 +398,7 @@ pub(crate) fn source_key(ip: IpAddr) -> IpAddr {
 struct Maps {
     principals: BucketMap<PrincipalKey>,
     sources: BucketMap<IpAddr>,
+    scram: BucketMap<PrincipalKey>,
 }
 
 pub struct LoginRateLimiter {
@@ -400,6 +427,7 @@ impl LoginRateLimiter {
         Self {
             maps: Mutex::new(Maps {
                 principals: BucketMap::new(config.principal, now),
+                scram: BucketMap::new(config.scram, now),
                 sources: BucketMap::new(config.source, now),
             }),
             config,
@@ -509,6 +537,50 @@ impl LoginRateLimiter {
             }
         }
         Ok(())
+    }
+}
+
+impl LoginRateLimiter {
+    /// Admit one SCRAM exchange for `principal`: one token from its SCRAM
+    /// bucket. The source bucket does not apply (it bounds Argon2 work,
+    /// and the failed-login guard bans sources by failures). Refund the
+    /// token with [`Self::refund_scram`] when the exchange succeeds.
+    pub fn check_scram(&self, principal: &str) -> Result<(), LoginRateLimited> {
+        if !self.config.scram.is_enabled() {
+            return Ok(());
+        }
+        let key = principal_key(principal);
+        let now = self.clock.now();
+        let max_keys = self.config.max_tracked_keys.max(1);
+        let warn_interval = self.config.warn_interval;
+        let mut maps = self.maps.lock();
+        let limit = maps.scram.limit;
+        let bucket = maps.scram.bucket(&key, now, max_keys);
+        if bucket.tokens < 1.0 {
+            let refused = LoginRateLimited {
+                scope: LoginRateScope::Principal,
+                retry_after_secs: bucket.retry_after_secs(limit),
+            };
+            self.rejected_principal.fetch_add(1, Ordering::Relaxed);
+            warn_throttled(bucket, now, warn_interval, refused, &hex::encode(key));
+            return Err(refused);
+        }
+        bucket.tokens -= 1.0;
+        Ok(())
+    }
+
+    /// Give back the token of a SCRAM exchange that succeeded, so a pool's
+    /// successful connections never drain the bucket; only failures do.
+    pub fn refund_scram(&self, principal: &str) {
+        if !self.config.scram.is_enabled() {
+            return;
+        }
+        let key = principal_key(principal);
+        let mut maps = self.maps.lock();
+        let burst = f64::from(maps.scram.limit.burst);
+        if let Some(bucket) = maps.scram.buckets.get_mut(&key) {
+            bucket.tokens = (bucket.tokens + 1.0).min(burst);
+        }
     }
 }
 

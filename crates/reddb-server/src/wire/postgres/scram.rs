@@ -202,14 +202,14 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     store: &Arc<AuthStore>,
     id: UserId,
     binding: Option<&[u8]>,
-    source: Option<std::net::IpAddr>,
+    attempt: crate::auth::store::LoginAttempt,
 ) -> Result<Option<PgAuthContext>, PgWireError> {
     let stored = store.lookup_scram_verifier(&id);
     let dummy = dummy_verifier(&id)?;
     let signature = proof(stream, stored.as_ref().unwrap_or(&dummy), binding).await?;
     let proven = signature.as_ref().and(stored.as_ref());
     let finished = store.finish_pg_scram(&id, proven);
-    store.record_login_outcome(id.tenant.as_deref(), &id.username, source, &finished);
+    store.record_login_outcome(attempt, &finished);
     let Ok((role, lease)) = finished else {
         super::server::send_error(stream, "28P01", "password authentication failed").await?;
         return Ok(None);

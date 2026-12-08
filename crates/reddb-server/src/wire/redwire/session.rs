@@ -1810,15 +1810,20 @@ where
     };
     // The failed-login guard runs before the verifier lookup, so a banned
     // source or a delayed account gets no salt and no proof check.
+    // An exchange that errors out or is abandoned drops `attempt`, which
+    // releases it.
     let source = crate::wire::admission::connection_peer();
-    if let Err(err) = store.admit_login(None, &username, source) {
-        let reason = match err {
-            crate::auth::AuthError::RateLimited(_) => err.to_string(),
-            _ => "authentication refused".to_string(),
-        };
-        send_auth_refusal(stream, client_first.correlation_id, &reason).await?;
-        return Ok(None);
-    }
+    let attempt = match store.admit_scram_login(None, &username, source) {
+        Ok(attempt) => attempt,
+        Err(err) => {
+            let reason = match err {
+                crate::auth::AuthError::RateLimited(_) => err.to_string(),
+                _ => "authentication refused".to_string(),
+            };
+            send_auth_refusal(stream, client_first.correlation_id, &reason).await?;
+            return Ok(None);
+        }
+    };
     let verifier = store.lookup_scram_verifier_global(&username);
     let (challenge_correlation_id, challenge_payload) =
         match handshake.step(ScramServerInput::Verifier(verifier)) {
@@ -1847,7 +1852,7 @@ where
                 username: proven,
                 server_signature,
             } => {
-                store.record_login_outcome::<()>(None, &username, source, &Ok(()));
+                store.record_login_outcome::<()>(attempt, &Ok(()));
                 (correlation_id, proven, server_signature)
             }
             ScramServerOutput::Failed {
@@ -1855,9 +1860,7 @@ where
                 reason,
             } => {
                 store.record_login_outcome::<()>(
-                    None,
-                    &username,
-                    source,
+                    attempt,
                     &Err(crate::auth::AuthError::InvalidCredentials),
                 );
                 let fail = encode_frame(&reply_frame_or_io_error(
