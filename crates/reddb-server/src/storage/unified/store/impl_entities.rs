@@ -657,6 +657,23 @@ impl UnifiedStore {
         Ok(())
     }
 
+    pub(crate) fn publish_aux_metadata_and_rows(
+        &self,
+        bytes: Vec<u8>,
+        rows: RowPublication,
+    ) -> Result<(), StoreError> {
+        let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(&bytes)
+            .map_err(|err| StoreError::Serialization(err.to_string()))?;
+        let _publication = self.vault_publication_lock.lock();
+        let mut actions = DeferredStoreWalActions::default();
+        actions.push(StoreWalAction::SetAuxMetadata {
+            bytes: bytes.clone(),
+        });
+        self.publish_control_rows(rows, actions)?;
+        self.resident.set_aux_metadata(bytes);
+        Ok(())
+    }
+
     /// Read the opaque store-level auxiliary metadata blob. Empty when unset.
     pub fn aux_metadata(&self) -> Vec<u8> {
         self.resident.aux_metadata()
