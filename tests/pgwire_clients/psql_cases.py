@@ -90,13 +90,13 @@ CASES = [
             id TEXT PRIMARY KEY, policy_id TEXT, source_resource TEXT, destination_resource TEXT
         );
         INSERT INTO policies VALUES ('local', 'account'), ('remote', 'unrelated');
-        INSERT INTO policy_rules VALUES ('dest', 'local', NULL, '{"id":"peer"}'),
-            ('source', 'local', '{"id":"peer"}', NULL), ('remote-peer', 'remote', '{"id":"peer"}', NULL),
-            ('different', 'local', '{"id":"other"}', NULL), ('empty', 'local', NULL, NULL);
-        SELECT * FROM "policy_rules" WHERE policy_id IN (
+        INSERT INTO policy_rules VALUES ('dest', 'local', NULL, '{"ID":"peer"}'),
+            ('source', 'local', '{"ID":"peer"}', NULL), ('remote-peer', 'remote', '{"ID":"peer"}', NULL),
+            ('different', 'local', '{"ID":"other"}', NULL), ('empty', 'local', NULL, NULL);
+        SELECT id, policy_id, source_resource, destination_resource FROM "policy_rules" WHERE policy_id IN (
             SELECT "id" FROM "policies" WHERE account_id = $1
         ) AND ((source_resource LIKE $2 OR destination_resource LIKE $3))
-        ORDER BY id \bind account '%peer%' '%peer%' \g
+        ORDER BY id \bind account '%"ID":"peer"%' '%"ID":"peer"%' \g
     """),
     ("concurrent_index", """
         CREATE TABLE matrix_indexed (id INTEGER PRIMARY KEY, label TEXT);

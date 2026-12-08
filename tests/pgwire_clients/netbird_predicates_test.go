@@ -64,9 +64,9 @@ func TestNetBirdStorePredicates(t *testing.T) {
 			"CREATE TABLE policies (id TEXT PRIMARY KEY, account_id TEXT)",
 			"CREATE TABLE policy_rules (id TEXT PRIMARY KEY, policy_id TEXT, source_resource TEXT, destination_resource TEXT)",
 			"INSERT INTO policies VALUES ('local', 'account'), ('remote', 'unrelated')",
-			`INSERT INTO policy_rules VALUES ('dest', 'local', NULL, '{"id":"peer"}'),
-				('source', 'local', '{"id":"peer"}', NULL), ('remote-peer', 'remote', '{"id":"peer"}', NULL),
-				('different', 'local', '{"id":"other"}', NULL), ('empty', 'local', NULL, NULL)`,
+			`INSERT INTO policy_rules VALUES ('dest', 'local', NULL, '{"ID":"peer"}'),
+				('source', 'local', '{"ID":"peer"}', NULL), ('remote-peer', 'remote', '{"ID":"peer"}', NULL),
+				('different', 'local', '{"ID":"other"}', NULL), ('empty', 'local', NULL, NULL)`,
 		} {
 			if _, err := conn.Exec(ctx, sql); err != nil {
 				t.Fatal(err)
@@ -89,15 +89,22 @@ func TestNetBirdStorePredicates(t *testing.T) {
 			{"account", []string{"dest", "source"}},
 			{"unrelated", []string{"remote-peer"}},
 		} {
-			rows, err := conn.Query(ctx, lookup, account.id, `%"id":"peer"%`, `%"id":"peer"%`)
+			rows, err := conn.Query(ctx, lookup, account.id, `%"ID":"peer"%`, `%"ID":"peer"%`)
 			if err != nil {
 				t.Fatal(err)
 			}
 			ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
-				var id, policyID string
-				var source, destination *string
-				err := row.Scan(&id, &policyID, &source, &destination)
-				return id, err
+				// NetBird maps columns by name. Keep the exact wildcard query
+				// while allowing the system columns RedDB includes in its rows.
+				fields, err := pgx.RowToMap(row)
+				if err != nil {
+					return "", err
+				}
+				id, ok := fields["id"].(string)
+				if !ok {
+					return "", fmt.Errorf("expected a text policy rule ID, got %T", fields["id"])
+				}
+				return id, nil
 			})
 			if err != nil {
 				t.Fatal(err)
