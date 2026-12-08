@@ -30,6 +30,8 @@ def compare(reference, executable):
             outcome = "invalid_control"
         elif actual["status"] == "ok" and actual["output"] == expected["output"]:
             outcome = "match"
+        elif actual["status"] == "protocol_error":
+            outcome = "protocol_error"
         elif actual["status"] in {"timeout", "client_error"}:
             outcome = "test_error"
         elif actual["status"] == "ok":
