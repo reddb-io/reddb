@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Mutex, Weak};
 
@@ -390,4 +390,163 @@ fn a_sorted_batch_reaches_each_leaf_once() {
         .map(|(key, _)| u64::from_be_bytes(key.try_into().expect("key")))
         .collect();
     assert_eq!(keys, (0..12_000).collect::<Vec<u64>>());
+}
+
+// Deletes and splits over keys of very different lengths must never ask an
+// interior page to hold more than it can. A separator refreshed to a leaf's
+// new first key, a key rotated through the parent, a merge or a split by key
+// count could each grow a page past its size; the rebuild then refused with
+// "interior rebuild overflowed page" after the leaves were already written,
+// and the store fenced itself on every reopen.
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+/// Posting-shaped keys: mostly short, some near the maximum key size, all
+/// distinct. Long keys share the short keys' prefixes so they interleave.
+fn mixed_key(rng: &mut Rng, ordinal: u64, long_percent: u64) -> Vec<u8> {
+    let mut key = ordinal.to_be_bytes().to_vec();
+    if rng.below(100) < long_percent {
+        let extra = 600 + rng.below((MAX_KEY_SIZE - 600 - 8) as u64) as usize;
+        key.extend(std::iter::repeat_n(b'k', extra));
+    }
+    key
+}
+
+fn contents(tree: &BTree<PublishingPages>) -> Vec<Vec<u8>> {
+    let mut cursor = tree.cursor_first().expect("cursor");
+    let mut keys = Vec::new();
+    while let Some((key, _)) = cursor.next().expect("cursor step") {
+        keys.push(key);
+    }
+    keys
+}
+
+fn assert_interior_pages_fit(pages: &PublishingPages) {
+    for page in pages.pages.lock().expect("pages").values() {
+        if page.page_type().expect("page type") != PageType::BTreeInterior {
+            continue;
+        }
+        let (keys, _) = read_interior_keys_children(page).expect("interior decodes");
+        let used: usize = keys.iter().map(|key| 2 + 2 + key.len() + 4).sum();
+        assert!(
+            INTERIOR_DATA_OFFSET + used <= PAGE_SIZE,
+            "interior page overfull"
+        );
+    }
+}
+
+fn seeded_tree(
+    seed: u64,
+    count: u64,
+    long_percent: u64,
+) -> (Arc<PublishingPages>, BTree<PublishingPages>, Vec<Vec<u8>>) {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let mut rng = Rng(seed | 1);
+    let mut keys = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let key = mixed_key(&mut rng, ordinal, long_percent);
+        tree.insert(&key, &[]).expect("insert");
+        keys.push(key);
+    }
+    (pages, tree, keys)
+}
+
+#[test]
+fn oldest_first_posting_removal_keeps_interior_pages_within_a_page() {
+    // A retention sweep removes the oldest rows: sorted posting batches.
+    for seed in 1..=12_u64 {
+        let (pages, tree, keys) = seeded_tree(seed * 0x9E37_79B9, 6_000, 20);
+        let mut expected: BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        let mut rng = Rng(seed);
+        let mut at = 0;
+        while at < sorted.len() * 3 / 4 {
+            let batch = 1 + rng.below(400) as usize;
+            let end = (at + batch).min(sorted.len());
+            // Remove a sparse subset of the next window, like expired rows
+            // interleaved with live ones in an index ordered by value.
+            let chosen: Vec<&[u8]> = sorted[at..end]
+                .iter()
+                .filter(|_| rng.below(3) != 0)
+                .map(Vec::as_slice)
+                .collect();
+            assert!(
+                tree.delete_sorted_postings(&chosen)
+                    .unwrap_or_else(|err| panic!("seed {seed}: {err}")),
+                "seed {seed}: every chosen key exists"
+            );
+            for key in chosen {
+                expected.remove(key);
+            }
+            at = end;
+        }
+        assert_interior_pages_fit(&pages);
+        assert_eq!(contents(&tree), expected.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn random_deletes_keep_interior_pages_within_a_page() {
+    for seed in 1..=12_u64 {
+        let (pages, tree, mut keys) = seeded_tree(seed * 0x51_7CC1_B727, 5_000, 25);
+        let mut rng = Rng(seed ^ 0xDEAD_BEEF);
+        for index in (1..keys.len()).rev() {
+            keys.swap(index, rng.below(index as u64 + 1) as usize);
+        }
+        let removed = keys.split_off(keys.len() / 5);
+        for key in &removed {
+            assert!(
+                tree.delete(key)
+                    .unwrap_or_else(|err| panic!("seed {seed}: {err}")),
+                "seed {seed}: key exists"
+            );
+        }
+        assert_interior_pages_fit(&pages);
+        keys.sort();
+        assert_eq!(contents(&tree), keys);
+    }
+}
+
+#[test]
+fn interior_split_by_key_count_cannot_overfill_one_half() {
+    // Short keys first, then a run of maximum-size keys at the end of the
+    // key space: a split at the middle key would leave every long key on
+    // the right page.
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let mut expected = Vec::new();
+    let long = |ordinal: u64| {
+        let mut key = vec![0xFF];
+        key.extend(ordinal.to_be_bytes());
+        key.extend(std::iter::repeat_n(b'z', MAX_KEY_SIZE - 9));
+        key
+    };
+    for ordinal in 0..40_000_u64 {
+        let key = ordinal.to_be_bytes().to_vec();
+        tree.insert(&key, &[]).expect("short insert");
+        expected.push(key);
+    }
+    for ordinal in 0..400_u64 {
+        let key = long(ordinal);
+        tree.insert(&key, &[]).expect("long insert");
+        expected.push(key);
+    }
+    assert_interior_pages_fit(&pages);
+    expected.sort();
+    assert_eq!(contents(&tree), expected);
 }

@@ -593,12 +593,11 @@ mod reclaim;
 
 mod page_proofs;
 
+#[path = "btree/lehman_yao.rs"]
+pub mod lehman_yao;
 #[cfg(test)]
 #[path = "btree/read_budget_tests.rs"]
 mod read_budget_tests;
-
-#[path = "btree/lehman_yao.rs"]
-pub mod lehman_yao;
 
 mod reference_dictionary;
 #[path = "btree/value_layout.rs"]
@@ -746,6 +745,35 @@ fn interior_key_size(key: &[u8]) -> usize {
 
 fn interior_entries_size(keys: &[Vec<u8>]) -> usize {
     keys.iter().map(|k| interior_key_size(k)).sum()
+}
+
+/// Whether an interior page rebuilt from `keys` fits in one page: each
+/// separator costs its slot and its `[key_len][key][child]` cell. Keys vary
+/// in length, so a rebalance that rotates or refreshes a separator, or merges
+/// two pages, has to ask before it rewrites anything.
+fn interior_keys_fit<K: AsRef<[u8]>>(keys: impl IntoIterator<Item = K>) -> bool {
+    let used: usize = keys
+        .into_iter()
+        .map(|key| 2 + interior_key_size(key.as_ref()))
+        .sum();
+    INTERIOR_DATA_OFFSET + used <= PAGE_SIZE
+}
+
+/// [`interior_keys_fit`] with the separator at `index` replaced.
+fn interior_keys_fit_replacing(keys: &[Vec<u8>], index: usize, replacement: &[u8]) -> bool {
+    interior_keys_fit(keys.iter().enumerate().map(|(position, key)| {
+        if position == index {
+            replacement
+        } else {
+            key.as_slice()
+        }
+    }))
+}
+
+/// Whether a leaf rebuilt from `entries` fits in one page, measured the way
+/// the leaf split measures each half.
+fn leaf_entries_fit(entries: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    leaf_entries_size(entries) <= PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET
 }
 
 // ==================== Leaf Page Helpers ====================

@@ -1307,7 +1307,30 @@ impl<P: PageStore> BTree<P> {
 
         // The promoted separator does not stay in either side; each
         // resulting page is rebuilt through the shared slotted writer.
-        let mid = keys.len() / 2;
+        // Balance bytes, not keys: a count midpoint can put almost every
+        // long separator on one side.
+        let mut left_bytes = 0;
+        let total: usize = keys.iter().map(|key| 2 + interior_key_size(key)).sum();
+        let mut split = None;
+        let mut best_balance = usize::MAX;
+        for (mid, key) in keys.iter().enumerate() {
+            let right_bytes = total - left_bytes - (2 + interior_key_size(key));
+            if mid > 0
+                && mid + 1 < keys.len()
+                && INTERIOR_DATA_OFFSET + left_bytes <= PAGE_SIZE
+                && INTERIOR_DATA_OFFSET + right_bytes <= PAGE_SIZE
+            {
+                let balance = left_bytes.abs_diff(right_bytes);
+                if balance < best_balance {
+                    split = Some(mid);
+                    best_balance = balance;
+                }
+            }
+            left_bytes += 2 + interior_key_size(key);
+        }
+        let mid = split.ok_or_else(|| {
+            BTreeError::Corrupted("interior separators cannot fit in two pages".into())
+        })?;
         let separator = keys[mid].clone();
 
         // Create new interior node
@@ -1376,8 +1399,12 @@ impl<P: PageStore> BTree<P> {
 
         if child_index > 0 {
             if let Some((first_key, _)) = leaf_entries.first() {
+                // A delete only raises the leaf's first key, so the old
+                // separator still divides the two leaves. Keep it when the
+                // new first key is longer than the parent has room for.
                 if parent_keys.get(child_index - 1).map(|k| k.as_slice())
                     != Some(first_key.as_slice())
+                    && interior_keys_fit_replacing(&parent_keys, child_index - 1, first_key)
                 {
                     parent_keys[child_index - 1] = first_key.clone();
                     write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
@@ -1405,7 +1432,13 @@ impl<P: PageStore> BTree<P> {
                 left_entries.iter().rev(),
                 min_bytes,
             );
-            let borrowed = taken > 0;
+            // The first borrowed key becomes the separator.
+            let borrowed = taken > 0
+                && interior_keys_fit_replacing(
+                    &parent_keys,
+                    child_index - 1,
+                    &left_entries[left_entries.len() - taken].0,
+                );
             if borrowed {
                 let mut moved = left_entries.split_off(left_entries.len() - taken);
                 moved.append(&mut leaf_entries);
@@ -1442,7 +1475,11 @@ impl<P: PageStore> BTree<P> {
                 right_entries.iter(),
                 min_bytes,
             );
-            let borrowed = taken > 0;
+            // The right leaf's first remaining key becomes the separator.
+            let borrowed = taken > 0
+                && right_entries.get(taken).is_none_or(|(separator, _)| {
+                    interior_keys_fit_replacing(&parent_keys, child_index, separator)
+                });
             if borrowed {
                 leaf_entries.extend(right_entries.drain(..taken));
             }
@@ -1467,34 +1504,40 @@ impl<P: PageStore> BTree<P> {
             }
         }
 
+        // A borrow the parent had no room for leaves a merge that may not
+        // fit either; an underfull leaf is still a valid tree.
         if child_index > 0 {
             let left_id = parent_children[child_index - 1];
             let mut left = self.pager.read_page(left_id)?;
             let mut left_entries = read_leaf_entries(&left)?;
+            let kept = left_entries.len();
+            left_entries.append(&mut leaf_entries);
+            if !leaf_entries_fit(&left_entries) {
+                leaf_entries = left_entries.split_off(kept);
+            } else {
+                write_leaf_entries(&mut left, &left_entries)?;
 
-            left_entries.extend(leaf_entries);
-            write_leaf_entries(&mut left, &left_entries)?;
+                let next_leaf = read_next_leaf(&leaf);
+                set_next_leaf(&mut left, next_leaf);
+                if next_leaf != 0 {
+                    let mut next = self.pager.read_page(next_leaf)?;
+                    set_prev_leaf(&mut next, left_id);
+                    next.update_checksum();
+                    self.pager.write_page(next_leaf, next)?;
+                }
 
-            let next_leaf = read_next_leaf(&leaf);
-            set_next_leaf(&mut left, next_leaf);
-            if next_leaf != 0 {
-                let mut next = self.pager.read_page(next_leaf)?;
-                set_prev_leaf(&mut next, left_id);
-                next.update_checksum();
-                self.pager.write_page(next_leaf, next)?;
+                left.update_checksum();
+                self.pager.write_page(left_id, left)?;
+                self.pager.free_page(leaf_id)?;
+
+                parent_keys.remove(child_index - 1);
+                parent_children.remove(child_index);
+                write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
+                parent.update_checksum();
+                self.pager.write_page(parent_id, parent)?;
+
+                return Ok(Some(parent_id));
             }
-
-            left.update_checksum();
-            self.pager.write_page(left_id, left)?;
-            self.pager.free_page(leaf_id)?;
-
-            parent_keys.remove(child_index - 1);
-            parent_children.remove(child_index);
-            write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
-            parent.update_checksum();
-            self.pager.write_page(parent_id, parent)?;
-
-            return Ok(Some(parent_id));
         }
 
         if child_index + 1 < parent_children.len() {
@@ -1503,6 +1546,9 @@ impl<P: PageStore> BTree<P> {
             let right_entries = read_leaf_entries(&right)?;
 
             leaf_entries.extend(right_entries);
+            if !leaf_entries_fit(&leaf_entries) {
+                return Ok(None);
+            }
             write_leaf_entries(&mut leaf, &leaf_entries)?;
 
             let next_leaf = read_next_leaf(&right);
@@ -1584,7 +1630,10 @@ impl<P: PageStore> BTree<P> {
 
             if let Some(borrow_key) = left_keys.last().cloned() {
                 let borrow_size = interior_key_size(&borrow_key);
-                if interior_entries_size(&left_keys).saturating_sub(borrow_size) >= min_bytes {
+                // The borrowed key replaces the parent's separator.
+                if interior_entries_size(&left_keys).saturating_sub(borrow_size) >= min_bytes
+                    && interior_keys_fit_replacing(&parent_keys, child_index - 1, &borrow_key)
+                {
                     let parent_key = parent_keys[child_index - 1].clone();
                     let borrowed_key = left_keys.pop().ok_or_else(|| {
                         BTreeError::Corrupted(
@@ -1623,7 +1672,9 @@ impl<P: PageStore> BTree<P> {
 
             if let Some(borrow_key) = right_keys.first().cloned() {
                 let borrow_size = interior_key_size(&borrow_key);
-                if interior_entries_size(&right_keys).saturating_sub(borrow_size) >= min_bytes {
+                if interior_entries_size(&right_keys).saturating_sub(borrow_size) >= min_bytes
+                    && interior_keys_fit_replacing(&parent_keys, child_index, &borrow_key)
+                {
                     let parent_key = parent_keys[child_index].clone();
                     let new_parent_key = right_keys.remove(0);
                     let borrowed_child = right_children.remove(0);
@@ -1649,10 +1700,24 @@ impl<P: PageStore> BTree<P> {
             }
         }
 
+        // Merges pull the parent's separator down beside both pages' keys;
+        // an underfull interior page is still a valid tree.
+        let mut left_merge = None;
         if child_index > 0 {
             let left_id = parent_children[child_index - 1];
-            let mut left = self.pager.read_page(left_id)?;
-            let (mut left_keys, mut left_children) = read_interior_keys_children(&left)?;
+            let left = self.pager.read_page(left_id)?;
+            let (left_keys, left_children) = read_interior_keys_children(&left)?;
+            let fits = interior_keys_fit(
+                left_keys
+                    .iter()
+                    .chain(std::iter::once(&parent_keys[child_index - 1]))
+                    .chain(node_keys.iter()),
+            );
+            if fits {
+                left_merge = Some((left_id, left, left_keys, left_children));
+            }
+        }
+        if let Some((left_id, mut left, mut left_keys, mut left_children)) = left_merge {
             let parent_key = parent_keys.remove(child_index - 1);
             parent_children.remove(child_index);
 
@@ -1676,6 +1741,14 @@ impl<P: PageStore> BTree<P> {
             let right_id = parent_children[child_index + 1];
             let right = self.pager.read_page(right_id)?;
             let (right_keys, right_children) = read_interior_keys_children(&right)?;
+            if !interior_keys_fit(
+                node_keys
+                    .iter()
+                    .chain(std::iter::once(&parent_keys[child_index]))
+                    .chain(right_keys.iter()),
+            ) {
+                return Ok(None);
+            }
             let parent_key = parent_keys.remove(child_index);
             parent_children.remove(child_index + 1);
 
