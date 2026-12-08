@@ -195,6 +195,80 @@ func TestNetBirdNetworkMapGroups(t *testing.T) {
 	assertPeers([]string{"peer,2", "peer-1", "peer-3"})
 }
 
+func TestNetBirdNetworkMapRouters(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	for _, statement := range []string{
+		`CREATE TABLE nb_network_routers (
+			public_id text PRIMARY KEY, peer text, network_id text, masquerade boolean,
+			"metric" bigint, enabled boolean, peer_groups text, account_id text
+		)`,
+		`CREATE TABLE nb_router_group_peers (account_id text, group_id text, peer_id text)`,
+		`INSERT INTO nb_network_routers VALUES
+			('group-router',NULL,'network',true,9999,true,'["g,1","g,1",null]','account'),
+			('direct-router','direct','network',false,9999,true,'[]','account'),
+			('null-router',NULL,'network',false,9999,false,NULL,'account'),
+			('different-account',NULL,'another',true,9999,true,'["g,1"]','other')`,
+		`INSERT INTO nb_router_group_peers VALUES ('account','g,1','peer,1'), ('account','g,1','peer-2'),
+			('account','irrelevant','different-group'), ('other','g,1','different-account')`,
+	} {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// NetBird 0.84.1 management/internals/network_map_db/pgsql/network_router.go.
+	const query = `SELECT public_id, peer, network_id, masquerade, metric, enabled, peer_groups, (
+		SELECT array_agg(gp.peer_id) FROM nb_router_group_peers gp
+		WHERE gp.account_id=$1 AND gp.group_id IN (SELECT json_array_elements_text(peer_groups::json))
+	) AS peers_via_groups FROM nb_network_routers WHERE account_id=$1`
+	type router struct {
+		PublicID       string
+		Peer           *string
+		NetworkID      string
+		Masquerade     bool
+		Metric         int64
+		Enabled        bool
+		PeerGroups     *string
+		PeersViaGroups []string
+	}
+
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, query, "account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routers, err := pgx.CollectRows(rows, pgx.RowToStructByName[router])
+	if err != nil || len(routers) != 3 {
+		t.Fatalf("read routers: %v, %v", routers, err)
+	}
+	for _, router := range routers {
+		slices.Sort(router.PeersViaGroups)
+		switch router.PublicID {
+		case "group-router":
+			if !slices.Equal(router.PeersViaGroups, []string{"peer,1", "peer-2"}) {
+				t.Fatalf("router peers via groups: %v", router.PeersViaGroups)
+			}
+		case "direct-router":
+			if router.Peer == nil || *router.Peer != "direct" || router.PeersViaGroups != nil {
+				t.Fatalf("direct router: %+v", router)
+			}
+		case "null-router":
+			if router.PeerGroups != nil || router.PeersViaGroups != nil {
+				t.Fatalf("router with NULL group list: %+v", router)
+			}
+		default:
+			t.Fatalf("unexpected router %q", router.PublicID)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNetBirdPeerSession(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	// NetBird 0.84.1 UpsertPeerConnection, with fixture table names.

@@ -11,6 +11,55 @@ use crate::sql_lowering::{
 };
 use reddb_types::types::Value;
 
+pub(super) const JSON_ARRAY_TEXT_TABLE: &str = "__subq_json_array_elements_text";
+
+fn lower_json_array_text_projection(query: &mut TableQuery) {
+    if query.distinct
+        || query.where_expr.is_some()
+        || query.filter.is_some()
+        || !query.group_by_exprs.is_empty()
+        || !query.grouping_sets.is_empty()
+        || query.having_expr.is_some()
+        || query.having.is_some()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.limit_param.is_some()
+        || query.offset.is_some()
+        || query.offset_param.is_some()
+        || query.sessionize.is_some()
+        || query.expand.is_some()
+        || query.as_of.is_some()
+    {
+        return;
+    }
+    let [SelectItem::Expr {
+        expr: Expr::FunctionCall { name, args, span },
+        alias,
+    }] = query.select_items.as_mut_slice()
+    else {
+        return;
+    };
+    if !name.eq_ignore_ascii_case("json_array_elements_text") || args.len() != 1 {
+        return;
+    }
+    let column = "json_array_elements_text";
+    query.table = JSON_ARRAY_TEXT_TABLE.into();
+    query.source = Some(crate::ast::TableSource::Unnest {
+        column: column.into(),
+        array: Box::new(Expr::FunctionCall {
+            name: "__SQL_JSON_ARRAY_TEXT_VALUES".into(),
+            args: std::mem::take(args),
+            span: *span,
+        }),
+    });
+    let item = SelectItem::Expr {
+        expr: Expr::col(FieldRef::column("", column)),
+        alias: alias.take(),
+    };
+    query.columns = select_item_to_projection(&item).into_iter().collect();
+    query.select_items[0] = item;
+}
+
 fn is_scalar_function(name: &str) -> bool {
     matches!(
         name,
@@ -739,6 +788,9 @@ impl<'a> Parser<'a> {
 
         // Parse optional clauses
         self.parse_table_clauses(&mut query)?;
+        if !has_from {
+            lower_json_array_text_projection(&mut query);
+        }
 
         Ok(QueryExpr::Table(query))
     }

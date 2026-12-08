@@ -223,17 +223,7 @@ impl<'a> Parser<'a> {
                     // Keep NOT IN within the expression so a NULL comparison
                     // stays unknown until the WHERE truth test.
                     return Ok(Filter::CompareExpr {
-                        lhs: Expr::InList {
-                            target: Box::new(lhs),
-                            values: vec![Expr::Subquery {
-                                query: crate::ast::ExprSubquery {
-                                    query: Box::new(query),
-                                },
-                                span: Span::synthetic(),
-                            }],
-                            negated,
-                            span: Span::synthetic(),
-                        },
+                        lhs: super::expr::in_select_expr(lhs, query, negated, Span::synthetic()),
                         op: CompareOp::Eq,
                         rhs: Expr::lit(Value::Boolean(true)),
                     });

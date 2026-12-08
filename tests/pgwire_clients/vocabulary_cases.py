@@ -362,6 +362,13 @@ SQL_FORMS += [
         ) AS peers_via_groups
         FROM vocab_nb_routers WHERE account_id=$1 ORDER BY public_id \bind a \g
         COMMIT;
+        SELECT
+            'a,b' IN (SELECT json_array_elements_text('["a,b",null]'::json)),
+            'missing' NOT IN (SELECT json_array_elements_text('["a,b",null]'::json)),
+            NULL::text NOT IN (SELECT json_array_elements_text('[]'::json)),
+            'missing' IN (SELECT json_array_elements_text(NULL::json));
+        SELECT json_array_elements_text('["g,1",2,true,null]'::json) AS peer_group;
+        SELECT json_array_elements_text(NULL::json) AS no_group;
     """),
     ("netbird", "group_peers_array_parameter", r"""
         CREATE TABLE vocab_nb_members (
