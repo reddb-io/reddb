@@ -72,6 +72,8 @@ impl<'a> Parser<'a> {
                 as_of: None,
                 sessionize: None,
                 distinct: false,
+                distinct_on: Vec::new(),
+                grouping_sets: Vec::new(),
             }
         };
 
@@ -272,6 +274,8 @@ impl<'a> Parser<'a> {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         };
 
         let mut expr = QueryExpr::Join(JoinQuery {

@@ -2877,7 +2877,12 @@ impl RedDBRuntime {
                 Some(self.resolve_expr_subqueries(having_expr, &outer_scopes, frame)?);
             table.having = None;
         }
-        for expr in &mut table.group_by_exprs {
+        for expr in table
+            .group_by_exprs
+            .iter_mut()
+            .chain(table.distinct_on.iter_mut())
+            .chain(table.grouping_sets.iter_mut().flatten())
+        {
             *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
         }
         for clause in &mut table.order_by {
@@ -2972,7 +2977,12 @@ impl RedDBRuntime {
         if !has_subquery {
             return Ok(None);
         }
-        if !table.group_by.is_empty() || table.having.is_some() || !table.order_by.is_empty() {
+        if !table.group_by.is_empty()
+            || !table.grouping_sets.is_empty()
+            || !table.distinct_on.is_empty()
+            || table.having.is_some()
+            || !table.order_by.is_empty()
+        {
             return Err(RedDBError::Query(
                 "GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"
                     .into(),

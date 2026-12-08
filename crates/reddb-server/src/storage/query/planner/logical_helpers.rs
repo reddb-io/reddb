@@ -741,6 +741,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         })
     }
 

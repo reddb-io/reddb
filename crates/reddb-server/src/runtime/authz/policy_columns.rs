@@ -341,6 +341,13 @@ pub(crate) fn requested_table_columns_for_policy(
     for expr in effective_table_group_by_exprs(table) {
         collect_expr_columns(&expr, table_name, table_alias, &mut columns);
     }
+    for expr in table
+        .distinct_on
+        .iter()
+        .chain(table.grouping_sets.iter().flatten())
+    {
+        collect_expr_columns(expr, table_name, table_alias, &mut columns);
+    }
     if let Some(filter) = effective_table_having_filter(table) {
         collect_filter_columns(&filter, table_name, table_alias, &mut columns);
     }

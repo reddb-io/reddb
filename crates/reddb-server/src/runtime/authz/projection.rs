@@ -231,6 +231,8 @@ impl RedDBRuntime {
                 as_of: None,
                 sessionize: None,
                 distinct: false,
+                distinct_on: Vec::new(),
+                grouping_sets: Vec::new(),
             };
             self.check_table_column_projection_authz(&query, frame)?;
         }
@@ -289,6 +291,13 @@ impl RedDBRuntime {
                 table.alias.as_deref(),
                 &mut columns,
             );
+        }
+        for expr in table
+            .distinct_on
+            .iter()
+            .chain(table.grouping_sets.iter().flatten())
+        {
+            collect_expr_columns(expr, &table.table, table.alias.as_deref(), &mut columns);
         }
         Ok(columns.into_iter().collect())
     }

@@ -1245,6 +1245,9 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
             for e in &q.group_by_exprs {
                 visit_expr(e, visit);
             }
+            for e in q.distinct_on.iter().chain(q.grouping_sets.iter().flatten()) {
+                visit_expr(e, visit);
+            }
             if let Some(e) = &q.having_expr {
                 visit_expr(e, visit);
             }

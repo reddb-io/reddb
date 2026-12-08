@@ -1102,6 +1102,10 @@ pub struct TableQuery {
     /// argument (`COUNT(DISTINCT x)`) is unrelated and lives on the
     /// aggregate call, not here.
     pub distinct: bool,
+    /// Expressions that identify the first output row to retain per group.
+    pub distinct_on: Vec<super::Expr>,
+    /// Explicit GROUPING SETS; an empty inner list represents the grand total.
+    pub grouping_sets: Vec<Vec<super::Expr>>,
 }
 
 /// `SESSIONIZE BY <actor_col> GAP <duration> [ORDER BY <ts_col>]`.
@@ -1225,6 +1229,8 @@ impl TableQuery {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         }
     }
 
@@ -1259,6 +1265,8 @@ impl TableQuery {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         }
     }
 }
