@@ -25,9 +25,12 @@
     selected,
     onselectedchange,
     oncloserequest,
+    oncreaterequest,
+    createLabel = "New document",
     closeLabel = "Close",
     dirtyLabel = "Unsaved changes",
     busyLabel = "Running",
+    panelClass,
     emptyLabel = "No open documents",
     children,
     class: className,
@@ -61,15 +64,17 @@
 
 <div bind:this={root} data-workspace-tabs class={s.root({ class: className })}>
   <Bits.Root
+    class="min-h-0 flex flex-1 flex-col"
     value={active}
     onValueChange={select}
-    activationMode="automatic"
+    activationMode={documents.some(item => item.href) ? "manual" : "automatic"}
     loop
   >
+    <div class={s.header()}>
     <div
       data-workspace-scroll
       class={s.frame()}
-      style:grid-template-columns={`repeat(${Math.max(documents.length, 1)},max-content)`}
+      style:grid-template-columns={`repeat(${Math.max(documents.length, 1)},max-content max-content)`}
     >
       <Bits.List
         aria-label={label}
@@ -88,9 +93,10 @@
           }
         }}
       >
-        {#each documents as item (item.id)}
+        {#each documents as item, index (item.id)}
           <Bits.Trigger
             value={item.id}
+            style={`grid-column:${index * 2 + 1}`}
             disabled={item.disabled}
             data-workspace-item={item.id}
             data-workspace-tab={item.id}
@@ -105,7 +111,9 @@
               }),
             })}
           >
-            <span>{item.label}</span>
+            {#snippet child({ props })}
+              {#snippet identity()}
+            <span class="min-w-0 truncate" title={item.label}>{item.label}</span>
             {#if item.dirty || item.busy}<span
                 class={s.status()}
                 aria-hidden="true"
@@ -117,14 +125,33 @@
                   .filter(Boolean)
                   .join(", ")}</span
               >{/if}
+              {/snippet}
+              {#if item.href}
+                <a {...props} class={quietControl({ ink: "foreground", class: props.class as string })} href={item.disabled ? undefined : item.href}
+                  aria-disabled={item.disabled || undefined}
+                  onclick={event => {
+                    if (item.disabled) { event.preventDefault(); return; }
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    (props.onclick as ((event: MouseEvent) => void) | undefined)?.(event);
+                  }}
+                  onkeydown={event => {
+                    if (event.key === " " && !item.disabled) { event.preventDefault(); event.currentTarget.click(); return; }
+                    // Enter belongs to the native link, including modified activation.
+                    if (event.key !== "Enter") (props.onkeydown as ((event: KeyboardEvent) => void) | undefined)?.(event);
+                  }}>
+                  {@render identity()}
+                </a>
+              {:else}<button {...props} class={quietControl({ ink: "foreground", class: props.class as string })}>{@render identity()}</button>{/if}
+            {/snippet}
           </Bits.Trigger>
         {/each}
       </Bits.List>
       {#each documents as item, index (item.id)}
         {#if oncloserequest && item.closable !== false}<div
             data-workspace-item={item.id}
+            data-selected={active === item.id ? "" : undefined}
             class={s.close()}
-            style:grid-column={index + 1}
+            style:grid-column={index * 2 + 2}
           >
             <Button
               size="sm"
@@ -139,12 +166,15 @@
           </div>{/if}
       {/each}
     </div>
+    {#if oncreaterequest}<Button variant="ghost" size="sm" class={s.create()} aria-label={createLabel} title={createLabel} onclick={oncreaterequest}><span aria-hidden="true">+</span></Button>{/if}
+    </div>
     {#each documents as item (item.id)}<Bits.Content
         value={item.id}
+        hidden={active !== item.id}
         data-workspace-panel={item.id}
-        class={s.panel()}
+        class={s.panel({ class: panelClass })}
         tabindex={0}>{@render children?.({ id: item.id })}</Bits.Content
       >{/each}
   </Bits.Root>
-  {#if !documents.length}<p class={s.empty()}>{emptyLabel}</p>{/if}
+  {#if !documents.length && emptyLabel}<p class={s.empty()}>{emptyLabel}</p>{/if}
 </div>

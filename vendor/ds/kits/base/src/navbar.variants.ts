@@ -4,14 +4,17 @@ import { typeRoleMerge } from "./type-roles";
 
 const ALIGN = {
   start: {
-    brand: "shrink-0",
+    brand: "shrink-0 empty:hidden",
     links: "grow justify-start",
-    actions: "ms-auto shrink-0 justify-end",
+    actions: "ms-auto shrink-0 justify-end empty:hidden",
   },
+  // Brand and actions share the free space evenly so the links sit centred,
+  // but never narrower than their own content: a Logo can shrink, and a rail
+  // too narrow for its links would otherwise slide them over it.
   center: {
-    brand: "grow basis-0 justify-start",
-    links: "shrink-0 justify-center",
-    actions: "grow basis-0 justify-end",
+    brand: "min-w-max grow basis-0 justify-start",
+    links: "min-w-0 justify-center",
+    actions: "min-w-max grow basis-0 justify-end",
   },
 } as const satisfies Record<NavbarAlign, Record<"brand" | "links" | "actions", string>>;
 
@@ -37,16 +40,21 @@ const OPEN = {
 export const navbar = tv({
   slots: {
     root: "@container/navbar flex w-full flex-col border-b border-muted bg-navigation-surface font-sans text-body text-foreground",
+    // A rail kept open in a column too narrow for it (`collapse="expanded"`)
+    // wraps its regions and links onto further rows (ADR 0053) instead of
+    // running past its container.
     rail: [
-      "min-h-[var(--reddb-spatial-control-height-lg)] w-full flex-1 items-center gap-[var(--reddb-spatial-gap-lg)]",
+      "min-h-[var(--reddb-spatial-control-height-lg)] w-full flex-1 flex-wrap items-center gap-[var(--reddb-spatial-gap-lg)]",
       "px-[var(--reddb-spatial-inset-md)]",
     ].join(" "),
     compact: [
       "min-h-[var(--reddb-spatial-control-height-lg)] w-full flex-1 items-center justify-between gap-[var(--reddb-spatial-gap-md)]",
       "px-[var(--reddb-spatial-inset-md)]",
     ].join(" "),
-    brand: "flex items-center",
-    links: "m-0 flex list-none items-stretch self-stretch gap-[var(--reddb-spatial-gap-sm)] ps-0",
+    brand: "flex items-center gap-[var(--reddb-spatial-gap-md)]",
+    logo: "m-0",
+    leading: "min-w-0",
+    links: "m-0 flex min-w-0 list-none flex-wrap items-stretch self-stretch gap-[var(--reddb-spatial-gap-sm)] ps-0",
     item: "flex items-stretch",
     actions: "flex items-center gap-[var(--reddb-spatial-gap-md)]",
     // Destinations in a masthead read as navigation, not as prose links: muted
@@ -57,21 +65,22 @@ export const navbar = tv({
     link: [
       "inline-flex h-auto min-h-[var(--reddb-spatial-control-height-lg)] w-auto items-center rounded-none border-b-2 border-transparent",
       "px-[var(--reddb-spatial-inset-md)] text-body font-medium leading-tight text-ink-muted no-underline",
-      "aria-[current]:border-foreground aria-[current]:bg-foreground/10 aria-[current]:font-medium aria-[current]:text-foreground",
+      "aria-[current]:border-foreground aria-[current]:bg-state-selected aria-[current]:font-medium aria-[current]:text-foreground",
     ].join(" "),
     panelLink: [
       "flex min-h-[var(--reddb-spatial-control-height-md)] w-full items-center justify-start rounded-s-none border-s-2 border-transparent",
       "px-[var(--reddb-spatial-inset-md)] text-body font-medium text-ink-muted no-underline",
-      "aria-[current]:border-foreground aria-[current]:bg-foreground/10 aria-[current]:font-medium aria-[current]:text-foreground",
+      "aria-[current]:border-foreground aria-[current]:bg-state-selected aria-[current]:font-medium aria-[current]:text-foreground",
     ].join(" "),
-    toggle: "shrink-0",
+    toggle: "ms-auto shrink-0",
     panel: [
       "w-full flex-col gap-[var(--reddb-spatial-gap-md)] border-t border-muted",
       "px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-md)]",
     ].join(" "),
     panelLinks: "m-0 flex list-none flex-col gap-[var(--reddb-spatial-gap-sm)] ps-0",
   },
-  variants: { align: ALIGN, collapse: COLLAPSE, open: OPEN },
+  variants: { align: ALIGN, collapse: COLLAPSE, open: OPEN, leading: { true: {} } },
+  compoundVariants: [{ align: "start", leading: true, class: { brand: "min-w-0 flex-[1_1_12rem]" } }],
   defaultVariants: { align: "start", collapse: "responsive", open: false },
 }, typeRoleMerge);
 

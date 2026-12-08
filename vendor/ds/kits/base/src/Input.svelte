@@ -14,18 +14,17 @@
   import { input, type InputSize } from "./input.variants";
   import { inputValue } from "./core/input";
 
-  interface Props extends Omit<HTMLInputAttributes, "class" | "value"> {
+  interface Props extends Omit<HTMLInputAttributes, "class" | "value" | "size"> {
     /** The current value. Bindable: `bind:value` follows every keystroke. */
     value?: HTMLInputAttributes["value"];
     /** Called with the new value on every input (ADR 0026's value dialect); the native `oninput` still receives the Event. */
     onvaluechange?: (value: HTMLInputAttributes["value"]) => void;
     /** The native input element, available for imperative focus or selection. */
     ref?: HTMLInputElement;
-    /**
-     * The control height step, matching Button's `size` (default `md`). Named
-     * apart from the native `size` attribute, which is still spread through.
-     */
-    controlSize?: InputSize;
+    /** The control height step, matching Button's `size` (default `md`). */
+    size?: InputSize | null;
+    /** The native `size` attribute: the visible width in characters. */
+    htmlSize?: number;
     /** Extra classes, merged over the canonical appearance. */
     class?: string;
   }
@@ -33,7 +32,8 @@
   let {
     ref = $bindable(),
     value = $bindable(),
-    controlSize = "md",
+    size,
+    htmlSize,
     class: className,
     oninput,
     onvaluechange,
@@ -77,8 +77,9 @@
 
 <input
   {...rest}
+  size={htmlSize}
   value={initial}
   bind:this={element}
   oninput={handleInput}
-  class={input({ size: controlSize, class: className })}
+  class={input({ size: size ?? "md", class: className })}
 />

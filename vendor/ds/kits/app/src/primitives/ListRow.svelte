@@ -15,17 +15,10 @@
   import type { ListRowContract } from "../core/contracts/listrow";
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import { quietControl, warnDeprecated } from "@reddb-io/design-system/base";
-  import {
-    DEPRECATED_LIST_ROW_DENSITIES,
-    listRow,
-    type ListRowDensity,
-    type ListRowSize,
-  } from "./list-row.variants";
+  import { quietControl } from "@reddb-io/design-system/base";
+  import { listRow } from "./list-row.variants";
 
   interface Props extends ListRowContract, Omit<HTMLAttributes<HTMLElement>, keyof ListRowContract | "class" | "title"> {
-    /** @deprecated Renamed `size` (ADR 0026): `comfortable` is `md`, `compact` is `sm`. Removed next release. */
-    density?: ListRowDensity;
     /** Before the text: an icon, an avatar, a status dot. */
     leading?: Snippet;
     /** After the text, pushed to the end of the row. */
@@ -41,7 +34,6 @@
     description,
     href,
     size,
-    density,
     selected = false,
     leading,
     trailing,
@@ -58,16 +50,8 @@
     tag === "a" ? { href } : tag === "button" ? { type: "button" as const } : {},
   );
 
-  const resolvedSize = $derived<ListRowSize>(
-    size ?? (density !== undefined ? DEPRECATED_LIST_ROW_DENSITIES[density] : "md"),
-  );
+  const resolvedSize = $derived(size ?? "md");
   const slots = $derived(listRow({ size: resolvedSize, interactive, selected }));
-
-  $effect(() => {
-    if (density !== undefined) {
-      warnDeprecated("ListRow", `density="${density}"`, `size="${DEPRECATED_LIST_ROW_DENSITIES[density]}"`);
-    }
-  });
 </script>
 
 <svelte:element

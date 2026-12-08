@@ -4,9 +4,13 @@
   import type { SearchSelectContract } from "./core/contracts/searchselect";
   import { tick } from "svelte";
   import { focusMovedOutside } from "./core/focus-scope";
+  import { mergeChoices, requestChoices, type SearchResult } from "./core/choice-search";
+  import { isFirstInvalidSelect } from "./core/choices";
+  import type { FieldControlProps } from "./core/field";
   import { Combobox as Bits, Popover } from "bits-ui";
   import Field from "./Field.svelte";
   import Button from "./Button.svelte";
+  import Icon from "./Icon.svelte";
   import { input } from "./input.variants";
   import { popover } from "./popover.variants";
   import type { InputSize } from "./input.variants";
@@ -37,28 +41,37 @@
   type Props = Single | Multiple;
 
   let {
-    label, options, multiple = false, value = $bindable(multiple ? [] : ""), name,
+    label, options, searchOptions, multiple = false, value = $bindable(multiple ? [] : ""), name, form, fieldControl,
     help, error, required = false, disabled = false,
     placeholder = "Choose an option", searchPlaceholder = "Search options",
     emptyText = "No matching options", requiredMessage = "Choose at least one option.",
-    clearable = true, open = $bindable(false), controlSize = "md",
+    clearable = true, open = $bindable(false), size: fieldSize = "md",
     class: className, triggerClass, contentClass, onvaluechange, onopenchange,
   }: Props = $props();
   const styles = searchSelect();
   const uid = $props.id();
   const listId = `${uid}-listbox`;
   let query = $state("");
+  let remote = $state<SearchResult>();
+  let remembered = $state<readonly SearchSelectOption[]>([]);
   let tabExit = false;
   let invalid = $state(false);
   let nativeSelect = $state<HTMLSelectElement>();
   let anchor = $state<HTMLDivElement>();
   const selected = $derived(Array.isArray(value) ? value : value ? [value] : []);
-  const selectedLabels = $derived(selected.map(id => options.find(option => option.value === id)?.label ?? id));
+  const result = $derived(remote?.query === query ? remote : undefined);
+  const available = $derived(searchOptions ? mergeChoices(remembered, options, result?.options ?? []) : options);
+  const selectedLabels = $derived(selected.map(id => available.find(option => option.value === id)?.label ?? id));
   const summary = $derived(selectedLabels.length > 1 ? `${selectedLabels.length} selected` : selectedLabels[0] ?? placeholder);
-  const filtered = $derived(searchSelectOptions(options, query));
+  const filtered = $derived(searchOptions ? result?.options ?? (query ? [] : options) : searchSelectOptions(options, query));
+  const searchStatus = $derived(searchOptions && !result ? "Searching…" : result?.failed ? "Could not load options" : emptyText);
   const fieldError = $derived(error ?? (invalid && !selected.length ? requiredMessage : undefined));
 
   $effect(() => { if (!open) query = ""; });
+  $effect(() => {
+    remote = undefined;
+    if (open && !disabled && searchOptions) return requestChoices(searchOptions, query, next => { remote = next; });
+  });
   $effect(() => { if (disabled && open) changeOpen(false); });
   $effect(() => {
     const form = nativeSelect?.form;
@@ -70,13 +83,18 @@
     const select = event.currentTarget as HTMLSelectElement;
     change(multiple ? [...select.selectedOptions].map(option => option.value) : select.value);
   }
+  function focusTrigger(): void {
+    anchor?.querySelector<HTMLButtonElement>("[data-search-select-trigger]")?.focus();
+  }
   function nativeInvalid(event: Event): void {
     event.preventDefault(); invalid = true;
-    const select = event.currentTarget as HTMLSelectElement;
-    const firstInvalid = select.form ? [...select.form.elements].find(element => "willValidate" in element && (element as HTMLInputElement).willValidate && !(element as HTMLInputElement).validity.valid) : select;
-    if (firstInvalid === select) select.parentElement?.querySelector<HTMLButtonElement>("[data-search-select-trigger]")?.focus();
+    if (isFirstInvalidSelect(event.currentTarget as HTMLSelectElement)) focusTrigger();
   }
   function change(next: string | string[]): void {
+    if (searchOptions) {
+      const ids = Array.isArray(next) ? next : [next];
+      remembered = available.filter(option => ids.includes(option.value));
+    }
     value = next;
     invalid = false;
     if (multiple) (onvaluechange as ((value: string[]) => void) | undefined)?.(Array.isArray(next) ? next : []);
@@ -93,7 +111,7 @@
     if (!multiple) { changeOpen(false); return; }
     // Bits writes the picked label after reporting selection. Mirror that
     // write, then clear it so the next search starts with the complete list.
-    query = options.find(option => option.value === changed)?.label ?? "";
+    query = available.find(option => option.value === changed)?.label ?? "";
     await tick();
     query = "";
   }
@@ -102,47 +120,59 @@
     event.stopPropagation();
     tabExit = !event.shiftKey;
     if (event.shiftKey) event.preventDefault();
-    else nativeSelect?.parentElement?.querySelector<HTMLButtonElement>("[data-search-select-trigger]")?.focus();
+    else focusTrigger();
     if (open) changeOpen(false);
   }
-  function remove(id: string, event: MouseEvent): void {
-    const current = event.currentTarget as HTMLElement;
+  function remove(id: string): void {
     // Move focus before removing the focused chip, so it never falls to the document body.
-    current.closest("[data-search-select]")?.querySelector<HTMLButtonElement>("[data-search-select-trigger]")?.focus();
+    focusTrigger();
     change(multiple ? selected.filter(candidate => candidate !== id) : "");
   }
-  function clear(event: MouseEvent): void {
-    (event.currentTarget as HTMLElement).closest("[data-search-select]")?.querySelector<HTMLButtonElement>("[data-search-select-trigger]")?.focus();
+  function clear(): void {
+    focusTrigger();
     change(multiple ? [] : "");
   }
   const portal = portalAppearance(() => open);
 </script>
 
-<Field {label} {help} error={fieldError} {required} class={styles.root({ class: className })}>
-  {#snippet children(control)}
+{#if fieldControl}
+  <div class={styles.root({ class: className })}>
+    {@render picker({ ...fieldControl, "aria-invalid": fieldError ? "true" : fieldControl["aria-invalid"], "aria-errormessage": fieldError ? `${uid}-error` : fieldControl["aria-errormessage"] })}
+    {#if fieldError}<span id={`${uid}-error`} class="sr-only" role="alert">{fieldError}</span>{/if}
+  </div>
+{:else}
+  <Field {label} {help} error={fieldError} {required} class={styles.root({ class: className })}>
+    {#snippet children(control)}{@render picker(control)}{/snippet}
+  </Field>
+{/if}
+
+{#snippet picker(control: FieldControlProps)}
     <div class="grid gap-[var(--reddb-spatial-gap-sm)]" data-search-select data-multiple={multiple}>
-      {#if multiple}
-        <select bind:this={nativeSelect} bind:value multiple {name} {disabled} {required} tabindex="-1" aria-hidden="true" class="sr-only" onchange={nativeChange} oninvalid={nativeInvalid}>
-          {@render nativeOptions()}
-        </select>
-      {:else}
-        <select bind:this={nativeSelect} bind:value {name} {disabled} {required} tabindex="-1" aria-hidden="true" class="sr-only" onchange={nativeChange} oninvalid={nativeInvalid}>
-          <option value="">{placeholder}</option>{@render nativeOptions()}
-        </select>
+      {#if form !== false}
+        {#if multiple}
+          <select bind:this={nativeSelect} bind:value multiple {name} {form} {disabled} {required} tabindex="-1" aria-hidden="true" class="sr-only" onchange={nativeChange} oninvalid={nativeInvalid}>
+            {@render nativeOptions()}
+          </select>
+        {:else}
+          <select bind:this={nativeSelect} bind:value {name} {form} {disabled} {required} tabindex="-1" aria-hidden="true" class="sr-only" onchange={nativeChange} oninvalid={nativeInvalid}>
+            {#if !available.some(option => option.value === "")}<option value="">{placeholder}</option>{/if}
+            {@render nativeOptions()}
+          </select>
+        {/if}
       {/if}
-      {#snippet nativeOptions()}{#each options as option (option.value)}<option value={option.value} disabled={option.disabled}>{option.label}</option>{/each}{/snippet}
+      {#snippet nativeOptions()}{#each available as option (option.value)}<option value={option.value} disabled={option.disabled}>{option.label}</option>{/each}{/snippet}
       <div {...portal.anchor} bind:this={anchor} class={styles.row()}>
         <Popover.Root bind:open onOpenChange={changeOpen}>
           <Popover.Trigger>
             {#snippet child({ props })}
-              <Button {...props} id={control.id} {disabled} size={controlSize}
+              <Button {...props} id={control.id} {disabled} size={fieldSize}
                 aria-label={`${summary}, ${label}${required ? ", required" : ""}`} aria-describedby={control["aria-describedby"]}
                 aria-invalid={control["aria-invalid"]} aria-errormessage={control["aria-errormessage"]} 
-                class={input({ size: controlSize, class: styles.trigger({ class: triggerClass }) })}
+                class={input({ size: fieldSize, class: styles.trigger({ class: triggerClass }) })}
                 onkeydown={(event: KeyboardEvent) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); changeOpen(true); } }}
                 data-search-select-trigger>
                 <span class={styles.summary({ class: !selected.length ? styles.placeholder() : undefined })}>{summary}</span>
-                <span aria-hidden="true">⌄</span>
+                <Icon icon="chevron-down" size="text" class={styles.chevron({ withClear: clearable && selected.length > 0 })} aria-hidden="true" />
               </Button>
             {/snippet}
           </Popover.Trigger>
@@ -151,11 +181,11 @@
               onCloseAutoFocus={(event) => { if (tabExit || focusMovedOutside(anchor, "[data-search-select-surface]")) event.preventDefault(); tabExit = false; }}
               class={popover({ class: styles.content({ class: contentClass }) })} data-search-select-surface>
               {#if multiple}
-                <Bits.Root type="multiple" value={selected} onValueChange={choose} inputValue={query} items={[...options]} open onOpenChange={(next) => { if (!next && open) changeOpen(false); }}>
+                <Bits.Root type="multiple" value={selected} onValueChange={choose} inputValue={query} items={[...available]} open onOpenChange={(next) => { if (!next && open) changeOpen(false); }}>
                   {@render choices()}
                 </Bits.Root>
               {:else}
-                <Bits.Root type="single" value={typeof value === "string" ? value : ""} onValueChange={choose} inputValue={query} items={[...options]} allowDeselect={false} open onOpenChange={(next) => { if (!next && open) changeOpen(false); }}>
+                <Bits.Root type="single" value={typeof value === "string" ? value : ""} onValueChange={choose} inputValue={query} items={[...available]} allowDeselect={false} open onOpenChange={(next) => { if (!next && open) changeOpen(false); }}>
                   {@render choices()}
                 </Bits.Root>
               {/if}
@@ -163,15 +193,15 @@
           </Popover.Portal>
         </Popover.Root>
         {#if clearable && selected.length}
-          <Button variant="ghost" size={controlSize} {disabled} class={styles.clear()} aria-label={`Clear ${label}`} title={`Clear ${label}`} onclick={clear} data-search-select-clear><span aria-hidden="true">×</span></Button>
+          <Button variant="ghost" size={fieldSize} {disabled} class={styles.clear()} aria-label={`Clear ${label}`} title={`Clear ${label}`} onclick={clear} data-search-select-clear><Icon icon="x" size="text" aria-hidden="true" /></Button>
         {/if}
       </div>
       {#if multiple && selected.length}
         <ul class={styles.chips()} aria-label={`Selected ${label}`}>
           {#each selected as id, index (id)}
             <li class="min-w-0 max-w-full">
-              <Button variant="secondary" size="sm" class={styles.chip()} {disabled} aria-label={`${selectedLabels[index]}, remove from ${label}`} onclick={(event: MouseEvent) => remove(id, event)} data-search-select-chip>
-                <span class="min-w-0 truncate">{selectedLabels[index]}</span><span aria-hidden="true">×</span>
+              <Button variant="secondary" size="sm" class={styles.chip()} {disabled} aria-label={`${selectedLabels[index]}, remove from ${label}`} onclick={() => remove(id)} data-search-select-chip>
+                <span class="min-w-0 truncate">{selectedLabels[index]}</span><Icon icon="x" size="text" aria-hidden="true" />
               </Button>
             </li>
           {/each}
@@ -180,7 +210,7 @@
       <span class="sr-only" role="status">{selectedLabels.length ? selectedLabels.join(", ") : "No options selected"}</span>
     </div>
     {#snippet choices()}
-      <Bits.Input aria-label={`Search ${label}`} aria-controls={listId} placeholder={searchPlaceholder} class={input({ size: controlSize, class: styles.search() })} onkeydown={searchKeydown}
+      <Bits.Input aria-label={`Search ${label}`} aria-controls={listId} placeholder={searchPlaceholder} class={input({ size: fieldSize, class: styles.search() })} onkeydown={searchKeydown}
         oninput={(event) => (query = event.currentTarget.value)}>
         {#snippet child({ props })}
           <input {...props} aria-expanded={filtered.length > 0} aria-controls={filtered.length ? listId : undefined} aria-activedescendant={filtered.length && typeof props["aria-activedescendant"] === "string" ? props["aria-activedescendant"] : undefined} />
@@ -197,7 +227,6 @@
           {/each}
         </Bits.Viewport>
       </Bits.ContentStatic>
-      {:else}<span class={styles.empty()} role="status">{emptyText}</span>{/if}
+      {:else}<span class={styles.empty()} role="status">{searchStatus}</span>{/if}
     {/snippet}
-  {/snippet}
-</Field>
+{/snippet}

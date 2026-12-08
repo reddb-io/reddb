@@ -1,6 +1,6 @@
 <!-- Internal: the Histogram drawing, loaded lazily by Histogram.svelte (wave 5D). -->
 <script lang="ts">
-  import { Axis, Bars, Chart, Grid, Svg } from "layerchart/svg";
+  import { Axis, Bars, ChartCore as Chart, Grid, Svg } from "layerchart/svg";
   import { formatChartNumber } from "../chart";
 
   interface Props {

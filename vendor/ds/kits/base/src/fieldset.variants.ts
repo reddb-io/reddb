@@ -1,6 +1,7 @@
 // Fieldset's association and appearance seams preserve the native group while
 // naming only DS roles.
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 import { field } from "./field.variants";
 
 export type { FieldsetControlProps } from "./core/fieldset";
@@ -18,12 +19,12 @@ export const fieldset = tv({
   slots: {
     root: "group/fieldset grid min-w-0 gap-[var(--reddb-spatial-layout-gap-sm)] border-0 p-0",
     legend: [
-      "mb-[var(--reddb-spatial-layout-gap-sm)] text-sm font-medium text-foreground",
+      "mb-[var(--reddb-spatial-layout-gap-sm)] text-label text-foreground",
       "group-disabled/fieldset:text-ink-muted",
     ].join(" "),
     help: field().help(),
     error: field().error(),
   },
-});
+}, typeRoleMerge);
 
 export type FieldsetVariants = VariantProps<typeof fieldset>;

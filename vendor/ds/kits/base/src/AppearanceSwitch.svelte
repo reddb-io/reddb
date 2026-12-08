@@ -25,6 +25,7 @@
     persistKey,
     class: className,
     onvaluechange,
+    size: nativeSize,
     ...rest
   }: Props = $props();
 
@@ -58,6 +59,7 @@
     <Select
       {...rest}
       {...control}
+      htmlSize={nativeSize ?? undefined}
       data-appearance-switch
       data-appearance-axis={axis}
       class={className}

@@ -4,16 +4,12 @@
 // (ADR 0026): each Feedback Role draws its copy on its tinted surface (ADR
 // 0023), and neutral is ink on the muted surface.
 import { tv, type VariantProps } from "tailwind-variants";
-import { FEEDBACK_TONES, TONES, type FeedbackTone, type Tone } from "./tone";
+import { typeRoleMerge } from "./type-roles";
+import { TONES, type Tone } from "./tone";
 
 /** Every tone an Alert accepts: the shared vocabulary. */
 export const ALERT_TONES = TONES;
 export type AlertTone = Tone;
-
-/** @deprecated Alert's meaning is `tone` (ADR 0026); use `FEEDBACK_TONES` or `ALERT_TONES`. Removed next release. */
-export const ALERT_FEEDBACK_ROLES = FEEDBACK_TONES;
-/** @deprecated Alert's meaning is `tone` (ADR 0026); use `AlertTone`. Removed next release. */
-export type AlertFeedbackRole = FeedbackTone;
 
 const TONE: Record<Tone, string> = {
   neutral: "border-transparent bg-muted text-foreground",
@@ -27,10 +23,13 @@ export const alert = tv({
   base: [
     "rounded-md border",
     "px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)]",
-    "text-sm",
+    "text-body",
+    // A glyph a caller sets beside the message (`Icon size="text"`) follows
+    // the body role (ADR 0054).
+    "[--reddb-glyph-size:var(--reddb-type-body-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-body-glyph-gap)]",
   ].join(" "),
   variants: { tone: TONE },
   defaultVariants: { tone: "neutral" },
-});
+}, typeRoleMerge);
 
 export type AlertVariants = VariantProps<typeof alert>;

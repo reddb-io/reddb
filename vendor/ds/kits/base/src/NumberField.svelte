@@ -29,7 +29,7 @@
     /** Application validation message associated with the native input. */
     error?: string;
     /** Shared control height for the input and both buttons. Defaults to md. */
-    controlSize?: InputSize;
+    size?: InputSize;
     /** Accessible decrement action name; defaults to Decrease followed by label. */
     decrementLabel?: string;
     /** Accessible increment action name; defaults to Increase followed by label. */
@@ -40,7 +40,7 @@
 
   let {
     label, value = $bindable(), defaultValue = null, onvaluechange, min, max, step = 1,
-    help, error, controlSize = "md", decrementLabel, incrementLabel,
+    help, error, size: fieldSize = "md", decrementLabel, incrementLabel,
     id, required = false, disabled = false, readonly = false,
     class: className, ...rest
   }: Props = $props();
@@ -93,11 +93,11 @@
 <Field {label} {help} {error} required={!!required} id={id ?? undefined} class={className}>
   {#snippet children(control)}
     <div data-number-field class={slots.root()}>
-      <Button size={controlSize} variant="secondary" class={slots.step()} aria-label={decrementLabel ?? `Decrease ${label}`}
+      <Button size={fieldSize} variant="secondary" class={slots.step()} aria-label={decrementLabel ?? `Decrease ${label}`}
         disabled={disabled || readonly || atMinimum} onclick={() => move(-1)}>−</Button>
-      <Input {...rest} {...control} type="number" value={current} {...constraints} {disabled} {readonly} {controlSize}
+      <Input {...rest} {...control} type="number" value={current} {...constraints} {disabled} {readonly} size={fieldSize}
         bind:ref={input} onvaluechange={update} class={slots.input()}/>
-      <Button size={controlSize} variant="secondary" class={slots.step()} aria-label={incrementLabel ?? `Increase ${label}`}
+      <Button size={fieldSize} variant="secondary" class={slots.step()} aria-label={incrementLabel ?? `Increase ${label}`}
         disabled={disabled || readonly || atMaximum} onclick={() => move(1)}>+</Button>
     </div>
   {/snippet}

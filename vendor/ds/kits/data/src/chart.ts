@@ -3,8 +3,19 @@
 /** A Series Role position: the categorical hue a chart's marks are drawn in. */
 export type ChartSeries = 1 | 2 | 3 | 4 | 5 | 6;
 
+/** Continuous chart coordinate: epoch milliseconds or an equivalent Date. */
+export type ChartTimestamp = number | Date;
+/** Exact continuous sample-axis bounds shared between comparison panels. */
+export type ChartTimeRange = readonly [ChartTimestamp, ChartTimestamp];
+
 /** Shared Density-relative plot height; `height` remains the explicit pixel override. */
 export type ChartSize = "sm" | "md" | "lg";
+/** Chart-local chrome configuration. All lengths still inherit the surrounding Density. */
+export type ChartLayout = "auto" | "dense" | "roomy";
+/** Exact sample details can stay inline, overlay the plot during inspection, or remain available to assistive technology only. */
+export type ChartReadout = "auto" | "inline" | "overlay" | "hidden";
+/** A fixed drawing height, or a chart that uses its bounded parent panel's remaining height. */
+export type ChartHeight = number | "fill";
 /** Smooth monotone interpolation, or literal straight segments between observations. */
 export type ChartCurve = "smooth" | "linear";
 export const CHART_ROWS = { sm: 3, md: 6, lg: 10 } as const;
@@ -64,9 +75,12 @@ export function observeChartRhythm(
 }
 
 // Axis gutters hold text, so they follow the type scale rather than Density:
-// tick labels are set at `xs` (12px at the default root size), and a label is
-// budgeted at 0.56em per character plus a compact tick gap.
-const AXIS_TEXT_PX = 12;
+// tick labels are set in the caption role (ADR 0055), which is 12px in
+// Application but 14px in Base and Marketing. A chart renders without knowing
+// its direction, so a label is budgeted at the largest caption, 0.56em per
+// character, plus a compact tick gap. Budgeting 12px let a Marketing tick
+// such as "$102.04" spill past the plot's edge.
+const AXIS_TEXT_PX = 14;
 const AXIS_CHARACTER_EM = 0.56;
 const AXIS_TICK_ROOM_PX = 6;
 const MIN_VALUE_GUTTER_PX = 24;

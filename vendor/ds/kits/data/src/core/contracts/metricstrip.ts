@@ -1,5 +1,8 @@
 import type { KpiPolarity } from "../kpi-card";
+import type { KpiCardContract } from "./kpicard";
 export interface StripMetric {
+  /** Optional footer action on this metric. */
+  action?: KpiCardContract["action"];
   /** Stable metric identity. */
   id: string;
   /** Caller-owned metric name. */

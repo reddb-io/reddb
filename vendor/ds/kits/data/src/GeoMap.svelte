@@ -62,12 +62,12 @@
     </svg>
   </PanZoomViewport>
   {#if attribution}<p class={styles.description()}>{attribution}</p>{/if}
-  <details class={styles.data()}>
-    <summary class="w-fit cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus">{dataLabel} ({points.length})</summary>
+  <details class={styles.data()} data-mark-equivalent={interactive ? "each" : undefined}>
+    <summary class="w-fit min-h-[var(--reddb-spatial-control-height-sm)] content-center cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus">{dataLabel} ({points.length})</summary>
     <ul class={styles.list()} aria-label={`${label} locations`}>
       {#each points as point (point.id)}
         <li class={styles.row()}>
-          {#if interactive}<Button variant="ghost" size="sm" aria-pressed={selected===point.id} onclick={()=>select(point.id)}>{point.label}</Button>{:else}<span>{point.label}</span>{/if}
+          {#if interactive}<Button variant="ghost" size="sm" data-equivalent-for={point.id} aria-pressed={selected===point.id} onclick={()=>select(point.id)}>{point.label}</Button>{:else}<span>{point.label}</span>{/if}
           <span>{point.latitude.toFixed(2)}°, {point.longitude.toFixed(2)}°{point.description?` · ${point.description}`:""}</span>
         </li>
       {/each}

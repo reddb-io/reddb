@@ -1,4 +1,5 @@
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 
 export const navigationMenu = tv({
   slots: {
@@ -8,17 +9,17 @@ export const navigationMenu = tv({
       "inline-flex items-center rounded-md text-foreground",
       // Rest, hover, pressed and focus: the quiet-control contract (wave 6A),
       // through the ghost Button for a trigger and quietControl() for a link.
-      "data-[state=open]:bg-foreground/10",
+      "data-[state=open]:bg-state-selected",
       // The current destination wears the shared selection language: neutral
       // surface, full-weight ink, and a 2px ink edge — on the bottom of a
       // horizontal menu, the start of a vertical one (see `orientation`).
-      "border-transparent aria-[current=page]:border-foreground aria-[current=page]:bg-foreground/10",
+      "border-transparent aria-[current=page]:border-foreground aria-[current=page]:bg-state-selected",
       "aria-[current=page]:font-medium aria-[current=page]:text-foreground",
     ].join(" "),
     content: "min-w-64",
     links: "grid list-none gap-[var(--reddb-spatial-gap-sm)]",
     link: "block rounded-md p-[var(--reddb-spatial-inset-sm)] text-foreground",
-    description: "mt-1 block text-sm text-ink-muted",
+    description: "mt-1 block text-body text-ink-muted",
   },
   variants: {
     orientation: {
@@ -26,13 +27,13 @@ export const navigationMenu = tv({
       vertical: { list: "flex-col items-stretch", control: "rounded-s-none border-s-2" },
     },
     size: {
-      sm: { control: "h-[var(--reddb-spatial-control-height-sm)] px-[var(--reddb-spatial-inset-sm)] text-sm" },
-      md: { control: "h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-md)] text-sm" },
+      sm: { control: "h-[var(--reddb-spatial-control-height-sm)] px-[var(--reddb-spatial-inset-sm)] text-body" },
+      md: { control: "h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-md)] text-body" },
       lg: { control: "h-[var(--reddb-spatial-control-height-lg)] px-[var(--reddb-spatial-inset-lg)] text-base" },
     },
   },
   defaultVariants: { orientation: "horizontal", size: "md" },
-});
+}, typeRoleMerge);
 
 export type NavigationMenuVariants = VariantProps<typeof navigationMenu>;
 export type NavigationMenuOrientation = NonNullable<NavigationMenuVariants["orientation"]>;

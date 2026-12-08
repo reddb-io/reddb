@@ -14,6 +14,8 @@
   interface Props extends Omit<HTMLTableAttributes, "children" | "class"> {
     /** Required visible name for the table. */
     caption: string;
+    /** Alternates the background of displayed body rows. Defaults to false. */
+    striped?: boolean;
     /** Columns rendered in this order with native column-header scope. */
     columns: readonly TableColumn[];
     /** Caller-owned tabular values. */
@@ -40,6 +42,7 @@
 
   let {
     caption,
+    striped = false,
     columns,
     rows,
     rowHeader = columns[0]?.key,
@@ -54,7 +57,7 @@
     ...rest
   }: Props = $props();
   const captionId = `${uid}-caption`;
-  const styles = tableAppearance();
+  const styles = $derived(tableAppearance({ striped }));
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (wide tables need a keyboard-scrollable region.) -->

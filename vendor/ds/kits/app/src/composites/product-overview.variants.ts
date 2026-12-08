@@ -1,4 +1,5 @@
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 // Container-first (ADR 0021): the two columns answer to the overview's own
 // width, never the window's. The root is the grid, and an element cannot
@@ -14,10 +15,10 @@ export const productOverview = tv({
     media: "min-w-0 overflow-hidden rounded-lg bg-muted",
     content: "min-w-0",
     heading: "items-start pb-0",
-    price: "text-lg font-medium text-foreground",
+    price: "text-heading text-foreground",
     body: "flex flex-col gap-[var(--reddb-spatial-gap-md)] text-foreground",
     actions: "flex flex-wrap items-center gap-[var(--reddb-spatial-gap-md)]",
   },
-});
+}, typeRoleMerge);
 
 export type ProductOverviewVariants = VariantProps<typeof productOverview>;

@@ -1,7 +1,10 @@
+import { tokenColor, type ColorToken } from "@reddb-io/design-system/base/recipes";
 /** Shared, browser-safe contracts. No renderer, layout engine or component registry. */
 export type VisualizationSize = "sm" | "md" | "lg";
 export type VisualizationSeries = 1 | 2 | 3 | 4 | 5 | 6;
 export interface VisualizationItem {
+  /** Explicit scheme-aware color custom-property name. */
+  color?: ColorToken;
   id: string;
   label: string;
   description?: string;
@@ -19,8 +22,8 @@ export const ink = "var(--reddb-color-foreground)";
 export const mutedInk = "var(--reddb-color-ink-muted)";
 export const edge = "var(--reddb-color-muted)";
 export const surface = "var(--reddb-color-elevation-raised-surface)";
-export function seriesColor(series: VisualizationSeries = 1): string {
-  return `var(--reddb-color-series-${series})`;
+export function seriesColor(series: VisualizationSeries = 1, color?: ColorToken): string {
+  return tokenColor(color, `var(--reddb-color-series-${series})`);
 }
 export function tint(color: string, amount = 15): string {
   return `color-mix(in srgb, ${color} ${amount}%, var(--reddb-color-background))`;
@@ -53,8 +56,12 @@ export function project(value: number, range: readonly [number, number], start: 
 export function ticks(range: readonly [number, number], count = 4): number[] {
   return Array.from({ length: count + 1 }, (_, i) => range[0] + (range[1] - range[0]) * i / count);
 }
+const numbers = {
+  compact: new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 2 }),
+  standard: new Intl.NumberFormat("en", { notation: "standard", maximumFractionDigits: 2 }),
+};
 export function number(value: number): string {
-  return new Intl.NumberFormat("en", { notation: Math.abs(value) >= 10_000 ? "compact" : "standard", maximumFractionDigits: 2 }).format(value);
+  return numbers[Math.abs(value) >= 10_000 ? "compact" : "standard"].format(value);
 }
 /** Limit a visible label; its complete text remains in the data table and SVG title. */
 export function short(value: string, length = 24): string {

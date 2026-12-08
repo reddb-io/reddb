@@ -9,13 +9,49 @@
       "svelte": "./kits/app/src/index.ts",
       "default": "./kits/app/src/index.ts"
     },
+    "./app/ApplicationWorkspace": {
+      "svelte": "./kits/app/src/composites/ApplicationWorkspace.svelte",
+      "default": "./kits/app/src/composites/ApplicationWorkspace.svelte"
+    },
+    "./app/OutcomeScreen": {
+      "svelte": "./kits/app/src/composites/OutcomeScreen.svelte",
+      "default": "./kits/app/src/composites/OutcomeScreen.svelte"
+    },
     "./app/recipes": {
       "types": "./kits/app/src/recipes.ts",
       "default": "./kits/app/src/recipes.ts"
     },
+    "./app/workspace": {
+      "types": "./kits/app/src/core/workspace-session.ts",
+      "default": "./kits/app/src/core/workspace-session.ts"
+    },
+    "./app/workspace/changes": {
+      "types": "./kits/app/src/core/workspace-changes.ts",
+      "default": "./kits/app/src/core/workspace-changes.ts"
+    },
+    "./app/workspace/documents": {
+      "types": "./kits/app/src/core/workspace-documents.ts",
+      "default": "./kits/app/src/core/workspace-documents.ts"
+    },
+    "./app/workspace/execution": {
+      "types": "./kits/app/src/core/workspace-execution.ts",
+      "default": "./kits/app/src/core/workspace-execution.ts"
+    },
+    "./app/workspace/renderers": {
+      "types": "./kits/app/src/core/workspace-renderers.ts",
+      "default": "./kits/app/src/core/workspace-renderers.ts"
+    },
+    "./app/workspace/storage": {
+      "types": "./kits/app/src/core/workspace-storage.ts",
+      "default": "./kits/app/src/core/workspace-storage.ts"
+    },
     "./base": {
       "svelte": "./kits/base/src/index.ts",
       "default": "./kits/base/src/index.ts"
+    },
+    "./base/illustrations": {
+      "types": "./kits/base/src/illustrations.ts",
+      "default": "./kits/base/src/illustrations.ts"
     },
     "./base/interaction": {
       "types": "./kits/base/src/interaction.ts",
@@ -29,6 +65,38 @@
       "svelte": "./kits/data/src/*.svelte",
       "default": "./kits/data/src/*.svelte"
     },
+    "./data/dashboard-filters": {
+      "types": "./kits/data/src/dashboard-filters.ts",
+      "default": "./kits/data/src/dashboard-filters.ts"
+    },
+    "./data/dashboard-period": {
+      "types": "./kits/data/src/dashboard-period.ts",
+      "default": "./kits/data/src/dashboard-period.ts"
+    },
+    "./data/dashboard-query": {
+      "types": "./kits/data/src/dashboard-query.ts",
+      "default": "./kits/data/src/dashboard-query.ts"
+    },
+    "./data/diff-explorer": {
+      "types": "./kits/data/src/diff-explorer.ts",
+      "default": "./kits/data/src/diff-explorer.ts"
+    },
+    "./data/event-series-explorer": {
+      "types": "./kits/data/src/event-series-explorer.ts",
+      "default": "./kits/data/src/event-series-explorer.ts"
+    },
+    "./data/graph-explorer": {
+      "types": "./kits/data/src/graph-explorer.ts",
+      "default": "./kits/data/src/graph-explorer.ts"
+    },
+    "./data/key-value-explorer": {
+      "types": "./kits/data/src/key-value-explorer.ts",
+      "default": "./kits/data/src/key-value-explorer.ts"
+    },
+    "./data/queue-explorer": {
+      "types": "./kits/data/src/queue-explorer.ts",
+      "default": "./kits/data/src/queue-explorer.ts"
+    },
     "./data/recipes": {
       "types": "./kits/data/src/recipes.ts",
       "default": "./kits/data/src/recipes.ts"
@@ -36,6 +104,22 @@
     "./data/static": {
       "types": "./kits/data/src/static.server.ts",
       "default": "./kits/data/src/static.server.ts"
+    },
+    "./data/stats-explorer": {
+      "types": "./kits/data/src/stats-explorer.ts",
+      "default": "./kits/data/src/stats-explorer.ts"
+    },
+    "./data/stream": {
+      "types": "./kits/data/src/chart-stream.ts",
+      "default": "./kits/data/src/chart-stream.ts"
+    },
+    "./data/table-explorer": {
+      "types": "./kits/data/src/table-explorer.ts",
+      "default": "./kits/data/src/table-explorer.ts"
+    },
+    "./data/vector-explorer": {
+      "types": "./kits/data/src/vector-explorer.ts",
+      "default": "./kits/data/src/vector-explorer.ts"
     },
     "./styles.css": "./styles/all.css",
     "./styles/all.css": "./styles/all.css",

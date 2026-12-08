@@ -17,6 +17,7 @@
 
 import type { Tone } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 /** What each reachability reading means, as a tone (ADR 0026). */
 export const NODE_STATUS_TONES = {
@@ -58,14 +59,14 @@ const LABELLED = {
 
 export const nodeBadge = tv({
   slots: {
-    root: "inline-flex items-center gap-[var(--reddb-spatial-gap-md)] rounded-full border border-muted px-2.5 py-1 text-xs leading-tight whitespace-nowrap",
+    root: "inline-flex items-center gap-[var(--reddb-spatial-gap-md)] rounded-full border border-muted px-2.5 py-1 text-caption leading-tight whitespace-nowrap",
     dot: "size-2 shrink-0 rounded-full border",
     name: "font-mono text-foreground",
     status: "",
   },
   variants: { status: STATUS, labelled: LABELLED },
   defaultVariants: { status: "unknown", labelled: true },
-});
+}, typeRoleMerge);
 
 export type NodeBadgeVariants = VariantProps<typeof nodeBadge>;
 export type NodeStatus = NonNullable<NodeBadgeVariants["status"]>;

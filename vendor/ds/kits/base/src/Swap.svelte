@@ -3,7 +3,6 @@
   import { untrack, type Snippet } from "svelte";
   import type { HTMLButtonAttributes } from "svelte/elements";
   import ToggleButton from "./ToggleButton.svelte";
-  import { warnDeprecated } from "./deprecation";
   import { swap, swapFace } from "./swap.variants";
 
   interface Props extends Omit<HTMLButtonAttributes, "aria-pressed" | "children" | "class" | "onclick" | "onchange" | "type"> {
@@ -31,8 +30,6 @@
     onclick?: HTMLButtonAttributes["onclick"];
     /** Reports the next state after activation (ADR 0026: `on<state>change` for `bind:<state>`). */
     onswappedchange?: (swapped: boolean) => void;
-    /** @deprecated Renamed `onswappedchange` (ADR 0026); removed next release. */
-    onchange?: (swapped: boolean) => void;
   }
 
   let {
@@ -45,7 +42,6 @@
     class: className,
     onclick,
     onswappedchange,
-    onchange,
     ...rest
   }: Props = $props();
 
@@ -57,12 +53,7 @@
     const next = current;
     onclick?.(event as Parameters<NonNullable<HTMLButtonAttributes["onclick"]>>[0]);
     onswappedchange?.(next);
-    onchange?.(next);
   }
-
-  $effect(() => {
-    if (onchange) warnDeprecated("Swap", "onchange", "onswappedchange");
-  });
 </script>
 
 <ToggleButton

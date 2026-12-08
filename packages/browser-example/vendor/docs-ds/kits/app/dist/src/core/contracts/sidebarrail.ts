@@ -2,11 +2,11 @@ import type { SidebarRailItem } from "../sidebar-rail";
 
 /** Local CSS-pixel overrides. Omitted values keep inheriting Density. */
 export interface SidebarRailSizing {
-    /** Item size in CSS pixels, independent of Density. Labelled items grow to fit text. The pointer-target floor still applies (24px fine, 44px coarse). */
+    /** Item size in CSS pixels, independent of Density. In labelled tiles this sizes the face. Labelled tiles use a 10:9 width-to-height ratio and reserve room for two lines. The pointer-target floor still applies (24px fine, 44px coarse). */
     itemSize?: number;
     /** Glyph size in CSS pixels, independent of Density; constrained to fit the item. */
     iconSize?: number;
-    /** Space between destinations and direct children of the top/bottom regions in CSS pixels; zero is valid and explicit values win. Defaults to Density gap-md for icons, Density layout-gap-sm when labels are visible (twice gap-md at current stops). */
+    /** Space between destinations and direct children of the top/bottom regions in CSS pixels; zero is valid and explicit values win. Defaults to Density gap-md for icons, Density gap-lg when labels are visible. */
     itemGap?: number;
     /** Space between the icon/initials and its visible label in CSS pixels; zero is valid. Omitted, labelled items use Density gap-sm. */
     labelGap?: number;

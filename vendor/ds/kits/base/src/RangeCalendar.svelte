@@ -1,6 +1,6 @@
 <!-- A date-range calendar sharing Calendar appearance while Bits UI owns range behavior. -->
 <script lang="ts">
-  import { calendarDirection, calendarKeyTarget, calendarLocale, type CalendarContract } from "./core/calendar";
+  import { calendarMonthTitle, calendarDirection, calendarKeyTarget, calendarLocale, type CalendarContract } from "./core/calendar";
   import { tick } from "svelte";
   import type { DateValue } from "@internationalized/date";
   import { RangeCalendar as Bits } from "bits-ui";
@@ -74,6 +74,7 @@
   }: Props = $props();
 
   const styles = calendar();
+  let candidate = $state<DateValue>();
   function weekEdge(event: KeyboardEvent, date: DateValue): void {
     if (event.key !== "Home" && event.key !== "End") return;
     const next = calendarKeyTarget(date, event.key, { label, ...rest });
@@ -111,7 +112,7 @@
     -->
     <Bits.Header class={styles.header()}>
       {#snippet child({ props })}
-        <div {...props}>
+        <div {...props} data-calendar-nav>
           <Bits.PrevButton>
             {#snippet child({ props })}
               <Button
@@ -125,7 +126,7 @@
               </Button>
             {/snippet}
           </Bits.PrevButton>
-          <Bits.Heading class={styles.heading()} />
+          <Bits.Heading data-calendar-heading class={styles.heading()} />
           <Bits.NextButton>
             {#snippet child({ props })}
               <Button
@@ -143,9 +144,12 @@
       {/snippet}
     </Bits.Header>
 
-    <div class={styles.months()}>
+    <div data-calendar-months data-visible-weeks={Math.max(...months.map(month => month.weeks.length))} class={styles.months()}>
       {#each months as month}
         <Bits.Grid class={styles.grid()}>
+          <caption data-calendar-month-title aria-hidden="true" class="hidden h-[var(--reddb-spatial-control-height-sm)] text-center text-label">
+            {calendarMonthTitle(month.value, rest)}
+          </caption>
           <Bits.GridHead class={styles.gridHead()}>
             <Bits.GridRow class={styles.gridRow()}>
               {#each weekdays as weekday, index (index)}
@@ -158,7 +162,9 @@
               <Bits.GridRow class={styles.gridRow()}>
                 {#each weekDates as date (date.toString())}
                   <Bits.Cell {date} month={month.value} class={styles.cell()}>
-                    <Bits.Day onkeydown={(event) => weekEdge(event, date)} class={quietControl({ ink: "inherit", class: styles.day({ class: dayClass }) })} />
+                    <Bits.Day data-preview-end={candidate?.compare(date) === 0 ? "" : undefined}
+                      onmouseenter={() => candidate = date} onfocusin={() => candidate = date}
+                      onkeydown={(event) => weekEdge(event, date)} class={quietControl({ ink: "inherit", class: styles.day({ class: dayClass }) })} />
                   </Bits.Cell>
                 {/each}
               </Bits.GridRow>

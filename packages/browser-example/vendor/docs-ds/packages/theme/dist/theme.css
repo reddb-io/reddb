@@ -346,3 +346,8 @@
 @utility numeric {
   font-variant-numeric: tabular-nums lining-nums;
 }
+@property --reddb-snackbar-travel {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}

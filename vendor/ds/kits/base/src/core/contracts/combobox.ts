@@ -1,3 +1,4 @@
+import type { SearchOptions } from "../choice-search";
 import type { ComboboxOption, ComboboxSize } from "../../combobox.variants";
 
 /** Canonical portable Combobox properties, shared by native adapters. */
@@ -6,6 +7,8 @@ export interface ComboboxContract {
     label: string;
 /** Caller-owned selectable values and their searchable labels. */
     options: readonly ComboboxOption[];
+/** Optional remote source in result order. Receives trimmed text and an AbortSignal. */
+    searchOptions?: SearchOptions;
 /** Native form name applied to the selected value. */
     name?: string;
 /** Selected option value. */
@@ -25,7 +28,7 @@ export interface ComboboxContract {
 /** Whether the anchored listbox is open. */
     open?: boolean;
 /** The control height step, matching Button's `size` (default `md`). */
-    controlSize?: ComboboxSize;
+    size?: ComboboxSize;
 /** Extra classes merged onto the typeahead input. */
     inputClass?: string;
 /** Extra classes merged onto the anchored listbox surface. */

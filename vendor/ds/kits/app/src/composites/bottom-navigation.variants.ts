@@ -1,4 +1,5 @@
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 export const bottomNavigation = tv({
   slots: {
@@ -15,6 +16,6 @@ export const bottomNavigation = tv({
     // content above it.
     item: "min-h-[var(--reddb-spatial-control-height-lg)] justify-center rounded-none border-s-0 border-t-2 px-0 text-center flex-col gap-[var(--reddb-spatial-gap-sm)] text-caption [&_[data-nav-label]]:max-w-full",
   },
-});
+}, typeRoleMerge);
 
 export type BottomNavigationVariants = VariantProps<typeof bottomNavigation>;

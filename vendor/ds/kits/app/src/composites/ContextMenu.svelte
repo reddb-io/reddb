@@ -67,7 +67,7 @@
 {#snippet row(item: DropdownMenuItem)}
   {#if hasIcons}
     <span data-menu-item-icon aria-hidden="true" class={slots.icon()}>
-      {#if item.icon !== undefined}<Icon icon={item.icon} {size} aria-hidden="true" />{/if}
+      {#if item.icon !== undefined}<Icon icon={item.icon} size="text" aria-hidden="true" />{/if}
     </span>
   {/if}
   {item.label}

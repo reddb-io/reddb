@@ -17,7 +17,7 @@
    */
 
   export { ICON_SIZES, ICON_COLORS, type IconSize, type IconColor } from "./core/icon";
-  import { iconColor, iconDimension, type IconColor, type IconSize } from "./core/icon";
+  import { iconColor, iconDimension, type BuiltinIconName, type IconColor, type IconSize } from "./core/icon";
 
   export type IconGlyphProps = LucideProps;
   export type IconGlyph = Component<IconGlyphProps>;
@@ -32,7 +32,7 @@
       "color" | "height" | "stroke" | "stroke-width" | "width"
     > {
     /** A consumer-supplied Lucide glyph, or a built-in glyph without loading the optional icon package. */
-    icon: IconGlyph | "menu" | "chevron-down" | "x" | "maximize" | "restore" | "mic" | "eye";
+    icon: IconGlyph | BuiltinIconName;
     /** Density-responsive DS size for a glyph alone in a control, or `text` to follow the label it sits beside (ADR 0054). */
     size?: IconSize;
     /**

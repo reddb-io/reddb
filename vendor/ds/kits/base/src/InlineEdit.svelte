@@ -61,7 +61,7 @@
     <form class={styles.row()} aria-labelledby={`${id}-label`} aria-busy={draftState.saving} onsubmit={save} novalidate>
       <div class={styles.field()}>
         {#if icon}<span aria-hidden="true" class={styles.inputIcon()}><Icon {icon} size="sm" color="current" focusable="false" /></span>{/if}
-        <Input bind:ref={input} type={inputType} controlSize={presentation === "input" ? "md" : "sm"} value={draftState.draft} onvaluechange={next => session.change(String(next ?? ""))}
+        <Input bind:ref={input} type={inputType} size={presentation === "input" ? "md" : "sm"} value={draftState.draft} onvaluechange={next => session.change(String(next ?? ""))}
           aria-labelledby={`${id}-label`} aria-invalid={draftState.error ? "true" : undefined}
           aria-describedby={draftState.error ? `${id}-error` : undefined} {maxlength} {required} disabled={disabled || draftState.saving}
           class={styles.input()} onkeydown={event => {

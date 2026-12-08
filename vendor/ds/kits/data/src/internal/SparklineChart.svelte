@@ -1,11 +1,12 @@
 <!-- Internal: the Sparkline drawing, loaded lazily by Sparkline.svelte (wave 5D). -->
 <script lang="ts">
-  import { Area, Chart, Rect, Spline, Svg } from "layerchart/svg";
+  import { Area, ChartCore as Chart, Rect, Spline, Svg } from "layerchart/svg";
   import { curveLinear, curveMonotoneX } from "d3-shape";
   import type { ChartCurve } from "../chart";
   import type { SparklineVariant } from "../Sparkline.svelte";
 
   interface Props {
+    strokeWidth?: number;
     /** Points to plot, as `{ x, y }`. */
     data: readonly { x: number; y: number }[];
     curve: ChartCurve;
@@ -16,7 +17,7 @@
     height: number;
   }
 
-  const { data, curve, variant, width, height }: Props = $props();
+  const { strokeWidth = 2, data, curve, variant, width, height }: Props = $props();
   const observations = $derived(data.filter(point => Number.isFinite(point.y)));
   const interpolation = $derived(curve === "smooth" ? curveMonotoneX : curveLinear);
   const zeroDomain = $derived.by((): [number, number] => {
@@ -46,7 +47,7 @@
       <Rect data={columns} x0="x" x1="x1" y0="y" y1="y1" fill="var(--color-primary)" data-sparkline-column />
     {:else}
       {#if variant === "area"}<Area data={data as { x: number; y: number }[]} y0={() => 0} defined={point => Number.isFinite(point.y)} curve={interpolation} fill="var(--color-primary)" fillOpacity={0.25} data-sparkline-area />{/if}
-      <Spline data={data as { x: number; y: number }[]} defined={point => Number.isFinite(point.y)} curve={interpolation} stroke="var(--color-primary)" strokeWidth={2} />
+      <Spline data={data as { x: number; y: number }[]} defined={point => Number.isFinite(point.y)} curve={interpolation} stroke="var(--color-primary)" strokeWidth={strokeWidth} />
     {/if}
   </Svg>
 </Chart>

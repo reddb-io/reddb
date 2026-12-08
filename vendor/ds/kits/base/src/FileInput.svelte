@@ -43,6 +43,7 @@
     fieldClass,
     multiple = false,
     onchange,
+    size: nativeSize,
     ...rest
   }: Props = $props();
 
@@ -84,6 +85,7 @@
       <Input
         {...rest}
         {...control}
+        htmlSize={nativeSize ?? undefined}
         bind:ref={element}
         type="file"
         {multiple}

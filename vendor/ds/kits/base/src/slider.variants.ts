@@ -1,5 +1,6 @@
 // Slider's token-only appearance seam; native range semantics stay in the component.
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 
 export const slider = tv({
   slots: {
@@ -9,8 +10,8 @@ export const slider = tv({
       "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
       "disabled:cursor-not-allowed disabled:opacity-50",
     ].join(" "),
-    output: "text-sm tabular-nums text-ink-muted",
+    output: "text-label font-regular tabular-nums text-ink-muted",
   },
-});
+}, typeRoleMerge);
 
 export type SliderVariants = VariantProps<typeof slider>;
