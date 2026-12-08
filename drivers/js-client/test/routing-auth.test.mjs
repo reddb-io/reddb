@@ -264,3 +264,18 @@ test('(g) a busy binary seed is not blocked: discovery dials a side connection',
   assert.equal(await waiting, 'queue_wait')
   await client.close()
 })
+
+test('(g) tokens rejected right after login do not turn every operation into a login', async () => {
+  let rejecting = false
+  const { stats, connect } = cluster({ rejectToken: (token, method) => rejecting && method === 'query' })
+  const db = await connect()
+  assert.equal(stats.logins, 1)
+  rejecting = true
+  for (let op = 0; op < 50; op++) {
+    await assert.rejects(db.client.call('query', { sql: 'SELECT 1' }), { code: 'HTTP_401' })
+  }
+  // token-1 was accepted before: one renewal. token-2 was rejected fresh:
+  // one immediate retry. token-3 rejected fresh again: back off.
+  assert.equal(stats.logins, 3, `50 operations must not cost ${stats.logins} logins`)
+  await db.close()
+})

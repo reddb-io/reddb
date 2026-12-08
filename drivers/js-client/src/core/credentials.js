@@ -8,7 +8,11 @@
  * once, hands the same session token to every transport until it nears
  * expiry, collapses concurrent logins into one request, and refuses to log
  * in again while the server asked us to back off (HTTP 429 `Retry-After`)
- * or after a failed login (exponential backoff with full jitter).
+ * or after a failed login (exponential backoff with full jitter). A token
+ * the server rejects right after issuing it, before accepting it once,
+ * gets one immediate re-login;
+ * when the replacement is rejected too, further logins back off the same
+ * way instead of turning every operation into a login.
  *
  * Caller-supplied tokens / API keys never trigger a login.
  *
@@ -16,6 +20,7 @@
  */
 
 import { login } from './auth.js'
+import { RedDBError } from './errors.js'
 
 export {
   LOGIN_RATE_LIMITED, DEFAULT_RETRY_AFTER_MS, MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS, parseRetryAfter,
@@ -25,6 +30,8 @@ const REFRESH_MARGIN_FLOOR_MS = 60_000
 const MIN_SESSION_TTL_MS = 60_000
 const BACKOFF_BASE_MS = 1_000
 const BACKOFF_CAP_MS = 30_000
+/** A token rejected younger than this counts as rejected "fresh". */
+export const FRESH_TOKEN_WINDOW_MS = 30_000
 
 /** Internal `connectDirect` option carrying the connection's credential pool. */
 export const CREDENTIALS = Symbol('reddb.credentials')
@@ -44,6 +51,7 @@ export class StaticCredentials {
   get renewable() { return false }
   async token() { return this.value }
   async renew() { return this.value }
+  accepted() {}
 }
 
 /** Username/password exchanged for a session token, reused until near expiry. */
@@ -59,6 +67,7 @@ export class SessionCredentials {
     this.inflight = null
     this.blockedUntil = 0
     this.failures = 0
+    this.freshRejections = 0
     this.lastError = null
   }
 
@@ -67,7 +76,13 @@ export class SessionCredentials {
   /** Current session token; logs in (single-flight) only when missing or near expiry. */
   async token() {
     const current = this.current
-    if (current && !current.invalid && this.now() < current.refreshAt) return current.token
+    const now = this.now()
+    if (current && !current.invalid && now < current.refreshAt) {
+      // A token that outlived the fresh window was accepted: the server and
+      // this client agree again, so the next rejection starts over.
+      if (this.freshRejections && now - current.issuedAt >= FRESH_TOKEN_WINDOW_MS) this.freshRejections = 0
+      return current.token
+    }
     return this.acquire()
   }
 
@@ -76,8 +91,34 @@ export class SessionCredentials {
    * every caller reporting the same token. A token that was already replaced
    * returns the replacement without another login.
    */
-  async renew(stale) {
-    if (this.current?.token === stale) this.current.invalid = true
+  /** The server accepted `token`: it is not a fresh rejection candidate. */
+  accepted(token) {
+    const current = this.current
+    if (current?.token !== token || current.accepted) return
+    current.accepted = true
+    this.freshRejections = 0
+  }
+
+  async renew(stale, error = null) {
+    const current = this.current
+    if (current?.token === stale && !current.invalid) {
+      current.invalid = true
+      const now = this.now()
+      if (!current.accepted && now - current.issuedAt < FRESH_TOKEN_WINDOW_MS) {
+        // Rejected right after the login that minted it. The first time,
+        // log in again at once; after that, back off before every login.
+        this.freshRejections++
+        if (this.freshRejections > 1) {
+          this.blockedUntil = Math.max(
+            this.blockedUntil,
+            now + fullJitterBackoff(this.freshRejections - 2, this.random),
+          )
+          this.lastError = error ?? new RedDBError('AUTH_TOKEN_REJECTED', 'server rejected a freshly issued session token')
+        }
+      } else {
+        this.freshRejections = 0
+      }
+    }
     return this.token()
   }
 
@@ -117,12 +158,18 @@ export class SessionCredentials {
     let expiresAt = Number(session.expires_at)
     // `expires_at` is Unix milliseconds; without it, reuse until rejected.
     if (!Number.isFinite(expiresAt) || expiresAt <= 0) expiresAt = Infinity
+    // Measure the TTL against the server's clock (its `Date` header) when we
+    // have it, so a skewed client clock neither shortens nor stretches it.
+    const issuedAtServer = Number.isFinite(session.serverDateMs) ? session.serverDateMs : now
     // A skewed clock must not make a fresh token look expired.
-    const ttl = Math.max(expiresAt - now, MIN_SESSION_TTL_MS)
+    const ttl = Math.max(expiresAt - issuedAtServer, MIN_SESSION_TTL_MS)
     expiresAt = now + ttl
     const refreshAt = ttl === Infinity ? Infinity
       : Math.max(now + ttl / 2, expiresAt - Math.max(REFRESH_MARGIN_FLOOR_MS, ttl * 0.1))
-    this.current = { token: session.token, expiresAt, refreshAt, invalid: false }
+    this.current = { token: session.token, issuedAt: now, expiresAt, refreshAt, invalid: false, accepted: false }
+    // Login failures are over. A fresh-token rejection streak is not: it
+    // only ends once a token outlives the fresh window, so the next
+    // rejection keeps growing the backoff.
     this.failures = 0
     this.blockedUntil = 0
     this.lastError = null
@@ -174,10 +221,16 @@ export const credentialsOf = (client) => bound.get(client) ?? null
 export async function withSessionToken(credentials, open) {
   if (!credentials) return open(null)
   const token = await credentials.token()
+  let result
   try {
-    return await open(token)
+    result = await open(token)
   } catch (error) {
     if (!credentials.renewable || !isAuthFailure(error)) throw error
-    return open(await credentials.renew(token))
+    const renewed = await credentials.renew(token, error)
+    result = await open(renewed)
+    credentials.accepted(renewed)
+    return result
   }
+  credentials.accepted(token)
+  return result
 }

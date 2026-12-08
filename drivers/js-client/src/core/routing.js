@@ -130,14 +130,19 @@ export class RoutingClient {
     if (!credentials?.renewable || typeof client.setToken !== 'function') return run()
     const token = await credentials.token()
     if (client.token !== token) client.setToken(token)
+    let result
     try {
-      return await run()
+      result = await run()
     } catch (error) {
       if (!isAuthFailure(error)) throw error
-      const renewed = await credentials.renew(token)
+      const renewed = await credentials.renew(token, error)
       if (client.token !== renewed) client.setToken(renewed)
-      return run()
+      result = await run()
+      credentials.accepted(renewed)
+      return result
     }
+    credentials.accepted(token)
+    return result
   }
 
   /** RedWire clients take one request at a time; others multiplex. */
