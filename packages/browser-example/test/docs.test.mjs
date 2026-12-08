@@ -1046,6 +1046,7 @@ test('Getting started leads from the hero to the browser example and local setup
     await guide.getByRole('link', { name: 'PostgreSQL connections' }).click()
     assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'PostgreSQL connections')
     await guide.getByRole('link', { name: 'Getting started' }).click()
+    await page.waitForLoadState('load')
     await page.setViewportSize({ width: 375, height: 780 })
     const mobileTopics = page.locator('article').getByRole('navigation', { name: 'On this page' })
     await mobileTopics.getByRole('link', { name: 'Install the CLI' }).click()
