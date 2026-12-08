@@ -216,6 +216,12 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
         })());
     }
     if let Some(rest) = strip_keyword_ci(trimmed, "MERGE") {
+        if matches!(
+            reddb_rql::Lexer::new(rest).next_token(),
+            Ok(token) if token.token == reddb_rql::Token::Into
+        ) {
+            return None;
+        }
         return Some((|| {
             let (branch, rest) = parse_vcs_atom(rest)?;
             expect_vcs_end(rest)?;
@@ -291,8 +297,18 @@ pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
             walk_collections(&j.right, out);
         }
         QueryExpr::Insert(i) => out.push(i.table.clone()),
-        QueryExpr::Update(u) => out.push(u.table.clone()),
-        QueryExpr::Delete(d) => out.push(d.table.clone()),
+        QueryExpr::Update(u) => {
+            out.push(u.table.clone());
+            if let Some(source) = &u.source {
+                out.push(source.table.clone());
+            }
+        }
+        QueryExpr::Delete(d) => {
+            out.push(d.table.clone());
+            if let Some(source) = &d.source {
+                out.push(source.table.clone());
+            }
+        }
         QueryExpr::QueueSelect(q) => out.push(q.queue.clone()),
 
         // DDL — include the target collection so DDL takes

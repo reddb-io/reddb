@@ -225,6 +225,7 @@ impl JoinReorderingPass {
                 right,
                 join_type,
                 lateral,
+                using_columns,
                 on,
                 filter,
                 group_by,
@@ -242,6 +243,7 @@ impl JoinReorderingPass {
                 right: left,
                 join_type,
                 lateral,
+                using_columns,
                 on: swap_condition(on),
                 filter,
                 group_by,
@@ -645,6 +647,7 @@ mod tests {
             right: Box::new(small.clone()),
             join_type: JoinType::Inner,
             lateral: false,
+            using_columns: Vec::new(),
             on: JoinCondition {
                 left_field: FieldRef::TableColumn {
                     table: "large".to_string(),
@@ -697,6 +700,7 @@ mod tests {
             right: Box::new(small),
             join_type: JoinType::Inner,
             lateral: false,
+            using_columns: Vec::new(),
             on: JoinCondition {
                 left_field: FieldRef::TableColumn {
                     table: "large".to_string(),

@@ -28,6 +28,8 @@ fn token_can_start_field_ref(token: &Token) -> bool {
             | Token::Le
             | Token::Ge
             | Token::Arrow
+            | Token::ArrowText
+            | Token::JsonContains
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
@@ -459,7 +461,15 @@ impl<'a> Parser<'a> {
             | Token::String(_)
             | Token::True
             | Token::False
-            | Token::Null => matches!(self.peek_next()?, Token::DoubleColon | Token::Tilde),
+            | Token::Null => matches!(
+                self.peek_next()?,
+                Token::DoubleColon
+                    | Token::Tilde
+                    | Token::Arrow
+                    | Token::ArrowText
+                    | Token::JsonContains
+                    | Token::LBracket
+            ),
             // Minus is ambiguous — `-5` is a literal, `-col` is an
             // expression. The legacy `parse_value` already handles
             // the literal case, so err on the literal side.
@@ -504,10 +514,14 @@ impl<'a> Parser<'a> {
                 | Token::DoublePipe
                 | Token::DoubleColon
                 | Token::Tilde
+                | Token::Arrow
+                | Token::ArrowText
+                | Token::JsonContains
+                | Token::LBracket
                 | Token::Is
                 | Token::Between
                 | Token::In
-        )
+        ) || matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("AT"))
     }
 
     /// Parse either a literal Value or a FieldRef. Used by BETWEEN
@@ -586,6 +600,8 @@ impl<'a> Parser<'a> {
             | Token::Le
             | Token::Ge
             | Token::Arrow
+            | Token::ArrowText
+            | Token::JsonContains
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon
@@ -671,6 +687,7 @@ fn expr_is_boolean_function_call(expr: &Expr) -> bool {
             || name.eq_ignore_ascii_case("CRON_OVERLAPS")
             || name == crate::ast::EXISTS_EXPR
             || name.eq_ignore_ascii_case("REGEXP_LIKE")
+            || name == "__SQL_JSONB_CONTAINS"
             || name.eq_ignore_ascii_case("STARTS_WITH"))
 }
 

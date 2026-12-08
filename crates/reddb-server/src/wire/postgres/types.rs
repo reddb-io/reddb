@@ -28,6 +28,7 @@ pub enum PgOid {
     Float4 = 700,
     Float8 = 701,
     Unknown = 705,
+    TextArray = 1009,
     Varchar = 1043,
     Date = 1082,
     Time = 1083,
@@ -60,6 +61,7 @@ impl PgOid {
             700 => PgOid::Float4,
             701 => PgOid::Float8,
             705 => PgOid::Unknown,
+            1009 => PgOid::TextArray,
             1043 => PgOid::Varchar,
             1082 => PgOid::Date,
             1083 => PgOid::Time,
@@ -84,6 +86,7 @@ impl PgOid {
             Value::BigInt(_) => PgOid::Int8,
             Value::Float(_) => PgOid::Float8,
             Value::Text(_) => PgOid::Text,
+            Value::Array(values) if super::arrays::is_text_array(values) => PgOid::TextArray,
             Value::Blob(_) => PgOid::Bytea,
             Value::Json(_) => PgOid::Jsonb,
             Value::Uuid(_) => PgOid::Uuid,
@@ -155,6 +158,9 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
         }
         PgOid::Uuid => parse_uuid_text(text).map(ParamValue::Uuid),
         PgOid::Vector => parse_vector_text(text).map(ParamValue::Vector),
+        PgOid::TextArray => {
+            super::arrays::decode_array(PgOid::Text.as_u32(), 0, bytes).map(ParamValue::Array)
+        }
         PgOid::Text | PgOid::Varchar | PgOid::Unknown | PgOid::Date | PgOid::Time => {
             Ok(ParamValue::Text(text.to_string()))
         }
@@ -307,6 +313,9 @@ pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
         Value::BigInt(n) => Some(n.to_string().into_bytes()),
         Value::Float(f) => Some(f.to_string().into_bytes()),
         Value::Text(s) => Some(s.as_bytes().to_vec()),
+        Value::Array(values) if super::arrays::is_text_array(values) => {
+            Some(super::arrays::encode_text_array(values))
+        }
         Value::Blob(b) => {
             // PG bytea text format: `\xHEX...`. Two chars per byte.
             let mut out = Vec::with_capacity(2 + b.len() * 2);

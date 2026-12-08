@@ -208,9 +208,8 @@ impl RedDBRuntime {
             }
             Err(cause) => {
                 if let Some(name) = &savepoint {
-                    // Runtime rollback_to_savepoint removes the named savepoint
-                    // as well as its children; releasing again masks the cause.
                     self.execute_query(&format!("ROLLBACK TO SAVEPOINT {name}"))?;
+                    self.execute_query(&format!("RELEASE SAVEPOINT {name}"))?;
                 }
                 if owns_transaction {
                     self.execute_query("ROLLBACK")?;

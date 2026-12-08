@@ -1498,6 +1498,8 @@ pub struct JoinQuery {
     pub join_type: JoinType,
     /// The right subquery may reference the current left row.
     pub lateral: bool,
+    /// Shared join key columns, in SQL USING-list order.
+    pub using_columns: Vec<String>,
     /// Join condition
     pub on: JoinCondition,
     /// Post-join filter condition
@@ -1528,6 +1530,7 @@ impl JoinQuery {
             right: Box::new(right),
             join_type: JoinType::Inner,
             lateral: false,
+            using_columns: Vec::new(),
             on,
             filter: None,
             group_by: Vec::new(),
@@ -2064,6 +2067,8 @@ pub struct EventsBackfillQuery {
 pub struct UpdateQuery {
     /// Target table name
     pub table: String,
+    /// Relation read by SQL UPDATE ... FROM.
+    pub source: Option<SqlDmlSource>,
     /// Explicit item-kind target. Omitted targets default to rows.
     pub target: UpdateTarget,
     /// Canonical SQL assignments.
@@ -2107,6 +2112,8 @@ pub struct UpdateQuery {
 pub struct DeleteQuery {
     /// Target table name
     pub table: String,
+    /// Relation read by SQL DELETE ... USING.
+    pub source: Option<SqlDmlSource>,
     /// Canonical SQL WHERE clause.
     pub where_expr: Option<super::Expr>,
     /// Optional WHERE filter
@@ -2115,6 +2122,22 @@ pub struct DeleteQuery {
     pub returning: Option<Vec<ReturningItem>>,
     /// Skip event subscription emission for this statement (SUPPRESS EVENTS).
     pub suppress_events: bool,
+}
+
+/// Named SQL mutation source and the aliases used to bind its columns.
+#[derive(Debug, Clone)]
+pub struct SqlDmlSource {
+    pub target_alias: Option<String>,
+    pub table: String,
+    pub alias: Option<String>,
+    /// INSERT arm of MERGE INTO; absent for an ordinary joined mutation.
+    pub merge_insert: Option<SqlMergeInsert>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SqlMergeInsert {
+    pub columns: Vec<String>,
+    pub values: Vec<super::Expr>,
 }
 
 /// A table-level UNIQUE declaration; unnamed constraints receive a stable catalog name.
@@ -2315,6 +2338,8 @@ pub struct CreateColumnDef {
     /// DEFAULT value expression
     pub default: Option<String>,
     pub default_current_timestamp: bool,
+    /// Generate the value from a column-owned SQL identity sequence.
+    pub identity: Option<IdentityGeneration>,
     /// Persisted, deterministic expression for a stored generated field.
     pub generated: Option<crate::schema_expression::SchemaExpression>,
     /// SQL CHECK: FALSE rejects, TRUE or NULL accepts.
@@ -2331,6 +2356,12 @@ pub struct CreateColumnDef {
     pub array_element: Option<String>,
     /// Decimal precision (for DECIMAL type)
     pub decimal_precision: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityGeneration {
+    Always,
+    ByDefault,
 }
 
 /// DROP TABLE name

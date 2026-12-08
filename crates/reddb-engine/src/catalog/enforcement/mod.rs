@@ -424,25 +424,10 @@ pub fn normalize_row_fields_for_contract_with_default_time(
                     normalized.push((column.name.clone(), Value::UnsignedInteger(now_ms)));
                     continue;
                 }
-                if column.default.as_deref() == Some("CURRENT_TIMESTAMP")
-                    && contract
-                        .table_def
-                        .as_ref()
-                        .and_then(|t| t.get_column(&column.name))
-                        .and_then(|def| def.metadata.get("default_expression"))
-                        .is_some_and(|v| v == "CURRENT_TIMESTAMP")
+                if let Some(value) =
+                    column_default_value(contract, collection, column, default_time_ms)?
                 {
-                    let value = if column.data_type == DataType::Timestamp {
-                        Value::Timestamp(default_time_ms.div_euclid(1000))
-                    } else {
-                        Value::TimestampMs(default_time_ms)
-                    };
                     normalized.push((column.name.clone(), value));
-                } else if let Some(default) = &column.default {
-                    normalized.push((
-                        column.name.clone(),
-                        coerce_contract_literal(collection, &column.name, column, default)?,
-                    ));
                 } else if column.not_null {
                     return Err(ContractError::Query(format!(
                         "missing required column '{}' for collection '{}'",
@@ -872,6 +857,50 @@ fn normalize_contract_value(
     };
 
     coerce_contract_literal(collection, &column.name, column, &raw)
+}
+
+pub fn sql_added_column_defaults(
+    contract: &CollectionContract,
+    names: &[&str],
+    default_time_ms: i64,
+) -> ContractResult<Vec<(String, Value)>> {
+    let mut defaults = Vec::new();
+    for column in resolved_contract_columns(contract)? {
+        if names.contains(&column.name.as_str()) {
+            if let Some(value) =
+                column_default_value(contract, &contract.name, &column, default_time_ms)?
+            {
+                defaults.push((column.name, value));
+            }
+        }
+    }
+    Ok(defaults)
+}
+
+fn column_default_value(
+    contract: &CollectionContract,
+    collection: &str,
+    column: &ResolvedColumnRule,
+    default_time_ms: i64,
+) -> ContractResult<Option<Value>> {
+    let Some(default) = &column.default else {
+        return Ok(None);
+    };
+    if default == "CURRENT_TIMESTAMP"
+        && contract
+            .table_def
+            .as_ref()
+            .and_then(|table| table.get_column(&column.name))
+            .and_then(|definition| definition.metadata.get("default_expression"))
+            .is_some_and(|expression| expression == "CURRENT_TIMESTAMP")
+    {
+        return Ok(Some(if column.data_type == DataType::Timestamp {
+            Value::Timestamp(default_time_ms.div_euclid(1000))
+        } else {
+            Value::TimestampMs(default_time_ms)
+        }));
+    }
+    coerce_contract_literal(collection, &column.name, column, default).map(Some)
 }
 
 fn coerce_contract_literal(

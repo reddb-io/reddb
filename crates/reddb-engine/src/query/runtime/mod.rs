@@ -10,6 +10,7 @@ pub mod ordering;
 pub mod projection;
 pub mod projection_value;
 pub mod scalar_functions;
+pub(in crate::query) mod sql_json;
 pub mod table_plan;
 pub mod temporal;
 pub mod text;

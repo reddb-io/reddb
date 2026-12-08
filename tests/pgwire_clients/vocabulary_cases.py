@@ -327,23 +327,5 @@ SQL_FORMS += [
     """),
 ]
 
-# Confirmed mismatches are included in the headline coverage and published
-# with their PostgreSQL and RedDB observations. Every other form gates CI.
-KNOWN_GAPS = frozenset({
-    "identity_column",
-    "alter_table_add_column_default",
-    "update_from",
-    "delete_using",
-    "merge",
-    "savepoint",
-    "inner_join_using",
-    "full_outer_join",
-    "left_join_lateral",
-    "correlated_scalar_aggregate",
-    "jsonb_text_extraction",
-    "jsonb_contains",
-    "jsonb_set",
-    "array_subscript",
-    "at_time_zone",
-    "date_bin",
-})
+# Every form in the PostgreSQL 17.12 corpus gates CI.
+KNOWN_GAPS = frozenset()

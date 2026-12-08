@@ -363,6 +363,31 @@ impl UnifiedStore {
         self.try_set_key_value_tree("red.storage.metadata", key, value, None)
     }
 
+    /// A reserved SQL identity range is a control write. Its values are
+    /// consumed even if the statement inserting them is rolled back.
+    pub(crate) fn publish_sql_identity_current(
+        &self,
+        key: &str,
+        last: i64,
+    ) -> Result<(), StoreError> {
+        self.publish_storage_metadata_and_rows(
+            key,
+            &crate::serde_json::Value::String(last.to_string()),
+            RowPublication::default(),
+        )
+    }
+
+    pub(crate) fn publish_storage_metadata_and_rows(
+        &self,
+        key: &str,
+        metadata: &crate::serde_json::Value,
+        mut rows: RowPublication,
+    ) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        self.try_set_key_value_tree("red.storage.metadata", key, metadata, Some(&mut rows))?;
+        self.publish_control_rows(rows, DeferredStoreWalActions::default())
+    }
+
     pub(crate) fn try_set_fork_metadata(
         &self,
         key: &str,
@@ -628,6 +653,23 @@ impl UnifiedStore {
         self.finish_paged_write([StoreWalAction::SetAuxMetadata {
             bytes: bytes.clone(),
         }])?;
+        self.resident.set_aux_metadata(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn publish_aux_metadata_and_rows(
+        &self,
+        bytes: Vec<u8>,
+        rows: RowPublication,
+    ) -> Result<(), StoreError> {
+        let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(&bytes)
+            .map_err(|err| StoreError::Serialization(err.to_string()))?;
+        let _publication = self.vault_publication_lock.lock();
+        let mut actions = DeferredStoreWalActions::default();
+        actions.push(StoreWalAction::SetAuxMetadata {
+            bytes: bytes.clone(),
+        });
+        self.publish_control_rows(rows, actions)?;
         self.resident.set_aux_metadata(bytes);
         Ok(())
     }

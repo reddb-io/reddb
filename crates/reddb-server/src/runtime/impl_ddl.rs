@@ -33,11 +33,9 @@ impl RedDBRuntime {
         query: &CreateTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         if query.collection_model != CollectionModel::Table {
-            if query
-                .columns
-                .iter()
-                .any(|column| column.generated.is_some() || column.check.is_some())
-            {
+            if query.columns.iter().any(|column| {
+                column.generated.is_some() || column.check.is_some() || column.identity.is_some()
+            }) {
                 return Err(RedDBError::Query(
                     "schema expressions currently require TABLE collections".to_string(),
                 ));
@@ -88,7 +86,17 @@ impl RedDBRuntime {
 
         // Build and validate the contract before mutating storage so invalid
         // SQL types / duplicate columns do not leave partial side effects.
-        let contract = collection_contract_from_create_table(query)?;
+        let mut contract = collection_contract_from_create_table(query)?;
+        if let Some(table) = &mut contract.table_def {
+            for column in &mut table.columns {
+                if column.metadata.contains_key("identity_generation") {
+                    column.metadata.insert(
+                        "identity_sequence".into(),
+                        crate::crypto::uuid::Uuid::new_v4().to_string(),
+                    );
+                }
+            }
+        }
         self.validate_foreign_key_definition(&contract, query.tenant_by.as_deref())?;
         crate::application::collection_contract_enforcer::validate_contract_expressions(&contract)?;
         validate_event_subscriptions(self, &query.name, &contract.subscriptions)?;
@@ -989,9 +997,8 @@ impl RedDBRuntime {
 
     /// Execute ALTER TABLE
     ///
-    /// In RedDB's schema-on-read model, ALTER TABLE operations are advisory.
-    /// ADD COLUMN records the schema intent, DROP COLUMN removes it, and
-    /// RENAME COLUMN is a metadata rename.  Existing data is not rewritten.
+    /// ADD COLUMN with a default backfills the new field. ALTER operations
+    /// without a backfill update the table's metadata.
     pub fn execute_alter_table(
         &self,
         raw_query: &str,
@@ -1042,6 +1049,13 @@ impl RedDBRuntime {
         }) {
             return Err(RedDBError::Query("ALTER of expression schemas requires validated backfill; create a new collection and import explicitly".to_string()));
         }
+        if query.operations.iter().any(|operation| {
+            matches!(operation, AlterOperation::AddColumn(column) if column.identity.is_some())
+        }) {
+            return Err(RedDBError::Query(
+                "adding an identity column to an existing table is unsupported".into(),
+            ));
+        }
 
         let store = self.inner.db.store();
 
@@ -1077,6 +1091,52 @@ impl RedDBRuntime {
             .clone()
             .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
         apply_alter_operations_to_contract(&mut proposed_contract, &query.operations);
+        let added_defaults = query
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                AlterOperation::AddColumn(column)
+                    if column.default.is_some()
+                        && !existing_contract.as_ref().is_some_and(|contract| {
+                            contract
+                                .declared_columns
+                                .iter()
+                                .any(|old| old.name == column.name)
+                        }) =>
+                {
+                    Some(column.name.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let row_backfill = if !added_defaults.is_empty() && manager.count() != 0 {
+            if query.operations.iter().any(|operation| {
+                !matches!(operation, AlterOperation::AddColumn(column) if !column.unique && !column.primary_key)
+            })
+                || proposed_contract.declared_model != CollectionModel::Table
+                || proposed_contract.append_only
+                || proposed_contract.context_index_enabled
+                || self.vcs_is_versioned(&query.name)?
+                || self.inner.db.hypertables().get(&query.name).is_some()
+            {
+                return Err(RedDBError::Query(
+                    "backfilling column defaults requires an ordinary table and ADD COLUMN operations without new unique keys".into(),
+                ));
+            }
+            if !self.config_bool("concurrency.locking.enabled", true) {
+                return Err(RedDBError::Query(
+                    "backfilling column defaults requires collection locking".into(),
+                ));
+            }
+            let defaults = reddb_engine::catalog::enforcement::sql_added_column_defaults(
+                &proposed_contract,
+                &added_defaults,
+                super::sql_transaction_timestamp_ms(),
+            )?;
+            Some(self.sql_added_column_backfill(&query.name, &manager, &defaults)?)
+        } else {
+            None
+        };
         if let Some(column) = proposed_contract.retention_column.as_ref() {
             if proposed_contract.declared_model != crate::catalog::CollectionModel::Table
                 || self.inner.db.hypertables().get(&query.name).is_some()
@@ -1474,10 +1534,17 @@ impl RedDBRuntime {
         apply_alter_operations_to_contract(&mut contract, &query.operations);
         contract.version = contract.version.saturating_add(1);
         contract.updated_at_unix_ms = current_unix_ms();
-        self.inner
-            .db
-            .save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if let Some(rows) = row_backfill.filter(|rows| !rows.replacements.is_empty()) {
+            self.inner
+                .db
+                .save_sql_alter_with_row_backfill(contract, rows)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        } else {
+            self.inner
+                .db
+                .save_collection_contract(contract)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         // Issue #301 — emit OperatorEvent when column schema changes on a
         // collection that has active event subscriptions, so operators know
         // downstream consumers may see a different payload shape.
@@ -1549,6 +1616,75 @@ impl RedDBRuntime {
             &message,
             "alter",
         ))
+    }
+
+    fn sql_added_column_backfill(
+        &self,
+        table: &str,
+        manager: &crate::storage::unified::SegmentManager,
+        defaults: &[(String, Value)],
+    ) -> RedDBResult<crate::storage::unified::store::RowPublication> {
+        use crate::storage::unified::store::RowPublication;
+        use crate::storage::unified::EntityData;
+
+        if UnifiedStore::deferred_store_wal_capture_active() {
+            return Err(RedDBError::InvalidOperation(
+                "cannot backfill a SQL column inside an active store publication".into(),
+            ));
+        }
+        let snapshots = self.snapshot_manager();
+        let mut entities = Vec::new();
+        let mut failure = None;
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            if snapshots.is_aborted(entity.xmin) {
+                return true;
+            }
+            if snapshots.is_active(entity.xmin) || snapshots.is_active(entity.xmax) {
+                failure = Some(RedDBError::Query(format!(
+                    "serialization conflict: table '{table}' has uncommitted rows; retry the schema change"
+                )));
+                return false;
+            }
+            if let Err(error) = materialization_limit::guard(
+                &self.inner.db,
+                "ALTER TABLE column default backfill",
+                entities.len().saturating_add(1),
+            ) {
+                failure = Some(error);
+                return false;
+            }
+            entities.push(entity.clone());
+            true
+        })?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        manager.restore_owned_row_schemas(entities.iter_mut());
+
+        let store = self.db().store();
+        let mut rows = RowPublication::default();
+        for mut entity in entities {
+            let EntityData::Row(row) = &mut entity.data else {
+                return Err(RedDBError::Query(format!(
+                    "'{table}' contains non-table rows"
+                )));
+            };
+            let mut fields: HashMap<String, Value> = row
+                .iter_fields()
+                .map(|(name, value)| (name.to_owned(), value.clone()))
+                .collect();
+            for (name, value) in defaults {
+                fields.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            row.columns.clear();
+            row.schema = None;
+            row.named = Some(fields);
+            entity.field_bloom =
+                reddb_engine::storage::entity::compute_entity_field_bloom(&entity.data);
+            let metadata = store.try_get_metadata(table, entity.id, usize::MAX)?;
+            rows.replacements.push((table.to_owned(), entity, metadata));
+        }
+        Ok(rows)
     }
 
     pub fn execute_create_vcs_ref(

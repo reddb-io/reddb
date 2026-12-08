@@ -3593,6 +3593,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sql_command_inner(&mut self) -> Result<SqlCommand, ParseError> {
+        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("MERGE"))
+            && matches!(self.peek_next()?, Token::Into)
+        {
+            return self.parse_merge_into().map(SqlCommand::Update);
+        }
         match self.peek() {
             Token::Ident(name) if name.eq_ignore_ascii_case("FORK") => {
                 self.parse_fork_store_command()

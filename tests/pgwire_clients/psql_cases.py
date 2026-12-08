@@ -31,6 +31,44 @@ CASES = [
             SELECT l.id - $1::integer AS delta WHERE l.id > $1::integer
         ) AS x ORDER BY l.id \bind 1 \g
     """),
+    ("select_using_two_keys_and_wildcard", r"""
+        \pset tuples_only off
+        CREATE TABLE matrix_using_left (label text, bucket integer, item integer);
+        CREATE TABLE matrix_using_right (label text, bucket integer, item integer);
+        INSERT INTO matrix_using_left VALUES ('left',1,1),('null left',1,NULL),('left only',2,1);
+        INSERT INTO matrix_using_right VALUES ('right',1,1),('null right',1,NULL),('right only',3,1);
+        SELECT * FROM matrix_using_left l JOIN matrix_using_right r USING (item,bucket) ORDER BY item;
+        SELECT l.label AS outer_label, r.label AS inner_label
+        FROM matrix_using_left l JOIN matrix_using_right r USING (item,bucket);
+    """),
+    ("select_full_join_null_extension", """
+        CREATE TABLE matrix_full_left (id integer PRIMARY KEY, label text, item integer);
+        CREATE TABLE matrix_full_right (id integer PRIMARY KEY, label text, item integer);
+        INSERT INTO matrix_full_left VALUES (1,'left',NULL),(2,'shared left',7),(4,'left only',8);
+        INSERT INTO matrix_full_right VALUES (1,'right',NULL),(2,'shared right',7),(3,'right only',9);
+        SELECT l.id AS l_id, r.id AS r_id, l.label AS l_label, r.label AS r_label
+        FROM matrix_full_left l FULL OUTER JOIN matrix_full_right r ON l.item=r.item
+        ORDER BY l.id NULLS LAST, r.id NULLS LAST;
+        SELECT l.id AS l_id, r.id AS r_id
+        FROM matrix_full_left l FULL OUTER JOIN matrix_full_right r ON l.item=r.item
+        WHERE l.id IS NULL ORDER BY r.id;
+    """),
+    ("select_left_lateral_null_extension", r"""
+        CREATE TABLE matrix_left_lateral (id integer PRIMARY KEY);
+        INSERT INTO matrix_left_lateral VALUES (1),(2),(3);
+        SELECT l.id AS l_id, x.id AS x_id
+        FROM matrix_left_lateral l LEFT JOIN LATERAL (
+            SELECT l.id WHERE l.id > $1::integer
+        ) AS x ON true ORDER BY l.id \bind 1 \g
+    """),
+    ("correlated_scalar_cardinality", """
+        CREATE TABLE matrix_scalar_outer (id integer PRIMARY KEY);
+        CREATE TABLE matrix_scalar_inner (id integer PRIMARY KEY, parent integer);
+        INSERT INTO matrix_scalar_outer VALUES (1);
+        INSERT INTO matrix_scalar_inner VALUES (2,1),(3,1);
+        SELECT (SELECT i.id FROM matrix_scalar_inner AS i WHERE i.parent=o.id) AS scalar
+        FROM matrix_scalar_outer AS o;
+    """, "21000"),
     ("connect", "SELECT 42 AS answer;"),
     ("pagination_unbounded", """
         CREATE TABLE matrix_page (id INTEGER PRIMARY KEY, bucket INTEGER);
@@ -356,7 +394,33 @@ CASES.append(("repeated_scalar_projection_labels", r"""
     SELECT $1::integer AS repeated, 'two' AS repeated \bind 1 \g
 """))
 
+CASES.append(("jsonb_operators_and_path_update", r"""
+    CREATE TABLE matrix_jsonb (id INTEGER PRIMARY KEY, payload JSONB);
+    INSERT INTO matrix_jsonb VALUES (1,'{"label":"ação","kept":null,"items":[1,2]}'::jsonb), (2,NULL);
+    SELECT id, payload ->> 'label' AS label, payload -> 'kept' AS json_null,
+        payload -> 'items' ->> -1 AS last_item
+    FROM matrix_jsonb ORDER BY id;
+    SELECT id FROM matrix_jsonb WHERE payload @> $1::jsonb ORDER BY id \bind '{"items":[2]}' \g
+    SELECT '{"nested":{"a":1,"b":2}}'::jsonb @> '{"nested":{"b":2.0}}'::jsonb AS nested,
+        '[1,2,[1,3]]'::jsonb @> '[1,3]'::jsonb AS wrong_level,
+        '["a","b"]'::jsonb @> '"b"'::jsonb AS scalar;
+    SELECT jsonb_set('{"old":[]}'::jsonb, ARRAY['old','99'], '"new"'::jsonb)::text,
+        jsonb_set('{"kept":1}'::jsonb, ARRAY['missing','leaf'], '2'::jsonb)::text,
+        jsonb_set('[1,2]'::jsonb, ARRAY['-99'], '0'::jsonb)::text,
+        jsonb_set('{"kept":1}'::jsonb, ARRAY['missing'], '2'::jsonb, false)::text;
+"""))
+
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
+
+CASES.append(("array_subscript_and_timestamp_binning", r"""
+    SELECT (ARRAY['a','b'])[$1::int] AS item \bind 2 \g
+    SELECT (ARRAY[3])[0], (ARRAY[3])[-1], (ARRAY[3])[NULL::int], (NULL::integer[])[1];
+    SELECT date_bin(INTERVAL '15 minutes', TIMESTAMP '1969-12-31 23:59:59',
+        TIMESTAMP '1970-01-01 00:00:00')::text;
+    SELECT (TIMESTAMP '2018-03-11 02:30:00' AT TIME ZONE 'America/New_York')::text,
+        (TIMESTAMP '2018-11-04 01:30:00' AT TIME ZONE 'America/New_York')::text,
+        (TIMESTAMPTZ '2025-02-10 12:30:00+00' AT TIME ZONE 'Asia/Kolkata')::text;
+"""))
 
 CASES.append(("table_set_operations", r"""
     CREATE TABLE matrix_set_left (item INTEGER);
@@ -383,3 +447,49 @@ CASES.extend([
     ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
     ("greatest_incompatible_types", "SELECT GREATEST(1, true);", "42804"),
 ])
+
+CASES.append(("joined_write_returning_and_rollback", r"""
+    CREATE TABLE matrix_joined_write (id INTEGER PRIMARY KEY, score INTEGER);
+    CREATE TABLE matrix_joined_source (id INTEGER, score INTEGER);
+    INSERT INTO matrix_joined_write VALUES (1, 5), (2, 6), (3, 7);
+    INSERT INTO matrix_joined_source VALUES (2, 10), (2, 10), (3, NULL);
+    BEGIN;
+    UPDATE matrix_joined_write AS t SET score = t.score + s.score
+        FROM matrix_joined_source AS s
+        WHERE t.id = s.id AND s.score > $1 RETURNING t.id, t.score \bind 5 \g
+    ROLLBACK;
+    SELECT id, score FROM matrix_joined_write ORDER BY id;
+    DELETE FROM matrix_joined_write AS t USING matrix_joined_source AS s
+        WHERE t.id = s.id AND s.score > $1 RETURNING t.id \bind 5 \g
+    SELECT id, score FROM matrix_joined_write ORDER BY id;
+"""))
+
+CASES.append(("merge_match_insert_and_duplicate_target", r"""
+    CREATE TABLE matrix_merge_target (id INTEGER PRIMARY KEY, score INTEGER);
+    CREATE TABLE matrix_merge_source (id INTEGER, score INTEGER);
+    INSERT INTO matrix_merge_target VALUES (1, 5), (2, 6);
+    INSERT INTO matrix_merge_source VALUES (2, 10), (3, 11);
+    MERGE -- source rows
+        INTO matrix_merge_target AS t USING matrix_merge_source AS s ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET score = s.score + $1::integer
+        WHEN NOT MATCHED THEN INSERT (id, score) VALUES (s.id, s.score + $1::integer) \bind 2 \g
+    SELECT id, score FROM matrix_merge_target ORDER BY id;
+    INSERT INTO matrix_merge_source VALUES (1, 90), (2, 91);
+    \set ON_ERROR_STOP off
+    MERGE INTO matrix_merge_target AS t USING matrix_merge_source AS s ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET score = s.score
+        WHEN NOT MATCHED THEN INSERT (id, score) VALUES (s.id, s.score);
+    \echo :SQLSTATE
+    \set ON_ERROR_STOP on
+    SELECT id, score FROM matrix_merge_target ORDER BY id;
+    TRUNCATE TABLE matrix_merge_source;
+    INSERT INTO matrix_merge_source VALUES (1, 8), (2, 99);
+    \set ON_ERROR_STOP off
+    MERGE INTO matrix_merge_target AS t USING matrix_merge_source AS s
+        ON t.id = s.id AND s.id = 1
+        WHEN MATCHED THEN UPDATE SET score = s.score
+        WHEN NOT MATCHED THEN INSERT (id, score) VALUES (s.id, s.score);
+    \echo :SQLSTATE
+    \set ON_ERROR_STOP on
+    SELECT id, score FROM matrix_merge_target ORDER BY id;
+"""))

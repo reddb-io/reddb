@@ -200,6 +200,18 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let mut by_table: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut projections = reddb_rql::sql_lowering::effective_join_projections(join);
+        if !join.using_columns.is_empty() {
+            for input in [join.left.as_ref(), join.right.as_ref()] {
+                if let QueryExpr::Table(input) = input {
+                    let name = input.alias.as_deref().unwrap_or(&input.table);
+                    projections.extend(
+                        join.using_columns
+                            .iter()
+                            .map(|column| Projection::Field(FieldRef::column(name, column), None)),
+                    );
+                }
+            }
+        }
         projections.extend(
             join.group_by
                 .iter()

@@ -765,6 +765,15 @@ fn eval_cast(
     if src == target {
         return Ok(v);
     }
+    if let (Value::Text(text), DataType::Json) = (&v, target) {
+        return reddb_types::coerce::cast_text_to_sql_json(text).map_err(|reason| {
+            EvalError::CastFailed {
+                from: src,
+                to: target,
+                reason,
+            }
+        });
+    }
     if target == DataType::Text {
         if let Some(text) = reddb_types::coerce::sql_timestamp_text(&v) {
             return Ok(Value::text(text));
@@ -822,14 +831,15 @@ fn eval_function(
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
     let sql_name = name.to_ascii_uppercase();
-    if matches!(
-        sql_name.as_str(),
-        "__SQL_LOCAL_TIMESTAMP"
-            | "__SQL_LOCAL_TIMESTAMP_TEXT"
-            | "DATE_TRUNC"
-            | "EXTRACT"
-            | "MAKE_INTERVAL_SECS"
-    ) {
+    if reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
+        return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
+            EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }
+        });
+    }
+    if reddb_rql::sql_lowering::is_sql_temporal_function(&sql_name) {
         return super::runtime::temporal::sql_temporal_function(&sql_name, &arg_values).ok_or_else(
             || EvalError::UnknownFunction {
                 name: name.into(),

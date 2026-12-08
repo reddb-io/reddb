@@ -396,6 +396,49 @@ impl RedDB {
         self.save_collection_contract_locked(contract)
     }
 
+    pub(crate) fn save_sql_alter_with_row_backfill(
+        &self,
+        contract: crate::physical::CollectionContract,
+        rows: crate::storage::unified::store::RowPublication,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let required_capabilities =
+            reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(&contract);
+        self.fence_contract_capabilities(required_capabilities)?;
+        let _publication = self.store.vault_publication_lock.lock();
+        if !self.paged_mode
+            && self.options.storage_profile.deploy_profile
+                == crate::storage::DeployProfile::Embedded
+            && self.options.storage_profile.packaging
+                == crate::storage::StoragePackaging::SingleFile
+        {
+            let mut contracts = self.collection_contracts();
+            contracts.retain(|existing| existing.name != contract.name);
+            contracts.push(contract.clone());
+            let bytes = crate::physical::serialize_collection_contracts(&contracts);
+            self.store.publish_aux_metadata_and_rows(bytes, rows)?;
+            self.collection_contract_cache.insert(contract);
+            return Ok(());
+        }
+        if self.options.mode == StorageMode::InMemory {
+            self.store.publish_rows(rows)?;
+            self.save_collection_contract_locked(contract)?;
+            return Ok(());
+        }
+        if !self.paged_mode {
+            return Err("adding a default to existing rows requires paged storage".into());
+        }
+        let mut metadata = self.load_or_bootstrap_physical_metadata(false)?;
+        let existing = metadata
+            .collection_contracts
+            .iter_mut()
+            .find(|existing| existing.name == contract.name)
+            .ok_or("missing collection contract for ALTER TABLE backfill")?;
+        *existing = contract;
+        self.persist_sql_alter_with_rows(&metadata, rows)?;
+        self.invalidate_collection_contract_cache();
+        Ok(())
+    }
+
     pub fn save_generated_descriptions_if_version(
         &self,
         collection: &str,

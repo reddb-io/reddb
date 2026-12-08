@@ -200,6 +200,7 @@ mod tests {
             not_null: false,
             default: None,
             default_current_timestamp: false,
+            identity: None,
             generated: None,
             check: None,
             compress: None,

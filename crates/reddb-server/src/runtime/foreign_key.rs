@@ -278,6 +278,9 @@ impl RedDBRuntime {
         sql: &str,
         query: &DeleteQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        if let Some(source) = &query.source {
+            return self.execute_joined_delete(sql, query, source);
+        }
         let execute = || {
             self.with_deferred_store_wal_for_dml(self.delete_may_emit_events(query), || {
                 self.execute_delete(sql, query)
@@ -316,7 +319,10 @@ impl RedDBRuntime {
             (false, true) => self.execute_query("COMMIT")?,
             (false, false) => self.execute_query("ROLLBACK")?,
             (true, true) => self.execute_query(&format!("RELEASE SAVEPOINT {savepoint}"))?,
-            (true, false) => self.execute_query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?,
+            (true, false) => {
+                self.execute_query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?;
+                self.execute_query(&format!("RELEASE SAVEPOINT {savepoint}"))?
+            }
         };
         result
     }

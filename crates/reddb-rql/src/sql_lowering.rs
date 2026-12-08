@@ -54,11 +54,41 @@ pub fn postgres_text_argument(projection: &Projection) -> Option<&Expr> {
     condition_projection_expr(argument)
 }
 
+pub fn is_sql_json_function(name: &str) -> bool {
+    [
+        "__SQL_JSON_GET",
+        "__SQL_JSON_GET_TEXT",
+        "__SQL_JSONB_CONTAINS",
+        "__SQL_JSONB_TEXT",
+        "JSONB_SET",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
+}
+
+pub fn is_sql_temporal_function(name: &str) -> bool {
+    [
+        "__SQL_LOCAL_TIMESTAMP",
+        "__SQL_LOCAL_TIMESTAMP_TEXT",
+        "__SQL_LOCAL_TO_ZONED",
+        "__SQL_ZONED_TO_LOCAL",
+        "__SQL_FIXED_INTERVAL",
+        "DATE_TRUNC",
+        "DATE_BIN",
+        "EXTRACT",
+        "MAKE_INTERVAL_SECS",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
+}
+
 pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
     if matches!(
         name.to_ascii_uppercase().as_str(),
         "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART"
     ) || reddb_types::sql_array::is_array_function(name)
+        || is_sql_json_function(name)
+        || is_sql_temporal_function(name)
     {
         // These functions need empty and numeric-looking text to stay text,
         // and their arguments can contain ordinary SQL expressions.
@@ -1151,6 +1181,15 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
             value @ Value::Cron(_) => Ok(value),
             value => reddb_types::cron::construct(&[value]),
         },
+        Expr::Cast {
+            inner,
+            target: DataType::Json,
+            ..
+        } => match fold_expr_to_value(*inner)? {
+            value @ (Value::Json(_) | Value::Null) => Ok(value),
+            Value::Text(text) => reddb_types::coerce::cast_text_to_sql_json(&text),
+            other => Err(format!("cannot cast {} to JSON", other.data_type())),
+        },
         Expr::Cast { inner, .. } => fold_expr_to_value(*inner),
         other => Err(format!("expression is not a foldable literal: {other:?}")),
     }
@@ -2013,6 +2052,7 @@ mod tests {
 
         let update = UpdateQuery {
             table: "users".to_string(),
+            source: None,
             target: crate::ast::UpdateTarget::Rows,
             assignment_exprs: Vec::new(),
             compound_assignment_ops: Vec::new(),
@@ -2040,6 +2080,7 @@ mod tests {
 
         let delete = DeleteQuery {
             table: "users".to_string(),
+            source: None,
             where_expr: Some(Expr::IsNull {
                 operand: Box::new(col("deleted_at")),
                 negated: false,

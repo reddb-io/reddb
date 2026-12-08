@@ -15,6 +15,125 @@ fn runtime_with_rows() -> RedDBRuntime {
 }
 
 #[test]
+fn correlated_scalar_respects_row_policies_on_both_tables_and_refreshes_inner_writes() {
+    let runtime = runtime_with_rows();
+    for sql in [
+        "SET CONFIG runtime.result_cache.enabled = true",
+        "CREATE POLICY outer_visible ON compat_l FOR SELECT USING (row_no <= 2)",
+        "ALTER TABLE compat_l ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY inner_visible ON compat_r FOR SELECT USING (r_no = 10)",
+        "ALTER TABLE compat_r ENABLE ROW LEVEL SECURITY",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let query = "SELECT l.row_no, (SELECT COUNT(*) FROM compat_r AS r
+                                  WHERE r.join_code = l.join_code) AS visible_count
+                 FROM compat_l AS l ORDER BY l.row_no";
+    let counts = || {
+        runtime
+            .execute_query(query)
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                (
+                    row.get("row_no").cloned(),
+                    row.get("visible_count").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        counts(),
+        [(1, 1), (2, 0)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+    runtime
+        .execute_query("INSERT INTO compat_r (r_no, join_code) VALUES (10,8)")
+        .unwrap();
+    assert_eq!(
+        counts(),
+        [(1, 1), (2, 1)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+    runtime
+        .execute_query("DROP POLICY inner_visible ON compat_r")
+        .unwrap();
+    assert_eq!(
+        counts(),
+        [(1, 0), (2, 0)]
+            .map(|(id, count)| { (Some(Value::Integer(id)), Some(Value::Integer(count))) })
+    );
+}
+
+#[test]
+fn sql_identity_and_added_defaults_survive_reopen() {
+    let directory = tempfile::tempdir().expect("database directory");
+    let path = directory.path().join("schema_defaults.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let matching_ids = |runtime: &RedDBRuntime| {
+        let mut ids: Vec<_> = runtime
+            .execute_query("SELECT id FROM schema_defaults WHERE score = 7")
+            .expect("read rows filtered on the added default")
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get("id") {
+                Some(Value::Integer(id)) => *id,
+                other => panic!("expected integer id, found {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE schema_defaults (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label TEXT)",
+        "INSERT INTO schema_defaults (label) VALUES ('first')",
+        "BEGIN",
+        "INSERT INTO schema_defaults (label) VALUES ('discarded')",
+        "ROLLBACK",
+        "ALTER TABLE schema_defaults ADD COLUMN score INT DEFAULT 7",
+        "INSERT INTO schema_defaults (label, score) VALUES ('null', NULL)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    assert_eq!(matching_ids(&runtime), vec![1]);
+    runtime
+        .execute_query("CREATE INDEX schema_defaults_score_idx ON schema_defaults (score)")
+        .expect("create index on the backfilled column");
+    assert_eq!(matching_ids(&runtime), vec![1]);
+    runtime.checkpoint().expect("checkpoint");
+    drop(runtime);
+
+    let runtime = open();
+    let inserted = runtime
+        .execute_query("INSERT INTO schema_defaults (label) VALUES ('later') RETURNING id")
+        .expect("allocation after reopen");
+    assert_eq!(
+        inserted.result.records[0].get("id"),
+        Some(&Value::Integer(4))
+    );
+    assert_eq!(matching_ids(&runtime), vec![1, 4]);
+    let rows = runtime
+        .execute_query("SELECT id, score FROM schema_defaults ORDER BY id")
+        .expect("read persisted rows")
+        .result
+        .records;
+    assert_eq!(rows.len(), 3);
+    let expected = [
+        (1, Value::Integer(7)),
+        (3, Value::Null),
+        (4, Value::Integer(7)),
+    ];
+    for (row, (id, score)) in rows.iter().zip(expected) {
+        assert_eq!(row.get("id"), Some(&Value::Integer(id)));
+        assert_eq!(row.get("score"), Some(&score));
+    }
+}
+
+#[test]
 fn is_distinct_from_returns_a_boolean_for_nulls_and_values() {
     let runtime = runtime_with_rows();
     let result = runtime

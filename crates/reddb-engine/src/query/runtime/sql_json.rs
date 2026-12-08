@@ -1,0 +1,198 @@
+//! PostgreSQL JSON operators, separate from the native JSON path helpers.
+
+use super::json_functions::value_to_json;
+use crate::json::Value as Json;
+use reddb_rql::limits::JSON_LITERAL_MAX_DEPTH;
+use reddb_types::{value_compare::partial_compare_values, Value};
+
+pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
+    if args.iter().any(Value::is_null) {
+        return Some(Value::Null);
+    }
+    match (name, args) {
+        ("__SQL_JSON_GET" | "__SQL_JSON_GET_TEXT", [input, key]) => {
+            get_json(&value_to_json(input)?, key, name == "__SQL_JSON_GET_TEXT")
+        }
+        ("__SQL_JSONB_CONTAINS", [container, contents]) => {
+            let container = value_to_json(container)?;
+            let contents = value_to_json(contents)?;
+            // Nested array containment can revisit a subtree. Bound the
+            // number of inspected pairs, including comparisons that miss.
+            let mut comparisons_left = 1_000_000;
+            let matches = match (&container, &contents) {
+                (Json::Array(items), candidate)
+                    if !matches!(candidate, Json::Array(_) | Json::Object(_)) =>
+                {
+                    any_contains(items, candidate, &mut comparisons_left)?
+                }
+                _ => contains(&container, &contents, &mut comparisons_left)?,
+            };
+            Some(Value::Boolean(matches))
+        }
+        ("__SQL_JSONB_TEXT", [input]) => Some(Value::text(render_jsonb(&value_to_json(input)?))),
+        ("JSONB_SET", [input, Value::Array(path), replacement, options @ ..]) => {
+            let create = match options {
+                [] => true,
+                [Value::Boolean(create)] => *create,
+                _ => return None,
+            };
+            let mut json = value_to_json(input)?;
+            if path.len() > JSON_LITERAL_MAX_DEPTH as usize {
+                return None;
+            }
+            let steps = path
+                .iter()
+                .map(Value::as_text)
+                .collect::<Option<Vec<_>>>()?;
+            if !steps.is_empty() {
+                set_path(&mut json, &steps, value_to_json(replacement)?, create)?;
+            }
+            Some(Value::Json(render_jsonb(&json).into_bytes()))
+        }
+        _ => None,
+    }
+}
+
+fn get_json(json: &Json, key: &Value, as_text: bool) -> Option<Value> {
+    let found = match (json, key) {
+        (Json::Object(entries), Value::Text(key)) => entries.get(key.as_ref()),
+        (Json::Array(values), Value::Integer(index) | Value::BigInt(index)) => {
+            json_index(values.len(), *index).and_then(|index| values.get(index))
+        }
+        (Json::Object(_) | Json::Array(_), _) => None,
+        (scalar, Value::Integer(0 | -1) | Value::BigInt(0 | -1)) => Some(scalar),
+        (_, Value::Text(_) | Value::Integer(_) | Value::BigInt(_)) => None,
+        _ => return None,
+    };
+    Some(match (found, as_text) {
+        (None, _) | (Some(Json::Null), true) => Value::Null,
+        (Some(Json::String(text)), true) => Value::text(text.clone()),
+        (Some(json), true) => Value::text(render_jsonb(json)),
+        (Some(json), false) => Value::Json(render_jsonb(json).into_bytes()),
+    })
+}
+
+fn json_index(len: usize, index: i64) -> Option<usize> {
+    if index >= 0 {
+        usize::try_from(index).ok()
+    } else {
+        len.checked_sub(usize::try_from(index.unsigned_abs()).ok()?)
+    }
+}
+
+fn any_contains(items: &[Json], candidate: &Json, comparisons: &mut usize) -> Option<bool> {
+    for item in items {
+        if contains(item, candidate, comparisons)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn contains(left: &Json, right: &Json, comparisons: &mut usize) -> Option<bool> {
+    *comparisons = comparisons.checked_sub(1)?;
+    match (left, right) {
+        (Json::Object(left), Json::Object(right)) => {
+            if left.len() < right.len() {
+                return Some(false);
+            }
+            for (key, value) in right {
+                let Some(found) = left.get(key) else {
+                    return Some(false);
+                };
+                if !contains(found, value, comparisons)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        (Json::Array(left), Json::Array(right)) => {
+            for value in right {
+                if !any_contains(left, value, comparisons)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        (
+            Json::Integer(_) | Json::Number(_) | Json::Decimal(_),
+            Json::Integer(_) | Json::Number(_) | Json::Decimal(_),
+        ) => {
+            let left = Value::DecimalText(left.to_string_compact());
+            let right = Value::DecimalText(right.to_string_compact());
+            Some(partial_compare_values(&left, &right) == Some(std::cmp::Ordering::Equal))
+        }
+        _ => Some(left == right),
+    }
+}
+
+fn set_path(json: &mut Json, path: &[&str], replacement: Json, create: bool) -> Option<()> {
+    let (key, remaining) = path.split_first()?;
+    match json {
+        Json::Object(entries) => {
+            if remaining.is_empty() && create {
+                entries.insert((*key).to_string(), replacement);
+            } else if let Some(child) = entries.get_mut(*key) {
+                if remaining.is_empty() {
+                    *child = replacement;
+                } else {
+                    set_path(child, remaining, replacement, create)?;
+                }
+            }
+        }
+        Json::Array(items) => {
+            let index = key.parse::<i32>().ok()?;
+            let position = json_index(items.len(), i64::from(index));
+            if let Some(child) = position.and_then(|position| items.get_mut(position)) {
+                if remaining.is_empty() {
+                    *child = replacement;
+                } else {
+                    set_path(child, remaining, replacement, create)?;
+                }
+            } else if remaining.is_empty() && create {
+                if index < 0 {
+                    items.insert(0, replacement);
+                } else {
+                    items.push(replacement);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+fn render_jsonb(json: &Json) -> String {
+    fn write(json: &Json, out: &mut String) {
+        match json {
+            Json::Array(items) => {
+                out.push('[');
+                for (index, value) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    write(value, out);
+                }
+                out.push(']');
+            }
+            Json::Object(entries) => {
+                let mut entries = entries.iter().collect::<Vec<_>>();
+                entries.sort_unstable_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then(a.cmp(b)));
+                out.push('{');
+                for (index, (key, value)) in entries.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    write(&Json::String(key.clone()), out);
+                    out.push_str(": ");
+                    write(value, out);
+                }
+                out.push('}');
+            }
+            scalar => out.push_str(&scalar.to_string_compact()),
+        }
+    }
+    let mut out = String::new();
+    write(json, &mut out);
+    out
+}

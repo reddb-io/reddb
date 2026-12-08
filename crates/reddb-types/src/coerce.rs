@@ -487,6 +487,11 @@ fn sql_timestamp_text_with_offset(value: &Value, with_offset: bool) -> Option<St
     Some(text)
 }
 
+pub fn cast_text_to_sql_json(input: &str) -> Result<Value, String> {
+    let json = crate::json::from_str::<crate::json::Value>(input)?;
+    Ok(Value::Json(json.to_string_compact().into_bytes()))
+}
+
 pub fn parse_sql_local_timestamp(input: &str) -> Option<i64> {
     let pieces = jiff::fmt::temporal::Pieces::parse(input.trim()).ok()?;
     let datetime = pieces
@@ -497,6 +502,22 @@ pub fn parse_sql_local_timestamp(input: &str) -> Option<i64> {
         .to_timestamp(datetime)
         .ok()
         .map(|timestamp| timestamp.as_millisecond())
+}
+
+pub fn sql_timestamp_at_time_zone(millis: i64, name: &str, local_input: bool) -> Option<i64> {
+    let zone = jiff::tz::TimeZone::get(name).ok()?;
+    let timestamp = jiff::Timestamp::from_millisecond(millis).ok()?;
+    let utc = jiff::tz::Offset::UTC;
+    let converted = if local_input {
+        // PostgreSQL shifts a time in a gap forward and chooses the
+        // later instant when there are two candidates during a fold.
+        zone.to_ambiguous_timestamp(utc.to_datetime(timestamp))
+            .later()
+            .ok()?
+    } else {
+        utc.to_timestamp(zone.to_datetime(timestamp)).ok()?
+    };
+    Some(converted.as_millisecond())
 }
 
 pub fn truncate_sql_timestamp(field: &str, millis: i64) -> Option<i64> {

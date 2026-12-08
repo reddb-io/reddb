@@ -282,12 +282,14 @@ pub enum Token {
     FatArrow, // =>
 
     // Graph syntax
-    Arrow,      // ->
-    ArrowLeft,  // <-
-    Dash,       // -
-    DotDot,     // ..
-    Pipe,       // |
-    DoublePipe, // ||
+    Arrow,        // ->
+    ArrowText,    // ->>
+    JsonContains, // @>
+    ArrowLeft,    // <-
+    Dash,         // -
+    DotDot,       // ..
+    Pipe,         // |
+    DoublePipe,   // ||
 
     // End of input
     Eof,
@@ -509,6 +511,8 @@ impl fmt::Display for Token {
             Token::Question => write!(f, "?"),
             Token::FatArrow => write!(f, "=>"),
             Token::Arrow => write!(f, "->"),
+            Token::ArrowText => write!(f, "->>"),
+            Token::JsonContains => write!(f, "@>"),
             Token::ArrowLeft => write!(f, "<-"),
             Token::Dash => write!(f, "-"),
             Token::DotDot => write!(f, ".."),
@@ -842,6 +846,11 @@ impl<'a> Lexer<'a> {
                 Token::Plus
             }
             '-' => self.scan_minus()?,
+            '@' if self.input[self.offset as usize..].starts_with("@>") => {
+                self.advance();
+                self.advance();
+                Token::JsonContains
+            }
             '*' => {
                 self.advance();
                 Token::Star
@@ -1373,7 +1382,12 @@ impl<'a> Lexer<'a> {
         match self.peek() {
             Some('>') => {
                 self.advance();
-                Ok(Token::Arrow)
+                if self.peek() == Some('>') {
+                    self.advance();
+                    Ok(Token::ArrowText)
+                } else {
+                    Ok(Token::Arrow)
+                }
             }
             Some('-') => {
                 // Line comment, skip to end of line

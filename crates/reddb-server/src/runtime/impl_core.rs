@@ -1144,6 +1144,9 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::Insert(ref insert) => self.execute_insert(query, insert),
+            QueryExpr::Update(ref update) if update.source.is_some() => {
+                self.execute_update(query, update)
+            }
             QueryExpr::Update(ref update) => self
                 .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
                     self.execute_update(query, update)
@@ -1726,7 +1729,8 @@ impl RedDBRuntime {
                     // onto the per-txn stack so subsequent writes can
                     // be selectively rolled back. RELEASE pops without
                     // aborting; ROLLBACK TO aborts the sub-xid (and
-                    // any nested ones) + revives their tombstones.
+                    // any nested ones), revives their tombstones and starts
+                    // the named savepoint again with a fresh sub-xid.
                     TxnControl::Savepoint(name) => {
                         match self.inner.transaction_state.savepoint(conn_id, name) {
                             Some(sub) => ("savepoint", format!("SAVEPOINT {name} — sub_xid={sub}")),
@@ -1756,7 +1760,7 @@ impl RedDBRuntime {
                         match self
                             .inner
                             .transaction_state
-                            .rollback_to_savepoint_with(conn_id, name, |rollback| {
+                            .restart_savepoint_with(conn_id, name, |rollback| {
                                 self.rollback_vault_savepoint(conn_id, rollback.savepoint_xid);
                                 let reverted_updates = self.revive_versioned_updates_since(
                                     conn_id,
@@ -2910,7 +2914,9 @@ impl RedDBRuntime {
         let outer_scopes = relation_scopes_for_query(&QueryExpr::Table(table.clone()));
         for item in &mut table.select_items {
             if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
-                *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
+                if !super::correlated_scalar::is_correlated(expr, &outer_scopes) {
+                    *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
+                }
             }
         }
         if let Some(where_expr) = table.where_expr.take() {
@@ -3681,6 +3687,9 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::Insert(ref insert) => self.execute_insert(query_str, insert),
+            QueryExpr::Update(ref update) if update.source.is_some() => {
+                self.execute_update(query_str, update)
+            }
             QueryExpr::Update(ref update) => self
                 .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
                     self.execute_update(query_str, update)
