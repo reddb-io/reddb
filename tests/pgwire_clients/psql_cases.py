@@ -161,6 +161,37 @@ CASES = [
         CLOSE matrix_cursor;
         COMMIT;
     """),
+    ("netbird_dns_boolean_filter", r"""
+        CREATE TABLE matrix_dns_zones (
+            id TEXT PRIMARY KEY, account_id TEXT, enabled BOOLEAN, enable_search_domain BOOLEAN
+        );
+        CREATE TABLE matrix_dns_records (id TEXT PRIMARY KEY, zone_id TEXT, name TEXT);
+        INSERT INTO matrix_dns_zones VALUES
+            ('active', 'account', TRUE, FALSE),
+            ('inactive', 'account', FALSE, TRUE),
+            ('unknown', 'account', NULL, NULL),
+            ('other', 'different', TRUE, FALSE);
+        INSERT INTO matrix_dns_records VALUES ('r1', 'active', 'host');
+        SELECT z.id, NOT z.enable_search_domain AS search_domain_disabled,
+               r.name AS record_name, 'IN' AS record_class
+        FROM matrix_dns_zones AS z LEFT JOIN matrix_dns_records AS r ON r.zone_id = z.id
+        WHERE z.account_id=$1 AND z.enabled ORDER BY z.id \bind account \g
+        SELECT z.id FROM matrix_dns_zones z LEFT JOIN matrix_dns_records AS r ON r.zone_id = z.id
+        WHERE z.account_id='account' AND NOT (z.enabled OR r.name IS NOT NULL) ORDER BY z.id;
+        SELECT id FROM matrix_dns_zones WHERE account_id='account' AND enabled ORDER BY id;
+        SELECT id FROM matrix_dns_zones WHERE account_id='account' AND NOT enabled ORDER BY id;
+    """),
+    ("boolean_filter_rejects_text", """
+        CREATE TABLE matrix_nonbool_text (id INTEGER PRIMARY KEY, enabled TEXT);
+        INSERT INTO matrix_nonbool_text VALUES (1,'true');
+        SELECT id FROM matrix_nonbool_text WHERE enabled;
+    """, "42804"),
+    ("boolean_join_filter_rejects_integer", """
+        CREATE TABLE matrix_nonbool_int (id INTEGER PRIMARY KEY, enabled INTEGER);
+        INSERT INTO matrix_nonbool_int VALUES (1,1);
+        SELECT l.id FROM matrix_nonbool_int AS l LEFT JOIN matrix_nonbool_int AS r ON r.id=l.id
+        WHERE l.enabled ORDER BY l.id;
+    """, "42804"),
     ("read_only_transaction_modes", """
         BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
         SHOW transaction_read_only;

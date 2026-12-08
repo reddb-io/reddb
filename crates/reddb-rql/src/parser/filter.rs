@@ -359,6 +359,17 @@ impl<'a> Parser<'a> {
         // `... AND (a IS NULL OR a <= $5) ORDER BY id` used to fail with
         // "expected: =, <>, ...".
         let at_clause_boundary = !compared;
+        if at_clause_boundary && lhs_field.is_some() {
+            return Ok(Filter::CompareExpr {
+                lhs: Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    operand: Box::new(lhs),
+                    span: Span::synthetic(),
+                },
+                op: CompareOp::Eq,
+                rhs: Expr::lit(Value::Boolean(false)),
+            });
+        }
         if (at_clause_boundary && expr_is_booleanish(&lhs))
             || (!compared
                 && matches!(
@@ -1094,8 +1105,25 @@ mod tests {
     }
 
     #[test]
+    fn bare_boolean_column_survives_filter_expression_roundtrip() {
+        use crate::sql_lowering::{boolean_column_test, expr_to_filter, filter_to_expr};
+
+        let filter = expr_to_filter(&filter_to_expr(&parse("zones.enabled")));
+        let (Expr::Column { field, .. }, true) =
+            boolean_column_test(&filter).expect("strict column predicate")
+        else {
+            panic!("expected a positive column test");
+        };
+        assert_table_column(field, "zones", "enabled");
+        assert!(matches!(
+            parse("zones.enabled = TRUE"),
+            Filter::Compare { .. }
+        ));
+    }
+
+    #[test]
     fn compare_operator_error_reports_expected_ops() {
-        let err = parse_err("age AND active = true");
+        let err = parse_err("age + 1 AND active = true");
         let message = err.to_string();
         assert!(message.contains("="), "{message}");
         assert!(message.contains("<="), "{message}");

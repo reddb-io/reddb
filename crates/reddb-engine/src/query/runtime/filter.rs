@@ -28,6 +28,9 @@ pub trait FilterHost {
         ))
     }
     fn evaluate_expression(&self, expression: &Expr) -> Result<Option<Value>, Self::Error>;
+    fn reject_non_boolean_predicate(&self) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
 }
 
 pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
@@ -37,18 +40,38 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
     table_name: Option<&str>,
     table_alias: Option<&str>,
 ) -> Result<bool, H::Error> {
-    evaluate_filter_truth(host, record, filter, table_name, table_alias)
-        .map(|truth| truth == Some(true))
+    evaluate_filter_truth(filter, &|filter| {
+        if let Some((column, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
+            return match host.evaluate_expression(column)? {
+                Some(Value::Boolean(value)) => Ok(Some(value == expected)),
+                Some(Value::Null) | None => Ok(None),
+                Some(_) => host.reject_non_boolean_predicate(),
+            };
+        }
+        match filter {
+            Filter::CompareExpr {
+                lhs,
+                op: CompareOp::Eq,
+                rhs,
+            } if rhs.any_array_operand().is_some() => {
+                let array = rhs.any_array_operand().expect("ANY operand checked");
+                let left = host.evaluate_expression(lhs)?.unwrap_or(Value::Null);
+                let array = host.evaluate_expression(array)?.unwrap_or(Value::Null);
+                super::values::equal_any(&left, &array, |left, right| {
+                    host.try_compare_values(left, right, CompareOp::Eq)
+                })
+            }
+            _ => evaluate_filter_leaf(host, record, filter, table_name, table_alias).map(Some),
+        }
+    })
+    .map(|truth| truth == Some(true))
 }
 
-fn evaluate_filter_truth<H: FilterHost>(
-    host: &H,
-    record: &UnifiedRecord,
+pub fn evaluate_filter_truth<E>(
     filter: &Filter,
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
-) -> Result<Option<bool>, H::Error> {
-    let evaluate = |child| evaluate_filter_truth(host, record, child, table_name, table_alias);
+    evaluate_leaf: &impl Fn(&Filter) -> Result<Option<bool>, E>,
+) -> Result<Option<bool>, E> {
+    let evaluate = |child| evaluate_filter_truth(child, evaluate_leaf);
     match filter {
         Filter::And(left, right) | Filter::Or(left, right) => {
             let decisive = matches!(filter, Filter::Or(..));
@@ -64,19 +87,7 @@ fn evaluate_filter_truth<H: FilterHost>(
             })
         }
         Filter::Not(inner) => evaluate(inner).map(|truth| truth.map(|value| !value)),
-        Filter::CompareExpr {
-            lhs,
-            op: CompareOp::Eq,
-            rhs,
-        } if rhs.any_array_operand().is_some() => {
-            let array = rhs.any_array_operand().expect("ANY operand checked");
-            let left = host.evaluate_expression(lhs)?.unwrap_or(Value::Null);
-            let array = host.evaluate_expression(array)?.unwrap_or(Value::Null);
-            super::values::equal_any(&left, &array, |left, right| {
-                host.try_compare_values(left, right, CompareOp::Eq)
-            })
-        }
-        _ => evaluate_filter_leaf(host, record, filter, table_name, table_alias).map(Some),
+        _ => evaluate_leaf(filter),
     }
 }
 
