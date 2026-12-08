@@ -98,6 +98,29 @@ CASES = [
         ) AND ((source_resource LIKE $2 OR destination_resource LIKE $3))
         ORDER BY id \bind account '%"ID":"peer"%' '%"ID":"peer"%' \g
     """),
+    ("netbird_dns_zone_projection_alias", r"""
+        \pset tuples_only off
+        CREATE TABLE zones (
+            id TEXT PRIMARY KEY, account_id TEXT, domain TEXT, enable_search_domain BOOLEAN,
+            distribution_groups TEXT, enabled BOOLEAN
+        );
+        CREATE TABLE records (zone_id TEXT, name TEXT, type TEXT, ttl INTEGER, content TEXT);
+        INSERT INTO zones VALUES
+            ('empty', 'account', 'empty.test', TRUE, '[]', TRUE),
+            ('zone-1', 'account', 'example.test', FALSE, '["group"]', TRUE),
+            ('disabled', 'account', 'disabled.test', FALSE, '[]', FALSE),
+            ('another', 'other', 'other.test', FALSE, '[]', TRUE);
+        INSERT INTO records VALUES ('zone-1', 'service', 'A', 60, '192.0.2.1');
+        SELECT 42 result;
+        SELECT z.id, 7 AS ttl_default, 'IN' record_class FROM zones z
+            LEFT JOIN records r ON r.zone_id = z.id WHERE z.id = 'empty';
+        SELECT zones.id AS id, domain, NOT enable_search_domain AS search_domain_disabled, distribution_groups,
+            r.name AS record_name, r.type AS record_type, 'IN' record_class, r.ttl AS record_ttl, r.content AS record_rdata
+        FROM zones
+        LEFT JOIN records AS r ON r.zone_id = zones.id
+        WHERE zones.account_id=$1 AND zones.enabled = TRUE
+        ORDER BY zones.id \bind account \g
+    """),
     ("concurrent_index", """
         CREATE TABLE matrix_indexed (id INTEGER PRIMARY KEY, label TEXT);
         INSERT INTO matrix_indexed VALUES (1, 'index me');
