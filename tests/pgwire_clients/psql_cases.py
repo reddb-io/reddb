@@ -121,3 +121,32 @@ CASES.append(("fetch_variants", r"""
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 0 \g
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 2 \g
 """))
+
+CASES.extend([
+    ("text_translation", """
+        SELECT translate('abaç🙂', 'aabç🙂', 'xY🧡'), translate('ab', 'ab', ''),
+               translate('ação', '', 'x'), translate('abc', NULL::text, 'x'),
+               translate('abc', 'a', NULL::text);
+    """),
+    ("split_part_positions", r"""
+        CREATE TABLE matrix_text_parts (id INTEGER PRIMARY KEY, label TEXT);
+        INSERT INTO matrix_text_parts VALUES (1, 'á🙂💛'), (2, 'x🙂💚'), (3, NULL);
+        SELECT id, split_part(label, '🙂', -1), translate(label, '🙂', '')
+        FROM matrix_text_parts ORDER BY id;
+        SELECT id FROM matrix_text_parts WHERE split_part(label, '🙂', 2) = '💚';
+        SELECT split_part('aaa', 'aa', -1), split_part('abc', '', -1),
+               split_part('a..b..', '..', -1), split_part('a..b', '..', -8),
+               split_part('a', '', 2), split_part('', '', 1),
+               split_part(NULL::text, '/', 1), split_part('abc', '/', NULL::integer);
+        SELECT split_part($1::text, $2::text, $3::integer) \bind a/b/c / -2 \g
+    """),
+    ("unicode_code_points", """
+        SELECT ascii('éx'), ascii(''), ascii('🧡'), chr(129505), chr(233),
+               ascii(NULL::text), chr(NULL::integer);
+    """),
+    ("split_part_zero_position", "SELECT split_part('a/b', '/', 0);", "22023"),
+    ("chr_negative", "SELECT chr(-1);", "22023"),
+    ("chr_null_character", "SELECT chr(0);", "54000"),
+    ("chr_surrogate", "SELECT chr(55296);", "54000"),
+    ("chr_outside_unicode", "SELECT chr(1114112);", "54000"),
+])

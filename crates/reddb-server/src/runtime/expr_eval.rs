@@ -129,7 +129,7 @@ pub(super) fn try_evaluate_projection_function(
         arguments.to_vec(),
     );
     if let Some((expression, _)) = reddb_rql::sql_lowering::projection_to_expr(&projection) {
-        if expression_reads_context(&expression)
+        if expression_requires_fallible_evaluation(&expression)
             || matches!(
                 name.split(':')
                     .next()
@@ -147,14 +147,14 @@ pub(super) fn try_evaluate_projection_function(
     ))
 }
 
-fn expression_reads_context(expression: &Expr) -> bool {
+fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
     let mut pending = vec![expression];
     while let Some(expression) = pending.pop() {
         match expression {
             Expr::FunctionCall { name, args, .. } => {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
+                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART"
                 ) {
                     return true;
                 }
@@ -257,6 +257,10 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             )
             .map(Some)
             .map_err(crate::RedDBError::Query);
+        }
+        if matches!(name, "CHR" | "SPLIT_PART") {
+            return reddb_engine::query::runtime::text::postgres_text_function(name, args)
+                .map_err(crate::RedDBError::Query);
         }
         Ok(
             reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(
