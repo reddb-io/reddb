@@ -1694,21 +1694,27 @@ fn try_evaluate_runtime_join_filter_with_db(
     right_table_alias: Option<&str>,
 ) -> RedDBResult<bool> {
     reddb_engine::query::runtime::filter::evaluate_filter_truth(filter, &|filter| {
-        if let Some((column, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
-            let Expr::Column { field, .. } = column else {
-                unreachable!("column predicate resolves a column")
+        if let Some((operand, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
+            let value = match operand {
+                Expr::Column { field, .. } => resolve_runtime_join_field(
+                    record,
+                    field,
+                    left_table_name,
+                    left_table_alias,
+                    right_table_name,
+                    right_table_alias,
+                )
+                .map(super::super::join_filter::try_secret_runtime_input)
+                .transpose()?
+                .flatten(),
+                expression => super::super::expr_eval::try_evaluate_runtime_expr_with_db(
+                    db,
+                    expression,
+                    record,
+                    left_table_name,
+                    left_table_alias,
+                )?,
             };
-            let value = resolve_runtime_join_field(
-                record,
-                field,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            )
-            .map(super::super::join_filter::try_secret_runtime_input)
-            .transpose()?
-            .flatten();
             return match value {
                 Some(Value::Boolean(value)) => Ok(Some(value == expected)),
                 Some(Value::Null) | None => Ok(None),

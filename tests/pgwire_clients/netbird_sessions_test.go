@@ -324,6 +324,72 @@ func TestNetBirdNetworkMapJSONGroupArrays(t *testing.T) {
 	}
 }
 
+func TestNetBirdProxyTargetedDomainResources(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	for _, table := range []struct {
+		name string
+		ddl  string
+	}{
+		{"services", "CREATE TABLE services (id text PRIMARY KEY, account_id text, enabled boolean, terminated boolean)"},
+		{"targets", "CREATE TABLE targets (id text PRIMARY KEY, service_id text, target_id text, enabled boolean, target_type text)"},
+	} {
+		if _, err := conn.Exec(ctx, table.ddl); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := conn.Exec(ctx, "DROP TABLE "+table.name); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	for _, statement := range []string{
+		`INSERT INTO services (id, account_id, enabled, terminated) VALUES
+			('null','account',TRUE,NULL), ('false','account',TRUE,FALSE), ('true','account',TRUE,TRUE)`,
+		`INSERT INTO targets (id, service_id, target_id, enabled, target_type) VALUES
+			('a','null','null-target',TRUE,'domain'), ('b','false','false-target',TRUE,'domain'),
+			('c','true','true-target',TRUE,'domain')`,
+	} {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// NetBird 0.84.1 management/internals/network_map_db/pgsql/service.go.
+	const query = `
+	select t.target_id
+	from targets as t
+	join services as s on s.id = t.service_id
+	where s.account_id=$1 and s.enabled and not coalesce(s.terminated, false)
+	and t.enabled and t.target_type='domain' and t.target_id is not null
+	`
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	readTargets := func(statement string, want []string) {
+		t.Helper()
+		rows, err := tx.Query(ctx, statement, "account")
+		if err != nil {
+			t.Fatal(err)
+		}
+		targets, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(targets)
+		if !slices.Equal(targets, want) {
+			t.Fatalf("proxy-targeted domains = %v, want %v", targets, want)
+		}
+	}
+	readTargets(query, []string{"false-target", "null-target"})
+	// If COALESCE itself returns NULL, its negation is still unknown.
+	readTargets(strings.Replace(query, "s.terminated, false", "s.terminated, NULL", 1), []string{"false-target"})
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNetBirdPeerSession(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	// NetBird 0.84.1 UpsertPeerConnection, with fixture table names.
