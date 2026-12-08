@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.51.5
+
+### Patch Changes
+
+- [#3273](https://github.com/reddb-io/reddb/pull/3273) [`651edba`](https://github.com/reddb-io/reddb/commit/651edba0a3a4862f8c12698c2df311a72dfd2d34) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept boolean COALESCE predicates in PostgreSQL queries and preserve NULL through negation. This fixes the NetBird Management query that reads proxy-targeted domain resources in its network-map snapshot.
+
 ## 1.51.4
 
 ### Patch Changes
