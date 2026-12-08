@@ -1502,6 +1502,41 @@ mod tests {
     }
 
     #[test]
+    fn bound_in_subquery_retains_outer_parameter_numbering() {
+        let query = parse(
+            "SELECT * FROM policy_rules WHERE policy_id IN (SELECT id FROM policies WHERE account_id = $2) AND id = $1",
+        );
+        let values = [Value::text("rule"), Value::text("account")];
+        let bound = bind(&query, &values).expect("bind outer and inner parameters");
+        assert!(collect_indices(&bound).is_empty());
+        let mut inspected_subquery = false;
+        visit_query_expr(&bound, &mut |expr| {
+            if let Expr::Subquery { query, .. } = expr {
+                inspected_subquery = true;
+                let QueryExpr::Table(table) = query.query.as_ref() else {
+                    panic!("expected a table subquery");
+                };
+                let Some(Expr::BinaryOp { rhs, .. }) = &table.where_expr else {
+                    panic!("expected an account predicate");
+                };
+                assert!(matches!(
+                    rhs.as_ref(),
+                    Expr::Literal { value, .. } if value == &values[1]
+                ));
+            }
+        });
+        assert!(inspected_subquery);
+    }
+
+    #[test]
+    fn failed_in_subquery_bind_rejects_the_query() {
+        let query = parse(
+            "SELECT * FROM policy_rules WHERE policy_id IN (SELECT id FROM policies LIMIT $1)",
+        );
+        assert!(bind(&query, &[Value::Boolean(true)]).is_err());
+    }
+
+    #[test]
     fn bind_substitutes_question_numbered_param() {
         let q = parse("SELECT * FROM users WHERE id = ?1 AND name = ?2");
         let bound = bind(&q, &[Value::Integer(42), Value::text("Alice")]).unwrap();
