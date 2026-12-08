@@ -436,7 +436,7 @@ impl RedDBRuntime {
             let mut ids: Vec<_> = ids.into_iter().collect();
             ids.sort_unstable();
             let events = !suppress_events && self.collection_has_delete_subscriptions(&child);
-            let affected = self.delete_target_rows(&child, &ids, ids.len(), None, events)?;
+            let affected = self.delete_target_rows(&child, &ids, ids.len(), None, events, None)?;
             if affected != ids.len() as u64 {
                 return Err(RedDBError::Query(
                     "concurrent row change during cascading delete".into(),

@@ -9,7 +9,7 @@ use reddb_rql::ast::{
 use reddb_types::Value;
 
 pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<ColumnDescriptor>> {
-    let (table, items, joined) = match shape {
+    let (table, items, check_select) = match shape {
         QueryExpr::Insert(query)
             if query.entity_type == InsertEntityType::Row
                 && !query
@@ -19,17 +19,13 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
         {
             (&query.table, query.returning.as_ref()?, false)
         }
-        QueryExpr::Update(query) if query.source.is_some() => {
-            (&query.table, query.returning.as_ref()?, true)
-        }
-        QueryExpr::Delete(query) if query.source.is_some() => {
-            (&query.table, query.returning.as_ref()?, true)
-        }
+        QueryExpr::Update(query) => (&query.table, query.returning.as_ref()?, true),
+        QueryExpr::Delete(query) => (&query.table, query.returning.as_ref()?, true),
         _ => return None,
     };
     runtime.check_query_privilege(shape).ok()?;
     let contract = runtime.db().collection_contract_arc(table)?;
-    let requested = if joined && items.iter().any(|item| matches!(item, ReturningItem::All)) {
+    let requested = if check_select && items.iter().any(|item| matches!(item, ReturningItem::All)) {
         contract
             .table_def
             .as_ref()?
@@ -46,7 +42,7 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
             })
             .collect::<Option<Vec<_>>>()?
     };
-    if joined {
+    if check_select {
         runtime
             .check_insert_conflict_select_columns(table, requested.clone())
             .ok()?;
@@ -61,6 +57,40 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
         columns.push(column_descriptor(name, oid));
     }
     Some(columns)
+}
+
+pub(super) fn describe_locking_star(
+    runtime: &RedDBRuntime,
+    shape: &QueryExpr,
+) -> Option<Vec<ColumnDescriptor>> {
+    let QueryExpr::Table(query) = shape else {
+        return None;
+    };
+    if !matches!(
+        query.source,
+        None | Some(reddb_rql::ast::TableSource::Name(_))
+    ) || !matches!(query.select_items.as_slice(), [SelectItem::Wildcard])
+    {
+        return None;
+    }
+    runtime.check_query_privilege(shape).ok()?;
+    let contract = runtime.db().collection_contract_arc(&query.table)?;
+    let columns = &contract.table_def.as_ref()?.columns;
+    runtime
+        .check_insert_conflict_select_columns(
+            &query.table,
+            columns.iter().map(|column| column.name.clone()).collect(),
+        )
+        .ok()?;
+    columns
+        .iter()
+        .map(|column| {
+            Some(column_descriptor(
+                &column.name,
+                declared_type_oid(&column.data_type.to_string())?,
+            ))
+        })
+        .collect()
 }
 
 /// The declared parameter type also describes a bare parameter projection.

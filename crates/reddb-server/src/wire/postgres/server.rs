@@ -966,8 +966,9 @@ fn prepare_statement(
             "cannot insert multiple commands into a prepared statement".into(),
         ));
     }
-    let expanded =
-        pg_insert_columns(runtime, query).or_else(|| pg_qualified_wildcards(runtime, query));
+    let expanded = pg_insert_columns(runtime, query)
+        .or_else(|| pg_declared_table_star(runtime, query))
+        .or_else(|| pg_qualified_wildcards(runtime, query));
     let query = expanded.as_deref().unwrap_or(query);
     let inferred_param_type_oids = infer_pg_cast_param_type_oids(query);
     let sql = rewrite_pg_parameter_casts(query);
@@ -1030,9 +1031,14 @@ fn prepare_statement(
                 {
                     super::parameters::infer_param_oids(runtime, shape, &mut param_type_oids);
                 }
-                result_columns = super::returning::describe(runtime, shape).or_else(|| {
-                    super::returning::describe_parameter_projection(shape, &param_type_oids)
-                });
+                result_columns = super::returning::describe(runtime, shape)
+                    .or_else(|| {
+                        locking_select(query)?;
+                        super::returning::describe_locking_star(runtime, shape)
+                    })
+                    .or_else(|| {
+                        super::returning::describe_parameter_projection(shape, &param_type_oids)
+                    });
             })
         });
     }
@@ -1981,6 +1987,46 @@ fn pg_insert_columns(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     Some(format!("{prefix}({columns}) {suffix}"))
 }
 
+/// Expand an unqualified wildcard for a single declared SQL table.
+fn pg_declared_table_star(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
+    use reddb_rql::{Lexer, Token};
+    if !sql.contains('*') || locking_select(sql).is_some() {
+        return None;
+    }
+    let tokens = Lexer::new(sql).tokenize().ok()?;
+    let [select, star, from, ..] = tokens.as_slice() else {
+        return None;
+    };
+    if select.token != Token::Select || star.token != Token::Star || from.token != Token::From {
+        return None;
+    }
+    let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).ok()? else {
+        return None;
+    };
+    if !matches!(
+        query.source,
+        None | Some(reddb_rql::ast::TableSource::Name(_))
+    ) {
+        return None;
+    }
+    let contract = runtime.db().collection_contract_arc(&query.table)?;
+    let columns = &contract.table_def.as_ref()?.columns;
+    if columns.is_empty() {
+        return None;
+    }
+    let projection = columns
+        .iter()
+        .map(|column| format!("\"{}\"", column.name.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut expanded = sql.to_owned();
+    expanded.replace_range(
+        star.start.offset as usize..star.end.offset as usize,
+        &projection,
+    );
+    Some(expanded)
+}
+
 /// Bind relation wildcards to the declared columns before handing the SQL to
 /// the native planner. The original join, filters and ACL checks still run.
 fn pg_qualified_wildcards(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
@@ -2243,7 +2289,9 @@ where
         return Ok(());
     }
 
-    let expanded = pg_insert_columns(runtime, sql).or_else(|| pg_qualified_wildcards(runtime, sql));
+    let expanded = pg_insert_columns(runtime, sql)
+        .or_else(|| pg_declared_table_star(runtime, sql))
+        .or_else(|| pg_qualified_wildcards(runtime, sql));
     let sql = expanded.as_deref().unwrap_or(sql);
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         match result {
@@ -2863,7 +2911,10 @@ where
 fn result_returns_rows(result: &crate::runtime::RuntimeQueryResult) -> bool {
     result.statement_type == "select"
         || (!result.result.columns.is_empty()
-            && (result.statement_type == "insert" || result.engine == "runtime-joined-dml"))
+            && matches!(
+                result.statement_type,
+                "insert" | "update" | "delete" | "merge"
+            ))
 }
 
 fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {

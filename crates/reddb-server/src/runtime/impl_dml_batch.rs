@@ -18,6 +18,7 @@ pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
     pub(super) changes: Vec<(EntityId, u64)>,
     pub(super) pre_images: HashMap<u64, crate::json::Value>,
+    pub(super) returned: Vec<UnifiedRecord>,
     // Event snapshots and rollback images share admission until both owners end.
     _reservations: Vec<std::rc::Rc<super::memory_admission::OwnedMemoryReservation>>,
 }
@@ -32,6 +33,7 @@ impl RedDBRuntime {
         _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
+        capture_returning: bool,
     ) -> RedDBResult<DeleteBatchResult> {
         if ids.is_empty() {
             return Ok(DeleteBatchResult::default());
@@ -68,6 +70,8 @@ impl RedDBRuntime {
         let mut physical_delete_ids = Vec::new();
         let mut index_delete_fields = Vec::new();
         let mut pre_images = HashMap::new();
+        let mut returned = Vec::new();
+        let mut physical_returning = HashMap::new();
         let snapshot = super::impl_core::capture_current_snapshot().map(|mut context| {
             // A waited autocommit writer must recheck what its predecessor
             // committed, rather than overwriting an older snapshot's xmax.
@@ -124,8 +128,9 @@ impl RedDBRuntime {
                     .saturating_add(
                         crate::storage::unified::memory_size::entity_zone_growth_bytes(&entity),
                     )
-                    .saturating_mul(if capture_pre_images { 4 } else { 3 })
-                    as u64;
+                    .saturating_mul(
+                        3 + usize::from(capture_pre_images) + usize::from(capture_returning),
+                    ) as u64;
                 reservations.admit_growth(bytes, "delete")?;
                 if capture_pre_images {
                     pre_images.insert(entity.id.raw(), super::mutation::entity_row_json(&entity));
@@ -156,6 +161,16 @@ impl RedDBRuntime {
                 }
                 if !fields.is_empty() {
                     index_delete_fields.push((id, fields));
+                }
+                if capture_returning {
+                    reservations.admit_growth(
+                        crate::storage::unified::memory_size::entity_bytes(&entity) as u64,
+                        "delete returning",
+                    )?;
+                    physical_returning.insert(
+                        id,
+                        super::record_search::runtime_any_record_from_entity_ref(&entity),
+                    );
                 }
                 physical_delete_ids.push(id);
             }
@@ -188,6 +203,13 @@ impl RedDBRuntime {
                     return Err(error);
                 }
             };
+            if capture_returning {
+                returned.extend(
+                    entities
+                        .iter()
+                        .filter_map(super::record_search::runtime_any_record_from_entity_ref),
+                );
+            }
             let tombstoned_ids: Vec<_> = entities.into_iter().map(|entity| entity.id).collect();
             if active_xid.is_some() {
                 publication.finish_transaction(conn_id);
@@ -228,6 +250,9 @@ impl RedDBRuntime {
         }
         affected += deleted_ids.len() as u64;
         for id in &deleted_ids {
+            if let Some(Some(row)) = physical_returning.remove(id) {
+                returned.push(row);
+            }
             if let Some((_, fields)) = index_delete_fields
                 .iter()
                 .find(|(indexed_id, _)| indexed_id == id)
@@ -254,6 +279,7 @@ impl RedDBRuntime {
             affected,
             changes,
             pre_images,
+            returned,
             _reservations: owned_reservations,
         })
     }
