@@ -200,7 +200,18 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
             let function = reddb_types::conditional::ConditionalFunction::from_name(func_name)?;
             let arguments = args
                 .iter()
-                .map(|arg| host.resolve_argument(arg, source))
+                .map(|arg| {
+                    host.resolve_argument(arg, source).or_else(|| match arg {
+                        // An outer join can leave a column absent from the runtime row.
+                        Projection::Field(_, _) => Some(Value::Null),
+                        Projection::Column(column) | Projection::Alias(column, _)
+                            if !column.starts_with("LIT:") =>
+                        {
+                            Some(Value::Null)
+                        }
+                        _ => None,
+                    })
+                })
                 .collect::<Option<Vec<_>>>()?;
             function.evaluate(&arguments)
         }
