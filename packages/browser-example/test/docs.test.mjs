@@ -1111,6 +1111,34 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   await page.close()
 })
 
+test('the native rail fills its reader column down to the console and scrolls on short screens', async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+  try {
+    await page.goto(url + 'getting-started/collection-models/')
+    const rail = page.locator('[data-sidebar-rail]')
+    await rail.waitFor()
+    const header = await page.locator('.topbar').boundingBox()
+    for (const height of [900, 360]) {
+      await page.setViewportSize({ width: 1280, height })
+      const host = await page.locator('.rail').boundingBox()
+      const nav = await rail.boundingBox()
+      assert.deepEqual(nav, host, 'The visible rail and the space reserved for it must match')
+      assert.equal(nav.y, header.y + header.height)
+      const panel = await page.locator('[data-developer-panel]').boundingBox()
+      assert.ok(Math.abs(nav.y + nav.height - panel.y) <= 1)
+      assert.equal((await page.locator('#sidebar').boundingBox()).x, nav.x + nav.width)
+    }
+    await rail.getByRole('link', { name: 'Guide' }).press('End')
+    const last = await rail.getByRole('link', { name: 'Lab' }).boundingBox()
+    const nav = await rail.boundingBox()
+    assert.ok(last.y >= nav.y && last.y + last.height <= nav.y + nav.height)
+    await page.getByRole('button', { name: 'Hide contents' }).click()
+    assert.equal((await page.locator('main').boundingBox()).x, nav.x + nav.width)
+    await page.locator('#cache').scrollIntoViewIfNeeded()
+    assert.deepEqual(await rail.boundingBox(), nav)
+  } finally { await page.close() }
+})
+
 test('closing contents gives its column to the article on guide and reference pages', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   try {
