@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -120,16 +121,18 @@ func TestNetBirdNetworkMapGroups(t *testing.T) {
 		"DROP TABLE IF EXISTS nb_groups",
 		"CREATE TABLE nb_groups (id TEXT PRIMARY KEY, account_id TEXT, name TEXT, public_id TEXT, resources JSONB)",
 		"CREATE TABLE nb_group_peers (group_id TEXT, peer_id TEXT, PRIMARY KEY (group_id, peer_id))",
-		`INSERT INTO nb_groups (id, account_id, name, public_id, resources) VALUES
-			('a','account','Network admins',NULL,'[]'::jsonb),
-			('b','account','Empty group','b-public','[]'::jsonb),
-			('z','other','Hidden group',NULL,'[]'::jsonb)`,
 		`INSERT INTO nb_group_peers (group_id, peer_id) VALUES
 			('a','peer-1'), ('a','peer,2'), ('z','invisible')`,
 	} {
 		if _, err := conn.Exec(ctx, statement); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := conn.Exec(ctx, `INSERT INTO nb_groups (id, account_id, name, public_id, resources) VALUES
+		('a','account','Network admins',NULL,$1),
+		('b','account','Empty group','b-public',$1),
+		('z','other','Hidden group',NULL,$1)`, json.RawMessage("[]")); err != nil {
+		t.Fatal(err)
 	}
 	// NetBird 0.84.1 management/internals/network_map_db/pgsql/group.go
 	// reads this projection with pgx and collects peers directly as []string.
