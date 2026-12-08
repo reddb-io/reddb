@@ -43,7 +43,9 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
             collect_query_expr_result_cache_scopes(scopes, anchor);
             collect_query_expr_result_cache_scopes(scopes, term);
         }
-        Some(reddb_rql::ast::TableSource::Values { .. }) => {}
+        Some(
+            reddb_rql::ast::TableSource::Values { .. } | reddb_rql::ast::TableSource::Unnest { .. },
+        ) => {}
         None => cache_scope_insert(scopes, &query.table),
     }
 }

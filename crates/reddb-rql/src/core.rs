@@ -1157,6 +1157,11 @@ pub enum TableSource {
         columns: Vec<String>,
         rows: Vec<Vec<super::Expr>>,
     },
+    /// A single array expression expanded into rows by UNNEST.
+    Unnest {
+        column: String,
+        array: Box<super::Expr>,
+    },
     /// A recursive relation materialized before SELECT reads it.
     Recursive {
         name: String,

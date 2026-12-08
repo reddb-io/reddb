@@ -1270,6 +1270,7 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                         visit_expr(expr, visit);
                     }
                 }
+                Some(reddb_rql::ast::TableSource::Unnest { array, .. }) => visit_expr(array, visit),
                 _ => {}
             }
         }

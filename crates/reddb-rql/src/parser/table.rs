@@ -586,18 +586,29 @@ impl<'a> Parser<'a> {
             } else {
                 let name = self.parse_collection_name()?;
                 // Table-valued function call: `ident(arg, ...)` (issue #795).
-                if matches!(self.peek(), Token::LParen) {
-                    self.advance()?; // consume '('
-                    let (args, named_args, subquery_args) =
-                        self.parse_table_function_args(&name)?;
-                    self.expect(Token::RParen)?;
-                    table_source = Some(self.build_table_function_source(
-                        name.clone(),
-                        args,
-                        named_args,
-                        subquery_args,
-                    )?);
-                    name
+                if self.consume(&Token::LParen)? {
+                    if name.eq_ignore_ascii_case("unnest")
+                        || name.eq_ignore_ascii_case("pg_catalog.unnest")
+                    {
+                        let array = self.parse_expr()?;
+                        self.expect(Token::RParen)?;
+                        table_source = Some(crate::ast::TableSource::Unnest {
+                            column: "unnest".into(),
+                            array: Box::new(array),
+                        });
+                        "__subq_unnest".into()
+                    } else {
+                        let (args, named_args, subquery_args) =
+                            self.parse_table_function_args(&name)?;
+                        self.expect(Token::RParen)?;
+                        table_source = Some(self.build_table_function_source(
+                            name.clone(),
+                            args,
+                            named_args,
+                            subquery_args,
+                        )?);
+                        name
+                    }
                 } else {
                     name
                 }
@@ -609,7 +620,7 @@ impl<'a> Parser<'a> {
         // Parse optional alias (only when a FROM clause exists).
         // `AS OF` is a clause — don't gobble the `AS` as an alias
         // marker when the following token is `OF`.
-        let alias =
+        let mut alias =
             if !has_from || (self.check(&Token::As) && matches!(self.peek_next()?, Token::Of)) {
                 None
             } else if self.consume(&Token::As)?
@@ -621,6 +632,14 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+
+        if let Some(crate::ast::TableSource::Unnest { column, .. }) = &mut table_source {
+            if alias.is_some() && self.consume(&Token::LParen)? {
+                *column = self.expect_column_ident()?;
+                self.expect(Token::RParen)?;
+            }
+            alias.get_or_insert_with(|| "unnest".into());
+        }
 
         let mut query = if let Some(inner) = from_subquery {
             let mut query = TableQuery::from_subquery(inner, alias);
