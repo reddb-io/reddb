@@ -459,6 +459,9 @@ fn resolve_function_return_type(name: &str, arg_types: &[DataType]) -> DataType 
     }
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
+        reddb_types::sql_array::ARRAY_CONSTRUCTOR | reddb_types::sql_array::ARRAY_CAST => {
+            DataType::Array
+        }
         // CONCAT stringifies every non-null argument at runtime, so the
         // return type is always text even when the catalog match is
         // intentionally loose.

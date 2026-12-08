@@ -3223,8 +3223,15 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         && detail.contains(" must appear in group by")
     {
         "42803" // grouping_error
+    } else if detail == "cannot determine type of empty array" {
+        "42P18"
+    } else if detail == "array function requires an array argument" {
+        "42883"
+    } else if detail == "multidimensional arrays are unsupported" {
+        "0A000"
     } else if detail == "having requires a boolean expression"
         || detail == "where requires a boolean expression"
+        || detail == "array elements have incompatible types"
         || detail.starts_with("greatest cannot compare arguments of types ")
         || detail.starts_with("least cannot compare arguments of types ")
         || lower.contains("filter requires a boolean expression")
