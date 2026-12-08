@@ -289,7 +289,7 @@ CASES.append(("some_array_parameter", r"""
 
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
 
-CASES.append(("table_set_operations", """
+CASES.append(("table_set_operations", r"""
     CREATE TABLE matrix_set_left (item INTEGER);
     CREATE TABLE matrix_set_right (item INTEGER);
     INSERT INTO matrix_set_left VALUES (2), (1), (2), (NULL);
@@ -305,6 +305,10 @@ CASES.append(("table_set_operations", """
     SELECT 1 UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1;
     SELECT 1 UNION SELECT 2 EXCEPT SELECT 1 ORDER BY 1;
     SELECT 1 UNION ALL (SELECT 2 ORDER BY 1 LIMIT 1) ORDER BY 1 DESC LIMIT 1;
+    SELECT 1 AS z, 2 AS a UNION ALL SELECT 3 AS x, 4 AS y ORDER BY 2 DESC;
+    SELECT item FROM matrix_set_left WHERE item=$1::integer
+    UNION ALL SELECT item FROM matrix_set_right WHERE item=$2::integer
+    ORDER BY 1 \bind 1 3 \g
 """))
 CASES.extend([
     ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
