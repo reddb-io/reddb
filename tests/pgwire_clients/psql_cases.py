@@ -1,5 +1,7 @@
 """Portable SQL and psql actions shared by RedDB and PostgreSQL controls."""
 
+from vocabulary_cases import STRING_SEARCH_FORMS
+
 # Each case has its own table names and runs in its own psql session.
 # The optional third tuple field is the expected SQLSTATE for an error case.
 CASES = [
@@ -107,3 +109,5 @@ CASES = [
         RESET application_name;
     """),
 ]
+
+CASES.extend((name, sql) for _, name, sql in STRING_SEARCH_FORMS)
