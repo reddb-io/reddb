@@ -28,7 +28,7 @@ const pages = [
   { path: 'getting-started/server', file: 'deploy-server', deployment: true, title: 'Server and read replicas', summary: 'Start a container, mount a volume and configure a primary and read replica.' },
   { path: 'getting-started/cluster', file: 'deploy-cluster', deployment: true, title: 'Cluster', summary: 'Configure cluster members and understand range ownership.' },
   { path: 'getting-started/serverless', file: 'deploy-serverless', deployment: true, title: 'Serverless', summary: 'Understand cold start, remote storage and writer leases.' },
-  { path: 'types', file: 'types', title: 'Data types', summary: 'Explore the RedDB type system and run typed queries.' },
+  { path: 'types', file: 'types', title: 'Column types', summary: 'Look up column types, their accepted values and their SQL declarations.' },
   { path: 'types/flight-fares', file: 'flight-fares', title: 'Flight fare lab', summary: 'Explore fare history, a moving average, a local API and cache hits.' },
   { path: 'algorithms', file: 'algorithms', title: 'Algorithms', summary: 'Explore graph algorithms and vector search in RedDB.' },
 ]
@@ -56,7 +56,10 @@ function example(id) {
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
-const analyticsPreference = '<label data-analytics-preference hidden><input type="checkbox"> Allow usage analytics</label>'
+const footerNotices = `<label data-analytics-preference hidden><input type="checkbox"> Allow usage analytics</label>
+  <small class="recaptcha-disclosure">This site is protected by reCAPTCHA and the Google
+    <a href="https://policies.google.com/privacy">Privacy Policy</a> and
+    <a href="https://policies.google.com/terms">Terms of Service</a> apply.</small>`
 const searchPages = []
 const docsearch = [process.env.DOCSEARCH_APP_ID, process.env.DOCSEARCH_SEARCH_KEY, process.env.DOCSEARCH_INDEX]
 if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set DOCSEARCH_APP_ID, DOCSEARCH_SEARCH_KEY and DOCSEARCH_INDEX together.')
@@ -73,11 +76,11 @@ for (const page of pages) {
   const primary = pages.filter(item => item.file && (!item.path.includes('/') || ['postgresql', 'flight-fares'].includes(item.file)))
   let nav = '<div class="nav-group"><h3>Documentation</h3>' + primary.map(link).join('') + '</div>'
     + Object.keys(families).filter(f => sectionPath === (f === 'types' ? 'types' : 'algorithms')).map(f =>
-      '<div class="nav-group"><h3>' + ({ types: 'Types', graph: 'Graph', vectors: 'Vectors' })[f] + '</h3>' + list(f) + '</div>').join('')
+      '<div class="nav-group"><h3>' + ({ types: 'Column types', graph: 'Graph', vectors: 'Vectors' })[f] + '</h3>' + list(f) + '</div>').join('')
   let article
   if (page.file) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
-      .replace('{{analyticsPreference}}', analyticsPreference)
+      .replace('{{footerNotices}}', footerNotices)
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
       .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.path === path).icon))
@@ -146,7 +149,7 @@ for (const page of pages) {
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
     (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
   const rail = sections.map(s => `<a href="${href(s.path)}"${s.path === section.path ? ' class="selected"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
-  const readerParts = { root, article, analyticsPreference, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const readerParts = { root, article, footerNotices, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: sectionPath === 'getting-started' ? 'reader guide' : page.path ? 'reader' : 'landing',
