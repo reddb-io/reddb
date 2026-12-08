@@ -2867,12 +2867,27 @@ impl RedDBRuntime {
                 right,
                 operator,
             }) => {
-                table.source = Some(self.materialize_sql_set_operation(
+                let (columns, rows) = self.materialize_sql_set_operation(
                     *left,
                     *right,
                     operator,
                     &mut table.order_by,
-                )?);
+                )?;
+                // Preserve the left operand's positional schema, including
+                // when the compound returns no rows.
+                table.columns = columns
+                    .iter()
+                    .map(|column| {
+                        Projection::Field(
+                            FieldRef::TableColumn {
+                                table: String::new(),
+                                column: column.clone(),
+                            },
+                            None,
+                        )
+                    })
+                    .collect();
+                table.source = Some(TableSource::Values { columns, rows });
             }
             Some(TableSource::Unnest { column, array }) => {
                 table.source = Some(self.materialize_unnest(column, *array)?);

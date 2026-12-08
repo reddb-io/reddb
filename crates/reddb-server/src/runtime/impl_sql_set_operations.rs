@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use reddb_rql::ast::{Expr, FieldRef, OrderByClause, QueryExpr, SqlSetOperator, TableSource};
+use reddb_rql::ast::{Expr, FieldRef, OrderByClause, QueryExpr, SqlSetOperator};
 use reddb_types::cast_catalog::can_implicit_cast;
 use reddb_types::{DataType, Value};
 
@@ -13,7 +13,7 @@ impl RedDBRuntime {
         right: QueryExpr,
         operator: SqlSetOperator,
         order_by: &mut [OrderByClause],
-    ) -> RedDBResult<TableSource> {
+    ) -> RedDBResult<(Vec<String>, Vec<Vec<Expr>>)> {
         // Nested execution keeps the statement snapshot and runs the ordinary
         // authorization, column projection, and RLS gates for each operand.
         let left = self.execute_query_expr(left)?.result;
@@ -59,7 +59,7 @@ impl RedDBRuntime {
             .into_iter()
             .map(|row| row.into_iter().map(Expr::lit).collect())
             .collect();
-        Ok(TableSource::Values { columns, rows })
+        Ok((columns, rows))
     }
 }
 
