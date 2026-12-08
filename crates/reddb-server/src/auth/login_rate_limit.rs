@@ -421,9 +421,29 @@ impl LoginRateLimiter {
             let limit = maps.sources.limit;
             let bucket = maps.sources.bucket(&ip, now, max_keys);
             if bucket.tokens < 1.0 {
+                let mut retry_after_secs = bucket.retry_after_secs(limit);
+                // Report the later of the two waits, so a client that honours
+                // Retry-After is not refused again by the principal bucket.
+                // Peek only: a source refusal never creates a principal bucket.
+                if let Some(key) = &principal {
+                    let principal_limit = maps.principals.limit;
+                    if let Some(existing) = maps.principals.buckets.get(key) {
+                        let mut peek = existing.clone();
+                        peek.refill(principal_limit, now);
+                        if peek.tokens < 1.0 {
+                            retry_after_secs =
+                                retry_after_secs.max(peek.retry_after_secs(principal_limit));
+                        }
+                    }
+                }
+                let bucket = maps
+                    .sources
+                    .buckets
+                    .get_mut(&ip)
+                    .expect("bucket was just refilled");
                 let refused = LoginRateLimited {
                     scope: LoginRateScope::Source,
-                    retry_after_secs: bucket.retry_after_secs(limit),
+                    retry_after_secs,
                 };
                 self.rejected_source.fetch_add(1, Ordering::Relaxed);
                 warn_throttled(bucket, now, warn_interval, refused, &ip.to_string());
@@ -744,5 +764,20 @@ pub(crate) mod tests {
             let _ = limiter.check(&format!("spray-{i}"), ip(3));
         }
         assert!(limiter.check("victim", None).is_err());
+    }
+
+    #[test]
+    fn source_refusal_reports_the_later_of_both_waits() {
+        let clock = ManualClock::new();
+        let limiter = LoginRateLimiter::with_clock(config((1, 0.1), (1, 1.0)), clock.clone());
+        limiter.check("svc", ip(1)).unwrap();
+        // Principal empty for 10 s, source for 1 s: the source refuses, but
+        // the client must wait for the principal too.
+        let refused = limiter.check("svc", ip(1)).unwrap_err();
+        assert_eq!(refused.scope, LoginRateScope::Source);
+        assert_eq!(refused.retry_after_secs, 10);
+        // A principal without a bucket is not created by the peek.
+        assert!(limiter.check("other", ip(1)).is_err());
+        assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
     }
 }

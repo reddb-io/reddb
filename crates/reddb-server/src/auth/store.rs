@@ -225,6 +225,10 @@ pub struct AuthStore {
     login_rate_limiter: parking_lot::RwLock<Arc<LoginRateLimiter>>,
     /// Password verifications run by login since construction.
     password_verifications: AtomicU64,
+    /// Per-principal count of durable-grant revocations. Bumped under the
+    /// user-map write lock; a login compares it around its out-of-lock
+    /// grant write so a revocation that lands in between wins.
+    durable_revocations: parking_lot::Mutex<HashMap<UserId, u64>>,
 }
 
 /// RAII reservation for a long-lived wire connection. Dropping the lease
@@ -485,6 +489,7 @@ impl AuthStore {
                 LoginRateLimitConfig::from_env(),
             ))),
             password_verifications: AtomicU64::new(0),
+            durable_revocations: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -520,6 +525,14 @@ impl AuthStore {
             .read()
             .check(&principal, source)
             .map_err(AuthError::RateLimited)
+    }
+
+    fn durable_revocation_count(&self, id: &UserId) -> u64 {
+        self.durable_revocations
+            .lock()
+            .get(id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Password verifications run by login since construction.
@@ -1533,6 +1546,18 @@ impl AuthStore {
         password: &str,
         role: Role,
     ) -> Result<User, AuthError> {
+        // Password login refuses longer names before the rate limiter, so
+        // such an account could never log in.
+        if username.len() > MAX_LOGIN_USERNAME_BYTES {
+            return Err(AuthError::Forbidden(format!(
+                "username must be at most {MAX_LOGIN_USERNAME_BYTES} bytes"
+            )));
+        }
+        if tenant_id.is_some_and(|tenant| tenant.len() > MAX_LOGIN_TENANT_BYTES) {
+            return Err(AuthError::Forbidden(format!(
+                "tenant id must be at most {MAX_LOGIN_TENANT_BYTES} bytes"
+            )));
+        }
         let id = UserId::from_parts(tenant_id, username);
         let mut users = self.users.write().map_err(lock_err)?;
         if users.contains_key(&id) {
@@ -2442,6 +2467,7 @@ impl AuthStore {
         // changes the stamp or role, and token resolution re-checks both
         // (and `enabled`) against the live user record.
         let durable_grant = registry.map(|registry| {
+            let revocations = self.durable_revocation_count(&id);
             let grant = SessionGrant {
                 account: Some(account_stamp(user)),
                 username: session.username.clone(),
@@ -2449,7 +2475,7 @@ impl AuthStore {
                 role: session.role.as_str().into(),
                 expires_ms: session.expires_at,
             };
-            (registry, grant)
+            (registry, grant, revocations)
         });
         if durable_grant.is_none() && issue_bearer {
             self.sessions
@@ -2458,7 +2484,7 @@ impl AuthStore {
                 .insert(session.token.clone(), session.clone());
         }
         drop(users);
-        if let Some((registry, grant)) = durable_grant {
+        if let Some((registry, grant, revocations)) = durable_grant {
             let (owner, key) = session_keys(&session.token).expect("new durable session token");
             registry
                 .update(owner, |grants| {
@@ -2467,6 +2493,17 @@ impl AuthStore {
                     true
                 })
                 .map_err(AuthError::Internal)?;
+            // A disable, role change, password change or delete revoked the
+            // principal's grants after the read above but before this write
+            // landed. Its revocation must win: otherwise re-enabling the
+            // account (same stamp, same role) would resurrect this grant.
+            // A revocation after this point clears the grant itself.
+            if self.durable_revocation_count(&id) != revocations {
+                registry
+                    .update(owner, |grants| grants.remove(&key).is_some())
+                    .map_err(AuthError::Internal)?;
+                return Err(AuthError::InvalidCredentials);
+            }
         }
 
         // Transparently upgrade a hash produced by the retired in-tree KDF.
@@ -3406,6 +3443,11 @@ impl AuthStore {
 
     fn revoke_durable_grants(&self, id: &UserId) -> Result<(), AuthError> {
         if let Some(registry) = self.credential_registry.read().as_ref() {
+            *self
+                .durable_revocations
+                .lock()
+                .entry(id.clone())
+                .or_default() += 1;
             registry
                 .update(&owner_key(id), |grants| {
                     let changed = !grants.is_empty();
@@ -6808,5 +6850,195 @@ mod tests {
             .admit_login(None, &"u".repeat(MAX_LOGIN_USERNAME_BYTES), None)
             .expect("the limit itself is accepted");
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
+    }
+
+    #[test]
+    fn create_user_refuses_names_that_could_never_log_in() {
+        let store = AuthStore::new(test_config());
+        let long_name = "u".repeat(MAX_LOGIN_USERNAME_BYTES + 1);
+        assert!(matches!(
+            store.create_user(&long_name, "pw", Role::Read),
+            Err(AuthError::Forbidden(_))
+        ));
+        let long_tenant = "t".repeat(MAX_LOGIN_TENANT_BYTES + 1);
+        assert!(matches!(
+            store.create_user_in_tenant(Some(&long_tenant), "alice", "pw", Role::Read),
+            Err(AuthError::Forbidden(_))
+        ));
+        store
+            .create_user(&"u".repeat(MAX_LOGIN_USERNAME_BYTES), "pw", Role::Read)
+            .expect("the limit itself is accepted");
+    }
+
+    /// Review of #3270: revocations that land between the login's read of
+    /// the account and its out-of-lock grant write.
+    mod out_of_lock_grant_races {
+        use super::*;
+        use crate::storage::backend::{
+            AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalDelete,
+            ConditionalPut, LocalBackend, RemoteBackend,
+        };
+        use std::path::Path;
+        use std::sync::{Condvar, Mutex};
+
+        /// Parks the upload of the thread named "racing-login" until released.
+        #[derive(Default)]
+        struct Gate {
+            state: Mutex<(bool, bool)>, // (arrived, released)
+            cv: Condvar,
+        }
+        struct Gated(Arc<Gate>);
+
+        impl RemoteBackend for Gated {
+            fn name(&self) -> &str {
+                "gated"
+            }
+            fn download(&self, k: &str, p: &Path) -> Result<bool, BackendError> {
+                LocalBackend.download(k, p)
+            }
+            fn upload(&self, p: &Path, k: &str) -> Result<(), BackendError> {
+                LocalBackend.upload(p, k)
+            }
+            fn exists(&self, k: &str) -> Result<bool, BackendError> {
+                LocalBackend.exists(k)
+            }
+            fn delete(&self, k: &str) -> Result<(), BackendError> {
+                LocalBackend.delete(k)
+            }
+            fn list(&self, p: &str) -> Result<Vec<String>, BackendError> {
+                LocalBackend.list(p)
+            }
+        }
+        impl AtomicRemoteBackend for Gated {
+            fn read_control_record(&self, k: &str) -> Result<Option<Vec<u8>>, BackendError> {
+                LocalBackend.read_control_record(k)
+            }
+            fn object_version(
+                &self,
+                k: &str,
+            ) -> Result<Option<BackendObjectVersion>, BackendError> {
+                LocalBackend.object_version(k)
+            }
+            fn upload_conditional(
+                &self,
+                p: &Path,
+                k: &str,
+                c: ConditionalPut,
+            ) -> Result<BackendObjectVersion, BackendError> {
+                if std::thread::current().name() == Some("racing-login") {
+                    let mut st = self.0.state.lock().unwrap();
+                    if !st.1 {
+                        st.0 = true;
+                        self.0.cv.notify_all();
+                        while !st.1 {
+                            st = self.0.cv.wait(st).unwrap();
+                        }
+                    }
+                }
+                LocalBackend.upload_conditional(p, k, c)
+            }
+            fn delete_conditional(
+                &self,
+                k: &str,
+                c: ConditionalDelete,
+            ) -> Result<(), BackendError> {
+                LocalBackend.delete_conditional(k, c)
+            }
+        }
+
+        fn setup() -> (Arc<AuthStore>, Arc<Gate>, tempfile::TempDir) {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = Arc::new(Gate::default());
+            let store = Arc::new(AuthStore::new(test_config()));
+            let root = dir.path().join("creds").to_str().unwrap().to_string();
+            *store.credential_registry.write() = Some(Arc::new(CredentialRegistry::Shared(
+                Arc::new(Gated(Arc::clone(&gate))),
+                root,
+            )));
+            (store, gate, dir)
+        }
+
+        fn park_login(
+            store: &Arc<AuthStore>,
+            gate: &Gate,
+            user: &'static str,
+        ) -> std::thread::JoinHandle<Result<Session, AuthError>> {
+            let s = Arc::clone(store);
+            let h = std::thread::Builder::new()
+                .name("racing-login".into())
+                .spawn(move || s.authenticate(user, "pw"))
+                .unwrap();
+            let mut st = gate.state.lock().unwrap();
+            while !st.0 {
+                st = gate.cv.wait(st).unwrap();
+            }
+            h
+        }
+
+        fn release(gate: &Gate) {
+            gate.state.lock().unwrap().1 = true;
+            gate.cv.notify_all();
+        }
+
+        /// Disable (which revokes every durable grant) lands between the
+        /// lock release and the grant write; an admin later re-enables
+        /// without a password reset. The session minted across the disable
+        /// must not come back.
+        #[test]
+        fn disable_between_read_and_write_does_not_resurrect_after_enable() {
+            let (store, gate, _dir) = setup();
+            store.create_user("dave", "pw", Role::Write).unwrap();
+            let id = UserId::from_parts(None, "dave");
+            let login = park_login(&store, &gate, "dave");
+            store.set_user_enabled(&id, false).unwrap(); // revokes grants
+            release(&gate);
+            let outcome = login.join().unwrap();
+            let Ok(session) = outcome else { return };
+            assert!(
+                store.validate_token(&session.token).is_none(),
+                "valid while disabled"
+            );
+            store.set_user_enabled(&id, true).unwrap();
+            assert!(
+                store.validate_token(&session.token).is_none(),
+                "grant written after the disable's revocation validates again after re-enable"
+            );
+        }
+
+        /// Role demotion (revokes grants) then re-promotion.
+        #[test]
+        fn role_flip_between_read_and_write_does_not_resurrect_old_grant() {
+            let (store, gate, _dir) = setup();
+            store.create_user("erin", "pw", Role::Admin).unwrap();
+            let login = park_login(&store, &gate, "erin");
+            store.change_role("erin", Role::Read).unwrap(); // revokes grants
+            release(&gate);
+            let Ok(session) = login.join().unwrap() else {
+                return;
+            };
+            assert!(
+                store.validate_token(&session.token).is_none(),
+                "valid after demotion"
+            );
+            store.change_role("erin", Role::Admin).unwrap();
+            assert!(
+                store.validate_token(&session.token).is_none(),
+                "grant written after the demotion's revocation validates again after re-promotion"
+            );
+        }
+
+        /// Password change: the stamp (SCRAM salt) changes, so the late grant
+        /// stays dead. Expected to pass.
+        #[test]
+        fn password_change_between_read_and_write_keeps_late_grant_dead() {
+            let (store, gate, _dir) = setup();
+            store.create_user("fay", "pw", Role::Write).unwrap();
+            let login = park_login(&store, &gate, "fay");
+            store.change_password("fay", "pw", "new").unwrap();
+            release(&gate);
+            if let Ok(session) = login.join().unwrap() {
+                assert!(store.validate_token(&session.token).is_none());
+            }
+        }
     }
 }
