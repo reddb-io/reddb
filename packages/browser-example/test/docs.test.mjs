@@ -234,7 +234,12 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     assert.equal(await page.locator(':target').textContent(), 'BFS Traversal')
 
     await page.setViewportSize({ width: 320, height: 720 })
-    await page.locator('#docs-search button').click()
+    const search = page.locator('#docs-search').getByRole('button', { name: 'Search', exact: true })
+    await search.waitFor()
+    assert.equal(await search.locator('.pf-trigger-text').isVisible(), false)
+    const button = await search.boundingBox(), icon = await search.locator('.pf-trigger-icon').boundingBox()
+    assert.ok(Math.abs((button.x + button.width / 2) - (icon.x + icon.width / 2)) <= 1)
+    await search.click()
     await input.fill('GeoPoint')
     await page.getByRole('link', { name: 'GeoPoint · Geo Types', exact: true }).click()
     await page.waitForURL(url + 'types/geo/#geopoint')
