@@ -606,6 +606,36 @@ mod tests {
     }
 
     #[test]
+    fn replication_apply_errors_have_one_prometheus_descriptor() {
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
+        )
+        .expect("runtime");
+        runtime
+            .db()
+            .replication
+            .as_ref()
+            .expect("primary replication")
+            .register_replica("test-replica".to_string());
+
+        let response = RedDBServer::new(runtime).handle_metrics();
+        let body = String::from_utf8(response.body.to_vec()).expect("metrics body is UTF-8");
+
+        assert_eq!(response.status, 200);
+        for directive in ["# HELP", "# TYPE"] {
+            let prefix = format!("{directive} reddb_replica_apply_errors_total ");
+            assert_eq!(
+                body.lines()
+                    .filter(|line| line.starts_with(&prefix))
+                    .count(),
+                1
+            );
+        }
+        assert!(body.contains(r#"reddb_replica_apply_errors_total{replica_id="test-replica"} 0"#));
+        assert!(body.contains("reddb_replica_apply_errors_total{kind="));
+    }
+
+    #[test]
     fn replication_status_surfaces_per_replica_lag_offset_and_wall_clock() {
         // Issue #839 acceptance: per-replica lag in both LSN-offset and
         // wall-clock appears in the status payload.
