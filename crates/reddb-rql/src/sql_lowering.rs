@@ -60,6 +60,7 @@ pub fn is_sql_json_function(name: &str) -> bool {
         "__SQL_JSON_GET_TEXT",
         "__SQL_JSONB_CONTAINS",
         "__SQL_JSONB_TEXT",
+        "__SQL_JSON_ARRAY_TEXT_VALUES",
         "JSONB_SET",
     ]
     .iter()

@@ -2914,6 +2914,7 @@ impl RedDBRuntime {
         let outer_scopes = relation_scopes_for_query(&QueryExpr::Table(table.clone()));
         for item in &mut table.select_items {
             if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                self.qualify_scalar_predicate_columns(&table.table, table.alias.as_deref(), expr)?;
                 if !super::correlated_scalar::is_correlated(expr, &outer_scopes) {
                     *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
                 }

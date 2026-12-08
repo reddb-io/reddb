@@ -6,6 +6,9 @@ use reddb_rql::limits::JSON_LITERAL_MAX_DEPTH;
 use reddb_types::{value_compare::partial_compare_values, Value};
 
 pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
+    if let ("__SQL_JSON_ARRAY_TEXT_VALUES", [input]) = (name, args) {
+        return json_array_text_values(input);
+    }
     if args.iter().any(Value::is_null) {
         return Some(Value::Null);
     }
@@ -51,6 +54,25 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+fn json_array_text_values(input: &Value) -> Option<Value> {
+    if input.is_null() {
+        return Some(Value::Array(Vec::new()));
+    }
+    let Json::Array(elements) = value_to_json(input)? else {
+        return None;
+    };
+    Some(Value::Array(
+        elements
+            .into_iter()
+            .map(|element| match element {
+                Json::Null => Value::Null,
+                Json::String(text) => Value::text(text),
+                other => Value::text(other.to_string_compact()),
+            })
+            .collect(),
+    ))
 }
 
 fn get_json(json: &Json, key: &Value, as_text: bool) -> Option<Value> {

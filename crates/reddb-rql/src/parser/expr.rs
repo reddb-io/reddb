@@ -48,7 +48,7 @@
 use super::error::ParseError;
 use super::Parser;
 use super::PlaceholderMode;
-use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, Span, UnaryOp};
+use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, QueryExpr, SelectItem, Span, UnaryOp};
 use crate::lexer::Token;
 use reddb_types::types::{DataType, Value};
 
@@ -77,6 +77,51 @@ fn is_duration_unit(unit: &str) -> bool {
             | "day"
             | "days"
     )
+}
+
+// A sole set-returning JSON projection has the same membership semantics
+// as quantified equality over its elements. Keep the argument in the
+// enclosing expression so its column references can be bound there.
+fn json_array_membership_operand(query: &QueryExpr) -> Option<Expr> {
+    let QueryExpr::Table(table) = query else {
+        return None;
+    };
+    if table.table != "any"
+        || table.source.is_some()
+        || table.alias.is_some()
+        || table.where_expr.is_some()
+        || table.filter.is_some()
+        || table.distinct
+        || !table.group_by_exprs.is_empty()
+        || !table.grouping_sets.is_empty()
+        || table.having_expr.is_some()
+        || table.having.is_some()
+        || !table.order_by.is_empty()
+        || table.limit.is_some()
+        || table.limit_param.is_some()
+        || table.offset.is_some()
+        || table.offset_param.is_some()
+        || table.sessionize.is_some()
+        || table.expand.is_some()
+        || table.as_of.is_some()
+    {
+        return None;
+    }
+    let [SelectItem::Expr {
+        expr: Expr::FunctionCall { name, args, span },
+        ..
+    }] = table.select_items.as_slice()
+    else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("json_array_elements_text") || args.len() != 1 {
+        return None;
+    }
+    Some(Expr::FunctionCall {
+        name: "__SQL_JSON_ARRAY_TEXT_VALUES".into(),
+        args: args.clone(),
+        span: *span,
+    })
 }
 
 fn keyword_function_name(token: &Token) -> Option<&'static str> {
@@ -1688,6 +1733,32 @@ impl<'a> Parser<'a> {
             let mut values = Vec::new();
             if self.check(&Token::Select) {
                 let query = self.parse_select_query()?;
+                if let Some(array) = json_array_membership_operand(&query) {
+                    self.expect(Token::RParen)?;
+                    let span = Span::new(start, self.position());
+                    let equality = Expr::BinaryOp {
+                        op: BinOp::Eq,
+                        lhs: Box::new(left),
+                        rhs: Box::new(Expr::FunctionCall {
+                            name: "ANY".into(),
+                            args: vec![array],
+                            span,
+                        }),
+                        span,
+                    };
+                    return Ok((
+                        if negated {
+                            Expr::UnaryOp {
+                                op: UnaryOp::Not,
+                                operand: Box::new(equality),
+                                span,
+                            }
+                        } else {
+                            equality
+                        },
+                        true,
+                    ));
+                }
                 values.push(Expr::Subquery {
                     query: ExprSubquery {
                         query: Box::new(query),
