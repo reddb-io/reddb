@@ -1069,6 +1069,7 @@ fn init_leaf_links(page: &mut Page, prev: u32, next: u32) {
     data[LEAF_NEXT_OFFSET..LEAF_NEXT_OFFSET + 4].copy_from_slice(&next.to_le_bytes());
 }
 
+#[cfg(test)]
 fn read_prev_leaf(page: &Page) -> u32 {
     let data = page.as_bytes();
     u32::from_le_bytes([

@@ -1783,19 +1783,21 @@ impl<P: PageStore> BTree<P> {
         } else {
             child_index
         };
+        // Only a parent or sibling left without separators by an older build
+        // lacks a lender. Writes below already happened, so leave this page:
+        // reads and later deletes handle keyless pages.
         let sibling_id = if from_left {
             parent_children[child_index - 1]
         } else {
-            *parent_children.get(child_index + 1).ok_or_else(|| {
-                BTreeError::Corrupted("keyless interior page has no sibling".into())
-            })?
+            match parent_children.get(child_index + 1) {
+                Some(&id) => id,
+                None => return Ok(()),
+            }
         };
         let mut sibling = self.pager.read_page(sibling_id)?;
         let (mut sibling_keys, mut sibling_children) = read_interior_keys_children(&sibling)?;
         if sibling_keys.len() < 2 {
-            return Err(BTreeError::Corrupted(
-                "keyless interior page has no sibling able to lend".into(),
-            ));
+            return Ok(());
         }
         let pulled_down = parent_keys[separator_index].clone();
         let (lent_key, node_children) = if from_left {
@@ -1851,6 +1853,51 @@ impl<P: PageStore> BTree<P> {
         self.insert_into_parent(path.to_vec(), page_id, &keys[mid], right_id)
     }
 
+    /// The leaf before `leaf_id` in the chain, found through the tree: the
+    /// rightmost leaf of the nearest subtree to its left along `path`, or 0
+    /// for the first leaf. It must link forward to `leaf_id`.
+    fn chain_predecessor(&self, leaf_id: u32, path: &[u32]) -> BTreeResult<u32> {
+        let mut child = leaf_id;
+        for &ancestor in path.iter().rev() {
+            let (_, children) = read_interior_keys_children(&self.pager.read_page(ancestor)?)?;
+            let index = children
+                .iter()
+                .position(|&id| id == child)
+                .ok_or_else(|| BTreeError::Corrupted("leaf path is missing its child".into()))?;
+            if index == 0 {
+                child = ancestor;
+                continue;
+            }
+            let mut id = children[index - 1];
+            for _ in 0..64 {
+                let page = self.pager.read_page(id)?;
+                match page.page_type()? {
+                    PageType::BTreeLeaf if read_next_leaf(&page) == leaf_id => return Ok(id),
+                    PageType::BTreeLeaf => {
+                        return Err(BTreeError::Corrupted(
+                            "leaf chain predecessor does not link to the emptied leaf".into(),
+                        ))
+                    }
+                    PageType::BTreeInterior => {
+                        id = *read_interior_keys_children(&page)?
+                            .1
+                            .last()
+                            .ok_or_else(|| {
+                                BTreeError::Corrupted("interior page without children".into())
+                            })?;
+                    }
+                    _ => {
+                        return Err(BTreeError::Corrupted(
+                            "tree descent reached a non-tree page".into(),
+                        ))
+                    }
+                }
+            }
+            return Err(BTreeError::Corrupted("tree descent is too deep".into()));
+        }
+        Ok(0)
+    }
+
     /// Builds before #3261 could leave a non-root interior page without a
     /// separator, so a leaf emptied below it has no sibling. Unlink and free
     /// the leaf, drop each ancestor it leaves childless together with the
@@ -1861,7 +1908,9 @@ impl<P: PageStore> BTree<P> {
         leaf: &Page,
         path: &[u32],
     ) -> BTreeResult<()> {
-        let prev = read_prev_leaf(leaf);
+        // Find the predecessor before writing anything: files written before
+        // v1.27.10 can carry a stale backlink, so `prev` is not trusted.
+        let prev = self.chain_predecessor(leaf_id, path)?;
         let next = read_next_leaf(leaf);
         if prev != 0 {
             let mut page = self.pager.read_page(prev)?;
