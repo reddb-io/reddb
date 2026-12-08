@@ -35,6 +35,18 @@ Open `http://127.0.0.1:8000/`. The [manual Pages workflow](../.github/workflows/
 
 Pagefind builds one record per published heading under `types/`, `algorithms/`, `reference/directed-path-edges/` and `getting-started/postgresql/`. The directed path reference links into the lab with the example inputs in the URL. The lab creates its four-airport graph in a fresh unnamed Wasm database on each run. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the route exercise, the playground and the archive are outside the index.
 
+### WebMCP tools
+
+On HTTPS or localhost, browsers with WebMCP enabled can discover the following tools from the open documentation tab.
+
+| Tool | Inputs | Result |
+| --- | --- | --- |
+| `search_reddb_docs` | `query` (1–256 characters) | Up to five matching headings, section IDs and source URLs from this build's Pagefind index. |
+| `read_reddb_section` | `section` from a search hit | The indexed section text, its source URL and a lab link when the section provides one. Search again after a new build if an ID expires. |
+| `run_reddb_route_lab` | On the route selection page, choose `algorithm`, `source`, `targets` and the `direct` fare in euro cents. | Submits the same form as the reader, opens the drawer and returns SQL, native edge columns and rows, and the console's timing phases. Each run uses a fresh in-memory graph. |
+
+To try it, enable WebMCP testing in a compatible Chromium browser and open the docs. Ask your browser agent to find the signature of `directed_path_edges`, follow the linked lab and compare BFS with Dijkstra for LIS to either Rome airport at 16,000 cents. The reader and lab also work in browsers without WebMCP. [Chrome's WebMCP guide](https://developer.chrome.com/docs/ai/webmcp)
+
 ### Enable hosted DocSearch on docs.reddb.io
 
 1. Publish the documentation and apply through the [Algolia DocSearch program](https://docsearch.algolia.com/docs/who-can-apply/). Verify ownership of the domain within seven days of approval.

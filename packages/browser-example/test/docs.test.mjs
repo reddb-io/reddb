@@ -109,6 +109,55 @@ test('every indexed result resolves to a published documentation section', async
   } finally { await page.close() }
 })
 
+test('WebMCP reads a published contract and runs the linked private graph', async () => {
+  const agentBrowser = await chromium.launch({
+    channel: process.env.REDDB_DOCS_TEST_BROWSER === 'chrome' ? 'chrome' : undefined,
+    args: ['--enable-features=WebMCPTesting', '--enable-blink-features=WebMCP,WebMCPTesting'],
+  })
+  try {
+    const page = await agentBrowser.newPage()
+    const downloads = []
+    page.on('request', req => downloads.push(req.url()))
+    async function names() {
+      return page.evaluate(async () => (await (document.modelContext ?? navigator.modelContext).getTools()).map(t => t.name).sort())
+    }
+    function invoke(name, input) {
+      return page.evaluate(async ([name, input]) => {
+        const context = document.modelContext ?? navigator.modelContext
+        const tool = (await context.getTools()).find(t => t.name === name)
+        // Chromium's original navigator API takes serialized arguments.
+        return JSON.parse(await context.executeTool(tool, document.modelContext ? input : JSON.stringify(input)))
+      }, [name, input])
+    }
+    await page.goto(url)
+    assert.deepEqual(await names(), ['read_reddb_section', 'search_reddb_docs'])
+    assert.ok(!downloads.some(path => path.endsWith('/pagefind.js')))
+    const { matches } = await invoke('search_reddb_docs', { query: 'directed_path_edges signature' })
+    const signature = matches.find(hit => hit.url === url + 'reference/directed-path-edges/#signature')
+    assert.ok(signature)
+    const section = await invoke('read_reddb_section', { section: signature.section })
+    assert.equal(section.url, signature.url)
+    assert.match(section.text, /optional fifth array/i)
+    assert.ok(section.lab.startsWith(url + 'lab/route-selection/?'))
+    assert.deepEqual(await invoke('search_reddb_docs', { query: 'qqxxxyyzz' }), { matches: [] })
+    await assert.rejects(invoke('read_reddb_section', { section: '../legacy/' }))
+    await page.goto(section.lab)
+    await page.locator('[data-route-lab][toolname] button:enabled').waitFor()
+    assert.ok((await names()).includes('run_reddb_route_lab'))
+    for (const [algorithm, destinations] of [['bfs', ['FCO']], ['dijkstra', ['MAD', 'CIA']]]) {
+      const result = await invoke('run_reddb_route_lab', { algorithm, source: 'LIS', targets: 'CIA,FCO', direct: 16000 })
+      assert.deepEqual(result.columns, ['step', 'edge_rid', 'from_label', 'to_label', 'weight'])
+      assert.deepEqual(result.rows.map(row => row[3]), destinations)
+      const log = await page.evaluate(() => JSON.parse(sessionStorage.getItem('reddb-docs-query-history-v1')))
+      assert.equal(log.at(-1).sql, result.sql)
+      assert.ok(result.sql.includes("'" + algorithm + "'"))
+      assert.deepEqual(result.phases, log.at(-1).phases)
+      await closeExplorer(page)
+    }
+    assert.ok(!downloads.some(path => path.includes('flight-sample')))
+  } finally { await agentBrowser.close() }
+})
+
 test('directed path reference opens a shareable private graph experiment', async () => {
   const page = await browser.newPage()
   try {
