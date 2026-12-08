@@ -3,8 +3,13 @@ const sidebar = document.querySelector('#sidebar')
 const main = document.querySelector('main')
 const menuToggle = main.querySelector('[data-menu]')
 let desktopMenu = true
-try { desktopMenu = sessionStorage.getItem('reddb-docs-contents') !== 'closed' } catch {}
 let mobileMenu = false
+let openOnArrival = false
+try {
+  desktopMenu = sessionStorage.getItem('reddb-docs-contents') !== 'closed'
+  openOnArrival = sidebar && sessionStorage.getItem('reddb-docs-open-section') === location.pathname
+  sessionStorage.removeItem('reddb-docs-open-section')
+} catch {}
 
 function syncPanels() {
   const showMenu = mobile.matches ? mobileMenu : desktopMenu
@@ -15,24 +20,40 @@ function syncPanels() {
   main.inert = mobile.matches && showMenu
 }
 
-function toggleMenu() {
-  if (mobile.matches) mobileMenu = !mobileMenu
+function setMenu(open) {
+  if (mobile.matches) mobileMenu = open
   else {
-    desktopMenu = !desktopMenu
+    desktopMenu = open
     try { sessionStorage.setItem('reddb-docs-contents', desktopMenu ? 'open' : 'closed') } catch {}
   }
   syncPanels()
-  if (mobile.matches && mobileMenu) sidebar.querySelector('button').focus()
-  else menuToggle.focus()
+  const focusTarget = open ? sidebar.querySelector('button') : menuToggle
+  focusTarget.focus({ preventScroll: true })
 }
 
+function toggleMenu() { setMenu(!(mobile.matches ? mobileMenu : desktopMenu)) }
+
 for (const b of document.querySelectorAll('[data-menu]')) b.addEventListener('click', toggleMenu)
-// In-page links from either the menu or search should reveal their target.
 document.addEventListener('click', event => {
-  if (mobileMenu && event.composedPath().some(node => node instanceof HTMLAnchorElement && node.origin === location.origin && node.pathname === location.pathname && node.hash)) toggleMenu()
-}, true)
+  if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  const path = event.composedPath()
+  const link = path.find(node => node instanceof HTMLAnchorElement)
+  if (!link || link.origin !== location.origin) return
+  if (path.some(node => node instanceof Element && node.matches('.rail, [data-bottom-navigation]'))) {
+    if (document.body.classList.contains('menu-closed') && link.matches('.selected, [aria-current="page"]')) {
+      event.preventDefault()
+      setMenu(true)
+    } else {
+      // Let the link navigate; open the destination's menu once, including on mobile.
+      try { sessionStorage.setItem('reddb-docs-open-section', link.pathname) } catch {}
+    }
+  } else if (mobileMenu && link.pathname === location.pathname && link.hash) {
+    setMenu(false)
+  }
+})
 mobile.addEventListener('change', () => { mobileMenu = false; syncPanels() })
-syncPanels()
+if (openOnArrival) setMenu(true)
+else syncPanels()
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && mobile.matches && mobileMenu) toggleMenu()
 })

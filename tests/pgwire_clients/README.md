@@ -93,9 +93,15 @@ and LISTEN/NOTIFY use autocommit.
 
 The `compare_vocabulary` workflow input compares the versioned corpus in
 `vocabulary_cases.py` with PostgreSQL 17.12 and attaches the JSON report.
-CI requires all 65 existing SQL forms to match. The report includes both
-servers' observations and distinguishes rejected SQL, different results,
-invalid PostgreSQL controls and client failures.
+CI requires the original 65 forms and every added form whose parity has
+been verified. The report includes both servers' observations and
+distinguishes rejected SQL, different results, malformed server replies,
+invalid PostgreSQL controls, and unexpected client failures.
+
+Expanded coverage includes NetBird 0.84.1 Management SQL for group
+membership, peer sessions, policy resources, and instance liveness. Driver
+cases exercise bound catalog queries, array and JSONB operators, and
+transactional DML with RETURNING.
 
 The corpus samples application SQL using the PostgreSQL 17 command reference
 and its functions and operators reference. The target is 99% of the measured
@@ -105,8 +111,11 @@ adding it, and remove its identifier from `KNOWN_GAPS` when parity is verified.
 To reproduce the report locally with Docker and a Linux `red` binary:
 
 ```sh
-python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --require-all --json /tmp/pgwire-vocabulary.json
+python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --require-baseline --json /tmp/pgwire-vocabulary.json
 ```
+
+Use `--require-all` to require parity across the complete measured corpus,
+including entries in `KNOWN_GAPS`.
 
 ## Logical subscription contract
 
@@ -149,8 +158,9 @@ python3 tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres
 The corpus in vocabulary_cases.py compares individual SQL forms against a
 pinned PostgreSQL image. Each form counts once and matches when its
 statements succeed and its result rows agree with PostgreSQL. Invalid
-controls and transport failures are reported as test errors. A rejected
-form or a different result is a compatibility gap. The percentage applies
-to the measured corpus. The same form identifiers can be used to compare
-revisions and PostgreSQL versions. Confirmed string-search forms also run
-in client_matrix.py as regression gates.
+controls and unexpected transport failures are reported as test errors.
+A rejected form, a malformed server reply, or a different result is a
+compatibility gap. The percentage applies to the measured corpus. The
+same form identifiers can be used to compare revisions and PostgreSQL
+versions. Confirmed string-search forms also run in client_matrix.py as
+regression gates.

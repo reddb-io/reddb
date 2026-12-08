@@ -1,0 +1,67 @@
+<h1>Collection models</h1>
+<p class="lead">Choose a model by the operation you need. Looking up an airport by code, finding a route to it and reconstructing yesterday’s fare each require a different shape of data.</p>
+<p>The SQL examples below target RedDB server 1.51.0. Use an empty tutorial database and run the statements in each block in order. Links to the browser labs use their own prepared airport collections.</p>
+<h2 id="catalog">Inspect the catalog</h2>
+<pre><code>SELECT name, model FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
+<p>The <code>model</code> column identifies the collection contract. Column types such as <code>TEXT</code> or <code>GEOPOINT</code> describe individual values inside that contract. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
+<h2 id="records">Tables and documents</h2>
+<p>A <strong>table</strong> gives each airport the same columns. A <strong>document</strong> can carry a nested arrival guide whose fields vary by airport. To see the difference, <a href="../../types/#airport-tables">read a Lisbon airport row</a>, then <a href="../../types/#airport-documents">inspect its arrival document</a>.</p>
+<pre><code>CREATE TABLE airports (code TEXT, city TEXT);
+INSERT INTO airports (code, city) VALUES ('LIS', 'Lisbon');
+SELECT city FROM airports WHERE code = 'LIS';</code></pre>
+<p>For an immutable audit history, declare a table <code>APPEND ONLY</code>. For example, <code>CREATE TABLE fare_audit (fare_cents INT) APPEND ONLY</code> allows new fare records and rejects updates and deletes.</p>
+<pre><code>CREATE DOCUMENT guides;
+INSERT INTO guides DOCUMENT VALUES ({"airport":"LIS","arrival":{"meeting_point":"Blue desk"}});
+SELECT * FROM guides;</code></pre>
+<h2 id="keys">Key–value, config and vault</h2>
+<p>A <strong>KV</strong> collection maps a key to a value, such as an ISO code to a country name. <strong>Config</strong> gives application settings named keys and dedicated get/put operations. A <strong>vault</strong> holds secrets such as a provider credential. The vault example requires a server started with an enabled, unsealed auth vault and a principal authorized to manage secrets. Use a disposable value when trying it. <a href="https://github.com/reddb-io/reddb/blob/v1.51.0/docs/legacy/deployment/first-boot.md">Vault first boot</a>.</p>
+<pre><code>CREATE KV countries;
+INSERT INTO countries KV (key, value) VALUES ('PT', 'Portugal');
+SELECT value FROM countries WHERE key = 'PT';</code></pre>
+<pre><code>CREATE CONFIG planner_settings;
+PUT CONFIG planner_settings currency = 'EUR';
+GET CONFIG planner_settings currency;</code></pre>
+<pre><code>CREATE VAULT planner_secrets;
+VAULT PUT planner_secrets.provider_token = 'example-only';</code></pre>
+<h2 id="graph">Graphs</h2>
+<p>In a <strong>graph</strong>, nodes have identities and edges have direction. Here the edge goes from LIS to FCO and carries a fare of 16,000 euro cents. The <a href="../../lab/route-selection/">route lab</a> adds a competing route so you can compare edge count with total weight.</p>
+<pre><code>CREATE GRAPH routes;
+INSERT INTO routes NODE (label) VALUES ('LIS'), ('FCO');
+INSERT INTO routes EDGE (label, from, to, weight) VALUES ('flight', 'LIS', 'FCO', 16000);</code></pre>
+<h2 id="vectors">Vectors</h2>
+<p>A <strong>vector</strong> represents an item as a fixed number of coordinates. Here a guide has two illustrative coordinates and text to return with the match. For semantic retrieval, generate the query vector and stored embeddings with the same model and dimension. The <a href="../../algorithms/vectors/hnsw/">HNSW reference</a> describes approximate nearest-neighbor lookup.</p>
+<pre><code>CREATE VECTOR guide_embeddings DIM 2 METRIC cosine;
+INSERT INTO guide_embeddings VECTOR (dense, content) VALUES ([0.8,0.2], 'Lisbon arrivals');
+VECTOR SEARCH guide_embeddings SIMILAR TO [1,0] MODE EXACT LIMIT 1;</code></pre>
+<h2 id="time">Time series, metrics and hypertables</h2>
+<p>A <strong>time series</strong> records a numeric observation at a time. Here the value is a fare in cents, with a route tag and a Unix timestamp in nanoseconds. The <a href="../../types/flight-fares/">fare lab</a> queries these observations in time order.</p>
+<pre><code>CREATE TIMESERIES fares;
+INSERT INTO fares (metric, value, tags, timestamp)
+VALUES ('fare_cents', 16000, {"route":"LIS-FCO"}, 1704067200000000000);</code></pre>
+<p>A <strong>metrics collection</strong> stores operational measurements, such as the number of route searches per service. A <strong>hypertable</strong> partitions a logical table by time. For a daily flight movement log, each day’s timestamps belong to a separate chunk. A time-range filter can skip chunks outside its interval.</p>
+<pre><code>CREATE METRICS planner_metrics;</code></pre>
+<pre><code>CREATE HYPERTABLE flight_movements TIME_COLUMN ts CHUNK_INTERVAL '1d';
+SELECT LIST_HYPERTABLES();</code></pre>
+<h2 id="delivery">Queues and event delivery</h2>
+<p>A <strong>work queue</strong> hands a job to a consumer, which acknowledges it after processing. Here the job asks a worker to refresh a route’s fare. A fanout queue distributes a message to independent consumer groups. Table event subscriptions can feed changes into a queue. For replay by offset, the engine also has a durable stream primitive; an ephemeral notification is suitable for a live UI hint such as “fare refreshed”.</p>
+<pre><code>CREATE QUEUE fare_jobs WORK;
+QUEUE PUSH fare_jobs '{"route":"LIS-FCO"}';</code></pre>
+<p>The queue’s deque operations can place an urgent job at the front. A table can also publish an event envelope when a row changes, for example each time a gate assignment is inserted.</p>
+<pre><code>QUEUE LPUSH fare_jobs '{"route":"LIS-MAD","urgent":true}';
+CREATE TABLE gate_assignments (flight TEXT, gate TEXT) WITH EVENTS;
+INSERT INTO gate_assignments (flight, gate) VALUES ('LIS-FCO', 'A3');</code></pre>
+<h2 id="estimates">Approximate counts and membership</h2>
+<p><strong>HyperLogLog</strong> estimates how many distinct travelers appeared. A <strong>Count-Min Sketch</strong> estimates how often a route appeared. A <strong>Cuckoo filter</strong> checks whether a booking reference might have appeared. A positive membership result can be a false positive, so consult the booking record before taking action.</p>
+<pre><code>CREATE HLL travelers;
+HLL ADD travelers 'traveler-1' 'traveler-1';
+HLL COUNT travelers;</code></pre>
+<pre><code>CREATE SKETCH searches;
+SKETCH ADD searches 'LIS-FCO' 2;</code></pre>
+<pre><code>CREATE FILTER seen_bookings;
+FILTER ADD seen_bookings 'booking-1';</code></pre>
+<h2 id="cache">Blob Cache</h2>
+<p>The native <strong>Blob Cache</strong> addresses bytes by namespace and key, with optional expiry. Open the <a href="../../types/flight-fares/">fare lab</a> and request the latest quote twice. On a miss the lab queries the time series and caches the response for 30 seconds. A hit serves the saved bytes. The time series still holds the underlying history after the cached response expires.</p>
+<pre><code>// JavaScript, using the lab’s open browser database
+const cache = db.cache('flight-fares')
+await cache.put('LIS-FCO', JSON.stringify({ fare_cents: 16000 }), { ttl_ms: 30000 })
+const bytes = await cache.get('LIS-FCO')</code></pre>

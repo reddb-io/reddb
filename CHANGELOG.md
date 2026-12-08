@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.51.1
+
+### Patch Changes
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support one-dimensional SQL array subscripts, fixed-interval DATE_BIN, and timestamp conversion with AT TIME ZONE through PGWire.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Populate existing table rows when a column is added with a default, and publish the schema and rows together.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Generate omitted SQL identity values from durable column-owned counters in CREATE TABLE.
+
+- [#3250](https://github.com/reddb-io/reddb/pull/3250) [`62488a2`](https://github.com/reddb-io/reddb/commit/62488a2136ccfed51c7f20f5849ddaa1b363f4ca) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Map INSERT SELECT without a column list to the declared table columns in positional order.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support UPDATE FROM and DELETE USING with a named source table through PGWire.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL JSON extraction operators, JSONB containment and JSONB_SET through PGWire.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep SQL savepoints available after ROLLBACK TO so clients can roll back again or release the savepoint.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support SQL MERGE INTO with a named source table, a matched UPDATE arm and an unmatched INSERT arm.
+
+- [#3250](https://github.com/reddb-io/reddb/pull/3250) [`62488a2`](https://github.com/reddb-io/reddb/commit/62488a2136ccfed51c7f20f5849ddaa1b363f4ca) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve SQL NULL semantics for NOT IN filters and projections with a nullable subquery.
+
+- [#3256](https://github.com/reddb-io/reddb/pull/3256) [`c1982fb`](https://github.com/reddb-io/reddb/commit/c1982fbc94171b9af8b61907f49de308efc55434) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support correlated scalar SELECT projections, including NetBird group membership arrays, as well as INNER JOIN USING and LEFT JOIN LATERAL ON TRUE. Preserve null extension for unmatched rows in outer joins.
+
+- [#3250](https://github.com/reddb-io/reddb/pull/3250) [`62488a2`](https://github.com/reddb-io/reddb/commit/62488a2136ccfed51c7f20f5849ddaa1b363f4ca) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support SQL ROLLUP and CUBE for table grouping, and ARRAY_LENGTH for one-dimensional arrays over PGWire.
+
 ## 1.51.0
 
 ### Minor Changes
