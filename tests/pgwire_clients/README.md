@@ -89,6 +89,20 @@ over simple-query STDIN/STDOUT with an input byte and cell limit. SQL cursors
 are forward and scoped to an explicit transaction. Changes to application_name
 and LISTEN/NOTIFY use autocommit.
 
+## Measure the PostgreSQL SQL vocabulary
+
+The `compare_vocabulary` workflow input compares the versioned corpus in
+`vocabulary_cases.py` with PostgreSQL 17.12 and attaches the JSON report.
+The summary counts matching SQL forms over valid comparisons in the corpus.
+Rejected SQL and different results appear in the report. A failed PostgreSQL
+control or client connection fails the measurement.
+
+To reproduce the report locally with Docker and a Linux `red` binary:
+
+```sh
+python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --json /tmp/pgwire-vocabulary.json
+```
+
 ## Logical subscription contract
 
 Run this separately as a non-root user with PostgreSQL server and client
