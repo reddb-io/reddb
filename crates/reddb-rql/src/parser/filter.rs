@@ -360,15 +360,7 @@ impl<'a> Parser<'a> {
         // "expected: =, <>, ...".
         let at_clause_boundary = !compared;
         if at_clause_boundary && lhs_field.is_some() {
-            return Ok(Filter::CompareExpr {
-                lhs: Expr::UnaryOp {
-                    op: UnaryOp::Not,
-                    operand: Box::new(lhs),
-                    span: Span::synthetic(),
-                },
-                op: CompareOp::Eq,
-                rhs: Expr::lit(Value::Boolean(false)),
-            });
+            return Ok(crate::sql_lowering::boolean_column_predicate(lhs));
         }
         if (at_clause_boundary && expr_is_booleanish(&lhs))
             || (!compared
@@ -1119,6 +1111,13 @@ mod tests {
             parse("zones.enabled = TRUE"),
             Filter::Compare { .. }
         ));
+        let Filter::Not(negated) = parse("NOT (zones.enabled OR zones.id = 'disabled')") else {
+            panic!("expected negated expression");
+        };
+        let Filter::Or(left, _) = negated.as_ref() else {
+            panic!("expected nested disjunction");
+        };
+        assert!(boolean_column_test(left).is_some());
     }
 
     #[test]
