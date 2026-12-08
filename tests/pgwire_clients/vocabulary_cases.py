@@ -590,19 +590,11 @@ SQL_FORMS += [
 
 # Reproduced through PGWire against the PostgreSQL 17.12 control.
 KNOWN_GAPS = frozenset({
-    "heartbeat_named_interval_parameter",
-    "group_resource_like_for_update",
-    "schema_columns_bound_metadata",
-    "primary_key_column_metadata_join",
-    "pg_attribute_format_type_join",
-    "qualified_regclass_lookup",
     "ordered_array_agg",
     "distinct_array_agg",
     "array_containment_parameter",
     "array_overlap_parameter",
     "unnest_with_ordinality",
     "jsonb_text_path_parameter",
-    "bound_update_returning_transaction",
-    "bound_delete_returning_commit",
     "bound_ilike_unicode",
 })

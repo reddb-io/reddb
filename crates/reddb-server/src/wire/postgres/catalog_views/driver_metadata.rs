@@ -1,6 +1,17 @@
-//! Bound PostgreSQL catalog projections used by the Postgres GORM migrator.
+//! Bound PostgreSQL catalog projections used by drivers and migrators.
 use super::*;
 use crate::runtime::query_request::ParamValue;
+use reddb_rql::{Lexer, Token};
+
+use super::super::{protocol::ColumnDescriptor, returning::column_descriptor, types::PgOid};
+
+const COLUMN_SUMMARY: [&str; 5] = [
+    "column_name",
+    "is_nullable",
+    "udt_name",
+    "character_maximum_length",
+    "ordinal_position",
+];
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::wire::postgres) enum MetadataQuery {
@@ -14,6 +25,9 @@ pub(in crate::wire::postgres) enum MetadataQuery {
     UniqueNames,
     Constraints,
     Types,
+    ColumnSummary,
+    PrimaryKeyColumn,
+    RegclassProbe,
 }
 
 impl MetadataQuery {
@@ -102,13 +116,64 @@ impl MetadataQuery {
             AND table_name = $1 AND column_name = $2" {
             return Some(Self::HasColumn);
         }
+        let lower = normalized.to_ascii_lowercase();
+        for (marker, pattern, query) in [
+            ("information_schema.columns",
+                "SELECT column_name, is_nullable, udt_name, character_maximum_length, ordinal_position
+                 FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA() AND table_name = $1
+                 ORDER BY ordinal_position", Self::ColumnSummary),
+            ("information_schema.key_column_usage",
+                "SELECT count(*) FROM information_schema.key_column_usage kcu
+                 JOIN information_schema.table_constraints tc
+                   ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                 WHERE tc.constraint_type = 'PRIMARY KEY' AND kcu.table_name = $1 AND kcu.column_name = $2",
+                Self::PrimaryKeyColumn),
+            ("format_type",
+                "SELECT a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS data_type
+                 FROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND b.relnamespace = (
+                     SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA()
+                 )
+                 WHERE a.attnum > 0 AND NOT a.attisdropped AND b.relname = $1 ORDER BY a.attnum", Self::Types),
+            ("to_regclass",
+                "SELECT to_regclass($1)::text, to_regclass($2) IS NULL", Self::RegclassProbe),
+        ] {
+            if lower.contains(marker)
+                && metadata_tokens(sql).zip(metadata_tokens(pattern)).is_some_and(
+                    |(actual, expected)| actual == expected,
+                )
+            {
+                return Some(query);
+            }
+        }
         None
+    }
+
+    pub(in crate::wire::postgres) fn describe(self) -> Option<Vec<ColumnDescriptor>> {
+        let columns: &[(&str, PgOid)] = match self {
+            Self::ColumnSummary => &[
+                (COLUMN_SUMMARY[0], PgOid::Text),
+                (COLUMN_SUMMARY[1], PgOid::Text),
+                (COLUMN_SUMMARY[2], PgOid::Text),
+                (COLUMN_SUMMARY[3], PgOid::Int4),
+                (COLUMN_SUMMARY[4], PgOid::Int4),
+            ],
+            Self::PrimaryKeyColumn => &[("count", PgOid::Int8)],
+            Self::Types => &[("column_name", PgOid::Text), ("data_type", PgOid::Text)],
+            Self::RegclassProbe => &[("to_regclass", PgOid::Text), ("?column?", PgOid::Bool)],
+            _ => return None,
+        };
+        Some(
+            columns
+                .iter()
+                .map(|(name, oid)| column_descriptor(name, oid.as_u32()))
+                .collect(),
+        )
     }
 
     pub(in crate::wire::postgres) fn arity(self) -> usize {
         match self {
             Self::CurrentDatabase => 0,
-            Self::Types => 1,
+            Self::Types | Self::ColumnSummary => 1,
             Self::UniqueNames | Self::Comment => 3,
             _ => 2,
         }
@@ -169,7 +234,33 @@ impl MetadataQuery {
                     .count(),
             ));
         }
-        if matches!(self, Self::HasColumn | Self::Comment) {
+        if matches!(self, Self::RegclassProbe) {
+            let rows = RedCatalogRows::load(runtime)?;
+            let collections = pg_class(&rows);
+            let lookup = |argument: Option<&str>| {
+                let name = regclass_name(argument?)?;
+                collections
+                    .records
+                    .iter()
+                    .any(|row| text_value_opt(row, "relname").as_deref() == Some(name.as_str()))
+                    .then(|| regclass_display(&name))
+            };
+            let columns = ["to_regclass", "?column?"];
+            return Ok(result(
+                columns,
+                vec![record(
+                    &columns,
+                    vec![
+                        lookup(text(0)).map(Value::text).unwrap_or(Value::Null),
+                        Value::Boolean(lookup(text(1)).is_none()),
+                    ],
+                )],
+            ));
+        }
+        if matches!(
+            self,
+            Self::HasColumn | Self::Comment | Self::PrimaryKeyColumn
+        ) {
             let columns = runtime
                 .execute_query("SELECT * FROM red.columns")?
                 .result
@@ -180,6 +271,22 @@ impl MetadataQuery {
             });
             if matches!(self, Self::HasColumn) {
                 return Ok(count_result(usize::from(column.is_some())));
+            }
+            if matches!(self, Self::PrimaryKeyColumn) {
+                let matches = column.is_some_and(|column| {
+                    bool_value(column, "is_primary_key")
+                        || text(0)
+                            .and_then(|table| runtime.db().collection_contract_arc(table))
+                            .is_some_and(|contract| {
+                                contract.table_def.as_ref().is_some_and(|table| {
+                                    table
+                                        .primary_key
+                                        .iter()
+                                        .any(|key| Some(key.as_str()) == text(1))
+                                })
+                            })
+                });
+                return Ok(count_result(usize::from(matches)));
             }
             let values = column
                 .filter(|_| text(0) == text(2))
@@ -205,11 +312,12 @@ impl MetadataQuery {
             Self::Constraints => &["column_name", "constraint_name", "constraint_type"],
             Self::UniqueNames => &["constraint_name"],
             Self::Types => &["column_name", "data_type"],
+            Self::ColumnSummary => &COLUMN_SUMMARY,
             _ => unreachable!(),
         };
         let mut output =
             UnifiedResult::with_columns(fields.iter().map(|s| s.to_string()).collect());
-        let table = if matches!(self, Self::Types) {
+        let table = if matches!(self, Self::Types | Self::ColumnSummary) {
             text(0)
         } else {
             if text(0) != Some("reddb") {
@@ -317,6 +425,24 @@ impl MetadataQuery {
                 },
             };
             let values = match self {
+                Self::ColumnSummary => {
+                    let Some(ordinal) = def.and_then(|table| {
+                        table.columns.iter().position(|column| column.name == name)
+                    }) else {
+                        continue;
+                    };
+                    vec![
+                        Value::text(name),
+                        Value::text(if bool_value(&row, "nullable") {
+                            "YES"
+                        } else {
+                            "NO"
+                        }),
+                        Value::text(udt),
+                        length,
+                        Value::Integer((ordinal + 1) as i64),
+                    ]
+                }
                 Self::Columns => vec![
                     Value::text(name),
                     value_or_null(&row, "nullable"),
@@ -341,5 +467,51 @@ impl MetadataQuery {
             output.push(record);
         }
         Ok(output)
+    }
+}
+
+// Match catalog query shapes independently of whitespace, comments and the
+// case of unquoted identifiers. Preserve quoted identifiers and string values.
+fn metadata_tokens(sql: &str) -> Option<Vec<Token>> {
+    let mut tokens = Lexer::new(sql).tokenize().ok()?;
+    while tokens
+        .last()
+        .is_some_and(|token| matches!(token.token, Token::Eof | Token::Semi))
+    {
+        tokens.pop();
+    }
+    Some(
+        tokens
+            .into_iter()
+            .map(|token| match token.token {
+                Token::Ident(name) => Token::Ident(name.to_ascii_lowercase()),
+                token => token,
+            })
+            .collect(),
+    )
+}
+
+fn regclass_name(name: &str) -> Option<String> {
+    let identifier = |token: &Token| match token {
+        Token::Ident(name) | Token::QuotedIdent(name) => Some(name.clone()),
+        _ => None,
+    };
+    let tokens = metadata_tokens(name)?;
+    match tokens.as_slice() {
+        [name] => identifier(name),
+        [schema, Token::Dot, name]
+            if identifier(schema)
+                .is_some_and(|schema| matches!(schema.as_str(), "public" | "red")) =>
+        {
+            identifier(name)
+        }
+        _ => None,
+    }
+}
+
+fn regclass_display(name: &str) -> String {
+    match metadata_tokens(name).as_deref() {
+        Some([Token::Ident(canonical)]) if canonical == name => name.to_owned(),
+        _ => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }

@@ -3754,6 +3754,7 @@ impl RedDBRuntime {
                 .is_some_and(|contract| contract.table_def.is_some())
         });
         if let Some(items) = declared_returning {
+            use super::authz::policy_columns::push_returning_policy_column;
             let contract = self
                 .db()
                 .collection_contract_arc(&query.table)

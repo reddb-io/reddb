@@ -1021,7 +1021,7 @@ fn prepare_statement(
             }
         }
     }
-    let mut result_columns = None;
+    let mut result_columns = metadata.and_then(MetadataQuery::describe);
     if let Some(plan) = prepared_query {
         execute_with_pg_auth_context(auth_context, || {
             prepared_registry.with_shape(plan.id, |shape| {
@@ -1205,6 +1205,11 @@ where
                 return Ok(true);
             }
             if let Some(metadata) = portal.metadata {
+                if let Some(columns) = &portal.result_columns {
+                    write_frame(stream, &BackendMessage::RowDescription(columns.clone())).await?;
+                    portal.row_description_sent = true;
+                    return Ok(true);
+                }
                 let result = match read_metadata(runtime, auth_context, metadata, portal) {
                     Ok(result) => result,
                     Err(err) => {
