@@ -6,11 +6,11 @@
 <tr><td>MAD → CIA</td><td>5,500</td></tr>
 </tbody></table></div>
 <h2 id="experiment">Run a path query</h2>
-<form data-route-lab>
+<form data-route-lab toolautosubmit tooldescription="Run BFS or Dijkstra on the private four-airport RedDB graph in memory. Show the selected edges in the drawer and record the SQL and timings in the developer console. Fares are in euro cents.">
   <fieldset disabled><legend>Graph and query inputs</legend>
-    <label>Algorithm <select name="algorithm"><option value="bfs">BFS · fewest edges</option><option value="dijkstra">Dijkstra · lowest weight</option></select></label>
-    <label>Source <select name="source"><option>LIS</option><option>MAD</option><option>FCO</option><option>CIA</option></select></label>
-    <label>Targets <select name="targets"><option value="CIA,FCO">Rome · CIA or FCO</option><option>FCO</option><option>CIA</option><option>LIS</option><option>MAD</option></select></label>
+    <label>Algorithm <select name="algorithm" required><option value="bfs">BFS · fewest edges</option><option value="dijkstra">Dijkstra · lowest weight</option></select></label>
+    <label>Source <select name="source" required><option>LIS</option><option>MAD</option><option>FCO</option><option>CIA</option></select></label>
+    <label>Targets <select name="targets" required><option value="CIA,FCO">Rome · CIA or FCO</option><option>FCO</option><option>CIA</option><option>LIS</option><option>MAD</option></select></label>
     <label>LIS → FCO fare (cents) <input name="direct" type="number" min="0" max="1000000" step="1" required value="16000"></label>
   </fieldset>
   <figure class="example"><figcaption>Native directed path query</figcaption><pre><code>SELECT * FROM directed_path_edges(

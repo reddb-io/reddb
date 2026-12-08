@@ -16,7 +16,9 @@ export async function openRouteLab(direct: number) {
   catch (error) { worker.terminate(); throw error }
 }
 
-export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: number) => void) {
+type LabSubmit = SubmitEvent & { agentInvoked?: boolean; respondWith: (result: Promise<unknown>) => void }
+
+export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: number) => Promise<unknown>) {
   const params = new URLSearchParams(location.search)
   const selects = [...form.querySelectorAll('select')]
   for (const select of selects) {
@@ -42,11 +44,19 @@ export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: n
   function submit(event: SubmitEvent) {
     event.preventDefault()
     remember()
-    if (form.reportValidity()) run(code.textContent!, fare.valueAsNumber)
+    const result = form.reportValidity() ? run(code.textContent!, fare.valueAsNumber)
+      : Promise.resolve({ error: 'Choose valid airports, algorithm and direct fare.' })
+    const invocation = event as LabSubmit
+    if (invocation.agentInvoked) invocation.respondWith(result)
   }
   form.querySelector('fieldset')!.disabled = false
   preview()
   form.addEventListener('input', remember)
   form.addEventListener('submit', submit)
-  return () => { form.removeEventListener('input', remember); form.removeEventListener('submit', submit) }
+  form.setAttribute('toolname', 'run_reddb_route_lab')
+  return () => {
+    form.removeAttribute('toolname')
+    form.removeEventListener('input', remember)
+    form.removeEventListener('submit', submit)
+  }
 }

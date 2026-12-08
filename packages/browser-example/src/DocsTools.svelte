@@ -289,10 +289,12 @@
   }
   onMount(() => {
     const lab = document.querySelector<HTMLFormElement>('[data-route-lab]')
-    const unbindLab = lab && bindRouteLab(lab, (statement, direct) => {
-      if (busy) return
+    const unbindLab = lab && bindRouteLab(lab, async (statement, direct) => {
+      if (busy) return { error: 'Another query is running.' }
       setup = undefined; mode = 'route-lab'; directCents = direct; sql = statement; title = 'Directed path edges'
-      void execute()
+      await execute()
+      if (error || !result) return { error: error || 'No query result.' }
+      return { sql: statement, columns: result.columns, rows: result.rows, phases: history.at(-1)?.phases }
     })
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
     const open = () => { drawerOpen = true; if (!collections && !busy && !setup) void browse() }
