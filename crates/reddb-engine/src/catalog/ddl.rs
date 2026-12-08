@@ -205,6 +205,22 @@ pub fn column_def_from_ddl(column: &CreateColumnDef) -> Result<reddb_types::Colu
     if column.not_null {
         column_def = column_def.not_null();
     }
+    if let Some(identity) = column.identity {
+        if !matches!(
+            column.data_type.to_ascii_uppercase().as_str(),
+            "SMALLINT" | "INT2" | "INT" | "INT4" | "INTEGER" | "INT8" | "BIGINT"
+        ) {
+            return Err("identity columns require SMALLINT, INTEGER or BIGINT".into());
+        }
+        use reddb_rql::ast::IdentityGeneration;
+        column_def = column_def.with_metadata(
+            "identity_generation",
+            match identity {
+                IdentityGeneration::Always => "ALWAYS",
+                IdentityGeneration::ByDefault => "BY DEFAULT",
+            },
+        );
+    }
     if column.default_current_timestamp {
         if !matches!(
             data_type,

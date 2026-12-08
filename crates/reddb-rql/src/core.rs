@@ -2315,6 +2315,8 @@ pub struct CreateColumnDef {
     /// DEFAULT value expression
     pub default: Option<String>,
     pub default_current_timestamp: bool,
+    /// Generate the value from a column-owned SQL identity sequence.
+    pub identity: Option<IdentityGeneration>,
     /// Persisted, deterministic expression for a stored generated field.
     pub generated: Option<crate::schema_expression::SchemaExpression>,
     /// SQL CHECK: FALSE rejects, TRUE or NULL accepts.
@@ -2331,6 +2333,12 @@ pub struct CreateColumnDef {
     pub array_element: Option<String>,
     /// Decimal precision (for DECIMAL type)
     pub decimal_precision: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityGeneration {
+    Always,
+    ByDefault,
 }
 
 /// DROP TABLE name
