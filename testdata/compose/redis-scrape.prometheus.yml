@@ -1,0 +1,31 @@
+scrape_configs:
+  - job_name: redis
+    scrape_interval: 5s
+    scrape_timeout: 4s
+    static_configs:
+      - targets: [redis-exporter:9121]
+        labels:
+          instance: redis-local
+    metric_relabel_configs:
+      # Freeze the dashboard contract. Key, client, error-prefix, and module
+      # series are outside it. Sparse LATENCY HISTOGRAM buckets stay at source.
+      - source_labels: [__name__]
+        action: keep
+        regex: "redis_(up|start_time_seconds|instance_info|connected_clients|blocked_clients|\
+          max_clients|connections_received_total|rejected_connections_total|commands_processed_total|\
+          commands_(total|duration_seconds_total|failed_calls_total|rejected_calls_total)|\
+          latency_percentiles_usec|memory_(used(_rss|_peak)?_bytes|max_bytes)|mem_fragmentation_ratio|\
+          keyspace_(hits|misses)_total|evicted_keys_total|expired_keys_total|db_keys(_expiring)?|\
+          cpu_(sys|user)_seconds_total|net_(input|output)_bytes_total|\
+          connected_slaves|master_(link_up|repl_offset|last_io_seconds_ago)|slave_repl_offset|\
+          connected_slave_(lag_seconds|offset_bytes)|loading_dump_file|\
+          rdb_(last_bgsave_status|last_save_timestamp_seconds|bgsave_in_progress)|\
+          aof_(enabled|last_bgrewrite_status|last_write_status|rewrite_in_progress|delayed_fsync))"
+      # Empty cmd is retained for instance, replication and logical DB metrics.
+      - source_labels: [cmd]
+        action: keep
+        regex: "(|get|set|mget|mset|del|unlink|exists|expire|pexpire|ttl|pttl|incr|incrby|decr|decrby|\
+          hget|hset|hdel|hmget|lpush|rpush|lpop|rpop|blpop|brpop|sadd|srem|smembers|zadd|zrem|zrange|ping)"
+      # The Redis process and replication IDs churn at restart or failover.
+      - action: labeldrop
+        regex: 'run_id|process_id|master_replid|redis_build_id|os|tcp_port|maxmemory_policy|redis_mode|redis_version'

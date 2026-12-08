@@ -1,0 +1,39 @@
+# Local verification fixture. Only Prometheus is published, on host loopback.
+services:
+  redis:
+    image: redis:7.4.12@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 64mb
+      - --latency-tracking-info-percentiles
+      - "50 95 99"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.99.0@sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      # Report a Redis dial failure before Prometheus times out the scrape.
+      REDIS_EXPORTER_CONNECTION_TIMEOUT: 2s
+      REDIS_EXPORTER_REDIS_ONLY_METRICS: "true"
+      REDIS_EXPORTER_EXCLUDE_SLOWLOG_METRICS: "true"
+      REDIS_EXPORTER_EXCLUDE_COMMANDLOG_METRICS: "true"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    ports:
+      - "127.0.0.1:19090:9090"
+    volumes:
+      - ./redis-scrape.prometheus.yml:/etc/prometheus/prometheus.yml:ro
