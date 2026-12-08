@@ -402,6 +402,20 @@ impl RedDB {
         rows: crate::storage::unified::store::RowPublication,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let _publication = self.store.vault_publication_lock.lock();
+        if !self.paged_mode
+            && self.options.storage_profile.deploy_profile
+                == crate::storage::DeployProfile::Embedded
+            && self.options.storage_profile.packaging
+                == crate::storage::StoragePackaging::SingleFile
+        {
+            let mut contracts = self.collection_contracts();
+            contracts.retain(|existing| existing.name != contract.name);
+            contracts.push(contract.clone());
+            let bytes = crate::physical::serialize_collection_contracts(&contracts);
+            self.store.publish_aux_metadata_and_rows(bytes, rows)?;
+            self.collection_contract_cache.insert(contract);
+            return Ok(());
+        }
         if self.options.mode == StorageMode::InMemory {
             self.store.publish_rows(rows)?;
             self.save_collection_contract_locked(contract)?;

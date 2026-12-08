@@ -3226,6 +3226,12 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
     if detail.starts_with("foreign key violation:") {
         "23503"
+    } else if detail.starts_with("cannot insert a non-default value into identity column '")
+        || detail.starts_with("cannot update identity column '")
+    {
+        "428C9" // generated_always
+    } else if detail.starts_with("identity sequence for '") && detail.ends_with("' is exhausted") {
+        "2200H" // sequence_generator_limit_exceeded
     } else if matches!(
         detail,
         "on conflict do update cannot affect a row twice"
