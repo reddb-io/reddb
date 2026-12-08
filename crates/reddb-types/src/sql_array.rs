@@ -7,7 +7,7 @@ pub const ARRAY_CONSTRUCTOR: &str = "__SQL_ARRAY";
 pub const ARRAY_CAST: &str = "__SQL_ARRAY_CAST";
 
 pub fn is_array_function(name: &str) -> bool {
-    [ARRAY_CONSTRUCTOR, ARRAY_CAST, "CARDINALITY"]
+    [ARRAY_CONSTRUCTOR, ARRAY_CAST, "CARDINALITY", "ARRAY_LENGTH"]
         .iter()
         .any(|function| name.eq_ignore_ascii_case(function))
 }
@@ -32,11 +32,21 @@ pub fn evaluate_array_function(name: &str, arguments: &[Value]) -> Result<Value,
         (ARRAY_CAST, [target, Value::Array(elements)]) => {
             coerce_elements(elements, element_type(target)?)
         }
-        ("CARDINALITY", [Value::Array(elements)]) => i64::try_from(elements.len())
-            .map(Value::Integer)
-            .map_err(|_| "array size overflow"),
+        ("CARDINALITY", [Value::Array(elements)]) => array_size(elements),
+        ("ARRAY_LENGTH", [Value::Array(elements), Value::Integer(1)]) if !elements.is_empty() => {
+            array_size(elements)
+        }
+        ("ARRAY_LENGTH", [Value::Array(_) | Value::Null, Value::Integer(_) | Value::Null]) => {
+            Ok(Value::Null)
+        }
         _ => Err("array function requires an array argument"),
     }
+}
+
+fn array_size(elements: &[Value]) -> Result<Value, &'static str> {
+    i64::try_from(elements.len())
+        .map(Value::Integer)
+        .map_err(|_| "array size overflow")
 }
 
 fn element_type(value: &Value) -> Result<DataType, &'static str> {

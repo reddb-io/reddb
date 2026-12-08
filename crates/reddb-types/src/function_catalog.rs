@@ -104,6 +104,7 @@ const ARGS_INT: &[DataType] = &[DataType::Integer];
 const ARGS_FLOAT: &[DataType] = &[DataType::Float];
 const ARGS_BIGINT: &[DataType] = &[DataType::BigInt];
 const ARGS_ARRAY: &[DataType] = &[DataType::Array];
+const ARGS_ARRAY_INT: &[DataType] = &[DataType::Array, DataType::Integer];
 const ARGS_TEXT: &[DataType] = &[DataType::Text];
 const ARGS_TWO_TEXT: &[DataType] = &[DataType::Text, DataType::Text];
 const ARGS_THREE_TEXT: &[DataType] = &[DataType::Text, DataType::Text, DataType::Text];
@@ -382,6 +383,13 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     entry(
         "CARDINALITY",
         ARGS_ARRAY,
+        DataType::Integer,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "ARRAY_LENGTH",
+        ARGS_ARRAY_INT,
         DataType::Integer,
         FunctionKind::Scalar,
         false,

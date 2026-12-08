@@ -262,14 +262,17 @@ SQL_FORMS += [
         FROM vocab_distinct_agg;
     """),
     ("aggregates", "rollup", """
-        WITH items(region,score) AS (VALUES (1,2),(1,3),(2,4))
-        SELECT region, sum(score) AS total FROM items
-        GROUP BY ROLLUP (region) ORDER BY region NULLS LAST;
+        WITH items(region,kind,score) AS (VALUES (1,1,2),(1,2,3),(2,1,4))
+        SELECT region, kind, sum(score) AS total FROM items
+        GROUP BY ROLLUP (region,kind) ORDER BY region NULLS LAST, kind NULLS LAST;
     """),
     ("aggregates", "cube", """
         WITH items(region,kind,score) AS (VALUES (1,1,2),(1,2,3),(2,1,4))
         SELECT region, kind, sum(score) AS total FROM items
         GROUP BY CUBE (region,kind) ORDER BY region NULLS LAST, kind NULLS LAST;
+        WITH items(region,kind,score) AS (VALUES (1,1,2),(1,2,3),(2,1,4))
+        SELECT region, kind, sum(score) AS total FROM items
+        GROUP BY CUBE ((region,kind)) ORDER BY region NULLS LAST, kind NULLS LAST;
     """),
     ("windows", "row_number", """
         CREATE TABLE vocab_row_number (id integer PRIMARY KEY, bucket integer, score integer);
@@ -300,9 +303,11 @@ SQL_FORMS += [
     ("json", "jsonb_set", """
         SELECT jsonb_set('{"a":{"b":1}}'::jsonb, ARRAY['a','b'], '2'::jsonb)::text;
     """),
-    ("arrays", "array_length", """
+    ("arrays", "array_length", r"""
         SELECT array_length(ARRAY[3,NULL,5], 1), array_length(ARRAY[]::integer[], 1),
-            array_length(ARRAY[3,5], 2);
+            array_length(ARRAY[3,5], 2), array_length(ARRAY[3,5], 0),
+            array_length(NULL::integer[], 1), array_length(ARRAY[3,5], NULL::integer);
+        SELECT array_length(ARRAY[7,8], $1::integer) \bind 1 \g
     """),
     ("arrays", "array_subscript", """
         SELECT (ARRAY[7,8,9])[2], (ARRAY[7,8,9])[4], (ARRAY[7,NULL,9])[2];
@@ -331,12 +336,9 @@ KNOWN_GAPS = frozenset({
     "left_join_lateral",
     "correlated_scalar_aggregate",
     "not_in_nullable_subquery",
-    "rollup",
-    "cube",
     "jsonb_text_extraction",
     "jsonb_contains",
     "jsonb_set",
-    "array_length",
     "array_subscript",
     "at_time_zone",
     "date_bin",
