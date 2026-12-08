@@ -1478,6 +1478,8 @@ pub struct JoinQuery {
     pub right: Box<QueryExpr>,
     /// Join type
     pub join_type: JoinType,
+    /// The right subquery may reference the current left row.
+    pub lateral: bool,
     /// Join condition
     pub on: JoinCondition,
     /// Post-join filter condition
@@ -1507,6 +1509,7 @@ impl JoinQuery {
             left: Box::new(left),
             right: Box::new(right),
             join_type: JoinType::Inner,
+            lateral: false,
             on,
             filter: None,
             group_by: Vec::new(),

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use reddb_engine::query::planning::aggregation::visible_aggregate_output_name;
 use reddb_engine::query::runtime::aggregation::build_aggregate_group_key;
 use reddb_rql::ast::{Expr, FieldRef, SelectItem};
 use reddb_rql::sql_lowering::{
@@ -235,7 +236,25 @@ pub(super) fn execute_grouping_sets(
     }
 
     let projections = effective_table_projections(query);
-    let columns: Vec<_> = projections.iter().map(projection_name).collect();
+    let columns: Vec<_> = projections
+        .iter()
+        .map(|projection| match projection {
+            Projection::Function(name, _)
+                if !name.contains(':') && visible_aggregate_output_name(projection).is_some() =>
+            {
+                name.to_ascii_lowercase()
+            }
+            _ => projection_name(projection),
+        })
+        .collect();
+    let inner_names: Vec<_> = projections
+        .iter()
+        .zip(&columns)
+        .map(|(projection, column)| {
+            visible_aggregate_output_name(projection)
+                .map_or_else(|| column.clone(), |(_, name)| name)
+        })
+        .collect();
     let mut grouped_keys = Vec::with_capacity(projections.len());
     for projection in &projections {
         if super::has_aggregate_projections(std::slice::from_ref(projection)) {
@@ -295,9 +314,10 @@ pub(super) fn execute_grouping_sets(
                 output.len().saturating_add(1),
             )?;
             let mut row = UnifiedRecord::new();
-            for (column, included) in columns.iter().zip(&selected) {
+            for ((column, inner_name), included) in columns.iter().zip(&inner_names).zip(&selected)
+            {
                 let value = if *included {
-                    source.get(column).cloned().unwrap_or(Value::Null)
+                    source.get(inner_name).cloned().unwrap_or(Value::Null)
                 } else {
                     Value::Null
                 };

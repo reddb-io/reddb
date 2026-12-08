@@ -10,10 +10,26 @@ CASES = [
         SELECT DISTINCT ON (account) score AS chosen FROM items
         ORDER BY account NULLS LAST, score DESC OFFSET 1 LIMIT 2;
     """),
-    ("select_grouping_sets_totals", """
+    ("select_grouping_sets_totals", r"""
+        \pset tuples_only off
         WITH items (account, score) AS (VALUES (1,10),(1,11),(2,7))
-        SELECT account, count(*) AS n, sum(score) AS total FROM items
+        SELECT account, count(*), sum(score) AS total FROM items
         GROUP BY GROUPING SETS ((account),()) ORDER BY account NULLS LAST;
+    """),
+    ("select_cross_join_lateral_rows", r"""
+        CREATE TABLE matrix_lateral_left (id INTEGER PRIMARY KEY);
+        CREATE TABLE matrix_lateral_right (id INTEGER PRIMARY KEY, parent_id INTEGER, score INTEGER);
+        INSERT INTO matrix_lateral_left VALUES (1), (2), (3);
+        INSERT INTO matrix_lateral_right VALUES (1,1,5), (2,1,8), (3,2,6);
+        SELECT l.id, x.chosen
+        FROM matrix_lateral_left AS l CROSS JOIN LATERAL (
+            SELECT r.score + l.id AS chosen FROM matrix_lateral_right AS r
+            WHERE r.parent_id = l.id ORDER BY r.score DESC LIMIT 1
+        ) AS x ORDER BY l.id;
+        SELECT l.id, x.delta
+        FROM matrix_lateral_left AS l CROSS JOIN LATERAL (
+            SELECT l.id - $1::integer AS delta WHERE l.id > $1::integer
+        ) AS x ORDER BY l.id \bind 1 \g
     """),
     ("connect", "SELECT 42 AS answer;"),
     ("pagination_unbounded", """

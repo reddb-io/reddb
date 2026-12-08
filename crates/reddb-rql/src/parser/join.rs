@@ -198,6 +198,7 @@ impl<'a> Parser<'a> {
             left: Box::new(left),
             right: Box::new(QueryExpr::Graph(graph_query)),
             join_type,
+            lateral: false,
             on,
             filter,
             group_by,
@@ -217,7 +218,23 @@ impl<'a> Parser<'a> {
         left: QueryExpr,
         join_type: JoinType,
     ) -> Result<QueryExpr, ParseError> {
-        let table = self.parse_table_source()?;
+        let lateral =
+            matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("lateral"));
+        let (source, table) = if lateral {
+            if !matches!(join_type, JoinType::Cross) {
+                return Err(ParseError::new(
+                    "LATERAL currently requires CROSS JOIN",
+                    self.position(),
+                ));
+            }
+            self.advance()?;
+            self.expect(Token::LParen)?;
+            let inner = self.parse_select_query()?;
+            self.expect(Token::RParen)?;
+            (Some(inner), String::new())
+        } else {
+            (None, self.parse_table_source()?)
+        };
         let alias = if self.consume(&Token::As)?
             || (self.check(&Token::Ident("".into()))
                 && !self.is_clause_keyword()
@@ -253,35 +270,19 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        let table_query = TableQuery {
-            table,
-            source: None,
-            alias,
-            select_items: Vec::new(),
-            columns: Vec::new(),
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+        let table_query = if let Some(inner) = source {
+            TableQuery::from_subquery(inner, alias)
+        } else {
+            let mut query = TableQuery::new(&table);
+            query.alias = alias;
+            query
         };
 
         let mut expr = QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(QueryExpr::Table(table_query)),
             join_type,
+            lateral,
             on,
             filter: on_filter,
             group_by: Vec::new(),
@@ -359,6 +360,7 @@ impl<'a> Parser<'a> {
             left: Box::new(left),
             right: Box::new(QueryExpr::Vector(right)),
             join_type,
+            lateral: false,
             on,
             filter,
             group_by,
@@ -400,6 +402,7 @@ impl<'a> Parser<'a> {
             left: Box::new(left),
             right: Box::new(QueryExpr::Path(right)),
             join_type,
+            lateral: false,
             on,
             filter,
             group_by,
@@ -441,6 +444,7 @@ impl<'a> Parser<'a> {
             left: Box::new(left),
             right: Box::new(QueryExpr::Hybrid(right)),
             join_type,
+            lateral: false,
             on,
             filter,
             group_by,

@@ -708,6 +708,7 @@ fn parameterize_join_query(query: &JoinQuery, next_index: &mut usize) -> Option<
         left: Box::new(parameterize_query_expr_inner(&query.left, next_index)?),
         right: Box::new(parameterize_query_expr_inner(&query.right, next_index)?),
         join_type: query.join_type,
+        lateral: query.lateral,
         on: query.on.clone(),
         group_by: query.group_by.clone(),
         having: query
@@ -745,6 +746,7 @@ fn bind_join_query(query: &JoinQuery, binds: &[Value]) -> Option<JoinQuery> {
         left: Box::new(bind_query_expr_inner(&query.left, binds)?),
         right: Box::new(bind_query_expr_inner(&query.right, binds)?),
         join_type: query.join_type,
+        lateral: query.lateral,
         on: query.on.clone(),
         group_by: query.group_by.clone(),
         having: match &query.having {

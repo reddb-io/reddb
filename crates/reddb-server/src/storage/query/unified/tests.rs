@@ -373,6 +373,7 @@ fn test_join_query_execution() {
         left: Box::new(left),
         right: Box::new(right),
         join_type: JoinType::Inner,
+        lateral: false,
         on: reddb_rql::ast::JoinCondition {
             left_field: FieldRef::node_prop("h", "id"),
             right_field: FieldRef::node_prop("s", "id"),
