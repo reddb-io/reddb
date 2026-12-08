@@ -84,6 +84,7 @@ def request(method, path, data=None):
 
 accounts = request("GET", "accounts")
 assert accounts, "expected an account for the signed identity"
+assert request("GET", "reverse-proxies/clusters") == [], "expected an empty proxy cluster list"
 group = request("POST", "groups", {"name": "RedDB local qualification", "peers": []})
 assert any(item["id"] == group["id"] for item in request("GET", "groups"))
 request("DELETE", "groups/" + group["id"])

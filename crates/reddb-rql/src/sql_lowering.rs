@@ -192,10 +192,80 @@ pub fn expr_to_projection(expr: &Expr) -> Option<Projection> {
     }
 }
 
+/// Recognize the conditional maximum used to project an existence flag.
+/// Its inputs are always 0 or 1, including when the condition is NULL.
+pub(crate) fn conditional_max_condition(expr: &Expr) -> Option<&Expr> {
+    let Expr::BinaryOp {
+        op: BinOp::Gt,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let Expr::FunctionCall { name, args, .. } = lhs.as_ref() else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("MAX")
+        || !matches!(
+            rhs.as_ref(),
+            Expr::Literal {
+                value: Value::Integer(0),
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let [Expr::Case {
+        branches,
+        else_: Some(other),
+        ..
+    }] = args.as_slice()
+    else {
+        return None;
+    };
+    let [(
+        condition,
+        Expr::Literal {
+            value: Value::Integer(1),
+            ..
+        },
+    )] = branches.as_slice()
+    else {
+        return None;
+    };
+    matches!(
+        other.as_ref(),
+        Expr::Literal {
+            value: Value::Integer(0),
+            ..
+        }
+    )
+    .then_some(condition)
+}
+
 pub fn select_item_to_projection(item: &SelectItem) -> Option<Projection> {
     match item {
         SelectItem::Wildcard => Some(Projection::All),
         SelectItem::Expr { expr, alias } => {
+            if let Some(condition) = conditional_max_condition(expr) {
+                // MAX over false/true is equivalent to the final > 0 comparison,
+                // and retains the existing MAX result of NULL on empty input.
+                let flag = Expr::Case {
+                    branches: vec![(condition.clone(), Expr::lit(Value::Boolean(true)))],
+                    else_: Some(Box::new(Expr::lit(Value::Boolean(false)))),
+                    span: Span::synthetic(),
+                };
+                return Some(Projection::Function(
+                    format!(
+                        "MAX:{}",
+                        alias.clone().unwrap_or_else(|| render_expr_label(expr))
+                    ),
+                    vec![expr_to_projection(&flag)?],
+                ));
+            }
             let projection = expr_to_projection(expr)?;
             // Attach ONLY an explicit alias here. The previous
             // `.or_else(|| Some(render_expr_label(expr)))` synthesized an implicit
