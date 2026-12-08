@@ -713,6 +713,8 @@ jobs:
       - name: Resolve stable changelog range
         id: changelog_range
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="${{ needs.plan.outputs.release_tag }}"
@@ -721,9 +723,12 @@ jobs:
             TARGET_REF="HEAD"
           fi
 
+          PUBLISHED_TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.published_at != null and (.draft | not) and (.prerelease | not)) | .tag_name')"
           PREVIOUS_TAG="$(git tag --merged "$TARGET_REF" --list 'v*' --sort=-v:refname \
             | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-            | grep -vx "$TAG" \
+            | grep -Fvx "$TAG" \
+            | grep -Fxf <(printf '%s\n' "$PUBLISHED_TAGS") \
             | head -n 1 || true)"
 
           if [[ -n "$PREVIOUS_TAG" ]]; then
