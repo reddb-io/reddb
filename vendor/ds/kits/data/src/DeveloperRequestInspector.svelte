@@ -36,7 +36,8 @@
   }
 </script>
 
-    <div class={`${styles.content} h-full`}>
+  <div class={styles.inspector}>
+    <div class={styles.content}>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex: scrollable request list is keyboard accessible -->
       <div class={styles.list} role="region" aria-label="Requests" tabindex="0">
         <div class={styles.listToolbar}><Input size="sm" type="search" aria-label="Filter requests" placeholder="Filter requests" bind:value={filter} />{#if onrequestschange}<Button variant="ghost" size="sm" class="shrink-0 whitespace-nowrap" aria-label="Clear requests" onclick={() => onrequestschange?.([])}>Clear</Button>{/if}</div>
@@ -94,3 +95,4 @@
         </Tabs>
       </div>
     </div>
+  </div>

@@ -292,7 +292,10 @@ test('published reference pages execute their own examples, including stored and
       await finished(page)
       const values = await cells(page)
       assert.ok(values.length, path)
-      if (!path) assert.deepEqual(values, ['LIS'])
+      if (!path) {
+        assert.equal(values.length, 1)
+        assert.ok(Math.abs(Number(values[0]) - 1839.55) < 0.01, values[0])
+      }
       if (path === 'types/locale/') assert.deepEqual(values, [
         'GIG', 'BR', 'BRA', 'BRL', 'GRU', 'BR', 'BRA', 'BRL',
         'LHR', 'GB', 'GBR', 'GBP', 'MCO', 'US', 'USA', 'USD',
@@ -1058,6 +1061,32 @@ test('editing a route keeps the displayed SQL highlighted', async () => {
   } finally { await page.close() }
 })
 
+test('the navbar centers desktop search and keeps all four mobile actions reachable', async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
+  try {
+    await page.goto(url)
+    const header = page.getByRole('banner')
+    const search = header.locator('#docs-search button')
+    await search.waitFor()
+    const box = await search.boundingBox()
+    assert.ok(Math.abs(box.x + box.width / 2 - 640) < 2)
+    assert.equal(await page.locator('.query-stage').evaluate(el => getComputedStyle(el, '::before').animationName), 'none')
+    await page.getByRole('button', { name: 'Run example' }).click()
+    await finished(page)
+    assert.ok(Math.abs(Number((await cells(page))[0]) - 1839.55) < 0.01)
+    await closeExplorer(page)
+    await page.setViewportSize({ width: 320, height: 640 })
+    const actions = [search, header.getByRole('link', { name: /GitHub/ }), header.getByRole('link', { name: 'Sign up' }), header.getByRole('button', { name: 'Explore data' })]
+    let right = 0
+    for (const action of actions) {
+      const box = await action.boundingBox()
+      assert.ok(box && box.x >= right - 1 && box.x + box.width <= 320)
+      right = box.x + box.width
+    }
+    assert.equal(await actions[2].getAttribute('href'), 'https://app.reddb.io/register?source=docs')
+  } finally { await page.close() }
+})
+
 test('Getting started leads from the hero to the browser example and local setup', async () => {
   const page = await browser.newPage({ viewport: { width: 1366, height: 800 } })
   try {
@@ -1334,7 +1363,7 @@ test('narrow dock keeps its captions inside each action and switches between con
     await dock.waitFor()
     assert.equal(await actions.count(), 7)
     for (const action of await actions.all()) {
-      const label = await action.locator(':scope > span:not([aria-hidden])').boundingBox()
+      const label = await action.locator('[data-nav-label]').boundingBox()
       const box = await action.boundingBox()
       assert.ok(box.width >= 44 && box.height >= 44, 'Every dock action is a touch target')
       assert.ok(label.x >= box.x - 1 && label.x + label.width <= box.x + box.width + 1, 'Caption fits its action')

@@ -87,14 +87,14 @@
       <Button variant="ghost" size="sm" class="w-full justify-start text-caption font-medium text-foreground" onclick={toggle} aria-expanded={false}>{label}</Button>
     </div>
   {:else if contextItems.length === 0}
-    <div data-developer-toolbar class={styles.toolbar}><Button variant="ghost" size="sm" class="text-body font-medium text-foreground" onclick={toggle} aria-expanded={true}>{label}</Button>{@render panelControls()}</div>
+    <div data-developer-toolbar class={styles.toolbar}><Button variant="ghost" size="sm" class={styles.title} title={label} onclick={toggle} aria-expanded={true}>{label}</Button>{@render panelControls()}</div>
     <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
       {#if contextToolbar && (!toolbarContexts || toolbarContexts.includes("content"))}<div class={styles.contextToolbar}>{@render contextToolbar({ value: "content" })}</div>{/if}
       <div class={styles.customBody}>{#if contextContent}{@render contextContent({ value: "content" })}{:else}{@render extraTools?.()}{/if}</div>
     </div>
   {:else}
-    <Tabs label="Developer contexts" items={contextItems} size="sm" triggerClass="text-caption" value={context} onvaluechange={(value) => context = value} class={styles.contexts} listClass="order-last basis-full self-end [&>button]:shrink-0 @lg:order-none @lg:basis-auto" contentClass={styles.contextBody}>
-      {#snippet leading()}<Button variant="ghost" size="sm" class="self-center text-body font-medium text-foreground" onclick={toggle} aria-expanded={true}>{label}</Button>{/snippet}
+    <Tabs label="Developer contexts" items={contextItems} size="sm" triggerClass="text-caption" value={context} onvaluechange={(value) => context = value} class={styles.contexts} listClass="order-last basis-full self-end [&>button]:shrink-0 @lg:order-none @lg:flex-initial" contentClass={styles.contextBody}>
+      {#snippet leading()}<Button variant="ghost" size="sm" class={styles.title} title={label} onclick={toggle} aria-expanded={true}>{label}</Button>{/snippet}
       {#snippet actions()}{@render panelControls()}{/snippet}
       {#snippet children({ value: activeContext })}
         {#if contextToolbar && (!toolbarContexts || toolbarContexts.includes(activeContext))}<div class={styles.contextToolbar}>{@render contextToolbar({ value: activeContext })}</div>{/if}
