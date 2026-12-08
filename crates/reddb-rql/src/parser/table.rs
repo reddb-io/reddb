@@ -634,9 +634,13 @@ impl<'a> Parser<'a> {
             };
 
         if let Some(crate::ast::TableSource::Unnest { column, .. }) = &mut table_source {
-            if alias.is_some() && self.consume(&Token::LParen)? {
-                *column = self.expect_column_ident()?;
-                self.expect(Token::RParen)?;
+            if let Some(name) = &alias {
+                if self.consume(&Token::LParen)? {
+                    *column = self.expect_column_ident()?;
+                    self.expect(Token::RParen)?;
+                } else {
+                    *column = name.clone();
+                }
             }
             alias.get_or_insert_with(|| "unnest".into());
         }

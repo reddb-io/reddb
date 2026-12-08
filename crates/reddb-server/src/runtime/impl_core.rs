@@ -2943,7 +2943,7 @@ impl RedDBRuntime {
                 "multidimensional arrays are unsupported".into(),
             ));
         }
-        super::materialization_limit::guard(self.db(), "UNNEST", elements.len())?;
+        super::materialization_limit::guard(&self.db(), "UNNEST", elements.len())?;
         super::query_budget::charge(u64::try_from(elements.len()).unwrap_or(u64::MAX))?;
         Ok(TableSource::Values {
             columns: vec![column],

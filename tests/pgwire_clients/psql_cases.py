@@ -312,6 +312,7 @@ CASES.append(("sql_array_scalar_and_row_forms", r"""
     SELECT 2 = ANY(ARRAY[1,2]), 3 = ANY(ARRAY[1,NULL]::integer[]),
         NULL::integer = ANY(ARRAY[]::integer[]);
     SELECT n FROM unnest(ARRAY[3,1,NULL]) AS vals(n) ORDER BY n NULLS LAST;
+    SELECT n FROM unnest(ARRAY[6]) AS n;
     SELECT n FROM unnest(ARRAY[]::integer[]) AS vals(n);
     SELECT n FROM unnest(NULL::integer[]) AS vals(n);
     SELECT n + 7 FROM unnest(ARRAY[$1::integer, 2]) AS vals(n) ORDER BY n \bind 4 \g
