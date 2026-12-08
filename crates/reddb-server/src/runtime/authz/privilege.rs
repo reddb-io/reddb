@@ -47,6 +47,7 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
                     walk_nested(nodes, out);
                     walk_nested(edges, out);
                 }
+                Some(TableSource::Recursive { anchor, .. }) => walk_nested(anchor, out),
                 Some(TableSource::Name(name)) => push_table(name, out),
                 Some(TableSource::Function { name, args, .. })
                     if name.eq_ignore_ascii_case("directed_path_edges") =>
@@ -55,7 +56,7 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
                         push_table(graph, out);
                     }
                 }
-                Some(TableSource::Function { .. }) | None => {}
+                Some(TableSource::Function { .. } | TableSource::Values { .. }) | None => {}
             }
             for item in &t.select_items {
                 if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
@@ -85,6 +86,11 @@ fn collect_nested_read_tables(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<St
         QueryExpr::Vector(v) => {
             if let VectorSource::Subquery(inner) = &v.query_vector {
                 walk_nested(inner, out);
+            }
+        }
+        QueryExpr::Insert(i) => {
+            if let Some(source) = &i.source {
+                walk_nested(source, out);
             }
         }
         QueryExpr::Update(u) => {
@@ -436,7 +442,16 @@ impl RedDBRuntime {
                     }
                 }
             }
-            QueryExpr::Table(t) if super::super::query_exec::table_query_is_storage_free(t) => {
+            QueryExpr::Table(t)
+                if super::super::query_exec::table_query_is_storage_free(t)
+                    || matches!(
+                        t.source,
+                        Some(
+                            reddb_rql::ast::TableSource::Values { .. }
+                                | reddb_rql::ast::TableSource::Recursive { .. }
+                        )
+                    ) =>
+            {
                 return Ok(())
             }
             QueryExpr::Table(t) => {

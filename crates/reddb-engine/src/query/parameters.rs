@@ -953,6 +953,9 @@ fn bind_validated_parameters(
 
     if let QueryExpr::Insert(insert) = expr {
         let mut bound = insert.clone();
+        if let Some(source) = &mut bound.source {
+            **source = bind_available_parameters(source, params)?;
+        }
         let mut new_values: Vec<Vec<Value>> = Vec::with_capacity(bound.value_exprs.len());
         let new_exprs = bound
             .value_exprs
@@ -973,12 +976,19 @@ fn bind_validated_parameters(
             new_values.push(folded);
         }
         if let Some(reddb_rql::ast::OnConflictClause {
-            action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments },
+            action:
+                reddb_rql::ast::OnConflictAction::DoUpdate {
+                    assignments,
+                    predicate,
+                },
             ..
         }) = &mut bound.on_conflict
         {
             for (_, assignment) in assignments {
                 *assignment = substitute_params_in_expr(assignment.clone(), params)?;
+            }
+            if let Some(predicate) = predicate {
+                *predicate = substitute_params_in_expr(predicate.clone(), params)?;
             }
         }
         bound.value_exprs = new_exprs;
@@ -1242,8 +1252,20 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                     visit_expr(e, visit);
                 }
             }
-            if let Some(reddb_rql::ast::TableSource::Subquery(inner)) = &q.source {
-                visit_query_expr(inner, visit);
+            match &q.source {
+                Some(reddb_rql::ast::TableSource::Subquery(inner)) => {
+                    visit_query_expr(inner, visit)
+                }
+                Some(reddb_rql::ast::TableSource::Recursive { anchor, term, .. }) => {
+                    visit_query_expr(anchor, visit);
+                    visit_query_expr(term, visit);
+                }
+                Some(reddb_rql::ast::TableSource::Values { rows, .. }) => {
+                    for expr in rows.iter().flatten() {
+                        visit_expr(expr, visit);
+                    }
+                }
+                _ => {}
             }
         }
         QueryExpr::Graph(q) => {
@@ -1281,18 +1303,28 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
             visit_query_expr(&q.structured, visit);
         }
         QueryExpr::Insert(q) => {
+            if let Some(source) = &q.source {
+                visit_query_expr(source, visit);
+            }
             for row in &q.value_exprs {
                 for e in row {
                     visit_expr(e, visit);
                 }
             }
             if let Some(reddb_rql::ast::OnConflictClause {
-                action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments },
+                action:
+                    reddb_rql::ast::OnConflictAction::DoUpdate {
+                        assignments,
+                        predicate,
+                    },
                 ..
             }) = &q.on_conflict
             {
                 for (_, expression) in assignments {
                     visit_expr(expression, visit);
+                }
+                if let Some(predicate) = predicate {
+                    visit_expr(predicate, visit);
                 }
             }
         }
@@ -2209,7 +2241,7 @@ mod tests {
             panic!("expected insert");
         };
         let Some(reddb_rql::ast::OnConflictClause {
-            action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments },
+            action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments, .. },
             ..
         }) = insert.on_conflict
         else {

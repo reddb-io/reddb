@@ -454,7 +454,7 @@ fn insert_on_conflict_do_update_preserves_excluded_assignments() {
     };
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
-        action: crate::ast::OnConflictAction::DoUpdate { assignments },
+        action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
     }) = insert.on_conflict
     else {
         panic!("expected DO UPDATE conflict clause");
@@ -486,7 +486,7 @@ fn insert_on_conflict_do_update_accepts_a_bound_parameter() {
     };
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
-        action: crate::ast::OnConflictAction::DoUpdate { assignments },
+        action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
     }) = insert.on_conflict
     else {
         panic!("expected DO UPDATE conflict clause");

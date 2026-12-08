@@ -26,8 +26,9 @@ impl RedDBRuntime {
         frame: &dyn super::super::statement_frame::ReadFrame,
         columns: BTreeSet<String>,
     ) -> RedDBResult<Option<TableQuery>> {
-        if let Some(TableSource::Subquery(inner)) = table.source.take() {
-            let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
+        if let Some(TableSource::Subquery(inner)) = &mut table.source {
+            let authorized_inner =
+                self.authorize_relational_select_expr((**inner).clone(), frame)?;
             table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
             return Ok(Some(table));
         }
@@ -59,8 +60,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<QueryExpr> {
         match expr {
             QueryExpr::Table(mut table) => {
-                if let Some(TableSource::Subquery(inner)) = table.source.take() {
-                    let authorized_inner = self.authorize_relational_select_expr(*inner, frame)?;
+                if let Some(TableSource::Subquery(inner)) = &mut table.source {
+                    let authorized_inner =
+                        self.authorize_relational_select_expr((**inner).clone(), frame)?;
                     table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
                 }
                 Ok(QueryExpr::Table(table))

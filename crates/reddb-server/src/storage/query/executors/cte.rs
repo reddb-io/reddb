@@ -10,11 +10,8 @@
 //!    rows visible as the CTE.
 //! 3. Stop when no new rows are produced (or guard limits trip).
 //!
-//! Today only non-recursive CTEs are wired through the runtime —
-//! `inline_ctes` rejects `WITH RECURSIVE` with a clear error. The
-//! iterative-fixpoint code in `CteExecutor` is reachable only via
-//! direct unit tests and is the basis for the future recursive wire-
-//! up (#41 follow-up).
+//! Runtime inlining preserves VALUES relations and recursive UNION ALL
+//! bodies for the statement executor.
 //!
 //! # Example
 //!
@@ -34,10 +31,10 @@ use reddb_rql::ast::{
 use reddb_types::Value;
 
 /// Maximum recursion depth to prevent infinite loops
-const MAX_RECURSION_DEPTH: usize = 1000;
+pub(crate) const MAX_RECURSION_DEPTH: usize = 1000;
 
 /// Maximum total rows across all iterations
-const MAX_RECURSIVE_ROWS: usize = 100_000;
+pub(crate) const MAX_RECURSIVE_ROWS: usize = 100_000;
 
 /// CTE execution context holding materialized CTE results
 #[derive(Debug, Clone, Default)]
@@ -575,27 +572,15 @@ pub fn split_union_parts(query: &QueryExpr) -> Option<(QueryExpr, QueryExpr)> {
 // existing subquery-in-FROM machinery executes the result with no
 // CTE-specific dispatch needed.
 //
-// Recursive CTEs are rejected up-front — the iterative fixpoint
-// strategy is implemented in `CteExecutor` but is not wired into the
-// runtime yet (separate slice).
+// Recursive SQL CTEs are represented as a source with an anchor and a
+// separate term. The runtime materializes the working table for each pass.
 // ─────────────────────────────────────────────────────────────────────
 
-/// Inline a `QueryWithCte`'s WITH clause into its inner query. Returns
-/// the rewritten `QueryExpr` ready for dispatch. Recursive CTEs are
-/// rejected with a clear error.
+/// Inline an ordinary CTE and preserve the anchor and term of recursive ones.
 pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
     let Some(with_clause) = query.with_clause else {
         return Ok(query.query);
     };
-    if with_clause.has_recursive {
-        return Err(ExecutionError::new(
-            "WITH RECURSIVE is not yet supported by the executor; \
-             non-recursive WITH clauses run today, recursive support \
-             is tracked separately"
-                .to_string(),
-        ));
-    }
-
     // Inline each CTE into its successors first so chained CTEs
     // (`WITH a AS (...), b AS (... a ...)`) end up with fully resolved
     // bodies before they're substituted into the outer query.
@@ -603,6 +588,20 @@ pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
     for cte in &with_clause.ctes {
         let mut body = (*cte.query).clone();
         rewrite(&mut body, &resolved);
+        if let Some(term) = &cte.recursive_term {
+            let mut term = (**term).clone();
+            let mut preceding = resolved.clone();
+            preceding.remove(&cte.name);
+            rewrite(&mut term, &preceding);
+            let mut table = reddb_rql::ast::TableQuery::new("__subq_recursive");
+            table.source = Some(TableSource::Recursive {
+                name: cte.name.clone(),
+                columns: cte.columns.clone(),
+                anchor: Box::new(body),
+                term: Box::new(term),
+            });
+            body = QueryExpr::Table(table);
+        }
         resolved.insert(cte.name.clone(), body);
     }
 
@@ -620,11 +619,15 @@ pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
 /// them; otherwise we replace the whole `Table` node verbatim with
 /// the CTE body so dispatchers that key off `QueryExpr::Table` (like
 /// the JOIN executor) see the right shape.
-fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
+pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
     match expr {
         QueryExpr::Table(tq) => {
             let lookup_name = match &tq.source {
-                Some(TableSource::Subquery(_)) => None,
+                Some(
+                    TableSource::Subquery(_)
+                    | TableSource::Values { .. }
+                    | TableSource::Recursive { .. },
+                ) => None,
                 Some(TableSource::Name(n)) => Some(n.clone()),
                 // Table-valued functions are not CTE references (issue #795);
                 // the inline-graph form likewise references no CTE (issue #799).
@@ -636,6 +639,18 @@ fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
 
             if let Some(name) = lookup_name {
                 if let Some(body) = ctes.get(&name) {
+                    if let QueryExpr::Table(values_query) = body {
+                        if let Some(
+                            source @ (TableSource::Values { .. } | TableSource::Recursive { .. }),
+                        ) = &values_query.source
+                        {
+                            tq.alias.get_or_insert_with(|| name.clone());
+                            tq.table = format!("__subq_{name}");
+                            tq.source = Some(source.clone());
+                            rewrite_table_query_parts(tq, ctes);
+                            return;
+                        }
+                    }
                     let outer_has_constraints = tq.filter.is_some()
                         || tq.where_expr.is_some()
                         || tq.limit.is_some()
@@ -672,6 +687,11 @@ fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
                 _ => {}
             }
             rewrite_table_query_parts(tq, ctes);
+        }
+        QueryExpr::Insert(iq) => {
+            if let Some(source) = &mut iq.source {
+                rewrite(source, ctes);
+            }
         }
         QueryExpr::Join(jq) => {
             rewrite(&mut jq.left, ctes);
@@ -899,6 +919,7 @@ mod tests {
             columns: vec!["id".to_string()],
             query: Box::new(QueryExpr::table("dummy").build()),
             recursive: false,
+            recursive_term: None,
         };
 
         let with_clause = WithClause::new().add(cte);
@@ -1064,6 +1085,7 @@ mod tests {
             columns: vec!["id".to_string()],
             query: Box::new(QueryExpr::table("base").build()),
             recursive: false,
+            recursive_term: None,
         };
 
         let cte2 = CteDefinition {
@@ -1071,6 +1093,7 @@ mod tests {
             columns: vec!["id".to_string()],
             query: Box::new(QueryExpr::table("cte1").build()),
             recursive: false,
+            recursive_term: None,
         };
 
         let with_clause = WithClause::new().add(cte1).add(cte2);

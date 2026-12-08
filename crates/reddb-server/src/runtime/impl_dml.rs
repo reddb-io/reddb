@@ -445,6 +445,52 @@ impl RedDBRuntime {
         query: &InsertQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::sql_lowering::is_insert_current_timestamp;
+        let mut from_select;
+        let query = if let Some(source) = &query.source {
+            self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            let result = self.execute_query_expr((**source).clone())?.result;
+            let mut names = std::collections::HashSet::new();
+            if result.columns.iter().any(|column| !names.insert(column)) {
+                return Err(RedDBError::Query(
+                    "INSERT SELECT needs distinct output names; assign aliases to repeated names"
+                        .into(),
+                ));
+            }
+            if result.columns.len() != query.columns.len() {
+                return Err(RedDBError::Query(format!(
+                    "INSERT column count ({}) does not match SELECT column count ({})",
+                    query.columns.len(),
+                    result.columns.len()
+                )));
+            }
+            from_select = query.clone();
+            from_select.source = None;
+            from_select.values = result
+                .records
+                .iter()
+                .map(|record| {
+                    result
+                        .columns
+                        .iter()
+                        .map(|column| record.get(column).cloned().unwrap_or(Value::Null))
+                        .collect()
+                })
+                .collect();
+            if from_select.values.len() > 1
+                && matches!(
+                    from_select
+                        .on_conflict
+                        .as_ref()
+                        .map(|clause| &clause.action),
+                    Some(OnConflictAction::DoUpdate { .. })
+                )
+            {
+                return self.execute_insert_select_upsert(raw_query, &from_select);
+            }
+            &from_select
+        } else {
+            query
+        };
         let mut resolved;
         let query = if query
             .value_exprs
@@ -470,13 +516,57 @@ impl RedDBRuntime {
         } else {
             query
         };
-        self.with_graph_insert_for_dml(query, || self.execute_insert_inner(raw_query, query))
+        self.with_graph_insert_for_dml(query, || self.execute_insert_inner(raw_query, query, false))
+    }
+
+    fn execute_insert_select_upsert(
+        &self,
+        raw_query: &str,
+        query: &InsertQuery,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let connection = current_connection_id();
+        let autocommit = self.current_xid().is_none();
+        // Savepoints keep a failed bulk upsert from leaving its prefix in a
+        // surviving outer transaction. Autocommit publishes the batch once.
+        let savepoint = format!(
+            "reddb_upsert_{}",
+            crate::crypto::uuid::Uuid::new_v4()
+                .to_string()
+                .replace("-", "")
+        );
+        if autocommit {
+            self.execute_query_inner("BEGIN")?;
+        } else {
+            self.execute_query_inner(&format!("SAVEPOINT {savepoint}"))?;
+        }
+        let mutation = self
+            .with_graph_insert_for_dml(query, || self.execute_insert_inner(raw_query, query, true));
+        match mutation {
+            Ok(result) => {
+                if autocommit {
+                    self.execute_query_inner("COMMIT")?;
+                } else {
+                    self.execute_query_inner(&format!("RELEASE SAVEPOINT {savepoint}"))?;
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                if autocommit {
+                    self.rollback_connection(connection)?;
+                } else {
+                    self.execute_query_inner(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?;
+                    self.execute_query_inner(&format!("RELEASE SAVEPOINT {savepoint}"))?;
+                }
+                Err(error)
+            }
+        }
     }
 
     fn execute_insert_inner(
         &self,
         raw_query: &str,
         query: &InsertQuery,
+        batch_upsert: bool,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         // A plain INSERT adds rows and index entries and removes none, so it
@@ -562,6 +652,19 @@ impl RedDBRuntime {
                     .map(ReturningItem::Column)
                     .collect::<Vec<_>>()
             });
+        if query.entity_type != InsertEntityType::Row
+            && matches!(
+                query.on_conflict.as_ref().map(|clause| &clause.action),
+                Some(OnConflictAction::DoUpdate {
+                    predicate: Some(_),
+                    ..
+                })
+            )
+        {
+            return Err(RedDBError::InvalidOperation(
+                "ON CONFLICT DO UPDATE WHERE requires a table".into(),
+            ));
+        }
         self.check_insert_column_policy(query)?;
         let resolved_auto_embed = if let Some(ref embed_config) = query.auto_embed {
             // Empty provider → resolve via the embeddings task pointer
@@ -600,7 +703,9 @@ impl RedDBRuntime {
             } else {
                 #[cfg(target_os = "wasi")]
                 if std::env::var("REDDB_BROWSER_PROVIDER_REQUESTS").as_deref() != Ok("1") {
-                    return Err(RedDBError::Query("browser provider requests are disabled".into()));
+                    return Err(RedDBError::Query(
+                        "browser provider requests are disabled".into(),
+                    ));
                 }
                 Some(crate::ai::resolve_connection_from_runtime(
                     &provider, None, self,
@@ -624,7 +729,8 @@ impl RedDBRuntime {
                 "ON CONFLICT DO SELECT requires a single table row".into(),
             ));
         }
-        if effective_rows.len() > 1
+        if !batch_upsert
+            && effective_rows.len() > 1
             && matches!(
                 query.on_conflict.as_ref().map(|clause| &clause.action),
                 Some(OnConflictAction::DoUpdate { .. })
@@ -768,6 +874,7 @@ impl RedDBRuntime {
 
             let mut rows = Vec::with_capacity(effective_rows.len());
             let mut accepted_row_fields: Vec<Vec<(String, Value)>> = Vec::new();
+            let mut updated_conflicts = std::collections::HashSet::new();
             for row_values in &effective_rows {
                 if row_values.len() != query.columns.len() {
                     return Err(RedDBError::Query(format!(
@@ -841,7 +948,18 @@ impl RedDBRuntime {
                             OnConflictAction::DoSelect => {
                                 unreachable!("DO SELECT was handled above")
                             }
-                            OnConflictAction::DoUpdate { assignments } => {
+                            OnConflictAction::DoUpdate {
+                                assignments,
+                                predicate,
+                            } => {
+                                let logical_id = store
+                                    .get(&query.table, conflict_id)
+                                    .map_or(conflict_id, |entity| entity.logical_id());
+                                if batch_upsert && updated_conflicts.contains(&logical_id) {
+                                    return Err(RedDBError::Query(
+                                        "ON CONFLICT DO UPDATE cannot affect a row twice".into(),
+                                    ));
+                                }
                                 let assignment_exprs = assignments
                                     .iter()
                                     .map(|(column, expr)| {
@@ -859,6 +977,23 @@ impl RedDBRuntime {
                                             .map(|value| (column.clone(), value))
                                     })
                                     .collect();
+                                // Uniqueness identifies a physical version. The UPDATE
+                                // resolves the logical row and checks the predicate while
+                                // holding its write guard, including after a concurrent UPDATE.
+                                let identity = Filter::Compare {
+                                    field: FieldRef::column("", "rid"),
+                                    op: CompareOp::Eq,
+                                    value: Value::UnsignedInteger(logical_id.raw()),
+                                };
+                                let filter = match predicate {
+                                    Some(predicate) => Filter::And(
+                                        Box::new(identity),
+                                        Box::new(reddb_rql::sql_lowering::expr_to_filter(
+                                            &resolve_excluded_assignment(predicate, &fields)?,
+                                        )),
+                                    ),
+                                    None => identity,
+                                };
                                 let update = UpdateQuery {
                                     table: query.table.clone(),
                                     target: UpdateTarget::Rows,
@@ -866,18 +1001,7 @@ impl RedDBRuntime {
                                     assignment_exprs,
                                     assignments: literal_assignments,
                                     where_expr: None,
-                                    filter: Some(Filter::Compare {
-                                        field: FieldRef::column("", "rid"),
-                                        op: CompareOp::Eq,
-                                        // Uniqueness locates a physical version; RQL rid is
-                                        // the stable logical identity across updates.
-                                        value: Value::UnsignedInteger(
-                                            store
-                                                .get(&query.table, conflict_id)
-                                                .map(|entity| entity.logical_id().raw())
-                                                .unwrap_or(conflict_id.raw()),
-                                        ),
-                                    }),
+                                    filter: Some(filter),
                                     ttl_ms: None,
                                     expires_at_ms: None,
                                     with_metadata: Vec::new(),
@@ -889,13 +1013,16 @@ impl RedDBRuntime {
                                     suppress_events: query.suppress_events,
                                 };
                                 let updated = self.execute_update(raw_query, &update)?;
+                                if batch_upsert && updated.affected_rows != 0 {
+                                    updated_conflicts.insert(logical_id);
+                                }
                                 inserted_count += updated.affected_rows;
                                 conflict_returning_records.extend(updated.result.records);
                                 continue;
                             }
                         }
                     }
-                    if matches!(&clause.action, OnConflictAction::DoNothing)
+                    if (batch_upsert || matches!(&clause.action, OnConflictAction::DoNothing))
                         && crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                             self,
                             &self.db(),
@@ -907,6 +1034,9 @@ impl RedDBRuntime {
                             clause.target.as_deref(),
                         )?
                     {
+                        if batch_upsert {
+                            return Err(RedDBError::Query("ON CONFLICT DO UPDATE cannot affect a row twice".into()));
+                        }
                         continue;
                     }
                 }
@@ -1267,7 +1397,7 @@ impl RedDBRuntime {
                                         OnConflictAction::DoSelect => {
                                             unreachable!("DO SELECT requires a relational table")
                                         }
-                                        OnConflictAction::DoUpdate { assignments } => {
+                                        OnConflictAction::DoUpdate { assignments, .. } => {
                                             let updated = self
                                                 .execute_unique_index_conflict_update(
                                                     raw_query,
@@ -1363,7 +1493,7 @@ impl RedDBRuntime {
                                         OnConflictAction::DoSelect => {
                                             unreachable!("DO SELECT requires a relational table")
                                         }
-                                        OnConflictAction::DoUpdate { assignments } => {
+                                        OnConflictAction::DoUpdate { assignments, .. } => {
                                             let updated = self
                                                 .execute_unique_index_conflict_update(
                                                     raw_query,
@@ -1621,7 +1751,7 @@ impl RedDBRuntime {
                                         OnConflictAction::DoSelect => {
                                             unreachable!("DO SELECT requires a relational table")
                                         }
-                                        OnConflictAction::DoUpdate { assignments } => {
+                                        OnConflictAction::DoUpdate { assignments, .. } => {
                                             let updated = self
                                                 .execute_unique_index_conflict_update(
                                                     raw_query,
@@ -1775,9 +1905,15 @@ impl RedDBRuntime {
                         crate::runtime::ai::batch_client::AiBatchClient::from_runtime(self);
 
                     super::ai::block_on_provider(batch_client.embed_batch_at(
-                        provider, model, api_key, api_base, batch_texts,
+                        provider,
+                        model,
+                        api_key,
+                        api_base,
+                        batch_texts,
                     ))
-                    .ok_or_else(|| RedDBError::Query("AUTO EMBED requires a Tokio runtime context".into()))?
+                    .ok_or_else(|| {
+                        RedDBError::Query("AUTO EMBED requires a Tokio runtime context".into())
+                    })?
                     .map_err(|e| RedDBError::Query(e.to_string()))?
                 };
 

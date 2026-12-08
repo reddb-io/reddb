@@ -1,0 +1,157 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func netbirdPeerDatabase(t *testing.T) (context.Context, *pgx.Conn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	dsn := os.Getenv("REDDB_TEST_DSN")
+	if dsn == "" {
+		dsn = fmt.Sprintf("postgres://reddb@127.0.0.1:%s/reddb?sslmode=disable", os.Getenv("PGPORT"))
+	}
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close(ctx) })
+	for _, query := range []string{
+		"DROP TABLE IF EXISTS nb_peer_connections",
+		"DROP TABLE IF EXISTS nb_peers",
+		"DROP TABLE IF EXISTS nb_management_instances",
+		"CREATE TABLE nb_peer_connections (peer_id TEXT PRIMARY KEY, account_id TEXT, instance_id TEXT, session_started_at BIGINT, last_seen TIMESTAMPTZ)",
+		"CREATE TABLE nb_peers (id TEXT PRIMARY KEY, account_id TEXT)",
+		"CREATE TABLE nb_management_instances (id TEXT PRIMARY KEY, last_seen TIMESTAMPTZ)",
+		"INSERT INTO nb_peers (id,account_id) VALUES ('peer-1','account'),('peer-2','account')",
+	} {
+		if _, err := conn.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ctx, conn
+}
+
+func TestNetBirdPeerSession(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	// NetBird 0.84.1 UpsertPeerConnection, with fixture table names.
+	const upsert = `WITH incoming (peer_id, account_id, instance_id, session_started_at) AS
+		(VALUES (CAST($1 AS TEXT), CAST($2 AS TEXT), CAST($3 AS TEXT), CAST($4 AS BIGINT)))
+		INSERT INTO nb_peer_connections (peer_id, account_id, instance_id, session_started_at, last_seen)
+		SELECT incoming.peer_id, incoming.account_id, incoming.instance_id, incoming.session_started_at, CURRENT_TIMESTAMP
+		FROM incoming JOIN nb_peers ON nb_peers.id = incoming.peer_id AND nb_peers.account_id = incoming.account_id WHERE true
+		ON CONFLICT (peer_id) DO UPDATE SET instance_id = excluded.instance_id,
+			session_started_at = excluded.session_started_at, last_seen = CURRENT_TIMESTAMP
+		WHERE nb_peer_connections.session_started_at < excluded.session_started_at`
+	for _, tc := range []struct {
+		peer, account, instance string
+		session, want           int64
+	}{
+		{"peer-1", "account", "first", 100, 1},
+		{"peer-1", "account", "new", 200, 1},
+		{"peer-1", "account", "stale", 150, 0},
+		{"peer-1", "account", "other", 200, 0},
+		{"peer-1", "wrong", "other", 300, 0},
+		{"missing", "account", "other", 300, 0},
+	} {
+		tag, err := conn.Exec(ctx, upsert, tc.peer, tc.account, tc.instance, tc.session)
+		if err != nil || tag.String() != fmt.Sprintf("INSERT 0 %d", tc.want) {
+			t.Fatalf("upsert %+v: %q, %v", tc, tag, err)
+		}
+	}
+	var instance string
+	var session int64
+	var lastSeen time.Time
+	if err := conn.QueryRow(ctx, "SELECT instance_id, session_started_at, last_seen FROM nb_peer_connections WHERE peer_id = $1", "peer-1").Scan(&instance, &session, &lastSeen); err != nil {
+		t.Fatal(err)
+	}
+	if instance != "new" || session != 200 || time.Since(lastSeen) > time.Minute {
+		t.Fatalf("stored session: %s, %d, %s", instance, session, lastSeen)
+	}
+
+	// NetBird's re-registration permits an equal session and submits a
+	// batch. Exercise one conflict and one new row in the same statement.
+	batch := strings.Replace(upsert, "CAST($4 AS BIGINT)))", "CAST($4 AS BIGINT)), (CAST($5 AS TEXT), CAST($6 AS TEXT), CAST($7 AS TEXT), CAST($8 AS BIGINT)))", 1)
+	batch = strings.Replace(batch, "session_started_at < excluded", "session_started_at <= excluded", 1)
+	tag, err := conn.Exec(ctx, batch, "peer-1", "account", "reconnected", int64(200), "peer-2", "account", "second", int64(100))
+	if err != nil || tag.String() != "INSERT 0 2" {
+		t.Fatalf("batch: %q, %v", tag, err)
+	}
+	_, err = conn.Exec(ctx, batch, "peer-1", "account", "rolled-back", int64(300), "peer-1", "account", "duplicate", int64(400))
+	if err == nil {
+		t.Fatal("duplicate conflict targets must abort the batch")
+	}
+	for _, tc := range []struct {
+		peer, instance string
+		session        int64
+	}{{"peer-1", "reconnected", 200}, {"peer-2", "second", 100}} {
+		err := conn.QueryRow(ctx, "SELECT instance_id, session_started_at FROM nb_peer_connections WHERE peer_id = $1", tc.peer).Scan(&instance, &session)
+		if err != nil || instance != tc.instance || session != tc.session {
+			t.Fatalf("stored session for %s: %q, %d, %v", tc.peer, instance, session, err)
+		}
+	}
+}
+
+func TestNetBirdInstanceHeartbeat(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	if _, err := conn.Exec(ctx, "INSERT INTO nb_management_instances (id,last_seen) VALUES ('live',CURRENT_TIMESTAMP),('expired',$1)", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	const heartbeat = "UPDATE nb_management_instances SET last_seen = CURRENT_TIMESTAMP WHERE id = $1 AND last_seen > (now() - make_interval(secs => $2))"
+	for _, tc := range []struct {
+		id   string
+		want int64
+	}{{"live", 1}, {"expired", 0}, {"absent", 0}} {
+		tag, err := conn.Exec(ctx, heartbeat, tc.id, 30.0)
+		if err != nil || tag.RowsAffected() != tc.want {
+			t.Fatalf("heartbeat %s: %q, %v", tc.id, tag, err)
+		}
+	}
+}
+
+func TestNetBirdOrphanInstances(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	const orphanQuery = `WITH RECURSIVE ids(id) AS (
+		SELECT MIN(instance_id) FROM nb_peer_connections
+		UNION ALL
+		SELECT (SELECT MIN(instance_id) FROM nb_peer_connections WHERE instance_id > ids.id)
+		FROM ids WHERE ids.id IS NOT NULL
+	)
+	SELECT id FROM ids WHERE id IS NOT NULL
+	AND NOT EXISTS (SELECT 1 FROM nb_management_instances mi WHERE mi.id = ids.id)`
+	check := func(want []string) {
+		t.Helper()
+		rows, err := conn.Query(ctx, orphanQuery)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("orphans: %v, %v, want %v", got, err, want)
+		}
+	}
+	check(nil)
+	for _, sql := range []string{
+		"INSERT INTO nb_management_instances (id) VALUES ('live')",
+		"INSERT INTO nb_peer_connections (peer_id,instance_id) VALUES ('a','live'),('b','z'),('c','z'),('d','a'),('e',NULL)",
+	} {
+		if _, err := conn.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check([]string{"a", "z"})
+}

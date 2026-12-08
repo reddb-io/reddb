@@ -1220,7 +1220,13 @@ where
             } else if is_ask_query(&portal.sql) {
                 emit_ask_row_description(stream).await?;
                 portal.row_description_sent = true;
-            } else if is_row_returning_query(&portal.sql) {
+            } else if is_row_returning_query(&portal.sql) && {
+                let mut read = true;
+                prepared_registry.with_shape(prepared_id, |shape| {
+                    read = !matches!(shape, reddb_rql::ast::QueryExpr::Insert(_));
+                });
+                read
+            } {
                 // Describe needs the output schema. Only Execute may take a row lock.
                 let lock = locking_select(&portal.sql);
                 let sql = lock.map_or(portal.sql.as_str(), |(base, _)| base);
@@ -3150,6 +3156,10 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
     if detail.starts_with("foreign key violation:") {
         "23503"
+    } else if detail == "on conflict do update cannot affect a row twice" {
+        "21000"
+    } else if detail.starts_with("serialization conflict:") {
+        "40001"
     } else if detail.starts_with("batch insert violates uniqueness rule '")
         || ((detail.starts_with("primary key '") || detail.starts_with("unique constraint '"))
             && detail.contains("' violated on collection '"))
