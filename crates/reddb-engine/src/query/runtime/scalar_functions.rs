@@ -215,6 +215,13 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
                 .collect::<Option<Vec<_>>>()?;
             function.evaluate(&arguments)
         }
+        func_name if reddb_types::sql_array::is_array_function(func_name) => {
+            let values = args
+                .iter()
+                .map(|argument| host.resolve_argument(argument, source))
+                .collect::<Option<Vec<_>>>()?;
+            reddb_types::sql_array::evaluate_array_function(func_name, &values).ok()
+        }
         "CRON"
         | "CRON_NEXT"
         | "CRON_OVERLAPS"

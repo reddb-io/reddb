@@ -23,6 +23,9 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
     args: &[Value],
 ) -> Option<Value> {
     match name {
+        name if reddb_types::sql_array::is_array_function(name) => {
+            reddb_types::sql_array::evaluate_array_function(name, args).ok()
+        }
         "UPPER" => match args.first()? {
             Value::Text(s) => Some(Value::text(s.to_uppercase())),
             other => Some(other.clone()),

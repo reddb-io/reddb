@@ -230,8 +230,7 @@ impl<'a> Parser<'a> {
                 let start = self.span_start_of(&left);
                 self.advance()?;
                 left = if is_cast {
-                    let target = self.parse_cast_target()?;
-                    self.cast_expr(start, left, target)
+                    self.parse_cast_expression(left, start)?
                 } else if is_collation {
                     let name = self.parse_collation_name()?;
                     if name != "C" {
@@ -438,6 +437,28 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Ok(Expr::Literal {
                 value: Value::text(text),
+                span: Span::new(start, self.position()),
+            });
+        }
+
+        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ARRAY"))
+            && matches!(self.peek_next()?, Token::LBracket)
+        {
+            self.advance()?;
+            self.expect(Token::LBracket)?;
+            let mut arguments = vec![Expr::lit(Value::Null)];
+            if !self.check(&Token::RBracket) {
+                loop {
+                    arguments.push(self.parse_expr_prec(0)?);
+                    if !self.consume(&Token::Comma)? {
+                        break;
+                    }
+                }
+            }
+            self.expect(Token::RBracket)?;
+            return Ok(Expr::FunctionCall {
+                name: reddb_types::sql_array::ARRAY_CONSTRUCTOR.into(),
+                args: arguments,
                 span: Span::new(start, self.position()),
             });
         }
@@ -773,9 +794,12 @@ impl<'a> Parser<'a> {
         if function_name.eq_ignore_ascii_case("CAST") {
             let inner = self.parse_expr_prec(0)?;
             self.expect(Token::As)?;
-            let target = self.parse_cast_target()?;
+            let mut expression = self.parse_cast_expression(inner, start)?;
             self.expect(Token::RParen)?;
-            return Ok(self.cast_expr(start, inner, target));
+            if let Expr::Cast { span, .. } | Expr::FunctionCall { span, .. } = &mut expression {
+                *span = Span::new(start, self.position());
+            }
+            return Ok(expression);
         }
 
         // `GEO_WITHIN(<geo-column>, POLYGON(...))` — the composable form
@@ -946,15 +970,53 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_cast_target(&mut self) -> Result<DataType, ParseError> {
+    fn parse_cast_expression(
+        &mut self,
+        mut inner: Expr,
+        start: crate::lexer::Position,
+    ) -> Result<Expr, ParseError> {
+        use reddb_types::sql_array::{ARRAY_CAST, ARRAY_CONSTRUCTOR};
+
         let type_name = self.expect_ident_or_keyword()?;
-        DataType::from_sql_name(&type_name).ok_or_else(|| {
+        let target = DataType::from_sql_name(&type_name).ok_or_else(|| {
             // Quote caller-controlled type names in wire and log diagnostics.
             ParseError::new(
                 format!("unknown type name {type_name:?} in CAST"),
                 self.position(),
             )
-        })
+        })?;
+        if self.consume(&Token::LBracket)? {
+            self.expect(Token::RBracket)?;
+            let span = Span::new(start, self.position());
+            let element_type = Expr::lit(Value::Integer(i64::from(target.to_byte())));
+            // A target type resolves the otherwise ambiguous empty constructor.
+            if let Expr::FunctionCall {
+                name,
+                args,
+                span: constructor_span,
+            } = &mut inner
+            {
+                if name == ARRAY_CONSTRUCTOR
+                    && matches!(
+                        args.as_slice(),
+                        [Expr::Literal {
+                            value: Value::Null,
+                            ..
+                        }]
+                    )
+                {
+                    args[0] = element_type;
+                    *constructor_span = span;
+                    return Ok(inner);
+                }
+            }
+            return Ok(Expr::FunctionCall {
+                name: ARRAY_CAST.into(),
+                args: vec![element_type, inner],
+                span,
+            });
+        }
+        Ok(self.cast_expr(start, inner, target))
     }
 
     fn parse_collation_name(&mut self) -> Result<String, ParseError> {
