@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.51.0
+
+### Minor Changes
+
+- [#3251](https://github.com/reddb-io/reddb/pull/3251) [`86c2d7b`](https://github.com/reddb-io/reddb/commit/86c2d7b3f3472ae81dcfcf8b7ea3c4bb2a93a3ed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Expose native RedDB dashboard metrics for ingress connections, HTTP responses, and SQL failures. Include an authenticated Prometheus scrape contract and local pilot.
+
 ## 1.50.2
 
 ### Patch Changes
