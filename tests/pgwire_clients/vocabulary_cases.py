@@ -327,5 +327,229 @@ SQL_FORMS += [
     """),
 ]
 
-# Every form in the PostgreSQL 17.12 corpus gates CI.
-KNOWN_GAPS = frozenset()
+# NetBird v0.84.1 management queries and SQL emitted by PostgreSQL drivers.
+SQL_FORMS += [
+    ("netbird", "get_groups_correlated_array_agg", r"""
+        CREATE TABLE vocab_nb_groups (id text PRIMARY KEY, account_id text, name text);
+        CREATE TABLE vocab_nb_group_peers (group_id text, peer_id text, PRIMARY KEY (group_id, peer_id));
+        INSERT INTO vocab_nb_groups VALUES
+            ('g1','a','Developers'), ('g2','a','Empty'), ('g3','b','Other account');
+        INSERT INTO vocab_nb_group_peers VALUES ('g1','peer,one'), ('g3','other');
+        BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+        SELECT g.id, g.account_id, g.name, (
+            SELECT array_agg(gp.peer_id) FROM vocab_nb_group_peers gp WHERE gp.group_id = g.id
+        ) AS peer_ids
+        FROM vocab_nb_groups g WHERE g.account_id = $1 ORDER BY g.id \bind a \g
+        COMMIT;
+    """),
+    ("netbird", "group_peers_array_parameter", r"""
+        CREATE TABLE vocab_nb_members (
+            account_id text, group_id text, peer_id text, PRIMARY KEY (group_id, peer_id)
+        );
+        INSERT INTO vocab_nb_members VALUES ('a','dev,ops','p2'), ('a','dev','p1'), ('b','staff','p3');
+        SELECT account_id, group_id, peer_id FROM vocab_nb_members
+        WHERE group_id = ANY($1) ORDER BY group_id \bind '{"dev,ops","staff"}' \g
+        SELECT count(*) FROM vocab_nb_members WHERE group_id = ANY($1) \bind '{}' \g
+        SELECT count(*) FROM vocab_nb_members WHERE group_id = ANY($1) \bind '{missing,NULL}' \g
+    """),
+    ("netbird", "session_registration_cte_upsert", r"""
+        CREATE TABLE vocab_nb_sessions (peer_id text PRIMARY KEY, session_id bigint, instance_id text);
+        INSERT INTO vocab_nb_sessions VALUES ('p1', 100, 'old');
+        WITH incoming (peer_id, session_id, instance_id) AS (VALUES ($1::text, $2::bigint, $3::text))
+        INSERT INTO vocab_nb_sessions (peer_id, session_id, instance_id)
+        SELECT peer_id, session_id, instance_id FROM incoming
+        ON CONFLICT (peer_id) DO UPDATE SET session_id = excluded.session_id,
+            instance_id = excluded.instance_id
+        WHERE vocab_nb_sessions.session_id < excluded.session_id \bind p1 99 stale \g
+        SELECT peer_id, session_id, instance_id FROM vocab_nb_sessions ORDER BY peer_id;
+        WITH incoming (peer_id, session_id, instance_id) AS (VALUES ($1::text, $2::bigint, $3::text))
+        INSERT INTO vocab_nb_sessions (peer_id, session_id, instance_id)
+        SELECT peer_id, session_id, instance_id FROM incoming
+        ON CONFLICT (peer_id) DO UPDATE SET session_id = excluded.session_id,
+            instance_id = excluded.instance_id
+        WHERE vocab_nb_sessions.session_id < excluded.session_id \bind p1 101 current \g
+        SELECT peer_id, session_id, instance_id FROM vocab_nb_sessions ORDER BY peer_id;
+    """),
+    ("netbird", "peer_read_qualified_wildcard_lock", r"""
+        CREATE TABLE vocab_nb_peers (id text PRIMARY KEY, account_id text);
+        CREATE TABLE vocab_nb_conn (peer_id text PRIMARY KEY, session_id bigint);
+        INSERT INTO vocab_nb_peers VALUES ('p1','a'), ('p2','a'), ('p3','b');
+        INSERT INTO vocab_nb_conn VALUES ('p1',42), ('p3',43);
+        BEGIN;
+        SELECT p.*, pc.session_id FROM vocab_nb_peers AS p
+        LEFT JOIN vocab_nb_conn AS pc ON pc.peer_id = p.id
+        WHERE p.account_id = $1 ORDER BY p.id FOR UPDATE OF p \bind a \g
+        COMMIT;
+    """),
+    ("netbird", "orphan_instance_recursive_min", """
+        CREATE TABLE vocab_nb_orphan_conn (peer_id text PRIMARY KEY, instance_id text);
+        CREATE TABLE vocab_nb_instances (id text PRIMARY KEY);
+        INSERT INTO vocab_nb_orphan_conn VALUES ('p1','dead'), ('p2','live'), ('p3','dead'),
+            ('p4',NULL), ('p5','live');
+        INSERT INTO vocab_nb_instances VALUES ('live'), ('idle');
+        WITH RECURSIVE ids(id) AS (
+            SELECT MIN(instance_id) FROM vocab_nb_orphan_conn
+            UNION ALL
+            SELECT (SELECT MIN(instance_id) FROM vocab_nb_orphan_conn WHERE instance_id > ids.id)
+            FROM ids WHERE ids.id IS NOT NULL
+        )
+        SELECT id FROM ids WHERE id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM vocab_nb_instances mi WHERE mi.id = ids.id);
+    """),
+    ("netbird", "heartbeat_named_interval_parameter", r"""
+        CREATE TABLE vocab_nb_heartbeat (id text PRIMARY KEY, last_seen timestamptz);
+        INSERT INTO vocab_nb_heartbeat VALUES ('early','2000-01-01T00:00:00Z'),
+            ('recent','2099-01-01T00:00:00Z'), ('missing',NULL);
+        SELECT * FROM vocab_nb_heartbeat WHERE last_seen < (now() - make_interval(secs => $1))
+        \bind 30 \g
+    """),
+    ("netbird", "policy_resource_like_scoped", r"""
+        CREATE TABLE vocab_nb_policies (id text PRIMARY KEY, account_id text);
+        CREATE TABLE vocab_nb_rules (
+            id text PRIMARY KEY, policy_id text, source_resource text, destination_resource text
+        );
+        INSERT INTO vocab_nb_policies VALUES ('policy-a','a'), ('policy-b','b');
+        INSERT INTO vocab_nb_rules VALUES ('source','policy-a','{"id":"peer"}',NULL),
+            ('destination','policy-a',NULL,'{"id":"peer"}'),
+            ('other-account','policy-b','{"id":"peer"}',NULL),
+            ('unrelated','policy-a','{"id":"peer2"}',NULL);
+        SELECT id FROM vocab_nb_rules
+        WHERE policy_id IN (SELECT id FROM vocab_nb_policies WHERE account_id = $1)
+            AND ((source_resource LIKE $2 OR destination_resource LIKE $3))
+        ORDER BY id \bind a '%"peer"%' '%"peer"%' \g
+    """),
+    ("netbird", "group_resource_like_for_update", r"""
+        CREATE TABLE vocab_nb_resources (id text PRIMARY KEY, account_id text, resources text);
+        INSERT INTO vocab_nb_resources VALUES ('g1','a','[{"id":"net"}]'),
+            ('g2','a','[{"id":"network"}]'), ('g3','b','[{"id":"net"}]');
+        BEGIN;
+        SELECT * FROM vocab_nb_resources
+        WHERE account_id = $1 AND resources LIKE $2 FOR UPDATE \bind a '%"net"%' \g
+        COMMIT;
+    """),
+    ("catalog", "gorm_bound_has_column", r"""
+        CREATE TABLE vocab_client_has_column (id text PRIMARY KEY, label text);
+        SELECT count(*) FROM INFORMATION_SCHEMA.columns WHERE table_schema = CURRENT_SCHEMA()
+            AND table_name = $1 AND column_name = $2 \bind vocab_client_has_column label \g
+        SELECT count(*) FROM INFORMATION_SCHEMA.columns WHERE table_schema = CURRENT_SCHEMA()
+            AND table_name = $1 AND column_name = $2 \bind vocab_client_has_column absent \g
+    """),
+    ("catalog", "schema_columns_bound_metadata", r"""
+        CREATE TABLE vocab_client_columns (
+            id bigint PRIMARY KEY, payload jsonb, label varchar(10) NOT NULL
+        );
+        SELECT column_name, is_nullable, udt_name, character_maximum_length, ordinal_position
+        FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA() AND table_name = $1
+        ORDER BY ordinal_position \bind vocab_client_columns \g
+    """),
+    ("catalog", "primary_key_column_metadata_join", r"""
+        CREATE TABLE vocab_client_key (id text PRIMARY KEY, extra text);
+        SELECT count(*) FROM information_schema.key_column_usage kcu
+        JOIN information_schema.table_constraints tc
+          ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+        WHERE tc.constraint_type = 'PRIMARY KEY' AND kcu.table_name = $1 AND kcu.column_name = $2
+        \bind vocab_client_key id \g
+        SELECT count(*) FROM information_schema.key_column_usage kcu
+        JOIN information_schema.table_constraints tc
+          ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+        WHERE tc.constraint_type = 'PRIMARY KEY' AND kcu.table_name = $1 AND kcu.column_name = $2
+        \bind vocab_client_key extra \g
+    """),
+    ("catalog", "pg_attribute_format_type_join", r"""
+        CREATE TABLE vocab_client_type (id text PRIMARY KEY, label varchar(12), flags boolean);
+        SELECT a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS data_type
+        FROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND b.relnamespace = (
+            SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA()
+        )
+        WHERE a.attnum > 0 AND NOT a.attisdropped AND b.relname = $1 ORDER BY a.attnum
+        \bind vocab_client_type \g
+    """),
+    ("catalog", "qualified_regclass_lookup", r"""
+        CREATE TABLE vocab_client_regclass (id text PRIMARY KEY);
+        SELECT to_regclass($1)::text, to_regclass($2) IS NULL
+        \bind public.vocab_client_regclass public.vocab_missing_regclass \g
+    """),
+    ("arrays", "ordered_array_agg", """
+        CREATE TABLE vocab_client_agg (id integer PRIMARY KEY, bucket integer, entry text);
+        INSERT INTO vocab_client_agg VALUES (1,1,'z'), (2,1,'a'), (3,1,NULL), (4,2,'b');
+        SELECT bucket, array_agg(entry ORDER BY entry DESC NULLS LAST) AS entries
+        FROM vocab_client_agg GROUP BY bucket ORDER BY bucket;
+    """),
+    ("arrays", "distinct_array_agg", """
+        CREATE TABLE vocab_client_distinct_array (id integer PRIMARY KEY, entry integer);
+        INSERT INTO vocab_client_distinct_array VALUES (1,13), (2,13), (3,7), (4,NULL), (5,NULL);
+        SELECT cardinality(array_agg(DISTINCT entry)), 7 = ANY(array_agg(DISTINCT entry))
+        FROM vocab_client_distinct_array;
+    """),
+    ("arrays", "array_containment_parameter", r"""
+        SELECT ARRAY['pgx', 'psycopg'] @> $1::text[], $1::text[] <@ ARRAY['pgx', 'psycopg'],
+            ARRAY['pgx', 'psycopg'] @> ARRAY[]::text[] \bind '{pgx}' \g
+        SELECT ARRAY['pgx', 'psycopg'] @> $1::text[] \bind '{pgx,jdbc}' \g
+    """),
+    ("arrays", "array_overlap_parameter", r"""
+        SELECT ARRAY['pgx', 'jdbc'] && $1::text[], ARRAY['pgx', 'jdbc'] && ARRAY[]::text[]
+        \bind '{jdbc,psycopg}' \g
+        SELECT ARRAY['pgx', 'jdbc'] && $1::text[] \bind '{psycopg}' \g
+    """),
+    ("arrays", "unnest_with_ordinality", r"""
+        SELECT entry, position FROM unnest($1::text[]) WITH ORDINALITY AS items(entry,position)
+        ORDER BY position \bind '{"x,y",NULL,"z"}' \g
+    """),
+    ("json", "jsonb_containment_parameter", r"""
+        CREATE TABLE vocab_client_json (id integer PRIMARY KEY, payload jsonb);
+        INSERT INTO vocab_client_json VALUES (1,'{"name":"ação","tags":["vpn","db"]}'::jsonb),
+            (2,'{"name":"test","tags":["db"]}'::jsonb), (3,NULL);
+        SELECT id, payload ->> 'name' AS name FROM vocab_client_json WHERE payload @> $1::jsonb
+        ORDER BY id \bind '{"tags":["vpn"]}' \g
+    """),
+    ("json", "jsonb_text_path_parameter", r"""
+        SELECT $1::jsonb #>> ARRAY['role','name'], $1::jsonb #>> ARRAY['role','missing'],
+            $1::jsonb #>> ARRAY['role','quota']
+        \bind '{"role":{"name":"dev","quota":null}}' \g
+    """),
+    ("writes", "bound_update_returning_transaction", r"""
+        CREATE TABLE vocab_client_update (id integer PRIMARY KEY, label text);
+        INSERT INTO vocab_client_update VALUES (1,'old'), (2,'untouched');
+        BEGIN;
+        UPDATE vocab_client_update SET label = $2 WHERE id = $1 RETURNING id, label
+        \bind 1 'new label' \g
+        UPDATE vocab_client_update SET label = $2 WHERE id = $1 RETURNING id, label
+        \bind 3 ignored \g
+        SELECT id, label FROM vocab_client_update ORDER BY id;
+        ROLLBACK;
+        SELECT id, label FROM vocab_client_update ORDER BY id;
+    """),
+    ("writes", "bound_delete_returning_commit", r"""
+        CREATE TABLE vocab_client_delete (id integer PRIMARY KEY, label text);
+        INSERT INTO vocab_client_delete VALUES (1,'old'), (2,'keep');
+        BEGIN;
+        DELETE FROM vocab_client_delete WHERE id = $1 RETURNING id, label \bind 1 \g
+        COMMIT;
+        SELECT id, label FROM vocab_client_delete ORDER BY id;
+    """),
+    ("expressions", "bound_ilike_unicode", r"""
+        CREATE TABLE vocab_client_ilike (id integer PRIMARY KEY, label text);
+        INSERT INTO vocab_client_ilike VALUES (1,'ação'), (2,'Ação'), (3,'ação dupla'), (4,NULL);
+        SELECT id, label FROM vocab_client_ilike WHERE label ILIKE $1 ORDER BY id \bind 'Aç__' \g
+        SELECT id, label FROM vocab_client_ilike WHERE label NOT ILIKE $1 ORDER BY id \bind 'Aç__' \g
+    """),
+]
+
+# Reproduced through PGWire against the PostgreSQL 17.12 control.
+KNOWN_GAPS = frozenset({
+    "heartbeat_named_interval_parameter",
+    "group_resource_like_for_update",
+    "schema_columns_bound_metadata",
+    "primary_key_column_metadata_join",
+    "pg_attribute_format_type_join",
+    "qualified_regclass_lookup",
+    "ordered_array_agg",
+    "distinct_array_agg",
+    "array_containment_parameter",
+    "array_overlap_parameter",
+    "unnest_with_ordinality",
+    "jsonb_text_path_parameter",
+    "bound_update_returning_transaction",
+    "bound_delete_returning_commit",
+    "bound_ilike_unicode",
+})
