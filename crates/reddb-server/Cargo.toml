@@ -213,6 +213,10 @@ name = "group_count_sql"
 harness = false
 
 [[bench]]
+name = "hypertable_count_sql"
+harness = false
+
+[[bench]]
 name = "timeseries_ingest_bench"
 harness = false
 
