@@ -37,6 +37,25 @@ python3 tests/pgwire_clients/netbird_management.py --red target/debug/red
 Both runs authenticate with local fixture credentials, list networks, create a
 network, read it back by ID, and check that it appears in the list.
 
+### NetBird workload and SQL inventory
+
+```sh
+python3 tests/pgwire_clients/netbird_parity.py --red target/debug/red --report /tmp/netbird-parity.json
+```
+
+The comparison runs the same authenticated workload on the pinned stock NetBird
+Management image against clean PostgreSQL 17 and RedDB databases. It checks the
+status and selected response values for each operation, including proxy cluster
+listing, and repeats the workload after a Management restart. A stable JSON
+report includes divergence details and the PostgreSQL protocol query templates
+actually observed on both sides, including GORM migrations and background work.
+
+The trace captures simple queries and the SQL submitted during Parse, without
+Bind values. Its SQL inventory measures the exercised workload. Operations
+that require a live device, proxy agent, or another deployment role need
+additional fixtures. In GitHub Actions, use the `compare_netbird` input to run
+the workload and attach its report.
+
 ## Compare the RedDB server against PostgreSQL
 
 Run with Docker and Python 3.9 or later after building a Linux `red` binary.

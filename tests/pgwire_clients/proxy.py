@@ -42,13 +42,16 @@ def parse_cstring(payload, offset=0):
 class Proxy(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
 
-    def __init__(self, listen, target, log_path):
+    def __init__(self, listen, target, log_path, queries_only=False):
         super().__init__(listen, Handler)
         self.target = target
         self.log_path = log_path
+        self.queries_only = queries_only
         self.lock = threading.Lock()
 
     def log(self, event):
+        if self.queries_only and "query" not in event:
+            return
         with self.lock:
             with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(event, sort_keys=True) + "\n")
@@ -57,6 +60,8 @@ class Proxy(socketserver.ThreadingMixIn, socketserver.TCPServer):
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         upstream = socket.create_connection(self.server.target)
+        upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         done = threading.Event()
         downstream = threading.Thread(
             target=self.pipe_server_to_client, args=(upstream, done), daemon=True
@@ -142,8 +147,9 @@ def main():
     parser.add_argument("--listen", required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--log", required=True)
+    parser.add_argument("--queries-only", action="store_true")
     args = parser.parse_args()
-    with Proxy(parse_addr(args.listen), parse_addr(args.target), args.log) as proxy:
+    with Proxy(parse_addr(args.listen), parse_addr(args.target), args.log, args.queries_only) as proxy:
         proxy.serve_forever()
 
 

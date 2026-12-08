@@ -1476,11 +1476,23 @@ fn locking_select(sql: &str) -> Option<(&str, bool)> {
     } else {
         tokens
     };
-    let [.., prefix, strength] = tokens else {
-        return None;
+    let prefix = match tokens {
+        // RedDB's exclusive writer reservation also protects a NO KEY UPDATE
+        // read against updates and deletes until the transaction ends.
+        [.., prefix, no, key, strength]
+            if prefix.token == Token::For
+                && matches!(&no.token, Token::Ident(word) if word.eq_ignore_ascii_case("NO"))
+                && key.token == Token::Key
+                && strength.token == Token::Update =>
+        {
+            prefix
+        }
+        [.., prefix, strength] if prefix.token == Token::For && strength.token == Token::Update => {
+            prefix
+        }
+        _ => return None,
     };
-    (prefix.token == Token::For && strength.token == Token::Update)
-        .then(|| (&sql[..prefix.start.offset as usize], nowait))
+    Some((&sql[..prefix.start.offset as usize], nowait))
 }
 
 fn execute_pg_query_result(
