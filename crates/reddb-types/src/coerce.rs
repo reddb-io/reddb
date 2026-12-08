@@ -454,6 +454,14 @@ fn parse_boolean(input: &str) -> Result<Value, String> {
 /// PostgreSQL-style text for the SQL timestamp types. Native Display keeps
 /// its ISO representation for other transports and stored values.
 pub fn sql_timestamp_text(value: &Value) -> Option<String> {
+    sql_timestamp_text_with_offset(value, true)
+}
+
+pub fn sql_local_timestamp_text(value: &Value) -> Option<String> {
+    sql_timestamp_text_with_offset(value, false)
+}
+
+fn sql_timestamp_text_with_offset(value: &Value, with_offset: bool) -> Option<String> {
     let (seconds, millis) = match value {
         Value::Timestamp(seconds) => (*seconds, 0),
         Value::TimestampMs(ms) => (ms.div_euclid(1000), ms.rem_euclid(1000)),
@@ -472,9 +480,59 @@ pub fn sql_timestamp_text(value: &Value) -> Option<String> {
         let fractional = format!(".{millis:03}");
         text.push_str(fractional.trim_end_matches('0'));
     }
-    text.push_str("+00");
+    if with_offset {
+        text.push_str("+00");
+    }
     text.push_str(era);
     Some(text)
+}
+
+pub fn parse_sql_local_timestamp(input: &str) -> Option<i64> {
+    let pieces = jiff::fmt::temporal::Pieces::parse(input.trim()).ok()?;
+    let datetime = pieces
+        .date()
+        .to_datetime(pieces.time().unwrap_or(jiff::civil::Time::MIN));
+    // SQL TIMESTAMP WITHOUT TIME ZONE deliberately discards an offset.
+    jiff::tz::Offset::UTC
+        .to_timestamp(datetime)
+        .ok()
+        .map(|timestamp| timestamp.as_millisecond())
+}
+
+pub fn truncate_sql_timestamp(field: &str, millis: i64) -> Option<i64> {
+    let interval = match field.to_ascii_lowercase().as_str() {
+        "microseconds" | "milliseconds" => return Some(millis),
+        "second" => 1_000,
+        "minute" => 60_000,
+        "hour" => 3_600_000,
+        "day" => 86_400_000,
+        // ISO weeks start on Monday. The Unix epoch was a Thursday.
+        "week" => {
+            let days = millis.div_euclid(86_400_000);
+            return (days - (days + 3).rem_euclid(7)).checked_mul(86_400_000);
+        }
+        field => {
+            let (year, month, _) =
+                crate::types::unix_seconds_to_civil_date(millis.div_euclid(1000));
+            let (year, month) = match field {
+                "month" => (year, month),
+                "quarter" => (year, (month - 1) / 3 * 3 + 1),
+                "year" => (year, 1),
+                "decade" => (year.div_euclid(10) * 10, 1),
+                "century" => ((year - 1).div_euclid(100) * 100 + 1, 1),
+                "millennium" => ((year - 1).div_euclid(1000) * 1000 + 1, 1),
+                _ => return None,
+            };
+            let day =
+                jiff::civil::Date::new(i16::try_from(year).ok()?, i8::try_from(month).ok()?, 1)
+                    .ok()?;
+            return jiff::tz::Offset::UTC
+                .to_timestamp(day.to_datetime(jiff::civil::Time::MIN))
+                .ok()
+                .map(|timestamp| timestamp.as_millisecond());
+        }
+    };
+    millis.div_euclid(interval).checked_mul(interval)
 }
 
 fn parse_timestamp_ms(input: &str) -> Result<Value, String> {

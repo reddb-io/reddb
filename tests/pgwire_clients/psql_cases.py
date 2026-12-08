@@ -287,6 +287,25 @@ CASES.append(("some_array_parameter", r"""
     SELECT id, label = SOME($1::text[]) FROM matrix_some ORDER BY id \bind '{}' \g
 """))
 
+CASES.extend([
+    ("c_text_collation", """
+        SELECT 'a' COLLATE "C" < 'B' COLLATE "C",
+               'á' COLLATE pg_catalog."C" > 'z',
+               NULL::text COLLATE "C" < 'z';
+    """),
+    ("extract_fixed_interval_epoch", """
+        SELECT extract(epoch FROM make_interval(secs => 2.5))::text,
+               extract(epoch FROM make_interval(secs => -2.5))::text,
+               extract(epoch FROM make_interval(secs => NULL))::text;
+    """),
+    ("date_trunc_local_timestamps", """
+        SELECT date_trunc('day', TIMESTAMP '2025-02-10 12:30:22')::text,
+               CAST(date_trunc('week', TIMESTAMP '1969-12-31 12:30:22') AS text),
+               date_trunc('quarter', TIMESTAMP '2025-05-01')::text,
+               date_trunc('second', TIMESTAMP '1969-12-31 23:59:59.500')::text;
+    """),
+])
+
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
 CASES.extend([
     ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),

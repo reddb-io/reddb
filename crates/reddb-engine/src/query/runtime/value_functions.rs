@@ -213,7 +213,15 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         "NULLIF" | "GREATEST" | "LEAST" => {
             reddb_types::conditional::ConditionalFunction::from_name(name)?.evaluate(args)
         }
-        "MAKE_INTERVAL_SECS" if args.len() == 1 => super::temporal::interval_seconds(&args[0]),
+        "__COLLATE_C" => match args {
+            [value @ (Value::Text(_) | Value::Null)] => Some(value.clone()),
+            _ => None,
+        },
+        "__SQL_LOCAL_TIMESTAMP"
+        | "__SQL_LOCAL_TIMESTAMP_TEXT"
+        | "DATE_TRUNC"
+        | "EXTRACT"
+        | "MAKE_INTERVAL_SECS" => super::temporal::sql_temporal_function(name, args),
         "NOW" | "CURRENT_TIMESTAMP" => Some(Value::TimestampMs(host.current_unix_ms())),
         "CURRENT_DATE" => Some(Value::Date((host.current_unix_ms() / 86_400_000) as i32)),
         "CURRENT_TIME" => Some(Value::Time(time_ms_since_midnight(host.current_unix_ms()))),
