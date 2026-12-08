@@ -525,6 +525,7 @@ impl RedDBRuntime {
         };
         self.check_query_privilege(&QueryExpr::Insert(insert.clone()))
             .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+        self.check_insert_column_policy(&insert)?;
         self.joined_mutation_transaction(|| {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
             let targets =

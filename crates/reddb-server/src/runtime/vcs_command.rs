@@ -216,7 +216,10 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
         })());
     }
     if let Some(rest) = strip_keyword_ci(trimmed, "MERGE") {
-        if strip_keyword_ci(rest, "INTO").is_some() {
+        if matches!(
+            reddb_rql::Lexer::new(rest).next_token(),
+            Ok(token) if token.token == reddb_rql::Token::Into
+        ) {
             return None;
         }
         return Some((|| {

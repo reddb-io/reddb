@@ -40,13 +40,30 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
             }
         }
     });
-    let (table, alias, predicate) = match shape {
-        QueryExpr::Insert(q) => (q.table.as_str(), None, None),
-        QueryExpr::Update(q) => (q.table.as_str(), None, q.where_expr.as_ref()),
-        QueryExpr::Delete(q) => (q.table.as_str(), None, q.where_expr.as_ref()),
-        QueryExpr::Table(q) if matches!(q.source, None | Some(TableSource::Name(_))) => {
-            (q.table.as_str(), q.alias.as_deref(), q.where_expr.as_ref())
-        }
+    let (table, alias, predicate, source) = match shape {
+        QueryExpr::Insert(q) => (q.table.as_str(), None, None, None),
+        QueryExpr::Update(q) => (
+            q.table.as_str(),
+            q.source
+                .as_ref()
+                .and_then(|source| source.target_alias.as_deref()),
+            q.where_expr.as_ref(),
+            q.source.as_ref(),
+        ),
+        QueryExpr::Delete(q) => (
+            q.table.as_str(),
+            q.source
+                .as_ref()
+                .and_then(|source| source.target_alias.as_deref()),
+            q.where_expr.as_ref(),
+            q.source.as_ref(),
+        ),
+        QueryExpr::Table(q) if matches!(q.source, None | Some(TableSource::Name(_))) => (
+            q.table.as_str(),
+            q.alias.as_deref(),
+            q.where_expr.as_ref(),
+            None,
+        ),
         _ => return,
     };
     // Metadata is obtained under the same identity as statement execution.
@@ -101,12 +118,7 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
                 };
                 oid = array_oid;
             }
-            let hint = &mut hints[*index];
-            if *hint == 0 {
-                *hint = oid;
-            } else if *hint != oid {
-                *hint = PgOid::Unknown.as_u32();
-            }
+            set_hint(&mut hints[*index], oid);
         };
         match shape {
             QueryExpr::Table(q) => {
@@ -139,6 +151,11 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
             QueryExpr::Update(q) => {
                 for (name, value) in &q.assignment_exprs {
                     infer(value, name, false);
+                }
+                if let Some(insert) = source.and_then(|source| source.merge_insert.as_ref()) {
+                    for (name, value) in insert.columns.iter().zip(&insert.values) {
+                        infer(value, name, false);
+                    }
                 }
             }
             _ => {}
@@ -199,10 +216,40 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
             }
         });
     }
+    if let (Some(predicate), Some(source)) = (predicate, source) {
+        if let Some(contract) = runtime.db().collection_contract_arc(&source.table) {
+            infer_comparisons(
+                predicate,
+                &source.table,
+                source.alias.as_deref(),
+                &mut |expr, name| {
+                    let Expr::Parameter { index, .. } = expr else {
+                        return;
+                    };
+                    if let Some(oid) = contract
+                        .declared_columns
+                        .iter()
+                        .find(|column| column.name == name)
+                        .and_then(|column| declared_type_oid(&column.data_type))
+                    {
+                        set_hint(&mut hints[*index], oid);
+                    }
+                },
+            );
+        }
+    }
     for (slot, hint) in oids.iter_mut().zip(hints) {
         if (*slot == 0 || *slot == PgOid::Unknown.as_u32()) && hint != 0 {
             *slot = hint;
         }
+    }
+}
+
+fn set_hint(hint: &mut u32, oid: u32) {
+    if *hint == 0 {
+        *hint = oid;
+    } else if *hint != oid {
+        *hint = PgOid::Unknown.as_u32();
     }
 }
 
