@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.50.2
+
+### Patch Changes
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support one-dimensional SQL array construction and casts, CARDINALITY, and standalone UNNEST sources over PGWire.
+
+- [#3246](https://github.com/reddb-io/reddb/pull/3246) [`805d037`](https://github.com/reddb-io/reddb/commit/805d037d60cd708cb341a8fd62c412fc359aadf0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept PostgreSQL boolean columns as WHERE predicates, including qualified columns in NetBird's DNS joins.
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL bytewise C collation comparisons, timestamp literal truncation and epoch extraction from fixed intervals.
+
+- [#3240](https://github.com/reddb-io/reddb/pull/3240) [`d96193e`](https://github.com/reddb-io/reddb/commit/d96193ee8b2d1dddb655e2811387ddb7260b3d02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL `NULLIF`, `GREATEST`, and `LEAST` expressions in projections and filters.
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support ordered DISTINCT ON and explicit GROUPING SETS on SQL table queries.
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support correlated subqueries in PostgreSQL-style `CROSS JOIN LATERAL`.
+
+- [#3246](https://github.com/reddb-io/reddb/pull/3246) [`805d037`](https://github.com/reddb-io/reddb/commit/805d037d60cd708cb341a8fd62c412fc359aadf0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept SELECT projection aliases without `AS` and return aliased constants from JOIN projections for NetBird DNS zone reads.
+
+- [#3244](https://github.com/reddb-io/reddb/pull/3244) [`5db8447`](https://github.com/reddb-io/reddb/commit/5db844782836bf09faeee1efd7725644e14296ed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support parenthesized `LIKE` predicates with bound PostgreSQL parameters in the policy lookup used when NetBird removes a peer.
+
+- [#3240](https://github.com/reddb-io/reddb/pull/3240) [`d96193e`](https://github.com/reddb-io/reddb/commit/d96193ee8b2d1dddb655e2811387ddb7260b3d02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept PostgreSQL `SELECT ALL`, `LIMIT ALL`, and null pagination counts. `LIMIT` and `FETCH ... ONLY` treat null as unbounded, while `OFFSET` treats null as zero, including when supplied as a bound parameter.
+
+- [#3244](https://github.com/reddb-io/reddb/pull/3244) [`5db8447`](https://github.com/reddb-io/reddb/commit/5db844782836bf09faeee1efd7725644e14296ed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL read-only transactions, including NetBird's repeatable-read network-map snapshots.
+
+- [#3240](https://github.com/reddb-io/reddb/pull/3240) [`d96193e`](https://github.com/reddb-io/reddb/commit/d96193ee8b2d1dddb655e2811387ddb7260b3d02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL `= SOME($1)` for bound arrays with the same semantics as `= ANY($1)`.
+
+- [#3247](https://github.com/reddb-io/reddb/pull/3247) [`2032561`](https://github.com/reddb-io/reddb/commit/20325619800be4a31eb0b7a7579bbc23a7e0f125) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support SQL UNION, INTERSECT, and EXCEPT over SELECT results, including ALL, compound ordering, and pagination.
+
+- [#3240](https://github.com/reddb-io/reddb/pull/3240) [`d96193e`](https://github.com/reddb-io/reddb/commit/d96193ee8b2d1dddb655e2811387ddb7260b3d02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL `translate`, `split_part`, `ascii`, and `chr` through PGWire, including Unicode code points and negative field positions.
+
 ## 1.50.1
 
 ### Patch Changes
