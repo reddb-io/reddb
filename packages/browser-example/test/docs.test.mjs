@@ -316,7 +316,7 @@ test('Lisbon examples read the local table row, editable JSON guide and graph ed
   const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
   const drawer = page.getByRole('dialog', { name: 'Data explorer' })
   try {
-    await page.goto(url + 'types/#airport-tables')
+    await page.goto(url + 'types/#airport-tables', { waitUntil: 'commit' })
     await page.waitForURL(url + 'getting-started/collection-models/#airport-tables')
     await run('airport')
     await finished(page)

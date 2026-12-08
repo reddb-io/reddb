@@ -1,8 +1,12 @@
 const mobile = matchMedia('(max-width: 48rem)')
 // Preserve section bookmarks when an example moves to a different guide.
 function followMovedSection() {
-  const link = document.querySelector('a.moved-section:target')
-  if (link) location.replace(link.href)
+  const link = document.getElementById(location.hash.slice(1))
+  if (link?.matches('a.moved-section')) {
+    const destination = new URL(link.href)
+    destination.search = location.search
+    location.replace(destination.href)
+  }
 }
 followMovedSection()
 window.addEventListener('hashchange', followMovedSection)
