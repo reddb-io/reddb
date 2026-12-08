@@ -569,6 +569,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         })
     }
 
@@ -607,6 +609,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         });
 
         let large = QueryExpr::Table(TableQuery {
@@ -630,6 +634,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         });
 
         let join = QueryExpr::Join(JoinQuery {

@@ -334,6 +334,133 @@ pub(super) fn execute_aggregate_query(
     })
 }
 
+pub(super) fn aggregate_materialized_records(
+    db: &RedDB,
+    query: &TableQuery,
+    records: &[UnifiedRecord],
+    exists: Option<&ExistsEvaluator<'_>>,
+) -> RedDBResult<UnifiedResult> {
+    use reddb_engine::query::runtime::aggregate_results::{
+        finish_aggregate_results_with_host, AggregateGroupRef, AggregateResultContext,
+    };
+
+    validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
+    let runtime_plan = prepare_aggregate_runtime_plan(query)
+        .map_err(|message| RedDBError::Query(message.into()))?;
+    let projections = effective_table_projections(query);
+    let slots = CompiledAggPlan::compile(&runtime_plan.aggregate_projections)
+        .ok_or_else(|| RedDBError::Query("aggregate projection exceeds nesting limit".into()))?;
+    let mut groups = std::collections::HashMap::new();
+    let table = Some(query.table.as_str());
+    let alias = query.alias.as_deref().or(table);
+    let group_limit = crate::runtime::materialization_limit::max_materialized_rows(db)?;
+    let mut sensitivity_source = UnifiedRecord::new();
+    let regex_cache = RegexCache::default();
+    for record in records {
+        for (name, value) in record.iter_fields() {
+            if matches!(value, Value::Secret(_)) && sensitivity_source.get(name).is_none() {
+                sensitivity_source.set(name, Value::Secret(Vec::new()));
+            }
+        }
+        let mut values = Vec::with_capacity(runtime_plan.group_bindings.len());
+        for binding in &runtime_plan.group_bindings {
+            let value = match &binding.expression {
+                Expr::Column { field, .. } => resolve_runtime_field(record, field, table, alias)
+                    .map(try_secret_runtime_input)
+                    .transpose()?
+                    .flatten(),
+                _ => resolve_group_by_value(db, binding, record)?,
+            };
+            values.push(value.unwrap_or(Value::Null));
+        }
+        let key = build_aggregate_group_key(&values);
+        let limit_reached = groups.len() >= group_limit;
+        let group = match groups.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if limit_reached {
+                    crate::runtime::materialization_limit::guard(
+                        db,
+                        "GROUPING SETS aggregation",
+                        group_limit.saturating_add(1),
+                    )?;
+                }
+                entry.insert(AggregateGroup {
+                    group_values: values,
+                    state: SlottedAggState::new(&slots),
+                })
+            }
+        };
+        group.state.count += 1;
+        for (projection, slot) in runtime_plan
+            .aggregate_projections
+            .iter()
+            .zip(&slots.proj_slots)
+        {
+            let Projection::Function(_, arguments) = projection else {
+                continue;
+            };
+            if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
+                continue;
+            }
+            let (arguments, predicate) = aggregate_filter_projection(arguments)
+                .map_or((arguments.as_slice(), None), |(args, filter)| {
+                    (args, Some(filter))
+                });
+            if let Some(predicate) = predicate {
+                if !evaluate_aggregate_filter_with_db(
+                    db,
+                    record,
+                    predicate,
+                    table.unwrap_or_default(),
+                    alias.unwrap_or_default(),
+                    &regex_cache,
+                )? {
+                    continue;
+                }
+                if matches!(arguments.first(), Some(Projection::All)) {
+                    group
+                        .state
+                        .accumulate(&NativeAggregateHost, slot, Value::Boolean(true));
+                    continue;
+                }
+            }
+            let value = match arguments
+                .first()
+                .and_then(reddb_rql::sql_lowering::projection_to_expr)
+            {
+                Some((expression, _)) => {
+                    crate::runtime::expr_eval::try_evaluate_runtime_expr_with_db(
+                        Some(db),
+                        &expression,
+                        record,
+                        table,
+                        alias,
+                    )?
+                }
+                None => resolve_aggregate_argument_value(db, arguments.first(), record)?,
+            };
+            if let Some(value) = value.map(try_secret_runtime_input).transpose()?.flatten() {
+                group.state.accumulate(&NativeAggregateHost, slot, value);
+            }
+        }
+    }
+    finish_aggregate_results_with_host(
+        &NativeAggregateResultHost { db, exists },
+        AggregateResultContext {
+            query,
+            visible_projections: &projections,
+            runtime_plan: &runtime_plan,
+            slots: &slots,
+            sensitivity_source: Some(&sensitivity_source),
+        },
+        groups.values().map(|group| AggregateGroupRef {
+            group_values: &group.group_values,
+            state: &group.state,
+        }),
+    )
+}
+
 /// `None` only for `indexed` rows that a change of the table raced.
 fn aggregate_rows(
     db: &RedDB,

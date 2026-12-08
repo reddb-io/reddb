@@ -1111,8 +1111,9 @@ fn execute_runtime_canonical_table_query_inner(
     if let Some(reddb_rql::ast::TableSource::Subquery(inner)) = &query.source {
         match inner.as_ref() {
             reddb_rql::ast::QueryExpr::Table(inner_table) => {
-                let mut records = if super::cron_occurrences::projection_index(inner_table)
-                    .is_some()
+                let mut records = if !inner_table.distinct_on.is_empty()
+                    || !inner_table.grouping_sets.is_empty()
+                    || super::cron_occurrences::projection_index(inner_table).is_some()
                 {
                     super::execute_runtime_table_query_materialized(db, inner_table, index_store)?
                         .records
@@ -3057,7 +3058,10 @@ fn collect_expr_document_path_roots(
     }
 }
 
-fn runtime_projections_use_document_path(projections: &[Projection], query: &TableQuery) -> bool {
+pub(super) fn runtime_projections_use_document_path(
+    projections: &[Projection],
+    query: &TableQuery,
+) -> bool {
     projections
         .iter()
         .any(|projection| runtime_projection_uses_document_path(projection, query))

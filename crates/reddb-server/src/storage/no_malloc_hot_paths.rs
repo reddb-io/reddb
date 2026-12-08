@@ -715,6 +715,8 @@ fn tiny_query_plan() -> QueryPlan {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         })
     }
     QueryPlan::new(table(), table(), PlanCost::default())

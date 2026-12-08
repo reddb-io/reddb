@@ -186,6 +186,20 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         as_of: query.as_of.clone(),
         sessionize: query.sessionize.clone(),
         distinct: query.distinct,
+        distinct_on: query
+            .distinct_on
+            .iter()
+            .map(|expr| parameterize_expr(expr, next_index))
+            .collect(),
+        grouping_sets: query
+            .grouping_sets
+            .iter()
+            .map(|set| {
+                set.iter()
+                    .map(|expr| parameterize_expr(expr, next_index))
+                    .collect()
+            })
+            .collect(),
     })
 }
 
@@ -1350,6 +1364,20 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         as_of: query.as_of.clone(),
         sessionize: query.sessionize.clone(),
         distinct: query.distinct,
+        distinct_on: query
+            .distinct_on
+            .iter()
+            .map(|expr| bind_expr(expr, binds))
+            .collect::<Option<Vec<_>>>()?,
+        grouping_sets: query
+            .grouping_sets
+            .iter()
+            .map(|set| {
+                set.iter()
+                    .map(|expr| bind_expr(expr, binds))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()?,
     })
 }
 
@@ -1536,6 +1564,8 @@ mod tests {
             as_of: None,
             sessionize: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            grouping_sets: Vec::new(),
         });
 
         let prepared = parameterize_query_expr(&query).unwrap();

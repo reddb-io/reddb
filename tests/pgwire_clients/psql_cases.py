@@ -5,6 +5,16 @@ from vocabulary_cases import CONDITIONAL_FORMS, FETCH_FIRST_FORM, STRING_SEARCH_
 # Each case has its own table names and runs in its own psql session.
 # The optional third tuple field is the expected SQLSTATE for an error case.
 CASES = [
+    ("select_distinct_on_rows_and_pagination", """
+        WITH items (account, score) AS (VALUES (1,10),(1,11),(2,7),(2,8),(NULL,4),(NULL,3))
+        SELECT DISTINCT ON (account) score AS chosen FROM items
+        ORDER BY account NULLS LAST, score DESC OFFSET 1 LIMIT 2;
+    """),
+    ("select_grouping_sets_totals", """
+        WITH items (account, score) AS (VALUES (1,10),(1,11),(2,7))
+        SELECT account, count(*) AS n, sum(score) AS total FROM items
+        GROUP BY GROUPING SETS ((account),()) ORDER BY account NULLS LAST;
+    """),
     ("connect", "SELECT 42 AS answer;"),
     ("pagination_unbounded", """
         CREATE TABLE matrix_page (id INTEGER PRIMARY KEY, bucket INTEGER);

@@ -142,7 +142,11 @@ impl<'a> Parser<'a> {
     fn bind_select_order(&self, mut query: QueryExpr) -> Result<QueryExpr, ParseError> {
         match &mut query {
             QueryExpr::Table(table) => {
-                self.bind_select_order_by(&mut table.order_by, &table.select_items, false)?;
+                self.bind_select_order_by(
+                    &mut table.order_by,
+                    &table.select_items,
+                    !table.distinct_on.is_empty(),
+                )?;
             }
             QueryExpr::Join(join) if join.group_by.is_empty() => {
                 self.bind_select_order_by(&mut join.order_by, &join.return_items, true)?;
@@ -497,6 +501,17 @@ impl<'a> Parser<'a> {
         // projection list, so it never collides with the aggregate-argument
         // form `COUNT(DISTINCT x)`, which is parsed inside the call args.
         let distinct = self.consume(&Token::Distinct)?;
+        let mut distinct_on = Vec::new();
+        if distinct && self.consume(&Token::On)? {
+            self.expect(Token::LParen)?;
+            loop {
+                distinct_on.push(self.parse_expr()?);
+                if !self.consume(&Token::Comma)? {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+        }
         if !distinct {
             self.consume(&Token::All)?;
         }
@@ -514,6 +529,12 @@ impl<'a> Parser<'a> {
         let mut from_subquery: Option<QueryExpr> = None;
         let table = if has_from {
             if self.consume(&Token::Queue)? {
+                if !distinct_on.is_empty() {
+                    return Err(ParseError::new(
+                        "DISTINCT ON is unsupported for queue reads",
+                        self.position(),
+                    ));
+                }
                 let queue = self.expect_ident()?;
                 let filter = if self.consume(&Token::Where)? {
                     Some(self.parse_filter()?)
@@ -650,6 +671,7 @@ impl<'a> Parser<'a> {
             query.select_items = select_items;
             query.columns = columns;
             query.distinct = distinct;
+            query.distinct_on = distinct_on;
             query
         } else {
             TableQuery {
@@ -673,10 +695,18 @@ impl<'a> Parser<'a> {
                 as_of: None,
                 sessionize: None,
                 distinct,
+                distinct_on,
+                grouping_sets: Vec::new(),
             }
         };
 
         if self.is_join_keyword() {
+            if !query.distinct_on.is_empty() {
+                return Err(ParseError::new(
+                    "DISTINCT ON across JOIN inputs is not supported",
+                    self.position(),
+                ));
+            }
             let return_items = std::mem::take(&mut query.select_items);
             let return_ = std::mem::take(&mut query.columns);
             let mut expr = self.parse_join_query(QueryExpr::Table(query))?;
@@ -1118,9 +1148,38 @@ impl<'a> Parser<'a> {
         // GROUP BY clause
         if self.consume(&Token::Group)? {
             self.expect(Token::By)?;
-            let (group_by_exprs, group_by) = self.parse_group_by_items()?;
-            query.group_by_exprs = group_by_exprs;
-            query.group_by = group_by;
+            if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("GROUPING"))
+                && matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("SETS"))
+            {
+                self.advance()?;
+                self.advance()?;
+                self.expect(Token::LParen)?;
+                loop {
+                    let mut expressions = Vec::new();
+                    if self.consume(&Token::LParen)? {
+                        if !self.consume(&Token::RParen)? {
+                            loop {
+                                expressions.push(self.parse_expr()?);
+                                if !self.consume(&Token::Comma)? {
+                                    break;
+                                }
+                            }
+                            self.expect(Token::RParen)?;
+                        }
+                    } else {
+                        expressions.push(self.parse_expr()?);
+                    }
+                    query.grouping_sets.push(expressions);
+                    if !self.consume(&Token::Comma)? {
+                        break;
+                    }
+                }
+                self.expect(Token::RParen)?;
+            } else {
+                let (group_by_exprs, group_by) = self.parse_group_by_items()?;
+                query.group_by_exprs = group_by_exprs;
+                query.group_by = group_by;
+            }
         }
 
         // Without GROUP BY, HAVING filters the single implicit group.

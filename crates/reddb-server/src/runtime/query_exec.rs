@@ -11,6 +11,7 @@ pub(super) use aggregate::is_scalar_count_query;
 mod aggregate_planner;
 mod aggregate_pushdown_dispatch;
 mod cron_occurrences;
+mod enhanced_select;
 mod expression_residual;
 mod filter_compiled;
 mod helpers;
@@ -133,6 +134,13 @@ fn execute_runtime_table_query_materialized_with_exists(
     let effective_filter = effective_table_filter(query);
     let effective_group_by = effective_table_group_by_exprs(query);
     let effective_having = effective_table_having_filter(query);
+
+    if !query.grouping_sets.is_empty() {
+        return enhanced_select::execute_grouping_sets(db, query, index_store, exists);
+    }
+    if !query.distinct_on.is_empty() && !table_query_is_implicit_scalar_select(query) {
+        return enhanced_select::execute_distinct_on(db, query, index_store);
+    }
 
     // Scalar SELECT without FROM: evaluate once against an empty row
     // instead of scanning implicit universal records.
