@@ -512,6 +512,27 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
         FunctionKind::Scalar,
         true,
     ),
+    entry(
+        "NULLIF",
+        &[DataType::Unknown, DataType::Unknown],
+        DataType::Unknown,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "GREATEST",
+        &[DataType::Unknown],
+        DataType::Unknown,
+        FunctionKind::Scalar,
+        true,
+    ),
+    entry(
+        "LEAST",
+        &[DataType::Unknown],
+        DataType::Unknown,
+        FunctionKind::Scalar,
+        true,
+    ),
     // ─────────────────────────────────────────────────────────────
     // Scalar — math
     // ─────────────────────────────────────────────────────────────

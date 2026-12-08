@@ -1,6 +1,6 @@
 """Portable SQL and psql actions shared by RedDB and PostgreSQL controls."""
 
-from vocabulary_cases import FETCH_FIRST_FORM, STRING_SEARCH_FORMS
+from vocabulary_cases import CONDITIONAL_FORMS, FETCH_FIRST_FORM, STRING_SEARCH_FORMS
 
 # Each case has its own table names and runs in its own psql session.
 # The optional third tuple field is the expected SQLSTATE for an error case.
@@ -121,3 +121,9 @@ CASES.append(("fetch_variants", r"""
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 0 \g
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 2 \g
 """))
+
+CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
+CASES.extend([
+    ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
+    ("greatest_incompatible_types", "SELECT GREATEST(1, true);", "42804"),
+])

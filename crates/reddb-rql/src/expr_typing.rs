@@ -452,6 +452,11 @@ fn literal_type(v: &Value) -> DataType {
 }
 
 fn resolve_function_return_type(name: &str, arg_types: &[DataType]) -> DataType {
+    if let Some(function) = reddb_types::conditional::ConditionalFunction::from_name(name) {
+        return function
+            .result_type(arg_types.iter().copied())
+            .unwrap_or(DataType::Nullable);
+    }
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
         // CONCAT stringifies every non-null argument at runtime, so the

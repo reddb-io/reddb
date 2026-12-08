@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use crate::storage::query::unified::UnifiedRecord;
 use crate::storage::RedDB;
 use reddb_rql::ast::{Expr, FieldRef};
+use reddb_types::conditional::ConditionalFunction;
 use reddb_types::Value;
 
 /// Evaluate typed scalar-subquery literals without changing the original AST.
@@ -129,7 +130,7 @@ pub(super) fn try_evaluate_projection_function(
         arguments.to_vec(),
     );
     if let Some((expression, _)) = reddb_rql::sql_lowering::projection_to_expr(&projection) {
-        if expression_reads_context(&expression)
+        if expression_requires_fallible_evaluation(&expression)
             || matches!(
                 name.split(':')
                     .next()
@@ -147,7 +148,7 @@ pub(super) fn try_evaluate_projection_function(
     ))
 }
 
-fn expression_reads_context(expression: &Expr) -> bool {
+fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
     let mut pending = vec![expression];
     while let Some(expression) = pending.pop() {
         match expression {
@@ -155,7 +156,8 @@ fn expression_reads_context(expression: &Expr) -> bool {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
                     "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
-                ) {
+                ) || ConditionalFunction::from_name(name).is_some()
+                {
                     return true;
                 }
                 pending.extend(args);
@@ -257,6 +259,14 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             )
             .map(Some)
             .map_err(crate::RedDBError::Query);
+        }
+        if let Some(function) = ConditionalFunction::from_name(name) {
+            return function.evaluate(args).map(Some).ok_or_else(|| {
+                let argument_types: Vec<_> = args.iter().map(Value::data_type).collect();
+                crate::RedDBError::Query(format!(
+                    "{name} cannot compare arguments of types {argument_types:?}",
+                ))
+            });
         }
         Ok(
             reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(
