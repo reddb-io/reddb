@@ -2,6 +2,7 @@
 //! exposed over SQL for hypertable chunks.
 
 use reddb::application::ExecuteQueryInput;
+use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -55,9 +56,11 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
         before
     };
     let rt = RedDBRuntime::with_options(options).expect("reopen");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable result cache");
     assert_eq!(selected(&rt), before);
     for (where_sql, expected) in [
-        (&predicate, [2, 8, 4]),
+        (&predicate, [2, 8, 1]),
         (&format!("({predicate}) OR seq = 1"), [3, 0, 12]),
     ] {
         let result = rt
@@ -91,6 +94,49 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
         selected(&rt),
         [Value::Integer(6), Value::Integer(7), Value::Integer(13)]
     );
+    for (where_sql, count) in [
+        (format!("emitted >= {}", 3 * HOUR_NS), 0),
+        (predicate.clone(), 3),
+        (format!("emitted BETWEEN 1 AND {}", 3 * HOUR_NS), 13),
+    ] {
+        let query = format!("SELECT COUNT(*) AS n FROM events WHERE {where_sql}");
+        let result = rt
+            .execute_query(&query)
+            .expect("count sealed rows and live tail");
+        assert_eq!(
+            result.result.records[0].get("n"),
+            Some(&Value::Integer(count))
+        );
+    }
+
+    let execute = |connection, sql: &str| {
+        set_current_connection_id(connection);
+        let result = rt.execute_query(sql);
+        clear_current_connection_id();
+        result.expect("valid snapshot fixture statement")
+    };
+    let count_sql = format!("SELECT COUNT(*) AS n FROM events WHERE {predicate}");
+    execute(10, "BEGIN ISOLATION LEVEL SNAPSHOT");
+    assert_eq!(
+        execute(10, &count_sql).result.records[0].get("n"),
+        Some(&Value::Integer(3))
+    );
+    execute(
+        11,
+        &format!(
+            "INSERT INTO events (emitted, seq) VALUES ({}, 14)",
+            HOUR_NS + 3
+        ),
+    );
+    assert_eq!(
+        execute(10, &count_sql).result.records[0].get("n"),
+        Some(&Value::Integer(3))
+    );
+    assert_eq!(
+        execute(11, &count_sql).result.records[0].get("n"),
+        Some(&Value::Integer(4))
+    );
+    execute(10, "ROLLBACK");
 }
 
 fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {

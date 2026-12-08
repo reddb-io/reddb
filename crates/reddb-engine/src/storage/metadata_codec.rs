@@ -5,6 +5,7 @@ mod budget;
 mod sealed_series;
 use super::entity::{EntityId, UnifiedEntity};
 use super::metadata::{Metadata, MetadataValue};
+pub(super) use sealed_series::SealedBlockCache;
 pub use sealed_series::{
     pack_checkpoint_records, sealed_record_outside_time_range, AppendOnlyBlockPolicy,
     SealedTimeFilter,
@@ -391,13 +392,27 @@ pub fn deserialize_entity_record_with_budget(
     version: u32,
     budget: &mut reddb_file::native_value::DecodeBudget,
 ) -> Result<(UnifiedEntity, Option<Metadata>), super::error::StoreError> {
+    deserialize_entity_record_with_sealed_cache(data, version, budget, None)
+}
+
+pub(super) fn deserialize_entity_record_with_sealed_cache(
+    data: &[u8],
+    version: u32,
+    budget: &mut reddb_file::native_value::DecodeBudget,
+    cache: Option<&mut SealedBlockCache>,
+) -> Result<(UnifiedEntity, Option<Metadata>), super::error::StoreError> {
     use super::error::StoreError;
     let frame = reddb_file::decode_native_entity_record_frame(data).map_err(decode_error)?;
     let unpacked;
     let frame = if let Some(frame) = frame.filter(sealed_series::is_sealed) {
-        unpacked = sealed_series::decompress(frame, budget)?;
+        let block = if let Some(cache) = cache {
+            cache.decode(frame, budget)?
+        } else {
+            unpacked = sealed_series::decompress(frame, budget)?;
+            &unpacked
+        };
         Some(sealed_series::select_record(
-            &unpacked,
+            block,
             sealed_series::record_selector(&frame),
         )?)
     } else {

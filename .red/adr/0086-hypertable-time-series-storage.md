@@ -183,8 +183,9 @@ predicates and visibility to the overlapping rows and checks the resident
 tail. Page access and the logical WAL protocol are unchanged. Tables without
 a declared time axis and fully resident reads follow their usual scan paths.
 For count scans that expose physical metrics, `EXPLAIN ANALYZE` reports
-`sealed_rows_pruned` and `sealed_block_decompressions`. A block can be
-expanded more than once when multiple decoded records share it.
+`sealed_rows_pruned` and `sealed_block_decompressions`. A time-bounded
+scan keeps its last expanded block while consecutive records share the
+compressed payload. It still checks each record's visibility and predicate.
 
 ## Operational errors
 
