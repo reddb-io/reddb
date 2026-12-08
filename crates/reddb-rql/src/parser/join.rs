@@ -217,7 +217,9 @@ impl<'a> Parser<'a> {
     ) -> Result<QueryExpr, ParseError> {
         let table = self.parse_table_source()?;
         let alias = if self.consume(&Token::As)?
-            || (self.check(&Token::Ident("".into())) && !self.is_clause_keyword())
+            || (self.check(&Token::Ident("".into()))
+                && !self.is_clause_keyword()
+                && !self.is_fetch_clause()?)
         {
             Some(self.expect_ident()?)
         } else {
@@ -503,9 +505,23 @@ impl<'a> Parser<'a> {
                 self.expect(Token::By)?;
                 order_by = self.parse_order_by_list()?;
             } else if self.consume(&Token::Limit)? {
+                if limit != (None, None) {
+                    return Err(ParseError::new(
+                        "multiple LIMIT or FETCH clauses",
+                        self.position(),
+                    ));
+                }
                 limit = self.parse_pagination("LIMIT")?;
+            } else if self.is_fetch_clause()? {
+                if limit != (None, None) {
+                    return Err(ParseError::new(
+                        "multiple LIMIT or FETCH clauses",
+                        self.position(),
+                    ));
+                }
+                limit = self.parse_fetch_only()?;
             } else if self.consume(&Token::Offset)? {
-                offset = self.parse_pagination("OFFSET")?;
+                offset = self.parse_offset_rows()?;
             } else if self.consume(&Token::Return)? {
                 return_ = self.parse_return_list()?;
                 return_items = return_

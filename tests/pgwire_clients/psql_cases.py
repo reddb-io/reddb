@@ -1,6 +1,6 @@
 """Portable SQL and psql actions shared by RedDB and PostgreSQL controls."""
 
-from vocabulary_cases import STRING_SEARCH_FORMS
+from vocabulary_cases import FETCH_FIRST_FORM, STRING_SEARCH_FORMS
 
 # Each case has its own table names and runs in its own psql session.
 # The optional third tuple field is the expected SQLSTATE for an error case.
@@ -110,4 +110,14 @@ CASES = [
     """),
 ]
 
-CASES.extend((name, sql) for _, name, sql in STRING_SEARCH_FORMS)
+CASES.extend((name, sql) for _, name, sql in [*STRING_SEARCH_FORMS, FETCH_FIRST_FORM])
+CASES.append(("fetch_variants", r"""
+    CREATE TABLE matrix_fetch (id INTEGER PRIMARY KEY);
+    INSERT INTO matrix_fetch VALUES (1), (2), (3);
+    SELECT id FROM matrix_fetch ORDER BY id OFFSET 1 ROW FETCH NEXT ROW ONLY;
+    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST ROW ONLY OFFSET 2 ROWS;
+    SELECT l.id FROM matrix_fetch AS l INNER JOIN matrix_fetch AS r ON l.id=r.id
+        ORDER BY l.id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY;
+    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 0 \g
+    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 2 \g
+"""))

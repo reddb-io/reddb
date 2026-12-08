@@ -429,7 +429,8 @@ impl<'a> Parser<'a> {
                 None
             } else if self.consume(&Token::As)?
                 || (matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
-                    && !self.is_clause_keyword())
+                    && !self.is_clause_keyword()
+                    && !self.is_fetch_clause()?)
             {
                 Some(self.expect_ident()?)
             } else {
@@ -516,6 +517,40 @@ impl<'a> Parser<'a> {
         } else {
             Ok((Some(self.parse_row_count()?), None))
         }
+    }
+
+    pub(super) fn is_fetch_clause(&mut self) -> Result<bool, ParseError> {
+        if !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FETCH")) {
+            return Ok(false);
+        }
+        let next = self.peek_next()?;
+        Ok(matches!(next, Token::First)
+            || matches!(next, Token::Ident(name) if name.eq_ignore_ascii_case("NEXT")))
+    }
+
+    pub(super) fn parse_offset_rows(&mut self) -> Result<(Option<u64>, Option<usize>), ParseError> {
+        let offset = self.parse_pagination("OFFSET")?;
+        if !self.consume(&Token::Row)? {
+            self.consume(&Token::Rows)?;
+        }
+        Ok(offset)
+    }
+
+    pub(super) fn parse_fetch_only(&mut self) -> Result<(Option<u64>, Option<usize>), ParseError> {
+        self.expect_ident_ci("FETCH")?;
+        if !self.consume(&Token::First)? {
+            self.expect_ident_ci("NEXT")?;
+        }
+        let count = if matches!(self.peek(), Token::Row | Token::Rows) {
+            (Some(1), None)
+        } else {
+            self.parse_pagination("FETCH")?
+        };
+        if !self.consume(&Token::Row)? {
+            self.expect(Token::Rows)?;
+        }
+        self.expect_ident_ci("ONLY")?;
+        Ok(count)
     }
 
     fn parse_row_count(&mut self) -> Result<u64, ParseError> {
@@ -875,7 +910,22 @@ impl<'a> Parser<'a> {
             (query.limit, query.limit_param) = self.parse_pagination("LIMIT")?;
         }
         if self.consume(&Token::Offset)? {
-            (query.offset, query.offset_param) = self.parse_pagination("OFFSET")?;
+            (query.offset, query.offset_param) = self.parse_offset_rows()?;
+        }
+        if self.is_fetch_clause()? {
+            if query.limit.is_some() || query.limit_param.is_some() {
+                return Err(ParseError::new(
+                    "LIMIT and FETCH cannot both be specified",
+                    self.position(),
+                ));
+            }
+            (query.limit, query.limit_param) = self.parse_fetch_only()?;
+            if query.offset.is_none()
+                && query.offset_param.is_none()
+                && self.consume(&Token::Offset)?
+            {
+                (query.offset, query.offset_param) = self.parse_offset_rows()?;
+            }
         }
 
         // WITH EXPAND clause
