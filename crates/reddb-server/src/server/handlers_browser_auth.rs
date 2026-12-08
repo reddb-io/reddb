@@ -77,7 +77,11 @@ impl RedDBServer {
     /// Body: `{ "username": "...", "password": "...", "tenant_id": "..."? }`
     /// On success: 200 with `{ access_token, expires_in, token_type,
     /// username, role, tenant_id? }` and a `Set-Cookie` refresh cookie.
-    pub(crate) fn handle_browser_login(&self, body: Vec<u8>) -> HttpResponse {
+    pub(crate) fn handle_browser_login(
+        &self,
+        body: Vec<u8>,
+        source: Option<std::net::IpAddr>,
+    ) -> HttpResponse {
         let authority = match self.browser_authority() {
             Ok(a) => a,
             Err(resp) => return resp,
@@ -104,6 +108,14 @@ impl RedDBServer {
             None => return json_error(400, "missing 'password' field"),
         };
         let tenant_id = json_string_field(&payload, "tenant_id");
+
+        match auth_store.admit_login(tenant_id.as_deref(), &username, source) {
+            Ok(()) => {}
+            Err(crate::auth::AuthError::RateLimited(limited)) => {
+                return super::handlers_auth::login_rate_limited_response(&limited)
+            }
+            Err(err) => return json_error(401, err.to_string()),
+        }
 
         let caller_id = crate::auth::UserId::from_parts(tenant_id.as_deref(), &username);
         let session =

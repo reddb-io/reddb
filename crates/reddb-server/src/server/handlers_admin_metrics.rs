@@ -683,6 +683,26 @@ impl RedDBServer {
             }
         }
 
+        // Password logins refused by the login token buckets, before any
+        // Argon2 verification or ledger append.
+        if let Some(auth_store) = self.auth_store.as_ref() {
+            use crate::auth::login_rate_limit::LoginRateScope;
+            let limiter = auth_store.login_rate_limiter();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_rate_limited_total Password logins refused by the login rate limit, by bucket scope."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_rate_limited_total counter");
+            for scope in [LoginRateScope::Principal, LoginRateScope::Source] {
+                let _ = writeln!(
+                    body,
+                    "reddb_auth_login_rate_limited_total{{scope=\"{}\"}} {}",
+                    scope.as_str(),
+                    limiter.rejected_total(scope)
+                );
+            }
+        }
+
         // PLAN.md Phase 11.4 — commit waiter outcome counters and
         // last-wait gauge. Operators alert when `timed_out` rises
         // (policy too tight or replicas stalled) and watch the

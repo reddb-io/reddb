@@ -1327,6 +1327,161 @@ mod tests {
         assert_ne!(response.status, 403);
     }
 
+    /// Counts every auth event the store hands to the ledger.
+    #[derive(Default)]
+    struct CountingLedger(std::sync::atomic::AtomicU64);
+
+    impl crate::runtime::control_events::ControlEventLedger for CountingLedger {
+        fn emit(
+            &self,
+            _: &crate::runtime::control_events::ControlEventCtx<'_>,
+            _: crate::runtime::control_events::ControlEvent,
+        ) -> Result<
+            crate::runtime::control_events::EventId,
+            crate::runtime::control_events::ControlEventError,
+        > {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::runtime::control_events::EventId(String::new()))
+        }
+    }
+
+    fn login_request(username: &str, password: &str, peer: Option<&str>) -> HttpRequest {
+        let body = format!(r#"{{"username":"{username}","password":"{password}"}}"#);
+        let mut request = request_with("POST", "/auth/login", body.into_bytes());
+        request
+            .headers
+            .insert("content-type".to_string(), "application/json".to_string());
+        if let Some(peer) = peer {
+            request.headers.insert(
+                super::super::handlers_auth::LOGIN_PEER_HEADER.to_string(),
+                peer.to_string(),
+            );
+        }
+        request
+    }
+
+    fn retry_after(response: &HttpResponse) -> Option<String> {
+        response
+            .extra_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, value)| value.to_str().expect("ascii").to_string())
+    }
+
+    fn login_limiter(
+        principal: (u32, f64),
+        source: (u32, f64),
+        clock: std::sync::Arc<crate::auth::login_rate_limit::tests::ManualClock>,
+    ) -> crate::auth::login_rate_limit::LoginRateLimiter {
+        use crate::auth::login_rate_limit::{BucketLimit, LoginRateLimitConfig, LoginRateLimiter};
+        LoginRateLimiter::with_clock(
+            LoginRateLimitConfig {
+                principal: BucketLimit {
+                    burst: principal.0,
+                    refill_per_sec: principal.1,
+                },
+                source: BucketLimit {
+                    burst: source.0,
+                    refill_per_sec: source.1,
+                },
+                ..LoginRateLimitConfig::default()
+            },
+            clock,
+        )
+    }
+
+    #[test]
+    fn throttled_login_is_refused_with_429_before_hash_and_ledger() {
+        use crate::auth::login_rate_limit::tests::ManualClock;
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("svc", "pw", crate::auth::Role::Write)
+            .expect("user");
+        let ledger = std::sync::Arc::new(CountingLedger::default());
+        store.configure_control_events(
+            ledger.clone(),
+            crate::runtime::control_events::ControlEventConfig::default(),
+        );
+        let clock = ManualClock::new();
+        store.set_login_rate_limiter(login_limiter((2, 0.5), (0, 0.0), clock.clone()));
+
+        // Successful and failed attempts both spend a token.
+        assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
+        assert_eq!(server.route(login_request("svc", "bad", None)).status, 401);
+        let hashes = store.password_verification_count();
+        let events = ledger.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hashes, 2);
+        assert_eq!(events, 2);
+
+        let refused = server.route(login_request("svc", "pw", None));
+        assert_eq!(refused.status, 429);
+        assert_eq!(retry_after(&refused).as_deref(), Some("2"));
+        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("json body");
+        assert_eq!(
+            body.get("error_code").and_then(|v| v.as_str()),
+            Some("AUTH_LOGIN_RATE_LIMITED")
+        );
+        assert_eq!(
+            body.get("scope").and_then(|v| v.as_str()),
+            Some("principal")
+        );
+        assert_eq!(
+            body.get("retry_after_secs").and_then(|v| v.as_f64()),
+            Some(2.0)
+        );
+        assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(false));
+        // Neither an Argon2 verification nor a ledger append ran.
+        assert_eq!(store.password_verification_count(), hashes);
+        assert_eq!(ledger.0.load(std::sync::atomic::Ordering::SeqCst), events);
+
+        // The bucket refills: one token after 2 s at 0.5/s, never a ban.
+        clock.advance(std::time::Duration::from_secs(2));
+        assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
+        assert_eq!(server.route(login_request("svc", "pw", None)).status, 429);
+        assert_eq!(store.password_verification_count(), hashes + 1);
+
+        let metrics = server.handle_metrics();
+        let text = String::from_utf8_lossy(&metrics.body);
+        assert!(
+            text.contains("reddb_auth_login_rate_limited_total{scope=\"principal\"} 2"),
+            "{text}"
+        );
+        assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
+    }
+
+    #[test]
+    fn overlong_login_name_is_refused_without_hashing() {
+        let (server, store) = server_with_open_store();
+        let name = "u".repeat(4096);
+        let refused = server.route(login_request(&name, "pw", Some("10.0.0.1")));
+        assert_eq!(refused.status, 401);
+        assert_eq!(store.password_verification_count(), 0);
+    }
+
+    #[test]
+    fn login_source_buckets_are_isolated_per_peer() {
+        use crate::auth::login_rate_limit::tests::ManualClock;
+        let (server, store) = server_with_open_store();
+        store.set_login_rate_limiter(login_limiter((0, 0.0), (1, 1.0), ManualClock::new()));
+
+        let first = server.route(login_request("a", "x", Some("10.0.0.1")));
+        assert_eq!(first.status, 401);
+        // Same peer, different account: refused by the source bucket.
+        let refused = server.route(login_request("b", "x", Some("10.0.0.1")));
+        assert_eq!(refused.status, 429);
+        assert_eq!(retry_after(&refused).as_deref(), Some("1"));
+        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("json body");
+        assert_eq!(body.get("scope").and_then(|v| v.as_str()), Some("source"));
+        // Another peer is unaffected.
+        assert_eq!(
+            server
+                .route(login_request("b", "x", Some("10.0.0.2")))
+                .status,
+            401
+        );
+        assert_eq!(store.password_verification_count(), 2);
+    }
+
     #[test]
     fn credential_posts_require_a_json_content_type() {
         let (server, _store) = server_with_open_store();

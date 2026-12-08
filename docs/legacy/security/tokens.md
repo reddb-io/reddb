@@ -91,6 +91,78 @@ Response:
 }
 ```
 
+### Login rate limiting
+
+Every password login runs an Argon2id verification (about 20 ms of CPU) and
+records an auth event in the control-event ledger. To keep a looping client or
+a password-guessing run from starving the engine, each attempt first takes a
+token from two buckets. A refused attempt costs no hash and no ledger append.
+
+| Bucket | Key | Default burst | Default refill |
+|:-------|:----|:--------------|:---------------|
+| principal | 16-byte BLAKE3 digest of `(tenant, username)` as sent | 10 | 1 per second |
+| source | TCP peer address; IPv6 masked to its /64, IPv4-mapped IPv6 as IPv4 | 0 (off) | 2 per second |
+
+Successful and failed attempts both spend a token. A refused attempt spends
+nothing and nothing is ever locked out: the bucket refills on its own. The
+source bucket is checked first, so an attempt it refuses creates no principal
+bucket.
+
+The source bucket is off by default. Its key is the TCP peer, never
+`X-Forwarded-For`. Behind a gateway that does not preserve client addresses
+(no PROXY protocol), every caller has the gateway's address, and one client
+spraying usernames would block every login to the database. Enable it only
+where the engine sees real client addresses, for example with
+`REDDB_AUTH_LOGIN_SOURCE_BURST=20`. Trusting forwarded addresses from known
+proxies is not supported yet.
+
+A login whose username is longer than 256 bytes or whose tenant id is longer
+than 128 bytes is refused as invalid credentials before it reaches the
+buckets.
+
+The buckets cover HTTP `POST /auth/login` and `/auth/browser/login` (and their
+`/v1/` aliases), gRPC `AuthLogin` (principal and source), and the MCP
+`reddb_auth_login` tool and the PostgreSQL wire cleartext password login
+(principal only). RedWire has no password login: it authenticates with SCRAM
+or a bearer token.
+
+A throttled HTTP login answers `429 Too Many Requests` with a `Retry-After`
+header in whole seconds (rounded up, at least 1):
+
+```json
+{
+  "ok": false,
+  "error": "too many login attempts; retry after 2 s",
+  "error_code": "AUTH_LOGIN_RATE_LIMITED",
+  "scope": "principal",
+  "retry_after_secs": 2
+}
+```
+
+gRPC answers `RESOURCE_EXHAUSTED` with `retry-after` metadata, and the
+PostgreSQL wire answers SQLSTATE `53400`. Each refusal increments
+`reddb_auth_login_rate_limited_total{scope="principal"|"source"}`. The engine
+logs one `reddb::security` warning per key per minute, with the count of
+refusals since the previous warning.
+
+| Environment variable | Default | Meaning |
+|:---------------------|:--------|:--------|
+| `REDDB_AUTH_LOGIN_PRINCIPAL_BURST` | `10` | Principal bucket size; `0` disables it |
+| `REDDB_AUTH_LOGIN_PRINCIPAL_REFILL_PER_SEC` | `1` | Principal tokens per second; `0` disables it |
+| `REDDB_AUTH_LOGIN_SOURCE_BURST` | `0` | Source bucket size; `0` (the default) disables it |
+| `REDDB_AUTH_LOGIN_SOURCE_REFILL_PER_SEC` | `2` | Source tokens per second; `0` disables it |
+| `REDDB_AUTH_LOGIN_RATE_MAX_KEYS` | `10000` | Buckets kept per scope; refilled buckets are dropped first |
+
+The variables are read when the server starts. An invalid value keeps the
+default and logs a warning.
+
+Services should not log in per request or per connection. A session token is
+valid for one hour (`expires_at` in the login response is a Unix timestamp in
+milliseconds) and can be reused until then. Long-lived service principals
+should use an API key instead: it is checked with one SHA-256 and a map lookup,
+not Argon2, and works as `Authorization: Bearer` over HTTP and as the
+`bearer` method over RedWire.
+
 ### Using a Session Token
 
 ```bash

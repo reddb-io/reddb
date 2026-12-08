@@ -19,6 +19,7 @@ pub mod column_policy_gate;
 pub(crate) mod credential_registry;
 pub mod enforcement_mode;
 pub mod locks;
+pub mod login_rate_limit;
 pub mod managed_config;
 pub mod managed_policy;
 pub mod middleware;
@@ -287,10 +288,16 @@ pub enum AuthError {
     UserNotFound(String),
     InvalidCredentials,
     KeyNotFound(String),
-    RoleExceeded { requested: Role, ceiling: Role },
+    RoleExceeded {
+        requested: Role,
+        ceiling: Role,
+    },
     Disabled,
     Forbidden(String),
     Internal(String),
+    /// A password login refused by the login token bucket before any
+    /// credential was checked. See [`login_rate_limit`].
+    RateLimited(login_rate_limit::LoginRateLimited),
 }
 
 impl fmt::Display for AuthError {
@@ -309,6 +316,11 @@ impl fmt::Display for AuthError {
             Self::Disabled => write!(f, "authentication is disabled"),
             Self::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             Self::Internal(msg) => write!(f, "internal auth error: {msg}"),
+            Self::RateLimited(limited) => write!(
+                f,
+                "too many login attempts; retry after {} s",
+                limited.retry_after_secs
+            ),
         }
     }
 }
