@@ -5,8 +5,10 @@ use crate::storage::collection_read::{
     CollectionCursor, CollectionRead, EncodedRecord, FrozenOverlay, MergedCollection,
 };
 use crate::storage::error::StoreError;
-use crate::storage::metadata_codec::serialize_paged_entity_record;
-use crate::storage::metadata_codec::{sealed_record_outside_time_range, SealedTimeFilter};
+use crate::storage::metadata_codec::{
+    sealed_record_outside_time_range, serialize_paged_entity_record, SealedBlockCache,
+    SealedTimeFilter,
+};
 use std::collections::HashSet;
 
 /// How long an in-place append waits for base readers that are merely busy.
@@ -1104,6 +1106,7 @@ impl SegmentManager {
         identities.dedup();
         let mut identities = identities.into_iter().peekable();
         let mut cursor = backing.source.cursor()?;
+        let mut sealed_cache = time_filter.map(|_| SealedBlockCache::default());
         loop {
             let base = cursor.peek_id()?;
             let resident = identities.peek().copied();
@@ -1162,9 +1165,10 @@ impl SegmentManager {
                     continue;
                 }
             }
-            let (mut entity, _) = record.decode_with_budget(
+            let (mut entity, _) = record.decode_with_sealed_cache(
                 backing.format_version,
-                limit_bytes.min(backing.read_bytes_max),
+                limit_bytes,
+                sealed_cache.as_mut(),
             )?;
             self.restore_owned_row_schemas(std::iter::once(&mut entity));
             if !callback(id, Some(std::borrow::Cow::Owned(entity))) {

@@ -161,14 +161,49 @@ pub(super) fn decompress(
     budget: &mut DecodeBudget,
 ) -> Result<Vec<u8>, StoreError> {
     let (_, compressed) = block_parts(&frame)?;
+    admit_stream(compressed, budget)?;
+    decompress_stream(compressed)
+}
+
+fn admit_stream(compressed: &[u8], budget: &mut DecodeBudget) -> Result<(), StoreError> {
     let size =
         vector_value_codec::decoded_length(ValueFlag::Lz4, compressed).map_err(|_| invalid())?;
     if size > MAX_DECODED_BYTES {
         return Err(invalid());
     }
-    budget.charge(size).map_err(decode_error)?;
+    budget.charge(size).map_err(decode_error)
+}
+
+fn decompress_stream(compressed: &[u8]) -> Result<Vec<u8>, StoreError> {
     crate::storage::scan_metrics::record(|metrics| metrics.sealed_block_decompressions += 1);
     vector_value_codec::decode(ValueFlag::Lz4, compressed).map_err(|_| invalid())
+}
+
+/// One bounded decompressed payload per scan. Selectors share the stream
+/// but still identify distinct records with their own visibility metadata.
+#[derive(Default)]
+pub(in crate::storage) struct SealedBlockCache {
+    compressed: Vec<u8>,
+    decoded: Vec<u8>,
+}
+
+impl SealedBlockCache {
+    pub(super) fn decode(
+        &mut self,
+        frame: NativeEntityRecordFrame<'_>,
+        budget: &mut DecodeBudget,
+    ) -> Result<&[u8], StoreError> {
+        let (_, compressed) = block_parts(&frame)?;
+        // A hit must satisfy the same per-record read limit as a miss.
+        admit_stream(compressed, budget)?;
+        if self.decoded.is_empty() || self.compressed != compressed {
+            self.decoded = Vec::new();
+            self.decoded = decompress_stream(compressed)?;
+            self.compressed.clear();
+            self.compressed.extend_from_slice(compressed);
+        }
+        Ok(&self.decoded)
+    }
 }
 
 pub(super) fn select_record(
@@ -352,4 +387,52 @@ pub fn pack_checkpoint_records(
         }
     }
     Ok(capabilities)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_cache_charges_hits_and_replaces_the_previous_stream() {
+        let compress = |byte| {
+            let (flag, bytes) = vector_value_codec::encode(&[byte; 512]);
+            assert_eq!(flag, ValueFlag::Lz4);
+            [SEALED_SERIES_MAGIC, bytes.as_slice()].concat()
+        };
+        let first = compress(1);
+        let next = compress(2);
+        let mut cache = SealedBlockCache::default();
+        let first = NativeEntityRecordFrame {
+            reference_names: &first,
+            entity: &[0],
+            metadata: &[],
+        };
+        assert_eq!(
+            cache.decode(first, &mut DecodeBudget::new(512)).unwrap(),
+            &[1; 512]
+        );
+        let second_selector = NativeEntityRecordFrame {
+            entity: &[1],
+            ..first
+        };
+        assert!(matches!(
+            cache.decode(second_selector, &mut DecodeBudget::new(511)),
+            Err(StoreError::ReadLimitExceeded { .. })
+        ));
+        assert_eq!(
+            cache
+                .decode(second_selector, &mut DecodeBudget::new(512))
+                .unwrap(),
+            &[1; 512]
+        );
+        let next = NativeEntityRecordFrame {
+            reference_names: &next,
+            ..first
+        };
+        assert_eq!(
+            cache.decode(next, &mut DecodeBudget::new(512)).unwrap(),
+            &[2; 512]
+        );
+    }
 }
