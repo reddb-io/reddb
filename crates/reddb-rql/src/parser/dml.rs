@@ -5,7 +5,7 @@ use super::Parser;
 use crate::ast::{
     AskCacheClause, AskQuery, BinOp, DeleteQuery, Expr, FieldRef, Filter, InsertEntityType,
     InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem,
-    UpdateQuery, UpdateTarget,
+    SqlDmlSource, UpdateQuery, UpdateTarget,
 };
 use crate::lexer::Token;
 use crate::sql_lowering::{filter_to_expr, fold_expr_to_value};
@@ -500,6 +500,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::Update)?;
         let table = self.parse_collection_name()?;
         let target = self.parse_update_target()?;
+        let target_alias = self.parse_dml_relation_alias()?;
         self.expect(Token::Set)?;
 
         let mut assignments = Vec::new();
@@ -542,6 +543,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let source = self.parse_dml_source(Token::From, target_alias)?;
         let filter = if self.consume(&Token::Where)? {
             Some(self.parse_filter()?)
         } else {
@@ -607,7 +609,11 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let returning = self.parse_returning_clause()?;
+        let returning = self.parse_returning_clause_for(
+            source
+                .as_ref()
+                .map(|source| source.target_alias.as_deref().unwrap_or(&table)),
+        )?;
 
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
             self.expect_ident_ci("EVENTS")?;
@@ -618,6 +624,7 @@ impl<'a> Parser<'a> {
 
         Ok(QueryExpr::Update(UpdateQuery {
             table,
+            source,
             target,
             assignment_exprs,
             compound_assignment_ops,
@@ -694,6 +701,8 @@ impl<'a> Parser<'a> {
         self.expect(Token::Delete)?;
         self.expect(Token::From)?;
         let table = self.parse_collection_name()?;
+        let target_alias = self.parse_dml_relation_alias()?;
+        let source = self.parse_dml_source(Token::Using, target_alias)?;
 
         let filter = if self.consume(&Token::Where)? {
             let previous = std::mem::replace(&mut self.allow_exists, true);
@@ -706,7 +715,11 @@ impl<'a> Parser<'a> {
 
         let where_expr = filter.as_ref().map(filter_to_expr);
 
-        let returning = self.parse_returning_clause()?;
+        let returning = self.parse_returning_clause_for(
+            source
+                .as_ref()
+                .map(|source| source.target_alias.as_deref().unwrap_or(&table)),
+        )?;
 
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
             self.expect_ident_ci("EVENTS")?;
@@ -717,6 +730,7 @@ impl<'a> Parser<'a> {
 
         Ok(QueryExpr::Delete(DeleteQuery {
             table,
+            source,
             where_expr,
             filter,
             returning,
@@ -724,10 +738,48 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_dml_relation_alias(&mut self) -> Result<Option<String>, ParseError> {
+        if self.consume(&Token::As)?
+            || matches!(self.peek(), Token::Ident(name) if !name.eq_ignore_ascii_case("SUPPRESS"))
+            || matches!(self.peek(), Token::QuotedIdent(_))
+        {
+            return self.expect_ident().map(Some);
+        }
+        Ok(None)
+    }
+
+    fn parse_dml_source(
+        &mut self,
+        keyword: Token,
+        target_alias: Option<String>,
+    ) -> Result<Option<SqlDmlSource>, ParseError> {
+        if !self.consume(&keyword)? {
+            if target_alias.is_some() {
+                return Err(ParseError::new(
+                    "a target alias requires FROM or USING in this mutation",
+                    self.position(),
+                ));
+            }
+            return Ok(None);
+        }
+        Ok(Some(SqlDmlSource {
+            target_alias,
+            table: self.parse_collection_name()?,
+            alias: self.parse_dml_relation_alias()?,
+        }))
+    }
+
     /// Parse optional `RETURNING (* | col [, col ...])` clause.
     /// Returns `None` if no RETURNING token, errors if RETURNING is present
     /// but not followed by `*` or a non-empty column list.
     fn parse_returning_clause(&mut self) -> Result<Option<Vec<ReturningItem>>, ParseError> {
+        self.parse_returning_clause_for(None)
+    }
+
+    fn parse_returning_clause_for(
+        &mut self,
+        qualifier: Option<&str>,
+    ) -> Result<Option<Vec<ReturningItem>>, ParseError> {
         if !self.consume(&Token::Returning)? {
             return Ok(None);
         }
@@ -739,7 +791,20 @@ impl<'a> Parser<'a> {
             if returning_expr_start(self.peek()) {
                 return Err(returning_expr_not_supported(self.position()));
             }
-            let col = self.expect_update_returning_column()?;
+            let mut col = self.expect_update_returning_column()?;
+            if qualifier.is_some() && self.consume(&Token::Dot)? {
+                if qualifier != Some(col.as_str()) {
+                    return Err(ParseError::new(
+                        "RETURNING currently supports target columns only",
+                        self.position(),
+                    ));
+                }
+                if self.consume(&Token::Star)? {
+                    items.push(ReturningItem::All);
+                    break;
+                }
+                col = self.expect_update_returning_column()?;
+            }
             items.push(ReturningItem::Column(col));
             if returning_expr_tail(self.peek()) {
                 return Err(returning_expr_not_supported(self.position()));

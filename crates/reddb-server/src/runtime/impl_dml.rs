@@ -318,6 +318,7 @@ impl RedDBRuntime {
             .collect();
         let update = UpdateQuery {
             table: insert.table.clone(),
+            source: None,
             target,
             compound_assignment_ops: vec![None; assignment_exprs.len()],
             assignment_exprs,
@@ -1016,6 +1017,7 @@ impl RedDBRuntime {
                                 };
                                 let update = UpdateQuery {
                                     table: query.table.clone(),
+                                    source: None,
                                     target: UpdateTarget::Rows,
                                     compound_assignment_ops: vec![None; assignment_exprs.len()],
                                     assignment_exprs,
@@ -2423,6 +2425,9 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &UpdateQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        if let Some(source) = &query.source {
+            return self.execute_joined_update(raw_query, query, source);
+        }
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&query.table)?

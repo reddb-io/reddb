@@ -2064,6 +2064,8 @@ pub struct EventsBackfillQuery {
 pub struct UpdateQuery {
     /// Target table name
     pub table: String,
+    /// Relation read by SQL UPDATE ... FROM.
+    pub source: Option<SqlDmlSource>,
     /// Explicit item-kind target. Omitted targets default to rows.
     pub target: UpdateTarget,
     /// Canonical SQL assignments.
@@ -2107,6 +2109,8 @@ pub struct UpdateQuery {
 pub struct DeleteQuery {
     /// Target table name
     pub table: String,
+    /// Relation read by SQL DELETE ... USING.
+    pub source: Option<SqlDmlSource>,
     /// Canonical SQL WHERE clause.
     pub where_expr: Option<super::Expr>,
     /// Optional WHERE filter
@@ -2115,6 +2119,14 @@ pub struct DeleteQuery {
     pub returning: Option<Vec<ReturningItem>>,
     /// Skip event subscription emission for this statement (SUPPRESS EVENTS).
     pub suppress_events: bool,
+}
+
+/// Named SQL mutation source and the aliases used to bind its columns.
+#[derive(Debug, Clone)]
+pub struct SqlDmlSource {
+    pub target_alias: Option<String>,
+    pub table: String,
+    pub alias: Option<String>,
 }
 
 /// A table-level UNIQUE declaration; unnamed constraints receive a stable catalog name.

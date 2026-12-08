@@ -291,8 +291,18 @@ pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
             walk_collections(&j.right, out);
         }
         QueryExpr::Insert(i) => out.push(i.table.clone()),
-        QueryExpr::Update(u) => out.push(u.table.clone()),
-        QueryExpr::Delete(d) => out.push(d.table.clone()),
+        QueryExpr::Update(u) => {
+            out.push(u.table.clone());
+            if let Some(source) = &u.source {
+                out.push(source.table.clone());
+            }
+        }
+        QueryExpr::Delete(d) => {
+            out.push(d.table.clone());
+            if let Some(source) = &d.source {
+                out.push(source.table.clone());
+            }
+        }
         QueryExpr::QueueSelect(q) => out.push(q.queue.clone()),
 
         // DDL — include the target collection so DDL takes

@@ -1759,6 +1759,7 @@ mod impl_dml_tenant;
 mod impl_dml_ttl;
 mod impl_dml_update_analysis;
 mod impl_dml_update_target;
+mod impl_sql_joined_dml;
 mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;

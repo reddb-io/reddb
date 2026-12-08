@@ -2013,6 +2013,7 @@ mod tests {
 
         let update = UpdateQuery {
             table: "users".to_string(),
+            source: None,
             target: crate::ast::UpdateTarget::Rows,
             assignment_exprs: Vec::new(),
             compound_assignment_ops: Vec::new(),
@@ -2040,6 +2041,7 @@ mod tests {
 
         let delete = DeleteQuery {
             table: "users".to_string(),
+            source: None,
             where_expr: Some(Expr::IsNull {
                 operand: Box::new(col("deleted_at")),
                 negated: false,

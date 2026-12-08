@@ -1144,6 +1144,9 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::Insert(ref insert) => self.execute_insert(query, insert),
+            QueryExpr::Update(ref update) if update.source.is_some() => {
+                self.execute_update(query, update)
+            }
             QueryExpr::Update(ref update) => self
                 .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
                     self.execute_update(query, update)
@@ -3681,6 +3684,9 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::Insert(ref insert) => self.execute_insert(query_str, insert),
+            QueryExpr::Update(ref update) if update.source.is_some() => {
+                self.execute_update(query_str, update)
+            }
             QueryExpr::Update(ref update) => self
                 .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
                     self.execute_update(query_str, update)
