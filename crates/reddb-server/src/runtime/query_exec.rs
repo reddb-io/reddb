@@ -373,6 +373,8 @@ fn is_projection_function(name: &str) -> bool {
             name.as_str(),
             "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
                 | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
+                | "__COLLATE_C" | "__SQL_LOCAL_TIMESTAMP" | "__SQL_LOCAL_TIMESTAMP_TEXT"
+                | "MAKE_INTERVAL_SECS"
                 | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
                 | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
                 | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"

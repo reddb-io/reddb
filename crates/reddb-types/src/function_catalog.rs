@@ -815,6 +815,20 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
         FunctionKind::Scalar,
         false,
     ),
+    entry(
+        "DATE_TRUNC",
+        &[DataType::Text, DataType::Unknown],
+        DataType::TimestampMs,
+        FunctionKind::Scalar,
+        false,
+    ),
+    entry(
+        "EXTRACT",
+        &[DataType::Text, DataType::Unknown],
+        DataType::DecimalText,
+        FunctionKind::Scalar,
+        false,
+    ),
     // ─────────────────────────────────────────────────────────────
     // Scalar — geo
     // ─────────────────────────────────────────────────────────────
