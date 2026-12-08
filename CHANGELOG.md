@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.51.3
+
+### Patch Changes
+
+- [#3261](https://github.com/reddb-io/reddb/pull/3261) [`f55f991`](https://github.com/reddb-io/reddb/commit/f55f991f5bbd5268cd5c701627472ac0035fe4bd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep B-tree interior pages within one page when deletes rebalance trees with keys of very different lengths. A delete could refresh a parent separator to a longer key, rotate a longer key through a full parent, or merge pages whose separators no longer fit, and an interior split could leave almost every long separator on one side. Each refused with "interior rebuild overflowed page" after the leaves were written, and the store fenced writes on every reopen. Rebalancing now keeps the old separator, skips a borrow or leaves a page underfull when the rewrite would not fit, and an interior split balances bytes when its count midpoint would not fit. An interior page is never left without a separator: its sibling lends an edge child and the parent splits if needed. Cursors and sorted inserts step over empty leaves left by earlier builds, and a leaf emptied under a separator-less page is removed.
+
+- [#3267](https://github.com/reddb-io/reddb/pull/3267) [`01972f1`](https://github.com/reddb-io/reddb/commit/01972f144257e6019a54e3d4f16e8c2beb3e5d95) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Extend PostgreSQL SQL compatibility with ordered and distinct array aggregation, array containment and overlap, UNNEST WITH ORDINALITY, JSONB text-path extraction, and parameterized Unicode ILIKE. Require parity for all 91 forms in the PGWire SQL vocabulary corpus.
+
 ## 1.51.2
 
 ### Patch Changes
