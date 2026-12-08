@@ -760,7 +760,7 @@ impl<'a> Parser<'a> {
             || (allow_bare_alias
                 && matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
                 && !self.is_clause_keyword()
-                && !self.is_fetch_clause()?)
+                && !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FETCH")))
         {
             Some(self.expect_column_ident()?)
         } else {
@@ -1704,6 +1704,7 @@ mod tests {
             paginated.select_items.as_slice(),
             [SelectItem::Expr { alias: None, .. }]
         ));
+        assert!(crate::parser::parse("SELECT 'IN' fetch").is_err());
         let grouped = parse_table("SELECT COUNT(*) HAVING COUNT(*) > 0");
         assert!(grouped.having_expr.is_some());
     }
