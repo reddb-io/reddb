@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 export async function writeSearchIndex(pages, output) {
   const { index, errors } = await pagefind.createIndex({
     rootSelector: 'article', forceLanguage: 'en', writePlayground: false,
-    excludeSelectors: ['.reference-list', '.companion', '.example > div'],
+    excludeSelectors: ['.reference-list', '.guide-toc', '.companion', '.example > div'],
   })
   try {
     if (errors.length) throw new Error(errors.join('\n'))

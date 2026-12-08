@@ -1,0 +1,23 @@
+<h1>Cluster</h1>
+<p class="lead">A cluster distributes ownership across members. Where a primary and its read replicas serve copies of one dataset, a cluster can place different ranges of the same collection on different members.</p>
+<h2 id="ownership">How a write finds its owner</h2>
+<p>The shard key maps a record to a range. The ownership catalog names that range’s writer and records an ownership epoch. A client or router can have an old placement cached after a move. Checking the epoch at the owner prevents a stale route from authorizing a write. Replicas of a range can provide read or recovery capacity.</p>
+<p>For example, two airport records may map to different owners. An operation confined to one range has one write owner. A query spanning ranges also needs routing, coordination and a plan for combining results. Check the operation and driver you intend to use before relying on cross-range transactions or transparent retries. <a href="https://github.com/reddb-io/reddb/blob/v1.51.0/docs/legacy/architecture/cluster-sharding.md">Range ownership and cross-range contracts</a>.</p>
+<h2 id="members">Configure the members</h2>
+<p>The three-member Compose example uses the same server image on every node. Each member sets <code>REDDB_TOPOLOGY=cluster</code>, <code>REDDB_NODE_ROLE=cluster-member</code> and <code>REDDB_STORAGE_PRESET=cluster</code>. Give each a unique, stable <code>REDDB_CLUSTER_NODE_ID</code>, a hostname reachable from its peers and its own volume at <code>/data</code>. All members receive the same discovery list.</p>
+<pre><code>REDDB_CLUSTER_NODE_ID=cluster-0
+REDDB_CLUSTER_PEERS=cluster-0:55055,cluster-1:55055,cluster-2:55055</code></pre>
+<h2 id="sandbox">Start a local cluster profile</h2>
+<p>In a POSIX shell with Docker, create an internal network for three development members. Docker supplies DNS for their names. Each member stores its files on its own volume. This exercise publishes no host ports.</p>
+<pre><code>docker network create --internal reddb-guide-net
+for member in cluster-0 cluster-1 cluster-2; do
+  docker run -d --name "$member" --network reddb-guide-net \
+    -v "reddb-guide-$member:/data" \
+    -e REDDB_TOPOLOGY=cluster -e REDDB_NODE_ROLE=cluster-member \
+    -e REDDB_STORAGE_PRESET=cluster -e RED_CLUSTER_HA_INTENT=declared \
+    -e REDDB_CLUSTER_NODE_ID="$member" \
+    -e REDDB_CLUSTER_PEERS=cluster-0:55055,cluster-1:55055,cluster-2:55055 \
+    ghcr.io/reddb-io/reddb:1.51.0 server --dev
+done
+docker exec cluster-0 /usr/local/bin/red health --http --bind 127.0.0.1:5000</code></pre>
+<p>Repeat the health check on the other two members. This verifies the listeners. Range placement, failover and driver recovery require separate checks against the collection and client you plan to use. Stop the exercise with <code>docker stop cluster-0 cluster-1 cluster-2</code>. See the <a href="../drivers/#coverage">driver qualification matrix</a> and the <a href="https://github.com/reddb-io/reddb/blob/v1.51.0/examples/docker-compose.cluster.yml">three-member Compose configuration</a>.</p>
