@@ -1230,7 +1230,12 @@ where
             } else if is_row_returning_query(&portal.sql) && {
                 let mut read = true;
                 prepared_registry.with_shape(prepared_id, |shape| {
-                    read = !matches!(shape, reddb_rql::ast::QueryExpr::Insert(_));
+                    read = !matches!(
+                        shape,
+                        reddb_rql::ast::QueryExpr::Insert(_)
+                            | reddb_rql::ast::QueryExpr::Update(_)
+                            | reddb_rql::ast::QueryExpr::Delete(_)
+                    );
                 });
                 read
             } {
@@ -2697,6 +2702,8 @@ where
 enum RowPortalCommand {
     Select,
     Insert,
+    Update,
+    Delete,
 }
 
 impl RowPortalCommand {
@@ -2704,6 +2711,8 @@ impl RowPortalCommand {
         match self {
             Self::Select => format!("SELECT {rows}"),
             Self::Insert => format!("INSERT 0 {rows}"),
+            Self::Update => format!("UPDATE {rows}"),
+            Self::Delete => format!("DELETE {rows}"),
         }
     }
 }
@@ -2816,10 +2825,11 @@ where
             .map_err(|err| err.to_string())?;
         Ok(PortalExecution::Suspended { next_row_offset })
     } else {
-        let command = if result.statement_type == "insert" {
-            RowPortalCommand::Insert
-        } else {
-            RowPortalCommand::Select
+        let command = match result.statement_type {
+            "insert" => RowPortalCommand::Insert,
+            "update" => RowPortalCommand::Update,
+            "delete" => RowPortalCommand::Delete,
+            _ => RowPortalCommand::Select,
         };
         write_frame(
             stream,
@@ -2852,7 +2862,8 @@ where
 
 fn result_returns_rows(result: &crate::runtime::RuntimeQueryResult) -> bool {
     result.statement_type == "select"
-        || (result.statement_type == "insert" && !result.result.columns.is_empty())
+        || (!result.result.columns.is_empty()
+            && (result.statement_type == "insert" || result.engine == "runtime-joined-dml"))
 }
 
 fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
@@ -2861,6 +2872,7 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
         "insert" => format!("INSERT 0 {}", result.affected_rows),
         "update" => format!("UPDATE {}", result.affected_rows),
         "delete" => format!("DELETE {}", result.affected_rows),
+        "merge" => format!("MERGE {}", result.affected_rows),
         "rollback_to_savepoint" => "ROLLBACK".into(),
         "release_savepoint" => "RELEASE".into(),
         other => other.to_uppercase(),
@@ -3218,6 +3230,7 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         detail,
         "on conflict do update cannot affect a row twice"
             | "scalar subquery returned more than one row"
+            | "merge command cannot affect row a second time"
     ) {
         "21000"
     } else if detail.starts_with("serialization conflict:") {

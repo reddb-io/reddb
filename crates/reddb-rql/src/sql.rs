@@ -4147,6 +4147,12 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ))
             }
+            Token::Ident(name)
+                if name.eq_ignore_ascii_case("MERGE")
+                    && matches!(self.peek_next()?, Token::Into) =>
+            {
+                self.parse_merge_into().map(SqlCommand::Update)
+            }
             Token::Ident(name) if is_vcs_command_head(name) => {
                 self.parse_vcs_command().map(SqlCommand::Vcs)
             }

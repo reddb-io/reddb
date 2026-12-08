@@ -5,7 +5,7 @@ use super::Parser;
 use crate::ast::{
     AskCacheClause, AskQuery, BinOp, DeleteQuery, Expr, FieldRef, Filter, InsertEntityType,
     InsertQuery, OnConflictAction, OnConflictClause, OrderByClause, QueryExpr, ReturningItem,
-    SqlDmlSource, UpdateQuery, UpdateTarget,
+    SqlDmlSource, SqlMergeInsert, UpdateQuery, UpdateTarget,
 };
 use crate::lexer::Token;
 use crate::sql_lowering::{filter_to_expr, fold_expr_to_value};
@@ -766,7 +766,80 @@ impl<'a> Parser<'a> {
             target_alias,
             table: self.parse_collection_name()?,
             alias: self.parse_dml_relation_alias()?,
+            merge_insert: None,
         }))
+    }
+
+    pub(crate) fn parse_merge_into(&mut self) -> Result<UpdateQuery, ParseError> {
+        self.expect_ident_ci("MERGE")?;
+        self.expect(Token::Into)?;
+        let table = self.parse_collection_name()?;
+        let target_alias = self.parse_dml_relation_alias()?;
+        self.expect(Token::Using)?;
+        let source_table = self.parse_collection_name()?;
+        let source_alias = self.parse_dml_relation_alias()?;
+        self.expect(Token::On)?;
+        let filter = self.parse_filter()?;
+        let where_expr = Some(filter_to_expr(&filter));
+
+        self.expect_ident_ci("WHEN")?;
+        self.expect_ident_ci("MATCHED")?;
+        self.expect_ident_ci("THEN")?;
+        self.expect(Token::Update)?;
+        self.expect(Token::Set)?;
+        let mut assignment_exprs = Vec::new();
+        loop {
+            let column = self.expect_column_ident()?;
+            self.expect(Token::Eq)?;
+            assignment_exprs.push((column, self.parse_expr()?));
+            if !self.consume(&Token::Comma)? {
+                break;
+            }
+        }
+
+        self.expect_ident_ci("WHEN")?;
+        self.expect(Token::Not)?;
+        self.expect_ident_ci("MATCHED")?;
+        self.expect_ident_ci("THEN")?;
+        self.expect(Token::Insert)?;
+        self.expect(Token::LParen)?;
+        let columns = self.parse_ident_list()?;
+        self.expect(Token::RParen)?;
+        self.expect(Token::Values)?;
+        self.expect(Token::LParen)?;
+        let values = self.parse_dml_expr_list()?;
+        self.expect(Token::RParen)?;
+        if columns.len() != values.len() {
+            return Err(ParseError::new(
+                "MERGE INSERT column and value counts differ",
+                self.position(),
+            ));
+        }
+
+        Ok(UpdateQuery {
+            table,
+            source: Some(SqlDmlSource {
+                target_alias,
+                table: source_table,
+                alias: source_alias,
+                merge_insert: Some(SqlMergeInsert { columns, values }),
+            }),
+            target: UpdateTarget::Rows,
+            compound_assignment_ops: vec![None; assignment_exprs.len()],
+            assignment_exprs,
+            assignments: Vec::new(),
+            where_expr,
+            filter: Some(filter),
+            ttl_ms: None,
+            expires_at_ms: None,
+            with_metadata: Vec::new(),
+            returning: None,
+            claim_limit: None,
+            claim_exact: false,
+            order_by: Vec::new(),
+            limit: None,
+            suppress_events: false,
+        })
     }
 
     /// Parse optional `RETURNING (* | col [, col ...])` clause.
