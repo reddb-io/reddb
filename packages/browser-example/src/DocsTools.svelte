@@ -312,13 +312,17 @@
     }
     trigger.addEventListener('click', open)
     trigger.disabled = false
+    const closeConsole = () => { consoleOpen = false }
+    document.addEventListener('reddb:open-contents', closeConsole)
     document.addEventListener('click', examples)
     return () => {
       unbindLab?.()
+      document.removeEventListener('reddb:open-contents', closeConsole)
       trigger.removeEventListener('click', open); document.removeEventListener('click', examples)
       if (fareLab) navigator.serviceWorker?.removeEventListener('message', serveFareRequests)
     }
   })
+  $effect(() => { if (consoleOpen) document.dispatchEvent(new Event('reddb:open-console')) })
   $effect(() => { document.querySelector('[data-explore]')?.setAttribute('aria-expanded', String(drawerOpen)) })
   $effect(() => { for (const button of document.querySelectorAll<HTMLButtonElement>('[data-run], [data-fare-request], [data-native-load], [data-route-lab] button')) button.disabled = busy })
 </script>

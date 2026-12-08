@@ -730,6 +730,15 @@ async fn read_edge_request(
             headers.insert(":rest-peer".into(), peer.to_string());
         }
     }
+    headers.remove(super::handlers_auth::LOGIN_PEER_HEADER);
+    if super::handlers_auth::is_password_login_path(&path) {
+        if let Some(peer) = parts.extensions.get::<std::net::IpAddr>() {
+            headers.insert(
+                super::handlers_auth::LOGIN_PEER_HEADER.into(),
+                peer.to_string(),
+            );
+        }
+    }
 
     let max_body_bytes =
         if super::rest::is_collection_path(&path) || super::rest::is_publication_path(&path) {
@@ -1248,6 +1257,37 @@ mod tests {
             out.push(item.expect("frame ok").to_vec());
         }
         out
+    }
+
+    async fn edge_request_from(path: &str, peer: std::net::IpAddr) -> HttpRequest {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .expect("request");
+        request.extensions_mut().insert(peer);
+        match read_edge_request(request, 1024).await {
+            Ok(request) => request,
+            Err(_) => panic!("edge request rejected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn password_logins_carry_the_tcp_peer_for_the_source_bucket() {
+        use super::super::handlers_auth::{login_peer, LOGIN_PEER_HEADER};
+        let peer: std::net::IpAddr = "10.1.2.3".parse().expect("ip");
+        for path in [
+            "/auth/login",
+            "/v1/auth/login",
+            "/auth/browser/login",
+            "/v1/auth/browser/login",
+        ] {
+            let request = edge_request_from(path, peer).await;
+            assert_eq!(login_peer(&request.headers), Some(peer), "{path}");
+        }
+        let request = edge_request_from("/query", peer).await;
+        assert!(!request.headers.contains_key(LOGIN_PEER_HEADER));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

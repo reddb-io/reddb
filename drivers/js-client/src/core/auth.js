@@ -46,7 +46,10 @@ export function parseRetryAfter(value, now = Date.now()) {
  * @param {string} loginUrl Full URL of the server's auth endpoint.
  * @param {{ username: string, password: string }} credentials
  * @param {{ fetch?: typeof fetch, signal?: AbortSignal, now?: () => number }} [options]
- * @returns {Promise<{ token: string, username: string, role: string, expires_at: number }>}
+ * The result also carries `serverDateMs`, the server's `Date` response
+ * header in Unix milliseconds, when the header is readable.
+ *
+ * @returns {Promise<{ token: string, username: string, role: string, expires_at: number, serverDateMs?: number }>}
  */
 export async function login(loginUrl, { username, password }, { fetch: fetchImpl = globalThis.fetch, signal, now = Date.now } = {}) {
   if (typeof loginUrl !== 'string' || !loginUrl.startsWith('http')) {
@@ -90,7 +93,8 @@ export async function login(loginUrl, { username, password }, { fetch: fetchImpl
       body,
     )
   }
-  return body
+  const serverDateMs = Date.parse(response.headers?.get?.('date') ?? '')
+  return Number.isFinite(serverDateMs) ? { ...body, serverDateMs } : body
 }
 
 /**

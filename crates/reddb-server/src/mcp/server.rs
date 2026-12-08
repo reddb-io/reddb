@@ -1819,6 +1819,9 @@ impl McpServer {
         let username = get_str_field(args, "username")?;
         let password = get_str_field(args, "password")?;
 
+        self.auth_store
+            .admit_login(None, username, None)
+            .map_err(|e| e.to_string())?;
         let session = self
             .auth_store
             .authenticate_active(None, username, password)

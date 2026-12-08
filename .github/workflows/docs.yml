@@ -45,7 +45,7 @@ jobs:
         run: |
           pnpm --filter @reddb-io/browser-example exec playwright install --with-deps chromium firefox
           node --test packages/browser-example/test/docs.test.mjs
-          REDDB_DOCS_TEST_BROWSER=firefox node --test --test-name-pattern='first-time itinerary|Lisbon to Rome reopens offline' packages/browser-example/test/docs.test.mjs
+          REDDB_DOCS_TEST_BROWSER=firefox node --test --test-name-pattern='first-time itinerary|Lisbon to Rome reopens offline|narrow dock keeps|narrow drawer and console' packages/browser-example/test/docs.test.mjs
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5

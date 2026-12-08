@@ -354,14 +354,16 @@ fn auth_login(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRespon
     if let Some(deny) = require_json_body(req) {
         return Some(deny);
     }
-    Some(server.handle_auth_login(req.body.to_vec()))
+    let source = crate::server::handlers_auth::login_peer(req.headers);
+    Some(server.handle_auth_login(req.body.to_vec(), source))
 }
 
 fn auth_browser_login(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     if let Some(deny) = require_json_body(req) {
         return Some(deny);
     }
-    Some(server.handle_browser_login(req.body.to_vec()))
+    let source = crate::server::handlers_auth::login_peer(req.headers);
+    Some(server.handle_browser_login(req.body.to_vec(), source))
 }
 
 fn auth_browser_refresh(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
