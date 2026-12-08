@@ -1063,10 +1063,11 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './types/', './algorithms/'])
   for (let i = 0; i < paths.length; i++) {
     await links.nth(i).click()
-    assert.equal(page.url(), new URL(paths[i], url).href)
+    await page.waitForURL(new URL(paths[i], url).href)
     assert.ok(await page.locator('.rail').isVisible())
     assert.equal(await page.locator('#sidebar').count(), 1)
     await page.getByRole('link', { name: 'RedDB documentation home' }).click()
+    await page.waitForURL(url)
     assert.equal(await page.locator('.rail, #sidebar, [data-menu]').count(), 0)
   }
   await page.close()
