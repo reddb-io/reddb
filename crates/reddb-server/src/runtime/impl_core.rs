@@ -445,6 +445,9 @@ impl RedDBRuntime {
         // Issue #1245 — decrement the active-query gauge. One relaxed
         // atomic sub; the matching increment happened at execute_query /
         // execute_query_with_params entry.
+        if result.is_err() {
+            self.inner.node_load_telemetry.record_query_failure();
+        }
         self.inner.node_load_telemetry.query_finish();
 
         if let Ok(ref mut query_result) = result {

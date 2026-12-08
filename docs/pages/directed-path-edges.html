@@ -9,7 +9,7 @@
 <pre><code>SELECT * FROM directed_path_edges(
   flight_network, 'dijkstra', '["LIS"]', '["CIA","FCO"]'
 ) ORDER BY step</code></pre>
-<p><a href="../../lab/route-selection/?algorithm=dijkstra&amp;source=LIS&amp;targets=CIA,FCO&amp;direct=16000#experiment">Run this query in the lab</a></p>
+<p><a data-pagefind-meta="lab[href]" href="../../lab/route-selection/?algorithm=dijkstra&amp;source=LIS&amp;targets=CIA,FCO&amp;direct=16000#experiment">Run this query in the lab</a></p>
 <h2 id="edge-rows">Returned edge rows</h2>
 <div class="table-scroll"><table><thead><tr><th>Column</th><th>Meaning</th></tr></thead><tbody>
 <tr><td><code>step</code></td><td>One-based traversal position. Adjacent rows join at the previous row’s destination.</td></tr>

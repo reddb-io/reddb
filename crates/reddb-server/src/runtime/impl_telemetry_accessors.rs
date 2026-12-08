@@ -136,6 +136,12 @@ impl RedDBRuntime {
         self.inner.node_load_telemetry.snapshot()
     }
 
+    pub(crate) fn node_load_telemetry(
+        &self,
+    ) -> &std::sync::Arc<super::node_load_telemetry::NodeLoadTelemetry> {
+        &self.inner.node_load_telemetry
+    }
+
     /// Issue #742 — consumer presence registry. Heartbeats land here
     /// from `QUEUE READ` (and, in a follow-up slice, an explicit
     /// `QUEUE HEARTBEAT` command); Red UI and `red.queue_consumers`

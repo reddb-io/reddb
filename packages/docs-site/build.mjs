@@ -136,7 +136,7 @@ await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browse
 const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
-const assets = ['docs.css', 'workspace.js', 'search.js',
+const assets = ['docs.css', 'workspace.js', 'search.js', 'webmcp.js',
   'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
 for (const [source, prefix] of [
   [resolve(repo, 'packages/browser-example/dist'), 'browser/'],

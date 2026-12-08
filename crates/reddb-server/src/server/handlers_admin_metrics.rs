@@ -458,19 +458,6 @@ impl RedDBServer {
             }
             let _ = writeln!(
                 body,
-                "# HELP reddb_replica_apply_errors_total Replica-reported WAL apply errors since process start."
-            );
-            let _ = writeln!(body, "# TYPE reddb_replica_apply_errors_total counter");
-            for r in &replicas {
-                let _ = writeln!(
-                    body,
-                    "reddb_replica_apply_errors_total{{replica_id=\"{}\"}} {}",
-                    sanitize_label(&r.id),
-                    r.apply_error_count
-                );
-            }
-            let _ = writeln!(
-                body,
                 "# HELP reddb_replica_divergence_total Replica-reported WAL divergence errors since process start."
             );
             let _ = writeln!(body, "# TYPE reddb_replica_divergence_total counter");
@@ -621,9 +608,17 @@ impl RedDBServer {
         // `divergence`, `apply_error`, `stalled_gap`).
         let _ = writeln!(
             body,
-            "# HELP reddb_replica_apply_errors_total Replica WAL apply errors since process start, by kind."
+            "# HELP reddb_replica_apply_errors_total Replica WAL apply errors since process start, by replica or local error kind."
         );
         let _ = writeln!(body, "# TYPE reddb_replica_apply_errors_total counter");
+        for r in &replicas {
+            let _ = writeln!(
+                body,
+                "reddb_replica_apply_errors_total{{replica_id=\"{}\"}} {}",
+                sanitize_label(&r.id),
+                r.apply_error_count
+            );
+        }
         for (kind, count) in self.runtime.replica_apply_error_counts() {
             let _ = writeln!(
                 body,
@@ -1402,6 +1397,10 @@ impl RedDBServer {
                 load.disconnects_total
             );
         }
+
+        self.runtime
+            .node_load_telemetry()
+            .render_ingress_metrics(&mut body);
 
         // Events outbox metrics — issue #299
         {
