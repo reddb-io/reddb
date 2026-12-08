@@ -173,11 +173,18 @@ fn override_rate(slot: &mut f64, name: &str, value: &str) {
     }
 }
 
-/// Which bucket refused an attempt.
+/// What refused an attempt: one of this module's token buckets, or one of
+/// the failure-driven scopes of [`super::login_guard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginRateScope {
     Principal,
     Source,
+    /// The source address is banned after repeated failed logins.
+    SourceBan,
+    /// The account is in its progressive delay after consecutive failures.
+    AccountDelay,
+    /// The account is locked after consecutive failures (opt-in).
+    AccountLock,
 }
 
 impl LoginRateScope {
@@ -185,6 +192,9 @@ impl LoginRateScope {
         match self {
             Self::Principal => "principal",
             Self::Source => "source",
+            Self::SourceBan => "source_ban",
+            Self::AccountDelay => "account_delay",
+            Self::AccountLock => "account_lock",
         }
     }
 }
@@ -313,9 +323,9 @@ impl<K: Eq + Hash + Clone> BucketMap<K> {
 }
 
 /// Fixed-size digest of the presented `(tenant, username)`.
-type PrincipalKey = [u8; 16];
+pub(crate) type PrincipalKey = [u8; 16];
 
-fn principal_key(principal: &str) -> PrincipalKey {
+pub(crate) fn principal_key(principal: &str) -> PrincipalKey {
     let digest = blake3::hash(principal.as_bytes());
     let mut key = [0u8; 16];
     key.copy_from_slice(&digest.as_bytes()[..16]);
@@ -324,7 +334,7 @@ fn principal_key(principal: &str) -> PrincipalKey {
 
 /// One source bucket per IPv4 address and per IPv6 /64 (what a single
 /// host or customer usually controls); IPv4-mapped IPv6 counts as IPv4.
-fn source_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn source_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -378,11 +388,13 @@ impl LoginRateLimiter {
         &self.config
     }
 
-    /// Refusals since process start for `scope`.
+    /// Refusals since process start for `scope`. The failure-driven scopes
+    /// are counted by [`super::login_guard::LoginGuard`], not here.
     pub fn rejected_total(&self, scope: LoginRateScope) -> u64 {
         match scope {
             LoginRateScope::Principal => self.rejected_principal.load(Ordering::Relaxed),
             LoginRateScope::Source => self.rejected_source.load(Ordering::Relaxed),
+            _ => 0,
         }
     }
 
@@ -392,6 +404,7 @@ impl LoginRateLimiter {
         match scope {
             LoginRateScope::Principal => maps.principals.buckets.len(),
             LoginRateScope::Source => maps.sources.buckets.len(),
+            _ => 0,
         }
     }
 

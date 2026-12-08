@@ -148,6 +148,20 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         admin_backup,
     ),
     RouteEntry::with_aliases(
+        "admin.auth.login_guard",
+        RouteMethod::Get,
+        "/admin/auth/login-guard",
+        admin_aliases!(RouteMethod::Get, "/v1/admin/auth/login-guard"),
+        admin_login_guard,
+    ),
+    RouteEntry::with_aliases(
+        "admin.auth.login_guard.release",
+        RouteMethod::Post,
+        "/admin/auth/login-guard/release",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/auth/login-guard/release"),
+        admin_login_guard_release,
+    ),
+    RouteEntry::with_aliases(
         "admin.readonly",
         RouteMethod::Post,
         "/admin/readonly",
@@ -594,6 +608,14 @@ fn admin_restore(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRes
 
 fn admin_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_admin_backup(req.query))
+}
+
+fn admin_login_guard(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_login_guard())
+}
+
+fn admin_login_guard_release(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_login_guard_release(req.body.to_vec()))
 }
 
 fn admin_readonly(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

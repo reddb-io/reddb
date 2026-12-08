@@ -109,30 +109,27 @@ impl RedDBServer {
         };
         let tenant_id = json_string_field(&payload, "tenant_id");
 
-        match auth_store.admit_login(tenant_id.as_deref(), &username, source) {
-            Ok(()) => {}
+        let caller_id = crate::auth::UserId::from_parts(tenant_id.as_deref(), &username);
+        let tenant = tenant_id.as_deref();
+        let session = match auth_store.guarded_password_login(tenant, &username, source, || {
+            auth_store.authenticate_active(tenant, &username, &password)
+        }) {
+            Ok(session) => session,
             Err(crate::auth::AuthError::RateLimited(limited)) => {
                 return super::handlers_auth::login_rate_limited_response(&limited)
             }
-            Err(err) => return json_error(401, err.to_string()),
-        }
-
-        let caller_id = crate::auth::UserId::from_parts(tenant_id.as_deref(), &username);
-        let session =
-            match auth_store.authenticate_active(tenant_id.as_deref(), &username, &password) {
-                Ok(session) => session,
-                Err(crate::auth::AuthError::Internal(_)) => {
-                    return json_error(503, "credential service unavailable")
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "reddb::http_auth",
-                        principal = %caller_id,
-                        "browser login refused"
-                    );
-                    return json_error(401, err.to_string());
-                }
-            };
+            Err(crate::auth::AuthError::Internal(_)) => {
+                return json_error(503, "credential service unavailable")
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "reddb::http_auth",
+                    principal = %caller_id,
+                    "browser login refused"
+                );
+                return json_error(401, err.to_string());
+            }
+        };
 
         let identity = BrowserIdentity {
             username: session.username.clone(),

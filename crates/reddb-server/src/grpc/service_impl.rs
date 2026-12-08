@@ -3940,8 +3940,11 @@ impl RedDb for GrpcRuntime {
         let password = json_string_field(&payload, "password")
             .ok_or_else(|| Status::invalid_argument("missing field: password"))?;
 
-        match self.auth_store.admit_login(None, &username, source) {
-            Ok(()) => {}
+        let store = &self.auth_store;
+        let session = match store.guarded_password_login(None, &username, source, || {
+            store.authenticate_active(None, &username, &password)
+        }) {
+            Ok(session) => session,
             Err(crate::auth::AuthError::RateLimited(limited)) => {
                 let message = crate::auth::AuthError::RateLimited(limited).to_string();
                 let mut status = Status::resource_exhausted(message);
@@ -3951,11 +3954,7 @@ impl RedDb for GrpcRuntime {
                 return Err(status);
             }
             Err(err) => return Err(Status::unauthenticated(err.to_string())),
-        }
-        let session = self
-            .auth_store
-            .authenticate_active(None, &username, &password)
-            .map_err(|e| Status::unauthenticated(e.to_string()))?;
+        };
 
         let mut map = Map::new();
         map.insert("token".into(), JsonValue::String(session.token));
