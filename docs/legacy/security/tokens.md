@@ -100,14 +100,25 @@ token from two buckets. A refused attempt costs no hash and no ledger append.
 
 | Bucket | Key | Default burst | Default refill |
 |:-------|:----|:--------------|:---------------|
-| principal | `(tenant, username)` as sent | 10 | 1 per second |
-| source | TCP peer address of the connection | 20 | 2 per second |
+| principal | 16-byte BLAKE3 digest of `(tenant, username)` as sent | 10 | 1 per second |
+| source | TCP peer address; IPv6 masked to its /64, IPv4-mapped IPv6 as IPv4 | 0 (off) | 2 per second |
 
 Successful and failed attempts both spend a token. A refused attempt spends
 nothing and nothing is ever locked out: the bucket refills on its own. The
-source key is the TCP peer, never `X-Forwarded-For`. Behind a proxy that
-does not keep client addresses, every caller shares one source bucket, so raise
-or disable that bucket there.
+source bucket is checked first, so an attempt it refuses creates no principal
+bucket.
+
+The source bucket is off by default. Its key is the TCP peer, never
+`X-Forwarded-For`. Behind a gateway that does not preserve client addresses
+(no PROXY protocol), every caller has the gateway's address, and one client
+spraying usernames would block every login to the database. Enable it only
+where the engine sees real client addresses, for example with
+`REDDB_AUTH_LOGIN_SOURCE_BURST=20`. Trusting forwarded addresses from known
+proxies is not supported yet.
+
+A login whose username is longer than 256 bytes or whose tenant id is longer
+than 128 bytes is refused as invalid credentials before it reaches the
+buckets.
 
 The buckets cover HTTP `POST /auth/login` and `/auth/browser/login` (and their
 `/v1/` aliases), gRPC `AuthLogin` (principal and source), and the MCP
@@ -138,7 +149,7 @@ refusals since the previous warning.
 |:---------------------|:--------|:--------|
 | `REDDB_AUTH_LOGIN_PRINCIPAL_BURST` | `10` | Principal bucket size; `0` disables it |
 | `REDDB_AUTH_LOGIN_PRINCIPAL_REFILL_PER_SEC` | `1` | Principal tokens per second; `0` disables it |
-| `REDDB_AUTH_LOGIN_SOURCE_BURST` | `20` | Source bucket size; `0` disables it |
+| `REDDB_AUTH_LOGIN_SOURCE_BURST` | `0` | Source bucket size; `0` (the default) disables it |
 | `REDDB_AUTH_LOGIN_SOURCE_REFILL_PER_SEC` | `2` | Source tokens per second; `0` disables it |
 | `REDDB_AUTH_LOGIN_RATE_MAX_KEYS` | `10000` | Buckets kept per scope; refilled buckets are dropped first |
 

@@ -1888,9 +1888,16 @@ where
     };
     // Throttled before the Argon2 verification; the error names neither
     // the account nor whether it exists.
-    if let Err(err) = auth_store.admit_login(tenant, username, None) {
-        send_error(stream, "53400", &err.to_string()).await?;
-        return Ok(None);
+    match auth_store.admit_login(tenant, username, None) {
+        Ok(()) => {}
+        Err(err @ crate::auth::AuthError::RateLimited(_)) => {
+            send_error(stream, "53400", &err.to_string()).await?;
+            return Ok(None);
+        }
+        Err(_) => {
+            send_error(stream, "28P01", "password authentication failed").await?;
+            return Ok(None);
+        }
     }
     // A missing user and a wrong password both surface as the same error
     // class below — no user-existence oracle leaks over the wire.

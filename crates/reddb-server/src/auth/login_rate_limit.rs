@@ -8,12 +8,20 @@
 //!
 //! Two independent buckets gate each attempt, and both must hold a token:
 //!
-//! * **principal** — keyed by `(tenant, username)` as presented. Bounds a
-//!   single account, which is what both a looping service client and an
-//!   online password-guessing run against one account look like.
+//! * **principal** — keyed by a 16-byte BLAKE3 digest of `(tenant,
+//!   username)` as presented, so an attacker-chosen name costs a fixed
+//!   amount of memory. Bounds a single account, which is what both a
+//!   looping service client and an online password-guessing run against
+//!   one account look like. On by default.
 //! * **source** — keyed by the transport peer address (never a forwarded
-//!   header, which the caller controls). Bounds one client spraying many
-//!   usernames.
+//!   header, which the caller controls), IPv4-mapped IPv6 folded to IPv4
+//!   and IPv6 masked to its /64. Bounds one client spraying many usernames.
+//!   **Off by default**: behind a gateway that does not preserve client
+//!   addresses every caller shares the gateway's address, and one abuser
+//!   would starve every login of the database.
+//!
+//! The source bucket is consulted first, so an attempt it refuses never
+//! creates a principal bucket.
 //!
 //! Successful and failed attempts consume a token alike: admission happens
 //! before the outcome is known. A refused attempt consumes nothing, so a
@@ -26,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,10 +49,12 @@ pub const DEFAULT_PRINCIPAL_BURST: u32 = 10;
 /// minute leaves ample room for that and still caps one account at about
 /// 2% of a core of Argon2 work.
 pub const DEFAULT_PRINCIPAL_REFILL_PER_SEC: f64 = 1.0;
-/// Default burst for one source address. Higher than the principal burst
-/// because several principals can share one address (a node, a sidecar).
-pub const DEFAULT_SOURCE_BURST: u32 = 20;
-/// Default refill for one source address (tokens per second).
+/// Default burst for one source address: `0`, the source scope is opt-in.
+/// Behind a gateway without client-address preservation (PROXY protocol)
+/// every caller shares one peer address. Operators that see real client
+/// addresses can enable it, e.g. with a burst of 20.
+pub const DEFAULT_SOURCE_BURST: u32 = 0;
+/// Refill for one source address (tokens per second) once its burst is set.
 pub const DEFAULT_SOURCE_REFILL_PER_SEC: f64 = 2.0;
 /// Default cap on tracked keys per scope.
 pub const DEFAULT_MAX_TRACKED_KEYS: usize = 10_000;
@@ -302,8 +312,30 @@ impl<K: Eq + Hash + Clone> BucketMap<K> {
     }
 }
 
+/// Fixed-size digest of the presented `(tenant, username)`.
+type PrincipalKey = [u8; 16];
+
+fn principal_key(principal: &str) -> PrincipalKey {
+    let digest = blake3::hash(principal.as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest.as_bytes()[..16]);
+    key
+}
+
+/// One source bucket per IPv4 address and per IPv6 /64 (what a single
+/// host or customer usually controls); IPv4-mapped IPv6 counts as IPv4.
+fn source_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+        },
+    }
+}
+
 struct Maps {
-    principals: BucketMap<String>,
+    principals: BucketMap<PrincipalKey>,
     sources: BucketMap<IpAddr>,
 }
 
@@ -365,11 +397,18 @@ impl LoginRateLimiter {
 
     /// Admit one login attempt for `principal` from `source`. Consumes one
     /// token from each enabled bucket when both have one; otherwise refuses
-    /// without consuming anything.
+    /// without consuming anything. The source bucket is checked first, so
+    /// an attempt it refuses leaves no principal bucket behind.
     pub fn check(&self, principal: &str, source: Option<IpAddr>) -> Result<(), LoginRateLimited> {
-        let principal_on = self.config.principal.is_enabled();
-        let source_on = self.config.source.is_enabled() && source.is_some();
-        if !principal_on && !source_on {
+        let source = source
+            .filter(|_| self.config.source.is_enabled())
+            .map(source_key);
+        let principal = self
+            .config
+            .principal
+            .is_enabled()
+            .then(|| principal_key(principal));
+        if principal.is_none() && source.is_none() {
             return Ok(());
         }
         let now = self.clock.now();
@@ -378,59 +417,35 @@ impl LoginRateLimiter {
         let mut guard = self.maps.lock();
         let maps = &mut *guard;
 
-        let mut refusal: Option<LoginRateLimited> = None;
-        if principal_on {
-            let limit = maps.principals.limit;
-            let key = principal.to_string();
-            let bucket = maps.principals.bucket(&key, now, max_keys);
-            if bucket.tokens < 1.0 {
-                refusal = Some(LoginRateLimited {
-                    scope: LoginRateScope::Principal,
-                    retry_after_secs: bucket.retry_after_secs(limit),
-                });
-            }
-        }
-        if source_on {
+        if let Some(ip) = source {
             let limit = maps.sources.limit;
-            let ip = source.expect("source_on implies a source");
             let bucket = maps.sources.bucket(&ip, now, max_keys);
             if bucket.tokens < 1.0 {
-                let retry = bucket.retry_after_secs(limit);
-                if refusal.is_none_or(|r| retry > r.retry_after_secs) {
-                    refusal = Some(LoginRateLimited {
-                        scope: LoginRateScope::Source,
-                        retry_after_secs: retry,
-                    });
-                }
+                let refused = LoginRateLimited {
+                    scope: LoginRateScope::Source,
+                    retry_after_secs: bucket.retry_after_secs(limit),
+                };
+                self.rejected_source.fetch_add(1, Ordering::Relaxed);
+                warn_throttled(bucket, now, warn_interval, refused, &ip.to_string());
+                return Err(refused);
             }
         }
-
-        if let Some(refused) = refusal {
-            match refused.scope {
-                LoginRateScope::Principal => {
-                    self.rejected_principal.fetch_add(1, Ordering::Relaxed);
-                    if let Some(bucket) = maps.principals.buckets.get_mut(principal) {
-                        warn_throttled(bucket, now, warn_interval, refused, principal);
-                    }
-                }
-                LoginRateScope::Source => {
-                    self.rejected_source.fetch_add(1, Ordering::Relaxed);
-                    let ip = source.expect("source scope implies a source");
-                    if let Some(bucket) = maps.sources.buckets.get_mut(&ip) {
-                        warn_throttled(bucket, now, warn_interval, refused, &ip.to_string());
-                    }
-                }
+        if let Some(key) = principal {
+            let limit = maps.principals.limit;
+            let bucket = maps.principals.bucket(&key, now, max_keys);
+            if bucket.tokens < 1.0 {
+                let refused = LoginRateLimited {
+                    scope: LoginRateScope::Principal,
+                    retry_after_secs: bucket.retry_after_secs(limit),
+                };
+                self.rejected_principal.fetch_add(1, Ordering::Relaxed);
+                // Log the digest, never the attacker-chosen name.
+                warn_throttled(bucket, now, warn_interval, refused, &hex::encode(key));
+                return Err(refused);
             }
-            return Err(refused);
+            bucket.tokens -= 1.0;
         }
-
-        if principal_on {
-            if let Some(bucket) = maps.principals.buckets.get_mut(principal) {
-                bucket.tokens -= 1.0;
-            }
-        }
-        if source_on {
-            let ip = source.expect("source_on implies a source");
+        if let Some(ip) = source {
             if let Some(bucket) = maps.sources.buckets.get_mut(&ip) {
                 bucket.tokens -= 1.0;
             }
@@ -637,5 +652,97 @@ pub(crate) mod tests {
             LoginRateLimitConfig::from_lookup(|_| None),
             LoginRateLimitConfig::default()
         );
+    }
+
+    /// Review of #3270: a refused-by-source attempt used to insert and keep
+    /// a principal bucket keyed by the full attacker-chosen username.
+    #[test]
+    fn source_refusal_leaves_no_principal_bucket_and_keys_are_fixed_size() {
+        let clock = ManualClock::new();
+        let mut cfg = config((10, 1.0), (1, 0.001));
+        cfg.max_tracked_keys = 10_000;
+        let limiter = LoginRateLimiter::with_clock(cfg, clock);
+        let mut admitted = 0;
+        for i in 0..1_000u32 {
+            let name = format!("{i:08}{}", "x".repeat(64 * 1024));
+            if limiter.check(&name, ip(1)).is_ok() {
+                admitted += 1;
+            }
+        }
+        assert_eq!(
+            admitted, 1,
+            "only the first attempt passes the source bucket"
+        );
+        assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
+        assert_eq!(std::mem::size_of::<PrincipalKey>(), 16);
+    }
+
+    /// Review of #3270: behind a gateway every peer is the gateway address.
+    /// With the default (source scope off) one abuser spraying usernames
+    /// cannot starve the other principals.
+    #[test]
+    fn default_config_does_not_let_a_shared_gateway_address_starve_logins() {
+        let clock = ManualClock::new();
+        let limiter = LoginRateLimiter::with_clock(LoginRateLimitConfig::default(), clock.clone());
+        assert!(!limiter.config().source.is_enabled());
+        let gateway = ip(254);
+        for i in 0..20 {
+            limiter.check(&format!("junk-{i}"), gateway).unwrap();
+        }
+        let mut legit_ok = 0;
+        for t in 0..300 {
+            clock.advance(Duration::from_millis(500));
+            let _ = limiter.check(&format!("junk-x{t}"), gateway);
+            if limiter.check(&format!("legit-{}", t % 50), gateway).is_ok() {
+                legit_ok += 1;
+            }
+        }
+        assert_eq!(legit_ok, 300);
+        assert_eq!(limiter.tracked_keys(LoginRateScope::Source), 0);
+    }
+
+    /// Review of #3270: one IPv6 /64 must not yield unlimited source
+    /// buckets, and IPv4-mapped IPv6 shares the IPv4 bucket.
+    #[test]
+    fn ipv6_is_masked_to_64_and_mapped_ipv4_is_folded() {
+        use std::net::Ipv6Addr;
+        let limiter = LoginRateLimiter::new(config((0, 0.0), (1, 0.001)));
+        let base = 0x2001_0db8_0000_0001u128 << 64;
+        limiter
+            .check("x", Some(IpAddr::V6(Ipv6Addr::from(base | 1))))
+            .unwrap();
+        assert_eq!(
+            limiter
+                .check("x", Some(IpAddr::V6(Ipv6Addr::from(base | 0xffff))))
+                .unwrap_err()
+                .scope,
+            LoginRateScope::Source
+        );
+        limiter
+            .check("x", Some(IpAddr::V6(Ipv6Addr::from(base + (1u128 << 64)))))
+            .expect("the next /64 has its own bucket");
+
+        limiter.check("x", ip(9)).unwrap();
+        let mapped = Ipv4Addr::new(10, 0, 0, 9).to_ipv6_mapped();
+        assert!(limiter.check("x", Some(IpAddr::V6(mapped))).is_err());
+    }
+
+    /// Review of #3270: a flood refused by the source bucket must not evict
+    /// (and so reset) a drained victim principal.
+    #[test]
+    fn refused_flood_does_not_reset_a_drained_principal() {
+        let clock = ManualClock::new();
+        let mut cfg = config((10, 1.0), (1, 0.0001));
+        cfg.max_tracked_keys = 1_000;
+        let limiter = LoginRateLimiter::with_clock(cfg, clock.clone());
+        for _ in 0..10 {
+            let _ = limiter.check("victim", None);
+        }
+        assert!(limiter.check("victim", None).is_err());
+        clock.advance(Duration::from_millis(10));
+        for i in 0..20_000 {
+            let _ = limiter.check(&format!("spray-{i}"), ip(3));
+        }
+        assert!(limiter.check("victim", None).is_err());
     }
 }

@@ -109,10 +109,12 @@ impl RedDBServer {
         };
         let tenant_id = json_string_field(&payload, "tenant_id");
 
-        if let Err(crate::auth::AuthError::RateLimited(limited)) =
-            auth_store.admit_login(tenant_id.as_deref(), &username, source)
-        {
-            return super::handlers_auth::login_rate_limited_response(&limited);
+        match auth_store.admit_login(tenant_id.as_deref(), &username, source) {
+            Ok(()) => {}
+            Err(crate::auth::AuthError::RateLimited(limited)) => {
+                return super::handlers_auth::login_rate_limited_response(&limited)
+            }
+            Err(err) => return json_error(401, err.to_string()),
         }
 
         let caller_id = crate::auth::UserId::from_parts(tenant_id.as_deref(), &username);

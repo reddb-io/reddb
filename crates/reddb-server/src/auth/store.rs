@@ -508,6 +508,13 @@ impl AuthStore {
         username: &str,
         source: Option<std::net::IpAddr>,
     ) -> Result<(), AuthError> {
+        // No account can be named this long; refuse before the name reaches
+        // the buckets or the ledger, with the same error as a bad password.
+        if username.len() > MAX_LOGIN_USERNAME_BYTES
+            || tenant_id.is_some_and(|tenant| tenant.len() > MAX_LOGIN_TENANT_BYTES)
+        {
+            return Err(AuthError::InvalidCredentials);
+        }
         let principal = UserId::from_parts(tenant_id, username).to_string();
         self.login_rate_limiter
             .read()
@@ -2428,8 +2435,13 @@ impl AuthStore {
             expires_at: now + (self.config.session_ttl_secs as u128 * 1000),
         };
 
-        if let Some(registry) = registry {
-            let (owner, key) = session_keys(&session.token).expect("new durable session token");
+        // The durable grant is stamped with the account and role read under
+        // the lock, then written after it is released: the registry write is
+        // file I/O proportional to the principal's live grants. A password
+        // reset, delete/re-create or role change that lands in between
+        // changes the stamp or role, and token resolution re-checks both
+        // (and `enabled`) against the live user record.
+        let durable_grant = registry.map(|registry| {
             let grant = SessionGrant {
                 account: Some(account_stamp(user)),
                 username: session.username.clone(),
@@ -2437,6 +2449,17 @@ impl AuthStore {
                 role: session.role.as_str().into(),
                 expires_ms: session.expires_at,
             };
+            (registry, grant)
+        });
+        if durable_grant.is_none() && issue_bearer {
+            self.sessions
+                .write()
+                .map_err(lock_err)?
+                .insert(session.token.clone(), session.clone());
+        }
+        drop(users);
+        if let Some((registry, grant)) = durable_grant {
+            let (owner, key) = session_keys(&session.token).expect("new durable session token");
             registry
                 .update(owner, |grants| {
                     grants.retain(|_, grant| grant.expires_ms > now);
@@ -2444,13 +2467,7 @@ impl AuthStore {
                     true
                 })
                 .map_err(AuthError::Internal)?;
-        } else if issue_bearer {
-            self.sessions
-                .write()
-                .map_err(lock_err)?
-                .insert(session.token.clone(), session.clone());
         }
-        drop(users);
 
         // Transparently upgrade a hash produced by the retired in-tree KDF.
         // This is the only point where the verified plaintext is in hand.
@@ -5541,6 +5558,11 @@ const PASSWORD_TAG_LEN: usize = 32;
 
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
 
+/// Longest username a password login accepts.
+pub(crate) const MAX_LOGIN_USERNAME_BYTES: usize = 256;
+/// Longest tenant id a password login accepts.
+pub(crate) const MAX_LOGIN_TENANT_BYTES: usize = 128;
+
 fn dummy_password_hash() -> &'static str {
     DUMMY_PASSWORD_HASH
         .get_or_init(|| hash_password("reddb-invalid-login-dummy"))
@@ -6679,5 +6701,112 @@ mod tests {
             store.validate_token(&session.token).is_none(),
             "a password rotation must revoke live sessions"
         );
+    }
+
+    // Review of #3270: the password is verified outside the user-map lock.
+    // These run a change while a login is inside Argon2 and check that the
+    // issued credential reflects it.
+
+    fn shared_store(durable: bool) -> Arc<AuthStore> {
+        let store = Arc::new(AuthStore::new(test_config()));
+        if durable {
+            *store.credential_registry.write() = Some(Arc::new(CredentialRegistry::memory()));
+        }
+        store
+    }
+
+    fn login_racing_with(
+        store: &Arc<AuthStore>,
+        username: &'static str,
+        password: &'static str,
+        change: impl FnOnce(&AuthStore),
+    ) -> Result<Session, AuthError> {
+        let before = store.password_verification_count();
+        let racing = Arc::clone(store);
+        let login = std::thread::spawn(move || racing.authenticate(username, password));
+        while store.password_verification_count() == before {
+            std::hint::spin_loop();
+        }
+        change(store);
+        login.join().expect("login thread")
+    }
+
+    #[test]
+    fn role_change_during_password_verification_is_reflected() {
+        for durable in [false, true] {
+            let store = shared_store(durable);
+            store.create_user("alice", "pw", Role::Write).unwrap();
+            let session = login_racing_with(&store, "alice", "pw", |store| {
+                store.change_role("alice", Role::Read).unwrap();
+            })
+            .expect("login still succeeds");
+            assert_eq!(
+                session.role,
+                Role::Read,
+                "stale role issued (durable={durable})"
+            );
+            if let Some((_, role)) = store.validate_token(&session.token) {
+                assert_eq!(role, Role::Read);
+            }
+        }
+    }
+
+    #[test]
+    fn delete_and_recreate_during_password_verification_issues_no_stale_role() {
+        for durable in [false, true] {
+            let store = shared_store(durable);
+            store.create_user("bob", "pw", Role::Admin).unwrap();
+            let outcome = login_racing_with(&store, "bob", "pw", |store| {
+                store.delete_user("bob").unwrap();
+                store.create_user("bob", "pw", Role::Read).unwrap();
+            });
+            if let Ok(session) = outcome {
+                assert_eq!(
+                    session.role,
+                    Role::Read,
+                    "stale Admin issued (durable={durable})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn password_reset_during_password_verification_leaves_no_usable_session() {
+        for durable in [false, true] {
+            let store = shared_store(durable);
+            store.create_user("carol", "old", Role::Write).unwrap();
+            let id = UserId::from_parts(None, "carol");
+            let outcome = login_racing_with(&store, "carol", "old", |store| {
+                store.set_password_by_admin(&id, "new").unwrap();
+            });
+            if let Ok(session) = outcome {
+                assert!(
+                    store.validate_token(&session.token).is_none(),
+                    "session minted with the old password survives (durable={durable})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlong_login_names_are_refused_before_the_buckets() {
+        let store = AuthStore::new(test_config());
+        let long_name = "u".repeat(MAX_LOGIN_USERNAME_BYTES + 1);
+        assert!(matches!(
+            store.admit_login(None, &long_name, None),
+            Err(AuthError::InvalidCredentials)
+        ));
+        let long_tenant = "t".repeat(MAX_LOGIN_TENANT_BYTES + 1);
+        assert!(matches!(
+            store.admit_login(Some(&long_tenant), "alice", None),
+            Err(AuthError::InvalidCredentials)
+        ));
+        let limiter = store.login_rate_limiter();
+        use crate::auth::login_rate_limit::LoginRateScope;
+        assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 0);
+        store
+            .admit_login(None, &"u".repeat(MAX_LOGIN_USERNAME_BYTES), None)
+            .expect("the limit itself is accepted");
+        assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
     }
 }

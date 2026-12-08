@@ -3940,14 +3940,17 @@ impl RedDb for GrpcRuntime {
         let password = json_string_field(&payload, "password")
             .ok_or_else(|| Status::invalid_argument("missing field: password"))?;
 
-        if let Err(err) = self.auth_store.admit_login(None, &username, source) {
-            let mut status = Status::resource_exhausted(err.to_string());
-            if let crate::auth::AuthError::RateLimited(limited) = err {
+        match self.auth_store.admit_login(None, &username, source) {
+            Ok(()) => {}
+            Err(crate::auth::AuthError::RateLimited(limited)) => {
+                let message = crate::auth::AuthError::RateLimited(limited).to_string();
+                let mut status = Status::resource_exhausted(message);
                 if let Ok(value) = limited.retry_after_secs.to_string().parse() {
                     status.metadata_mut().insert("retry-after", value);
                 }
+                return Err(status);
             }
-            return Err(status);
+            Err(err) => return Err(Status::unauthenticated(err.to_string())),
         }
         let session = self
             .auth_store

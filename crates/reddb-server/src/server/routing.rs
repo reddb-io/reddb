@@ -1450,6 +1450,15 @@ mod tests {
     }
 
     #[test]
+    fn overlong_login_name_is_refused_without_hashing() {
+        let (server, store) = server_with_open_store();
+        let name = "u".repeat(4096);
+        let refused = server.route(login_request(&name, "pw", Some("10.0.0.1")));
+        assert_eq!(refused.status, 401);
+        assert_eq!(store.password_verification_count(), 0);
+    }
+
+    #[test]
     fn login_source_buckets_are_isolated_per_peer() {
         use crate::auth::login_rate_limit::tests::ManualClock;
         let (server, store) = server_with_open_store();
