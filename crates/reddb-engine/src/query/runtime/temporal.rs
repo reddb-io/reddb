@@ -5,7 +5,7 @@ use reddb_types::Value;
 
 pub use crate::clock::current_unix_ms;
 
-pub(super) fn sql_temporal_function(name: &str, arguments: &[Value]) -> Option<Value> {
+pub(in crate::query) fn sql_temporal_function(name: &str, arguments: &[Value]) -> Option<Value> {
     match (name, arguments) {
         ("__SQL_LOCAL_TIMESTAMP" | "__SQL_LOCAL_TIMESTAMP_TEXT", [Value::Null])
         | ("EXTRACT" | "DATE_TRUNC", [Value::Null, _] | [_, Value::Null]) => Some(Value::Null),
