@@ -147,3 +147,11 @@ CASES.append(("fetch_variants", r"""
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 0 \g
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 2 \g
 """))
+
+CASES.append(("some_array_parameter", r"""
+    CREATE TABLE matrix_some (id INTEGER PRIMARY KEY, label TEXT);
+    INSERT INTO matrix_some VALUES (1, 'alice'), (2, 'bob'), (3, NULL);
+    SELECT id FROM matrix_some WHERE label = SOME($1) ORDER BY id \bind '{bob,NULL}' \g
+    SELECT id, label = SOME($1::text[]) FROM matrix_some ORDER BY id \bind '{bob,NULL}' \g
+    SELECT id, label = SOME($1::text[]) FROM matrix_some ORDER BY id \bind '{}' \g
+"""))

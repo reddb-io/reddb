@@ -60,6 +60,7 @@ func TestAnyArrayParameters(t *testing.T) {
 	}{
 		{textQuery, pgtype.TextArrayOID},
 		{"SELECT label FROM pgwire_any_items WHERE id = ANY($1)", pgtype.Int8ArrayOID},
+		{"SELECT label FROM pgwire_any_items WHERE id = SOME($1)", pgtype.Int8ArrayOID},
 	} {
 		description, err := conn.Prepare(ctx, "", entry.sql)
 		if err != nil {
@@ -82,6 +83,9 @@ func TestAnyArrayParameters(t *testing.T) {
 	}
 	if values := read("SELECT label FROM pgwire_any_items WHERE id = ANY($1)", []int64{9007199254740993}); !reflect.DeepEqual(values, []string{"bob"}) {
 		t.Fatalf("large bigint array rows: %v", values)
+	}
+	if values := read("SELECT label FROM pgwire_any_items WHERE id = SOME($1)", []int64{9007199254740993}); !reflect.DeepEqual(values, []string{"bob"}) {
+		t.Fatalf("large bigint array rows with SOME: %v", values)
 	}
 	if values := read("SELECT label FROM pgwire_any_items WHERE NOT (label = ANY($1))", []*string{nil}); len(values) != 0 {
 		t.Fatalf("NOT over a NULL comparison returned rows: %v", values)
