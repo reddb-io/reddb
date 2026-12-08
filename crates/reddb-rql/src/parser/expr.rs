@@ -148,9 +148,13 @@ fn sql_local_timestamp_result(expression: &Expr) -> bool {
     let Expr::FunctionCall { name, args, .. } = expression else {
         return false;
     };
-    name == "__SQL_LOCAL_TIMESTAMP"
-        || (name.eq_ignore_ascii_case("date_trunc")
-            && matches!(args.as_slice(), [_, value] if sql_local_timestamp_result(value)))
+    matches!(
+        name.as_str(),
+        "__SQL_LOCAL_TIMESTAMP" | "__SQL_ZONED_TO_LOCAL"
+    ) || (name.eq_ignore_ascii_case("date_trunc")
+        && matches!(args.as_slice(), [_, value] if sql_local_timestamp_result(value)))
+        || (name.eq_ignore_ascii_case("date_bin")
+            && matches!(args.as_slice(), [_, value, _] if sql_local_timestamp_result(value)))
 }
 
 impl<'a> Parser<'a> {
@@ -214,7 +218,12 @@ impl<'a> Parser<'a> {
             // PostgreSQL casts bind tighter than unary operators. Regex uses
             // the same generic operator precedence as concatenation.
             let regex_precedence = BinOp::Concat.precedence();
+            const AT_TIME_ZONE_PRECEDENCE: u8 = 65;
             let is_cast = self.check(&Token::DoubleColon);
+            let is_subscript = self.check(&Token::LBracket);
+            let is_time_zone = min_prec <= AT_TIME_ZONE_PRECEDENCE
+                && matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("AT"))
+                && matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("TIME"));
             let is_collation =
                 matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("COLLATE"));
             let is_regex = min_prec <= regex_precedence && self.check(&Token::Tilde);
@@ -228,7 +237,13 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            if is_cast || is_collation || is_regex || json_operator.is_some() {
+            if is_cast
+                || is_subscript
+                || is_time_zone
+                || is_collation
+                || is_regex
+                || json_operator.is_some()
+            {
                 infix_chain += 1;
                 if infix_chain > max_infix_chain {
                     return Err(ParseError::token_limit(
@@ -241,6 +256,41 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 left = if is_cast {
                     self.parse_cast_expression(left, start)?
+                } else if is_subscript {
+                    let index = self.parse_expr_prec(0)?;
+                    self.expect(Token::RBracket)?;
+                    Expr::FunctionCall {
+                        name: reddb_types::sql_array::ARRAY_SUBSCRIPT.into(),
+                        args: vec![left, index],
+                        span: Span::new(start, self.position()),
+                    }
+                } else if is_time_zone {
+                    self.advance()?; // TIME
+                    if !self.consume_ident_ci("ZONE")? {
+                        return Err(ParseError::new(
+                            "expected ZONE after AT TIME",
+                            self.position(),
+                        ));
+                    }
+                    let name = if sql_local_timestamp_result(&left)
+                        || matches!(
+                            left,
+                            Expr::Cast {
+                                target: DataType::Timestamp,
+                                ..
+                            }
+                        ) {
+                        "__SQL_LOCAL_TO_ZONED"
+                    } else {
+                        "__SQL_ZONED_TO_LOCAL"
+                    };
+                    let zone = self.parse_expr_prec(AT_TIME_ZONE_PRECEDENCE + 1)?;
+                    let end = self.span_end_of(&zone);
+                    Expr::FunctionCall {
+                        name: name.into(),
+                        args: vec![left, zone],
+                        span: Span::new(start, end),
+                    }
                 } else if is_collation {
                     let name = self.parse_collation_name()?;
                     if name != "C" {
@@ -602,12 +652,25 @@ impl<'a> Parser<'a> {
 
             let saved_name = self.expect_ident()?;
 
-            if !quoted && name_upper == "TIMESTAMP" {
+            if !quoted
+                && matches!(
+                    name_upper.as_str(),
+                    "TIMESTAMP" | "TIMESTAMPTZ" | "INTERVAL"
+                )
+            {
                 if let Token::String(text) = self.peek() {
                     let literal = Expr::lit(Value::text(text.clone()));
                     self.advance()?;
+                    if name_upper == "TIMESTAMPTZ" {
+                        return Ok(self.cast_expr(start, literal, DataType::TimestampMs));
+                    }
                     return Ok(Expr::FunctionCall {
-                        name: "__SQL_LOCAL_TIMESTAMP".into(),
+                        name: if name_upper == "INTERVAL" {
+                            "__SQL_FIXED_INTERVAL"
+                        } else {
+                            "__SQL_LOCAL_TIMESTAMP"
+                        }
+                        .into(),
                         args: vec![literal],
                         span: Span::new(start, self.position()),
                     });

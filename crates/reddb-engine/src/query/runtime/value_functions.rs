@@ -223,11 +223,9 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         name if reddb_rql::sql_lowering::is_sql_json_function(name) => {
             super::sql_json::evaluate(name, args)
         }
-        "__SQL_LOCAL_TIMESTAMP"
-        | "__SQL_LOCAL_TIMESTAMP_TEXT"
-        | "DATE_TRUNC"
-        | "EXTRACT"
-        | "MAKE_INTERVAL_SECS" => super::temporal::sql_temporal_function(name, args),
+        name if reddb_rql::sql_lowering::is_sql_temporal_function(name) => {
+            super::temporal::sql_temporal_function(name, args)
+        }
         "NOW" | "CURRENT_TIMESTAMP" => Some(Value::TimestampMs(host.current_unix_ms())),
         "CURRENT_DATE" => Some(Value::Date((host.current_unix_ms() / 86_400_000) as i32)),
         "CURRENT_TIME" => Some(Value::Time(time_ms_since_midnight(host.current_unix_ms()))),

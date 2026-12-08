@@ -370,6 +370,7 @@ fn is_projection_function(name: &str) -> bool {
     if name == reddb_rql::sql_lowering::AGGREGATE_FILTER
         || reddb_types::sql_array::is_array_function(name)
         || reddb_rql::sql_lowering::is_sql_json_function(name)
+        || reddb_rql::sql_lowering::is_sql_temporal_function(name)
         || reddb_types::function_catalog::FUNCTION_CATALOG
             .iter()
             .any(|entry| entry.name.eq_ignore_ascii_case(name))
@@ -384,8 +385,7 @@ fn is_projection_function(name: &str) -> bool {
             name.as_str(),
             "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
                 | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
-                | "__COLLATE_C" | "__SQL_LOCAL_TIMESTAMP" | "__SQL_LOCAL_TIMESTAMP_TEXT"
-                | "MAKE_INTERVAL_SECS"
+                | "__COLLATE_C"
                 | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
                 | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
                 | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"

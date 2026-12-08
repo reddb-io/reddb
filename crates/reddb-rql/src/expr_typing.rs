@@ -468,12 +468,16 @@ fn resolve_function_return_type(name: &str, arg_types: &[DataType]) -> DataType 
         "CONCAT" | "CONCAT_WS" | "QUOTE_LITERAL" | "__COLLATE_C" | "__SQL_LOCAL_TIMESTAMP_TEXT" => {
             DataType::Text
         }
-        "__SQL_LOCAL_TIMESTAMP" | "DATE_TRUNC" => DataType::TimestampMs,
+        "__SQL_LOCAL_TIMESTAMP"
+        | "__SQL_LOCAL_TO_ZONED"
+        | "__SQL_ZONED_TO_LOCAL"
+        | "DATE_TRUNC"
+        | "DATE_BIN" => DataType::TimestampMs,
         "__SQL_JSON_GET" | "JSONB_SET" => DataType::Json,
         "__SQL_JSON_GET_TEXT" | "__SQL_JSONB_TEXT" => DataType::Text,
         "__SQL_JSONB_CONTAINS" => DataType::Boolean,
         "EXTRACT" => DataType::DecimalText,
-        "MAKE_INTERVAL_SECS" => DataType::Duration,
+        "MAKE_INTERVAL_SECS" | "__SQL_FIXED_INTERVAL" => DataType::Duration,
         "MONEY" => DataType::Money,
         "MONEY_ASSET" => DataType::AssetCode,
         "MONEY_MINOR" => DataType::BigInt,

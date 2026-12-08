@@ -374,6 +374,16 @@ CASES.append(("jsonb_operators_and_path_update", r"""
 
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
 
+CASES.append(("array_subscript_and_timestamp_binning", r"""
+    SELECT (ARRAY['a','b'])[$1::int] AS item \bind 2 \g
+    SELECT (ARRAY[3])[0], (ARRAY[3])[-1], (ARRAY[3])[NULL::int], (NULL::integer[])[1];
+    SELECT date_bin(INTERVAL '15 minutes', TIMESTAMP '1969-12-31 23:59:59',
+        TIMESTAMP '1970-01-01 00:00:00')::text;
+    SELECT (TIMESTAMP '2018-03-11 02:30:00' AT TIME ZONE 'America/New_York')::text,
+        (TIMESTAMP '2018-11-04 01:30:00' AT TIME ZONE 'America/New_York')::text,
+        (TIMESTAMPTZ '2025-02-10 12:30:00+00' AT TIME ZONE 'Asia/Kolkata')::text;
+"""))
+
 CASES.append(("table_set_operations", r"""
     CREATE TABLE matrix_set_left (item INTEGER);
     CREATE TABLE matrix_set_right (item INTEGER);

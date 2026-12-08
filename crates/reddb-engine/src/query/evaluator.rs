@@ -830,14 +830,7 @@ fn eval_function(
             }
         });
     }
-    if matches!(
-        sql_name.as_str(),
-        "__SQL_LOCAL_TIMESTAMP"
-            | "__SQL_LOCAL_TIMESTAMP_TEXT"
-            | "DATE_TRUNC"
-            | "EXTRACT"
-            | "MAKE_INTERVAL_SECS"
-    ) {
+    if reddb_rql::sql_lowering::is_sql_temporal_function(&sql_name) {
         return super::runtime::temporal::sql_temporal_function(&sql_name, &arg_values).ok_or_else(
             || EvalError::UnknownFunction {
                 name: name.into(),

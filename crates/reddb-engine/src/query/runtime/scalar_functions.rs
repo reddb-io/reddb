@@ -228,33 +228,17 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
                 .collect::<Option<Vec<_>>>()?;
             super::sql_json::evaluate(name, &values)
         }
-        "CRON"
-        | "CRON_NEXT"
-        | "CRON_OVERLAPS"
-        | "TEMPERATURE"
-        | "TEMPERATURE_UNIT"
-        | "TEMPERATURE_VALUE"
-        | "JSON_PARSE"
-        | "JSON_EXTRACT"
-        | "JSON_EXTRACT_TEXT"
-        | "CONTAINS"
-        | "JSON_SET"
-        | "JSON_ARRAY_LENGTH"
-        | "JSON_TYPEOF"
-        | "JSON_VALID"
-        | "JSON_ARRAY"
-        | "JSON_OBJECT"
-        | "STARTS_WITH"
-        | "STRPOS"
-        | "ASCII"
-        | "CHR"
-        | "TRANSLATE"
-        | "SPLIT_PART"
-        | "__COLLATE_C"
-        | "__SQL_LOCAL_TIMESTAMP"
-        | "__SQL_LOCAL_TIMESTAMP_TEXT"
-        | "DATE_TRUNC"
-        | "EXTRACT" => {
+        name if reddb_rql::sql_lowering::is_sql_temporal_function(name) => {
+            let values = (0..args.len())
+                .map(|index| resolve_scalar_arg(args, index, source))
+                .collect::<Option<Vec<_>>>()?;
+            super::temporal::sql_temporal_function(name, &values)
+        }
+        "CRON" | "CRON_NEXT" | "CRON_OVERLAPS" | "TEMPERATURE" | "TEMPERATURE_UNIT"
+        | "TEMPERATURE_VALUE" | "JSON_PARSE" | "JSON_EXTRACT" | "JSON_EXTRACT_TEXT"
+        | "CONTAINS" | "JSON_SET" | "JSON_ARRAY_LENGTH" | "JSON_TYPEOF" | "JSON_VALID"
+        | "JSON_ARRAY" | "JSON_OBJECT" | "STARTS_WITH" | "STRPOS" | "ASCII" | "CHR"
+        | "TRANSLATE" | "SPLIT_PART" | "__COLLATE_C" => {
             let values = (0..args.len())
                 .map(|index| resolve_scalar_arg(args, index, source))
                 .collect::<Option<Vec<_>>>()?;

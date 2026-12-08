@@ -5,11 +5,18 @@ use crate::{DataType, Value};
 
 pub const ARRAY_CONSTRUCTOR: &str = "__SQL_ARRAY";
 pub const ARRAY_CAST: &str = "__SQL_ARRAY_CAST";
+pub const ARRAY_SUBSCRIPT: &str = "__SQL_ARRAY_SUBSCRIPT";
 
 pub fn is_array_function(name: &str) -> bool {
-    [ARRAY_CONSTRUCTOR, ARRAY_CAST, "CARDINALITY", "ARRAY_LENGTH"]
-        .iter()
-        .any(|function| name.eq_ignore_ascii_case(function))
+    [
+        ARRAY_CONSTRUCTOR,
+        ARRAY_CAST,
+        ARRAY_SUBSCRIPT,
+        "CARDINALITY",
+        "ARRAY_LENGTH",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
 }
 
 pub fn evaluate_array_function(name: &str, arguments: &[Value]) -> Result<Value, &'static str> {
@@ -32,6 +39,15 @@ pub fn evaluate_array_function(name: &str, arguments: &[Value]) -> Result<Value,
         (ARRAY_CAST, [target, Value::Array(elements)]) => {
             coerce_elements(elements, element_type(target)?)
         }
+        (
+            ARRAY_SUBSCRIPT,
+            [Value::Array(elements), Value::Integer(index) | Value::BigInt(index)],
+        ) => Ok(index
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| elements.get(index).cloned())
+            .unwrap_or(Value::Null)),
+        (ARRAY_SUBSCRIPT, [Value::Null, _] | [_, Value::Null]) => Ok(Value::Null),
         ("CARDINALITY", [Value::Array(elements)]) => array_size(elements),
         ("ARRAY_LENGTH", [Value::Array(elements), Value::Integer(1)]) if !elements.is_empty() => {
             array_size(elements)

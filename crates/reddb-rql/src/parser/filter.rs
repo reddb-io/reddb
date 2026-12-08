@@ -468,6 +468,7 @@ impl<'a> Parser<'a> {
                     | Token::Arrow
                     | Token::ArrowText
                     | Token::JsonContains
+                    | Token::LBracket
             ),
             // Minus is ambiguous — `-5` is a literal, `-col` is an
             // expression. The legacy `parse_value` already handles
@@ -516,10 +517,11 @@ impl<'a> Parser<'a> {
                 | Token::Arrow
                 | Token::ArrowText
                 | Token::JsonContains
+                | Token::LBracket
                 | Token::Is
                 | Token::Between
                 | Token::In
-        )
+        ) || matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("AT"))
     }
 
     /// Parse either a literal Value or a FieldRef. Used by BETWEEN

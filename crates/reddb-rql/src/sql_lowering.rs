@@ -66,12 +66,29 @@ pub fn is_sql_json_function(name: &str) -> bool {
     .any(|function| name.eq_ignore_ascii_case(function))
 }
 
+pub fn is_sql_temporal_function(name: &str) -> bool {
+    [
+        "__SQL_LOCAL_TIMESTAMP",
+        "__SQL_LOCAL_TIMESTAMP_TEXT",
+        "__SQL_LOCAL_TO_ZONED",
+        "__SQL_ZONED_TO_LOCAL",
+        "__SQL_FIXED_INTERVAL",
+        "DATE_TRUNC",
+        "DATE_BIN",
+        "EXTRACT",
+        "MAKE_INTERVAL_SECS",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
+}
+
 pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
     if matches!(
         name.to_ascii_uppercase().as_str(),
         "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART"
     ) || reddb_types::sql_array::is_array_function(name)
         || is_sql_json_function(name)
+        || is_sql_temporal_function(name)
     {
         // These functions need empty and numeric-looking text to stay text,
         // and their arguments can contain ordinary SQL expressions.
