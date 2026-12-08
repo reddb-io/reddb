@@ -19,6 +19,11 @@ CONDITIONAL_FORMS = [
         INSERT INTO vocabulary_extremes VALUES (1,3),(2,4),(3,NULL);
         SELECT id, GREATEST(score,2), LEAST(score,3) FROM vocabulary_extremes ORDER BY id;
         SELECT id FROM vocabulary_extremes WHERE GREATEST(score,2) >= 3 ORDER BY id;
+        CREATE TABLE vocabulary_extreme_join (id INTEGER PRIMARY KEY, score INTEGER);
+        INSERT INTO vocabulary_extreme_join VALUES (1,3),(2,4);
+        SELECT l.id, NULLIF(r.score,3), GREATEST(r.score,2)
+        FROM vocabulary_extremes AS l LEFT JOIN vocabulary_extreme_join AS r ON l.id=r.id
+        ORDER BY l.id;
     """),
 ]
 
