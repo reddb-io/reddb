@@ -260,7 +260,7 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
         }
         if matches!(name, "CHR" | "SPLIT_PART") {
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
-                .map_err(crate::RedDBError::Query);
+                .map_err(|message| crate::RedDBError::Query(message.into()));
         }
         Ok(
             reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(

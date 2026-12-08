@@ -178,7 +178,7 @@ pub enum EvalError {
         reason: String,
     },
     InvalidRegularExpression,
-    InvalidTextFunctionArgument(String),
+    InvalidTextFunctionArgument(&'static str),
     RegexArgumentType,
     CronFailed(String),
     ExistsFailed(String),

@@ -3200,10 +3200,12 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         "field position must not be zero" | "character number must be positive"
     ) {
         "22023" // invalid_parameter_value
-    } else if detail == "null character not permitted"
-        || detail.starts_with("requested character not valid for encoding:")
-        || detail.starts_with("requested character too large for encoding:")
-    {
+    } else if matches!(
+        detail,
+        "null character not permitted"
+            | "requested character not valid for encoding"
+            | "requested character too large for encoding"
+    ) {
         "54000" // program_limit_exceeded
     } else if detail == "operator ~ requires text operands"
         || detail.starts_with("operator isdistinctfrom not defined for ")

@@ -90,7 +90,10 @@ pub(crate) fn postgres_text_search(name: &str, arguments: &[Value]) -> Option<Va
     }
 }
 
-pub fn postgres_text_function(name: &str, arguments: &[Value]) -> Result<Option<Value>, String> {
+pub fn postgres_text_function(
+    name: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, &'static str> {
     use Value::{BigInt, Integer, Null, Text};
 
     let value = match (name, arguments) {
@@ -111,17 +114,15 @@ pub fn postgres_text_function(name: &str, arguments: &[Value]) -> Result<Option<
     Ok(Some(value))
 }
 
-fn postgres_chr(code: i64) -> Result<char, String> {
+fn postgres_chr(code: i64) -> Result<char, &'static str> {
     match code {
-        ..0 => Err("character number must be positive".into()),
-        0 => Err("null character not permitted".into()),
-        0x110000.. => Err(format!(
-            "requested character too large for encoding: {code}"
-        )),
+        ..0 => Err("character number must be positive"),
+        0 => Err("null character not permitted"),
+        0x110000.. => Err("requested character too large for encoding"),
         _ => u32::try_from(code)
             .ok()
             .and_then(char::from_u32)
-            .ok_or_else(|| format!("requested character not valid for encoding: {code}")),
+            .ok_or("requested character not valid for encoding"),
     }
 }
 
@@ -138,9 +139,13 @@ fn translate_text(text: &str, from: &str, to: &str) -> String {
         .collect()
 }
 
-fn split_part_text<'a>(text: &'a str, delimiter: &str, position: i64) -> Result<&'a str, String> {
+fn split_part_text<'a>(
+    text: &'a str,
+    delimiter: &str,
+    position: i64,
+) -> Result<&'a str, &'static str> {
     if position == 0 {
-        return Err("field position must not be zero".into());
+        return Err("field position must not be zero");
     }
     if delimiter.is_empty() {
         return Ok(if matches!(position, -1 | 1) { text } else { "" });
