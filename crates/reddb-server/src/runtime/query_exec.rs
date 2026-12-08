@@ -367,7 +367,10 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
 }
 
 fn is_projection_function(name: &str) -> bool {
-    if name == reddb_rql::sql_lowering::AGGREGATE_FILTER
+    if matches!(
+        name,
+        reddb_rql::sql_lowering::AGGREGATE_FILTER | reddb_rql::sql_lowering::ARRAY_AGG_DISTINCT
+    ) || reddb_rql::sql_lowering::array_agg_order(name).is_some()
         || reddb_types::sql_array::is_array_function(name)
         || reddb_rql::sql_lowering::is_sql_json_function(name)
         || reddb_rql::sql_lowering::is_sql_temporal_function(name)
@@ -385,7 +388,7 @@ fn is_projection_function(name: &str) -> bool {
             name.as_str(),
             "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
                 | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
-                | "__COLLATE_C"
+                | "__COLLATE_C" | "ILIKE"
                 | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
                 | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
                 | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"
