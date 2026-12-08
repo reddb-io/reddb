@@ -214,10 +214,10 @@ impl PartialEq for ExprSubquery {
 }
 
 impl Expr {
-    /// Array operand of PostgreSQL quantified equality using ANY or SOME.
+    /// Array operand of the PostgreSQL spelling of quantified equality.
     pub fn any_array_operand(&self) -> Option<&Expr> {
         if let Self::FunctionCall { name, args, .. } = self {
-            if name.eq_ignore_ascii_case("ANY") || name.eq_ignore_ascii_case("SOME") {
+            if name.eq_ignore_ascii_case("ANY") {
                 if let [array] = args.as_slice() {
                     return Some(array);
                 }
