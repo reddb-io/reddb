@@ -34,6 +34,7 @@ use super::super::promotion_pool::{
 // with other tests in the harness's parallel executor.
 #[cfg(test)]
 thread_local! {
+    static PROMOTION_DECODED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static PUT_PREPARED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static EFFECTIVE_EXPIRY_COMPUTE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1686,10 +1687,11 @@ impl BlobCache {
         shard_idx: usize,
     ) -> Option<BlobCacheHit> {
         let l2 = self.l2.as_ref()?;
+        let epoch = l2.publication_epoch();
         let entry = l2.get(key, now_ms, namespace_generation)?;
         let hit = entry.hit();
         if self.should_promote_l2_hit(key, shard_idx) {
-            self.do_l1_promotion_sync(key, entry, shard_idx);
+            self.do_l1_promotion_sync(key, entry, shard_idx, epoch);
         }
         Some(hit)
     }
@@ -1703,14 +1705,30 @@ impl BlobCache {
         }
     }
 
-    /// Pure L1 install bookkeeping: shard write-lock, byte accounting,
-    /// eviction loop. Extracted so the async promotion pool can call it
-    /// from a worker (issue #193, lane 1/5).
-    ///
-    /// This is intentionally side-effect-only — it does not touch hit/miss
-    /// stats (the caller already counted the hit) and does not return the
-    /// `BlobCacheHit` (the caller already handed bytes to the user).
-    fn do_l1_promotion_sync(&self, key: &BlobCacheKey, entry: Entry, shard_idx: usize) {
+    /// Install a decoded L2 hit for the synchronous or worker promotion path.
+    fn do_l1_promotion_sync(&self, key: &BlobCacheKey, entry: Entry, shard_idx: usize, epoch: u64) {
+        #[cfg(test)]
+        if let Some(hook) = PROMOTION_DECODED_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+        // An overlapping GET may return the old bytes, but must never install
+        // them after a replacement, TTL change, or invalidation. Promotion is
+        // optional; skip it if a publication is in flight.
+        let publication = if let Some(store) = &self.internal_store {
+            let Some(guard) = store.vault_publication_lock.try_lock() else {
+                return;
+            };
+            if self
+                .l2
+                .as_ref()
+                .is_none_or(|l2| l2.publication_epoch() != epoch)
+            {
+                return;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let entry_charge = entry.l1_charge_bytes;
         let mut shard = self.shards[shard_idx].write();
         let outcome = shard.insert(key.clone(), entry);
@@ -1727,6 +1745,7 @@ impl BlobCache {
                 .fetch_sub(old_charge - entry_charge, Ordering::Relaxed);
         }
         drop(shard);
+        drop(publication);
         self.evict_namespace_until_within_budget(&key.namespace, shard_idx);
         self.evict_until_within_budget(shard_idx);
     }
@@ -1744,9 +1763,10 @@ impl BlobCache {
         let cache_key = BlobCacheKey::new(req.namespace.as_str(), req.key.as_str());
         let now_ms = unix_now_ms();
         let namespace_generation = self.current_generation(req.namespace.as_str());
+        let epoch = l2.publication_epoch();
         if let Some(entry) = l2.get(&cache_key, now_ms, namespace_generation) {
             let shard_idx = self.shard_index(&cache_key);
-            self.do_l1_promotion_sync(&cache_key, entry, shard_idx);
+            self.do_l1_promotion_sync(&cache_key, entry, shard_idx, epoch);
         }
         Ok(())
     }

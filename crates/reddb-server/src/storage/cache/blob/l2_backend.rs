@@ -4,6 +4,10 @@ use super::l2::BlobCacheL2;
 use crate::storage::cache::compressor::Compressed;
 
 pub(super) trait BlobCacheL2Backend: Send + Sync {
+    // The standalone backend has no owning store publication fence.
+    fn publication_epoch(&self) -> u64 {
+        0
+    }
     fn namespace_generation(&self, namespace: &str) -> Option<u64>;
     fn set_namespace_generation(&self, namespace: &str, generation: u64) -> Result<(), CacheError>;
     fn invalidate_namespace(&self, namespace: &str, generation: u64) -> Result<(), CacheError> {
