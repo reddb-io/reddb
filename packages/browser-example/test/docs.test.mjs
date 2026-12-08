@@ -112,7 +112,7 @@ test('every indexed result resolves to a published documentation section', async
 test('WebMCP reads a published contract and runs the linked private graph', async () => {
   const agentBrowser = await chromium.launch({
     channel: process.env.REDDB_DOCS_TEST_BROWSER === 'chrome' ? 'chrome' : undefined,
-    args: ['--enable-features=WebMCPTesting', '--enable-blink-features=WebMCP,WebMCPTesting'],
+    args: ['--enable-features=WebMCP,WebMCPTesting'],
   })
   try {
     const page = await agentBrowser.newPage()
