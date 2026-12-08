@@ -295,7 +295,7 @@ fn bound_delete_returning_respects_read_and_delete_policies() {
     let rt = rt();
     for sql in [
         "CREATE TABLE protected_rows (id INTEGER PRIMARY KEY, label TEXT)",
-        "INSERT INTO protected_rows VALUES (1,'visible'),(2,'hidden'),(3,'retained')",
+        "INSERT INTO protected_rows (id,label) VALUES (1,'visible'),(2,'hidden'),(3,'retained')",
         "CREATE POLICY readable ON protected_rows FOR SELECT USING (id != 2)",
         "CREATE POLICY deletable ON protected_rows FOR DELETE USING (id != 3)",
         "ALTER TABLE protected_rows ENABLE ROW LEVEL SECURITY",
