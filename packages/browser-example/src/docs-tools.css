@@ -101,4 +101,19 @@ dialog .visualization { margin-inline: var(--inset); }
   .docs-dock :is(a,button) { gap: 0; min-height: max(2.75rem, var(--reddb-spatial-target-min)); padding-block: 0; }
   .docs-dock button[aria-expanded="true"] { background: var(--reddb-color-neutral-200); }
 }
+@media (max-width: 38rem) {
+  .drawer-title .explorer-resize { display: none; }
+}
+@media (width < 32rem) {
+  .docs-dock ul { gap: 0; padding: 0; }
+  .docs-dock li { flex: 1 1 auto; min-width: var(--reddb-spatial-target-min); }
+  .docs-dock [data-nav-item] > span { max-width: 100%; }
+  [data-developer-panel] [data-tabs-header]:has(> button[aria-expanded]) { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  [data-developer-panel] [data-tabs-header] > button[aria-expanded] { display: block; max-width: 100%; justify-self: start; overflow: hidden; text-overflow: ellipsis; text-align: start; white-space: nowrap; }
+  [data-developer-panel] [data-tabs-header]:has(> button[aria-expanded]) > [role=tablist] { grid-column: 1 / -1; grid-row: 2; }
+  .query-console { height: auto; min-height: 100%; }
+  .query-history { flex: 1 0 auto; }
+  .query-history > div { height: auto; grid-template-rows: auto auto; }
+  .query-history [aria-label="Request list"] { max-height: 12rem; }
+}
 :focus-visible { outline: 2px solid var(--reddb-color-blue-600); outline-offset: 2px; }

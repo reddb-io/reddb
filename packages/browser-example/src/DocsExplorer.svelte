@@ -95,7 +95,7 @@
 <Drawer bind:open onopenchange={value => { if (!value) closed() }} title="Data explorer" side="right" class={'explorer' + (wide ? ' wide' : '')}>
   {#snippet header({ close })}
     <div class="tools-row drawer-title"><h2>Data explorer</h2>
-      <Button variant="secondary" aria-pressed={wide} onclick={() => wide = !wide}>{wide ? 'Restore size' : 'Maximize explorer'}</Button>
+      <Button class="explorer-resize" variant="secondary" aria-pressed={wide} onclick={() => wide = !wide}>{wide ? 'Restore size' : 'Maximize explorer'}</Button>
       <Button variant="ghost" onclick={close}>Close explorer</Button>
     </div>
   {/snippet}
