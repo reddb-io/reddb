@@ -432,7 +432,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Expect a case-insensitive identifier (error if not found)
-    fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
+    pub(super) fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
         if self.consume_ident_ci(expected)? {
             Ok(())
         } else {

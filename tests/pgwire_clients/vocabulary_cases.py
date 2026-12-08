@@ -17,6 +17,11 @@ STRING_SEARCH_FORMS = [
     """),
 ]
 
+FETCH_FIRST_FORM = ("select", "fetch_first", """
+    WITH items (id) AS (VALUES (2),(1))
+    SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY;
+""")
+
 SQL_FORMS = [
     ("expressions", "nullif", "SELECT NULLIF(3,3), NULLIF(3,4), NULLIF(3,NULL);"),
     ("expressions", "greatest_least", "SELECT GREATEST(1,NULL,3), LEAST(3,1,NULL);"),
@@ -57,10 +62,7 @@ SQL_FORMS = [
         SELECT items.id, x.doubled FROM items CROSS JOIN LATERAL
         (SELECT items.id*2 AS doubled) AS x ORDER BY items.id;
     """),
-    ("select", "fetch_first", """
-        WITH items (id) AS (VALUES (2),(1))
-        SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY;
-    """),
+    FETCH_FIRST_FORM,
     ("select", "grouping_sets", """
         WITH items (id) AS (VALUES (1),(1),(2))
         SELECT id,count(*) FROM items GROUP BY GROUPING SETS ((id),())

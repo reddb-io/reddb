@@ -1116,12 +1116,11 @@ fn bind_validated_parameters(
                     got: params.len(),
                 })?;
                 let n = match value {
-                    Value::Integer(n) if *n > 0 => *n as u64,
-                    Value::UnsignedInteger(n) if *n > 0 => *n,
-                    Value::BigInt(n) if *n > 0 => *n as u64,
-                    Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
+                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => *n as u64,
+                    Value::UnsignedInteger(n) => *n,
+                    Value::Integer(_) | Value::BigInt(_) => {
                         return Err(UserParamError::TypeMismatch {
-                            slot: "SELECT LIMIT parameter (must be > 0)",
+                            slot: "SELECT LIMIT parameter (must be >= 0)",
                             got: value_variant_name(value),
                         });
                     }
@@ -2356,14 +2355,18 @@ mod tests {
     }
 
     #[test]
-    fn bind_select_limit_rejects_zero() {
+    fn bind_select_limit_accepts_zero_and_rejects_negative() {
         let q = parse("SELECT * FROM users LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
+        let QueryExpr::Table(bound) = bind(&q, &[Value::Integer(0)]).unwrap() else {
+            panic!("expected a table query");
+        };
+        assert_eq!(bound.limit, Some(0));
+        let err = bind(&q, &[Value::Integer(-1)]).unwrap_err();
         assert!(
             matches!(
                 err,
                 UserParamError::TypeMismatch {
-                    slot: "SELECT LIMIT parameter (must be > 0)",
+                    slot: "SELECT LIMIT parameter (must be >= 0)",
                     ..
                 }
             ),
