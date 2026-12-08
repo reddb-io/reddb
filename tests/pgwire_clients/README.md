@@ -120,3 +120,18 @@ done
 4. Set a unique `application_name` in the client connection string.
 5. Add the expected statements for that application name to `assert_extended.py`.
 6. Run `bash tests/pgwire_clients/run.sh` and confirm the final frame audit passes.
+
+## PostgreSQL SQL vocabulary
+
+```sh
+python3 tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --json vocabulary.json
+```
+
+The corpus in vocabulary_cases.py compares individual SQL forms against a
+pinned PostgreSQL image. Each form counts once and matches when its
+statements succeed and its result rows agree with PostgreSQL. Invalid
+controls and transport failures are reported as test errors. A rejected
+form or a different result is a compatibility gap. The percentage applies
+to the measured corpus. The same form identifiers can be used to compare
+revisions and PostgreSQL versions. Confirmed string-search forms also run
+in client_matrix.py as regression gates.

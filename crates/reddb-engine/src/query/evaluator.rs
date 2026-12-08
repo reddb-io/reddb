@@ -919,6 +919,11 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
                 args: vec![other.data_type()],
             }),
         },
+        "STARTS_WITH" | "STRPOS" => super::runtime::text::postgres_text_search(name, args)
+            .ok_or_else(|| EvalError::UnknownFunction {
+                name: name.into(),
+                args: args.iter().map(Value::data_type).collect(),
+            }),
         "OCTET_LENGTH" => match &args[0] {
             Value::Text(s) => Ok(Value::Integer(s.len() as i64)),
             Value::Blob(b) => Ok(Value::Integer(b.len() as i64)),
