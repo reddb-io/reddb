@@ -2772,6 +2772,10 @@ impl RedDBRuntime {
                 // views. The recursion yields the final QueryExpr we need
                 // to merge the outer's filter / limit / offset into.
                 let inner_expr = self.rewrite_view_refs_inner((*view.query).clone());
+                if !tq.distinct_on.is_empty() || !tq.grouping_sets.is_empty() {
+                    tq.source = Some(TableSource::Subquery(Box::new(inner_expr)));
+                    return QueryExpr::Table(tq);
+                }
 
                 // Phase 5: when the body is a Table we merge the outer
                 // TableQuery's WHERE / LIMIT / OFFSET into it so stacked

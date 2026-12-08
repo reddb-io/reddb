@@ -1,5 +1,5 @@
 use reddb_rql::ast::{Expr, FieldRef, JoinQuery, QueryExpr, SelectItem, TableQuery, TableSource};
-use reddb_rql::sql_lowering::{effective_table_filter, filter_to_expr, render_expr_label};
+use reddb_rql::sql_lowering::{filter_to_expr, render_expr_label};
 
 use super::super::having_exists::rewrite_expr;
 use super::super::record_search::merge_join_records;
@@ -80,8 +80,11 @@ fn bind_outer_row(
     if !bound.select_items.is_empty() {
         bound.columns.clear();
     }
-    if let Some(filter) = effective_table_filter(inner) {
-        let mut predicate = filter_to_expr(&filter);
+    if let Some(mut predicate) = inner
+        .where_expr
+        .clone()
+        .or_else(|| inner.filter.as_ref().map(filter_to_expr))
+    {
         rewrite_expr(&mut predicate, &mut replace)?;
         bound.where_expr = Some(predicate);
         bound.filter = None;
