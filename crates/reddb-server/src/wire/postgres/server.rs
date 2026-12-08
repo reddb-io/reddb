@@ -968,7 +968,7 @@ fn prepare_statement(
     let plan = (!sql.is_empty() && metadata.is_none()).then(|| {
         prepared_registry.prepare(
             runtime,
-            locking_select(&sql).map_or(sql.as_str(), |(base, _)| base),
+            locking_select(&sql).map_or(sql.as_str(), |lock| lock.body),
         )
     });
     let prepared_query = match plan.transpose() {
@@ -1229,7 +1229,7 @@ where
             } {
                 // Describe needs the output schema. Only Execute may take a row lock.
                 let lock = locking_select(&portal.sql);
-                let sql = lock.map_or(portal.sql.as_str(), |(base, _)| base);
+                let sql = lock.as_ref().map_or(portal.sql.as_str(), |lock| lock.body);
                 let result = match execute_pg_query_result(
                     runtime,
                     auth_context,
@@ -1460,31 +1460,44 @@ fn bind_pg_params(
         .collect()
 }
 
-fn locking_select(sql: &str) -> Option<(&str, bool)> {
+struct PgLockingSelect<'a> {
+    body: &'a str,
+    relation: Option<String>,
+    nowait: bool,
+}
+
+fn locking_select(sql: &str) -> Option<PgLockingSelect<'_>> {
     use reddb_rql::lexer::{Lexer, Token};
     let sql = sql.trim().trim_end_matches(';').trim_end();
     if !sql.get(..6)?.eq_ignore_ascii_case("select")
-        || !(sql
-            .get(sql.len().saturating_sub(6)..)?
-            .eq_ignore_ascii_case("update")
-            || sql
-                .get(sql.len().saturating_sub(6)..)?
-                .eq_ignore_ascii_case("nowait"))
+        || !sql
+            .as_bytes()
+            .windows(3)
+            .any(|word| word.eq_ignore_ascii_case(b"for"))
     {
         return None;
     }
     let tokens = Lexer::new(sql).tokenize().ok()?;
-    let (_, tokens) = tokens.split_last()?;
+    let (_, mut tokens) = tokens.split_last()?;
     let nowait =
         matches!(&tokens.last()?.token, Token::Ident(word) if word.eq_ignore_ascii_case("NOWAIT"));
-    let tokens = if nowait {
-        &tokens[..tokens.len() - 1]
-    } else {
-        tokens
+    if nowait {
+        tokens = &tokens[..tokens.len() - 1];
+    }
+    let relation = match tokens {
+        [rest @ .., of, name] if of.token == Token::Of => {
+            let name = match &name.token {
+                Token::Ident(name) => name.to_ascii_lowercase(),
+                Token::QuotedIdent(name) => name.clone(),
+                _ => return None,
+            };
+            tokens = rest;
+            Some(name)
+        }
+        _ => None,
     };
     let prefix = match tokens {
-        // RedDB's exclusive writer reservation also protects a NO KEY UPDATE
-        // read against updates and deletes until the transaction ends.
+        // RedDB's exclusive reservation also covers NO KEY UPDATE reads.
         [.., prefix, no, key, strength]
             if prefix.token == Token::For
                 && matches!(&no.token, Token::Ident(word) if word.eq_ignore_ascii_case("NO"))
@@ -1498,7 +1511,11 @@ fn locking_select(sql: &str) -> Option<(&str, bool)> {
         }
         _ => return None,
     };
-    Some((&sql[..prefix.start.offset as usize], nowait))
+    Some(PgLockingSelect {
+        body: &sql[..prefix.start.offset as usize],
+        relation,
+        nowait,
+    })
 }
 
 fn execute_pg_query_result(
@@ -1516,12 +1533,12 @@ fn execute_pg_query_result(
     let bound = executor
         .bind(QueryRequest::prepared(prepared_id, params.to_vec()))
         .map_err(|err| err.to_string())?;
-    if let Some((_, nowait)) = locking_select(sql) {
+    if let Some(lock) = locking_select(sql) {
         let expr = bound.prepared_expr().ok_or("missing locking query plan")?;
         return run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth_context, || {
                 runtime
-                    .select_for_update(expr, nowait)
+                    .select_for_update(expr, lock.relation.as_deref(), lock.nowait)
                     .and_then(|result| runtime.own_query_result(result))
             })
         })
@@ -1999,7 +2016,7 @@ fn pg_qualified_wildcards(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     for (span, _) in stars.iter().rev() {
         shape_sql.replace_range(span.clone(), "1");
     }
-    let syntax = locking_select(&shape_sql).map_or(shape_sql.as_str(), |(body, _)| body);
+    let syntax = locking_select(&shape_sql).map_or(shape_sql.as_str(), |lock| lock.body);
     let shape = reddb_rql::modes::parse_multi(syntax).ok()?;
     let mut nodes = vec![&shape];
     let mut inputs = Vec::new();
@@ -2259,14 +2276,14 @@ where
         return Ok(());
     }
 
-    if let Some((base, nowait)) = locking_select(sql) {
+    if let Some(lock) = locking_select(sql) {
         let result = run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth_context, || {
-                reddb_rql::modes::parse_multi(base)
+                reddb_rql::modes::parse_multi(lock.body)
                     .map_err(|err| err.to_string())
                     .and_then(|expr| {
                         runtime
-                            .select_for_update(&expr, nowait)
+                            .select_for_update(&expr, lock.relation.as_deref(), lock.nowait)
                             .and_then(|res| runtime.own_query_result(res))
                             .map_err(|err| err.to_string())
                     })

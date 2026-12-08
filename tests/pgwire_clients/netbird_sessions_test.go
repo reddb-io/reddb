@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func netbirdPeerDatabase(t *testing.T) (context.Context, *pgx.Conn) {
@@ -176,4 +178,59 @@ func TestNetBirdOrphanInstances(t *testing.T) {
 		}
 	}
 	check([]string{"a", "z"})
+}
+
+func TestNetBirdPeerReadLocksOnlyPeer(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	for _, sql := range []string{
+		"INSERT INTO nb_management_instances (id,last_seen) VALUES ('live',CURRENT_TIMESTAMP)",
+		"INSERT INTO nb_peer_connections (peer_id,account_id,instance_id,session_started_at,last_seen) VALUES ('peer-1','account','live',200,CURRENT_TIMESTAMP)",
+	} {
+		if _, err := conn.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+
+	// takePeerWithConnection re-reads the stored peer and locks only its
+	// row when Sync discovers a metadata change.
+	const q = `SELECT nb_peers.*, pc.session_started_at AS conn_session_started_at,
+		pc.last_seen AS conn_last_seen, mi.last_seen AS conn_instance_last_seen
+		FROM nb_peers LEFT JOIN nb_peer_connections pc ON pc.peer_id = nb_peers.id
+		LEFT JOIN nb_management_instances mi ON mi.id = pc.instance_id
+		WHERE nb_peers.id = $1 LIMIT $2 FOR UPDATE OF "nb_peers"`
+	var id, account string
+	var session int64
+	var lastSeen, heartbeat time.Time
+	if err := tx.QueryRow(ctx, q, "peer-1", int64(1)).Scan(&id, &account, &session, &lastSeen, &heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	if id != "peer-1" || account != "account" || session != 200 || lastSeen.IsZero() || heartbeat.IsZero() {
+		t.Fatalf("locked peer: %s %s %d %s %s", id, account, session, lastSeen, heartbeat)
+	}
+
+	other, err := pgx.ConnectConfig(ctx, conn.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close(ctx)
+	if _, err := other.Exec(ctx, "SELECT * FROM nb_peer_connections WHERE peer_id = 'peer-1' FOR UPDATE NOWAIT"); err != nil {
+		t.Fatalf("connection row must remain available: %v", err)
+	}
+	const peerLock = "SELECT * FROM nb_peers WHERE id = 'peer-1' FOR UPDATE NOWAIT"
+	_, err = other.Exec(ctx, peerLock)
+	var pgError *pgconn.PgError
+	if !errors.As(err, &pgError) || pgError.Code != "55P03" {
+		t.Fatalf("peer row must be locked, got %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Exec(ctx, peerLock); err != nil {
+		t.Fatalf("peer lock must be released after commit: %v", err)
+	}
 }

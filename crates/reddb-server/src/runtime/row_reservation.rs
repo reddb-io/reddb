@@ -108,18 +108,69 @@ impl RedDBRuntime {
 }
 
 impl RedDBRuntime {
-    /// Lock the logical identities returned by a single-table SELECT * across MVCC versions.
+    /// Reserve the projected row identities, then read again under the reservation.
     pub(crate) fn select_for_update(
         &self,
         expr: &reddb_rql::ast::QueryExpr,
+        relation: Option<&str>,
         nowait: bool,
     ) -> RedDBResult<super::RuntimeQueryResult> {
-        use reddb_rql::ast::{Projection, QueryExpr, SelectItem};
+        use reddb_rql::ast::{Expr, FieldRef, Projection, QueryExpr, SelectItem, TableSource};
         use reddb_types::Value;
+
         let unsupported =
             || RedDBError::Query("FOR UPDATE requires SELECT * on one declared table".into());
-        let QueryExpr::Table(query) = expr else {
-            return Err(unsupported());
+        let joined;
+        let (query, identity, read_expr) = match (expr, relation) {
+            (QueryExpr::Table(query), relation)
+                if relation
+                    .is_none_or(|name| query.alias.as_deref().unwrap_or(&query.table) == name)
+                    && matches!(query.source, None | Some(TableSource::Name(_)))
+                    && query.as_of.is_none()
+                    && !query.distinct
+                    && query.group_by.is_empty()
+                    && query.having.is_none()
+                    && query.having_expr.is_none()
+                    && query.group_by_exprs.is_empty()
+                    && matches!(query.select_items.as_slice(), [SelectItem::Wildcard] | [])
+                    && matches!(query.columns.as_slice(), [] | [Projection::All]) =>
+            {
+                (query, "rid".to_owned(), expr)
+            }
+            (QueryExpr::Join(join), Some(relation))
+                if join.group_by.is_empty()
+                    && join.having.is_none()
+                    && !join.return_items.is_empty()
+                    && join
+                        .return_items
+                        .iter()
+                        .all(|item| matches!(item, SelectItem::Expr { .. })) =>
+            {
+                if reddb_rql::sql_lowering::effective_join_projections(join)
+                    .iter()
+                    .any(|p| {
+                        matches!(p, Projection::Window { .. })
+                            || reddb_engine::query::runtime::aggregation::has_aggregate_projections(
+                                std::slice::from_ref(p),
+                            )
+                    })
+                {
+                    return Err(unsupported());
+                }
+                let query = joined_lock_target(expr, relation)?;
+                let mut read = join.clone();
+                let identity = format!("__reddb_lock_{}", crate::crypto::uuid::Uuid::new_v4());
+                read.return_items.push(SelectItem::Expr {
+                    expr: Expr::Column {
+                        field: FieldRef::column(relation, "rid"),
+                        span: reddb_rql::ast::Span::synthetic(),
+                    },
+                    alias: Some(identity.clone()),
+                });
+                joined = QueryExpr::Join(read);
+                (query, identity, &joined)
+            }
+            _ => return Err(unsupported()),
         };
         let contract = self
             .db()
@@ -127,17 +178,7 @@ impl RedDBRuntime {
             .ok_or_else(unsupported)?;
         let def = contract.table_def.as_ref().ok_or_else(unsupported)?;
         let column = def.columns.first().ok_or_else(unsupported)?;
-        if query.as_of.is_some()
-            || query.distinct
-            || !query.group_by.is_empty()
-            || query.having.is_some()
-            || !query.group_by_exprs.is_empty()
-            || !matches!(query.select_items.as_slice(), [SelectItem::Wildcard] | [])
-            || !matches!(query.columns.as_slice(), [] | [Projection::All])
-        {
-            return Err(unsupported());
-        }
-        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let quote = |s: &str| format!(""{}"", s.replace('"', """"));
         let table = quote(&query.table);
         let key = quote(&column.name);
         let privilege = reddb_rql::modes::parse_multi(&format!("UPDATE {table} SET {key} = {key}"))
@@ -149,7 +190,7 @@ impl RedDBRuntime {
                 .result
                 .records
                 .iter()
-                .map(|row| match row.get("rid") {
+                .map(|row| match row.get(&identity) {
                     Some(Value::UnsignedInteger(id)) => Ok(EntityId::new(*id)),
                     Some(Value::Integer(id)) if *id >= 0 => Ok(EntityId::new(*id as u64)),
                     _ => Err(RedDBError::Internal(
@@ -158,26 +199,36 @@ impl RedDBRuntime {
                 })
                 .collect()
         };
-        let before = self.execute_query_expr(expr.clone())?;
+        let before = self.execute_query_expr(read_expr.clone())?;
         let mut ids = identities(&before)?;
         ids.sort_unstable();
+        ids.dedup();
         drop(before);
         let _reservation = self.reserve_table_rows(&query.table, ids.clone(), true, nowait)?;
-        let mut result = self.execute_query_expr(expr.clone())?;
+        let mut result = self.execute_query_expr(read_expr.clone())?;
         let mut after = identities(&result)?;
         after.sort_unstable();
+        after.dedup();
         if after != ids {
             return Err(RedDBError::Query(
                 "concurrent row change during locking lookup".into(),
             ));
         }
-        // Keep the storage identity for the lock checks above. Expose only
-        // the declared SQL columns in the result, in declaration order.
-        let columns: Vec<_> = contract
-            .declared_columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
+
+        let columns: Vec<_> = match expr {
+            QueryExpr::Join(_) => result
+                .result
+                .columns
+                .iter()
+                .filter(|name| **name != identity)
+                .cloned()
+                .collect(),
+            _ => contract
+                .declared_columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect(),
+        };
         let schema = std::sync::Arc::new(
             columns
                 .iter()
@@ -197,4 +248,43 @@ impl RedDBRuntime {
         result.result.columns = columns;
         Ok(result)
     }
+}
+
+/// Only a non-nullable base table can be reserved by FOR UPDATE OF.
+fn joined_lock_target<'a>(
+    expr: &'a reddb_rql::ast::QueryExpr,
+    name: &str,
+) -> RedDBResult<&'a reddb_rql::ast::TableQuery> {
+    use reddb_rql::ast::{JoinType, QueryExpr, TableSource};
+
+    let mut inputs = vec![(expr, false)];
+    let mut table = None;
+    while let Some((input, nullable)) = inputs.pop() {
+        match input {
+            QueryExpr::Join(join) => {
+                let (left, right) = match join.join_type {
+                    JoinType::FullOuter => (true, true),
+                    JoinType::LeftOuter => (false, true),
+                    JoinType::RightOuter => (true, false),
+                    _ => (false, false),
+                };
+                inputs.push((&join.left, nullable || left));
+                inputs.push((&join.right, nullable || right));
+            }
+            QueryExpr::Table(query) if query.alias.as_deref().unwrap_or(&query.table) == name => {
+                if table.is_some()
+                    || nullable
+                    || query.as_of.is_some()
+                    || !matches!(query.source, None | Some(TableSource::Name(_)))
+                {
+                    return Err(RedDBError::Query(
+                        "FOR UPDATE OF requires one non-nullable base table".into(),
+                    ));
+                }
+                table = Some(query);
+            }
+            _ => {}
+        }
+    }
+    table.ok_or_else(|| RedDBError::Query("FOR UPDATE OF relation does not exist".into()))
 }
