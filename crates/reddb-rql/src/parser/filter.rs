@@ -360,9 +360,10 @@ impl<'a> Parser<'a> {
         // "expected: =, <>, ...".
         let at_clause_boundary = !compared;
         if at_clause_boundary && lhs_field.is_some() {
-            return Ok(crate::sql_lowering::boolean_column_predicate(lhs));
+            return Ok(crate::sql_lowering::strict_boolean_predicate(lhs));
         }
-        if (at_clause_boundary && expr_is_booleanish(&lhs))
+        if (at_clause_boundary
+            && (expr_is_booleanish(&lhs) || crate::sql_lowering::is_coalesce_call(&lhs)))
             || (!compared
                 && matches!(
                     lhs,

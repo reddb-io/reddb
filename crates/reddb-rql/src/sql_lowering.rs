@@ -726,7 +726,10 @@ pub fn effective_join_projections(query: &JoinQuery) -> Vec<Projection> {
 
 pub fn expr_to_filter(expr: &Expr) -> Filter {
     match expr {
-        Expr::Column { .. } => boolean_column_predicate(expr.clone()),
+        Expr::Column { .. } => strict_boolean_predicate(expr.clone()),
+        Expr::FunctionCall { .. } if is_coalesce_call(expr) => {
+            strict_boolean_predicate(expr.clone())
+        }
         Expr::BinaryOp { op, lhs, rhs, .. } => match op {
             BinOp::And => Filter::And(Box::new(expr_to_filter(lhs)), Box::new(expr_to_filter(rhs))),
             BinOp::Or => Filter::Or(Box::new(expr_to_filter(lhs)), Box::new(expr_to_filter(rhs))),
@@ -895,11 +898,15 @@ pub fn boolean_expr_projection(expr: Expr) -> Projection {
     )
 }
 
-pub(crate) fn boolean_column_predicate(column: Expr) -> Filter {
+pub(crate) fn is_coalesce_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("COALESCE"))
+}
+
+pub(crate) fn strict_boolean_predicate(operand: Expr) -> Filter {
     Filter::CompareExpr {
         lhs: Expr::UnaryOp {
             op: UnaryOp::Not,
-            operand: Box::new(column),
+            operand: Box::new(operand),
             span: Span::synthetic(),
         },
         op: CompareOp::Eq,
@@ -907,7 +914,7 @@ pub(crate) fn boolean_column_predicate(column: Expr) -> Filter {
     }
 }
 
-/// A strict column predicate encoded as a boolean comparison so it survives
+/// A strict boolean predicate encoded as a comparison so it survives
 /// both the Filter and Expr query representations without implicit coercion.
 pub fn boolean_column_test(filter: &Filter) -> Option<(&Expr, bool)> {
     let Filter::CompareExpr {
@@ -926,7 +933,9 @@ pub fn boolean_column_test(filter: &Filter) -> Option<(&Expr, bool)> {
             op: UnaryOp::Not,
             operand,
             ..
-        } if matches!(operand.as_ref(), Expr::Column { .. }) => Some((operand, !expected)),
+        } if matches!(operand.as_ref(), Expr::Column { .. }) || is_coalesce_call(operand) => {
+            Some((operand, !expected))
+        }
         Expr::FunctionCall { name, .. }
             if matches!(
                 name.as_str(),
