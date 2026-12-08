@@ -1339,6 +1339,35 @@ fn serialize_value_json(value: &Value) -> String {
 }
 
 fn try_specialized_compare_filter(lhs: &Expr, op: BinOp, rhs: &Expr) -> Option<Filter> {
+    if let (
+        Expr::FunctionCall { name, args, .. },
+        BinOp::Eq,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            ..
+        },
+    ) = (lhs, op, rhs)
+    {
+        if name.eq_ignore_ascii_case("LIKE") {
+            if matches!(
+                args.as_slice(),
+                [
+                    _,
+                    Expr::Literal {
+                        value: Value::Null,
+                        ..
+                    }
+                ]
+            ) {
+                return Some(Filter::CompareExpr {
+                    lhs: Expr::lit(Value::Null),
+                    op: CompareOp::Eq,
+                    rhs: Expr::lit(Value::Boolean(true)),
+                });
+            }
+            return string_predicate_from_function_call(name, args);
+        }
+    }
     let op = binop_to_compare_op(op);
     match (lhs, rhs) {
         (Expr::Column { field, .. }, Expr::Literal { value, .. }) => Some(Filter::Compare {
