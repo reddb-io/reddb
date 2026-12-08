@@ -94,6 +94,26 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
             }
         };
         match shape {
+            QueryExpr::Table(q) => {
+                for item in &q.select_items {
+                    if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                        reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
+                            if let Expr::Case { branches, .. } = expr {
+                                for (condition, _) in branches {
+                                    infer_comparisons(
+                                        condition,
+                                        table,
+                                        alias,
+                                        &mut |param, name| {
+                                            infer(param, name, false);
+                                        },
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+            }
             QueryExpr::Insert(q) => {
                 for row in &q.value_exprs {
                     for (value, name) in row.iter().zip(&q.columns) {

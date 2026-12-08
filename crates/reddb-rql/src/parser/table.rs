@@ -6,7 +6,9 @@ use crate::ast::{
     QueueSelectQuery, SelectItem, Span, TableQuery, UnaryOp,
 };
 use crate::lexer::Token;
-use crate::sql_lowering::{expr_to_projection, filter_to_expr, select_item_to_projection};
+use crate::sql_lowering::{
+    conditional_max_condition, expr_to_projection, filter_to_expr, select_item_to_projection,
+};
 use reddb_types::types::Value;
 
 fn is_scalar_function(name: &str) -> bool {
@@ -684,7 +686,11 @@ impl<'a> Parser<'a> {
     /// Parse a single projection — supports columns, aggregate functions, and scalar functions
     fn parse_projection(&mut self) -> Result<(SelectItem, Projection), ParseError> {
         let expr = self.parse_expr()?;
-        if contains_nested_aggregate(&expr) && !is_plain_aggregate_expr(&expr) {
+        if contains_nested_aggregate(&expr)
+            && !is_plain_aggregate_expr(&expr)
+            && !conditional_max_condition(&expr)
+                .is_some_and(|condition| !contains_nested_aggregate(condition))
+        {
             return Err(ParseError::new(
                 "aggregate function is not valid inside another expression".to_string(),
                 self.position(),
