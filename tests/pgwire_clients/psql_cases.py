@@ -118,7 +118,7 @@ CASES = [
             r.name AS record_name, r.type AS record_type, 'IN' record_class, r.ttl AS record_ttl, r.content AS record_rdata
         FROM zones
         LEFT JOIN records AS r ON r.zone_id = zones.id
-        WHERE zones.account_id=$1 AND zones.enabled = TRUE
+        WHERE zones.account_id=$1 AND zones.enabled
         ORDER BY zones.id \bind account \g
     """),
     ("concurrent_index", """
