@@ -1,4 +1,4 @@
-//! PostgreSQL's one-dimensional array parameter formats.
+//! PostgreSQL's one-dimensional array wire formats.
 use super::types::{pg_param_to_param_value, PgOid};
 use reddb_types::Value;
 
@@ -24,6 +24,44 @@ pub(super) fn pg_array_element_oid(array_oid: u32) -> Option<u32> {
     ARRAY_OIDS
         .iter()
         .find_map(|(element, array)| (*array == array_oid).then_some(element.as_u32()))
+}
+
+pub(super) fn is_text_array(values: &[Value]) -> bool {
+    values
+        .iter()
+        .all(|value| matches!(value, Value::Text(_) | Value::Null))
+}
+
+pub(super) fn encode_text_array(values: &[Value]) -> Vec<u8> {
+    let mut text = String::from("{");
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        let Value::Text(value) = value else {
+            text.push_str("NULL");
+            continue;
+        };
+        let quote = value.is_empty()
+            || value.eq_ignore_ascii_case("null")
+            || value.chars().any(|character| {
+                character.is_ascii_whitespace() || matches!(character, '{' | '}' | ',' | '"' | '\\')
+            });
+        if quote {
+            text.push('"');
+        }
+        for character in value.chars() {
+            if matches!(character, '"' | '\\') {
+                text.push('\\');
+            }
+            text.push(character);
+        }
+        if quote {
+            text.push('"');
+        }
+    }
+    text.push('}');
+    text.into_bytes()
 }
 
 pub(super) fn decode_array(
