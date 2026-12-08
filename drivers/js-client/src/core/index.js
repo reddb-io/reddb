@@ -26,6 +26,12 @@ export {
 } from './serialization.js'
 export { login, mergeAuthFromUri } from './auth.js'
 export {
+  CREDENTIALS,
+  CredentialPool,
+  bindCredentials,
+  withSessionToken,
+} from './credentials.js'
+export {
   MIN_INSERT_ID_ENGINE_VERSION,
   requireInsertId,
   requireInsertIds,

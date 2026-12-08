@@ -88,6 +88,14 @@ export class RedDBError extends Error {
   readonly name: 'RedDBError'
   readonly code: string
   readonly data: unknown
+  /** HTTP status of a failed `login()` (e.g. `401`, `429`). */
+  readonly status?: number
+  /**
+   * Set when `login()` was rate limited (`code: 'AUTH_LOGIN_RATE_LIMITED'`,
+   * `status: 429`): milliseconds to wait before logging in again, from the
+   * `Retry-After` header (clamped to 1 s..300 s, 5 s when absent).
+   */
+  readonly retryAfterMs?: number
   constructor(code: string, message: string, data?: unknown)
 }
 
@@ -591,10 +599,15 @@ export class RedDB {
  */
 export function connect(uri: string, options?: ConnectOptions): Promise<RedDB>
 
-/** Exchange username + password for a bearer token via /auth/login. */
+/**
+ * Exchange username + password for a bearer token via /auth/login.
+ * HTTP 429 throws `RedDBError` with `code: 'AUTH_LOGIN_RATE_LIMITED'`,
+ * `status: 429` and `retryAfterMs`; do not log in again before it elapses.
+ */
 export function login(
   loginUrl: string,
   credentials: { username: string; password: string },
+  options?: { fetch?: typeof fetch; signal?: AbortSignal; now?: () => number },
 ): Promise<LoginResult>
 
 export interface ParsedUri {

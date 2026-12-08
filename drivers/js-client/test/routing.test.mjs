@@ -272,8 +272,8 @@ test('cancelled pinned binary stream cannot leave stale frames for a later query
   await assert.rejects(client.call('query', { sql: 'SELECT 1' }), { code: 'SESSION_CLOSED' })
   await assert.rejects(client.streamSelect({}), { code: 'SESSION_CLOSED' })
   assert.equal(queries, 1)
-  assert.equal(dials, 1, 'only the initial discovery connection was opened')
-  assert.ok(closed >= 2, 'discovery and interrupted session were closed')
+  assert.equal(dials, 0, 'discovery reused the open session connection')
+  assert.ok(closed >= 1, 'the interrupted session was closed')
   await client.close()
 })
 

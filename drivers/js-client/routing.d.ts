@@ -11,7 +11,7 @@ export interface RoutingReadOptions {
 export class RoutingClient implements RoutingTransport {
   constructor(seed: string, client: RoutingTransport,
     dial: (address: string, signal: AbortSignal) => Promise<RoutingTransport>,
-    protocol: string, options?: { forcePrimary?: boolean; now?: () => number })
+    protocol: string, options?: { forcePrimary?: boolean; now?: () => number; random?: () => number })
   binaryQueryParams: boolean
   initialize(): Promise<this>
   call(method: string, params?: Record<string, unknown>): Promise<any>
