@@ -217,7 +217,7 @@ neither surface selects Theme, Color Scheme, or Density.
 
 ```svelte
 <Filter legend="Availability" {filters} bind:value={availability} />
-<CategoryFilter legend="Categories" {categories} bind:values={selectedCategories} />
+<CategoryFilter legend="Categories" {categories} bind:value={selectedCategories} />
 ```
 
 `Diff` presents caller-computed comparison rows without taking ownership of
@@ -468,6 +468,45 @@ every test here while failing the first `svelte-check` it meets in an
 application; this is what closes that gap (issue #50), and
 `test/consumer-check.test.ts` runs it on every `test` so it cannot reopen.
 
+## Workspace sessions
+
+`createWorkspaceSession(services)` is portable lifecycle and command behavior
+shared by the native Svelte and React entrypoints. Each mount supplies fresh
+services and disposes its own session on unmount. The `/app/workspace` entry
+works in plain TypeScript hosts without loading component or framework types:
+
+```ts
+import { createWorkspaceSession } from "@reddb-io/design-system/app/workspace";
+
+const session = createWorkspaceSession({ documents: new Map() });
+const unsubscribe = session.on("new-document", openDocument);
+session.dispatch("new-document");
+session.onDispose(releaseResources);
+// Unmount: aborts session.signal, drops command listeners and runs cleanup.
+session.dispose();
+```
+
+Commands are synchronous and instance-local. `on` returns an unsubscribe;
+`onDispose` returns an unregister. Disposal aborts first and runs cleanups in
+reverse registration order, continuing through failures and then throwing one
+AggregateError. Registering cleanup after disposal runs it immediately. Commands
+after disposal are ignored. Services remain caller-owned; their cleanup must
+be registered explicitly. This foundation does not yet provide a complete
+workspace component or a database adapter (ADR 0051).
+
+Document identity and selection are also available without component types:
+
+```ts
+import { openWorkspaceDocument, closeWorkspaceDocument } from "@reddb-io/design-system/app/workspace/documents";
+
+const first = openWorkspaceDocument({ items: [], activeId: null },
+  { kind: "note", key: "draft", label: "Draft" }, () => crypto.randomUUID());
+const closed = closeWorkspaceDocument(first.state, first.document.id);
+```
+
+These pure transitions preserve caller-defined metadata. The host owns reactive
+subscriptions, persistence, unsaved-change decisions and document content.
+
 ## Commands
 
 ```
@@ -637,3 +676,99 @@ editable draft and Data EventLog. The recorded sample preserves canceled drafts,
 shows explicit partial apply results, supports recovery and masks sample values
 after five seconds. Its console can collapse, filter, clear and copy safe events.
 Both native flavors share the example's transition functions and visual recipe.
+
+## SidebarRail local sizing
+
+Omitted values inherit global Density and Theme. Explicit CSS-pixel values set
+only this rail's geometry, independently of Density:
+
+```svelte
+<SidebarRail label="Workspace" {items} currentId="home"
+  itemSize={32} iconSize={18} itemGap={6} railWidth={72}
+  railPadding={8} labelSize={12} />
+```
+
+The same prop names work in React. `SidebarRailSizing` is exported from the App
+Kit for a reusable typed object. Built-in primary navigation forwards it:
+
+```svelte
+<SidebarLayout {navigation} currentId="home"
+  railSizing={{ itemSize: 32, iconSize: 18, itemGap: 6, railWidth: 72 }} />
+```
+
+A rail snippet owns its own SidebarRail props. Top/bottom content remains
+caller-owned: choose Avatar, Logo and Button sizes there explicitly. Geometry
+props override matching root style declarations; all other styles are preserved.
+No Theme, Color Scheme or Density is selected by a component.
+
+`itemSize`, `iconSize`, `railWidth` and `labelSize` accept finite positive
+numbers; `itemGap` and `railPadding` also accept zero. Invalid values refuse
+rendering. The pointer floor remains 24px for fine pointers and 44px for coarse
+pointers. A requested rail width grows when required to fit the item, inset and
+border; icons are constrained to fit. Labelled items retain automatic height so
+text can wrap. Omit individual fields to retain their global defaults.
+
+The SidebarRail Showcase includes adjustable sliders and a global/local switch.
+Browser tests check both native implementations across every Theme, Color Scheme
+and Density with fine and coarse pointers. Existing roving focus, disabled
+entries, selection and SidebarLayout composition remain tested independently.
+
+With `showLabels`, destination spacing defaults to **twice Density gap-md**.
+The icon-to-label gap stays Density gap-sm, so labels have breathing room
+without separating the icon from its own name. Explicit `itemGap` keeps its
+exact value; it is never multiplied. `labelGap` independently overrides the
+icon-to-label space in CSS pixels and accepts zero. Both values remain local
+and forward through `SidebarLayout.railSizing`.
+
+The same default gap spaces the navigation list and direct children in the
+`top` and `bottom` regions: Density `gap-md` for icon-only rails and
+`layout-gap-sm` when labels are visible. `itemGap` overrides all three stacks,
+including zero. A bottom slot can place a collapse Tooltip beside an account
+DropdownMenu without duplicating that spacing. Nested caller-owned containers
+retain their own layout, and slot control/icon/avatar sizes remain caller-owned.
+
+### Workspace renderer registry
+
+`@reddb-io/design-system/app/workspace/renderers` provides a portable,
+instance-owned registry for host-defined renderers. `resolve` tries a registered
+explicit override, a compatible hint, the first matching renderer and an
+optional caller-selected fallback. It returns `undefined` when none is found;
+the host owns the missing-renderer policy, result model and rendering adapter.
+
+For selective Sync, include this root as
+`{"app/workspace/renderers": ["WorkspaceRendererRegistry"]}`. The selected
+contract does not require a component framework or Data Kit.
+
+### Application workspace
+
+`ApplicationWorkspace` composes a named resource navigation region, optional
+commands, and controlled document tabs. The host supplies document contents,
+selection and close decisions; it owns state, persistence and service lifecycle.
+Both Svelte and React can instead provide a custom content region during gradual
+migration. The component does not connect to a service or import the Data Kit.
+
+## AI conversation composites
+
+These are specialised App composites for agent conversations (ADR 0059). The
+caller owns turns, requests and models. None of them runs a model or renders
+markdown.
+
+- `PromptComposer` is the field a person writes a prompt in.
+  - Settings `selectors` sit beside it, for model, agent, effort or permission.
+  - One send action becomes Stop while `status` is streaming.
+  - The caller handles `onsendrequest` and `onstoprequest`.
+- `ToolActivity` shows what an agent did on a turn. A caller-localised `summary`
+  discloses each of the `steps`, with its status and caller-owned `detail`.
+- `ApprovalPrompt` asks for a decision before an agent acts. It is a non-modal
+  region, announced on arrival, that never takes focus. `decisions` lists the
+  choices, and `ondecide` reports the one made.
+- `UsageMeter` shows how much of a `limit` is `used`, in a `unit`. It is a
+  canonical Meter, toned at caller `thresholds`, with a readable amount and
+  optional `segments`.
+
+## OutcomeScreen
+
+`OutcomeScreen` presents a successful or failed operation (`outcome`, `title`).
+It adds an illustration, guidance (`description`, `note`) and caller-owned
+`actions`. By default it fills the viewport for a standalone result. Set
+`fullPage={false}` to place it inside a layout.

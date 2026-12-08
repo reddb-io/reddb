@@ -36,10 +36,10 @@
     .join(" ")}
 >
   <div class={slots.header()}>
-    <p class={slots.title()}>
+    <div data-task-card-title class={slots.title()}>
       {#if task.href}<Link href={task.href}>{task.title}</Link
         >{:else}{task.title}{/if}
-    </p>
+    </div>
     <StatusIndicator
       label={task.stateLabel ?? TASK_STATE_LABELS[task.state]}
       tone={task.tone ?? TASK_STATE_TONES[task.state]}

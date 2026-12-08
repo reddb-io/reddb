@@ -90,6 +90,13 @@ export function calendarDirection(locale: string): "ltr" | "rtl" {
 }
 
 /** Keep a DateValue's calendar identity when a renderer derives its calendar from locale. */
+export function calendarMonthTitle(day: DateValue, { locale = "en", monthFormat = "long", yearFormat = "numeric" }: Pick<CalendarContract, "locale" | "monthFormat" | "yearFormat">) {
+  const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(locale, { ...options, calendar: day.calendar.identifier, timeZone: "UTC" }).format(day.toDate("UTC"));
+  const month = typeof monthFormat === "function" ? monthFormat(day.month) : format({ month: monthFormat });
+  const year = typeof yearFormat === "function" ? yearFormat(day.year) : format({ year: yearFormat });
+  return `${month} ${year}`;
+}
+
 export function calendarLocale(locale: string, date: DateValue | undefined): string {
   return date ? new Intl.Locale(locale, { calendar: date.calendar.identifier }).toString() : locale;
 }

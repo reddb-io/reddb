@@ -2,6 +2,8 @@
 
 /** Canonical portable TimeField properties, shared by native adapters. */
 export interface TimeFieldContract {
+    /** Display cycle. Values and form submissions always use 24-hour HH:MM. Defaults to 24. */
+    hourCycle?: 12 | 24;
 /** Visible label text owned by the caller. */
     label: string;
 /** Native form name receiving a complete, possible time. */

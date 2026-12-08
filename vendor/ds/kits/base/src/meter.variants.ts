@@ -1,4 +1,5 @@
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "./type-roles";
 import { TONES, type Tone } from "./tone";
 
 /**
@@ -18,8 +19,8 @@ export const meter = tv({
   slots: {
     root: "flex w-full flex-col gap-[var(--reddb-spatial-gap-sm)] text-foreground",
     summary: "flex items-baseline justify-between gap-[var(--reddb-spatial-gap-md)]",
-    label: "text-sm font-medium",
-    value: "text-sm tabular-nums text-ink-muted",
+    label: "text-label",
+    value: "text-label font-regular tabular-nums text-ink-muted",
     track: "h-2 w-full overflow-hidden rounded-full bg-muted",
     indicator: "h-full rounded-full transition-[width] motion-reduce:transition-none",
   },
@@ -40,16 +41,12 @@ export const meter = tv({
       success: { indicator: MEASURE_TONE_FILL.success },
       warning: { indicator: MEASURE_TONE_FILL.warning },
       danger: { indicator: MEASURE_TONE_FILL.danger },
-      /** @deprecated The accent is an emphasis, not a tone (ADR 0026); kept one release. */
-      primary: { indicator: "bg-primary" },
     },
   },
   defaultVariants: { tone: "neutral", layout: "stacked", labelHidden: false },
-});
+}, typeRoleMerge);
 
 export type MeterVariants = VariantProps<typeof meter>;
 export type MeterTone = Tone;
 /** The tones a Meter accepts: the shared vocabulary (ADR 0026). */
 export const METER_TONES = TONES satisfies readonly MeterTone[];
-/** @deprecated `primary` is an emphasis, not a tone (ADR 0026). Removed next release. */
-export type DeprecatedMeterTone = "primary";

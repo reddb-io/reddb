@@ -1,5 +1,5 @@
 import type { ToolbarItem } from "../../composites/command-surfaces.behavior";
-import type { ToolbarSize } from "../../composites/toolbar.variants";
+import type { ToolbarOverflow, ToolbarSize } from "../../composites/toolbar.variants";
 type Orientation = "horizontal" | "vertical";
 /** Portable Toolbar properties shared by native adapters. */
 export interface ToolbarContract {
@@ -22,4 +22,13 @@ export interface ToolbarContract {
      * to `true`.
      */
     loop?: boolean;
+/**
+     * What a horizontal toolbar does when its items do not fit (ADR 0053): `wrap` adds lines, or
+     * `collapse` keeps one line, measures it and moves the items past the fit into a labelled
+     * "More" menu. A collapsing toolbar takes the full width its container gives it; a vertical
+     * toolbar always stacks. Defaults to `wrap`.
+     */
+    overflow?: ToolbarOverflow;
+/** Accessible name and visible text of the "More" menu trigger when items collapse. Defaults to `More`. */
+    moreLabel?: string;
 }

@@ -4,6 +4,9 @@
 </script>
 
 <script lang="ts">
+  import { Skeleton } from "@reddb-io/design-system/base";
+  import { tokenColor } from "@reddb-io/design-system/base/recipes";
+
   import { type HeatmapPoint } from "./core/heatmap";
   import type { HeatmapContract } from "./core/contracts/heatmap";
   import { onMount } from "svelte";
@@ -28,7 +31,7 @@
     start,
     end,
     label = "Heatmap",
-    series = 1,
+    series = 1, color,
     width,
     height,
     loading = "lazy",
@@ -77,6 +80,7 @@
 <figure
   bind:this={figure}
   data-ds-chart
+  aria-busy={!chart.Engine || undefined}
   data-chart-loaded={chart.Engine ? "" : undefined}
   data-chart-kind="heatmap"
   data-chart-series={series}
@@ -84,6 +88,7 @@
   bind:contentRect={box}
   role="img"
   aria-label={label}
+  style:--color-primary={tokenColor(color, `var(--reddb-color-series-${series})`)}
   class={chartFigure({ series, fluid: width === undefined, class: `w-full overflow-hidden rounded-lg ${className}` })}
 >
   <span
@@ -104,6 +109,6 @@
       aria-hidden="true"
       class="w-full"
       style:height={height === undefined ? `calc(var(--reddb-spatial-control-height-md) * ${ROWS})` : `${height}px`}
-    ></div>
+    ><Skeleton shape={"heatmap"} class="h-full max-w-none" /></div>
   {/if}
 </figure>

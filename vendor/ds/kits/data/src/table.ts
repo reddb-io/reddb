@@ -9,6 +9,14 @@ export interface TableSort {
   direction: SortDirection;
 }
 
+/** Complete query emitted for each page, sort or filter interaction. Pages start at one. */
+export interface TableQuery {
+  page: number;
+  pageSize: number;
+  sort: TableSort | null;
+  filters: TableFilters;
+}
+
 export type TableColumnAlign = "start" | "end";
 
 /** What a caller-owned `cell` snippet receives for one read-only body cell. */
@@ -23,7 +31,7 @@ export interface TableCellContext<Row extends TableRow = TableRow> {
 
 /** Read-only state supplied to caller-owned Table toolbar actions. */
 export interface TableActionsContext {
-  /** All filtered and sorted source rows, across pages; staged edits are supplied in changes. */
+  /** Locally, all matching rows across pages. In server mode, only the supplied page. Staged edits are supplied in changes. */
   rows: readonly TableRow[];
   /** Source rows on the current page, including virtualized rows outside the viewport. */
   pageRows: readonly TableRow[];
@@ -44,6 +52,10 @@ export interface TableColumn<Row extends TableRow = TableRow> {
   header: string;
   /** Include this column in the sort cycle. */
   sortable?: boolean;
+  /** Server sort field for this column. Defaults to key. */
+  sortField?: string;
+  /** Server filter field for this column. Defaults to key. */
+  filterField?: string;
   /** Include a text field for this column in the filter row. */
   filterable?: boolean;
   /** Example query shown in this column's empty filter field. */
@@ -60,6 +72,42 @@ export interface TableColumn<Row extends TableRow = TableRow> {
   parse?: (input: string, previous: unknown, row: Row) => unknown;
   /** Format a value for read-only display and the initial editor text. */
   format?: (value: unknown, row: Row) => string;
+}
+
+/** Apply table-wide controls by local column key, leaving the source model untouched. */
+export function configureTableColumns(
+  columns: readonly TableColumn[],
+  sortableFields?: readonly string[],
+  filterableFields?: readonly string[],
+  columnOrder?: readonly string[],
+): readonly TableColumn[] {
+  if (!sortableFields && !filterableFields && !columnOrder?.length) return columns;
+  const sortable = sortableFields && new Set(sortableFields);
+  const filterable = filterableFields && new Set(filterableFields);
+  const result = columns.map(column => ({
+    ...column,
+    sortable: sortable?.has(column.key) ?? column.sortable,
+    filterable: filterable?.has(column.key) ?? column.filterable,
+  }));
+  if (columnOrder?.length) {
+    const ranks = new Map([...new Set(columnOrder)].map((key, rank) => [key, rank]));
+    result.sort((a, b) => (ranks.get(a.key) ?? ranks.size) - (ranks.get(b.key) ?? ranks.size));
+  }
+  return result;
+}
+
+/** Resolve the field used in a local or server-side query. */
+export function tableQueryField(column: TableColumn, operation: "sort" | "filter", remote: boolean): string {
+  if (!remote) return column.key;
+  const field = operation === "sort" ? column.sortField : column.filterField;
+  return field ?? column.key;
+}
+
+/** Translate an uncontrolled initial sort from the local column key to the active query field. */
+export function initialTableSort(columns: readonly TableColumn[], sort: TableSort | undefined, remote: boolean): TableSort | null {
+  if (!sort) return null;
+  const column = columns.find(column => column.key === sort.key && column.sortable);
+  return column ? { key: tableQueryField(column, "sort", remote), direction: sort.direction } : null;
 }
 
 export type TableFilters = Readonly<Record<string, string | undefined>>;
@@ -171,13 +219,19 @@ export function filterRows<Row extends TableRow>(
 export function paginateRows<Row>(
   rows: readonly Row[],
   options: PaginationOptions,
+  totalRows?: number,
 ): PaginatedRows<Row> {
   const pageSize = Math.max(1, Math.floor(options.pageSize) || 1);
-  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const count = totalRows ?? rows.length;
+  const total = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(pageCount, Math.max(1, Math.floor(options.page) || 1));
   const start = (page - 1) * pageSize;
-  const end = Math.min(rows.length, start + pageSize);
-  return { rows: rows.slice(start, end), page, pageSize, pageCount, total: rows.length, start, end };
+  const end = Math.min(total, start + pageSize);
+  return {
+    rows: totalRows === undefined ? rows.slice(start, end) : rows,
+    page, pageSize, pageCount, total, start, end,
+  };
 }
 
 /** Compute an overscanned fixed-height window; the returned end is exclusive. */

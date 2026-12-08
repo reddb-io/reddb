@@ -8,6 +8,8 @@ import { typeRoleMerge } from "./type-roles";
 
 const ROLE = {
   body: "text-body",
+  label: "text-label",
+  code: "text-code",
   caption: "text-caption",
 } as const;
 
@@ -42,10 +44,3 @@ export type TextElement = (typeof TEXT_ELEMENTS)[number];
 export function defaultTextInk(role: TextRole): TextInk {
   return role === "caption" ? "muted" : "default";
 }
-
-/** @deprecated Text's ink is `ink` (ADR 0026); use `TextInk`. Removed next release. */
-export type TextTone = TextInk;
-/** @deprecated Text's ink is `ink` (ADR 0026); use `TEXT_INKS`. Removed next release. */
-export const TEXT_TONES = TEXT_INKS;
-/** @deprecated Text's ink is `ink` (ADR 0026); use `defaultTextInk`. Removed next release. */
-export const defaultTextTone = defaultTextInk;

@@ -38,12 +38,24 @@
     item.onselect?.();
   }
   const portal = portalAppearance(() => value !== "");
+
+  // Closing the menubar returns focus to the item whose menu closed (WAI-ARIA
+  // menubar pattern); the underlying roving focus would return it to the
+  // first item. Moving between menus leaves focus to the menu that opens.
+  let rootElement: HTMLElement | undefined = $state();
+  function returnFocus(event: Event, id: string): void {
+    if (value !== "") return;
+    const trigger = rootElement?.querySelector<HTMLElement>(`[data-menubar-menu="${CSS.escape(id)}"]`);
+    if (!trigger) return;
+    event.preventDefault();
+    trigger.focus();
+  }
 </script>
 
 {#snippet row(item: DropdownMenuItem, hasIcons: boolean)}
   {#if hasIcons}
     <span data-menu-item-icon aria-hidden="true" class={slots.icon()}>
-      {#if item.icon !== undefined}<Icon icon={item.icon} {size} aria-hidden="true" />{/if}
+      {#if item.icon !== undefined}<Icon icon={item.icon} size="text" aria-hidden="true" />{/if}
     </span>
   {/if}
   {item.label}
@@ -51,7 +63,7 @@
 
 <Bits.Root bind:value onValueChange={onvaluechange} {loop}>
   {#snippet child({ props })}
-    <div {...props} {...portal.anchor} data-command-menubar aria-label={label} class={slots.root({ class: className })}>
+    <div bind:this={rootElement} {...props} {...portal.anchor} data-command-menubar aria-label={label} class={slots.root({ class: className })}>
       {#each menus as menu (menu.id)}
         {@const contentId = `${uid}-${menu.id}-menu`}
         {@const groups = dropdownMenuGroups(menu.items)}
@@ -59,7 +71,7 @@
         <Bits.Menu value={menu.id}>
           <Bits.Trigger disabled={menu.disabled}>
             {#snippet child({ props: triggerProps })}
-              <Button {...triggerProps} data-menubar-trigger variant="ghost" {size}>
+              <Button {...triggerProps} data-menubar-trigger data-menubar-menu={menu.id} variant="ghost" {size}>
                 {menu.label}
               </Button>
             {/snippet}
@@ -72,6 +84,7 @@
               avoidCollisions={true}
               {collisionPadding}
               loop={true}
+              onCloseAutoFocus={(event) => returnFocus(event, menu.id)}
             >
               {#snippet child({ props: contentProps, wrapperProps })}
                 <div {...wrapperProps} {...portal.attributes}>

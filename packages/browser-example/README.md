@@ -137,12 +137,12 @@ separate from the active application cache until activation.
 ## Vendored Design System
 
 The UI composes the official Svelte Base, App and Data Kits through canonical
-`@reddb-io/design-system/base`, `/app`, `/data/CodeField` and `/data/Table` imports.
-The root `design-system.manifest.json` pins `v2026.10.30`. Official Sync lands the
+`@reddb-io/design-system/base`, `/app`, `/data/CodeField` and `/data/DataTable` imports.
+The root `design-system.manifest.json` pins the same release as the docs site. Official Sync lands the
 Kits and Application styles in `vendor/ds` with `design-system.receipt.json`;
 do not hand-edit those files.
 
-The composition follows the DS's [red-ui query editor reference](https://github.com/reddb-io/design-system/blob/c43cc0341a26418135d83c20435908ea2e8ba2d3/apps/showcase/src/routes/examples/red-ui/query/+page.svelte):
+The composition follows the DS's [red-ui query editor reference](https://github.com/reddb-io/design-system/blob/v2026.12.19/apps/showcase/src/routes/examples/red-ui/query/+page.svelte):
 a compact application frame, local artifact panel, line-numbered CodeField,
 results under the editor, and a runtime status bar. ApplicationShell owns the main
 landmark and skip navigation; Navbar owns product navigation. On narrow containers,

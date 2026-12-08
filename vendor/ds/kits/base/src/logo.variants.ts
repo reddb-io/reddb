@@ -17,6 +17,7 @@
 // masthead and a spacious one can place the same unmodified Logo honestly.
 
 import { tv, type VariantProps } from "tailwind-variants";
+import { hitArea } from "./hit-area.variants";
 
 const INTERACTIVE = {
   /**
@@ -25,7 +26,12 @@ const INTERACTIVE = {
    * outside the clearspace by construction; its 2px offset only moves it
    * further out.
    */
-  true: "rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+  true: [
+    "rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+    // A masthead Mark is 24–36px tall: the home link's hit area reaches the
+    // target floor around it (ADR 0022), and the drawing keeps its size.
+    hitArea({ axis: "both" }),
+  ].join(" "),
   /** The default: the pure Mark, in a footer or as an avatar. */
   false: "",
 } as const;

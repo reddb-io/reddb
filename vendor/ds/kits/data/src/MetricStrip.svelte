@@ -23,6 +23,7 @@
   class={s.metrics({ class: className })}
 >
   {#each uniqueEntities(items, "MetricStrip") as metric (metric.id)}{#if metric.values?.length}<KpiCard
+        action={metric.action}
         label={metric.label}
         value={metric.value}
         description={metric.description}
@@ -34,6 +35,7 @@
             label={`${metric.label} trend`}
           />{/snippet}</KpiCard
       >{:else}<KpiCard
+        action={metric.action}
         label={metric.label}
         value={metric.value}
         description={metric.description}

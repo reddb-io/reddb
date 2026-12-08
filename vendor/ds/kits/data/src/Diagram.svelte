@@ -34,14 +34,14 @@
         <Mark id={e.id} label={e.label} {selected} onselect={interactive ? select : undefined}>
           <path d={connection.path} fill="none" stroke={active ? ink : mutedInk} stroke-width={active ? 2 : 1.25} stroke-dasharray={e.dashed ? "5 5" : undefined}/>
           <path d={connection.arrow} fill="none" stroke={active ? ink : mutedInk} stroke-width={active ? 2 : 1.25} stroke-linejoin="round"/>
-          <text x={connection.labelX} y={connection.labelY} text-anchor={connection.labelAnchor} fill={mutedInk} class="text-xs">{short(e.label, 20)}</text>
+          <text x={connection.labelX} y={connection.labelY} text-anchor={connection.labelAnchor} fill={mutedInk} class="text-caption">{short(e.label, 20)}</text>
         </Mark>
       {/each}
       {#each scene.nodes as n (n.id)}
         {@const left = n.x - n.width / 2} {@const top = n.y - n.height / 2}
         {@const active = selected === n.id}
-        {@const fill = n.series ? tint(seriesColor(n.series), active ? 16 : 8) : active ? tint(ink, 8) : surface}
-        {@const stroke = active ? ink : n.series ? tint(seriesColor(n.series), 55) : tint(ink, 36)}
+        {@const fill = n.series ? tint(seriesColor(n.series, n.color), active ? 16 : 8) : active ? tint(ink, 8) : surface}
+        {@const stroke = active ? ink : n.series ? tint(seriesColor(n.series, n.color), 55) : tint(ink, 36)}
         <Mark id={n.id} label={`${n.label}${n.description ? ": " + n.description : ""}`} {selected} onselect={interactive ? select : undefined}>
           {#if n.kind === "decision"}
             <path d={`M${n.x},${top} L${left+n.width},${n.y} L${n.x},${top+n.height} L${left},${n.y} Z`} {fill} {stroke} stroke-width={active ? 2 : 1.25} stroke-linejoin="round"/>
@@ -51,8 +51,8 @@
           {:else}
             <rect x={left} y={top} width={n.width} height={n.height} rx={n.kind === "terminal" ? n.height / 2 : u / 4} {fill} {stroke} stroke-width={active ? 2 : 1.25}/>
           {/if}
-          <text x={n.x} y={n.y + (n.description ? -3 : 5)} text-anchor="middle" fill={ink} class="text-sm font-medium">{short(n.label, Math.floor((n.width-u) / 7.5))}</text>
-          {#if n.description}<text x={n.x} y={n.y+18} text-anchor="middle" fill={mutedInk} class="text-xs">{short(n.description, Math.floor((n.width-u) / 6.5))}</text>{/if}
+          <text x={n.x} y={n.y + (n.description ? -3 : 5)} text-anchor="middle" fill={ink} class="text-label">{short(n.label, Math.floor((n.width-u) / 7.5))}</text>
+          {#if n.description}<text x={n.x} y={n.y+18} text-anchor="middle" fill={mutedInk} class="text-caption">{short(n.description, Math.floor((n.width-u) / 6.5))}</text>{/if}
         </Mark>
       {/each}
     </svg>

@@ -1,8 +1,20 @@
+import type { ChartPalette } from "../chart-color";
+import type { ColorToken } from "../chart-color";
+import type { ChartTimestamp, ChartTimeRange } from "../../chart";
 import type { TimeSeriesPoint, TimeSeriesDataset, TimeSeriesVariant } from "../../time-series";
-import type { ChartNumberFormat, ChartCurve, ChartSeries, ChartSize } from "../../chart";
+import type { ChartNumberFormat, ChartCurve, ChartSeries, ChartSize, ChartLayout, ChartReadout, ChartHeight } from "../../chart";
 import type { ChartLoading } from "../../chart-loading";
 /** Portable TimeSeries properties shared by native adapters. */
 export interface TimeSeriesContract {
+  /** Exact continuous sample-axis viewport, shared between panels. Omitted, fits the supplied observations. Value scales still describe the supplied data. */
+  timeRange?: ChartTimeRange;
+  /** Linked inspection timestamp. Null clears the drawn cursor and reads the latest observation; omitted, inspection is local. The nearest retained observation supplies the exact reading. Bindable. */
+  activeX?: ChartTimestamp | null;
+
+    /** `roomy` preserves the original chrome; `dense` moves details over the plot; `auto` uses dense geometry in narrow containers. Every mode inherits Density spatial roles without selecting Theme or Density. */
+    layout?: ChartLayout;
+    /** `auto` follows layout: inline when roomy, otherwise overlaid during pointer/keyboard inspection. Explicit modes override placement independently. Hidden details remain in the explorer's accessible reading. */
+    readout?: ChartReadout;
     /** Points as `{ x, y }`, or named datasets `{ id, label, data, series? }` sharing the same axes. Dataset ids preserve legend visibility across refreshes. */
     data: readonly TimeSeriesPoint[] | readonly TimeSeriesDataset[];
     /** Accessible description of the represented values. */
@@ -30,14 +42,20 @@ export interface TimeSeriesContract {
     interactive?: boolean;
     /** The Series Role (1–6) the series is drawn in. Never the Brand red. */
     series?: ChartSeries;
+    /** Explicit color custom-property name; omitted, keeps the DS series role. */
+    color?: ColorToken;
+    /** Positive line/area outline width in drawing pixels; defaults to 2. */
+    strokeWidth?: number;
+    /** Dataset-id palette, overridden by a dataset color. */
+    palette?: ChartPalette;
     /**
          * Fixed drawing width in px. Omitted, the series fills its figure's content
          * width and follows it on resize (640 until the figure is measured); the
          * container sets that width, and the chart never widens its container.
          */
     width?: number;
-    /** Fixed drawing height in px. Omitted, six Density control rows for interactive comparisons, ten for a simple series. */
-    height?: number;
+    /** Drawing height in pixels, or `fill` to consume a bounded parent panel. Omitted, inherits Density-relative sizing; dense/auto narrow layouts use six rows. */
+    height?: ChartHeight;
     /**
          * When LayerChart loads: `lazy` (default) once the figure nears the viewport, `eager` as soon as
          * it mounts. Until then — and in the server render — the figure holds a placeholder of the

@@ -14,15 +14,13 @@
   import type { NavItemContract } from "../core/contracts/navitem";
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import { quietControl, warnDeprecated } from "@reddb-io/design-system/base";
+  import { quietControl } from "@reddb-io/design-system/base";
   import { navItem } from "./nav-item.variants";
 
   /** What `aria-current` says: `page` for a route, `step` in a wizard, `location` in a trail. */
   type CurrentToken = "page" | "step" | "location" | "date" | "time" | "true";
 
   interface Props extends NavItemContract, Omit<HTMLAttributes<HTMLElement>, keyof NavItemContract | "class"> {
-    /** @deprecated Renamed `current` (ADR 0026): `active` is `current`, `active current="step"` is `current="step"`. Removed next release. */
-    active?: boolean;
     /** Before the label. */
     icon?: Snippet;
     /** After the label, pushed to the end of the item. */
@@ -37,7 +35,6 @@
     label,
     href,
     current = false,
-    active,
     disabled = false,
     icon,
     trailing,
@@ -46,14 +43,8 @@
     ...rest
   }: Props = $props();
 
-  // A caller still on the deprecated `active` keeps its old meaning for one
-  // release: `active` decides current-ness, and a token in `current` only names it.
-  const isCurrent = $derived(active !== undefined ? active : current !== false);
+  const isCurrent = $derived(current !== false);
   const token = $derived<CurrentToken>(typeof current === "string" ? current : "page");
-
-  $effect(() => {
-    if (active !== undefined) warnDeprecated("NavItem", "active", "current");
-  });
 
   const tag = $derived(href !== undefined ? "a" : "button");
   // `pointer-events-none` stops the pointer; only these keep a keyboard out. A

@@ -27,6 +27,8 @@
   }
 
   let {
+    triggerId,
+    trapFocus = true,
     triggerLabel,
     contentLabel,
     open = $bindable(false),
@@ -65,7 +67,7 @@
 </script>
 
 <Bits.Root bind:open onOpenChange={onopenchange}>
-  <Bits.Trigger>
+  <Bits.Trigger id={triggerId}>
     {#snippet child({ props })}
       <Button
         {...props}
@@ -90,17 +92,17 @@
       {sideOffset}
       avoidCollisions={true}
       {collisionPadding}
-      trapFocus={true}
+      {trapFocus}
       onOpenAutoFocus={handleOpenAutoFocus}
     >
       {#snippet child({ props, wrapperProps })}
         <div {...wrapperProps} {...portal.attributes}>
           <div
             bind:this={surface}
-            {@attach trapScopeTab}
+            {@attach trapFocus ? trapScopeTab : undefined}
             {...props}
             id={contentId}
-            data-popover-surface data-ds-focus-scope
+            data-popover-surface data-ds-focus-scope={trapFocus || undefined}
             data-avoid-collisions="true"
             data-collision-padding={collisionPadding}
             role="dialog"

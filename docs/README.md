@@ -2,7 +2,9 @@
 
 Edit the landing page and reader content in [pages/](pages/). The [site builder](../packages/docs-site/build.mjs) combines the templates with selected type and algorithm references from [legacy/](legacy/). The archive also supplies the contract matrices and the public `/llms.txt` reference.
 
-The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) have receipts for the pinned RedDB Design System release. The landing uses spacious density. Reader pages use comfortable density and the developer console and data explorer use tiny density.
+The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing uses spacious density. Reader pages use comfortable density and the developer console and data explorer use tiny density.
+
+Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql` block in Markdown. The site builder highlights them with the playground’s SQL grammar.
 
 ## Flight directory
 

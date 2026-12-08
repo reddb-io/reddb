@@ -1,3 +1,4 @@
+import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "tailwind-variants";
 
 /**
@@ -9,8 +10,8 @@ import { tv, type VariantProps } from "tailwind-variants";
  * Brand red (DESIGN.md), so the figure routes that variable to the Series Role
  * the caller names — series 1 unless told otherwise — and an ancestor that has
  * to repaint a chart on its own ground (a KpiCard tone) still overrides it by
- * the same name. Axis text is set at the type scale's `xs`, never LayerChart's
- * 10px default.
+ * the same name. Axis text is set in the caption role, never LayerChart's 10px
+ * default.
  */
 export const chartFigure = tv({
   base: [
@@ -19,7 +20,7 @@ export const chartFigure = tv({
     "[--color-surface-200:var(--reddb-color-muted)]",
     "[--color-surface-300:var(--reddb-color-muted)]",
     "[--color-surface-content:var(--reddb-color-foreground)]",
-    "[&_.lc-axis-tick-label]:text-xs [&_.lc-axis-tick-label]:font-regular [&_.lc-axis-tick-label]:text-ink-muted",
+    "[&_.lc-axis-tick-label]:text-caption [&_.lc-axis-tick-label]:font-regular [&_.lc-axis-tick-label]:text-ink-muted",
   ].join(" "),
   variants: {
     /** The Series Role (1–6) the chart's marks are drawn in. */
@@ -42,6 +43,6 @@ export const chartFigure = tv({
     },
   },
   defaultVariants: { series: 1, fluid: false },
-});
+}, typeRoleMerge);
 
 export type ChartFigureVariants = VariantProps<typeof chartFigure>;

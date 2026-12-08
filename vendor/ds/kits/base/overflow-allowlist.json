@@ -1,0 +1,17 @@
+{
+  "$comment": "kit-lint rule 9 (ADR 0053): files that break opaque tokens anywhere with wrap-anywhere, each with the token it breaks. Prose wraps whole words with wrap-break-word. An entry whose file breaks nothing anywhere fails as stale.",
+  "allow": [
+    {
+      "file": "src/overflow.variants.ts",
+      "reason": "The anywhere policy itself (ADR 0053): the recipe callers opt into for opaque tokens; each caller still names its token in its own allowlist entry."
+    },
+    {
+      "file": "src/secret-value.variants.ts",
+      "reason": "The revealed secret is an opaque token with no word boundaries; it must stay inside its field at any width."
+    },
+    {
+      "file": "src/inline-edit.variants.ts",
+      "reason": "The read-only value is whatever the caller stores \u2014 identifiers, keys and URLs as often as prose \u2014 and must stay inside the row."
+    }
+  ]
+}

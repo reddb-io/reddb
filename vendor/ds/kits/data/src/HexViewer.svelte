@@ -39,7 +39,7 @@
   aria-rowcount={rows.length + 1}
   class={`w-full overflow-x-auto rounded-lg border border-muted bg-transparent text-foreground ${className}`.trim()}
 >
-  <div class="min-w-max font-mono text-sm leading-relaxed">
+  <div class="min-w-max text-code leading-relaxed">
     <div
       role="row"
       class="grid grid-cols-[max-content_max-content_max-content] gap-[var(--reddb-spatial-gap-lg)] border-b border-muted px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)] font-medium whitespace-pre text-ink-muted"
@@ -54,7 +54,7 @@
         <div
           data-hex-row
           role="row"
-          class="grid grid-cols-[max-content_max-content_max-content] gap-[var(--reddb-spatial-gap-lg)] px-[var(--reddb-spatial-inset-md)] whitespace-pre hover:bg-foreground/8"
+          class="grid grid-cols-[max-content_max-content_max-content] gap-[var(--reddb-spatial-gap-lg)] px-[var(--reddb-spatial-inset-md)] whitespace-pre hover:bg-state-hover"
         >
           <span data-hex-offset role="cell" class="text-ink-muted">{row.offset}</span>
           <span data-hex-bytes role="cell">{row.hex}</span>

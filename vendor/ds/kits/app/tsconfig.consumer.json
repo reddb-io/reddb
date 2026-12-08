@@ -25,6 +25,7 @@
   "test/fixtures/MerchandisingSurfacesConsumer.svelte",
   "test/fixtures/DiffConsumer.svelte",
     "test/fixtures/ProductCatalogueConsumer.svelte",
-    "test/fixtures/TitlingSurfacesConsumer.svelte"
+    "test/fixtures/TitlingSurfacesConsumer.svelte",
+    "test/fixtures/ReadinessConsumer.svelte"
   ]
 }

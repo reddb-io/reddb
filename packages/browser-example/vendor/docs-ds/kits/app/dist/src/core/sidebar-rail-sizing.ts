@@ -14,10 +14,20 @@ export function sidebarRailSizing(sizing: SidebarRailSizing, labelled = false): 
   const hit = `max(${size},var(--reddb-spatial-target-min))`;
   const padding = sizing.railPadding === undefined ? (labelled ? "var(--reddb-spatial-gap-sm)" : "var(--reddb-spatial-inset-sm)") : px(sizing.railPadding);
   const root: Style = {}, item: Style = {}, face: Style = {}, glyph: Style = {}, label: Style = {}, list: Style = {};
-  if (sizing.itemSize !== undefined || sizing.railWidth !== undefined || sizing.railPadding !== undefined) {
+  const customLabel = labelled && (sizing.labelSize !== undefined || sizing.labelGap !== undefined || sizing.iconSize !== undefined);
+  if (sizing.itemSize !== undefined || sizing.railWidth !== undefined || sizing.railPadding !== undefined || customLabel) {
     const natural = `calc(${labelled ? `max(8em,${hit} * 2)` : hit} + 2 * ${padding})`;
-    root.minWidth = `calc(${hit} + 2 * ${padding} + 1px)`;
-    root.width = `max(${sizing.railWidth === undefined ? natural : px(sizing.railWidth)},calc(${hit} + 2 * ${padding} + 1px))`;
+    // Fit the face, two caption lines and vertical insets at the labelled tile's 10:9 width-to-height ratio.
+    let minWidth = hit;
+    if (labelled) {
+      const caption = sizing.labelSize === undefined ? "var(--reddb-type-caption-font-size)" : px(sizing.labelSize);
+      const gap = sizing.labelGap === undefined ? "var(--reddb-spatial-gap-sm)" : px(sizing.labelGap);
+      const glyphSize = sizing.iconSize === undefined ? "var(--reddb-spatial-icon-size-md)" : px(sizing.iconSize);
+      const faceHeight = sizing.itemSize === undefined ? `max(${glyphSize},${caption} * var(--reddb-type-caption-line-height))` : hit;
+      minWidth = `calc(10 / 9 * max(${hit},${faceHeight} + ${gap} + 2 * ${caption} * var(--reddb-type-caption-line-height) + 2 * var(--reddb-spatial-gap-md)))`;
+    }
+    root.minWidth = `calc(${minWidth} + 2 * ${padding} + 1px)`;
+    root.width = `max(${sizing.railWidth === undefined ? natural : px(sizing.railWidth)},${root.minWidth})`;
   }
   if (sizing.railPadding !== undefined) root.padding = px(sizing.railPadding);
   if (sizing.itemSize !== undefined) {

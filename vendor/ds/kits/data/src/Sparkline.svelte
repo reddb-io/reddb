@@ -6,6 +6,9 @@
 </script>
 
 <script lang="ts">
+  import { Skeleton } from "@reddb-io/design-system/base";
+  import { tokenColor } from "@reddb-io/design-system/base/recipes";
+
   import type { SparklineContract } from "./core/contracts/sparkline";
   import { onMount } from "svelte";
   import { COMFORTABLE_CHART_RHYTHM, observeChartRhythm, type ChartCurve, type ChartSeries, type SparklineVariant } from "./chart";
@@ -22,7 +25,7 @@
   let {
     values,
     label = "Trend",
-    series = 1,
+    strokeWidth = 2, series = 1, color,
     variant = "line",
     curve = "smooth",
     width,
@@ -47,6 +50,7 @@
 <figure
   bind:this={figure}
   data-ds-chart
+  aria-busy={!chart.Engine || undefined}
   data-chart-loaded={chart.Engine ? "" : undefined}
   data-chart-kind="sparkline"
   data-chart-variant={variant}
@@ -55,6 +59,7 @@
   bind:contentRect={box}
   role="img"
   aria-label={label}
+  style:--color-primary={tokenColor(color, `var(--reddb-color-series-${series})`)}
   class={chartFigure({ series, fluid: width === undefined, class: `${width === undefined ? "block w-full" : "inline-block max-w-full"} ${className}` })}
 >
   <span
@@ -65,7 +70,7 @@
   ></span>
   {#if chart.Engine}
     {@const Engine = chart.Engine}
-    <Engine {data} {curve} {variant} width={drawingWidth} height={drawingHeight} />
+    <Engine {strokeWidth} {data} {curve} {variant} width={drawingWidth} height={drawingHeight} />
   {:else}
     <!-- The drawing's own height before it exists: `height`, or ROWS of the
          Density's control height — the length the probe reads once mounted —
@@ -76,6 +81,6 @@
       class="max-w-full"
       style:height={height === undefined ? `calc(var(--reddb-spatial-control-height-md) * ${ROWS})` : `${height}px`}
       style:width={width === undefined ? "100%" : `${width}px`}
-    ></div>
+    ><Skeleton shape={variant === "bar" ? "column" : variant} class="h-full max-w-none" /></div>
   {/if}
 </figure>

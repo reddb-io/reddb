@@ -8,19 +8,19 @@
 // colour on hover. Now every one of them answers the pointer the same way:
 //
 // - rest: transparent, so it sits on whatever ground it lands on;
-// - hover: the quiet fill, `bg-foreground/8`. Tailwind 4 compiles `hover:`
+// - hover: the quiet fill, `bg-state-hover`. Tailwind 4 compiles `hover:`
 //   inside `@media (hover: hover)`, so a touch screen never keeps a sticky
 //   fill after a tap;
-// - pressed: the stronger quiet fill, `bg-foreground/12` — the touch screen's
+// - pressed: the stronger quiet fill, `bg-state-pressed` — the touch screen's
 //   only feedback, so it must be stronger than hover, not equal to it. A
 //   trigger holding its popup open (`aria-haspopup` + `aria-expanded`) wears
-//   the open fill, `bg-foreground/10`;
+//   the open fill, `bg-state-open`;
 // - focus: the ink outline every control draws (ADR 0023), outside the control
 //   by default and inside it (`focus: "inset"`) where a scroll region would
 //   clip one drawn outside;
 // - disabled: half opacity and no pointer, Button's treatment;
 // - selected: the selection language (DESIGN.md, "Interactive states"): the
-//   selected surface `bg-foreground/10`, full-weight ink, and — where the
+//   selected surface `bg-state-selected`, full-weight ink, and — where the
 //   component draws one — the 2px ink edge. A selected item does not lighten
 //   under the pointer.
 //
@@ -33,11 +33,11 @@ import { tv, type VariantProps } from "tailwind-variants";
 import { typeRoleMerge } from "./type-roles";
 
 /** The quiet fill under the pointer. */
-export const QUIET_HOVER = "hover:bg-foreground/8";
+export const QUIET_HOVER = "hover:bg-state-hover";
 /** The stronger quiet fill while pressed: also the only feedback on touch. */
-export const QUIET_PRESSED = "active:bg-foreground/12";
+export const QUIET_PRESSED = "active:bg-state-pressed";
 /** A trigger holding its popup open. */
-export const QUIET_OPEN = "[&[aria-haspopup][aria-expanded=true]]:bg-foreground/10";
+export const QUIET_OPEN = "[&[aria-haspopup][aria-expanded=true]]:bg-state-open";
 /** The ink focus outline (ADR 0023), drawn outside the control. */
 export const QUIET_FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
 /** Button's disabled treatment, for a native `disabled` or `aria-disabled`. */
@@ -62,7 +62,7 @@ const FOCUS = {
 
 const SELECTED = {
   /** Current, selected or pressed: the selected surface, which the pointer does not lighten. */
-  true: "bg-foreground/10 hover:bg-foreground/10 font-medium text-foreground hover:text-foreground",
+  true: "bg-state-selected hover:bg-state-selected font-medium text-foreground hover:text-foreground",
   false: "",
 } as const;
 

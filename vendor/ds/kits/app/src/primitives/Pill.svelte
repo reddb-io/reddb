@@ -12,14 +12,8 @@
   import type { Tone } from "@reddb-io/design-system/base";
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import { quietControl, warnDeprecated } from "@reddb-io/design-system/base";
-  import {
-    pill,
-    pillDismiss,
-    type DeprecatedPillVariant,
-    type PillSize,
-    type PillVariant,
-  } from "./pill.variants";
+  import { quietControl } from "@reddb-io/design-system/base";
+  import { pill, pillDismiss } from "./pill.variants";
 
   interface Props extends PillContract, Omit<HTMLAttributes<HTMLSpanElement>, keyof PillContract | "class"> {
     /**
@@ -27,8 +21,6 @@
      * it renders none — a Pill nobody can remove should not pretend otherwise.
      */
     ondismiss?: () => void;
-    /** @deprecated Renamed `ondismiss` (ADR 0026); removed next release. */
-    onDismiss?: () => void;
     /** Extra classes, merged over the variant's own. */
     class?: string;
     /** The Pill's label content, rendered before the dismiss affordance. */
@@ -40,26 +32,12 @@
     variant = "tinted",
     size = "md",
     ondismiss,
-    onDismiss,
     dismissLabel = "Remove",
     class: className,
     children,
     ...rest
   }: Props = $props();
 
-  const dismiss = $derived(ondismiss ?? onDismiss);
-
-  $effect(() => {
-    if (onDismiss) warnDeprecated("Pill", "onDismiss", "ondismiss");
-    if (variant === "neutral") warnDeprecated("Pill", 'variant="neutral"', 'variant="tinted" (the default)');
-    if (variant === "primary") {
-      warnDeprecated(
-        "Pill",
-        'variant="primary"',
-        'a tone with variant="filled"; the accent fill is not a meaning',
-      );
-    }
-  });
 </script>
 
 <span
@@ -70,8 +48,8 @@
   data-variant={variant}
 >
   {@render children?.()}
-  {#if dismiss}
-    <button type="button" data-pill-dismiss class={quietControl({ ink: "inherit", class: pillDismiss() })} aria-label={dismissLabel} onclick={() => dismiss()}>
+  {#if ondismiss}
+    <button type="button" data-pill-dismiss class={quietControl({ ink: "inherit", class: pillDismiss() })} aria-label={dismissLabel} onclick={() => ondismiss()}>
       <!-- A glyph, not an icon dependency: the Kit ships no icon set yet, and
            inventing one inside a Primitive would be a second decision hiding
            inside this slice. -->

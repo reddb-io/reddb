@@ -1,9 +1,10 @@
+import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig } from "vite";
 import { componentFlavorResolution } from "../../scripts/flavor-resolution.ts";
 
 export default defineConfig({
-  plugins: [componentFlavorResolution(new URL("../..", import.meta.url).pathname), svelte()],
+  plugins: [componentFlavorResolution(fileURLToPath(new URL("../..", import.meta.url))), svelte()],
   // The Kit's tests mount components the way a browser does — `mount()` into a
   // real element, then click it — so they need the browser build of Svelte and
   // a document to mount into. That is the difference between a component test

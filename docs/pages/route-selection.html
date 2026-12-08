@@ -13,7 +13,7 @@
     <label>Targets <select name="targets" required><option value="CIA,FCO">Rome · CIA or FCO</option><option>FCO</option><option>CIA</option><option>LIS</option><option>MAD</option></select></label>
     <label>LIS → FCO fare (cents) <input name="direct" type="number" min="0" max="1000000" step="1" required value="16000"></label>
   </fieldset>
-  <figure class="example"><figcaption>Native directed path query</figcaption><pre><code>SELECT * FROM directed_path_edges(
+  <figure class="example"><figcaption>Native directed path query</figcaption><pre><code class="language-sql">SELECT * FROM directed_path_edges(
   flight_network, 'bfs', '["LIS"]', '["CIA","FCO"]'
 ) ORDER BY step</code></pre><div><span>RedDB · private in-memory graph</span><button type="submit" disabled>Run path query</button></div></figure>
 </form>

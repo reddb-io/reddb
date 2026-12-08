@@ -21,7 +21,7 @@
     name, form, id, help, error, required = false, disabled = false, presentation = "input", sourceLabel,
     emptyLabel = "No phone number", placeholder, autoComplete = "tel-national", countryLabel = "Country",
     searchPlaceholder = "Search countries", emptyText = "No matching countries", requiredMessage = "Enter a phone number.",
-    invalidMessage = "Enter a complete phone number for an allowed country.", controlSize = "md", class: className,
+    invalidMessage = "Enter a complete phone number for an allowed country.", size: fieldSize = "md", class: className,
     onvaluechange, oncountrychange }: Props = $props();
   const initial = untrack(() => phoneState(value ?? defaultValue, phoneCountries(countries).includes(defaultCountry) ? defaultCountry : phoneCountries(countries)[0]!));
   let localized = $state(false);
@@ -84,10 +84,10 @@
       {#snippet children(control)}
         <div class={slots.row()}>
           <SearchSelect label={`${countryLabel}: ${localized ? phoneCountryName(current.country, locale) : current.country}`} {options} value={current.country}
-            onvaluechange={countryChange} clearable={false} {disabled} {controlSize} {searchPlaceholder} {emptyText}
+            onvaluechange={countryChange} clearable={false} {disabled} size={fieldSize} {searchPlaceholder} {emptyText}
             class={slots.country()} contentClass={slots.popup()} />
           <input {...control} bind:this={element} type="tel" inputmode="tel" autocomplete={autoComplete as HTMLInputAttributes["autocomplete"]} {form} {disabled}
-            {placeholder} value={initial.display} class={inputStyle({ size: controlSize, class: slots.input() })}
+            {placeholder} value={initial.display} class={inputStyle({ size: fieldSize, class: slots.input() })}
             onblur={() => { invalid = true; }} oninvalid={event => { event.preventDefault(); invalid = true; phoneInvalid(event.currentTarget); }} />
         </div>
       {/snippet}

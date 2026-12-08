@@ -5,6 +5,7 @@
   import { Combobox as Bits } from "bits-ui";
   import Field from "./Field.svelte";
   import { input } from "./input.variants";
+  import { mergeChoices, requestChoices, searchChoices, type SearchResult } from "./core/choice-search";
   import { combobox, type ComboboxOption, type ComboboxSize } from "./combobox.variants";
   import { popover } from "./popover.variants";
 
@@ -24,6 +25,7 @@
   let {
     label,
     options,
+    searchOptions,
     name,
     value = $bindable(""),
     inputValue = $bindable(options.find((option) => option.value === value)?.label ?? ""),
@@ -33,7 +35,7 @@
     disabled = false,
     placeholder,
     open = $bindable(false),
-    controlSize = "md",
+    size: fieldSize = "md",
     class: className,
     inputClass,
     contentClass,
@@ -43,13 +45,18 @@
     onopenchange,
   }: Props = $props();
 
-  const styles = $derived(combobox({ size: controlSize }));
-  const normalizedInput = $derived(inputValue.trim().toLocaleLowerCase());
-  const filteredOptions = $derived(
-    normalizedInput === ""
-      ? options
-      : options.filter((option) => option.label.toLocaleLowerCase().includes(normalizedInput)),
-  );
+  const styles = $derived(combobox({ size: fieldSize }));
+  let remote = $state<SearchResult>();
+  let remembered = $state<ComboboxOption>();
+  $effect(() => {
+    remote = undefined;
+    if (open && !disabled && searchOptions) return requestChoices(searchOptions, inputValue, next => { remote = next; });
+  });
+  const result = $derived(remote?.query === inputValue ? remote : undefined);
+  const filteredOptions = $derived(searchOptions ? result?.options ?? [] : searchChoices(options, inputValue));
+  const available = $derived(searchOptions
+    ? mergeChoices(remembered ? [remembered] : [], options, result?.options ?? []) : options);
+  const status = $derived(searchOptions && !result ? "Searching…" : result?.failed ? "Could not load options" : "No matching options");
 
   function handleInput(event: Event): void {
     inputValue = (event.currentTarget as HTMLInputElement).value;
@@ -58,7 +65,9 @@
 
   function handleValueChange(nextValue: string): void {
     value = nextValue;
-    inputValue = options.find((option) => option.value === nextValue)?.label ?? "";
+    const choice = available.find(option => option.value === nextValue);
+    if (searchOptions) remembered = choice;
+    inputValue = choice?.label ?? "";
     onvaluechange?.(nextValue);
     oninputvaluechange?.(inputValue);
   }
@@ -69,7 +78,7 @@
   {#snippet children(control)}
     <Bits.Root
       type="single"
-      items={[...options]}
+      items={[...available]}
       {name}
       {required}
       {disabled}
@@ -85,7 +94,7 @@
           {...control}
           {placeholder}
           oninput={handleInput}
-          class={input({ size: controlSize, class: styles.input({ class: inputClass }) })}
+          class={input({ size: fieldSize, class: styles.input({ class: inputClass }) })}
         />
       </div>
 
@@ -107,14 +116,14 @@
                 disabled={option.disabled}
                 class={styles.item({ class: itemClass })}
               >
-                <span class="min-w-0 break-words">{option.label}</span>
+                <span class="min-w-0 wrap-break-word">{option.label}</span>
                 {#if option.value === value}
                   <span class={styles.indicator()} aria-hidden="true">✓</span>
                   <span class="sr-only">Selected</span>
                 {/if}
               </Bits.Item>
             {:else}
-              <span class={styles.empty()} data-combobox-empty>No matching options</span>
+              <span class={styles.empty()} role="status" data-combobox-empty>{status}</span>
             {/each}
           </Bits.Viewport>
         </Bits.Content>

@@ -6,7 +6,7 @@
   } from '@reddb-io/design-system/base'
   import { ApplicationShell, SidebarPanel, Toolbar } from '@reddb-io/design-system/app'
   import CodeField from '@reddb-io/design-system/data/CodeField'
-  import Table from '@reddb-io/design-system/data/Table'
+  import DataTable from '@reddb-io/design-system/data/DataTable'
   import { sqlGrammar } from './sql-grammar'
   import { BrowserError, openDatabase, restoreDatabase, type Database } from '@reddb-io/browser'
   import RedDBWorker from '@reddb-io/browser/worker?worker'
@@ -342,7 +342,7 @@
                 </div>
                 {#if value === 'table'}
                   {#if queryResult}
-                    <Table caption="Resultado da consulta RQL" captionHidden columnVisibility={false} emptyMessage="Sem linhas. Use Inserir para criar uma nota." {columns} {rows} />
+                    <DataTable caption="Resultado da consulta RQL" captionHidden columnVisibility={false} emptyMessage="Sem linhas. Use Inserir para criar uma nota." {columns} {rows} />
                   {/if}
                 {:else}
                   <div class="browser-json"><CodeBlock code={result} language="JSON" copyLabel="Copiar resultado" copiedLabel="Copiado" copyErrorLabel="Falha ao copiar. Tente novamente." regionLabel="Resultado da consulta em JSON" /></div>

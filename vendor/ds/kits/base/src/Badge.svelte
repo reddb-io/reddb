@@ -13,9 +13,7 @@
   import {
     badge,
     type BadgeVariant,
-    type DeprecatedBadgeVariant,
   } from "./badge.variants";
-  import { warnDeprecated } from "./deprecation";
   import type { Tone } from "./tone";
 
   interface Props extends Omit<HTMLAttributes<HTMLSpanElement>, "class"> {
@@ -23,11 +21,8 @@
     children: Snippet;
     /** What the status means. Defaults to `neutral`. */
     tone?: Tone;
-    /**
-     * How strongly the tone is drawn: `tinted` (default), `filled` or
-     * `outline`. `neutral` and `primary` are deprecated for one release.
-     */
-    variant?: BadgeVariant | DeprecatedBadgeVariant;
+    /** How strongly the tone is drawn: `tinted` (default), `filled` or `outline`. */
+    variant?: BadgeVariant;
     /** Extra classes, merged over the canonical appearance. */
     class?: string;
   }
@@ -39,17 +34,6 @@
     children,
     ...rest
   }: Props = $props();
-
-  $effect(() => {
-    if (variant === "neutral") warnDeprecated("Badge", 'variant="neutral"', 'variant="tinted" (the default)');
-    if (variant === "primary") {
-      warnDeprecated(
-        "Badge",
-        'variant="primary"',
-        'a tone with variant="filled" (tone="danger" for an error); the accent fill is not a status',
-      );
-    }
-  });
 </script>
 
 <span

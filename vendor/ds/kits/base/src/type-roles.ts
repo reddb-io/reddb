@@ -8,7 +8,7 @@
 // rather than stack on it.
 
 /** The Theme's type role utilities (text-display … text-eyebrow), by role name. */
-export const TYPE_ROLE_UTILITIES = ["display", "title", "heading", "body", "caption", "eyebrow"] as const;
+export const TYPE_ROLE_UTILITIES = ["display", "title", "heading", "body", "label", "code", "caption", "eyebrow"] as const;
 
 /** The tailwind-variants config every type-role recipe passes as its second argument. */
 export const typeRoleMerge = {

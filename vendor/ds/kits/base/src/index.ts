@@ -15,6 +15,8 @@ export { default as Alert } from "./Alert.svelte";
 export { default as AlertDialog } from "./AlertDialog.svelte";
 export { default as AppearanceSwitch } from "./AppearanceSwitch.svelte";
 export { default as AspectRatio } from "./AspectRatio.svelte";
+export { default as AudioMeter } from "./AudioMeter.svelte";
+export { default as VoiceInput } from "./VoiceInput.svelte";
 export { default as Avatar } from "./Avatar.svelte";
 export { default as Badge } from "./Badge.svelte";
 export { default as BrowserMockup } from "./BrowserMockup.svelte";
@@ -25,6 +27,7 @@ export { default as Calendar } from "./Calendar.svelte";
 export { default as Card } from "./Card.svelte";
 export { default as Carousel } from "./Carousel.svelte";
 export { default as Checkbox } from "./Checkbox.svelte";
+export { default as MathExpression } from "./MathExpression.svelte";
 export { default as CodeBlock } from "./CodeBlock.svelte";
 export { default as Combobox } from "./Combobox.svelte";
 export { default as Container } from "./Container.svelte";
@@ -75,7 +78,14 @@ export type { PhoneCountry } from "./core/contracts/phoneinput";
 export { phoneInput } from "./phone-input.variants";
 export { default as NumberField } from "./NumberField.svelte";
 export { numberField, type NumberFieldVariants } from "./number-field.variants";
+export { default as Snackbar } from "./Snackbar.svelte";
+export { snackbar } from "./snackbar.variants";
+export type { SnackbarContract, SnackbarAction, SnackbarMotion } from "./core/contracts/snackbar";
 export { default as Notification } from "./Notification.svelte";
+export { COLLECTION_STATES, collectionView, type CollectionState, type CollectionStateContract, type CollectionView } from "./core/collection-state";
+export { default as Toaster } from "./Toaster.svelte";
+export { createToastQueue, toastRole, type Toast, type ToastAction, type ToastInput, type ToastQueue, type ToastQueueOptions } from "./core/toast-queue";
+export { toaster, TOASTER_POSITIONS, type ToasterPosition, type ToasterVariants } from "./toaster.variants";
 export { default as OneTimeCodeInput } from "./OneTimeCodeInput.svelte";
 export { default as Pagination } from "./Pagination.svelte";
 export { default as PhoneMockup } from "./PhoneMockup.svelte";
@@ -99,6 +109,7 @@ export {
 } from "./search-select.variants";
 export { default as Select } from "./Select.svelte";
 export type { SelectOption } from "./Select.svelte";
+export type { SearchOptions } from "./core/choice-search";
 export { default as Skeleton } from "./Skeleton.svelte";
 export { default as SkipLink } from "./SkipLink.svelte";
 export { default as SlideFrame } from "./SlideFrame.svelte";
@@ -181,6 +192,7 @@ export const BASE_COMPONENTS = [
   "AlertDialog",
   "AppearanceSwitch",
   "AspectRatio",
+  "AudioMeter",
   "Avatar",
   "Badge",
   "Breadcrumbs",
@@ -195,6 +207,7 @@ export const BASE_COMPONENTS = [
   "Combobox",
   "Container",
   "ContentMask",
+  "ContentState",
   "ControlGroup",
   "Countdown",
   "DateField",
@@ -230,12 +243,14 @@ export const BASE_COMPONENTS = [
   "ListContainer",
   "LoadingIndicator",
   "Logo",
+  "MathExpression",
   "MediaObject",
   "Meter",
   "Navbar",
   "NavigationMenu",
   "NavigationScope",
   "Notification",
+  "Snackbar",
   "NumberField",
   "OneTimeCodeInput",
   "Pagination",
@@ -245,6 +260,7 @@ export const BASE_COMPONENTS = [
   "Progress",
   "Prose",
   "QuoteSlide",
+  "RadialContent",
   "RadialProgress",
   "RadioGroup",
   "RangeCalendar",
@@ -261,6 +277,7 @@ export const BASE_COMPONENTS = [
   "SlideFrame",
   "Slider",
   "Stack",
+  "StateIllustration",
   "Statistic",
   "StatusIndicator",
   "Steps",
@@ -274,11 +291,13 @@ export const BASE_COMPONENTS = [
   "TimeRangeField",
   "Timeline",
   "TitleSlide",
+  "Toaster",
   "ToggleButton",
   "ToggleGroup",
   "Tooltip",
   "Transfer",
   "TwoColumnSlide",
+  "VoiceInput",
   "WindowMockup",
 ] as const;
 
@@ -328,6 +347,8 @@ export const BASE_COMPONENT_PURPOSES = {
   AlertDialog: "Actions",
   AppearanceSwitch: "Actions",
   AspectRatio: "Layout",
+  AudioMeter: "Data display",
+  VoiceInput: "Data input",
   Avatar: "Data display",
   Badge: "Data display",
   Breadcrumbs: "Navigation",
@@ -339,9 +360,11 @@ export const BASE_COMPONENT_PURPOSES = {
   Carousel: "Data display",
   Checkbox: "Data input",
   CodeBlock: "Mockup",
+  MathExpression: "Data display",
   Combobox: "Data input",
   Container: "Layout",
   ContentMask: "Layout",
+  ContentState: "Feedback",
   ControlGroup: "Layout",
   Countdown: "Data display",
   DateField: "Data input",
@@ -356,6 +379,7 @@ export const BASE_COMPONENT_PURPOSES = {
   Drawer: "Layout",
   DropdownMenu: "Actions",
   EmptyState: "Feedback",
+  StateIllustration: "Feedback",
   Eyebrow: "Data display",
   Field: "Data input",
   Fieldset: "Data input",
@@ -383,6 +407,8 @@ export const BASE_COMPONENT_PURPOSES = {
   NavigationMenu: "Navigation",
   NavigationScope: "Navigation",
   Notification: "Feedback",
+  Snackbar: "Feedback",
+  Toaster: "Feedback",
   NumberField: "Data input",
   PhoneInput: "Data input",
   OneTimeCodeInput: "Data input",
@@ -393,6 +419,7 @@ export const BASE_COMPONENT_PURPOSES = {
   Prose: "Data display",
   QuoteSlide: "Layout",
   RadialProgress: "Feedback",
+  RadialContent: "Data display",
   RadioGroup: "Data input",
   RangeCalendar: "Data input",
   Rating: "Data input",
@@ -438,9 +465,11 @@ export {
   type NavbarAlign,
   type NavbarCollapse,
   type NavbarLink,
+  type NavbarLogo,
 } from "./Navbar.svelte";
 export { navbar, type NavbarVariants } from "./navbar.variants";
 export type { PaginationPage } from "./Pagination.svelte";
+export { paginationSteps, paginationWindow, validatePagination, type PaginationSteps } from "./core/pagination";
 export { pagination, type PaginationVariants } from "./pagination.variants";
 export {
   DEFAULT_PHONE_MOCKUP_RATIO,
@@ -477,6 +506,7 @@ export const BASE_COMPOSITES = [
   "Checkbox",
   "CodeBlock",
   "Combobox",
+  "ContentState",
   "DateField",
   "DatePicker",
   "DateRangeField",
@@ -493,6 +523,7 @@ export const BASE_COMPOSITES = [
   "Navbar",
   "NavigationMenu",
   "Notification",
+  "Snackbar",
   "NumberField",
   "OneTimeCodeInput",
   "Pagination",
@@ -500,12 +531,14 @@ export const BASE_COMPOSITES = [
   "PhoneMockup",
   "Popover",
   "QuoteSlide",
+  "RadialContent",
   "RadioGroup",
   "RangeCalendar",
   "Rating",
   "SearchSelect",
   "SecretValue",
   "SectionSlide",
+  "Select",
   "Slider",
   "Statistic",
   "Steps",
@@ -516,9 +549,11 @@ export const BASE_COMPOSITES = [
   "TimeRangeField",
   "Timeline",
   "TitleSlide",
+  "Toaster",
   "ToggleButton",
   "ToggleGroup",
   "TwoColumnSlide",
+  "VoiceInput",
   "WindowMockup",
 ] as const satisfies readonly BaseComponentName[];
 export type BaseCompositeName = (typeof BASE_COMPOSITES)[number];
@@ -586,7 +621,6 @@ export {
   CARD_PADDINGS,
   CARD_TONES,
   CARD_VARIANTS,
-  DEPRECATED_CARD_TONES,
   card,
   type CardActionsAlign,
   type CardMediaFit,
@@ -598,7 +632,6 @@ export {
   type CardTone,
   type CardVariant,
   type CardVariants,
-  type DeprecatedCardTone,
 } from "./card.variants";
 
 export { carousel, type CarouselVariants } from "./carousel.variants";
@@ -671,7 +704,7 @@ export {
   type MediaObjectGap,
   type MediaObjectVariants,
 } from "./media-object.variants";
-export { tabs, type TabItem, type TabsVariants } from "./tabs.variants";
+export { tabs, type TabItem, type TabsSize, type TabsVariants } from "./tabs.variants";
 export { disclosure, type DisclosureVariants } from "./disclosure.variants";
 
 export {
@@ -712,7 +745,6 @@ export {
 export {
   meter,
   METER_TONES,
-  type DeprecatedMeterTone,
   type MeterTone,
   type MeterVariants,
 } from "./meter.variants";
@@ -730,35 +762,29 @@ export {
 } from "./skeleton.variants";
 
 export {
-  ALERT_FEEDBACK_ROLES,
   ALERT_TONES,
   alert,
-  type AlertFeedbackRole,
   type AlertTone,
   type AlertVariants,
 } from "./alert.variants";
 
 export {
   BADGE_VARIANTS,
-  DEPRECATED_BADGE_VARIANTS,
   badge,
   type BadgeTone,
   type BadgeVariant,
   type BadgeVariants,
-  type DeprecatedBadgeVariant,
 } from "./badge.variants";
 
 // Button's variants and enumerated axes are Extension Seams: a consumer can
 // compose the canonical appearance onto its own element or build a local
 // specialization without copying the component's private implementation.
 export {
-  BUTTON_INTENTS,
   BUTTON_SIZES,
   BUTTON_TONES,
   BUTTON_VARIANTS,
   button,
   buttonSpinner,
-  type ButtonIntent,
   type ButtonSize,
   type ButtonTone,
   type ButtonVariant,
@@ -782,6 +808,8 @@ export {
   type QuietControlInk,
   type QuietControlVariants,
 } from "./quiet-control.variants";
+
+export { jsonCodeGrammar } from "./core/json-code";
 
 export { checkbox, type CheckboxVariants } from "./checkbox.variants";
 export {
@@ -844,7 +872,7 @@ export {
   notification,
   type NotificationVariants,
 } from "./notification.variants";
-export { popover, type PopoverVariants } from "./popover.variants";
+export { floatingLayer, popover, type PopoverVariants } from "./popover.variants";
 export {
   APPEARANCE_AXES,
   applyAppearance,
@@ -927,10 +955,8 @@ export {
 export { select, type SelectVariants } from "./select.variants";
 export { slider, type SliderVariants } from "./slider.variants";
 export {
-  STATUS_INDICATOR_STATUSES,
   STATUS_INDICATOR_TONES,
   statusIndicator,
-  type StatusIndicatorStatus,
   type StatusIndicatorTone,
   type StatusIndicatorVariants,
 } from "./status-indicator.variants";
@@ -948,6 +974,7 @@ export { swap, type SwapVariants } from "./swap.variants";
 export {
   toggleGroup,
   type ToggleGroupOption,
+  type ToggleGroupSize,
   type ToggleGroupVariants,
 } from "./toggle-group.variants";
 export { tooltip, type TooltipVariants } from "./tooltip.variants";
@@ -1003,14 +1030,11 @@ export {
   TEXT_ELEMENTS,
   TEXT_INKS,
   TEXT_ROLES,
-  TEXT_TONES,
   defaultTextInk,
-  defaultTextTone,
   text,
   type TextElement,
   type TextInk,
   type TextRole,
-  type TextTone,
   type TextVariants,
 } from "./text.variants";
 export {
@@ -1043,3 +1067,15 @@ export { observeActivity } from "./core/operational-motion";
 
 export { default as SecretValue } from "./SecretValue.svelte";
 export type { SecretValueContract, SecretHideReason } from "./core/contracts/secretvalue";
+
+export { tokenColor, type ColorToken, type ChartPalette } from "./core/color-token";
+
+export { ringThickness, type RadialReading } from "./core/radial";
+export { default as RadialContent } from "./RadialContent.svelte";
+
+export { default as StateIllustration } from "./StateIllustration.svelte";
+export { STATE_ILLUSTRATION_SIZES, type StateIllustrationSize } from "./state-illustration.variants";
+export type { StateIllustrationAsset } from "./core/state-illustration";
+
+export { default as ContentState } from "./ContentState.svelte";
+export { CONTENT_STATES, type ContentLoadState } from "./core/contracts/contentstate";

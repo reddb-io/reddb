@@ -12,6 +12,7 @@
 // set independently of the element that carries the behavior.
 
 import { tv, type VariantProps } from "tailwind-variants";
+import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 // The row's `size` picks WHICH spatial role each slot wears, and the
 // document's Density stop decides what those roles resolve to. The prop used
@@ -32,15 +33,6 @@ const SIZE = {
   },
 } as const;
 
-/**
- * The `density` values kept for one release (ADR 0026), and the `size` each
- * one now is.
- */
-export const DEPRECATED_LIST_ROW_DENSITIES = {
-  comfortable: "md",
-  compact: "sm",
-} as const satisfies Record<string, keyof typeof SIZE>;
-
 const INTERACTIVE = {
   true: {
     // Hover, pressed, focus and disabled are the quiet-control contract the
@@ -52,7 +44,7 @@ const INTERACTIVE = {
 
 const SELECTED = {
   /** The row this list is currently about. */
-  true: { root: "bg-foreground/10", title: "font-medium text-foreground" },
+  true: { root: "bg-state-selected", title: "font-medium text-foreground" },
   false: { root: "" },
 } as const;
 
@@ -63,20 +55,15 @@ export const listRow = tv({
     root: "flex w-full items-center border-b border-muted text-start",
     leading: "flex shrink-0 items-center",
     text: "flex min-w-0 flex-col gap-0.5",
-    title: "truncate text-sm font-medium text-foreground",
-    description: "truncate text-xs text-ink-muted",
+    title: "truncate text-label text-foreground",
+    description: "truncate text-caption text-ink-muted",
     trailing: "ms-auto flex shrink-0 items-center gap-[var(--reddb-spatial-gap-md)]",
   },
   variants: { size: SIZE, interactive: INTERACTIVE, selected: SELECTED },
   defaultVariants: { size: "md", interactive: false, selected: false },
-});
+}, typeRoleMerge);
 
 export type ListRowVariants = VariantProps<typeof listRow>;
 export type ListRowSize = NonNullable<ListRowVariants["size"]>;
 
 export const LIST_ROW_SIZES = Object.keys(SIZE) as readonly ListRowSize[];
-
-/** @deprecated ListRow's scale is `size` (ADR 0026); use `ListRowSize`. Removed next release. */
-export type ListRowDensity = keyof typeof DEPRECATED_LIST_ROW_DENSITIES;
-/** @deprecated ListRow's scale is `size` (ADR 0026); use `LIST_ROW_SIZES`. Removed next release. */
-export const LIST_ROW_DENSITIES = Object.keys(DEPRECATED_LIST_ROW_DENSITIES) as readonly ListRowDensity[];

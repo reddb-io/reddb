@@ -7,10 +7,16 @@ export interface WorkspaceTabsContract {
   items: readonly WorkspaceTab[];
   /** Selected document; absent or removed selections fall back to the first enabled item. */
   selected?: string | null;
+  /** Additional classes on each panel for bounded application layouts. */
+  panelClass?: string;
   /** Requests selection without changing document contents. */
   onselectedchange?: (id: string) => void;
   /** Requests closing; the application confirms dirty drafts and removes accepted items. */
   oncloserequest?: (id: string) => void;
+  /** Requests a new document from the action beside the tablist. */
+  oncreaterequest?: () => void;
+  /** Accessible name of the new-document action. */
+  createLabel?: string;
   /** Accessible prefix for each close action. */
   closeLabel?: string;
   /** Accessible description for unsaved changes. */
