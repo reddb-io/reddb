@@ -34,6 +34,11 @@ export const examples = {
   tripAirports: ['Look up the four airports', `SELECT code, city, name FROM flight_airports\nWHERE code IN ${tripAirports} ORDER BY code`],
   tripGuides: ['Compare the four arrival guides', `SELECT airport_code, guide.arrival.meeting_point AS meeting_point,\n       guide.arrival.languages AS languages\nFROM airport_guides WHERE airport_code IN ${tripAirports}\nORDER BY airport_code`],
   rioGuide: ['Open the Galeão arrival guide', "SELECT guide FROM airport_guides\nWHERE airport_code = 'GIG'"],
+  distance: ['Lisbon → Rome · great-circle distance', `SELECT 6371 * ACOS(
+  SIN(RADIANS(38.77)) * SIN(RADIANS(41.80)) +
+  COS(RADIANS(38.77)) * COS(RADIANS(41.80)) *
+  COS(RADIANS(12.25 + 9.13))
+) AS distance_km`],
   first: ['First query', "SELECT 'LIS' AS airport_code"],
   airport: ['Look up Lisbon airport', "SELECT code, city, name FROM flight_airports\nWHERE code = 'LIS'"],
   guide: ['Open the Lisbon arrival guide', "SELECT guide FROM airport_guides\nWHERE airport_code = 'LIS'"],

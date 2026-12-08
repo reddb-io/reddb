@@ -21,6 +21,16 @@
   background-image: radial-gradient(color-mix(in srgb, var(--accent) 24%, transparent) .8px, transparent .8px);
   background-size: 12px 12px;
 }
+.query-stage { position: relative; isolation: isolate; overflow: hidden; }
+.query-stage::before {
+  content: ''; position: absolute; z-index: -1; inset: -30%;
+  background: repeating-radial-gradient(ellipse at 15% 70%, transparent 0 20px, color-mix(in srgb, var(--accent) 17%, transparent) 21px, transparent 22px 40px);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .query-stage::before { animation: flight-rings 4s ease-out both; }
+  @keyframes flight-rings { from { transform: translateX(-5%) scale(.95); } to { transform: none; } }
+}
+.query-stage .example > div { justify-content: flex-end; }
 .query-stage .example { width: 100%; min-width: 0; margin: 0; box-shadow: 0 .6rem 1rem -.65rem var(--reddb-color-red-900); }
 .landing-guides { border-top: 1px solid var(--line); padding-top: 2rem; }
 .landing-guides h2 { margin: 0 0 1.1rem; font-size: clamp(1.6rem, 2.5cqi, 2.2rem); }

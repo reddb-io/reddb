@@ -52,10 +52,11 @@ function example(id) {
   const buttons = trips ? trips.map(([label, from, to]) =>
     `<button data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
     : '<button data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
-  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div><span>RedDB · WebAssembly</span>${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div>${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
+const analyticsPreference = '<label data-analytics-preference hidden><input type="checkbox"> Allow usage analytics</label>'
 const searchPages = []
 const docsearch = [process.env.DOCSEARCH_APP_ID, process.env.DOCSEARCH_SEARCH_KEY, process.env.DOCSEARCH_INDEX]
 if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set DOCSEARCH_APP_ID, DOCSEARCH_SEARCH_KEY and DOCSEARCH_INDEX together.')
@@ -76,6 +77,7 @@ for (const page of pages) {
   let article
   if (page.file) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
+      .replace('{{analyticsPreference}}', analyticsPreference)
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
       .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.path === path).icon))
@@ -144,7 +146,7 @@ for (const page of pages) {
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
     (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
   const rail = sections.map(s => `<a href="${href(s.path)}"${s.path === section.path ? ' class="selected"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
-  const readerParts = { root, article, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const readerParts = { root, article, analyticsPreference, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: sectionPath === 'getting-started' ? 'reader guide' : page.path ? 'reader' : 'landing',
@@ -165,7 +167,7 @@ await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browse
 const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
-const assets = ['docs.css', 'workspace.js', 'search.js', 'webmcp.js',
+const assets = ['docs.css', 'analytics.js', 'workspace.js', 'search.js', 'webmcp.js',
   'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
 for (const [source, prefix] of [
   [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
