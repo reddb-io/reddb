@@ -108,21 +108,6 @@ CASES = [
         SHOW application_name;
         RESET application_name;
     """),
-]
-
-CASES.extend((name, sql) for _, name, sql in [*STRING_SEARCH_FORMS, FETCH_FIRST_FORM])
-CASES.append(("fetch_variants", r"""
-    CREATE TABLE matrix_fetch (id INTEGER PRIMARY KEY);
-    INSERT INTO matrix_fetch VALUES (1), (2), (3);
-    SELECT id FROM matrix_fetch ORDER BY id OFFSET 1 ROW FETCH NEXT ROW ONLY;
-    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST ROW ONLY OFFSET 2 ROWS;
-    SELECT l.id FROM matrix_fetch AS l INNER JOIN matrix_fetch AS r ON l.id=r.id
-        ORDER BY l.id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY;
-    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 0 \g
-    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 2 \g
-"""))
-
-CASES.extend([
     ("text_translation", """
         SELECT translate('abaç🙂', 'aabç🙂', 'xY🧡'), translate('ab', 'ab', ''),
                translate('ação', '', 'x'), translate('abc', NULL::text, 'x'),
@@ -149,4 +134,16 @@ CASES.extend([
     ("chr_null_character", "SELECT chr(0);", "54000"),
     ("chr_surrogate", "SELECT chr(55296);", "54000"),
     ("chr_outside_unicode", "SELECT chr(1114112);", "54000"),
-])
+]
+
+CASES.extend((name, sql) for _, name, sql in [*STRING_SEARCH_FORMS, FETCH_FIRST_FORM])
+CASES.append(("fetch_variants", r"""
+    CREATE TABLE matrix_fetch (id INTEGER PRIMARY KEY);
+    INSERT INTO matrix_fetch VALUES (1), (2), (3);
+    SELECT id FROM matrix_fetch ORDER BY id OFFSET 1 ROW FETCH NEXT ROW ONLY;
+    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST ROW ONLY OFFSET 2 ROWS;
+    SELECT l.id FROM matrix_fetch AS l INNER JOIN matrix_fetch AS r ON l.id=r.id
+        ORDER BY l.id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY;
+    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 0 \g
+    SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 2 \g
+"""))
