@@ -1419,7 +1419,15 @@ pub(crate) fn project_runtime_join_record_with_db(
             Projection::Column(column) | Projection::Alias(column, _) => source
                 .get(column.as_str())
                 .cloned()
-                .or_else(|| resolve_runtime_document_path(source, column)),
+                .or_else(|| resolve_runtime_document_path(source, column))
+                .or_else(|| match projection {
+                    Projection::Alias(_, _) if !sensitive => {
+                        reddb_engine::query::runtime::projection_value::decode_projection_literal(
+                            column,
+                        )
+                    }
+                    _ => None,
+                }),
             Projection::Field(field, _) => resolve_runtime_join_field(
                 source,
                 field,
