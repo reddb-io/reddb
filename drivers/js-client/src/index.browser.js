@@ -39,6 +39,10 @@ import {
   parseUri,
   login,
   mergeAuthFromUri,
+  CREDENTIALS,
+  CredentialPool,
+  bindCredentials,
+  withSessionToken,
 } from './core/index.js'
 import { HttpRpcClient } from './http.js'
 import { connectRedwireWs, REDWIRE_WS_PATH } from './redwire-ws.js'
@@ -113,20 +117,13 @@ async function connectDirect(uri, options = {}, discovery = false) {
   }
 
   if (parsed.kind === 'http' || parsed.kind === 'https') {
-    const merged = mergeAuthFromUri(parsed, options.auth)
     const baseUrl = `${parsed.kind}://${parsed.host}:${parsed.port}${parsed.path ?? ''}`
-    let token = merged.token
-    if (!token && merged.username && merged.password) {
-      const loginUrl = merged.loginUrl ?? `${baseUrl}/auth/login`
-      const session = await login(loginUrl, {
-        username: merged.username,
-        password: merged.password,
-      })
-      token = session.token
-    }
-    const client = new HttpRpcClient({ baseUrl, token })
-    if (!discovery) await client.call('query', { sql: 'SELECT 1', signal: options.signal })
-    return new RedDB(client)
+    const session = credentialsFor(parsed, options).session(() => `${baseUrl}/auth/login`)
+    return withSessionToken(session, async (token) => {
+      const client = bindCredentials(new HttpRpcClient({ baseUrl, token }), session)
+      if (!discovery) await client.call('query', { sql: 'SELECT 1', signal: options.signal })
+      return new RedDB(client)
+    })
   }
 
   // RedWire-over-binary-WebSocket (#937, ADR 0036): the browser speaks the
@@ -135,22 +132,15 @@ async function connectDirect(uri, options = {}, discovery = false) {
   // and WSS-only on its side; here we just open the socket and run the
   // standard RedWire handshake over it.
   if (parsed.kind === 'redws' || parsed.kind === 'redwss') {
-    const merged = mergeAuthFromUri(parsed, options.auth)
-    let token = merged.token
-    if (!token && merged.username && merged.password) {
-      const httpScheme = parsed.tls === false ? 'http' : 'https'
-      const loginUrl = merged.loginUrl ?? `${httpScheme}://${parsed.host}:${parsed.port}/auth/login`
-      const session = await login(loginUrl, {
-        username: merged.username,
-        password: merged.password,
-      })
-      token = session.token
-    }
-    const auth = token ? { kind: 'bearer', token } : { kind: 'anonymous' }
+    const httpScheme = parsed.tls === false ? 'http' : 'https'
+    const session = credentialsFor(parsed, options).session(() => `${httpScheme}://${parsed.host}:${parsed.port}/auth/login`)
     const wsScheme = parsed.tls === false ? 'ws' : 'wss'
     const url = `${wsScheme}://${parsed.host}:${parsed.port}${parsed.path ?? REDWIRE_WS_PATH}`
-    const client = await connectRedwireWs({ url, auth, signal: options.signal, WebSocketImpl: options.WebSocketImpl })
-    return new RedDB(client)
+    return withSessionToken(session, async (token) => {
+      const auth = token ? { kind: 'bearer', token } : { kind: 'anonymous' }
+      const client = await connectRedwireWs({ url, auth, signal: options.signal, WebSocketImpl: options.WebSocketImpl })
+      return new RedDB(bindCredentials(client, session))
+    })
   }
 
   if (
@@ -167,6 +157,14 @@ async function connectDirect(uri, options = {}, discovery = false) {
     'UNSUPPORTED_KIND',
     `internal: parsed kind '${parsed.kind}' has no browser transport`,
   )
+}
+
+/**
+ * `connect()` hands every transport of a connection the same credential
+ * pool, so a password is exchanged for a session token once and reused.
+ */
+function credentialsFor(parsed, options) {
+  return options[CREDENTIALS] ?? new CredentialPool(mergeAuthFromUri(parsed, options.auth))
 }
 
 /**
