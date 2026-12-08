@@ -11,6 +11,7 @@ pub const PARAMETER_PROJECTION_PREFIX: &str = "__user_param_projection__:";
 // as an Expr retains ordinary parameter binding and column authorization.
 pub const AGGREGATE_FILTER: &str = "__AGG_FILTER";
 const SUM_DISTINCT_INPUT: &str = "__SUM_DISTINCT_INPUT";
+const POSTGRES_TEXT_ARGUMENT: &str = "__POSTGRES_TEXT_ARGUMENT";
 
 pub fn aggregate_filter_expr(args: &[Expr]) -> Option<(&[Expr], &Expr)> {
     let (Expr::FunctionCall { name, args, .. }, inputs) = args.split_last()? else {
@@ -43,7 +44,34 @@ pub fn sum_distinct_input(projection: &Projection) -> Option<&Expr> {
     condition_projection_expr(input)
 }
 
+pub fn postgres_text_argument(projection: &Projection) -> Option<&Expr> {
+    let Projection::Function(name, args) = projection else {
+        return None;
+    };
+    let (POSTGRES_TEXT_ARGUMENT, [argument]) = (name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    condition_projection_expr(argument)
+}
+
 pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
+    if matches!(
+        name.to_ascii_uppercase().as_str(),
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART"
+    ) {
+        // These functions need empty and numeric-looking text to stay text,
+        // and their numeric arguments can contain ordinary SQL expressions.
+        return Some(
+            args.iter()
+                .map(|arg| {
+                    Projection::Function(
+                        POSTGRES_TEXT_ARGUMENT.to_string(),
+                        vec![case_condition_projection(arg.clone())],
+                    )
+                })
+                .collect(),
+        );
+    }
     args.iter()
         .enumerate()
         .map(|(index, arg)| {
@@ -422,6 +450,9 @@ pub fn effective_vector_filter(query: &VectorQuery) -> Option<MetadataFilter> {
 pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<String>)> {
     if let Some(input) = sum_distinct_input(projection) {
         return Some((input.clone(), None));
+    }
+    if let Some(argument) = postgres_text_argument(projection) {
+        return Some((argument.clone(), None));
     }
     match projection {
         Projection::All => Some((
@@ -2286,6 +2317,30 @@ mod tests {
         );
         assert_eq!(serialize_value_json(&Value::Null), "null");
     }
+    #[test]
+    fn postgres_text_arguments_roundtrip_with_original_types_and_expressions() {
+        let negative_index = Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand: Box::new(lit(Value::Integer(1))),
+            span: Span::synthetic(),
+        };
+        for (name, args) in [
+            ("ASCII", vec![lit(Value::text(""))]),
+            (
+                "SPLIT_PART",
+                vec![col("label"), lit(Value::text("0")), negative_index],
+            ),
+        ] {
+            let expression = Expr::FunctionCall {
+                name: name.into(),
+                args,
+                span: Span::synthetic(),
+            };
+            let projection = expr_to_projection(&expression).expect("text function projection");
+            assert_eq!(projection_to_expr(&projection), Some((expression, None)));
+        }
+    }
+
     #[test]
     fn secret_projection_literals_preserve_ciphertext_and_type() {
         let secret = Value::Secret(vec![1, 2, 3, 4]);
