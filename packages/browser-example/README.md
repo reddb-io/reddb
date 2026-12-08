@@ -142,7 +142,7 @@ The root `design-system.manifest.json` pins the same release as the docs site. O
 Kits and Application styles in `vendor/ds` with `design-system.receipt.json`;
 do not hand-edit those files.
 
-The composition follows the DS's [red-ui query editor reference](https://github.com/reddb-io/design-system/blob/v2026.12.19/apps/showcase/src/routes/examples/red-ui/query/+page.svelte):
+The composition follows the DS's [red-ui query editor reference](https://github.com/reddb-io/design-system/blob/v2026.12.21/apps/showcase/src/routes/examples/red-ui/query/+page.svelte):
 a compact application frame, local artifact panel, line-numbered CodeField,
 results under the editor, and a runtime status bar. ApplicationShell owns the main
 landmark and skip navigation; Navbar owns product navigation. On narrow containers,

@@ -66,7 +66,7 @@
   aria-current={isCurrent ? token : undefined}
   aria-disabled={disabled ? "true" : undefined}
 >
-  <span class={navItem().label()}>
+  <span data-nav-label class={navItem().label()}>
     {#if children}{@render children()}{:else}{label ?? ""}{/if}
   </span>
 

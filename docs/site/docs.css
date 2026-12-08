@@ -27,13 +27,14 @@ button, .rail a { -webkit-tap-highlight-color: transparent; }
 button { background: transparent; border: 0; }
 .skip { position: fixed; top: -5rem; left: 1rem; z-index: 20; padding: .6rem; background: white; }
 .skip:focus { top: .4rem; }
-.topbar, .top-actions, .brand, .console-toggle, .panel-head, .breadcrumb { display: flex; align-items: center; }
-.topbar { position: sticky; top: 0; z-index: 5; height: var(--top); padding: 0 1.5rem; justify-content: space-between; background: white; border-bottom: 1px solid var(--line); }
+.top-actions, .brand, .console-toggle, .panel-head, .breadcrumb { display: flex; align-items: center; }
+.topbar { position: sticky; top: 0; z-index: 5; height: var(--top); padding: 0 1.5rem; display: grid; align-items: center; grid-template-columns: 1fr auto 1fr; column-gap: .5rem; background: white; border-bottom: 1px solid var(--line); }
 .brand, .top-actions a { text-decoration: none; }
-.brand { gap: .9rem; font-size: .94rem; font-weight: 600; }
+.brand { justify-self: start; gap: .9rem; font-size: .94rem; font-weight: 600; }
 .brand span { border-left: 1px solid var(--line); padding-left: .9rem; }
 .brand img { display: block; }
-.top-actions { gap: 1.4rem; font-size: .88rem; }
+.top-actions { justify-self: end; gap: 1rem; white-space: nowrap; font-size: .88rem; }
+.repo-link { display: inline-grid; place-items: center; min-width: 2.75rem; min-height: 2.75rem; }
 .console-toggle { border-radius: .4rem; background: var(--reddb-color-neutral-900); color: white; padding: .45rem .85rem; gap: .65rem; font-weight: 600; }
 .console-toggle:hover { background: var(--accent); }
 .rail { position: sticky; z-index: 4; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); width: var(--rail); display: flex; flex-direction: column; align-items: stretch; gap: .4rem; padding: 1rem .28rem; background: var(--reddb-color-paper); border-right: 1px solid var(--line); }
@@ -112,7 +113,7 @@ th { background: var(--reddb-color-paper); }
 .menu-closed .reading { max-width: none; }
 @media (max-width: 48rem) {
   :root { --top: 3.5rem; --dock: calc(3.55rem + env(safe-area-inset-bottom)); }
-  .topbar { padding: 0 .9rem; }
+  .topbar { grid-template-columns: 1fr auto auto; padding: 0 .6rem; }
   .top-actions { gap: .7rem; }
   .rail { position: fixed; top: auto; bottom: 0; left: 0; width: 100%; height: var(--dock); flex-direction: row; padding: .2rem .35rem calc(.2rem + env(safe-area-inset-bottom)); background: white; border: 0; border-top: 1px solid var(--line); }
   div.rail { display: none; }
@@ -139,11 +140,13 @@ body { --docsearch-primary-color: var(--accent); }
   #docs-search .pf-trigger-btn { width: max(2.25rem, var(--reddb-spatial-target-min)) !important; padding: 0 !important; justify-content: center !important; }
 }
 @media (max-width: 23rem) { .brand span { display: none; } }
-.mobile-repo { display: none; }
-@media (max-width: 29rem) {
-  .top-actions a { display: none; }
-  .mobile-repo { display: inline; }
+@media (max-width: 32rem) {
+  .brand span, .console-toggle span { display: none; }
+  .brand img { width: clamp(4rem, 18vw, 6rem); }
+  .top-actions { gap: .25rem; }
+  .console-toggle { min-height: 2.75rem; min-width: 2.75rem; justify-content: center; padding: .4rem; }
 }
+@media (min-width: 32.01rem) { .console-toggle svg { display: none; } }
 @media (scripting: none) {
   button, .sidebar, .example > div { display: none; }
   .workspace { --sidebar: 0rem; }
