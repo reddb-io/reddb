@@ -383,3 +383,38 @@ CASES.extend([
     ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
     ("greatest_incompatible_types", "SELECT GREATEST(1, true);", "42804"),
 ])
+
+CASES.append(("joined_write_returning_and_rollback", r"""
+    CREATE TABLE matrix_joined_write (id INTEGER PRIMARY KEY, score INTEGER);
+    CREATE TABLE matrix_joined_source (id INTEGER, score INTEGER);
+    INSERT INTO matrix_joined_write VALUES (1, 5), (2, 6), (3, 7);
+    INSERT INTO matrix_joined_source VALUES (2, 10), (2, 10), (3, NULL);
+    BEGIN;
+    UPDATE matrix_joined_write AS t SET score = t.score + s.score
+        FROM matrix_joined_source AS s
+        WHERE t.id = s.id AND s.score > $1::integer RETURNING t.id, t.score \bind 5 \g
+    ROLLBACK;
+    SELECT id, score FROM matrix_joined_write ORDER BY id;
+    DELETE FROM matrix_joined_write AS t USING matrix_joined_source AS s
+        WHERE t.id = s.id AND s.score > $1::integer RETURNING t.id \bind 5 \g
+    SELECT id, score FROM matrix_joined_write ORDER BY id;
+"""))
+
+CASES.append(("merge_match_insert_and_duplicate_target", r"""
+    CREATE TABLE matrix_merge_target (id INTEGER PRIMARY KEY, score INTEGER);
+    CREATE TABLE matrix_merge_source (id INTEGER, score INTEGER);
+    INSERT INTO matrix_merge_target VALUES (1, 5), (2, 6);
+    INSERT INTO matrix_merge_source VALUES (2, 10), (3, 11);
+    MERGE INTO matrix_merge_target AS t USING matrix_merge_source AS s ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET score = s.score + $1::integer
+        WHEN NOT MATCHED THEN INSERT (id, score) VALUES (s.id, s.score + $1::integer) \bind 2 \g
+    SELECT id, score FROM matrix_merge_target ORDER BY id;
+    INSERT INTO matrix_merge_source VALUES (1, 90), (2, 91);
+    \set ON_ERROR_STOP off
+    MERGE INTO matrix_merge_target AS t USING matrix_merge_source AS s ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET score = s.score
+        WHEN NOT MATCHED THEN INSERT (id, score) VALUES (s.id, s.score);
+    \echo :SQLSTATE
+    \set ON_ERROR_STOP on
+    SELECT id, score FROM matrix_merge_target ORDER BY id;
+"""))

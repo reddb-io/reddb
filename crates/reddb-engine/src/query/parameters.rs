@@ -1029,6 +1029,15 @@ fn bind_validated_parameters(
         }
         bound.assignment_exprs = assignment_exprs;
         bound.assignments = assignments;
+        if let Some(insert) = bound
+            .source
+            .as_mut()
+            .and_then(|source| source.merge_insert.as_mut())
+        {
+            for value in &mut insert.values {
+                *value = substitute_params_in_expr(value.clone(), params)?;
+            }
+        }
         bound.where_expr = where_expr;
         bound.filter = filter;
         return Ok(QueryExpr::Update(bound));
@@ -1345,6 +1354,15 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
             }
             for (_, e) in &q.assignment_exprs {
                 visit_expr(e, visit);
+            }
+            if let Some(insert) = q
+                .source
+                .as_ref()
+                .and_then(|source| source.merge_insert.as_ref())
+            {
+                for value in &insert.values {
+                    visit_expr(value, visit);
+                }
             }
             if let Some(e) = &q.where_expr {
                 visit_expr(e, visit);

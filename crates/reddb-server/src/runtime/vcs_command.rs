@@ -216,6 +216,9 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
         })());
     }
     if let Some(rest) = strip_keyword_ci(trimmed, "MERGE") {
+        if strip_keyword_ci(rest, "INTO").is_some() {
+            return None;
+        }
         return Some((|| {
             let (branch, rest) = parse_vcs_atom(rest)?;
             expect_vcs_end(rest)?;

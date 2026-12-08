@@ -9,24 +9,50 @@ use reddb_rql::ast::{
 use reddb_types::Value;
 
 pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<ColumnDescriptor>> {
-    let QueryExpr::Insert(q) = shape else {
-        return None;
+    let (table, items, joined) = match shape {
+        QueryExpr::Insert(query)
+            if query.entity_type == InsertEntityType::Row
+                && !query
+                    .on_conflict
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.action, OnConflictAction::DoSelect)) =>
+        {
+            (&query.table, query.returning.as_ref()?, false)
+        }
+        QueryExpr::Update(query) if query.source.is_some() => {
+            (&query.table, query.returning.as_ref()?, true)
+        }
+        QueryExpr::Delete(query) if query.source.is_some() => {
+            (&query.table, query.returning.as_ref()?, true)
+        }
+        _ => return None,
     };
-    let items = q.returning.as_ref()?;
-    if q.entity_type != InsertEntityType::Row
-        || q.on_conflict
-            .as_ref()
-            .is_some_and(|c| matches!(c.action, OnConflictAction::DoSelect))
-        || runtime.check_query_privilege(shape).is_err()
-    {
-        return None;
+    runtime.check_query_privilege(shape).ok()?;
+    let contract = runtime.db().collection_contract_arc(table)?;
+    let requested = if joined && items.iter().any(|item| matches!(item, ReturningItem::All)) {
+        contract
+            .table_def
+            .as_ref()?
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
+    } else {
+        items
+            .iter()
+            .map(|item| match item {
+                ReturningItem::Column(name) => Some(name.clone()),
+                ReturningItem::All => None,
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
+    if joined {
+        runtime
+            .check_insert_conflict_select_columns(table, requested.clone())
+            .ok()?;
     }
-    let contract = runtime.db().collection_contract_arc(&q.table)?;
     let mut columns = Vec::<ColumnDescriptor>::new();
-    for item in items {
-        let ReturningItem::Column(name) = item else {
-            return None;
-        };
+    for name in &requested {
         if columns.iter().any(|c| &c.name == name) {
             continue;
         }

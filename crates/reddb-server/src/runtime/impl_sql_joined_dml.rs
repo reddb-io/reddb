@@ -1,13 +1,14 @@
 //! PostgreSQL joined writes planned under the statement snapshot and applied
 //! through the ordinary mutation paths in one transaction.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use reddb_engine::query::evaluator::{evaluate, Row};
 use reddb_engine::query::parameters::visit_expr;
 use reddb_rql::ast::{
-    CompareOp, DeleteQuery, Expr, FieldRef, Filter, PolicyAction, Projection, QueryExpr,
-    ReturningItem, SqlDmlSource, TableQuery, UpdateQuery, UpdateTarget,
+    CompareOp, DeleteQuery, Expr, FieldRef, Filter, InsertEntityType, InsertQuery, PolicyAction,
+    Projection, QueryExpr, ReturningItem, SqlDmlSource, SqlMergeInsert, TableQuery, UpdateQuery,
+    UpdateTarget,
 };
 use reddb_types::Value;
 
@@ -45,6 +46,23 @@ impl Relation {
 
     fn has_column(&self, name: &str) -> bool {
         name == "rid" || self.columns.iter().any(|column| column == name)
+    }
+
+    fn validate_assignments<'a>(&self, columns: impl Iterator<Item = &'a str>) -> RedDBResult<()> {
+        let mut seen = HashSet::new();
+        for column in columns {
+            if !self.columns.iter().any(|declared| declared == column) {
+                return Err(RedDBError::Query(format!(
+                    "unknown target column '{column}'"
+                )));
+            }
+            if !seen.insert(column) {
+                return Err(RedDBError::Query(format!(
+                    "duplicate assignment to '{column}'"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn query(&self) -> TableQuery {
@@ -124,7 +142,7 @@ impl JoinedRelations {
         }
     }
 
-    fn read_expr(&mut self, expr: &Expr) -> RedDBResult<()> {
+    fn read_expr(&mut self, expr: &Expr, source_only: bool) -> RedDBResult<()> {
         let mut result = Ok(());
         visit_expr(expr, &mut |part| {
             if result.is_err() {
@@ -134,12 +152,18 @@ impl JoinedRelations {
                 Expr::Column {
                     field: FieldRef::TableColumn { table, column },
                     ..
-                } => self.side(table, column).map(|side| {
+                } => self.side(table, column).and_then(|side| {
                     let relation = match side {
+                        Side::Target if source_only => {
+                            return Err(RedDBError::Query(
+                                "MERGE WHEN NOT MATCHED values cannot reference the target".into(),
+                            ))
+                        }
                         Side::Target => &mut self.target,
                         Side::Source => &mut self.source,
                     };
                     relation.read_columns.insert(column.clone());
+                    Ok(())
                 }),
                 Expr::Column { .. } | Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => {
                     Err(RedDBError::Query(
@@ -190,23 +214,30 @@ impl JoinedRow<'_> {
     fn evaluate(&self, expression: &Expr) -> RedDBResult<Value> {
         evaluate(expression, self).map_err(|error| RedDBError::Query(error.to_string()))
     }
-}
 
-fn rid(record: &UnifiedRecord) -> RedDBResult<Value> {
-    let value = record.get("rid").cloned();
-    match value {
-        Some(value @ (Value::UnsignedInteger(_) | Value::Integer(_))) => Ok(value),
-        _ => Err(RedDBError::Internal(
-            "joined mutation read no target row ID".into(),
-        )),
+    fn assignment_values(&self, query: &UpdateQuery) -> RedDBResult<Vec<(String, Expr)>> {
+        query
+            .assignment_exprs
+            .iter()
+            .map(|(column, expr)| Ok((column.clone(), Expr::lit(self.evaluate(expr)?))))
+            .collect()
     }
 }
 
-fn used_rid_predicate(value: Value) -> Filter {
+fn rid(record: &UnifiedRecord) -> RedDBResult<u64> {
+    match record.get("rid") {
+        Some(Value::UnsignedInteger(value)) => Some(*value),
+        Some(Value::Integer(value)) => u64::try_from(*value).ok(),
+        _ => None,
+    }
+    .ok_or_else(|| RedDBError::Internal("joined mutation read no target row ID".into()))
+}
+
+fn used_rid_predicate(value: u64) -> Filter {
     Filter::Compare {
         field: FieldRef::column("", "rid"),
         op: CompareOp::Eq,
-        value,
+        value: Value::UnsignedInteger(value),
     }
 }
 
@@ -289,6 +320,9 @@ impl RedDBRuntime {
         source: &SqlDmlSource,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(super::write_gate::WriteKind::Dml)?;
+        if let Some(insert) = &source.merge_insert {
+            return self.execute_sql_merge(sql, query, source, insert);
+        }
         if query.target != UpdateTarget::Rows
             || query.claim_limit.is_some()
             || query.limit.is_some()
@@ -297,13 +331,19 @@ impl RedDBRuntime {
             return Err(RedDBError::Query("unsupported UPDATE FROM modifier".into()));
         }
         let mut relations = JoinedRelations::load(self, &query.table, source)?;
+        relations.target.validate_assignments(
+            query
+                .assignment_exprs
+                .iter()
+                .map(|(column, _)| column.as_str()),
+        )?;
         let returning = relations.target.returning(query.returning.as_deref());
         relations.read_returning(&returning)?;
         if let Some(predicate) = &query.where_expr {
-            relations.read_expr(predicate)?;
+            relations.read_expr(predicate, false)?;
         }
         for (_, expression) in &query.assignment_exprs {
-            relations.read_expr(expression)?;
+            relations.read_expr(expression, false)?;
         }
         self.joined_mutation_transaction(|| {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
@@ -320,7 +360,7 @@ impl RedDBRuntime {
             update.assignments.clear();
             update.returning = query.returning.as_ref().map(|_| returning.clone());
             let mut response =
-                RuntimeQueryResult::dml_result(sql.into(), 0, "update", "runtime-dml");
+                RuntimeQueryResult::dml_result(sql.into(), 0, "update", "runtime-joined-dml");
             response.result = build_returning_result(&returning, &[], None);
             for target in &targets {
                 for source in &sources {
@@ -336,11 +376,7 @@ impl RedDBRuntime {
                         }
                     }
                     update.filter = Some(used_rid_predicate(rid(target)?));
-                    update.assignment_exprs = query
-                        .assignment_exprs
-                        .iter()
-                        .map(|(column, expr)| Ok((column.clone(), Expr::lit(row.evaluate(expr)?))))
-                        .collect::<RedDBResult<_>>()?;
+                    update.assignment_exprs = row.assignment_values(query)?;
                     let mut applied = self.with_deferred_store_wal_for_dml(
                         self.update_may_emit_events(&update),
                         || self.execute_update(sql, &update),
@@ -372,7 +408,7 @@ impl RedDBRuntime {
         let returning = relations.target.returning(query.returning.as_deref());
         relations.read_returning(&returning)?;
         if let Some(predicate) = &query.where_expr {
-            relations.read_expr(predicate)?;
+            relations.read_expr(predicate, false)?;
         }
         self.joined_mutation_transaction(|| {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
@@ -398,7 +434,7 @@ impl RedDBRuntime {
                             continue;
                         }
                     }
-                    ids.push(rid(target)?);
+                    ids.push(Value::UnsignedInteger(rid(target)?));
                     if !returning.is_empty() {
                         snapshots.push(
                             target
@@ -429,8 +465,134 @@ impl RedDBRuntime {
                     "joined DELETE target changed; retry the statement".into(),
                 ));
             }
+            response.engine = "runtime-joined-dml";
             response.result = build_returning_result(&returning, &snapshots, None);
             Ok(response)
+        })
+    }
+
+    fn execute_sql_merge(
+        &self,
+        sql: &str,
+        query: &UpdateQuery,
+        source: &SqlDmlSource,
+        insert_arm: &SqlMergeInsert,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        if super::rls_injection::rls_is_enabled(self, &query.table) {
+            return Err(RedDBError::InvalidOperation(
+                "MERGE into a row-level security target is unsupported".into(),
+            ));
+        }
+        let predicate = query
+            .where_expr
+            .as_ref()
+            .ok_or_else(|| RedDBError::Internal("MERGE has no match condition".into()))?;
+        let mut relations = JoinedRelations::load(self, &query.table, source)?;
+        relations
+            .target
+            .validate_assignments(query.assignment_exprs.iter().map(|(name, _)| name.as_str()))?;
+        relations
+            .target
+            .validate_assignments(insert_arm.columns.iter().map(String::as_str))?;
+        relations.read_expr(predicate, false)?;
+        for (_, expression) in &query.assignment_exprs {
+            relations.read_expr(expression, false)?;
+        }
+        for expression in &insert_arm.values {
+            relations.read_expr(expression, true)?;
+        }
+        let mut insert = InsertQuery {
+            table: query.table.clone(),
+            entity_type: InsertEntityType::Row,
+            columns: insert_arm.columns.clone(),
+            value_exprs: Vec::new(),
+            values: Vec::new(),
+            source: None,
+            on_conflict: None,
+            returning: None,
+            ttl_ms: None,
+            expires_at_ms: None,
+            with_metadata: Vec::new(),
+            auto_embed: None,
+            suppress_events: false,
+        };
+        self.check_query_privilege(&QueryExpr::Insert(insert.clone()))
+            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+        self.joined_mutation_transaction(|| {
+            let sources = self.read_joined_mutation_relation(&relations.source, None)?;
+            let targets =
+                self.read_joined_mutation_relation(&relations.target, Some(PolicyAction::Update))?;
+            super::materialization_limit::guard(
+                &self.db(),
+                "merge",
+                sources.len().saturating_mul(targets.len()),
+            )?;
+            let mut updated_targets = HashSet::new();
+            let mut updates = Vec::new();
+            let empty_target = UnifiedRecord::new();
+            for source in &sources {
+                let mut matched = false;
+                for target in &targets {
+                    super::query_budget::charge(1)?;
+                    let row = JoinedRow {
+                        relations: &relations,
+                        target,
+                        source,
+                    };
+                    if row.evaluate(predicate)? != Value::Boolean(true) {
+                        continue;
+                    }
+                    matched = true;
+                    let rid = rid(target)?;
+                    if !updated_targets.insert(rid) {
+                        return Err(RedDBError::Query(
+                            "MERGE command cannot affect row a second time".into(),
+                        ));
+                    }
+                    updates.push((rid, row.assignment_values(query)?));
+                }
+                if !matched {
+                    let row = JoinedRow {
+                        relations: &relations,
+                        target: &empty_target,
+                        source,
+                    };
+                    insert.values.push(
+                        insert_arm
+                            .values
+                            .iter()
+                            .map(|expression| row.evaluate(expression))
+                            .collect::<RedDBResult<_>>()?,
+                    );
+                }
+            }
+            let mut affected = 0;
+            let mut update = query.clone();
+            update.source = None;
+            update.where_expr = None;
+            for (rid, assignments) in updates {
+                update.filter = Some(used_rid_predicate(rid));
+                update.assignment_exprs = assignments;
+                let result = self.with_deferred_store_wal_for_dml(
+                    self.update_may_emit_events(&update),
+                    || self.execute_update(sql, &update),
+                )?;
+                if result.affected_rows != 1 {
+                    return Err(RedDBError::Query(
+                        "serialization conflict: MERGE target changed".into(),
+                    ));
+                }
+                affected += 1;
+            }
+            if !insert.values.is_empty() {
+                affected += self.execute_insert(sql, &insert)?.affected_rows;
+            }
+            Ok(RuntimeQueryResult::dml_result(
+                sql.into(),
+                affected,
+                "merge",
+                "runtime-joined-dml",
+            ))
         })
     }
 }

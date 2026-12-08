@@ -2127,6 +2127,14 @@ pub struct SqlDmlSource {
     pub target_alias: Option<String>,
     pub table: String,
     pub alias: Option<String>,
+    /// INSERT arm of MERGE INTO; absent for an ordinary joined mutation.
+    pub merge_insert: Option<SqlMergeInsert>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SqlMergeInsert {
+    pub columns: Vec<String>,
+    pub values: Vec<super::Expr>,
 }
 
 /// A table-level UNIQUE declaration; unnamed constraints receive a stable catalog name.
