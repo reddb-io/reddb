@@ -1359,7 +1359,7 @@ impl<'a> Parser<'a> {
 
     /// Try to consume a postfix operator on top of the already-parsed
     /// `left` expression: `IS [NOT] NULL`, `[NOT] BETWEEN … AND …`,
-    /// `[NOT] IN (…)`. Returns `Ok(None)` if no postfix follows.
+    /// `[NOT] IN (…)`, or `LIKE …`. Returns whether a postfix was consumed.
     ///
     /// NOT at this position is unambiguous — prefix `NOT` is always
     /// consumed at `parse_expr_unary` level before reaching postfix.
@@ -1371,6 +1371,19 @@ impl<'a> Parser<'a> {
 
         if self.check(&Token::Is) {
             return self.parse_is_predicate(left).map(|expr| (expr, true));
+        }
+
+        if self.consume(&Token::Like)? {
+            let pattern = self.parse_expr_prec(35)?;
+            let span = Span::new(start, self.span_end_of(&pattern));
+            return Ok((
+                Expr::FunctionCall {
+                    name: "LIKE".into(),
+                    args: vec![left, pattern],
+                    span,
+                },
+                true,
+            ));
         }
 
         if matches!(self.peek(), Token::Not) {

@@ -2272,7 +2272,7 @@ where
     if super::sql_session::notifications(stream, sql).await? {
         return Ok(());
     }
-    if super::sql_session::settings(stream, sql).await? {
+    if super::sql_session::settings(stream, runtime, sql).await? {
         return Ok(());
     }
     if let Some(tag) = pg_session_compat_command_tag(sql) {
@@ -3151,6 +3151,9 @@ where
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
 pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
+    if msg == "read-only violation: cannot execute a write in a read-only transaction" {
+        return "25006";
+    }
     if msg.ends_with("CREATE INDEX CONCURRENTLY cannot run inside a transaction block") {
         return "25001";
     }

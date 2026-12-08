@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -57,6 +58,63 @@ func TestNetBirdStorePredicates(t *testing.T) {
 	if err := conn.QueryRow(ctx, likeQuery, "account", nil).Scan(&id); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("a NULL LIKE pattern should select no rows, got %v", err)
 	}
+
+	t.Run("policy rules by resource", func(t *testing.T) {
+		for _, sql := range []string{
+			"CREATE TABLE policies (id TEXT PRIMARY KEY, account_id TEXT)",
+			"CREATE TABLE policy_rules (id TEXT PRIMARY KEY, policy_id TEXT, source_resource TEXT, destination_resource TEXT)",
+			"INSERT INTO policies VALUES ('local', 'account'), ('remote', 'unrelated')",
+			`INSERT INTO policy_rules VALUES ('dest', 'local', NULL, '{"ID":"peer"}'),
+				('source', 'local', '{"ID":"peer"}', NULL), ('remote-peer', 'remote', '{"ID":"peer"}', NULL),
+				('different', 'local', '{"ID":"other"}', NULL), ('empty', 'local', NULL, NULL)`,
+		} {
+			if _, err := conn.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		defer conn.Exec(ctx, "DROP TABLE policies")
+		defer conn.Exec(ctx, "DROP TABLE policy_rules")
+		const lookup = `SELECT * FROM "policy_rules" WHERE policy_id IN (SELECT "id" FROM "policies" WHERE account_id = $1) AND ((source_resource LIKE $2 OR destination_resource LIKE $3))`
+		description, err := conn.Prepare(ctx, "", lookup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(description.ParamOIDs, []uint32{pgtype.TextOID, pgtype.TextOID, pgtype.TextOID}) {
+			t.Fatalf("expected three text parameters, got %v", description.ParamOIDs)
+		}
+		for _, account := range []struct {
+			id  string
+			ids []string
+		}{
+			{"account", []string{"dest", "source"}},
+			{"unrelated", []string{"remote-peer"}},
+		} {
+			rows, err := conn.Query(ctx, lookup, account.id, `%"ID":"peer"%`, `%"ID":"peer"%`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
+				// NetBird maps columns by name. Keep the exact wildcard query
+				// while allowing the system columns RedDB includes in its rows.
+				fields, err := pgx.RowToMap(row)
+				if err != nil {
+					return "", err
+				}
+				id, ok := fields["id"].(string)
+				if !ok {
+					return "", fmt.Errorf("expected a text policy rule ID, got %T", fields["id"])
+				}
+				return id, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(ids)
+			if !slices.Equal(ids, account.ids) {
+				t.Fatalf("account %q expected policy rules %v, got %v", account.id, account.ids, ids)
+			}
+		}
+	})
 
 	other, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {

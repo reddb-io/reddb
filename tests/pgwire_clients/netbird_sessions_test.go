@@ -48,6 +48,71 @@ func netbirdPeerDatabase(t *testing.T) (context.Context, *pgx.Conn) {
 	return ctx, conn
 }
 
+func TestNetBirdReadOnlySnapshot(t *testing.T) {
+	ctx, conn := netbirdPeerDatabase(t)
+	writer, err := pgx.ConnectConfig(ctx, conn.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close(ctx)
+
+	// NetBird 0.84.1 network_map_db/pgsql/pg_store.go opens this snapshot.
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	readCount := func(want int) {
+		t.Helper()
+		var count int
+		err := tx.QueryRow(ctx, "SELECT count(*) FROM nb_peers WHERE account_id=$1", "account").Scan(&count)
+		if err != nil || count != want {
+			t.Fatalf("snapshot count = %d, want %d: %v", count, want, err)
+		}
+	}
+	readCount(2)
+	plan, err := tx.Query(ctx, "EXPLAIN ANALYZE SELECT count(*) FROM nb_peers", pgx.QueryExecModeSimpleProtocol)
+	if err != nil {
+		t.Fatalf("read-only EXPLAIN ANALYZE: %v", err)
+	}
+	if !plan.Next() {
+		t.Fatalf("read-only EXPLAIN ANALYZE did not return a plan: %v", plan.Err())
+	}
+	plan.Close()
+	if err := plan.Err(); err != nil {
+		t.Fatalf("read-only EXPLAIN ANALYZE: %v", err)
+	}
+	if _, err := writer.Exec(ctx, "INSERT INTO nb_peers VALUES ($1, $2)", "peer-3", "account"); err != nil {
+		t.Fatal(err)
+	}
+	readCount(2)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err = conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	readCount(3)
+	_, err = tx.Exec(ctx, "INSERT INTO nb_peers VALUES ($1, $2)", "peer-4", "account")
+	var pgError *pgconn.PgError
+	if !errors.As(err, &pgError) || pgError.Code != "25006" {
+		t.Fatalf("read-only extended INSERT: %v", err)
+	}
+	err = tx.QueryRow(ctx, "SELECT count(*) FROM nb_peers").Scan(new(int))
+	if !errors.As(err, &pgError) || pgError.Code != "25P02" {
+		t.Fatalf("read after rejected INSERT: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, "INSERT INTO nb_peers VALUES ($1, $2)", "peer-4", "account"); err != nil {
+		t.Fatalf("write after rollback: %v", err)
+	}
+}
+
 func TestNetBirdPeerSession(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	// NetBird 0.84.1 UpsertPeerConnection, with fixture table names.
