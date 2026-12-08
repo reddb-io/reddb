@@ -121,9 +121,10 @@ SQL_FORMS += [
     """),
     ("writes", "insert_select_implicit_columns", """
         CREATE TABLE vocab_copy_source (id integer PRIMARY KEY, score integer);
-        CREATE TABLE vocab_copy_target (id integer PRIMARY KEY, score integer);
+        CREATE TABLE vocab_copy_target (id integer PRIMARY KEY, score integer DEFAULT 10);
         INSERT INTO vocab_copy_source VALUES (1,7), (2,8), (3,9);
         INSERT INTO vocab_copy_target SELECT id, score + 10 FROM vocab_copy_source WHERE id > 1;
+        INSERT INTO vocab_copy_target SELECT id FROM vocab_copy_source WHERE id = 1;
         SELECT id, score FROM vocab_copy_target ORDER BY id;
     """),
     ("writes", "insert_select_named_columns", """
@@ -331,7 +332,6 @@ SQL_FORMS += [
 KNOWN_GAPS = frozenset({
     "identity_column",
     "alter_table_add_column_default",
-    "insert_select_implicit_columns",
     "update_from",
     "delete_using",
     "merge",
