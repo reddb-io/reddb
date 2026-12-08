@@ -130,8 +130,15 @@ impl<'a> Parser<'a> {
         // wrote the infix negated form `lhs NOT IN (...)` / `lhs NOT LIKE '…'`.
         // Only `IN` and `LIKE` follow an infix NOT here; anything else stays an
         // error so we don't silently swallow malformed input.
-        let negated = matches!(self.peek(), Token::Not)
-            && matches!(self.peek_next()?, Token::In | Token::Like);
+        let negated = if self.check(&Token::Not) {
+            match self.peek_next()? {
+                Token::In | Token::Like => true,
+                Token::Ident(name) => name.eq_ignore_ascii_case("ILIKE"),
+                _ => false,
+            }
+        } else {
+            false
+        };
         if negated {
             self.advance()?;
         }
@@ -270,6 +277,11 @@ impl<'a> Parser<'a> {
                     },
                 },
             ));
+        }
+
+        if self.consume_ident_ci("ILIKE")? {
+            let predicate = self.parse_ilike_predicate(lhs, negated)?;
+            return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }
 
         // LIKE
@@ -663,7 +675,7 @@ fn expr_is_booleanish(expr: &Expr) -> bool {
         | Expr::IsNull { .. }
         | Expr::InList { .. }
         | Expr::Between { .. } => true,
-        Expr::FunctionCall { name, .. } => name == "LIKE",
+        Expr::FunctionCall { name, .. } => matches!(name.as_str(), "LIKE" | "ILIKE"),
         _ => false,
     }
 }

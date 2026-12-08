@@ -321,6 +321,65 @@ pub fn evaluate_metadata_field_in(
     Some(false)
 }
 
+pub(in crate::query) fn evaluate_ilike(args: &[Value]) -> Option<Value> {
+    let [text, pattern] = args else { return None };
+    if text.is_null() || pattern.is_null() {
+        return Some(Value::Null);
+    }
+    let text: Vec<_> = text.as_text()?.to_lowercase().chars().collect();
+    let pattern = pattern.as_text()?.to_lowercase();
+    #[derive(PartialEq)]
+    enum Pattern {
+        Literal(char),
+        One,
+        Many,
+    }
+    let mut parts = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(character) = chars.next() {
+        parts.push(match character {
+            '%' => Pattern::Many,
+            '_' => Pattern::One,
+            '\\' => Pattern::Literal(chars.next()?),
+            other => Pattern::Literal(other),
+        });
+    }
+
+    let (mut text_index, mut pattern_index) = (0, 0);
+    let mut wildcard = None;
+    let mut comparisons_left = 1_000_000usize;
+    while let Some(&character) = text.get(text_index) {
+        comparisons_left = comparisons_left.checked_sub(1)?;
+        match parts.get(pattern_index) {
+            Some(Pattern::One) => {
+                text_index += 1;
+                pattern_index += 1;
+            }
+            Some(Pattern::Literal(expected)) if *expected == character => {
+                text_index += 1;
+                pattern_index += 1;
+            }
+            Some(Pattern::Many) => {
+                pattern_index += 1;
+                wildcard = Some((text_index, pattern_index));
+            }
+            _ => {
+                let Some((matched, resume)) = &mut wildcard else {
+                    return Some(Value::Boolean(false));
+                };
+                *matched += 1;
+                text_index = *matched;
+                pattern_index = *resume;
+            }
+        }
+    }
+    Some(Value::Boolean(
+        parts[pattern_index..]
+            .iter()
+            .all(|part| *part == Pattern::Many),
+    ))
+}
+
 pub fn like_matches(value: &str, pattern: &str) -> bool {
     like_matches_bytes(value.as_bytes(), pattern.as_bytes())
 }

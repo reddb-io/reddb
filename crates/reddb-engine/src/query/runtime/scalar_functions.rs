@@ -238,7 +238,7 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
         | "TEMPERATURE_VALUE" | "JSON_PARSE" | "JSON_EXTRACT" | "JSON_EXTRACT_TEXT"
         | "CONTAINS" | "JSON_SET" | "JSON_ARRAY_LENGTH" | "JSON_TYPEOF" | "JSON_VALID"
         | "JSON_ARRAY" | "JSON_OBJECT" | "STARTS_WITH" | "STRPOS" | "ASCII" | "CHR"
-        | "TRANSLATE" | "SPLIT_PART" | "__COLLATE_C" => {
+        | "TRANSLATE" | "SPLIT_PART" | "__COLLATE_C" | "ILIKE" => {
             let values = (0..args.len())
                 .map(|index| resolve_scalar_arg(args, index, source))
                 .collect::<Option<Vec<_>>>()?;

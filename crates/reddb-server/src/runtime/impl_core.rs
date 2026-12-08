@@ -2900,8 +2900,12 @@ impl RedDBRuntime {
                     .collect();
                 table.source = Some(TableSource::Values { columns, rows });
             }
-            Some(TableSource::Unnest { column, array }) => {
-                table.source = Some(self.materialize_unnest(column, *array)?);
+            Some(TableSource::Unnest {
+                column,
+                array,
+                ordinality,
+            }) => {
+                table.source = Some(self.materialize_unnest(column, *array, ordinality)?);
             }
             other => table.source = other,
         }
@@ -2950,6 +2954,7 @@ impl RedDBRuntime {
         &self,
         column: String,
         array: reddb_rql::ast::Expr,
+        ordinality: Option<String>,
     ) -> RedDBResult<TableSource> {
         if !super::query_exec::expr_is_source_free(&array) {
             return Err(RedDBError::Query(
@@ -2979,13 +2984,20 @@ impl RedDBRuntime {
         }
         super::materialization_limit::guard(&self.db(), "UNNEST", elements.len())?;
         super::query_budget::charge(u64::try_from(elements.len()).unwrap_or(u64::MAX))?;
-        Ok(TableSource::Values {
-            columns: vec![column],
-            rows: elements
-                .into_iter()
-                .map(|element| vec![reddb_rql::ast::Expr::lit(element)])
-                .collect(),
-        })
+        let with_ordinality = ordinality.is_some();
+        let columns = std::iter::once(column).chain(ordinality).collect();
+        let rows = elements
+            .into_iter()
+            .enumerate()
+            .map(|(index, element)| {
+                let mut row = vec![reddb_rql::ast::Expr::lit(element)];
+                if with_ordinality {
+                    row.push(reddb_rql::ast::Expr::lit(Value::BigInt((index + 1) as i64)));
+                }
+                row
+            })
+            .collect();
+        Ok(TableSource::Values { columns, rows })
     }
 
     fn materialize_recursive_cte(

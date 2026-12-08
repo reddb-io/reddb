@@ -102,7 +102,7 @@ jobs:
         run: |
           comparison_exit=0
           python3 -B tests/pgwire_clients/sql_vocabulary.py \
-            --red target/debug/red --postgres 17.12 --require-baseline --json "$RUNNER_TEMP/pgwire-vocabulary.json" \
+            --red target/debug/red --postgres 17.12 --require-all --json "$RUNNER_TEMP/pgwire-vocabulary.json" \
             | tee "$RUNNER_TEMP/pgwire-vocabulary.log" || comparison_exit=$?
           tail -n 1 "$RUNNER_TEMP/pgwire-vocabulary.log" >> "$GITHUB_STEP_SUMMARY"
           exit "$comparison_exit"

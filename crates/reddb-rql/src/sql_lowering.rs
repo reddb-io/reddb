@@ -10,6 +10,28 @@ pub const PARAMETER_PROJECTION_PREFIX: &str = "__user_param_projection__:";
 // A trailing argument carried by the compatibility AST. Keeping the predicate
 // as an Expr retains ordinary parameter binding and column authorization.
 pub const AGGREGATE_FILTER: &str = "__AGG_FILTER";
+pub const ARRAY_AGG_DISTINCT: &str = "__ARRAY_AGG_DISTINCT";
+const ARRAY_AGG_ORDERS: [[&str; 2]; 2] = [
+    ["__ARRAY_AGG_DESC_LAST", "__ARRAY_AGG_DESC_FIRST"],
+    ["__ARRAY_AGG_ASC_LAST", "__ARRAY_AGG_ASC_FIRST"],
+];
+
+pub fn array_agg_order_marker(ascending: bool, nulls_first: bool) -> &'static str {
+    ARRAY_AGG_ORDERS[usize::from(ascending)][usize::from(nulls_first)]
+}
+
+pub fn array_agg_order(name: &str) -> Option<(bool, bool)> {
+    ARRAY_AGG_ORDERS
+        .iter()
+        .enumerate()
+        .find_map(|(ascending, orders)| {
+            orders
+                .iter()
+                .position(|marker| *marker == name)
+                .map(|nulls_first| (ascending == 1, nulls_first == 1))
+        })
+}
+
 const SUM_DISTINCT_INPUT: &str = "__SUM_DISTINCT_INPUT";
 const POSTGRES_TEXT_ARGUMENT: &str = "__POSTGRES_TEXT_ARGUMENT";
 
@@ -59,6 +81,9 @@ pub fn is_sql_json_function(name: &str) -> bool {
         "__SQL_JSON_GET",
         "__SQL_JSON_GET_TEXT",
         "__SQL_JSONB_CONTAINS",
+        "__SQL_CONTAINED_BY",
+        "__SQL_ARRAY_OVERLAP",
+        "__SQL_JSONB_TEXT_PATH",
         "__SQL_JSONB_TEXT",
         "__SQL_JSON_ARRAY_TEXT_VALUES",
         "JSONB_SET",
@@ -88,6 +113,7 @@ pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Pro
         name.to_ascii_uppercase().as_str(),
         "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART"
     ) || reddb_types::sql_array::is_array_function(name)
+        || array_agg_order(name).is_some()
         || is_sql_json_function(name)
         || is_sql_temporal_function(name)
     {
@@ -107,7 +133,12 @@ pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Pro
     args.iter()
         .enumerate()
         .map(|(index, arg)| {
-            if index == 0 && name.eq_ignore_ascii_case("SUM_DISTINCT") {
+            if index == 0 && name.eq_ignore_ascii_case("ARRAY_AGG") && args.len() > 1 {
+                Some(Projection::Function(
+                    POSTGRES_TEXT_ARGUMENT.to_string(),
+                    vec![case_condition_projection(arg.clone())],
+                ))
+            } else if index == 0 && name.eq_ignore_ascii_case("SUM_DISTINCT") {
                 Some(Projection::Function(
                     SUM_DISTINCT_INPUT.to_string(),
                     vec![case_condition_projection(arg.clone())],

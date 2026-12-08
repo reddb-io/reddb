@@ -274,11 +274,14 @@ impl<'a> Parser<'a> {
             let is_collation =
                 matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("COLLATE"));
             let is_regex = min_prec <= regex_precedence && self.check(&Token::Tilde);
-            let json_operator = if min_prec <= regex_precedence {
+            let sql_operator = if min_prec <= regex_precedence {
                 match self.peek() {
                     Token::Arrow => Some("__SQL_JSON_GET"),
                     Token::ArrowText => Some("__SQL_JSON_GET_TEXT"),
                     Token::JsonContains => Some("__SQL_JSONB_CONTAINS"),
+                    Token::ContainedBy => Some("__SQL_CONTAINED_BY"),
+                    Token::ArrayOverlap => Some("__SQL_ARRAY_OVERLAP"),
+                    Token::JsonTextPath => Some("__SQL_JSONB_TEXT_PATH"),
                     _ => None,
                 }
             } else {
@@ -289,7 +292,7 @@ impl<'a> Parser<'a> {
                 || is_time_zone
                 || is_collation
                 || is_regex
-                || json_operator.is_some()
+                || sql_operator.is_some()
             {
                 infix_chain += 1;
                 if infix_chain > max_infix_chain {
@@ -355,7 +358,7 @@ impl<'a> Parser<'a> {
                     let right = self.parse_expr_prec(regex_precedence + 1)?;
                     let end = self.span_end_of(&right);
                     Expr::FunctionCall {
-                        name: json_operator.unwrap_or("REGEXP_LIKE").into(),
+                        name: sql_operator.unwrap_or("REGEXP_LIKE").into(),
                         args: vec![left, right],
                         span: Span::new(start, end),
                     }
@@ -799,7 +802,11 @@ impl<'a> Parser<'a> {
         start: crate::lexer::Position,
         function_name: String,
     ) -> Result<Expr, ParseError> {
-        if function_name.eq_ignore_ascii_case(crate::sql_lowering::AGGREGATE_FILTER) {
+        if function_name.eq_ignore_ascii_case(crate::sql_lowering::AGGREGATE_FILTER)
+            || function_name
+                .to_ascii_uppercase()
+                .starts_with("__ARRAY_AGG_")
+        {
             return Err(ParseError::new("invalid SQL function name", start));
         }
         let mut call = self.parse_function_call_expr_with_name_inner(start, function_name)?;
@@ -854,6 +861,14 @@ impl<'a> Parser<'a> {
         // FunctionCall are rejected by `parse_over_clause_for` so the
         // user gets a clear error rather than silent acceptance.
         if matches!(self.peek(), Token::Over) {
+            if matches!(&call, Expr::FunctionCall { name, args, .. }
+                if name.eq_ignore_ascii_case("ARRAY_AGG") && args.len() > 1)
+            {
+                return Err(ParseError::new(
+                    "aggregate DISTINCT and ORDER BY are not supported with OVER",
+                    self.position(),
+                ));
+            }
             return self.lift_to_window_call(start, call);
         }
         Ok(call)
@@ -985,6 +1000,52 @@ impl<'a> Parser<'a> {
                 name: function_name,
                 args,
                 span: Span::new(start, end),
+            });
+        }
+
+        if function_name.eq_ignore_ascii_case("ARRAY_AGG") {
+            let distinct = self.consume(&Token::Distinct)?;
+            let input = self.parse_expr_prec(0)?;
+            let mut args = vec![input];
+            if distinct {
+                args.push(Expr::FunctionCall {
+                    name: crate::sql_lowering::ARRAY_AGG_DISTINCT.into(),
+                    args: Vec::new(),
+                    span: Span::synthetic(),
+                });
+            }
+            if self.consume(&Token::Order)? {
+                self.expect(Token::By)?;
+                for order in self.parse_order_by_list()? {
+                    let key = order.expr.unwrap_or_else(|| Expr::Column {
+                        field: order.field,
+                        span: Span::synthetic(),
+                    });
+                    if distinct
+                        && crate::sql_lowering::render_expr_label(&key)
+                            != crate::sql_lowering::render_expr_label(&args[0])
+                    {
+                        return Err(ParseError::new(
+                            "ORDER BY expressions must appear in the DISTINCT aggregate arguments",
+                            self.position(),
+                        ));
+                    }
+                    args.push(Expr::FunctionCall {
+                        name: crate::sql_lowering::array_agg_order_marker(
+                            order.ascending,
+                            order.nulls_first,
+                        )
+                        .into(),
+                        args: vec![key],
+                        span: Span::synthetic(),
+                    });
+                }
+            }
+            self.expect(Token::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: function_name,
+                args,
+                span: Span::new(start, self.position()),
             });
         }
 
@@ -1654,6 +1715,17 @@ impl<'a> Parser<'a> {
             ));
         }
 
+        let not_ilike = self.check(&Token::Not)
+            && matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("ILIKE"));
+        if not_ilike {
+            self.advance()?;
+        }
+        if self.consume_ident_ci("ILIKE")? {
+            return self
+                .parse_ilike_predicate(left, not_ilike)
+                .map(|expr| (expr, true));
+        }
+
         if matches!(self.peek(), Token::Not) {
             self.advance()?;
             if !matches!(self.peek(), Token::Between | Token::In) {
@@ -1666,6 +1738,29 @@ impl<'a> Parser<'a> {
         }
 
         self.parse_between_or_in_postfix(left, start, false)
+    }
+
+    pub(super) fn parse_ilike_predicate(
+        &mut self,
+        left: Expr,
+        negated: bool,
+    ) -> Result<Expr, ParseError> {
+        let pattern = self.parse_expr_prec(35)?;
+        let span = Span::new(self.span_start_of(&left), self.span_end_of(&pattern));
+        let predicate = Expr::FunctionCall {
+            name: "ILIKE".into(),
+            args: vec![left, pattern],
+            span,
+        };
+        Ok(if negated {
+            Expr::UnaryOp {
+                op: UnaryOp::Not,
+                operand: Box::new(predicate),
+                span,
+            }
+        } else {
+            predicate
+        })
     }
 
     pub(super) fn peek_distinctness_comparison(&mut self) -> Result<Option<BinOp>, ParseError> {

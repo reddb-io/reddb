@@ -474,9 +474,11 @@ fn resolve_function_return_type(name: &str, arg_types: &[DataType]) -> DataType 
         | "DATE_TRUNC"
         | "DATE_BIN" => DataType::TimestampMs,
         "__SQL_JSON_GET" | "JSONB_SET" => DataType::Json,
-        "__SQL_JSON_GET_TEXT" | "__SQL_JSONB_TEXT" => DataType::Text,
+        "__SQL_JSON_GET_TEXT" | "__SQL_JSONB_TEXT" | "__SQL_JSONB_TEXT_PATH" => DataType::Text,
         "__SQL_JSON_ARRAY_TEXT_VALUES" => DataType::Array,
-        "__SQL_JSONB_CONTAINS" => DataType::Boolean,
+        "__SQL_JSONB_CONTAINS" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP" | "ILIKE" => {
+            DataType::Boolean
+        }
         "EXTRACT" => DataType::DecimalText,
         "MAKE_INTERVAL_SECS" | "__SQL_FIXED_INTERVAL" => DataType::Duration,
         "MONEY" => DataType::Money,

@@ -589,12 +589,4 @@ SQL_FORMS += [
 ]
 
 # Reproduced through PGWire against the PostgreSQL 17.12 control.
-KNOWN_GAPS = frozenset({
-    "ordered_array_agg",
-    "distinct_array_agg",
-    "array_containment_parameter",
-    "array_overlap_parameter",
-    "unnest_with_ordinality",
-    "jsonb_text_path_parameter",
-    "bound_ilike_unicode",
-})
+KNOWN_GAPS: frozenset[str] = frozenset()

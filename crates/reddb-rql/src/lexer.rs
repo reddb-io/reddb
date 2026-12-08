@@ -285,6 +285,9 @@ pub enum Token {
     Arrow,        // ->
     ArrowText,    // ->>
     JsonContains, // @>
+    ContainedBy,  // <@
+    ArrayOverlap, // &&
+    JsonTextPath, // #>>
     ArrowLeft,    // <-
     Dash,         // -
     DotDot,       // ..
@@ -513,6 +516,9 @@ impl fmt::Display for Token {
             Token::Arrow => write!(f, "->"),
             Token::ArrowText => write!(f, "->>"),
             Token::JsonContains => write!(f, "@>"),
+            Token::ContainedBy => write!(f, "<@"),
+            Token::ArrayOverlap => write!(f, "&&"),
+            Token::JsonTextPath => write!(f, "#>>"),
             Token::ArrowLeft => write!(f, "<-"),
             Token::Dash => write!(f, "-"),
             Token::DotDot => write!(f, ".."),
@@ -846,6 +852,17 @@ impl<'a> Lexer<'a> {
                 Token::Plus
             }
             '-' => self.scan_minus()?,
+            '&' if self.input[self.offset as usize..].starts_with("&&") => {
+                self.advance();
+                self.advance();
+                Token::ArrayOverlap
+            }
+            '#' if self.input[self.offset as usize..].starts_with("#>>") => {
+                self.advance();
+                self.advance();
+                self.advance();
+                Token::JsonTextPath
+            }
             '@' if self.input[self.offset as usize..].starts_with("@>") => {
                 self.advance();
                 self.advance();
@@ -1360,6 +1377,10 @@ impl<'a> Lexer<'a> {
             Some('-') => {
                 self.advance();
                 Ok(Token::ArrowLeft)
+            }
+            Some('@') => {
+                self.advance();
+                Ok(Token::ContainedBy)
             }
             _ => Ok(Token::Lt),
         }

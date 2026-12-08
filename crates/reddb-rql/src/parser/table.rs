@@ -46,6 +46,7 @@ fn lower_json_array_text_projection(query: &mut TableQuery) {
     query.table = JSON_ARRAY_TEXT_TABLE.into();
     query.source = Some(crate::ast::TableSource::Unnest {
         column: column.into(),
+        ordinality: None,
         array: Box::new(Expr::FunctionCall {
             name: "__SQL_JSON_ARRAY_TEXT_VALUES".into(),
             args: std::mem::take(args),
@@ -662,9 +663,20 @@ impl<'a> Parser<'a> {
                     {
                         let array = self.parse_expr()?;
                         self.expect(Token::RParen)?;
+                        let ordinality = if self.check(&Token::With)
+                            && matches!(self.peek_next()?, Token::Ident(name)
+                                if name.eq_ignore_ascii_case("ORDINALITY"))
+                        {
+                            self.advance()?;
+                            self.advance()?;
+                            Some("ordinality".into())
+                        } else {
+                            None
+                        };
                         table_source = Some(crate::ast::TableSource::Unnest {
                             column: "unnest".into(),
                             array: Box::new(array),
+                            ordinality,
                         });
                         "__subq_unnest".into()
                     } else {
@@ -703,12 +715,20 @@ impl<'a> Parser<'a> {
                 None
             };
 
-        if let Some(crate::ast::TableSource::Unnest { column, .. }) = &mut table_source {
+        if let Some(crate::ast::TableSource::Unnest {
+            column, ordinality, ..
+        }) = &mut table_source
+        {
             if let Some(name) = &alias {
                 if self.consume(&Token::LParen)? {
                     *column = self.expect_column_ident()?;
+                    if let Some(position) = ordinality {
+                        if self.consume(&Token::Comma)? {
+                            *position = self.expect_column_ident()?;
+                        }
+                    }
                     self.expect(Token::RParen)?;
-                } else {
+                } else if ordinality.is_none() {
                     *column = name.clone();
                 }
             }
@@ -1033,6 +1053,7 @@ impl<'a> Parser<'a> {
         let expr = self.parse_expr()?;
         if contains_nested_aggregate(&expr)
             && !is_plain_aggregate_expr(&expr)
+            && !is_computed_array_aggregate(&expr)
             && !conditional_max_condition(&expr)
                 .is_some_and(|condition| !contains_nested_aggregate(condition))
         {
@@ -1113,6 +1134,36 @@ pub(super) fn contains_nested_aggregate(expr: &Expr) -> bool {
         | Expr::Column { .. }
         | Expr::Parameter { .. }
         | Expr::Subquery { .. } => false,
+    }
+}
+
+// A scalar expression may consume ARRAY_AGG results. Aggregate arguments
+// themselves still cannot contain another aggregate.
+pub fn is_computed_array_aggregate(expr: &Expr) -> bool {
+    let is_array_aggregate = |expr: &Expr| {
+        matches!(expr, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("ARRAY_AGG"))
+            && is_plain_aggregate_expr(expr)
+    };
+    let allowed = |expr: &Expr| {
+        is_array_aggregate(expr)
+            || is_computed_array_aggregate(expr)
+            || !contains_nested_aggregate(expr)
+    };
+    match expr {
+        Expr::FunctionCall { name, args, .. }
+            if !is_aggregate_function(&name.to_ascii_uppercase()) =>
+        {
+            args.iter().all(allowed) && args.iter().any(contains_nested_aggregate)
+        }
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            allowed(lhs)
+                && allowed(rhs)
+                && (contains_nested_aggregate(lhs) || contains_nested_aggregate(rhs))
+        }
+        Expr::Cast { inner, .. } | Expr::UnaryOp { operand: inner, .. } => {
+            is_array_aggregate(inner) || is_computed_array_aggregate(inner)
+        }
+        _ => false,
     }
 }
 
