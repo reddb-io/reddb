@@ -113,13 +113,16 @@ impl<'a> Parser<'a> {
         // column list.
         let columns = if matches!(entity_type, InsertEntityType::Document) {
             self.parse_document_insert_columns()?
-        } else if matches!(entity_type, InsertEntityType::Row) && self.check(&Token::Values) {
+        } else if matches!(entity_type, InsertEntityType::Row)
+            && matches!(self.peek(), Token::Values | Token::Select)
+        {
             // ADR 0067 (#1710): the bare `INSERT INTO c VALUES (…)` form
             // carries no column list and no model marker. The model is
             // inferred from the catalog at analysis time — an existing
             // document collection routes to document creation — so the
             // parser leaves the column list empty and defers the routing
-            // decision to the runtime.
+            // decision to the runtime. INSERT ... SELECT without a target
+            // list uses positional columns from the declared table.
             Vec::new()
         } else {
             self.expect(Token::LParen)?;

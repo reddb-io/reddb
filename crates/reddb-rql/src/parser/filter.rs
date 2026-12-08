@@ -218,27 +218,23 @@ impl<'a> Parser<'a> {
                     self.exit_depth();
                     let query = query?;
                     self.expect(Token::RParen)?;
-                    return Ok(negate_if(
-                        negated,
-                        Filter::CompareExpr {
-                            lhs: Expr::InList {
-                                target: Box::new(lhs),
-                                values: vec![Expr::Subquery {
-                                    query: crate::ast::ExprSubquery {
-                                        query: Box::new(query),
-                                    },
-                                    span: Span::synthetic(),
-                                }],
-                                negated: false,
+                    // Keep NOT IN within the expression so a NULL comparison
+                    // stays unknown until the WHERE truth test.
+                    return Ok(Filter::CompareExpr {
+                        lhs: Expr::InList {
+                            target: Box::new(lhs),
+                            values: vec![Expr::Subquery {
+                                query: crate::ast::ExprSubquery {
+                                    query: Box::new(query),
+                                },
                                 span: Span::synthetic(),
-                            },
-                            op: CompareOp::Eq,
-                            rhs: Expr::Literal {
-                                value: Value::Boolean(true),
-                                span: Span::synthetic(),
-                            },
+                            }],
+                            negated,
+                            span: Span::synthetic(),
                         },
-                    ));
+                        op: CompareOp::Eq,
+                        rhs: Expr::lit(Value::Boolean(true)),
+                    });
                 }
                 if self.check(&Token::RParen) {
                     return Err(ParseError::new(
@@ -945,6 +941,13 @@ mod tests {
             panic!("expected InList lhs");
         };
         assert!(matches!(&values[..], [Expr::Subquery { .. }]));
+
+        let filter = parse("id NOT IN (SELECT user_id FROM users)");
+        let Filter::CompareExpr { lhs, rhs, .. } = filter else {
+            panic!("expected subquery NOT IN as CompareExpr");
+        };
+        assert_true_literal(&rhs);
+        assert!(matches!(lhs, Expr::InList { negated: true, .. }));
     }
 
     #[test]

@@ -1153,28 +1153,18 @@ impl<'a> Parser<'a> {
             {
                 self.advance()?;
                 self.advance()?;
-                self.expect(Token::LParen)?;
-                loop {
-                    let mut expressions = Vec::new();
-                    if self.consume(&Token::LParen)? {
-                        if !self.consume(&Token::RParen)? {
-                            loop {
-                                expressions.push(self.parse_expr()?);
-                                if !self.consume(&Token::Comma)? {
-                                    break;
-                                }
-                            }
-                            self.expect(Token::RParen)?;
-                        }
-                    } else {
-                        expressions.push(self.parse_expr()?);
-                    }
-                    query.grouping_sets.push(expressions);
-                    if !self.consume(&Token::Comma)? {
-                        break;
-                    }
+                query.grouping_sets = self.parse_grouping_units()?;
+            } else if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ROLLUP") || name.eq_ignore_ascii_case("CUBE"))
+                && matches!(self.peek_next()?, Token::LParen)
+            {
+                let cube = self.consume_ident_ci("CUBE")?;
+                if !cube {
+                    self.advance()?;
                 }
-                self.expect(Token::RParen)?;
+                let start = self.position().offset;
+                let units = self.parse_grouping_units()?;
+                let source_bytes = self.position().offset.saturating_sub(start) as usize;
+                query.grouping_sets = self.expand_grouping_units(&units, cube, source_bytes)?;
             } else {
                 let (group_by_exprs, group_by) = self.parse_group_by_items()?;
                 query.group_by_exprs = group_by_exprs;
@@ -1332,6 +1322,94 @@ impl<'a> Parser<'a> {
     /// Parse GROUP BY field list
     pub fn parse_group_by_list(&mut self) -> Result<Vec<String>, ParseError> {
         Ok(self.parse_group_by_items()?.1)
+    }
+
+    fn parse_grouping_units(&mut self) -> Result<Vec<Vec<Expr>>, ParseError> {
+        self.expect(Token::LParen)?;
+        let mut units = Vec::new();
+        loop {
+            let mut expressions = Vec::new();
+            if self.consume(&Token::LParen)? {
+                if !self.consume(&Token::RParen)? {
+                    loop {
+                        expressions.push(self.parse_expr()?);
+                        if !self.consume(&Token::Comma)? {
+                            break;
+                        }
+                    }
+                    self.expect(Token::RParen)?;
+                }
+            } else {
+                expressions.push(self.parse_expr()?);
+            }
+            units.push(expressions);
+            if !self.consume(&Token::Comma)? {
+                break;
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(units)
+    }
+
+    fn expand_grouping_units(
+        &self,
+        units: &[Vec<Expr>],
+        cube: bool,
+        source_bytes: usize,
+    ) -> Result<Vec<Vec<Expr>>, ParseError> {
+        // CUBE enumerates every subset, and ROLLUP clones progressively shorter
+        // prefixes. Bound the expanded representation before cloning it.
+        const MAX_CUBE_UNITS: usize = 12;
+        const MAX_EXPANDED_KEYS: usize = 24_576;
+        const MAX_EXPANDED_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+        if cube && units.len() > MAX_CUBE_UNITS {
+            return Err(ParseError::new(
+                "CUBE is limited to 12 elements",
+                self.position(),
+            ));
+        }
+        let grouping_sets = if cube {
+            1 << units.len()
+        } else {
+            units.len() + 1
+        };
+        let expanded_keys = if cube {
+            let keys: usize = units.iter().map(Vec::len).sum();
+            keys.saturating_mul(grouping_sets / 2)
+        } else {
+            units
+                .iter()
+                .zip((1..grouping_sets).rev())
+                .map(|(unit, copies)| unit.len().saturating_mul(copies))
+                .fold(0usize, usize::saturating_add)
+        };
+        if expanded_keys > MAX_EXPANDED_KEYS
+            || source_bytes.saturating_mul(grouping_sets) > MAX_EXPANDED_SOURCE_BYTES
+        {
+            return Err(ParseError::new(
+                "ROLLUP or CUBE expands to too many grouping keys",
+                self.position(),
+            ));
+        }
+        let sets = if cube {
+            (0..grouping_sets)
+                .rev()
+                .map(|mask| {
+                    units
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| mask & (1 << index) != 0)
+                        .flat_map(|(_, unit)| unit.iter().cloned())
+                        .collect()
+                })
+                .collect()
+        } else {
+            (0..grouping_sets)
+                .rev()
+                .map(|prefix| units[..prefix].iter().flatten().cloned().collect())
+                .collect()
+        };
+        Ok(sets)
     }
 
     fn parse_group_by_items(&mut self) -> Result<(Vec<Expr>, Vec<String>), ParseError> {
@@ -2001,6 +2079,31 @@ mod tests {
         ));
         assert!(right.order_by.is_empty());
         assert!(crate::parser::parse("SELECT 1 ORDER BY 1 UNION SELECT 2").is_err());
+    }
+
+    #[test]
+    fn rollup_and_cube_preserve_grouping_units_and_bound_expansion() {
+        let rollup = parse_table("SELECT a, b, c FROM t GROUP BY ROLLUP ((a,b), c)");
+        assert_eq!(
+            rollup
+                .grouping_sets
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            [3, 2, 0],
+        );
+        let cube = parse_table("SELECT a, b, c FROM t GROUP BY CUBE ((a,b), c)");
+        assert_eq!(
+            cube.grouping_sets.iter().map(Vec::len).collect::<Vec<_>>(),
+            [3, 1, 2, 0],
+        );
+        let oversized = "SELECT a FROM t GROUP BY CUBE (a,b,c,d,e,f,g,h,i,j,k,l,m)";
+        assert!(crate::parser::parse(oversized).is_err());
+        let long_dimension = format!(
+            "SELECT a FROM t GROUP BY CUBE ('{}',b,c,d,e,f,g,h,i,j,k,l)",
+            "x".repeat(1024)
+        );
+        assert!(crate::parser::parse(&long_dimension).is_err());
     }
 
     #[test]

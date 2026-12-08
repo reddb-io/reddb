@@ -456,14 +456,34 @@ impl RedDBRuntime {
                         .into(),
                 ));
             }
-            if result.columns.len() != query.columns.len() {
+            from_select = query.clone();
+            if from_select.columns.is_empty() {
+                let contract = self
+                    .db()
+                    .collection_contract_arc(&query.table)
+                    .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
+                let table = contract.table_def.as_ref().ok_or_else(|| {
+                    RedDBError::InvalidOperation(
+                        "INSERT SELECT without a target column list requires a declared table"
+                            .into(),
+                    )
+                })?;
+                // PostgreSQL maps a shorter SELECT to the leading declared
+                // columns. The regular INSERT path fills remaining defaults.
+                from_select.columns = table
+                    .columns
+                    .iter()
+                    .take(result.columns.len())
+                    .map(|column| column.name.clone())
+                    .collect();
+            }
+            if result.columns.len() != from_select.columns.len() {
                 return Err(RedDBError::Query(format!(
                     "INSERT column count ({}) does not match SELECT column count ({})",
-                    query.columns.len(),
+                    from_select.columns.len(),
                     result.columns.len()
                 )));
             }
-            from_select = query.clone();
             from_select.source = None;
             from_select.values = result
                 .records
