@@ -358,7 +358,7 @@ CASES.append(("repeated_scalar_projection_labels", r"""
 
 CASES.append(("jsonb_operators_and_path_update", r"""
     CREATE TABLE matrix_jsonb (id INTEGER PRIMARY KEY, payload JSONB);
-    INSERT INTO matrix_jsonb VALUES (1,'{"label":"ação","kept":null,"items":[1,2]}'), (2,NULL);
+    INSERT INTO matrix_jsonb VALUES (1,'{"label":"ação","kept":null,"items":[1,2]}'::jsonb), (2,NULL);
     SELECT id, payload ->> 'label' AS label, payload -> 'kept' AS json_null,
         payload -> 'items' ->> -1 AS last_item
     FROM matrix_jsonb ORDER BY id;

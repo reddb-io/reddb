@@ -765,6 +765,15 @@ fn eval_cast(
     if src == target {
         return Ok(v);
     }
+    if let (Value::Text(text), DataType::Json) = (&v, target) {
+        return reddb_types::coerce::cast_text_to_sql_json(text).map_err(|reason| {
+            EvalError::CastFailed {
+                from: src,
+                to: target,
+                reason,
+            }
+        });
+    }
     if target == DataType::Text {
         if let Some(text) = reddb_types::coerce::sql_timestamp_text(&v) {
             return Ok(Value::text(text));

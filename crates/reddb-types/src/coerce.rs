@@ -487,6 +487,11 @@ fn sql_timestamp_text_with_offset(value: &Value, with_offset: bool) -> Option<St
     Some(text)
 }
 
+pub fn cast_text_to_sql_json(input: &str) -> Result<Value, String> {
+    let json = crate::json::from_str::<crate::json::Value>(input)?;
+    Ok(Value::Json(json.to_string_compact().into_bytes()))
+}
+
 pub fn parse_sql_local_timestamp(input: &str) -> Option<i64> {
     let pieces = jiff::fmt::temporal::Pieces::parse(input.trim()).ok()?;
     let datetime = pieces

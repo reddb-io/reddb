@@ -1181,6 +1181,15 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
             value @ Value::Cron(_) => Ok(value),
             value => reddb_types::cron::construct(&[value]),
         },
+        Expr::Cast {
+            inner,
+            target: DataType::Json,
+            ..
+        } => match fold_expr_to_value(*inner)? {
+            value @ (Value::Json(_) | Value::Null) => Ok(value),
+            Value::Text(text) => reddb_types::coerce::cast_text_to_sql_json(&text),
+            other => Err(format!("cannot cast {} to JSON", other.data_type())),
+        },
         Expr::Cast { inner, .. } => fold_expr_to_value(*inner),
         other => Err(format!("expression is not a foldable literal: {other:?}")),
     }
