@@ -2920,11 +2920,12 @@ where
     // reordering a nullable result cannot turn a timestamp into text.
     let type_oids: Vec<PgOid> = columns
         .iter()
-        .map(|col| {
+        .enumerate()
+        .map(|(index, col)| {
             result
                 .records
                 .iter()
-                .filter_map(|r| record_get(r, col))
+                .filter_map(|row| result_column_value(row, index, col))
                 .find(|value| !matches!(value, Value::Null))
                 .map(PgOid::from_value)
                 .unwrap_or(PgOid::Text)
@@ -3002,7 +3003,10 @@ where
     for record in result.records.iter().skip(row_offset).take(row_count) {
         let fields: Vec<Option<Vec<u8>>> = columns
             .iter()
-            .map(|col| record_get(record, col).and_then(value_to_pg_wire_bytes))
+            .enumerate()
+            .map(|(index, col)| {
+                result_column_value(record, index, col).and_then(value_to_pg_wire_bytes)
+            })
             .collect();
         write_frame(stream, &BackendMessage::DataRow(fields)).await?;
     }
@@ -3060,6 +3064,26 @@ fn ask_query_result_to_pg_wire_row(
 /// the hood — we use `get` if it exists, else fall back to serialised map.
 fn record_get<'a>(record: &'a UnifiedRecord, key: &str) -> Option<&'a Value> {
     record.get(key)
+}
+
+/// A columnar result can retain distinct values under identical SQL labels.
+/// Use the ordinal when it agrees with the record's schema and the existing
+/// name lookup for projections whose output order differs from that schema.
+fn result_column_value<'a>(
+    record: &'a UnifiedRecord,
+    index: usize,
+    label: &str,
+) -> Option<&'a Value> {
+    if record
+        .columns()
+        .get(index)
+        .is_some_and(|name| &**name == label)
+    {
+        if let Some(value) = record.schema_values().get(index) {
+            return Some(value);
+        }
+    }
+    record_get(record, label)
 }
 
 /// Extract column names in iteration order from a single record. When

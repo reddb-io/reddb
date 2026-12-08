@@ -532,7 +532,8 @@ fn project_scalar_via_evaluator(
     source: &UnifiedRecord,
 ) -> RedDBResult<UnifiedRecord> {
     let empty_row: &dyn evaluator::Row = &|_: &FieldRef| -> Option<Value> { None };
-    let mut record = UnifiedRecord::new();
+    let mut columns = Vec::with_capacity(projections.len());
+    let mut values = Vec::with_capacity(projections.len());
     for (item, proj) in items.iter().zip(projections.iter()) {
         let SelectItem::Expr { expr, .. } = item else {
             continue;
@@ -581,9 +582,15 @@ fn project_scalar_via_evaluator(
         } else {
             value
         };
-        record.set(&col_name, value);
+        columns.push(std::sync::Arc::from(col_name));
+        values.push(value);
     }
-    Ok(record)
+    // SQL projections can repeat a label. Keep each evaluated value in its
+    // own slot so positional consumers can return both without renaming them.
+    Ok(UnifiedRecord::with_schema(
+        std::sync::Arc::new(columns),
+        values,
+    ))
 }
 
 /// Resolve the PG session-context functions (`CURRENT_USER`, `CURRENT_ROLE`,

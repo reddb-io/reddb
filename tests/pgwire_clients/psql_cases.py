@@ -303,6 +303,14 @@ CASES.append(("sql_array_rejects_mixed_element_types", """
     SELECT cardinality(ARRAY[1, TRUE]);
 """, "42804"))
 
+CASES.append(("repeated_scalar_projection_labels", r"""
+    \pset tuples_only off
+    SELECT 1 AS repeated, 'two' AS repeated, NULL::integer AS repeated;
+    \pset tuples_only on
+    SELECT 1 = 1, 2 = 1;
+    SELECT $1::integer AS repeated, 'two' AS repeated \bind 1 \g
+"""))
+
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
 CASES.extend([
     ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
