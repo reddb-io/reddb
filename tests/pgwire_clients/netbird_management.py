@@ -117,7 +117,11 @@ def tls_credentials(root):
     (root / "management.env").write_text(f"NETBIRD_STORE_ENGINE_POSTGRES_DSN={dsn}\n")
 
 
-def qualify(red, tls=False):
+def qualify(red, tls=False, *, exercise=API, query_log=None):
+    if tls and query_log:
+        raise ValueError("SQL tracing requires the disposable plaintext loopback fixture")
+    observations = []
+    errors = []
     with tempfile.TemporaryDirectory(prefix="reddb-netbird-") as tmp, ExitStack() as stack:
         root = Path(tmp)
         identity(root)
@@ -131,7 +135,9 @@ def qualify(red, tls=False):
         conf.write_text(json.dumps(config))
         server_options = []
         server_auth = ["--no-auth"]
-        app_options = ["-e", "NETBIRD_STORE_ENGINE_POSTGRES_DSN=postgres://reddb@127.0.0.1:15432/reddb?sslmode=disable&default_query_exec_mode=describe_exec"]
+        pg_port = 15433 if query_log else 15432
+        dsn = f"postgres://reddb@127.0.0.1:{pg_port}/reddb?sslmode=disable&default_query_exec_mode=describe_exec"
+        app_options = ["-e", "NETBIRD_STORE_ENGINE_POSTGRES_DSN=" + dsn]
         if tls:
             tls_credentials(root)
             server_options = ["--env-file", root / "database.env",
@@ -166,6 +172,14 @@ def qualify(red, tls=False):
         else:
             raise RuntimeError("database did not accept loopback connections")
         network = "container:" + db
+        if query_log:
+            query_log = query_log.resolve()
+            query_log.touch(exist_ok=False)
+            start(stack, "--network", network,
+                  "--mount", mount(Path(__file__).with_name("proxy.py").resolve(), "/proxy.py"),
+                  "--mount", f"type=bind,src={query_log},dst=/queries.jsonl",
+                  "--entrypoint", "python", PYTHON, "/proxy.py", "--listen", "127.0.0.1:15433",
+                  "--target", "127.0.0.1:15432", "--log", "/queries.jsonl", "--queries-only")
         start(stack, "--network", network, "--mount", mount(root / "jwks", "/jwks"),
               "--entrypoint", "python", PYTHON, "-m", "http.server", "19100",
               "--bind", "127.0.0.1", "--directory", "/jwks")
@@ -194,14 +208,26 @@ def qualify(red, tls=False):
                     break
                 time.sleep(.5)
             else:
+                subprocess.run(["docker", "logs", "--tail", "80", app], check=False)
+                subprocess.run(["docker", "logs", "--tail", "40", db], check=False)
                 raise RuntimeError("Management HTTP listener did not start")
             try:
-                print(docker("run", "--rm", "--network", network, "--mount", mount(root / "token", "/token"),
-                             "--entrypoint", "python", PYTHON, "-c", API))
+                result = docker("run", "--rm", "--network", network,
+                                "-e", "NB_TEST_PHASE=" + ("restart" if restart else "startup"),
+                                "--mount", mount(root / "token", "/token"),
+                                "--entrypoint", "python", PYTHON, "-c", exercise)
+                observations.append(result)
+                if exercise == API:
+                    print(result)
             except subprocess.CalledProcessError:
                 subprocess.run(["docker", "logs", "--tail", "140", app], check=False)
                 subprocess.run(["docker", "logs", "--tail", "60", db], check=False)
                 raise
+        if query_log:
+            logs = subprocess.run(["docker", "logs", app], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, check=True, text=True).stdout
+            errors = [line for line in logs.splitlines() if "SQLSTATE" in line]
+    return observations, errors
 
 
 if __name__ == "__main__":
