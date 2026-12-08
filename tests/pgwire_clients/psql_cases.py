@@ -84,6 +84,20 @@ CASES = [
         DELETE FROM matrix_parent WHERE id = 1;
         SELECT count(*) FROM matrix_child;
     """),
+    ("netbird_policy_resource_lookup", r"""
+        CREATE TABLE policies (id TEXT PRIMARY KEY, account_id TEXT);
+        CREATE TABLE policy_rules (
+            id TEXT PRIMARY KEY, policy_id TEXT, source_resource TEXT, destination_resource TEXT
+        );
+        INSERT INTO policies VALUES ('local', 'account'), ('remote', 'unrelated');
+        INSERT INTO policy_rules VALUES ('dest', 'local', NULL, '{"id":"peer"}'),
+            ('source', 'local', '{"id":"peer"}', NULL), ('remote-peer', 'remote', '{"id":"peer"}', NULL),
+            ('different', 'local', '{"id":"other"}', NULL), ('empty', 'local', NULL, NULL);
+        SELECT * FROM "policy_rules" WHERE policy_id IN (
+            SELECT "id" FROM "policies" WHERE account_id = $1
+        ) AND ((source_resource LIKE $2 OR destination_resource LIKE $3))
+        ORDER BY id \bind account '%peer%' '%peer%' \g
+    """),
     ("concurrent_index", """
         CREATE TABLE matrix_indexed (id INTEGER PRIMARY KEY, label TEXT);
         INSERT INTO matrix_indexed VALUES (1, 'index me');

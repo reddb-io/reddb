@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -57,6 +58,48 @@ func TestNetBirdStorePredicates(t *testing.T) {
 	if err := conn.QueryRow(ctx, likeQuery, "account", nil).Scan(&id); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("a NULL LIKE pattern should select no rows, got %v", err)
 	}
+
+	t.Run("policy rules by resource", func(t *testing.T) {
+		for _, sql := range []string{
+			"CREATE TABLE policies (id TEXT PRIMARY KEY, account_id TEXT)",
+			"CREATE TABLE policy_rules (id TEXT PRIMARY KEY, policy_id TEXT, source_resource TEXT, destination_resource TEXT)",
+			"INSERT INTO policies VALUES ('local', 'account'), ('remote', 'unrelated')",
+			`INSERT INTO policy_rules VALUES ('dest', 'local', NULL, '{"id":"peer"}'),
+				('source', 'local', '{"id":"peer"}', NULL), ('remote-peer', 'remote', '{"id":"peer"}', NULL),
+				('different', 'local', '{"id":"other"}', NULL), ('empty', 'local', NULL, NULL)`,
+		} {
+			if _, err := conn.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		defer conn.Exec(ctx, "DROP TABLE policies")
+		defer conn.Exec(ctx, "DROP TABLE policy_rules")
+		const lookup = `SELECT * FROM "policy_rules" WHERE policy_id IN (SELECT "id" FROM "policies" WHERE account_id = $1) AND ((source_resource LIKE $2 OR destination_resource LIKE $3))`
+		description, err := conn.Prepare(ctx, "", lookup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(description.ParamOIDs, []uint32{pgtype.TextOID, pgtype.TextOID, pgtype.TextOID}) {
+			t.Fatalf("expected three text parameters, got %v", description.ParamOIDs)
+		}
+		rows, err := conn.Query(ctx, lookup, "account", `%"id":"peer"%`, `%"id":"peer"%`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
+			var id, policyID string
+			var source, destination *string
+			err := row.Scan(&id, &policyID, &source, &destination)
+			return id, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(ids)
+		if !slices.Equal(ids, []string{"dest", "source"}) {
+			t.Fatalf("expected the account's two matching policy rules, got %v", ids)
+		}
+	})
 
 	other, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {

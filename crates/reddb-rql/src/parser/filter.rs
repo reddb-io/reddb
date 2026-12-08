@@ -658,6 +658,7 @@ fn expr_is_booleanish(expr: &Expr) -> bool {
         | Expr::IsNull { .. }
         | Expr::InList { .. }
         | Expr::Between { .. } => true,
+        Expr::FunctionCall { name, .. } => name == "LIKE",
         _ => false,
     }
 }
@@ -751,6 +752,33 @@ mod tests {
         ] {
             crate::parser::parse(sql).unwrap_or_else(|err| panic!("failed to parse {sql:?}: {err:?}"));
         }
+    }
+
+    #[test]
+    fn a_parenthesised_like_predicate_keeps_bound_patterns() {
+        let Filter::Or(left, right) =
+            parse("((source_resource LIKE $2 OR destination_resource LIKE $3))")
+        else {
+            panic!("expected OR");
+        };
+        for (branch, parameter) in [(left, 1), (right, 2)] {
+            let Filter::CompareExpr {
+                lhs: Expr::FunctionCall { name, args, .. },
+                ..
+            } = *branch
+            else {
+                panic!("expected LIKE function");
+            };
+            assert_eq!(name, "LIKE");
+            assert!(matches!(
+                args.as_slice(),
+                [Expr::Column { .. }, Expr::Parameter { index, .. }] if *index == parameter
+            ));
+        }
+        assert!(matches!(
+            parse("(resource LIKE 'peer%')"),
+            Filter::Like { .. }
+        ));
     }
 
     fn parse_err(input: &str) -> ParseError {
