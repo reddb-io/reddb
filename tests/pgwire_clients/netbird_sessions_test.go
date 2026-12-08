@@ -206,9 +206,26 @@ func TestNetBirdPeerReadLocksOnlyPeer(t *testing.T) {
 	var id, account string
 	var session int64
 	var lastSeen, heartbeat time.Time
-	if err := tx.QueryRow(ctx, q, "peer-1", int64(1)).Scan(&id, &account, &session, &lastSeen, &heartbeat); err != nil {
+	rows, err := tx.Query(ctx, q, "peer-1", int64(1))
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
+	var fieldNames []string
+	for _, field := range rows.FieldDescriptions() {
+		fieldNames = append(fieldNames, field.Name)
+	}
+	expected := []string{"id", "account_id", "conn_session_started_at", "conn_last_seen", "conn_instance_last_seen"}
+	if !slices.Equal(fieldNames, expected) {
+		t.Fatalf("locking read returned field names %v, want %v", fieldNames, expected)
+	}
+	if !rows.Next() {
+		t.Fatalf("locking read did not return the peer: %v", rows.Err())
+	}
+	if err := rows.Scan(&id, &account, &session, &lastSeen, &heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
 	if id != "peer-1" || account != "account" || session != 200 || lastSeen.IsZero() || heartbeat.IsZero() {
 		t.Fatalf("locked peer: %s %s %d %s %s", id, account, session, lastSeen, heartbeat)
 	}

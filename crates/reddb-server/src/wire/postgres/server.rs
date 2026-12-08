@@ -1539,7 +1539,11 @@ fn execute_pg_query_result(
             execute_with_pg_auth_context(auth_context, || {
                 runtime
                     .select_for_update(expr, lock.relation.as_deref(), lock.nowait)
-                    .and_then(|result| runtime.own_query_result(result))
+                    .and_then(|mut result| {
+                        // Keep the SELECT projections available to RowDescription.
+                        result.query = lock.body.to_string();
+                        runtime.own_query_result(result)
+                    })
             })
         })
         .map_err(|error| error.to_string());
@@ -2284,7 +2288,10 @@ where
                     .and_then(|expr| {
                         runtime
                             .select_for_update(&expr, lock.relation.as_deref(), lock.nowait)
-                            .and_then(|res| runtime.own_query_result(res))
+                            .and_then(|mut result| {
+                                result.query = lock.body.to_string();
+                                runtime.own_query_result(result)
+                            })
                             .map_err(|err| err.to_string())
                     })
             })
