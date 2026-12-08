@@ -65,6 +65,7 @@ pub struct TxnContext {
     pub xid: Xid,
     pub started_unix_ms: i64,
     pub isolation: IsolationLevel,
+    pub read_only: bool,
     /// Snapshot captured at BEGIN (SnapshotIsolation / Serializable) or
     /// refreshed per-statement (ReadCommitted).
     pub snapshot: Snapshot,

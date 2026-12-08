@@ -686,6 +686,7 @@ impl RedDBRuntime {
         // mutating statement inside a transaction that is always
         // rolled back, then reports the actual affected row count.
         if let Some(inner) = strip_explain_analyze_prefix(query) {
+            self.check_transaction_write()?;
             return self.explain_analyze_as_rows(query, inner);
         }
 
@@ -732,12 +733,14 @@ impl RedDBRuntime {
 
         if let Some(command) = parse_runtime_vcs_command(query) {
             let command = command?;
+            self.check_transaction_write()?;
             self.check_vcs_command_privilege(&command)?;
             return self.execute_vcs_command(query, detect_mode(query), command);
         }
 
         if let Some(create_source) = super::analytics_source_catalog::parse_create_statement(query)?
         {
+            self.check_transaction_write()?;
             return self.execute_create_analytics_source(query, create_source);
         }
 
@@ -757,6 +760,7 @@ impl RedDBRuntime {
         // Rank reads themselves are parser AST nodes, including Redis-flavor
         // Z* sugar that desugars to the same canonical rank shapes.
         if let Some(parsed) = super::ranking_descriptor_catalog::parse_create_ranking(query) {
+            self.check_transaction_write()?;
             return self.execute_create_ranking(query, parsed?);
         }
         if super::ranking_descriptor_catalog::parse_show_rankings(query) {
@@ -1560,7 +1564,8 @@ impl RedDBRuntime {
                 let conn_id = current_connection_id();
 
                 let (kind, msg) = match ctl {
-                    TxnControl::Begin(requested_isolation) => {
+                    TxnControl::Begin(requested_isolation)
+                    | TxnControl::BeginReadOnly(requested_isolation) => {
                         let store = self.inner.db.store();
                         let _publication = store.vault_publication_lock.lock();
                         if self.inner.transaction_state.in_transaction(conn_id) {
@@ -1569,7 +1574,11 @@ impl RedDBRuntime {
                         let isolation = requested_isolation
                             .map(IsolationLevel::from)
                             .unwrap_or(IsolationLevel::SnapshotIsolation);
-                        let xid = self.inner.transaction_state.begin(conn_id, isolation);
+                        let read_only = matches!(ctl, TxnControl::BeginReadOnly(_));
+                        let xid = self
+                            .inner
+                            .transaction_state
+                            .begin_with_access_mode(conn_id, isolation, read_only);
                         ("begin", format!("BEGIN — xid={xid} (snapshot isolation)"))
                     }
                     TxnControl::Commit => {
@@ -2598,6 +2607,18 @@ impl RedDBRuntime {
         &self,
         expr: &QueryExpr,
     ) -> RedDBResult<()> {
+        // Transaction control and SQL reads share the existing transaction
+        // snapshot. Require a write transaction for other runtime operations.
+        if !matches!(
+            expr,
+            QueryExpr::Table(_)
+                | QueryExpr::Join(_)
+                | QueryExpr::TransactionControl(_)
+                | QueryExpr::Explain(_)
+                | QueryExpr::ExplainAlter(_)
+        ) {
+            self.check_transaction_write()?;
+        }
         self.validate_vault_table_access(expr)?;
         use crate::catalog::CollectionModel;
         use crate::runtime::ddl::polymorphic_resolver;

@@ -56,6 +56,15 @@ impl TransactionState {
     }
 
     pub fn begin(&self, connection_id: u64, isolation: IsolationLevel) -> Xid {
+        self.begin_with_access_mode(connection_id, isolation, false)
+    }
+
+    pub fn begin_with_access_mode(
+        &self,
+        connection_id: u64,
+        isolation: IsolationLevel,
+        read_only: bool,
+    ) -> Xid {
         let xid = self.snapshot_manager.begin();
         if isolation == IsolationLevel::Serializable {
             self.snapshot_manager.begin_serializable(xid);
@@ -64,12 +73,20 @@ impl TransactionState {
             xid,
             started_unix_ms: crate::clock::current_unix_ms(),
             isolation,
+            read_only,
             snapshot: self.snapshot_manager.snapshot(xid),
             savepoints: Vec::new(),
             released_sub_xids: Vec::new(),
         };
         self.contexts.write().insert(connection_id, context);
         xid
+    }
+
+    pub fn characteristics(&self, connection_id: u64) -> Option<(IsolationLevel, bool)> {
+        self.contexts
+            .read()
+            .get(&connection_id)
+            .map(|context| (context.isolation, context.read_only))
     }
 
     pub fn commit<E, Publication>(
