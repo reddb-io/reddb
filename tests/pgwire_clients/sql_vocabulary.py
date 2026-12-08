@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from client_matrix import IMAGES, database, sql_observation
-from vocabulary_cases import SQL_FORMS
+from vocabulary_cases import KNOWN_GAPS, SQL_FORMS
 
 
 def observe(image, executable=None):
@@ -17,6 +17,9 @@ def observe(image, executable=None):
 
 
 def compare(reference, executable):
+    form_names = {name for _, name, _ in SQL_FORMS}
+    if len(form_names) != len(SQL_FORMS) or not KNOWN_GAPS <= form_names:
+        raise RuntimeError("SQL form names must be unique and include every known gap")
     image = IMAGES[reference]
     control = observe(image)
     candidate = observe(image, executable)
@@ -35,6 +38,7 @@ def compare(reference, executable):
             outcome = "rejected"
         results.append({
             "family": family, "form": name, "result": outcome,
+            "required": name not in KNOWN_GAPS,
             "postgresql": expected, "reddb": actual,
         })
     return results
@@ -45,7 +49,9 @@ def main():
     parser.add_argument("--red", type=Path, required=True, help="Linux red executable")
     parser.add_argument("--postgres", choices=IMAGES, default="17.12")
     parser.add_argument("--json", type=Path, help="write the full comparison")
-    parser.add_argument("--require-all", action="store_true", help="fail unless every SQL form matches")
+    gate = parser.add_mutually_exclusive_group()
+    gate.add_argument("--require-all", action="store_true", help="fail unless every SQL form matches")
+    gate.add_argument("--require-baseline", action="store_true", help="fail on any regression outside the known gaps")
     args = parser.parse_args()
 
     try:
@@ -55,15 +61,29 @@ def main():
 
     valid = sum(result["result"] not in {"invalid_control", "test_error"} for result in results)
     matched = sum(result["result"] == "match" for result in results)
+    required = [result for result in results if result["required"]]
+    required_matched = sum(result["result"] == "match" for result in required)
     for result in results:
         print(f'{result["result"]:16} {result["family"]:14} {result["form"]}')
-    print(f"PostgreSQL {args.postgres} vocabulary corpus: {matched}/{valid} measured forms matched")
+    print(
+        f"PostgreSQL {args.postgres} vocabulary corpus: {matched}/{valid} measured forms matched. "
+        f"Baseline: {required_matched}/{len(required)} required forms matched."
+    )
     if args.json:
-        report = {"postgresql": args.postgres, "matched": matched, "measured": valid, "cases": results}
+        report = {
+            "postgresql": args.postgres,
+            "matched": matched,
+            "measured": valid,
+            "required": len(required),
+            "required_matched": required_matched,
+            "cases": results,
+        }
         args.json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if valid != len(results):
         return 2
-    return 1 if args.require_all and matched != valid else 0
+    if args.require_all and matched != valid:
+        return 1
+    return int(args.require_baseline and required_matched != len(required))
 
 
 if __name__ == "__main__":

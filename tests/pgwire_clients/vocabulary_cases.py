@@ -95,3 +95,249 @@ SQL_FORMS = [
         ORDER BY id NULLS LAST;
     """),
 ]
+# Keep the original corpus above as a stable baseline. These forms exercise
+# common application SQL across DDL, writes, transactions, and read queries.
+SQL_FORMS += [
+    ("ddl", "table_defaults", """
+        CREATE TABLE vocab_defaults (id integer PRIMARY KEY, state text DEFAULT 'new');
+        INSERT INTO vocab_defaults (id) VALUES (1);
+        SELECT id, state FROM vocab_defaults;
+    """),
+    ("ddl", "identity_column", """
+        CREATE TABLE vocab_identity (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label text);
+        INSERT INTO vocab_identity (label) VALUES ('a'), ('b');
+        SELECT id, label FROM vocab_identity ORDER BY id;
+    """),
+    ("ddl", "alter_table_add_column_default", """
+        CREATE TABLE vocab_alter (id integer PRIMARY KEY);
+        INSERT INTO vocab_alter VALUES (1);
+        ALTER TABLE vocab_alter ADD COLUMN state text DEFAULT 'old';
+        INSERT INTO vocab_alter (id, state) VALUES (2, 'new');
+        SELECT id, state FROM vocab_alter ORDER BY id;
+    """),
+    ("writes", "insert_returning", """
+        CREATE TABLE vocab_insert_returning (id integer PRIMARY KEY, state text);
+        INSERT INTO vocab_insert_returning VALUES (1, 'new') RETURNING id, state;
+    """),
+    ("writes", "insert_select_implicit_columns", """
+        CREATE TABLE vocab_copy_source (id integer PRIMARY KEY, score integer);
+        CREATE TABLE vocab_copy_target (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_copy_source VALUES (1,7), (2,8), (3,9);
+        INSERT INTO vocab_copy_target SELECT id, score + 10 FROM vocab_copy_source WHERE id > 1;
+        SELECT id, score FROM vocab_copy_target ORDER BY id;
+    """),
+    ("writes", "insert_select_named_columns", """
+        CREATE TABLE vocab_named_source (id integer PRIMARY KEY, score integer);
+        CREATE TABLE vocab_named_target (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_named_source VALUES (1,7), (2,8), (3,9);
+        INSERT INTO vocab_named_target (id, score)
+            SELECT id, score + 10 FROM vocab_named_source WHERE id > 1;
+        SELECT id, score FROM vocab_named_target ORDER BY id;
+    """),
+    ("writes", "conditional_upsert", """
+        CREATE TABLE vocab_upsert (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_upsert VALUES (1,10);
+        INSERT INTO vocab_upsert VALUES (1,7) ON CONFLICT (id) DO UPDATE
+            SET score = excluded.score WHERE vocab_upsert.score < excluded.score;
+        SELECT score FROM vocab_upsert;
+        INSERT INTO vocab_upsert VALUES (1,12) ON CONFLICT (id) DO UPDATE
+            SET score = excluded.score WHERE vocab_upsert.score < excluded.score;
+        SELECT score FROM vocab_upsert;
+    """),
+    ("writes", "update_from", """
+        CREATE TABLE vocab_update_from (id integer PRIMARY KEY, score integer);
+        CREATE TABLE vocab_update_data (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_update_from VALUES (1,5), (2,6);
+        INSERT INTO vocab_update_data VALUES (2,10);
+        UPDATE vocab_update_from AS target SET score = source.score
+            FROM vocab_update_data AS source WHERE target.id = source.id;
+        SELECT id, score FROM vocab_update_from ORDER BY id;
+    """),
+    ("writes", "delete_using", """
+        CREATE TABLE vocab_delete_using (id integer PRIMARY KEY);
+        CREATE TABLE vocab_delete_keys (id integer PRIMARY KEY);
+        INSERT INTO vocab_delete_using VALUES (1), (2), (3);
+        INSERT INTO vocab_delete_keys VALUES (2);
+        DELETE FROM vocab_delete_using AS target USING vocab_delete_keys AS source
+            WHERE target.id = source.id RETURNING target.id;
+        SELECT id FROM vocab_delete_using ORDER BY id;
+    """),
+    ("writes", "merge", """
+        CREATE TABLE vocab_merge_target (id integer PRIMARY KEY, score integer);
+        CREATE TABLE vocab_merge_source (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_merge_target VALUES (1,5), (2,6);
+        INSERT INTO vocab_merge_source VALUES (2,10), (3,11);
+        MERGE INTO vocab_merge_target AS target USING vocab_merge_source AS source
+            ON target.id = source.id
+            WHEN MATCHED THEN UPDATE SET score = source.score
+            WHEN NOT MATCHED THEN INSERT (id, score) VALUES (source.id, source.score);
+        SELECT id, score FROM vocab_merge_target ORDER BY id;
+    """),
+    ("transactions", "read_only_snapshot", """
+        CREATE TABLE vocab_snapshot (id integer PRIMARY KEY);
+        INSERT INTO vocab_snapshot VALUES (1);
+        BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+        SELECT id FROM vocab_snapshot;
+        COMMIT;
+    """),
+    ("transactions", "rollback", """
+        CREATE TABLE vocab_rollback (id integer PRIMARY KEY);
+        INSERT INTO vocab_rollback VALUES (1);
+        BEGIN;
+        INSERT INTO vocab_rollback VALUES (2);
+        SELECT id FROM vocab_rollback ORDER BY id;
+        ROLLBACK;
+        SELECT id FROM vocab_rollback ORDER BY id;
+    """),
+    ("transactions", "savepoint", """
+        CREATE TABLE vocab_savepoint (id integer PRIMARY KEY);
+        BEGIN;
+        INSERT INTO vocab_savepoint VALUES (1);
+        SAVEPOINT restore_point;
+        INSERT INTO vocab_savepoint VALUES (2);
+        ROLLBACK TO SAVEPOINT restore_point;
+        RELEASE SAVEPOINT restore_point;
+        COMMIT;
+        SELECT id FROM vocab_savepoint ORDER BY id;
+    """),
+    ("joins", "inner_join_using", """
+        CREATE TABLE vocab_using_left (id integer PRIMARY KEY, label text);
+        CREATE TABLE vocab_using_right (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_using_left VALUES (1,'a'), (2,'b');
+        INSERT INTO vocab_using_right VALUES (2,8), (3,9);
+        SELECT vocab_using_left.id, label, score
+        FROM vocab_using_left JOIN vocab_using_right USING (id) ORDER BY 1;
+    """),
+    ("joins", "full_outer_join", """
+        CREATE TABLE vocab_full_left (id integer PRIMARY KEY, label text);
+        CREATE TABLE vocab_full_right (id integer PRIMARY KEY, label text);
+        INSERT INTO vocab_full_left VALUES (1,'a'), (2,'b');
+        INSERT INTO vocab_full_right VALUES (2,'c'), (3,'d');
+        SELECT l.id AS left_id, r.id AS right_id, l.label AS left_label, r.label AS right_label
+        FROM vocab_full_left AS l FULL OUTER JOIN vocab_full_right AS r ON l.id=r.id
+        ORDER BY l.id NULLS LAST, r.id NULLS LAST;
+    """),
+    ("joins", "left_join_lateral", """
+        CREATE TABLE vocab_left_lateral (id integer PRIMARY KEY);
+        INSERT INTO vocab_left_lateral VALUES (1), (2);
+        SELECT l.id, x.doubled FROM vocab_left_lateral AS l LEFT JOIN LATERAL (
+            SELECT l.id * 2 AS doubled WHERE l.id = 1
+        ) AS x ON true ORDER BY l.id;
+    """),
+    ("subqueries", "correlated_exists", """
+        CREATE TABLE vocab_exists_parent (id integer PRIMARY KEY);
+        CREATE TABLE vocab_exists_child (id integer PRIMARY KEY, parent_id integer);
+        INSERT INTO vocab_exists_parent VALUES (1), (2), (3);
+        INSERT INTO vocab_exists_child VALUES (1,1), (2,1), (3,3);
+        SELECT p.id FROM vocab_exists_parent AS p WHERE EXISTS (
+            SELECT 1 FROM vocab_exists_child AS c WHERE c.parent_id=p.id
+        ) ORDER BY p.id;
+    """),
+    ("subqueries", "correlated_scalar_aggregate", """
+        CREATE TABLE vocab_scalar_parent (id integer PRIMARY KEY);
+        CREATE TABLE vocab_scalar_child (id integer PRIMARY KEY, parent_id integer);
+        INSERT INTO vocab_scalar_parent VALUES (1), (2), (3);
+        INSERT INTO vocab_scalar_child VALUES (1,1), (2,1), (3,3);
+        SELECT p.id, (SELECT count(*) FROM vocab_scalar_child AS c WHERE c.parent_id=p.id)
+            AS child_count FROM vocab_scalar_parent AS p ORDER BY p.id;
+    """),
+    ("subqueries", "not_in_nullable_subquery", """
+        CREATE TABLE vocab_not_in_left (id integer PRIMARY KEY);
+        CREATE TABLE vocab_not_in_right (id integer PRIMARY KEY, lookup integer);
+        INSERT INTO vocab_not_in_left VALUES (1), (2), (3);
+        INSERT INTO vocab_not_in_right VALUES (1,1), (2,NULL);
+        SELECT id FROM vocab_not_in_left
+        WHERE id NOT IN (SELECT lookup FROM vocab_not_in_right) ORDER BY id;
+    """),
+    ("aggregates", "aggregate_filter", """
+        CREATE TABLE vocab_filter_agg (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_filter_agg VALUES (1,1),(2,2),(3,NULL),(4,3);
+        SELECT count(*) FILTER (WHERE score >= 2) AS high,
+            sum(score) FILTER (WHERE score < 2) AS low FROM vocab_filter_agg;
+    """),
+    ("aggregates", "aggregate_distinct", """
+        CREATE TABLE vocab_distinct_agg (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_distinct_agg VALUES (1,2),(2,1),(3,2),(4,NULL),(5,3),(6,3);
+        SELECT count(DISTINCT score) AS unique_count, sum(DISTINCT score) AS unique_sum
+        FROM vocab_distinct_agg;
+    """),
+    ("aggregates", "rollup", """
+        WITH items(region,score) AS (VALUES (1,2),(1,3),(2,4))
+        SELECT region, sum(score) AS total FROM items
+        GROUP BY ROLLUP (region) ORDER BY region NULLS LAST;
+    """),
+    ("aggregates", "cube", """
+        WITH items(region,kind,score) AS (VALUES (1,1,2),(1,2,3),(2,1,4))
+        SELECT region, kind, sum(score) AS total FROM items
+        GROUP BY CUBE (region,kind) ORDER BY region NULLS LAST, kind NULLS LAST;
+    """),
+    ("windows", "row_number", """
+        CREATE TABLE vocab_row_number (id integer PRIMARY KEY, bucket integer, score integer);
+        INSERT INTO vocab_row_number VALUES (1,1,3), (2,1,8), (3,2,2);
+        SELECT id, row_number() OVER (PARTITION BY bucket ORDER BY score DESC, id) AS position
+        FROM vocab_row_number ORDER BY id;
+    """),
+    ("windows", "window_running_sum_rows", """
+        CREATE TABLE vocab_running (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_running VALUES (1,3), (2,8), (3,2);
+        SELECT id, sum(score) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS total
+        FROM vocab_running ORDER BY id;
+    """),
+    ("windows", "lag", """
+        CREATE TABLE vocab_lag (id integer PRIMARY KEY, score integer);
+        INSERT INTO vocab_lag VALUES (1,3), (2,8), (3,2);
+        SELECT id, lag(score, 1, 0) OVER (ORDER BY id) AS previous FROM vocab_lag ORDER BY id;
+    """),
+    ("json", "jsonb_text_extraction", """
+        SELECT '{"name":"ação","missing":null}'::jsonb ->> 'name',
+            '{"name":"ação","missing":null}'::jsonb ->> 'missing',
+            '[7,8]'::jsonb ->> 1;
+    """),
+    ("json", "jsonb_contains", """
+        SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}'::jsonb,
+            '{"a":1}'::jsonb @> '{"a":2}'::jsonb;
+    """),
+    ("json", "jsonb_set", """
+        SELECT jsonb_set('{"a":{"b":1}}'::jsonb, ARRAY['a','b'], '2'::jsonb)::text;
+    """),
+    ("arrays", "array_length", """
+        SELECT array_length(ARRAY[3,NULL,5], 1), array_length(ARRAY[]::integer[], 1),
+            array_length(ARRAY[3,5], 2);
+    """),
+    ("arrays", "array_subscript", """
+        SELECT (ARRAY[7,8,9])[2], (ARRAY[7,8,9])[4], (ARRAY[7,NULL,9])[2];
+    """),
+    ("types", "at_time_zone", """
+        SELECT (TIMESTAMP '2025-02-10 12:30:00' AT TIME ZONE 'America/Sao_Paulo')::text;
+    """),
+    ("types", "date_bin", """
+        SELECT date_bin(make_interval(secs => 900), TIMESTAMP '2025-02-10 12:31:00',
+            TIMESTAMP '2025-02-10 12:00:00')::text;
+    """),
+]
+
+# Confirmed mismatches are included in the headline coverage and published
+# with their PostgreSQL and RedDB observations. Every other form gates CI.
+KNOWN_GAPS = frozenset({
+    "identity_column",
+    "alter_table_add_column_default",
+    "insert_select_implicit_columns",
+    "update_from",
+    "delete_using",
+    "merge",
+    "savepoint",
+    "inner_join_using",
+    "full_outer_join",
+    "left_join_lateral",
+    "correlated_scalar_aggregate",
+    "not_in_nullable_subquery",
+    "rollup",
+    "cube",
+    "jsonb_text_extraction",
+    "jsonb_contains",
+    "jsonb_set",
+    "array_length",
+    "array_subscript",
+    "at_time_zone",
+    "date_bin",
+})

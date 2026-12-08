@@ -93,14 +93,21 @@ and LISTEN/NOTIFY use autocommit.
 
 The `compare_vocabulary` workflow input compares the versioned corpus in
 `vocabulary_cases.py` with PostgreSQL 17.12 and attaches the JSON report.
-The summary counts matching SQL forms over valid comparisons in the corpus.
-The workflow requires every form to match. Rejected SQL, different results,
-and failed PostgreSQL controls or client connections appear in the report.
+The summary counts matching SQL forms over all valid comparisons in the corpus,
+including known gaps. The first 32 forms are preserved as a regression baseline.
+CI also requires each newly supported form to match. Rejected SQL, different
+results, and failed PostgreSQL controls or client connections appear in the
+report. Any invalid control or client failure fails CI.
+
+The corpus samples application SQL using the PostgreSQL 17 command reference
+and its functions and operators reference. The target is 99% of the measured
+corpus. Keep stable identifiers, exercise each form against PostgreSQL before
+adding it, and remove its identifier from `KNOWN_GAPS` when parity is verified.
 
 To reproduce the report locally with Docker and a Linux `red` binary:
 
 ```sh
-python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --require-all --json /tmp/pgwire-vocabulary.json
+python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --require-baseline --json /tmp/pgwire-vocabulary.json
 ```
 
 ## Logical subscription contract
