@@ -286,3 +286,63 @@ test('the pool keeps one session per login URL; an explicit loginUrl is shared',
   assert.equal(explicit.session('http://a/auth/login'), explicit.session('http://b/auth/login'))
   assert.equal(explicit.session('http://a/auth/login').loginUrl, 'http://login:5055/auth/login')
 })
+
+test('(g) tokens rejected right after login back off instead of one login per operation', async () => {
+  const clock = { now: 0 }
+  const fake = fakeLogin({ now: () => clock.now })
+  const credentials = holder({ clock, login: fake.login, random: () => 0.999999 })
+  const rejectAll = async () => { throw Object.assign(new Error('denied'), { code: 'HTTP_401' }) }
+  for (let op = 0; op < 50; op++) {
+    await assert.rejects(withSessionToken(credentials, rejectAll), { code: 'HTTP_401' })
+  }
+  assert.equal(fake.calls, 2, '50 operations, 2 logins: one immediate retry, then backoff')
+
+  // Each window allows one login; the streak survives successful logins.
+  const windows = []
+  for (let round = 0; round < 6; round++) {
+    clock.now = credentials.blockedUntil
+    await assert.rejects(withSessionToken(credentials, rejectAll), { code: 'HTTP_401' })
+    windows.push(credentials.blockedUntil - clock.now)
+  }
+  assert.equal(fake.calls, 8)
+  assert.deepEqual(windows, [1999, 3999, 7999, 15999, 29999, 29999])
+})
+
+test('(g) a token that outlives the fresh window resets the rejection streak', async () => {
+  const clock = { now: 0 }
+  const fake = fakeLogin({ now: () => clock.now })
+  const credentials = holder({ clock, login: fake.login })
+  const first = await credentials.token()
+  await credentials.renew(first)
+  const second = await credentials.token()
+  await assert.rejects(credentials.renew(second, Object.assign(new Error('x'), { code: 'HTTP_401' })), { code: 'HTTP_401' })
+  assert.equal(fake.calls, 2)
+  clock.now = credentials.blockedUntil
+  const third = await credentials.token()
+  clock.now += 31_000
+  assert.equal(await credentials.token(), third)
+  assert.equal(credentials.freshRejections, 0)
+  // An old token rejected (e.g. revoked) is renewed at once.
+  assert.notEqual(await credentials.renew(third), third)
+  assert.equal(fake.calls, 4)
+})
+
+test('(h) the session TTL is measured on the server clock when the Date header is present', async () => {
+  const serverNow = Date.parse('2026-12-08T12:00:00Z')
+  const fetchOk = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ date: new Date(serverNow).toUTCString() }),
+    json: async () => ({ ok: true, token: 'rs_x', username: 'svc', role: 'write', expires_at: serverNow + HOUR }),
+  })
+  const session = await login('http://db/auth/login', { username: 'svc', password: 'pw' }, { fetch: fetchOk })
+  assert.equal(session.serverDateMs, serverNow)
+
+  // Client clock one hour ahead of the server: the token still lives an hour.
+  const clock = { now: serverNow + HOUR }
+  const credentials = holder({ clock, login: async () => session })
+  await credentials.token()
+  assert.equal(credentials.current.expiresAt, clock.now + HOUR)
+  clock.now += 50 * 60_000
+  assert.equal(await credentials.token(), 'rs_x')
+})
