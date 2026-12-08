@@ -1,3 +1,4 @@
+use crate::query::parameters::bind_available_parameters;
 use reddb_rql::ast::{
     Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, JoinQuery, NodePattern,
     NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter, QueryExpr, SelectItem,
@@ -1299,10 +1300,7 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
             .iter()
             .map(|projection| bind_projection(projection, binds))
             .collect::<Option<Vec<_>>>()?,
-        where_expr: query
-            .where_expr
-            .as_ref()
-            .and_then(|expr| bind_expr(expr, binds)),
+        where_expr: bind_optional_expr(query.where_expr.as_ref(), binds)?,
         filter: None,
         group_by_exprs: query
             .group_by_exprs
@@ -1310,10 +1308,7 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
             .map(|expr| bind_expr(expr, binds))
             .collect::<Option<Vec<_>>>()?,
         group_by: Vec::new(),
-        having_expr: query
-            .having_expr
-            .as_ref()
-            .and_then(|expr| bind_expr(expr, binds)),
+        having_expr: bind_optional_expr(query.having_expr.as_ref(), binds)?,
         having: None,
         order_by: query
             .order_by
@@ -1344,10 +1339,17 @@ fn bind_select_item(item: &SelectItem, binds: &[Value]) -> Option<SelectItem> {
 fn bind_order_by(clause: &OrderByClause, binds: &[Value]) -> Option<OrderByClause> {
     Some(OrderByClause {
         field: clause.field.clone(),
-        expr: clause.expr.as_ref().and_then(|expr| bind_expr(expr, binds)),
+        expr: bind_optional_expr(clause.expr.as_ref(), binds)?,
         ascending: clause.ascending,
         nulls_first: clause.nulls_first,
     })
+}
+
+fn bind_optional_expr(expr: Option<&Expr>, binds: &[Value]) -> Option<Option<Expr>> {
+    match expr {
+        Some(expr) => bind_expr(expr, binds).map(Some),
+        None => Some(None),
+    }
 }
 
 fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
@@ -1404,9 +1406,7 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
                 .iter()
                 .map(|(cond, value)| Some((bind_expr(cond, binds)?, bind_expr(value, binds)?)))
                 .collect::<Option<Vec<_>>>()?,
-            else_: else_
-                .as_ref()
-                .and_then(|expr| bind_expr(expr, binds).map(Box::new)),
+            else_: bind_optional_expr(else_.as_deref(), binds)?.map(Box::new),
             span: *span,
         }),
         Expr::IsNull {
@@ -1445,7 +1445,14 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
             negated: *negated,
             span: *span,
         }),
-        Expr::Subquery { .. } => Some(expr.clone()),
+        Expr::Subquery { query, span } => Some(Expr::Subquery {
+            query: reddb_rql::ast::ExprSubquery {
+                // A scalar or IN subquery uses the parent statement's parameter
+                // numbers and may reference only a subset of that statement's binds.
+                query: Box::new(bind_available_parameters(&query.query, binds).ok()?),
+            },
+            span: *span,
+        }),
         Expr::WindowFunctionCall { .. } => Some(expr.clone()),
     }
 }

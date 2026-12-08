@@ -82,22 +82,30 @@ func TestNetBirdStorePredicates(t *testing.T) {
 		if !slices.Equal(description.ParamOIDs, []uint32{pgtype.TextOID, pgtype.TextOID, pgtype.TextOID}) {
 			t.Fatalf("expected three text parameters, got %v", description.ParamOIDs)
 		}
-		rows, err := conn.Query(ctx, lookup, "account", `%"id":"peer"%`, `%"id":"peer"%`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
-			var id, policyID string
-			var source, destination *string
-			err := row.Scan(&id, &policyID, &source, &destination)
-			return id, err
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		slices.Sort(ids)
-		if !slices.Equal(ids, []string{"dest", "source"}) {
-			t.Fatalf("expected the account's two matching policy rules, got %v", ids)
+		for _, account := range []struct {
+			id  string
+			ids []string
+		}{
+			{"account", []string{"dest", "source"}},
+			{"unrelated", []string{"remote-peer"}},
+		} {
+			rows, err := conn.Query(ctx, lookup, account.id, `%"id":"peer"%`, `%"id":"peer"%`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
+				var id, policyID string
+				var source, destination *string
+				err := row.Scan(&id, &policyID, &source, &destination)
+				return id, err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(ids)
+			if !slices.Equal(ids, account.ids) {
+				t.Fatalf("account %q expected policy rules %v, got %v", account.id, account.ids, ids)
+			}
 		}
 	})
 
