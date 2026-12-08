@@ -471,7 +471,7 @@ impl<'a> Parser<'a> {
         let mut having = None;
         let mut order_by = Vec::new();
         let mut limit = None;
-        let mut offset = (None, None);
+        let mut offset = None;
         let mut return_items = Vec::new();
         let mut return_ = Vec::new();
 
@@ -513,7 +513,10 @@ impl<'a> Parser<'a> {
                 }
                 limit = Some(parsed_limit);
             } else if self.consume(&Token::Offset)? {
-                offset = self.parse_offset_rows()?;
+                if offset.is_some() {
+                    return Err(ParseError::new("multiple OFFSET clauses", self.position()));
+                }
+                offset = Some(self.parse_offset_rows()?);
             } else if self.consume(&Token::Return)? {
                 return_ = self.parse_return_list()?;
                 return_items = return_
@@ -531,7 +534,7 @@ impl<'a> Parser<'a> {
             having,
             order_by,
             limit.unwrap_or_default(),
-            offset,
+            offset.unwrap_or_default(),
             return_items,
             return_,
         ))
