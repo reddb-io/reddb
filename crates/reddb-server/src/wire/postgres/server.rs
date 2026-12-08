@@ -3224,6 +3224,7 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     {
         "42803" // grouping_error
     } else if detail == "having requires a boolean expression"
+        || detail == "where requires a boolean expression"
         || detail.starts_with("greatest cannot compare arguments of types ")
         || detail.starts_with("least cannot compare arguments of types ")
         || lower.contains("filter requires a boolean expression")

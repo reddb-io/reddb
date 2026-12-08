@@ -320,7 +320,7 @@ impl<'a> Parser<'a> {
         }
 
         // Parse column list
-        let (select_items, columns) = self.parse_select_items_and_projections()?;
+        let (select_items, columns) = self.parse_select_items_and_projections(true)?;
 
         // Parse optional table source. If omitted, default to `ANY` so the query
         // can return mixed entities (table, document, graph, and vector) by default.
@@ -714,11 +714,12 @@ impl<'a> Parser<'a> {
 
     /// Parse projection list (column selections)
     pub fn parse_projection_list(&mut self) -> Result<Vec<Projection>, ParseError> {
-        Ok(self.parse_select_items_and_projections()?.1)
+        Ok(self.parse_select_items_and_projections(false)?.1)
     }
 
     pub(crate) fn parse_select_items_and_projections(
         &mut self,
+        allow_bare_alias: bool,
     ) -> Result<(Vec<SelectItem>, Vec<Projection>), ParseError> {
         // Handle SELECT *
         if self.consume(&Token::Star)? {
@@ -728,7 +729,7 @@ impl<'a> Parser<'a> {
         let mut select_items = Vec::new();
         let mut projections = Vec::new();
         loop {
-            let (item, proj) = self.parse_projection()?;
+            let (item, proj) = self.parse_projection(allow_bare_alias)?;
             select_items.push(item);
             projections.push(proj);
 
@@ -740,7 +741,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a single projection — supports columns, aggregate functions, and scalar functions
-    fn parse_projection(&mut self) -> Result<(SelectItem, Projection), ParseError> {
+    fn parse_projection(
+        &mut self,
+        allow_bare_alias: bool,
+    ) -> Result<(SelectItem, Projection), ParseError> {
         let expr = self.parse_expr()?;
         if contains_nested_aggregate(&expr)
             && !is_plain_aggregate_expr(&expr)
@@ -752,7 +756,12 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        let alias = if self.consume(&Token::As)? {
+        let alias = if self.consume(&Token::As)?
+            || (allow_bare_alias
+                && matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
+                && !self.is_clause_keyword()
+                && !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FETCH")))
+        {
             Some(self.expect_column_ident()?)
         } else {
             None
@@ -1670,6 +1679,34 @@ mod tests {
 
         assert!(crate::parser::parse("SELECT * FROM users AS OF SNAPSHOT -1").is_err());
         assert!(crate::parser::parse("SELECT * FROM users AS OF UNKNOWN 'x'").is_err());
+    }
+
+    #[test]
+    fn select_items_accept_bare_aliases_without_consuming_clauses() {
+        let table = parse_table(
+            r#"SELECT 'IN' record_class, name "Record Name", LOWER(name) normalized FROM records"#,
+        );
+        let names = ["record_class", "Record Name", "normalized"];
+        for (item, name) in table.select_items.iter().zip(names) {
+            assert!(matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == name));
+        }
+        assert_eq!(table.select_items.len(), 3);
+        assert_eq!(table.table, "records");
+
+        let source_free = parse_table(r#"SELECT 'IN' "fetch""#);
+        assert!(matches!(
+            source_free.select_items.as_slice(),
+            [SelectItem::Expr { alias: Some(alias), .. }] if alias == "fetch"
+        ));
+        let paginated = parse_table("SELECT 1 FETCH FIRST 1 ROW ONLY");
+        assert_eq!(paginated.limit, Some(1));
+        assert!(matches!(
+            paginated.select_items.as_slice(),
+            [SelectItem::Expr { alias: None, .. }]
+        ));
+        assert!(crate::parser::parse("SELECT 'IN' fetch").is_err());
+        let grouped = parse_table("SELECT COUNT(*) HAVING COUNT(*) > 0");
+        assert!(grouped.having_expr.is_some());
     }
 
     #[test]

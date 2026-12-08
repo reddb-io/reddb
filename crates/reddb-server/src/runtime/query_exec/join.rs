@@ -120,8 +120,12 @@ pub(crate) fn execute_runtime_canonical_join_node(
         "filter" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
             if let Some(filter) = effective_join_filter(query).as_ref() {
+                let mut result = Ok(());
                 records.retain(|record| {
-                    evaluate_runtime_join_filter_with_db(
+                    if result.is_err() {
+                        return false;
+                    }
+                    match try_evaluate_runtime_join_filter_with_db(
                         Some(db),
                         record,
                         filter,
@@ -129,8 +133,15 @@ pub(crate) fn execute_runtime_canonical_join_node(
                         left_table_alias,
                         right_table_name,
                         right_table_alias,
-                    )
+                    ) {
+                        Ok(accepts) => accepts,
+                        Err(error) => {
+                            result = Err(error);
+                            false
+                        }
+                    }
                 });
+                result?;
             }
             Ok(records)
         }
@@ -1419,7 +1430,15 @@ pub(crate) fn project_runtime_join_record_with_db(
             Projection::Column(column) | Projection::Alias(column, _) => source
                 .get(column.as_str())
                 .cloned()
-                .or_else(|| resolve_runtime_document_path(source, column)),
+                .or_else(|| resolve_runtime_document_path(source, column))
+                .or_else(|| match projection {
+                    Projection::Alias(_, _) if !sensitive => {
+                        reddb_engine::query::runtime::projection_value::decode_projection_literal(
+                            column,
+                        )
+                    }
+                    _ => None,
+                }),
             Projection::Field(field, _) => resolve_runtime_join_field(
                 source,
                 field,
@@ -1478,6 +1497,73 @@ pub(crate) fn evaluate_runtime_join_filter(
 }
 
 pub(crate) fn evaluate_runtime_join_filter_with_db(
+    db: Option<&RedDB>,
+    record: &UnifiedRecord,
+    filter: &Filter,
+    left_table_name: Option<&str>,
+    left_table_alias: Option<&str>,
+    right_table_name: Option<&str>,
+    right_table_alias: Option<&str>,
+) -> bool {
+    try_evaluate_runtime_join_filter_with_db(
+        db,
+        record,
+        filter,
+        left_table_name,
+        left_table_alias,
+        right_table_name,
+        right_table_alias,
+    )
+    .unwrap_or(false)
+}
+
+fn try_evaluate_runtime_join_filter_with_db(
+    db: Option<&RedDB>,
+    record: &UnifiedRecord,
+    filter: &Filter,
+    left_table_name: Option<&str>,
+    left_table_alias: Option<&str>,
+    right_table_name: Option<&str>,
+    right_table_alias: Option<&str>,
+) -> RedDBResult<bool> {
+    reddb_engine::query::runtime::filter::evaluate_filter_truth(filter, &|filter| {
+        if let Some((column, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
+            let Expr::Column { field, .. } = column else {
+                unreachable!("column predicate resolves a column")
+            };
+            let value = resolve_runtime_join_field(
+                record,
+                field,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            )
+            .map(super::super::join_filter::try_secret_runtime_input)
+            .transpose()?
+            .flatten();
+            return match value {
+                Some(Value::Boolean(value)) => Ok(Some(value == expected)),
+                Some(Value::Null) | None => Ok(None),
+                Some(_) => Err(RedDBError::Query(
+                    "WHERE requires a boolean expression".into(),
+                )),
+            };
+        }
+        Ok(Some(evaluate_runtime_join_filter_leaf(
+            db,
+            record,
+            filter,
+            left_table_name,
+            left_table_alias,
+            right_table_name,
+            right_table_alias,
+        )))
+    })
+    .map(|truth| truth == Some(true))
+}
+
+fn evaluate_runtime_join_filter_leaf(
     db: Option<&RedDB>,
     record: &UnifiedRecord,
     filter: &Filter,
@@ -1557,53 +1643,9 @@ pub(crate) fn evaluate_runtime_join_filter_with_db(
                 _ => false,
             }
         }
-        Filter::And(left, right) => {
-            evaluate_runtime_join_filter_with_db(
-                db,
-                record,
-                left,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            ) && evaluate_runtime_join_filter_with_db(
-                db,
-                record,
-                right,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            )
+        Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
+            unreachable!("boolean filter is handled before leaf evaluation")
         }
-        Filter::Or(left, right) => {
-            evaluate_runtime_join_filter_with_db(
-                db,
-                record,
-                left,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            ) || evaluate_runtime_join_filter_with_db(
-                db,
-                record,
-                right,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            )
-        }
-        Filter::Not(inner) => !evaluate_runtime_join_filter_with_db(
-            db,
-            record,
-            inner,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        ),
         Filter::IsNull(field) => resolve_runtime_join_field(
             record,
             field,

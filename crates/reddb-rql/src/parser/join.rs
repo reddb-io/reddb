@@ -103,7 +103,7 @@ impl<'a> Parser<'a> {
 
         // Check for RETURN (shorthand for column selection)
         if self.consume(&Token::Return)? {
-            let (select_items, columns) = self.parse_select_items_and_projections()?;
+            let (select_items, columns) = self.parse_select_items_and_projections(false)?;
             table_query.select_items = select_items;
             table_query.columns = columns;
         }
