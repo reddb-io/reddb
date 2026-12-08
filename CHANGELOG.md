@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.50.0
+
+### Minor Changes
+
+- [#3214](https://github.com/reddb-io/reddb/pull/3214) [`64319d1`](https://github.com/reddb-io/reddb/commit/64319d1971bdc05c928e1b0b86be790c8683db65) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Pack complete append-only SQL rows into durable compressed checkpoint blocks, keeping tenant and hypertable partition boundaries and preserving logical reads and replication.
+
+- [#3215](https://github.com/reddb-io/reddb/pull/3215) [`cb40867`](https://github.com/reddb-io/reddb/commit/cb40867aba726608a6a9758dd54a73faba86e824) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Skip LZ4 decoding for sealed metrics and hypertable rows outside a dashboard's time window during disk-backed scans. Expose skipped rows and LZ4 expansions in filtered count scan diagnostics.
+
+- [#3213](https://github.com/reddb-io/reddb/pull/3213) [`9aaa614`](https://github.com/reddb-io/reddb/commit/9aaa614ae551c09542009d3e4cae3a5238ff0467) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Store eligible scalar time-series history in durable compressed checkpoint blocks and reclaim replaced row pages through the existing reader and checkpoint fences.
+
+### Patch Changes
+
+- [#3219](https://github.com/reddb-io/reddb/pull/3219) [`7a33dd5`](https://github.com/reddb-io/reddb/commit/7a33dd5cff7db7c974bb4aad803b62085b923f4f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Let tables opt into retention based on a declared timestamp column without changing existing schemas or row TTL behavior.
+
+- [#2976](https://github.com/reddb-io/reddb/pull/2976) [`19b2c94`](https://github.com/reddb-io/reddb/commit/19b2c941acb5ed33fd79e177564774720f325424) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep failed SQL statements out of SELECT latency metrics.
+
+- [#3225](https://github.com/reddb-io/reddb/pull/3225) [`441d08d`](https://github.com/reddb-io/reddb/commit/441d08d468755b56eb2c1a35479295934d646a73) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept prepared LIKE patterns and FOR NO KEY UPDATE in PostgreSQL queries used by the NetBird store.
+
+- [#3218](https://github.com/reddb-io/reddb/pull/3218) [`d422795`](https://github.com/reddb-io/reddb/commit/d42279523144bca650ea13d4d5c97ff62e5bc091) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep PostgreSQL wire column types consistent when the first result row contains NULL and a later row contains a typed value.
+
+- [#3217](https://github.com/reddb-io/reddb/pull/3217) [`a70a90d`](https://github.com/reddb-io/reddb/commit/a70a90d1d6eeb113a1aaf8f62578b9c7b789652d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve declared SQL timestamp values in wildcard reads after reopening a stored database.
+
+- [#3220](https://github.com/reddb-io/reddb/pull/3220) [`0d51d4c`](https://github.com/reddb-io/reddb/commit/0d51d4cfabe06e971dc7f5b49967847cb47c8469) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept one-dimensional PostgreSQL bind arrays in equality predicates using `ANY`, including type inference for pgx and SQL NULL semantics.
+
+- [#3232](https://github.com/reddb-io/reddb/pull/3232) [`a365ecf`](https://github.com/reddb-io/reddb/commit/a365ecfd6c4ccf2d7db68b0b765bd1c99be5aa9e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL SELECT pagination with `FETCH FIRST` or `FETCH NEXT` and `OFFSET ... ROWS`, including zero-valued row limits.
+
+- [#3231](https://github.com/reddb-io/reddb/pull/3231) [`312a882`](https://github.com/reddb-io/reddb/commit/312a8823a19508d323ac3f037007beae4911b8b1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support PostgreSQL `starts_with` and `strpos` in projections and filters, and measure SQL compatibility against a pinned PostgreSQL vocabulary corpus.
+
+- [#3210](https://github.com/reddb-io/reddb/pull/3210) [`d04571b`](https://github.com/reddb-io/reddb/commit/d04571b1d633e4eba41fd49b2f34da73374560a5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Remove primary-local sealed time-series page addresses when restoring a replica from a logical base backup.
+
+- [#3207](https://github.com/reddb-io/reddb/pull/3207) [`e93b15c`](https://github.com/reddb-io/reddb/commit/e93b15cd8fbd1e27e48c0dee3a2e4860ddbf6207) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Seal bounded Prometheus collections into reusable time-series blocks at paged checkpoints. Queries can read the projection after sealing and reopening while the transactional rows remain authoritative.
+
+- [#3206](https://github.com/reddb-io/reddb/pull/3206) [`cf57e74`](https://github.com/reddb-io/reddb/commit/cf57e7477095530fe6739e05b046e23164438355) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate `CREATE TABLE ... TENANT BY` through the logical WAL so running replicas install tenant isolation before applying the table's rows.
+
+- [#3228](https://github.com/reddb-io/reddb/pull/3228) [`2dfbd43`](https://github.com/reddb-io/reddb/commit/2dfbd43d1b99b9038dc64b871cb9643aecd10d00) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse decompressed checkpoint blocks during time-bounded SQL scans, including COUNT(\*) queries on hypertables.
+
+- [#3208](https://github.com/reddb-io/reddb/pull/3208) [`625d323`](https://github.com/reddb-io/reddb/commit/625d3231ff25a974a1ef779479fea3a252c16ed7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read verified Prometheus blocks together with recent and late samples, and append new sealed batches without rewriting the previous batches.
+
+- [#3212](https://github.com/reddb-io/reddb/pull/3212) [`b786319`](https://github.com/reddb-io/reddb/commit/b7863192bf84dc18a3f3489957c8577b8712022a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Recycle sealed metrics pages when retention expires samples in their batch, while preserving unaffected batches and reads of surviving samples.
+
 ## 1.49.4
 
 ### Patch Changes
