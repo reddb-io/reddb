@@ -299,9 +299,9 @@ CASES.append(("some_array_parameter", r"""
 
 CASES.extend([
     ("c_text_collation", """
-        SELECT 'a' COLLATE "C" < 'B' COLLATE "C",
-               'á' COLLATE pg_catalog."C" > 'z',
-               NULL::text COLLATE "C" < 'z';
+        SELECT 'a' COLLATE "C" < 'B' COLLATE "C" AS ascii,
+               'á' COLLATE pg_catalog."C" > 'z' AS utf8,
+               NULL::text COLLATE "C" < 'z' AS nullable;
     """),
     ("extract_fixed_interval_epoch", """
         SELECT extract(epoch FROM make_interval(secs => 2.5))::text,
