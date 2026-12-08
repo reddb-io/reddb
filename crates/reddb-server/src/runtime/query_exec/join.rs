@@ -1041,6 +1041,10 @@ pub(crate) fn execute_runtime_canonical_join_base(
         ));
     }
 
+    if query.lateral {
+        return super::lateral::execute_cross_join(runtime, &node.children[0], query);
+    }
+
     let join_type = canonical_join_type(node)?;
     let left_join_field = canonical_join_field(node, "left_field")?;
     let right_join_field = canonical_join_field(node, "right_field")?;

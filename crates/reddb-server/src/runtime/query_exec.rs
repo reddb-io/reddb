@@ -19,6 +19,7 @@ mod hybrid;
 mod indexed_scan;
 mod join;
 mod json_writers;
+pub(super) mod lateral;
 mod row_stream;
 pub(crate) mod table;
 mod vector;

@@ -49,6 +49,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<JoinQuery>> {
         self.check_join_column_projection_authz(&join, frame)?;
         join.left = Box::new(self.authorize_relational_join_child(*join.left, frame)?);
+        if join.lateral {
+            // Each side enters the normal read path before evaluating a
+            // correlated expression, including any row policy on the left.
+            return Ok(Some(join));
+        }
         join.right = Box::new(self.authorize_relational_join_child(*join.right, frame)?);
         Ok(inject_rls_into_join(self, frame, join))
     }
@@ -211,6 +216,23 @@ impl RedDBRuntime {
                 }
             });
         }
+        if join.lateral {
+            use super::super::query_exec::lateral::{inputs, outer_column};
+
+            let (left, right, inner) = inputs(join)?;
+            let left_name = left.alias.as_deref().unwrap_or(&left.table);
+            reddb_engine::query::parameters::visit_query_expr(
+                &QueryExpr::Table(right.clone()),
+                &mut |expr| {
+                    if let Expr::Column { field, .. } = expr {
+                        if let Some(column) = outer_column(left, inner, field) {
+                            projections
+                                .push(Projection::Field(FieldRef::column(left_name, column), None));
+                        }
+                    }
+                },
+            );
+        }
         self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
         for (table, columns) in by_table {
@@ -250,7 +272,11 @@ impl RedDBRuntime {
         out: &mut HashMap<String, BTreeSet<String>>,
     ) -> RedDBResult<()> {
         let left = table_side_context(join.left.as_ref());
-        let right = table_side_context(join.right.as_ref());
+        let right = if join.lateral {
+            None
+        } else {
+            table_side_context(join.right.as_ref())
+        };
 
         if projections
             .iter()
