@@ -178,7 +178,7 @@ impl RedDBRuntime {
             .ok_or_else(unsupported)?;
         let def = contract.table_def.as_ref().ok_or_else(unsupported)?;
         let column = def.columns.first().ok_or_else(unsupported)?;
-        let quote = |s: &str| format!(""{}"", s.replace('"', """"));
+        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let table = quote(&query.table);
         let key = quote(&column.name);
         let privilege = reddb_rql::modes::parse_multi(&format!("UPDATE {table} SET {key} = {key}"))
