@@ -117,15 +117,11 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
         expr: &Expr,
         record: &UnifiedRecord,
     ) -> RedDBResult<Value> {
+        let projection = lower_expr_to_projection(expr)
+            .ok_or_else(|| RedDBError::Query("unsupported computed aggregate expression".into()))?;
         Ok(
-            crate::runtime::expr_eval::try_evaluate_runtime_expr_with_db(
-                Some(self.db),
-                expr,
-                record,
-                None,
-                None,
-            )?
-            .unwrap_or(Value::Null),
+            try_eval_projection_value_with_db(Some(self.db), &projection, record)?
+                .unwrap_or(Value::Null),
         )
     }
     fn secret_query_output(&self, value: Value) -> RedDBResult<Value> {

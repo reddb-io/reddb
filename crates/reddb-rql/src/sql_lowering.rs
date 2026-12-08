@@ -911,22 +911,32 @@ pub(crate) fn boolean_column_predicate(column: Expr) -> Filter {
 /// both the Filter and Expr query representations without implicit coercion.
 pub fn boolean_column_test(filter: &Filter) -> Option<(&Expr, bool)> {
     let Filter::CompareExpr {
-        lhs:
-            Expr::UnaryOp {
-                op: UnaryOp::Not,
-                operand,
-                ..
-            },
+        lhs,
         op: CompareOp::Eq,
         rhs: Expr::Literal {
-            value: Value::Boolean(negated),
+            value: Value::Boolean(expected),
             ..
         },
     } = filter
     else {
         return None;
     };
-    matches!(operand.as_ref(), Expr::Column { .. }).then_some((operand.as_ref(), !negated))
+    match lhs {
+        Expr::UnaryOp {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } if matches!(operand.as_ref(), Expr::Column { .. }) => Some((operand, !expected)),
+        Expr::FunctionCall { name, .. }
+            if matches!(
+                name.as_str(),
+                "ILIKE" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP"
+            ) =>
+        {
+            Some((lhs, *expected))
+        }
+        _ => None,
+    }
 }
 
 pub fn filter_to_expr(filter: &Filter) -> Expr {
