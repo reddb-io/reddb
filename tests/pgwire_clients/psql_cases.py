@@ -417,4 +417,14 @@ CASES.append(("merge_match_insert_and_duplicate_target", r"""
     \echo :SQLSTATE
     \set ON_ERROR_STOP on
     SELECT id, score FROM matrix_merge_target ORDER BY id;
+    TRUNCATE TABLE matrix_merge_source;
+    INSERT INTO matrix_merge_source VALUES (1, 8), (2, 99);
+    \set ON_ERROR_STOP off
+    MERGE INTO matrix_merge_target AS t USING matrix_merge_source AS s
+        ON t.id = s.id AND s.id = 1
+        WHEN MATCHED THEN UPDATE SET score = s.score
+        WHEN NOT MATCHED THEN INSERT (id, score) VALUES (s.id, s.score);
+    \echo :SQLSTATE
+    \set ON_ERROR_STOP on
+    SELECT id, score FROM matrix_merge_target ORDER BY id;
 """))

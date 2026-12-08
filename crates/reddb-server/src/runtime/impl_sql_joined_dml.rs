@@ -247,13 +247,20 @@ impl RedDBRuntime {
         relation: &Relation,
         mutation: Option<PolicyAction>,
     ) -> RedDBResult<Vec<UnifiedRecord>> {
-        let query = relation.query();
-        self.check_query_privilege(&QueryExpr::Table(query.clone()))
-            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
-        let Some(mut query) = self.authorize_relational_table_select(query, &self.ai_scope())?
-        else {
-            return Ok(Vec::new());
-        };
+        let mut query = relation.query();
+        // A target read used only for its internal row identity requires
+        // the mutation privilege. User-visible target columns and the
+        // source relation require the ordinary SELECT checks.
+        if mutation.is_none() || !relation.read_columns.is_empty() {
+            self.check_query_privilege(&QueryExpr::Table(query.clone()))
+                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+            let Some(authorized) =
+                self.authorize_relational_table_select(query, &self.ai_scope())?
+            else {
+                return Ok(Vec::new());
+            };
+            query = authorized;
+        }
         if let Some(action) = mutation {
             if super::rls_injection::rls_is_enabled(self, &relation.table) {
                 let Some(policy) =
@@ -383,7 +390,7 @@ impl RedDBRuntime {
                     )?;
                     if applied.affected_rows != 1 {
                         return Err(RedDBError::Query(
-                            "joined UPDATE target changed; retry the statement".into(),
+                            "serialization conflict: joined UPDATE target changed".into(),
                         ));
                     }
                     response.affected_rows += applied.affected_rows;
@@ -462,7 +469,7 @@ impl RedDBRuntime {
             };
             if response.affected_rows != expected {
                 return Err(RedDBError::Query(
-                    "joined DELETE target changed; retry the statement".into(),
+                    "serialization conflict: joined DELETE target changed".into(),
                 ));
             }
             response.engine = "runtime-joined-dml";
