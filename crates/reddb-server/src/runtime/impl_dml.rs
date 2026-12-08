@@ -2261,7 +2261,7 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    fn check_insert_column_policy(&self, query: &InsertQuery) -> RedDBResult<()> {
+    pub(super) fn check_insert_column_policy(&self, query: &InsertQuery) -> RedDBResult<()> {
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };

@@ -456,11 +456,11 @@ CASES.append(("joined_write_returning_and_rollback", r"""
     BEGIN;
     UPDATE matrix_joined_write AS t SET score = t.score + s.score
         FROM matrix_joined_source AS s
-        WHERE t.id = s.id AND s.score > $1::integer RETURNING t.id, t.score \bind 5 \g
+        WHERE t.id = s.id AND s.score > $1 RETURNING t.id, t.score \bind 5 \g
     ROLLBACK;
     SELECT id, score FROM matrix_joined_write ORDER BY id;
     DELETE FROM matrix_joined_write AS t USING matrix_joined_source AS s
-        WHERE t.id = s.id AND s.score > $1::integer RETURNING t.id \bind 5 \g
+        WHERE t.id = s.id AND s.score > $1 RETURNING t.id \bind 5 \g
     SELECT id, score FROM matrix_joined_write ORDER BY id;
 """))
 
@@ -469,7 +469,7 @@ CASES.append(("merge_match_insert_and_duplicate_target", r"""
     CREATE TABLE matrix_merge_source (id INTEGER, score INTEGER);
     INSERT INTO matrix_merge_target VALUES (1, 5), (2, 6);
     INSERT INTO matrix_merge_source VALUES (2, 10), (3, 11);
-    MERGE INTO matrix_merge_target AS t USING matrix_merge_source AS s ON t.id = s.id
+    MERGE /* source rows */ INTO matrix_merge_target AS t USING matrix_merge_source AS s ON t.id = s.id
         WHEN MATCHED THEN UPDATE SET score = s.score + $1::integer
         WHEN NOT MATCHED THEN INSERT (id, score) VALUES (s.id, s.score + $1::integer) \bind 2 \g
     SELECT id, score FROM matrix_merge_target ORDER BY id;
