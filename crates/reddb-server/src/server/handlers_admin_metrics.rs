@@ -1403,6 +1403,10 @@ impl RedDBServer {
             );
         }
 
+        self.runtime
+            .node_load_telemetry()
+            .render_ingress_metrics(&mut body);
+
         // Events outbox metrics — issue #299
         {
             use crate::runtime::impl_queue::{

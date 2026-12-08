@@ -19,6 +19,7 @@ use super::protocol::{
 use super::session::{Session, Sessions, SESSION};
 use super::types::{pg_param_to_param_value, value_to_pg_wire_bytes, PgOid};
 use crate::auth::Role;
+use crate::runtime::node_load_telemetry::ConnectionTransport;
 use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
@@ -355,12 +356,17 @@ pub async fn start_pg_wire_listener_on(
     let cfg = Arc::new(config);
     let sessions = Arc::new(Mutex::new(Sessions::default()));
     let admission = crate::wire::admission::ConnectionAdmission::new("pg-wire");
+    let telemetry = runtime.node_load_telemetry();
+    let transport = ConnectionTransport::PgWire;
+    telemetry.listen(transport);
     loop {
         let (stream, peer) = listener.accept().await?;
+        let connection = telemetry.accept(transport);
         // Bound concurrent sessions. Without this the accept loop spawned a
         // task per connection with no ceiling, so an unauthenticated peer
         // could exhaust descriptors before presenting a credential.
         let Some(permit) = admission.try_admit() else {
+            telemetry.reject(transport);
             continue;
         };
         // Small result/control frames must not wait for a client's delayed ACK
@@ -376,6 +382,7 @@ pub async fn start_pg_wire_listener_on(
         let sessions = Arc::clone(&sessions);
         let peer_str = peer.to_string();
         tokio::spawn(async move {
+            let _connection = connection;
             let _permit = permit;
             if let Err(e) = handle_connection(stream, rt, cfg, acceptor, sessions).await {
                 tracing::warn!(

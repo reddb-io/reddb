@@ -45,6 +45,7 @@ use super::transport::{
     cors_header_pairs, find_header_end, json_error, query_for_path, HttpRequest, HttpResponse,
 };
 use super::RedDBServer;
+use crate::runtime::node_load_telemetry::ConnectionTransport;
 use crate::transport::execution_admission::ExecutionAdmissionError;
 use crate::transport::overload::{problem_json, OverloadReason, OverloadSnapshot};
 
@@ -159,7 +160,12 @@ pub(super) struct EdgeState {
 /// canonical routing table lives in [`RedDBServer::route`] and must stay
 /// the single source of truth.
 async fn edge_fallback(State(state): State<EdgeState>, req: axum::extract::Request) -> Response {
-    state.server.handle_edge_request(req, state.transport).await
+    let response = state.server.handle_edge_request(req, state.transport).await;
+    state
+        .server
+        .http_metrics
+        .record_edge_response(state.transport, response.status().as_u16());
+    response
 }
 
 impl RedDBServer {
@@ -194,6 +200,8 @@ impl RedDBServer {
         transport: HttpTransport,
     ) -> io::Result<()> {
         let router = self.build_edge_router(transport);
+        let telemetry = self.runtime.node_load_telemetry();
+        telemetry.listen(ConnectionTransport::Http);
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
@@ -206,7 +214,9 @@ impl RedDBServer {
             };
             let service =
                 TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
+            let connection = telemetry.accept(ConnectionTransport::Http);
             tokio::spawn(async move {
+                let _connection = connection;
                 let io = TokioIo::new(stream);
                 if let Err(err) = connection_builder().serve_connection(io, service).await {
                     tracing::debug!(target: "reddb::http", error = %err, "connection closed with error");
@@ -224,6 +234,8 @@ impl RedDBServer {
         transport: HttpTransport,
     ) -> io::Result<()> {
         let router = self.build_edge_router(transport);
+        let telemetry = self.runtime.node_load_telemetry();
+        telemetry.listen(ConnectionTransport::Https);
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
@@ -235,7 +247,10 @@ impl RedDBServer {
             let acceptor = acceptor.clone();
             let service =
                 TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
+            let connection = telemetry.accept(ConnectionTransport::Https);
+            let telemetry = Arc::clone(telemetry);
             tokio::spawn(async move {
+                let _connection = connection;
                 // A peer that opens a socket and then stalls mid-handshake
                 // used to pin this task forever: `accept` has no deadline of
                 // its own, and nothing downstream had started yet, so no
@@ -250,9 +265,11 @@ impl RedDBServer {
                         }
                     }
                     Ok(Err(err)) => {
+                        telemetry.reject(ConnectionTransport::Https);
                         tracing::warn!(target: "reddb::http_tls", error = %err, "TLS handshake failed");
                     }
                     Err(_elapsed) => {
+                        telemetry.reject(ConnectionTransport::Https);
                         tracing::warn!(
                             target: "reddb::http_tls",
                             timeout_secs = TLS_HANDSHAKE_TIMEOUT.as_secs(),
@@ -292,6 +309,10 @@ impl RedDBServer {
     /// `serve_one_on`). The connection may carry multiple keep-alive
     /// requests; it returns when the peer closes.
     pub(crate) async fn serve_edge_one(self, stream: tokio::net::TcpStream) {
+        let _connection = self
+            .runtime
+            .node_load_telemetry()
+            .accept(ConnectionTransport::Http);
         let router = self.build_edge_router(HttpTransport::Http);
         let router = match stream.peer_addr() {
             Ok(peer) => router.layer(axum::Extension(peer.ip())),

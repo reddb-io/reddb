@@ -42,7 +42,66 @@
 //! pool mutex only until the pool state is updated — the atomic adds
 //! happen *after* `drop(pool)` where applicable.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConnectionTransport {
+    Http,
+    Https,
+    PgWire,
+    RedWire,
+    RedWireTls,
+    #[cfg(unix)]
+    RedWireUnix,
+}
+
+impl ConnectionTransport {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::PgWire => "pgwire",
+            Self::RedWire => "redwire",
+            Self::RedWireTls => "redwire_tls",
+            #[cfg(unix)]
+            Self::RedWireUnix => "redwire_unix",
+        }
+    }
+}
+
+const CONNECTION_TRANSPORTS: &[ConnectionTransport] = &[
+    ConnectionTransport::Http,
+    ConnectionTransport::Https,
+    ConnectionTransport::PgWire,
+    ConnectionTransport::RedWire,
+    ConnectionTransport::RedWireTls,
+    #[cfg(unix)]
+    ConnectionTransport::RedWireUnix,
+];
+
+#[derive(Debug, Default)]
+struct ConnectionCounters {
+    observed: AtomicBool,
+    active: AtomicU64,
+    accepted: AtomicU64,
+    rejected: AtomicU64,
+}
+
+#[must_use = "hold the guard until the connection closes"]
+pub(crate) struct ConnectionGuard {
+    telemetry: Arc<NodeLoadTelemetry>,
+    transport: ConnectionTransport,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.telemetry.connections[self.transport as usize]
+            .active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Point-in-time snapshot of the three load signals.
 #[derive(Debug, Clone, Default)]
@@ -74,6 +133,8 @@ pub struct NodeLoadTelemetry {
     active_queries: AtomicI64,
     connects_total: AtomicU64,
     disconnects_total: AtomicU64,
+    query_failures: AtomicU64,
+    connections: [ConnectionCounters; CONNECTION_TRANSPORTS.len()],
 }
 
 impl NodeLoadTelemetry {
@@ -98,6 +159,69 @@ impl NodeLoadTelemetry {
     /// Record a pool release (connection drop).
     pub fn record_disconnect(&self) {
         self.disconnects_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_query_failure(&self) {
+        self.query_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn listen(&self, transport: ConnectionTransport) {
+        self.connections[transport as usize]
+            .observed
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn accept(self: &Arc<Self>, transport: ConnectionTransport) -> ConnectionGuard {
+        let counters = &self.connections[transport as usize];
+        counters.accepted.fetch_add(1, Ordering::Relaxed);
+        counters.active.fetch_add(1, Ordering::Relaxed);
+        self.listen(transport);
+        ConnectionGuard {
+            telemetry: Arc::clone(self),
+            transport,
+        }
+    }
+
+    pub(crate) fn reject(&self, transport: ConnectionTransport) {
+        self.connections[transport as usize]
+            .rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn render_ingress_metrics(&self, body: &mut String) {
+        let _ = writeln!(
+            body,
+            "# HELP reddb_query_failures_total Failed queries that finished the engine query lifecycle."
+        );
+        let _ = writeln!(body, "# TYPE reddb_query_failures_total counter");
+        let _ = writeln!(
+            body,
+            "reddb_query_failures_total {}",
+            self.query_failures.load(Ordering::Relaxed)
+        );
+
+        type ConnectionValue = fn(&ConnectionCounters) -> &AtomicU64;
+        let families: [(_, _, _, ConnectionValue); 3] = [
+            ("reddb_connections_active", "gauge", "Ingress connections currently owned by a RedDB transport.", |c| &c.active),
+            ("reddb_connections_accepted_total", "counter", "Ingress connections accepted or classified into a RedDB transport.", |c| &c.accepted),
+            ("reddb_connections_rejected_total", "counter", "Ingress connections rejected by a RedDB transport after TCP or Unix socket accept.", |c| &c.rejected),
+        ];
+        for (name, kind, help, value) in families {
+            let _ = writeln!(body, "# HELP {name} {help}");
+            let _ = writeln!(body, "# TYPE {name} {kind}");
+            for &transport in CONNECTION_TRANSPORTS {
+                let counters = &self.connections[transport as usize];
+                if !counters.observed.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let _ = writeln!(
+                    body,
+                    "{name}{{transport=\"{}\"}} {}",
+                    transport.label(),
+                    value(counters).load(Ordering::Relaxed)
+                );
+            }
+        }
     }
 
     /// Lock-free point-in-time snapshot.  Callers render an `unavailable`
