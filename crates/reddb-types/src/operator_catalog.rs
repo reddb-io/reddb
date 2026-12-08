@@ -203,6 +203,42 @@ pub const OPERATOR_CATALOG: &[OperatorEntry] = &[
     ),
     infix(">=", DataType::Float, DataType::Float, DataType::Boolean),
     infix(">=", DataType::Text, DataType::Text, DataType::Boolean),
+    infix(
+        "=",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        "<>",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        "<",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        "<=",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        ">",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
+    infix(
+        ">=",
+        DataType::TimestampMs,
+        DataType::TimestampMs,
+        DataType::Boolean,
+    ),
     // ── Logical: AND / OR ──
     infix(
         "AND",

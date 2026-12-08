@@ -292,6 +292,15 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             };
+            if !negated && matches!(self.peek(), Token::Dollar | Token::Question) {
+                let pattern = self.parse_filter_operand_expr()?;
+                let predicate = Expr::FunctionCall {
+                    name: "LIKE".to_string(),
+                    args: vec![lhs, pattern],
+                    span: Span::synthetic(),
+                };
+                return Ok(crate::sql_lowering::expr_to_filter(&predicate));
+            }
             let pattern = self.parse_string()?;
             return Ok(negate_if(negated, Filter::Like { field, pattern }));
         }
