@@ -356,6 +356,22 @@ CASES.append(("repeated_scalar_projection_labels", r"""
     SELECT $1::integer AS repeated, 'two' AS repeated \bind 1 \g
 """))
 
+CASES.append(("jsonb_operators_and_path_update", r"""
+    CREATE TABLE matrix_jsonb (id INTEGER PRIMARY KEY, payload JSONB);
+    INSERT INTO matrix_jsonb VALUES (1,'{"label":"ação","kept":null,"items":[1,2]}'), (2,NULL);
+    SELECT id, payload ->> 'label' AS label, payload -> 'kept' AS json_null,
+        payload -> 'items' ->> -1 AS last_item
+    FROM matrix_jsonb ORDER BY id;
+    SELECT id FROM matrix_jsonb WHERE payload @> $1::jsonb ORDER BY id \bind '{"items":[2]}' \g
+    SELECT '{"nested":{"a":1,"b":2}}'::jsonb @> '{"nested":{"b":2.0}}'::jsonb AS nested,
+        '[1,2,[1,3]]'::jsonb @> '[1,3]'::jsonb AS wrong_level,
+        '["a","b"]'::jsonb @> '"b"'::jsonb AS scalar;
+    SELECT jsonb_set('{"old":[]}'::jsonb, ARRAY['old','99'], '"new"'::jsonb)::text,
+        jsonb_set('{"kept":1}'::jsonb, ARRAY['missing','leaf'], '2'::jsonb)::text,
+        jsonb_set('[1,2]'::jsonb, ARRAY['-99'], '0'::jsonb)::text,
+        jsonb_set('{"kept":1}'::jsonb, ARRAY['missing'], '2'::jsonb, false)::text;
+"""))
+
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
 
 CASES.append(("table_set_operations", r"""

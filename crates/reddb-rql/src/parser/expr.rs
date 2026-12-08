@@ -218,7 +218,17 @@ impl<'a> Parser<'a> {
             let is_collation =
                 matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("COLLATE"));
             let is_regex = min_prec <= regex_precedence && self.check(&Token::Tilde);
-            if is_cast || is_collation || is_regex {
+            let json_operator = if min_prec <= regex_precedence {
+                match self.peek() {
+                    Token::Arrow => Some("__SQL_JSON_GET"),
+                    Token::ArrowText => Some("__SQL_JSON_GET_TEXT"),
+                    Token::JsonContains => Some("__SQL_JSONB_CONTAINS"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if is_cast || is_collation || is_regex || json_operator.is_some() {
                 infix_chain += 1;
                 if infix_chain > max_infix_chain {
                     return Err(ParseError::token_limit(
@@ -248,7 +258,7 @@ impl<'a> Parser<'a> {
                     let right = self.parse_expr_prec(regex_precedence + 1)?;
                     let end = self.span_end_of(&right);
                     Expr::FunctionCall {
-                        name: "REGEXP_LIKE".into(),
+                        name: json_operator.unwrap_or("REGEXP_LIKE").into(),
                         args: vec![left, right],
                         span: Span::new(start, end),
                     }
@@ -267,15 +277,6 @@ impl<'a> Parser<'a> {
                     if consumed_postfix {
                         continue;
                     }
-                }
-                // Didactic (#1704): `->` / `->>` are Postgres JSON operators a
-                // document-model newcomer predictably reaches for. Teach the
-                // dotted-path idiom instead of leaving a dangling `->` for the
-                // caller to reject as a generic "Unexpected token". Graph-mode
-                // traversal consumes `->` / `<-` in graph.rs before it ever
-                // reaches this scalar-expression path, so it is unaffected.
-                if matches!(self.peek(), Token::Arrow) {
-                    return Err(ParseError::json_arrow_operator(self.position()));
                 }
                 break;
             };
@@ -959,6 +960,16 @@ impl<'a> Parser<'a> {
         if target == DataType::Text && sql_local_timestamp_result(&inner) {
             return Expr::FunctionCall {
                 name: "__SQL_LOCAL_TIMESTAMP_TEXT".into(),
+                args: vec![inner],
+                span,
+            };
+        }
+        if target == DataType::Text
+            && matches!(&inner, Expr::FunctionCall { name, .. }
+                if name == "__SQL_JSON_GET" || name.eq_ignore_ascii_case("JSONB_SET"))
+        {
+            return Expr::FunctionCall {
+                name: "__SQL_JSONB_TEXT".into(),
                 args: vec![inner],
                 span,
             };

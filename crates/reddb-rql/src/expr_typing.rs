@@ -469,6 +469,9 @@ fn resolve_function_return_type(name: &str, arg_types: &[DataType]) -> DataType 
             DataType::Text
         }
         "__SQL_LOCAL_TIMESTAMP" | "DATE_TRUNC" => DataType::TimestampMs,
+        "__SQL_JSON_GET" | "JSONB_SET" => DataType::Json,
+        "__SQL_JSON_GET_TEXT" | "__SQL_JSONB_TEXT" => DataType::Text,
+        "__SQL_JSONB_CONTAINS" => DataType::Boolean,
         "EXTRACT" => DataType::DecimalText,
         "MAKE_INTERVAL_SECS" => DataType::Duration,
         "MONEY" => DataType::Money,

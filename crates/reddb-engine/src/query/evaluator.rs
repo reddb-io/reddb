@@ -822,6 +822,14 @@ fn eval_function(
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
     let sql_name = name.to_ascii_uppercase();
+    if reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
+        return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
+            EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }
+        });
+    }
     if matches!(
         sql_name.as_str(),
         "__SQL_LOCAL_TIMESTAMP"

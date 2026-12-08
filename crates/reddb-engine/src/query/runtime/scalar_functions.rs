@@ -222,6 +222,12 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
                 .collect::<Option<Vec<_>>>()?;
             reddb_types::sql_array::evaluate_array_function(func_name, &values).ok()
         }
+        name if reddb_rql::sql_lowering::is_sql_json_function(name) => {
+            let values = (0..args.len())
+                .map(|index| resolve_scalar_arg(args, index, source))
+                .collect::<Option<Vec<_>>>()?;
+            super::sql_json::evaluate(name, &values)
+        }
         "CRON"
         | "CRON_NEXT"
         | "CRON_OVERLAPS"

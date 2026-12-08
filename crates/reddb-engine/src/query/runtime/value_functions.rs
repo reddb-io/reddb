@@ -220,6 +220,9 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             [value @ (Value::Text(_) | Value::Null)] => Some(value.clone()),
             _ => None,
         },
+        name if reddb_rql::sql_lowering::is_sql_json_function(name) => {
+            super::sql_json::evaluate(name, args)
+        }
         "__SQL_LOCAL_TIMESTAMP"
         | "__SQL_LOCAL_TIMESTAMP_TEXT"
         | "DATE_TRUNC"

@@ -369,6 +369,7 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
 fn is_projection_function(name: &str) -> bool {
     if name == reddb_rql::sql_lowering::AGGREGATE_FILTER
         || reddb_types::sql_array::is_array_function(name)
+        || reddb_rql::sql_lowering::is_sql_json_function(name)
         || reddb_types::function_catalog::FUNCTION_CATALOG
             .iter()
             .any(|entry| entry.name.eq_ignore_ascii_case(name))

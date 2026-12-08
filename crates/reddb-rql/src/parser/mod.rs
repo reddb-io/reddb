@@ -391,6 +391,8 @@ impl<'a> Parser<'a> {
             | Token::Le
             | Token::Ge
             | Token::Arrow
+            | Token::ArrowText
+            | Token::JsonContains
             | Token::ArrowLeft
             | Token::Dash
             | Token::Colon

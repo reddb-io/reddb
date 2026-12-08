@@ -54,11 +54,24 @@ pub fn postgres_text_argument(projection: &Projection) -> Option<&Expr> {
     condition_projection_expr(argument)
 }
 
+pub fn is_sql_json_function(name: &str) -> bool {
+    [
+        "__SQL_JSON_GET",
+        "__SQL_JSON_GET_TEXT",
+        "__SQL_JSONB_CONTAINS",
+        "__SQL_JSONB_TEXT",
+        "JSONB_SET",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
+}
+
 pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
     if matches!(
         name.to_ascii_uppercase().as_str(),
         "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART"
     ) || reddb_types::sql_array::is_array_function(name)
+        || is_sql_json_function(name)
     {
         // These functions need empty and numeric-looking text to stay text,
         // and their arguments can contain ordinary SQL expressions.
