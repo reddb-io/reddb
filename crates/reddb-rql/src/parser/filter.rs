@@ -741,8 +741,8 @@ mod tests {
             parse("(a = 1) = TRUE"),
             Filter::CompareExpr { .. }
         ));
-        // A non-boolean operand before a clause is still an error.
-        let mut parser = Parser::new("a ORDER BY id").unwrap();
+        // An operand known to be non-boolean before a clause is still an error.
+        let mut parser = Parser::new("1 ORDER BY id").unwrap();
         assert!(parser.parse_filter().is_err());
     }
 
