@@ -104,6 +104,28 @@ func TestNetBirdPeerSession(t *testing.T) {
 			t.Fatalf("stored session for %s: %q, %d, %v", tc.peer, instance, session, err)
 		}
 	}
+
+	other, err := pgx.ConnectConfig(ctx, conn.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close(ctx)
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		<-start
+		_, err := other.Exec(ctx, upsert, "peer-1", "account", "concurrent-newer", int64(400))
+		done <- err
+	}()
+	close(start)
+	_, olderErr := conn.Exec(ctx, upsert, "peer-1", "account", "concurrent-older", int64(300))
+	if newerErr := <-done; olderErr != nil || newerErr != nil {
+		t.Fatalf("concurrent upserts: older %v, newer %v", olderErr, newerErr)
+	}
+	err = conn.QueryRow(ctx, "SELECT instance_id, session_started_at FROM nb_peer_connections WHERE peer_id = $1", "peer-1").Scan(&instance, &session)
+	if err != nil || instance != "concurrent-newer" || session != 400 {
+		t.Fatalf("concurrent upserts stored %q, %d, %v", instance, session, err)
+	}
 }
 
 func TestNetBirdInstanceHeartbeat(t *testing.T) {

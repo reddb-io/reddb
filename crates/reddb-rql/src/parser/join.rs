@@ -3,8 +3,8 @@
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
-    Expr, FieldRef, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection, QueryExpr,
-    SelectItem, TableQuery,
+    CompareOp, Expr, FieldRef, Filter, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection,
+    QueryExpr, SelectItem, TableQuery,
 };
 use crate::lexer::Token;
 use crate::sql_lowering::{filter_to_expr, projection_to_select_item};
@@ -232,6 +232,23 @@ impl<'a> Parser<'a> {
             self.expect(Token::On)?;
             self.parse_table_join_condition()?
         };
+        // Keep the first equality as the join key. The remaining
+        // conjuncts are equivalent to a post-filter for inner joins.
+        let mut on_filter = None;
+        if matches!(join_type, JoinType::Inner) {
+            while self.consume(&Token::And)? {
+                let condition = self.parse_table_join_condition()?;
+                let conjunct = Filter::CompareFields {
+                    left: condition.left_field,
+                    op: CompareOp::Eq,
+                    right: condition.right_field,
+                };
+                on_filter = Some(match on_filter {
+                    Some(previous) => Filter::And(Box::new(previous), Box::new(conjunct)),
+                    None => conjunct,
+                });
+            }
+        }
         let table_query = TableQuery {
             table,
             source: None,
@@ -260,7 +277,7 @@ impl<'a> Parser<'a> {
             right: Box::new(QueryExpr::Table(table_query)),
             join_type,
             on,
-            filter: None,
+            filter: on_filter,
             group_by: Vec::new(),
             having: None,
             order_by: Vec::new(),
@@ -292,7 +309,10 @@ impl<'a> Parser<'a> {
             .filter_map(projection_to_select_item)
             .collect();
         if let QueryExpr::Join(join) = &mut expr {
-            join.filter = filter;
+            join.filter = match (join.filter.take(), filter) {
+                (Some(on), Some(predicate)) => Some(Filter::And(Box::new(on), Box::new(predicate))),
+                (on, predicate) => on.or(predicate),
+            };
             join.group_by = group_by;
             join.having = having;
             join.order_by = order_by;
