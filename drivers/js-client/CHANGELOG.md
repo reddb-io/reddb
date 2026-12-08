@@ -1,5 +1,11 @@
 # @reddb-io/client
 
+## 1.51.3
+
+### Patch Changes
+
+- [#3269](https://github.com/reddb-io/reddb/pull/3269) [`f066e61`](https://github.com/reddb-io/reddb/commit/f066e61079589d46477a06ac78a25f259396df48) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Stop routed connections from repeating password logins. A connection now exchanges `username`/`password` for a session token once and reuses it for topology discovery, endpoints, replicas and streams until shortly before it expires (renewal is single-flight, and an auth rejection triggers at most one re-login). Discovery reuses the open connection instead of dialing a new authenticated one every 30 seconds, and failed refreshes back off exponentially with jitter. `login()` maps HTTP 429 to `AUTH_LOGIN_RATE_LIMITED` with `status` and `retryAfterMs` (from `Retry-After`), and no new login is attempted before that window ends.
+
 ## 1.51.2
 
 ## 1.51.1
