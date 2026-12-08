@@ -99,6 +99,30 @@ pub(crate) use super::execution_context::{
 /// CTE-aware parse in `execute_query` without paying for a full
 /// lexer pass on every statement. Treats `WITHIN` as not-a-CTE so
 /// `WITHIN TENANT '...' SELECT ...` doesn't mis-route.
+fn recursive_cte_values(
+    result: UnifiedResult,
+    width: usize,
+) -> RedDBResult<Vec<Vec<reddb_rql::ast::Expr>>> {
+    if result.columns.len() != width && !result.records.is_empty() {
+        return Err(RedDBError::Query(
+            "recursive CTE queries must have the same column count".into(),
+        ));
+    }
+    Ok(result
+        .records
+        .iter()
+        .map(|record| {
+            result
+                .columns
+                .iter()
+                .map(|name| {
+                    reddb_rql::ast::Expr::lit(record.get(name).cloned().unwrap_or(Value::Null))
+                })
+                .collect()
+        })
+        .collect())
+}
+
 pub(super) fn has_with_prefix(sql: &str) -> bool {
     let trimmed = sql.trim_start();
     let head_end = trimmed
@@ -2693,10 +2717,14 @@ impl RedDBRuntime {
                 //    The legacy `table` field (set to a synthetic
                 //    "__subq_NNNN" sentinel) stays as-is so callers that
                 //    read it keep compiling.
-                if let Some(TableSource::Subquery(body)) = tq.source.take() {
-                    tq.source = Some(TableSource::Subquery(Box::new(
-                        self.rewrite_view_refs_inner(*body),
-                    )));
+                if let Some(TableSource::Subquery(body)) = &mut tq.source {
+                    **body = self.rewrite_view_refs_inner((**body).clone());
+                    return QueryExpr::Table(tq);
+                }
+                if matches!(
+                    tq.source,
+                    Some(TableSource::Values { .. } | TableSource::Recursive { .. })
+                ) {
                     return QueryExpr::Table(tq);
                 }
 
@@ -2797,9 +2825,22 @@ impl RedDBRuntime {
                 let inner = self.resolve_select_expr_subqueries(*inner, frame)?;
                 table.source = Some(TableSource::Subquery(Box::new(inner)));
             }
+            Some(TableSource::Recursive {
+                name,
+                columns,
+                anchor,
+                term,
+            }) => {
+                table.source = Some(self.materialize_recursive_cte(name, columns, *anchor, *term)?);
+            }
             other => table.source = other,
         }
 
+        if matches!(table.source, Some(TableSource::Values { .. })) {
+            if let Some(resolved) = self.resolve_values_subqueries(&table, frame)? {
+                return Ok(resolved);
+            }
+        }
         let outer_scopes = relation_scopes_for_query(&QueryExpr::Table(table.clone()));
         for item in &mut table.select_items {
             if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
@@ -2825,6 +2866,230 @@ impl RedDBRuntime {
             }
         }
         Ok(table)
+    }
+
+    fn materialize_recursive_cte(
+        &self,
+        name: String,
+        mut columns: Vec<String>,
+        anchor: QueryExpr,
+        term: QueryExpr,
+    ) -> RedDBResult<TableSource> {
+        use crate::storage::query::executors::cte::{
+            rewrite, MAX_RECURSION_DEPTH, MAX_RECURSIVE_ROWS,
+        };
+        let anchor = self.execute_query_expr(anchor)?.result;
+        if columns.is_empty() {
+            columns = anchor.columns.clone();
+        }
+        let mut memory = super::memory_admission::MutationMemoryReservations::new(self);
+        let mut working = recursive_cte_values(anchor, columns.len())?;
+        let mut rows = Vec::new();
+        for _ in 0..MAX_RECURSION_DEPTH {
+            if working.is_empty() {
+                return Ok(TableSource::Values { columns, rows });
+            }
+            if rows.len() + working.len() > MAX_RECURSIVE_ROWS {
+                return Err(RedDBError::Query(format!(
+                    "recursive CTE {name:?} exceeded {MAX_RECURSIVE_ROWS} rows"
+                )));
+            }
+            super::query_budget::charge(working.len() as u64)?;
+            let estimated_bytes = working
+                .iter()
+                .flatten()
+                .map(|expr| match expr {
+                    reddb_rql::ast::Expr::Literal { value, .. } => {
+                        crate::storage::unified::memory_size::value_heap_bytes(value)
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>();
+            memory.admit_growth(
+                (estimated_bytes + std::mem::size_of::<Vec<reddb_rql::ast::Expr>>() * working.len())
+                    as u64,
+                "recursive CTE",
+            )?;
+            rows.extend(working.iter().cloned());
+            let mut relation = TableQuery::new("__subq_working");
+            relation.source = Some(TableSource::Values {
+                columns: columns.clone(),
+                rows: working,
+            });
+            let mut iteration = term.clone();
+            rewrite(
+                &mut iteration,
+                &[(name.clone(), QueryExpr::Table(relation))].into(),
+            );
+            working =
+                recursive_cte_values(self.execute_query_expr(iteration)?.result, columns.len())?;
+        }
+        if working.is_empty() {
+            Ok(TableSource::Values { columns, rows })
+        } else {
+            Err(RedDBError::Query(format!(
+                "recursive CTE {name:?} exceeded {MAX_RECURSION_DEPTH} iterations"
+            )))
+        }
+    }
+
+    fn resolve_values_subqueries(
+        &self,
+        table: &TableQuery,
+        frame: &dyn super::statement_frame::ReadFrame,
+    ) -> RedDBResult<Option<TableQuery>> {
+        use reddb_rql::ast::{Expr, SelectItem};
+        let Some(TableSource::Values { columns, rows }) = &table.source else {
+            return Ok(None);
+        };
+        let mut has_subquery = false;
+        reddb_engine::query::parameters::visit_query_expr(
+            &QueryExpr::Table(table.clone()),
+            &mut |expr| {
+                has_subquery |= matches!(expr, Expr::Subquery { .. });
+            },
+        );
+        if !has_subquery {
+            return Ok(None);
+        }
+        if !table.group_by.is_empty() || table.having.is_some() || !table.order_by.is_empty() {
+            return Err(RedDBError::Query(
+                "GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"
+                    .into(),
+            ));
+        }
+        let mut output_columns = Vec::new();
+        for item in &table.select_items {
+            match item {
+                SelectItem::Wildcard => output_columns.extend(columns.iter().cloned()),
+                SelectItem::Expr { expr, alias } => {
+                    output_columns.push(alias.clone().unwrap_or_else(|| match expr {
+                        Expr::Column {
+                            field: FieldRef::TableColumn { column, .. },
+                            ..
+                        } => column.clone(),
+                        _ => reddb_rql::sql_lowering::render_expr_label(expr),
+                    }))
+                }
+            }
+        }
+
+        let mut template = table.clone();
+        template.source = None;
+        template.limit = None;
+        template.offset = None;
+        template.distinct = false;
+        let mut output_rows = Vec::new();
+        for row in rows {
+            let mut current = template.clone();
+            current.source = Some(TableSource::Values {
+                columns: columns.clone(),
+                rows: vec![row.clone()],
+            });
+            let outer = table.alias.as_deref().unwrap_or(&table.table);
+            let bind = |expr: &mut Expr| {
+                self.resolve_values_subquery_expr(expr, outer, columns, row, frame)
+            };
+            if let Some(predicate) = &mut current.where_expr {
+                bind(predicate)?;
+                current.filter = None;
+            }
+            for (item, name) in current.select_items.iter_mut().zip(&output_columns) {
+                if let SelectItem::Expr { expr, alias } = item {
+                    bind(expr)?;
+                    *alias = Some(name.clone());
+                }
+            }
+            current.columns.clear();
+            let result = execute_runtime_table_query(
+                &self.inner.db,
+                &current,
+                Some(&self.inner.index_store),
+            )?;
+            output_rows.extend(recursive_cte_values(result, output_columns.len())?);
+        }
+        let mut output = TableQuery::new(&table.table);
+        output.alias = table.alias.clone();
+        output.source = Some(TableSource::Values {
+            columns: output_columns,
+            rows: output_rows,
+        });
+        output.limit = table.limit;
+        output.offset = table.offset;
+        output.distinct = table.distinct;
+        Ok(Some(output))
+    }
+
+    fn resolve_values_subquery_expr(
+        &self,
+        expr: &mut reddb_rql::ast::Expr,
+        relation: &str,
+        columns: &[String],
+        row: &[reddb_rql::ast::Expr],
+        frame: &dyn super::statement_frame::ReadFrame,
+    ) -> RedDBResult<()> {
+        use reddb_rql::ast::{Expr, EXISTS_EXPR};
+        super::having_exists::rewrite_expr(expr, &mut |part| {
+            let exists = matches!(part, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR);
+            let subquery = match part {
+                Expr::FunctionCall { args, .. } if exists => match args.as_slice() {
+                    [Expr::Subquery { query, .. }] => query,
+                    _ => return Err(RedDBError::Query("EXISTS requires a SELECT".into())),
+                },
+                Expr::Subquery { query, .. } => query,
+                _ => return Ok(false),
+            };
+            let mut subquery = subquery.clone();
+            let QueryExpr::Table(inner) = subquery.query.as_mut() else {
+                return Err(RedDBError::Query(
+                    "correlated VALUES subqueries require a single inner table".into(),
+                ));
+            };
+            if inner.alias.as_deref().unwrap_or(&inner.table) != relation {
+                if let Some(predicate) = &mut inner.where_expr {
+                    super::having_exists::rewrite_expr(predicate, &mut |part| {
+                        if let Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        } = part
+                        {
+                            if table == relation {
+                                let index = columns
+                                    .iter()
+                                    .position(|name| name == column)
+                                    .ok_or_else(|| {
+                                        RedDBError::Query(format!(
+                                            "unknown column {relation}.{column}"
+                                        ))
+                                    })?;
+                                *part = row[index].clone();
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })?;
+                    inner.filter = None;
+                }
+            }
+            if exists {
+                inner.limit = Some(inner.limit.unwrap_or(1).min(1));
+            }
+            self.check_query_privilege(&subquery.query)
+                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+            let mut values =
+                self.execute_expr_subquery_values(subquery, &[relation.to_owned()], frame)?;
+            if !exists && values.len() > 1 {
+                return Err(RedDBError::Query(
+                    "scalar subquery returned more than one row".into(),
+                ));
+            }
+            *part = Expr::lit(if exists {
+                Value::Boolean(!values.is_empty())
+            } else {
+                values.pop().unwrap_or(Value::Null)
+            });
+            Ok(true)
+        })
     }
 
     fn resolve_select_expr_subqueries(

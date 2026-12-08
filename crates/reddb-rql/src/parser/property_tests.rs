@@ -147,6 +147,7 @@ fn arb_insert_query() -> impl Strategy<Value = QueryExpr> {
                 columns,
                 value_exprs: Vec::new(),
                 values: vec![values],
+                source: None,
                 on_conflict: None,
                 returning: None,
                 ttl_ms: None,

@@ -25,6 +25,21 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
         }
         return;
     }
+    // CAST($1 AS type) still has its SQL type after parsing, including in
+    // VALUES relations underneath INSERT SELECT.
+    reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
+        if let Expr::Cast { inner, target, .. } = expr {
+            if let Expr::Parameter { index, .. } = inner.as_ref() {
+                if let Some(slot) = oids.get_mut(*index) {
+                    if *slot == 0 || *slot == PgOid::Unknown.as_u32() {
+                        if let Some(oid) = declared_type_oid(&target.to_string()) {
+                            *slot = oid;
+                        }
+                    }
+                }
+            }
+        }
+    });
     let (table, alias, predicate) = match shape {
         QueryExpr::Insert(q) => (q.table.as_str(), None, None),
         QueryExpr::Update(q) => (q.table.as_str(), None, q.where_expr.as_ref()),

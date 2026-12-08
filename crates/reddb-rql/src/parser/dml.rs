@@ -128,11 +128,15 @@ impl<'a> Parser<'a> {
             columns
         };
 
-        // Parse VALUES
-        self.expect(Token::Values)?;
+        let source = if entity_type == InsertEntityType::Row && self.check(&Token::Select) {
+            Some(Box::new(self.parse_select_query()?))
+        } else {
+            self.expect(Token::Values)?;
+            None
+        };
         let mut all_values = Vec::new();
         let mut all_value_exprs = Vec::new();
-        loop {
+        while source.is_none() {
             self.expect(Token::LParen)?;
             let row_exprs = self.parse_dml_expr_list()?;
             self.expect(Token::RParen)?;
@@ -211,6 +215,7 @@ impl<'a> Parser<'a> {
             columns,
             value_exprs: all_value_exprs,
             values: all_values,
+            source,
             on_conflict,
             returning,
             ttl_ms,
@@ -262,7 +267,15 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            OnConflictAction::DoUpdate { assignments }
+            let predicate = if self.consume(&Token::Where)? {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            OnConflictAction::DoUpdate {
+                assignments,
+                predicate,
+            }
         };
         Ok(Some(OnConflictClause { target, action }))
     }
@@ -953,7 +966,7 @@ impl<'a> Parser<'a> {
             .map_err(|msg| ParseError::new(msg, self.position()))
     }
 
-    fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
+    pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
         let mut values = Vec::new();
         loop {
             values.push(self.parse_expr()?);

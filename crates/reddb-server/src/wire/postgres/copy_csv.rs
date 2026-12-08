@@ -155,6 +155,7 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
             columns,
             values: Vec::new(),
             value_exprs: Vec::new(),
+            source: None,
             on_conflict: None,
             returning: None,
             ttl_ms: None,
