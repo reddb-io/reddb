@@ -181,9 +181,20 @@ def qualify(red, tls=False, *, exercise=API, query_log=None):
                   "--mount", f"type=bind,src={query_log},dst=/queries.jsonl",
                   "--entrypoint", "python", PYTHON, "/proxy.py", "--listen", "127.0.0.1:15433",
                   "--target", "127.0.0.1:15432", "--log", "/queries.jsonl", "--queries-only")
-        start(stack, "--network", network, "--mount", mount(root / "jwks", "/jwks"),
-              "--entrypoint", "python", PYTHON, "-m", "http.server", "19100",
-              "--bind", "127.0.0.1", "--directory", "/jwks")
+        issuer = start(stack, "--network", network, "--mount", mount(root / "jwks", "/jwks"),
+                       "--entrypoint", "python", PYTHON, "-m", "http.server", "19100",
+                       "--bind", "127.0.0.1", "--directory", "/jwks")
+        # Management reads the signing keys on startup. Its HTTP listener
+        # can be ready even if that initial fetch failed.
+        check_keys = "from urllib.request import urlopen; urlopen('http://127.0.0.1:19100/keys', timeout=1).read()"
+        for _ in range(40):
+            ready = subprocess.run(["docker", "exec", issuer, "python", "-c", check_keys],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if ready.returncode == 0:
+                break
+            time.sleep(.25)
+        else:
+            raise RuntimeError("NetBird fixture signing keys did not become reachable")
         app = start(stack, "--network", network, "--volume", "/var/lib/netbird",
                     "--mount", mount(conf, "/etc/netbird/management.json"),
                     "-e", "NB_DISABLE_GEOLOCATION=true",
