@@ -1900,7 +1900,7 @@ mod tests {
         let mut publish = |actions| {
             store
                 .publish_replica_control_with_wal(
-                    None,
+                    &[],
                     &crate::json!({"last_applied_lsn": 1}),
                     actions,
                 )

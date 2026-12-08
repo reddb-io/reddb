@@ -568,6 +568,7 @@ impl RedDBRuntime {
                 replica_apply_metrics: std::sync::Arc::new(
                     crate::replication::logical::ReplicaApplyMetrics::default(),
                 ),
+                replica_relay_materialization: parking_lot::Mutex::new(()),
                 replica_link_metrics: std::sync::Arc::new(
                     crate::replication::reconnect::ReplicaLinkMetrics::default(),
                 ),
@@ -800,7 +801,7 @@ impl RedDBRuntime {
         ) {
             let replica_id = runtime.replication_replica_id();
             if !replica_id.is_empty() {
-                // Check the recovered cursor's backing files before the replica can serve or ACK.
+                // Restore any WAL-backed relay file and verify the recovered history.
                 runtime.validate_replica_relay_history(&replica_id)?;
             }
         }
