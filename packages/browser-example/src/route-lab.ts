@@ -1,6 +1,7 @@
 import { openEmbedded } from '@reddb-io/browser'
 import RedDBWorker from '@reddb-io/browser/worker?worker'
 import { flightQuery } from './docs-flights'
+import { highlightSql } from './sql-grammar'
 
 // A new worker and an unnamed database keep each run independent of OPFS and previous runs.
 export async function openRouteLab(direct: number) {
@@ -32,7 +33,7 @@ export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: n
   function preview() {
     const data = new FormData(form)
     const mode = data.get('algorithm') === 'dijkstra' ? 'flight-fare' : 'flight-stops'
-    code.textContent = flightQuery(mode, [String(data.get('source'))], String(data.get('targets')).split(','))
+    code.innerHTML = highlightSql(flightQuery(mode, [String(data.get('source'))], String(data.get('targets')).split(',')))
   }
   function remember() {
     preview()

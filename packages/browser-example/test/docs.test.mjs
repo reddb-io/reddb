@@ -1019,6 +1019,40 @@ test('the expanded directory extends an existing flight database while preservin
   } finally { await page.close() }
 })
 
+test('SQL is highlighted in the static guides, reference and runnable examples', async () => {
+  const page = await browser.newPage({ javaScriptEnabled: false })
+  try {
+    await page.goto(url + 'getting-started/collection-models/')
+    const blocks = page.locator('article pre code')
+    const sql = blocks.filter({ hasNotText: 'JavaScript' })
+    assert.ok(await sql.count() > 0)
+    for (const block of await sql.all()) assert.ok(await block.locator('.sql-keyword').count() > 0)
+    const graph = sql.filter({ hasText: 'CREATE GRAPH' })
+    const colors = []
+    for (const [kind, value] of [['keyword', 'GRAPH'], ['string', "'LIS'"], ['number', '16000']]) {
+      const span = graph.locator('.sql-' + kind).filter({ hasText: new RegExp('^' + value + '$') }).first()
+      colors.push(await span.evaluate(el => getComputedStyle(el).color))
+    }
+    assert.equal(new Set(colors).size, 3)
+    assert.equal(await blocks.filter({ hasText: 'JavaScript' }).locator('[class^="sql-"]').count(), 0)
+    await page.goto(url + 'types/geo/')
+    assert.ok(await page.locator('article > pre code.language-sql .sql-keyword').count() > 0)
+    assert.ok(await page.locator('figure[data-example] code .sql-keyword').count() > 0)
+  } finally { await page.close() }
+})
+
+test('editing a route keeps the displayed SQL highlighted', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'lab/route-selection/')
+    await page.getByRole('combobox', { name: 'Algorithm', exact: true }).selectOption('dijkstra')
+    const code = page.locator('[data-route-lab] pre code')
+    assert.match(await code.textContent(), /'dijkstra'/)
+    assert.ok((await code.locator('.sql-string').allTextContents()).includes("'dijkstra'"))
+    assert.ok((await code.locator('.sql-keyword').allTextContents()).includes('SELECT'))
+  } finally { await page.close() }
+})
+
 test('Getting started leads from the hero to the browser example and local setup', async () => {
   const page = await browser.newPage({ viewport: { width: 1366, height: 800 } })
   try {

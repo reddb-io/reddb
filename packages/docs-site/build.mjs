@@ -3,6 +3,8 @@ import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Marked } from 'marked'
+import { decodeHTML } from 'entities'
+import { highlightSql } from '../browser-example/src/sql-grammar.ts'
 import { writeSearchIndex } from './search.mjs'
 import { sections, families, examples, exampleFor, graphActions } from './catalog.mjs'
 
@@ -45,13 +47,12 @@ for (const [family, slugs] of Object.entries(families)) {
 
 function example(id) {
   const [name, sql, trips] = examples[id]
-  const code = escape(sql).replace(/\b(SELECT|AS|FROM|WHERE|ORDER BY|LIMIT|CAST|true|false)\b/g, '<b>$1</b>')
   const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
   const native = id === 'coordinates' ? 'Load airport map' : id === 'fareHistory' ? 'Load daily quotes' : ''
   const buttons = trips ? trips.map(([label, from, to]) =>
     `<button data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
     : '<button data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
-  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code>${code}</code></pre><div><span>RedDB · WebAssembly</span>${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${name}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div><span>RedDB · WebAssembly</span>${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
@@ -140,6 +141,8 @@ for (const page of pages) {
       + example(id) + md.parse(reference).replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
     if (headings.length) nav = '<div class="nav-group"><h3>On this page</h3>' + headings.join('') + '</div>' + nav
   }
+  article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
+    (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
   const rail = sections.map(s => `<a href="${href(s.path)}"${s.path === section.path ? ' class="selected"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
   const readerParts = { root, article, section: section.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),

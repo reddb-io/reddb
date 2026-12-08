@@ -12,7 +12,7 @@
 {{example:meeting}}
 <details><summary>Use a native document collection on the RedDB server</summary>
 <p>Run these statements in an empty example database. The collection accepts a whole JSON document, and the query reads its nested field.</p>
-<pre><code>CREATE DOCUMENT IF NOT EXISTS arrival_guides;
+<pre><code class="language-sql">CREATE DOCUMENT IF NOT EXISTS arrival_guides;
 INSERT INTO arrival_guides DOCUMENT VALUES
   ({"airport_code":"LIS","arrival":{"meeting_point":"Blue desk","languages":["pt","en"]}});
 SELECT airport_code, arrival.meeting_point AS meeting_point
@@ -25,7 +25,7 @@ FROM arrival_guides WHERE airport_code = 'LIS';</code></pre>
 {{example:nativePath}}
 <details><summary>Build a native graph on the RedDB server</summary>
 <p>Run each statement in a fresh example database. The single flight from Lisbon to Fiumicino has a weight of 16,000 euro cents. The path query returns one hop with that total weight.</p>
-<pre><code>CREATE GRAPH IF NOT EXISTS airport_network;
+<pre><code class="language-sql">CREATE GRAPH IF NOT EXISTS airport_network;
 INSERT INTO airport_network NODE (label, node_type) VALUES ('LIS', 'Airport');
 INSERT INTO airport_network NODE (label, node_type) VALUES ('FCO', 'Airport');
 INSERT INTO airport_network EDGE (label, from, to, weight)
@@ -45,7 +45,7 @@ GRAPH SHORTEST_PATH FROM 'LIS' TO 'FCO' ALGORITHM dijkstra;</code></pre>
 {{example:locale}}
 <details><summary>Try a typed insert for Galeão</summary>
 <p>Run each statement separately in the SQL editor. RedDB stores the codes in uppercase. Try changing the first country value to <code>'BRA'</code> to see the two-letter column reject it.</p>
-<pre><code>CREATE TABLE demo_airport_codes (airport TEXT, alpha2 COUNTRY2, alpha3 COUNTRY3, local_currency CURRENCY);
+<pre><code class="language-sql">CREATE TABLE demo_airport_codes (airport TEXT, alpha2 COUNTRY2, alpha3 COUNTRY3, local_currency CURRENCY);
 INSERT INTO demo_airport_codes VALUES ('GIG', 'br', 'bra', 'brl');
 SELECT airport, alpha2, alpha3, local_currency FROM demo_airport_codes;</code></pre>
 </details>

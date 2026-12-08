@@ -7,7 +7,7 @@
 <p>The second line estimates each fare from the three preceding observations. The SQL query computes a rolling <code>AVG(value)</code> inside RedDB. Each forecast uses the preceding three quotes. The first three observations establish the baseline. On June 4 the forecast is €1,080 and the quote is €1,120, a difference of €40.</p>
 <details><summary>Try a native time-series query</summary>
 <p>Run these statements in a fresh RedDB database in the browser or on the server. The example records three daily prices in euros.</p>
-<pre><code>CREATE TIMESERIES fares;
+<pre><code class="language-sql">CREATE TIMESERIES fares;
 INSERT INTO fares (metric, value, timestamp) VALUES
   ('GIG-LHR', 1080, 1780272000000000000),
   ('GIG-LHR', 1100, 1780358400000000000),
@@ -23,7 +23,7 @@ FROM fares WHERE metric = 'GIG-LHR';</code></pre></details>
 <pre><code>GET /rest/v1/flight_prices</code></pre></details>
 <h2 id="quote-cache">Compare a cache miss and a cache hit</h2>
 <p>Send the GET twice. The first read fills a native RedDB Blob Cache for 30 seconds. The second returns the same quote with <code>HIT</code>. After recording a new quote, choose <strong>Refresh from RedDB</strong> to replace the cached quote immediately. To try the effect, insert a new point in the Developer Console.</p>
-<pre><code>INSERT INTO fare_ticks (metric, value, timestamp)
+<pre><code class="language-sql">INSERT INTO fare_ticks (metric, value, timestamp)
 VALUES ('GIG-LHR', 90025, 1780876800000000001);</code></pre>
 <details><summary>Use the native Blob Cache in the browser</summary>
 <p>With an embedded RedDB handle named <code>db</code>, store the response under its route key. RedDB manages expiration and invalidation in the worker.</p>
