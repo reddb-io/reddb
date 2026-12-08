@@ -254,6 +254,16 @@ pub fn aggregate_output_name(
         if let Some((_, alias)) = name.split_once(':') {
             return alias.to_string();
         }
+        let inputs =
+            aggregate_filter_projection(args).map_or(args.as_slice(), |(inputs, _)| inputs);
+        if func_name == "ARRAY_AGG" && inputs.len() > 1 {
+            if let Some((mut expression, _)) = projection_to_expr(projection) {
+                if let Expr::FunctionCall { name, .. } = &mut expression {
+                    name.make_ascii_lowercase();
+                }
+                return render_expr_label(&expression);
+            }
+        }
         let invocation = if func_name == "SUM_DISTINCT" {
             let input = args
                 .first()

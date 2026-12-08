@@ -111,11 +111,11 @@ adding it, and remove its identifier from `KNOWN_GAPS` when parity is verified.
 To reproduce the report locally with Docker and a Linux `red` binary:
 
 ```sh
-python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --require-baseline --json /tmp/pgwire-vocabulary.json
+python3 -B tests/pgwire_clients/sql_vocabulary.py --red target/debug/red --postgres 17.12 --require-all --json /tmp/pgwire-vocabulary.json
 ```
 
-Use `--require-all` to require parity across the complete measured corpus,
-including entries in `KNOWN_GAPS`.
+Use `--require-baseline` to measure new forms marked as known gaps while
+continuing to require parity for the rest of the corpus.
 
 ## Logical subscription contract
 

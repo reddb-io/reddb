@@ -11,7 +11,7 @@ use reddb_rql::ast::{
 };
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
-    function_args_to_projections, projection_to_expr, sum_distinct_input,
+    function_args_to_projections, postgres_text_argument, projection_to_expr, sum_distinct_input,
 };
 use reddb_types::Value;
 
@@ -87,7 +87,10 @@ pub fn prepare_aggregate_runtime_plan(
         .iter()
         .filter_map(visible_aggregate_output_name_unchecked)
         .collect::<std::collections::HashMap<_, _>>();
-    let mut reserved_outputs = std::collections::HashSet::new();
+    let mut reserved_outputs = visible_outputs
+        .values()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
     for projection in &effective_projections {
         reserved_outputs.insert(projection_name(projection));
         match projection {
@@ -386,7 +389,9 @@ fn aggregate_expr_signature(func_name: &str, args: &[Expr]) -> Option<String> {
 }
 
 fn render_projection_signature_unchecked(projection: &Projection) -> String {
-    if let Some(input) = sum_distinct_input(projection) {
+    if let Some(input) =
+        sum_distinct_input(projection).or_else(|| postgres_text_argument(projection))
+    {
         return render_expr_signature_unchecked(input).unwrap_or_else(|| format!("{input:?}"));
     }
     match projection {

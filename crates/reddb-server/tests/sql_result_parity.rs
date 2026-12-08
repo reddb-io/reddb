@@ -497,6 +497,52 @@ fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
 }
 
 #[test]
+fn array_agg_applies_order_and_distinct_per_projection() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE agg_entries (id INT PRIMARY KEY, entry TEXT, priority INT)",
+        "INSERT INTO agg_entries VALUES (1,'z',NULL),(2,'a',2),(3,'z',2),(4,NULL,1),(5,NULL,3)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let result = runtime
+        .execute_query(
+            "SELECT array_agg(entry ORDER BY priority DESC NULLS LAST, id DESC) AS ordered,
+                array_agg(DISTINCT entry ORDER BY entry ASC NULLS FIRST) AS distinct_entries,
+                cardinality(array_agg(DISTINCT entry)) AS entry_count,
+                'missing' = ANY(array_agg(DISTINCT entry)) AS missing
+         FROM agg_entries",
+        )
+        .expect("evaluate each aggregate independently");
+    let row = &result.result.records[0];
+    assert_eq!(
+        row.get("ordered"),
+        Some(&Value::Array(vec![
+            Value::Null,
+            Value::text("z"),
+            Value::text("a"),
+            Value::Null,
+            Value::text("z")
+        ]))
+    );
+    assert_eq!(
+        row.get("distinct_entries"),
+        Some(&Value::Array(vec![
+            Value::Null,
+            Value::text("a"),
+            Value::text("z")
+        ]))
+    );
+    assert_eq!(row.get("entry_count"), Some(&Value::Integer(3)));
+    assert_eq!(row.get("missing"), Some(&Value::Null));
+
+    let empty = runtime.execute_query(
+        "SELECT cardinality(array_agg(DISTINCT entry)) AS entries FROM agg_entries WHERE id < 0"
+    ).expect("compute a scalar on the empty aggregate group");
+    assert_eq!(empty.result.records[0].get("entries"), Some(&Value::Null));
+}
+
+#[test]
 fn sum_distinct_over_a_join_counts_repeated_values_once() {
     let runtime = runtime_with_rows();
     let result = runtime

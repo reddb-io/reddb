@@ -14,6 +14,11 @@ pub fn projection_name(projection: &Projection) -> String {
         Projection::Function(name, args) => {
             if let Some((_, alias)) = name.split_once(':') {
                 alias.to_string()
+            } else if let Some((expression, _)) = (name == "ARRAY_AGG")
+                .then(|| reddb_rql::sql_lowering::projection_to_expr(projection))
+                .flatten()
+            {
+                reddb_rql::sql_lowering::render_expr_label(&expression)
             } else {
                 // #1370 — an unaliased function / operator projection is labeled
                 // with its source-text form (`UPPER(name)`, `id * 2`,

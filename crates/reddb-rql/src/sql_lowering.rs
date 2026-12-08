@@ -111,7 +111,7 @@ pub fn is_sql_temporal_function(name: &str) -> bool {
 pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
     if matches!(
         name.to_ascii_uppercase().as_str(),
-        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART"
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" | "ILIKE"
     ) || reddb_types::sql_array::is_array_function(name)
         || array_agg_order(name).is_some()
         || is_sql_json_function(name)
@@ -1258,6 +1258,37 @@ pub fn render_expr_label(expr: &Expr) -> String {
     render_expr_label_prec(expr, 0)
 }
 
+fn render_array_agg(name: &str, inputs: &[Expr]) -> Option<String> {
+    use std::fmt::Write;
+    let (input, modifiers) = inputs.split_first()?;
+    let distinct = matches!(modifiers.first(), Some(Expr::FunctionCall { name, .. })
+        if name == ARRAY_AGG_DISTINCT);
+    let mut result = format!(
+        "{name}({}{}",
+        if distinct { "DISTINCT " } else { "" },
+        render_expr_label(input)
+    );
+    let mut first = true;
+    for modifier in modifiers.iter().skip(usize::from(distinct)) {
+        let Expr::FunctionCall { name, args, .. } = modifier else {
+            return None;
+        };
+        let (ascending, nulls_first) = array_agg_order(name)?;
+        let [key] = args.as_slice() else { return None };
+        let _ = write!(
+            result,
+            "{}{} {} NULLS {}",
+            if first { " ORDER BY " } else { ", " },
+            render_expr_label(key),
+            if ascending { "ASC" } else { "DESC" },
+            if nulls_first { "FIRST" } else { "LAST" }
+        );
+        first = false;
+    }
+    result.push(')');
+    Some(result)
+}
+
 #[allow(dead_code)]
 fn render_expr_label_prec(expr: &Expr, parent_prec: u8) -> String {
     match expr {
@@ -1287,6 +1318,11 @@ fn render_expr_label_prec(expr: &Expr, parent_prec: u8) -> String {
         }
         Expr::FunctionCall { name, args, .. } => {
             let format_call = |inputs: &[Expr]| {
+                if name.eq_ignore_ascii_case("ARRAY_AGG") {
+                    if let Some(sql) = render_array_agg(name, inputs) {
+                        return sql;
+                    }
+                }
                 let inputs = inputs
                     .iter()
                     .map(render_expr_label)
