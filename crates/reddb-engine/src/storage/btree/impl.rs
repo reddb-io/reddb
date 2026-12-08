@@ -360,6 +360,9 @@ impl<P: PageStore> BTree<P> {
     /// dominated UPDATE workloads (~50% of `bulk_update` CPU).
     pub fn upsert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _writer = self.writer.lock();
+        if key.len() > MAX_KEY_SIZE {
+            return Err(BTreeError::KeyTooLarge(key.len()));
+        }
         let root_id = self.root_page_id();
         if root_id == 0 {
             return self.insert(key, value);
@@ -463,6 +466,9 @@ impl<P: PageStore> BTree<P> {
     /// UPDATE path, IDs are big-endian so u64 ordering = lex ordering.
     pub fn upsert_batch_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
         let _writer = self.writer.lock();
+        if let Some((key, _)) = items.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
+            return Err(BTreeError::KeyTooLarge(key.len()));
+        }
         if items.is_empty() {
             return Ok(());
         }
@@ -588,20 +594,8 @@ impl<P: PageStore> BTree<P> {
             let mut page = self.pager.read_page(leaf_id)?;
             // The next leaf's first key is a hard ceiling; an ancestor
             // separator can define an earlier routing boundary.
-            let next_min = match leaf_right_sibling(&page) {
-                0 => None,
-                next_id => {
-                    let following = self.pager.read_page(next_id)?;
-                    if following.page_type()? != PageType::BTreeLeaf || following.cell_count() == 0
-                    {
-                        return Err(BTreeError::Corrupted(
-                            "invalid next leaf during sorted insert".into(),
-                        ));
-                    }
-                    Some(read_leaf_cell(&following, 0)?.0)
-                }
-            };
-            let parent_upper = if next_min.is_some() {
+            let next_min = self.next_leaf_floor(&page)?;
+            let parent_upper = if leaf_right_sibling(&page) != 0 {
                 self.leaf_upper_bound(leaf_id, &path)?
             } else {
                 None
@@ -737,19 +731,8 @@ impl<P: PageStore> BTree<P> {
             let mut page = self.pager.read_page(leaf_id)?;
             // The next leaf's first key is a hard ceiling; an ancestor
             // separator can define an earlier routing boundary.
-            let next_min = match leaf_right_sibling(&page) {
-                0 => None,
-                next_id => {
-                    let next = self.pager.read_page(next_id)?;
-                    if next.page_type()? != PageType::BTreeLeaf || next.cell_count() == 0 {
-                        return Err(BTreeError::Corrupted(
-                            "invalid next leaf during bulk insert".into(),
-                        ));
-                    }
-                    Some(read_leaf_cell(&next, 0)?.0)
-                }
-            };
-            let parent_upper = if next_min.is_some() {
+            let next_min = self.next_leaf_floor(&page)?;
+            let parent_upper = if leaf_right_sibling(&page) != 0 {
                 self.leaf_upper_bound(leaf_id, &path)?
             } else {
                 None
@@ -1093,6 +1076,16 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
+    /// The first key of the first nonempty leaf after `page`: a hard ceiling
+    /// for keys placed in `page`. Leaves emptied by builds before #3261 are
+    /// skipped.
+    fn next_leaf_floor(&self, page: &Page) -> BTreeResult<Option<Vec<u8>>> {
+        match next_occupied_leaf(self.pager.as_ref(), page)? {
+            Some((_, following)) => Ok(Some(read_leaf_cell(&following, 0)?.0)),
+            None => Ok(None),
+        }
+    }
+
     /// Find the first upper separator on the path from a leaf to the root.
     /// A separator may be lower than the next leaf's current minimum after
     /// deletion, so the neighboring leaf alone is not a routing boundary.
@@ -1307,37 +1300,7 @@ impl<P: PageStore> BTree<P> {
 
         // The promoted separator does not stay in either side; each
         // resulting page is rebuilt through the shared slotted writer.
-        // Keep the count midpoint whenever both halves fit, so trees that
-        // split before keep their layout. With keys of very different
-        // lengths it can put almost every long separator on one side; then
-        // balance bytes instead.
-        let mid = keys.len() / 2;
-        let mid = if interior_keys_fit(&keys[..mid]) && interior_keys_fit(&keys[mid + 1..]) {
-            mid
-        } else {
-            let mut left_bytes = 0;
-            let total: usize = keys.iter().map(|key| 2 + interior_key_size(key)).sum();
-            let mut split = None;
-            let mut best_balance = usize::MAX;
-            for (mid, key) in keys.iter().enumerate() {
-                let right_bytes = total - left_bytes - (2 + interior_key_size(key));
-                if mid > 0
-                    && mid + 1 < keys.len()
-                    && INTERIOR_DATA_OFFSET + left_bytes <= PAGE_SIZE
-                    && INTERIOR_DATA_OFFSET + right_bytes <= PAGE_SIZE
-                {
-                    let balance = left_bytes.abs_diff(right_bytes);
-                    if balance < best_balance {
-                        split = Some(mid);
-                        best_balance = balance;
-                    }
-                }
-                left_bytes += 2 + interior_key_size(key);
-            }
-            split.ok_or_else(|| {
-                BTreeError::Corrupted("interior separators cannot fit in two pages".into())
-            })?
-        };
+        let mid = interior_split_point(&keys)?;
         let separator = keys[mid].clone();
 
         // Create new interior node
@@ -1403,6 +1366,10 @@ impl<P: PageStore> BTree<P> {
             .iter()
             .position(|&id| id == leaf_id)
             .ok_or_else(|| BTreeError::Corrupted("Leaf missing from parent".into()))?;
+        if leaf_entries.is_empty() && parent_children.len() == 1 {
+            self.remove_leaf_under_keyless_parent(leaf_id, &leaf, path)?;
+            return Ok(None);
+        }
 
         if child_index > 0 {
             if let Some((first_key, _)) = leaf_entries.first() {
@@ -1748,33 +1715,195 @@ impl<P: PageStore> BTree<P> {
             let right_id = parent_children[child_index + 1];
             let right = self.pager.read_page(right_id)?;
             let (right_keys, right_children) = read_interior_keys_children(&right)?;
-            if !interior_keys_fit(
+            if interior_keys_fit(
                 node_keys
                     .iter()
                     .chain(std::iter::once(&parent_keys[child_index]))
                     .chain(right_keys.iter()),
             ) {
-                return Ok(None);
+                let parent_key = parent_keys.remove(child_index);
+                parent_children.remove(child_index + 1);
+
+                node_keys.push(parent_key);
+                node_keys.extend(right_keys);
+                node_children.extend(right_children);
+
+                write_interior_entries(&mut node, &node_keys, &node_children)?;
+                node.update_checksum();
+                self.pager.write_page(node_id, node)?;
+                self.pager.free_page(right_id)?;
+
+                write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
+                parent.update_checksum();
+                self.pager.write_page(parent_id, parent)?;
+
+                return Ok(Some(parent_id));
             }
-            let parent_key = parent_keys.remove(child_index);
-            parent_children.remove(child_index + 1);
-
-            node_keys.push(parent_key);
-            node_keys.extend(right_keys);
-            node_children.extend(right_children);
-
-            write_interior_entries(&mut node, &node_keys, &node_children)?;
-            node.update_checksum();
-            self.pager.write_page(node_id, node)?;
-            self.pager.free_page(right_id)?;
-
-            write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
-            parent.update_checksum();
-            self.pager.write_page(parent_id, parent)?;
-
-            return Ok(Some(parent_id));
         }
 
+        if node_keys.is_empty() {
+            self.lend_to_keyless_interior(
+                node,
+                &node_children,
+                parent,
+                parent_keys,
+                &parent_children,
+                child_index,
+                path,
+            )?;
+        }
         Ok(None)
+    }
+
+    /// A non-root interior page without a separator routes every key to one
+    /// child, and a leaf emptied below it would have no sibling to merge
+    /// with. When neither merge fits, the sibling holds at least two
+    /// separators (one plus the parent's always fits) and lends its edge
+    /// child. Its edge key replaces the separator pulled down into the node;
+    /// the parent splits when that key does not fit.
+    #[allow(clippy::too_many_arguments)]
+    fn lend_to_keyless_interior(
+        &self,
+        mut node: Page,
+        node_children: &[u32],
+        parent: Page,
+        mut parent_keys: Vec<Vec<u8>>,
+        parent_children: &[u32],
+        child_index: usize,
+        path: &[u32],
+    ) -> BTreeResult<()> {
+        let [only_child] = *node_children else {
+            return Err(BTreeError::Corrupted(
+                "keyless interior page must have one child".into(),
+            ));
+        };
+        let from_left = child_index > 0;
+        let separator_index = if from_left {
+            child_index - 1
+        } else {
+            child_index
+        };
+        let sibling_id = if from_left {
+            parent_children[child_index - 1]
+        } else {
+            *parent_children.get(child_index + 1).ok_or_else(|| {
+                BTreeError::Corrupted("keyless interior page has no sibling".into())
+            })?
+        };
+        let mut sibling = self.pager.read_page(sibling_id)?;
+        let (mut sibling_keys, mut sibling_children) = read_interior_keys_children(&sibling)?;
+        if sibling_keys.len() < 2 {
+            return Err(BTreeError::Corrupted(
+                "keyless interior page has no sibling able to lend".into(),
+            ));
+        }
+        let pulled_down = parent_keys[separator_index].clone();
+        let (lent_key, node_children) = if from_left {
+            let key = sibling_keys.pop().expect("sibling holds two separators");
+            let child = sibling_children
+                .pop()
+                .expect("sibling holds three children");
+            (key, [child, only_child])
+        } else {
+            let key = sibling_keys.remove(0);
+            let child = sibling_children.remove(0);
+            (key, [only_child, child])
+        };
+        parent_keys[separator_index] = lent_key;
+
+        write_interior_entries(&mut sibling, &sibling_keys, &sibling_children)?;
+        sibling.update_checksum();
+        self.pager.write_page(sibling_id, sibling)?;
+
+        write_interior_entries(&mut node, &[pulled_down], &node_children)?;
+        node.update_checksum();
+        let node_id = node.page_id();
+        self.pager.write_page(node_id, node)?;
+
+        self.write_interior_or_split(parent, &parent_keys, parent_children, path)
+    }
+
+    /// Write an interior page; when its keys no longer fit, split it and
+    /// insert the promoted separator into its parent, as an insert does.
+    fn write_interior_or_split(
+        &self,
+        mut page: Page,
+        keys: &[Vec<u8>],
+        children: &[u32],
+        path: &[u32],
+    ) -> BTreeResult<()> {
+        let page_id = page.page_id();
+        if interior_keys_fit(keys) {
+            write_interior_entries(&mut page, keys, children)?;
+            page.update_checksum();
+            self.pager.write_page(page_id, page)?;
+            return Ok(());
+        }
+        let mid = interior_split_point(keys)?;
+        let mut right = self.pager.allocate_page(PageType::BTreeInterior)?;
+        write_interior_entries(&mut page, &keys[..mid], &children[..mid + 1])?;
+        write_interior_entries(&mut right, &keys[mid + 1..], &children[mid + 1..])?;
+        right.update_checksum();
+        let right_id = right.page_id();
+        self.pager.write_page(right_id, right)?;
+        page.update_checksum();
+        self.pager.write_page(page_id, page)?;
+        self.insert_into_parent(path.to_vec(), page_id, &keys[mid], right_id)
+    }
+
+    /// Builds before #3261 could leave a non-root interior page without a
+    /// separator, so a leaf emptied below it has no sibling. Unlink and free
+    /// the leaf, drop each ancestor it leaves childless together with the
+    /// separator beside it, and rebalance the first ancestor that remains.
+    fn remove_leaf_under_keyless_parent(
+        &self,
+        leaf_id: u32,
+        leaf: &Page,
+        path: &[u32],
+    ) -> BTreeResult<()> {
+        let prev = read_prev_leaf(leaf);
+        let next = read_next_leaf(leaf);
+        if prev != 0 {
+            let mut page = self.pager.read_page(prev)?;
+            set_next_leaf(&mut page, next);
+            page.update_checksum();
+            self.pager.write_page(prev, page)?;
+        }
+        if next != 0 {
+            let mut page = self.pager.read_page(next)?;
+            set_prev_leaf(&mut page, prev);
+            page.update_checksum();
+            self.pager.write_page(next, page)?;
+        }
+        self.pager.free_page(leaf_id)?;
+
+        let mut child = leaf_id;
+        for depth in (0..path.len()).rev() {
+            let page_id = path[depth];
+            let mut page = self.pager.read_page(page_id)?;
+            let (mut keys, mut children) = read_interior_keys_children(&page)?;
+            let index = children
+                .iter()
+                .position(|&id| id == child)
+                .ok_or_else(|| BTreeError::Corrupted("emptied child missing from parent".into()))?;
+            children.remove(index);
+            if children.is_empty() {
+                self.pager.free_page(page_id)?;
+                child = page_id;
+                continue;
+            }
+            // The neighbour on the side of the removed separator takes over
+            // the removed child's (now empty) key range.
+            keys.remove(index.saturating_sub(1));
+            write_interior_entries(&mut page, &keys, &children)?;
+            page.update_checksum();
+            self.pager.write_page(page_id, page)?;
+            return self.rebalance_interior(page_id, path[..depth].to_vec());
+        }
+        self.pager.reset_empty()?;
+        *self.root_page_id.write().map_err(|e| {
+            BTreeError::LockPoisoned(format!("delete: root_page_id write lock: {e}"))
+        })? = 0;
+        Ok(())
     }
 }
