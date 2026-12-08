@@ -11,7 +11,7 @@
   import type { Result, Rows, NativeType } from './docs-graph'
   import DocsNativeValues from './DocsNativeValues.svelte'
   import DocsCollectionValues from './DocsCollectionValues.svelte'
-  import { collectionViews, type ExplorerCollection } from './docs-collections'
+  import type { ExplorerCollection } from './docs-collections'
   import { isFlightMode } from './docs-flights'
   let { open = $bindable(false), result, edges, title, error, busy, collections, setup, progress, confirmSetup, closed, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, inspectNative, edit, viewQuery, rerun }: {
     open: boolean; result?: Result; edges?: Rows; title: string; error: string; busy: boolean; collections?: ExplorerCollection[]
@@ -21,9 +21,7 @@
     cityCountries: ReadonlyMap<string, string>
     browse: () => void; inspect: (collection: string) => void; edit: () => void; viewQuery: () => void; rerun: () => void
   } = $props()
-  const groups = $derived(Object.entries(collectionViews).map(([view, label]) => ({
-    label, items: collections?.filter(item => item.view === view) ?? [],
-  })).filter(group => group.items.length))
+  const models = $derived([...new Set(collections?.map(item => item.model))].sort())
   const flight = $derived(isFlightMode(mode))
   let cityFilter = $state('')
   const fold = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
@@ -123,12 +121,12 @@
     <section class="explorer-controls" aria-label="Data source">
     <div class="tools-row">
       <Button variant="secondary" disabled={busy} onclick={browse}>{collections ? 'Refresh collections' : 'Browse collections'}</Button>
-      {#if groups.length}
+      {#if collections?.length}
         <label>Collection <select aria-label="Collection" disabled={busy} value={collections?.some(item => item.name === title) ? title : ''} onchange={e => { preferredView = 'auto'; inspect(e.currentTarget.value) }}>
           <option value="" disabled>Choose a collection</option>
-          {#each groups as group}
-            <optgroup label={group.label + ' view'}>
-              {#each group.items as item}<option value={item.name}>{item.name}</option>{/each}
+          {#each models as model}
+            <optgroup label={'Model · ' + model}>
+              {#each collections.filter(item => item.model === model) as item}<option value={item.name}>{item.name} · {model}</option>{/each}
             </optgroup>
           {/each}
         </select></label>

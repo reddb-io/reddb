@@ -1,11 +1,11 @@
 <h1>Collection models</h1>
-<p class="lead">Choose a model by the operation you need. Looking up an airport by code, finding a route to it and reconstructing yesterday’s fare each require a different shape of data.</p>
-<p>The SQL examples below target RedDB server 1.51.0. Use an empty tutorial database and run the statements in each block in order. Links to the browser labs use their own prepared airport collections.</p>
+<p class="lead">A collection is a named set of data. Its model determines how records are organized and which operations you can run. For example, <code>flight_network</code> uses the <code>graph</code> model to connect airports by directed flight legs.</p>
+<p>Use an empty tutorial database on RedDB server 1.51.0 for the declarations below. To run queries against prepared collections, jump to the <a href="#browser-examples">airport examples in your browser</a>.</p>
 <h2 id="catalog">Inspect the catalog</h2>
 <pre><code class="language-sql">SELECT name, model FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
-<p>The <code>model</code> column identifies the collection contract. Column types such as <code>TEXT</code> or <code>GEOPOINT</code> describe individual values inside that contract. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
+<p>The <code>model</code> column identifies the collection contract. For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="../../types/">column type reference</a> for the values each type accepts. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
 <h2 id="records">Tables and documents</h2>
-<p>A <strong>table</strong> gives each airport the same columns. A <strong>document</strong> can carry a nested arrival guide whose fields vary by airport. To see the difference, <a href="../../types/#airport-tables">read a Lisbon airport row</a>, then <a href="../../types/#airport-documents">inspect its arrival document</a>.</p>
+<p>A <strong>table</strong> gives each airport the same columns. A <strong>document</strong> can carry a nested arrival guide whose fields vary by airport. To see the difference, <a href="#airport-tables">read a Lisbon airport row</a>, then <a href="#airport-documents">inspect its arrival document</a>.</p>
 <pre><code class="language-sql">CREATE TABLE airports (code TEXT, city TEXT);
 INSERT INTO airports (code, city) VALUES ('LIS', 'Lisbon');
 SELECT city FROM airports WHERE code = 'LIS';</code></pre>
@@ -65,3 +65,44 @@ FILTER ADD seen_bookings 'booking-1';</code></pre>
 const cache = db.cache('flight-fares')
 await cache.put('LIS-FCO', JSON.stringify({ fare_cents: 16000 }), { ttl_ms: 30000 })
 const bytes = await cache.get('LIS-FCO')</code></pre>
+<h2 id="browser-examples">Airport collections in the browser</h2>
+<p>In the Data Explorer, select a collection by name. The model beside its name comes from <code>red.collections.model</code>. Choose <code>flight_network</code> to follow graph edges, <code>airport_guides</code> to read a document, or <code>country_names</code> to look up a country by key.</p>
+<p>Opening an older airport database copies its current routes, guides and countries into these collections once. Your saved SQL can still read the original tables. Make subsequent edits in the native collections to update the examples.</p>
+<h3 id="airport-tables">Tables · look up an airport and its flights</h3>
+<p>The <code>flight_airports</code> table has one row per airport. Look up Lisbon by code, then read the legs that start there from <code>flight_network</code>. Each leg has a destination, a duration in minutes and a fare in euro cents. Try changing <code>LIS</code> to <code>FCO</code> in the SQL editor.</p>
+{{example:airport}}
+{{example:neighbors}}
+<h3 id="airport-documents">Documents · read an arrival guide</h3>
+<p>A guide can contain a meeting point, several languages and airport-specific services. The sample has fictional guides for LIS, MAD, FCO, GRU and JFK. The browser stores each guide as a document in <code>airport_guides</code> with its airport code. Open the whole Lisbon guide, then project just its nested meeting point.</p>
+{{example:guide}}
+{{example:meeting}}
+<details><summary>Use a native document collection on the RedDB server</summary>
+<p>Run these statements in an empty example database. The collection accepts a whole JSON document, and the query reads its nested field.</p>
+<pre><code class="language-sql">CREATE DOCUMENT IF NOT EXISTS arrival_guides;
+INSERT INTO arrival_guides DOCUMENT VALUES
+  ({"airport_code":"LIS","arrival":{"meeting_point":"Blue desk","languages":["pt","en"]}});
+SELECT airport_code, arrival.meeting_point AS meeting_point
+FROM arrival_guides WHERE airport_code = 'LIS';</code></pre>
+</details>
+<h3 id="airport-graph">Graph · follow the route to Rome</h3>
+<p>Airport codes are vertices. The <code>flight_network</code> graph contains an airport node for each code and a directed edge for each flight leg. Run the query to read the edges from RedDB Wasm and follow the shortest path by number of legs from LIS to FCO. Change the destination to CIA to reach Rome via Madrid. <a href="../../algorithms/#lisbon-to-rome">Compare connections and fares in the itinerary planner.</a></p>
+{{example:bfs}}
+<p>Run native breadth-first search to see how many hops connect Lisbon to Fiumicino.</p>
+{{example:nativePath}}
+<details><summary>Build a native graph on the RedDB server</summary>
+<p>Run each statement in a fresh example database. The single flight from Lisbon to Fiumicino has a weight of 16,000 euro cents. The path query returns one hop with that total weight.</p>
+<pre><code class="language-sql">CREATE GRAPH IF NOT EXISTS airport_network;
+INSERT INTO airport_network NODE (label, node_type) VALUES ('LIS', 'Airport');
+INSERT INTO airport_network NODE (label, node_type) VALUES ('FCO', 'Airport');
+INSERT INTO airport_network EDGE (label, from, to, weight)
+VALUES ('FLIGHT', 'LIS', 'FCO', 16000);
+GRAPH SHORTEST_PATH FROM 'LIS' TO 'FCO' ALGORITHM dijkstra;</code></pre>
+</details>
+<h3 id="orlando-sao-paulo-rio-london">Orlando, São Paulo, Rio de Janeiro and London</h3>
+<p>Look up Orlando International (MCO), Guarulhos (GRU), Galeão (GIG) and Heathrow (LHR). The airport table gives each airport’s city and name. Use the same four codes to read the meeting points and language lists from their fictional JSON guides, then open the complete Galeão document.</p>
+{{example:tripAirports}}
+{{example:tripGuides}}
+{{example:rioGuide}}
+<p><a href="../../algorithms/#orlando-sao-paulo-rio-london">Plan the three trips between these cities.</a></p>
+<p><a href="../../types/flight-fares/">Explore Rio–London fare history, a moving average and a cached browser API.</a></p>
+<p><a href="../../types/flight-fares/#airport-map">Select an airport on the map to inspect its native GEOPOINT.</a></p>

@@ -10,7 +10,7 @@ async function index() {
 const tools = [
   {
     name: 'search_reddb_docs',
-    description: 'Find up to five published RedDB reference sections by API name, type, algorithm or behavior. Read a match with read_reddb_section.',
+    description: 'Find up to five published RedDB reference sections by API name, collection model, column type, algorithm or behavior. Read a match with read_reddb_section.',
     inputSchema: {
       type: 'object', properties: { query: { type: 'string', minLength: 1, maxLength: 256 } },
       required: ['query'], additionalProperties: false,

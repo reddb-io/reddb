@@ -276,7 +276,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
 
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-  const paths = ['', 'getting-started/', 'types/', 'types/flight-fares/', 'algorithms/']
+  const paths = ['', 'getting-started/', 'getting-started/collection-models/', 'types/', 'types/flight-fares/', 'algorithms/']
   for (const [family, slugs] of Object.entries(families)) {
     for (const slug of slugs) paths.push((family === 'types' ? '' : 'algorithms/') + family + '/' + slug + '/')
   }
@@ -317,6 +317,7 @@ test('Lisbon examples read the local table row, editable JSON guide and graph ed
   const drawer = page.getByRole('dialog', { name: 'Data explorer' })
   try {
     await page.goto(url + 'types/#airport-tables')
+    await page.waitForURL(url + 'getting-started/collection-models/#airport-tables')
     await run('airport')
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS', 'Lisbon', 'Lisbon Humberto Delgado Airport'])
@@ -348,7 +349,7 @@ test('four airport records, arrival guides and three route presets use the local
   const drawer = page.getByRole('dialog', { name: 'Data explorer' })
   const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
   try {
-    await page.goto(url + 'types/#orlando-sao-paulo-rio-london')
+    await page.goto(url + 'getting-started/collection-models/#orlando-sao-paulo-rio-london')
     await run('tripAirports')
     await finished(page)
     assert.deepEqual((await cells(page)).filter((_, i) => i % 3 === 0), ['GIG', 'GRU', 'LHR', 'MCO'])
@@ -751,10 +752,13 @@ test('collection picker opens graph, document, key–value, table, map and time 
     await picker.waitFor()
     const group = name => picker.locator('option').evaluateAll((options, name) =>
       options.find(option => option.value === name)?.parentElement.label, name)
-    for (const [name, view] of [
-      ['flight_network', 'Graph'], ['airport_guides', 'Documents'], ['country_names', 'Key–value'], ['flight_routes', 'Table'],
-      ['stations', 'Table'], ['flight_airport_points', 'Map'], ['fare_ticks', 'Time series'],
-    ]) assert.equal(await group(name), view + ' view', name)
+    for (const [name, model] of [
+      ['flight_network', 'graph'], ['airport_guides', 'document'], ['country_names', 'kv'], ['flight_routes', 'table'],
+      ['stations', 'table'], ['flight_airport_points', 'table'], ['fare_ticks', 'time_series'],
+    ]) {
+      assert.equal(await group(name), 'Model · ' + model, name)
+      assert.equal(await picker.locator('option[value=' + name + ']').textContent(), name + ' · ' + model)
+    }
 
     await picker.selectOption('flight_network')
     await page.locator('[data-graph-explorer]').waitFor()
@@ -782,8 +786,8 @@ test('collection picker opens graph, document, key–value, table, map and time 
     }, url)
     await page.getByRole('button', { name: 'Refresh collections' }).click()
     await picker.locator('option[value=my_pairs]').waitFor({ state: 'attached' })
-    assert.equal(await group('my_notes'), 'Table view')
-    assert.equal(await group('my_pairs'), 'Table view')
+    assert.equal(await group('my_notes'), 'Model · table')
+    assert.equal(await group('my_pairs'), 'Model · table')
     await picker.selectOption('my_kv')
     await page.getByRole('region', { name: 'Key–value visualization' }).getByText('This collection is empty.').waitFor()
     await picker.selectOption('stations')
@@ -898,7 +902,7 @@ test('a missing remembered file requires confirmation, retries a failed download
 test('canceling setup from a stored example leaves the database and the query history empty', async () => {
   const page = await browser.newPage()
   try {
-    await page.goto(url + 'types/')
+    await page.goto(url + 'getting-started/collection-models/')
     const run = page.locator('[data-example=airport] [data-run]')
     await run.click()
     await page.getByRole('button', { name: 'Create local database' }).waitFor()
@@ -1132,7 +1136,7 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   await page.goto(url)
   const links = page.locator('main a')
   const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
-  assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './types/', './algorithms/', './getting-started/collection-models/'])
+  assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './getting-started/collection-models/', './types/', './algorithms/'])
   for (let i = 0; i < paths.length; i++) {
     await links.nth(i).click()
     await page.waitForURL(new URL(paths[i], url).href)
@@ -1208,7 +1212,7 @@ test('the rail and dock can reopen contents on the current page or in another se
       assert.equal(await menu.isVisible(), true)
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
       await menu.getByRole('button', { name: 'Hide contents' }).click()
-      await rail.getByRole('link', { name: 'Types' }).click()
+      await rail.getByRole('link', { name: 'Column types' }).click()
       await page.waitForURL(url + 'types/')
       await menu.getByRole('link', { name: 'Geo Types' }).waitFor()
       await menu.getByRole('button', { name: 'Hide contents' }).click()
@@ -1276,7 +1280,7 @@ test('reader controls, editable results, recovery and independent tabs', async (
   assert.equal(await page.getByLabel('SQL editor').inputValue(), 'SELECT 6 * 7 AS edited')
 
   const other = await context.newPage()
-  await other.goto(url + 'types/')
+  await other.goto(url + 'getting-started/collection-models/')
   await other.locator('[data-example=airport] [data-run]').click()
   await finished(other)
   assert.ok((await cells(other)).includes('Lisbon'))
@@ -1298,7 +1302,7 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   await dock.waitFor()
   const { y, height } = await dock.boundingBox()
   assert.equal(Math.round(y + height), 780)
-  await rail.getByRole('link', { name: 'Types' }).click()
+  await rail.getByRole('link', { name: 'Column types' }).click()
   await page.getByRole('navigation', { name: 'Documentation menu' }).getByRole('link', { name: 'Geo Types' }).click()
   await page.locator('[data-run]').click()
   await finished(page)
@@ -1342,7 +1346,7 @@ test('mobile reader keeps the console and every dock action in separate touch ar
     await toggle.tap()
     await toggle.tap()
     assert.equal(await panel.isVisible(), false)
-    await dock.getByRole('link', { name: 'Types' }).tap()
+    await dock.getByRole('link', { name: 'Column types' }).tap()
     await page.waitForURL(url + 'types/')
     await page.setViewportSize({ width: 1024, height: 768 })
     await page.getByRole('button', { name: /Developer console/i }).waitFor()

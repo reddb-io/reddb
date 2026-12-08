@@ -1,4 +1,11 @@
 const mobile = matchMedia('(max-width: 48rem)')
+// Preserve section bookmarks when an example moves to a different guide.
+function followMovedSection() {
+  const link = document.querySelector('a.moved-section:target')
+  if (link) location.replace(link.href)
+}
+followMovedSection()
+window.addEventListener('hashchange', followMovedSection)
 const sidebar = document.querySelector('#sidebar')
 const main = document.querySelector('main')
 const menuToggle = main.querySelector('[data-menu]')

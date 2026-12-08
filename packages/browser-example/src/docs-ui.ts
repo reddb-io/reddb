@@ -18,7 +18,7 @@ function surface(host: HTMLElement, density: 'tiny' | 'comfortable') {
   shadow.append(target)
   return target
 }
-const icons: Record<string, typeof Home> = { Overview: Home, Guide: BookOpen, Types: Database, Algorithms: Network, Reference: Library, Lab: FlaskConical }
+const icons: Record<string, typeof Home> = { Overview: Home, Guide: BookOpen, 'Column types': Database, Algorithms: Network, Reference: Library, Lab: FlaskConical }
 let navigation: ComponentProps<typeof DocsTools>['navigation']
 
 // Keep the static links as the no-script version and the source of truth for routes.
