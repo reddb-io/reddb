@@ -342,6 +342,59 @@ SQL_FORMS += [
         FROM vocab_nb_groups g WHERE g.account_id = $1 ORDER BY g.id \bind a \g
         COMMIT;
     """),
+    ("netbird", "network_router_peer_groups_json", r"""
+        CREATE TABLE vocab_nb_routers (
+            public_id text PRIMARY KEY, peer text, network_id text, masquerade boolean,
+            "metric" integer, enabled boolean, peer_groups text, account_id text
+        );
+        CREATE TABLE vocab_nb_router_group_peers (account_id text, group_id text, peer_id text);
+        INSERT INTO vocab_nb_routers VALUES
+            ('r1',NULL,'n1',true,9999,true,'["g,1","g,1",null,"missing"]','a'),
+            ('r2','direct','n1',false,9999,true,'[]','a'),
+            ('r3',NULL,'n1',false,9999,false,NULL,'a'),
+            ('r4',NULL,'n2',true,9999,true,'["g,1"]','b');
+        INSERT INTO vocab_nb_router_group_peers VALUES ('a','g,1','peer,one'),
+            ('b','g,1','other-account'), ('a','other','unrelated');
+        BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+        SELECT public_id, peer, network_id, masquerade, metric, enabled, peer_groups, (
+            SELECT array_agg(gp.peer_id) FROM vocab_nb_router_group_peers gp
+            WHERE gp.account_id=$1 AND gp.group_id IN (SELECT json_array_elements_text(peer_groups::json))
+        ) AS peers_via_groups
+        FROM vocab_nb_routers WHERE account_id=$1 ORDER BY public_id \bind a \g
+        COMMIT;
+        SELECT
+            'a,b' IN (SELECT json_array_elements_text('["a,b",null]'::json)),
+            'missing' NOT IN (SELECT json_array_elements_text('["a,b",null]'::json)),
+            NULL::text NOT IN (SELECT json_array_elements_text('[]'::json)),
+            'missing' IN (SELECT json_array_elements_text(NULL::json));
+        SELECT json_array_elements_text('["g,1",2,true,null]'::json) AS peer_group;
+        SELECT json_array_elements_text(NULL::json) AS no_group;
+    """),
+    ("netbird", "allowed_user_auto_groups_json", r"""
+        CREATE TABLE vocab_nb_allowed_users (
+            id text PRIMARY KEY, account_id text, blocked boolean, is_service_user boolean, auto_groups text
+        );
+        INSERT INTO vocab_nb_allowed_users VALUES ('a0','a',false,false,NULL),
+            ('a1','a',false,false,'["g,1","g2","g2"]'), ('a2','a',false,false,'[]'),
+            ('blocked','a',true,false,'["g3"]'), ('service','a',false,true,'["g3"]'),
+            ('other','b',false,false,'["g3"]');
+        SELECT id, ARRAY (SELECT json_array_elements_text(auto_groups::json)) AS auto_groups
+        FROM vocab_nb_allowed_users WHERE account_id=$1 AND NOT blocked AND NOT is_service_user
+        ORDER BY id \bind a \g
+    """),
+    ("netbird", "service_access_groups_json", r"""
+        CREATE TABLE vocab_nb_service_groups (
+            domain text PRIMARY KEY, account_id text, enabled boolean, private boolean,
+            access_groups text, proxy_cluster text
+        );
+        INSERT INTO vocab_nb_service_groups VALUES
+            ('empty.test','a',true,false,'[]','main'),
+            ('private.test','a',true,true,'["g,1","g3"]','main'),
+            ('other.test','b',false,true,'["g3"]',NULL);
+        SELECT enabled, private, ARRAY (SELECT json_array_elements_text(access_groups::json))
+            AS access_groups, proxy_cluster, domain FROM vocab_nb_service_groups
+        WHERE account_id=$1 ORDER BY domain \bind a \g
+    """),
     ("netbird", "group_peers_array_parameter", r"""
         CREATE TABLE vocab_nb_members (
             account_id text, group_id text, peer_id text, PRIMARY KEY (group_id, peer_id)

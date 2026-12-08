@@ -25,6 +25,67 @@ fn ordinary_table(table: &TableQuery) -> bool {
 }
 
 impl RedDBRuntime {
+    pub(super) fn qualify_scalar_predicate_columns(
+        &self,
+        outer_table: &str,
+        outer_alias: Option<&str>,
+        expression: &mut Expr,
+    ) -> RedDBResult<()> {
+        let Expr::Subquery { query, .. } = expression else {
+            return Ok(());
+        };
+        let QueryExpr::Table(inner) = &mut *query.query else {
+            return Ok(());
+        };
+        if !ordinary_table(inner) {
+            return Ok(());
+        }
+        let Some(predicate) = &mut inner.where_expr else {
+            return Ok(());
+        };
+        let mut expands_json = false;
+        visit_expr(predicate, &mut |expr| {
+            expands_json |= matches!(
+                expr,
+                Expr::FunctionCall { name, .. } if name == "__SQL_JSON_ARRAY_TEXT_VALUES"
+            );
+        });
+        if !expands_json {
+            return Ok(());
+        }
+        let (Some(outer_contract), Some(inner_contract)) = (
+            self.inner.db.collection_contract_arc(outer_table),
+            self.inner.db.collection_contract_arc(&inner.table),
+        ) else {
+            return Ok(());
+        };
+        super::having_exists::rewrite_expr(predicate, &mut |part| {
+            match part {
+                Expr::Column {
+                    field: FieldRef::TableColumn { table, column },
+                    ..
+                } if table.is_empty()
+                    && !inner_contract
+                        .declared_columns
+                        .iter()
+                        .any(|local| local.name == *column)
+                    && outer_contract
+                        .declared_columns
+                        .iter()
+                        .any(|outer| outer.name == *column) =>
+                {
+                    *table = outer_alias.unwrap_or(outer_table).to_owned();
+                }
+                // The current relation cannot bind fields in a nested scope.
+                Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => return Ok(true),
+                _ => {}
+            }
+            Ok(false)
+        })?;
+        inner.filter = None;
+        Ok(())
+    }
+
     pub(super) fn execute_correlated_scalar_projection(
         &self,
         table: &TableQuery,

@@ -48,7 +48,7 @@
 use super::error::ParseError;
 use super::Parser;
 use super::PlaceholderMode;
-use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, Span, UnaryOp};
+use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, QueryExpr, Span, TableSource, UnaryOp};
 use crate::lexer::Token;
 use reddb_types::types::{DataType, Value};
 
@@ -77,6 +77,53 @@ fn is_duration_unit(unit: &str) -> bool {
             | "day"
             | "days"
     )
+}
+
+// The array-backed projection is equivalent to quantified membership as
+// long as it has no clauses that change the generated rows.
+fn json_text_array_subquery(query: &QueryExpr) -> Option<Expr> {
+    let QueryExpr::Table(table) = query else {
+        return None;
+    };
+    let Some(TableSource::Unnest { array, .. }) = &table.source else {
+        return None;
+    };
+    (table.table == super::table::JSON_ARRAY_TEXT_TABLE).then(|| (**array).clone())
+}
+
+pub(super) fn in_select_expr(left: Expr, query: QueryExpr, negated: bool, span: Span) -> Expr {
+    if let Some(array) = json_text_array_subquery(&query) {
+        let equality = Expr::BinaryOp {
+            op: BinOp::Eq,
+            lhs: Box::new(left),
+            rhs: Box::new(Expr::FunctionCall {
+                name: "ANY".into(),
+                args: vec![array],
+                span,
+            }),
+            span,
+        };
+        return if negated {
+            Expr::UnaryOp {
+                op: UnaryOp::Not,
+                operand: Box::new(equality),
+                span,
+            }
+        } else {
+            equality
+        };
+    }
+    Expr::InList {
+        target: Box::new(left),
+        values: vec![Expr::Subquery {
+            query: ExprSubquery {
+                query: Box::new(query),
+            },
+            span,
+        }],
+        negated,
+        span,
+    }
 }
 
 fn keyword_function_name(token: &Token) -> Option<&'static str> {
@@ -818,6 +865,13 @@ impl<'a> Parser<'a> {
         function_name: String,
     ) -> Result<Expr, ParseError> {
         self.expect(Token::LParen)?;
+
+        if function_name.eq_ignore_ascii_case("ARRAY") && self.check(&Token::Select) {
+            let query = self.parse_select_query()?;
+            self.expect(Token::RParen)?;
+            return json_text_array_subquery(&query)
+                .ok_or_else(|| ParseError::new("unsupported ARRAY SELECT projection", start));
+        }
 
         if function_name.eq_ignore_ascii_case("EXTRACT")
             && matches!(self.peek(), Token::Ident(_) | Token::String(_))
@@ -1688,12 +1742,9 @@ impl<'a> Parser<'a> {
             let mut values = Vec::new();
             if self.check(&Token::Select) {
                 let query = self.parse_select_query()?;
-                values.push(Expr::Subquery {
-                    query: ExprSubquery {
-                        query: Box::new(query),
-                    },
-                    span: Span::new(start, self.position()),
-                });
+                self.expect(Token::RParen)?;
+                let span = Span::new(start, self.position());
+                return Ok((in_select_expr(left, query, negated, span), true));
             } else if !self.check(&Token::RParen) {
                 loop {
                     values.push(self.parse_expr_prec(0)?);
