@@ -276,7 +276,7 @@ fn foreign_owner(_metadata: &fs::Metadata) -> Option<String> {
     None
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(any(unix, test))]
 fn owner_mismatch(owner: u32, euid: u32) -> Option<String> {
     (owner != euid).then(|| format!("it is owned by uid {owner}, not this process (uid {euid})"))
 }
