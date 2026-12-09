@@ -396,6 +396,29 @@ test('itinerary details follow the exact parallel edges returned by Wasm', () =>
   assert.deepEqual(result.rows, [['A', "O'Hare", 30, '€9.00'], ["O'Hare", 'B', 8, '€0.00']])
 })
 
+test('Algorithms opens the current rail online with a previous reader in its offline cache', { timeout: 180000 }, async () => {
+  const page = await browser.newPage()
+  try {
+    const scope = new URL('algorithms/', url).href
+    await page.goto(scope)
+    await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/algorithms/fare-api-worker.js'), undefined, { timeout: 120000 })
+    await page.evaluate(async scope => {
+      const name = (await caches.keys()).find(key => key.startsWith('reddb-fare-lab:' + scope + ':'))
+      const cache = await caches.open(name)
+      await cache.put(scope + 'index.html', new Response('<nav class="rail"><a>Old algorithms rail</a></nav>', { headers: { 'Content-Type': 'text/html' } }))
+      await cache.put(new URL('../workspace.js', scope), new Response('window.staleWorkspace = true', { headers: { 'Content-Type': 'text/javascript' } }))
+    }, scope)
+    await page.goto(new URL('engine/', url).href)
+    const labels = () => page.locator('.rail a').evaluateAll(links => links.map(link => link.textContent.trim()))
+    const expected = await labels()
+    assert.ok(expected.includes('Engine') && expected.includes('Introduction'))
+    await page.locator('#sidebar').getByRole('link', { name: 'Algorithms', exact: true }).click()
+    await page.waitForURL(scope)
+    assert.deepEqual(await labels(), expected)
+    assert.equal(await page.evaluate(() => window.staleWorkspace), undefined)
+  } finally { await page.close() }
+})
+
 test('Lisbon to Rome reopens offline and routes from the saved local graph', { timeout: 300000 }, async () => {
   const profile = await mkdtemp(join(tmpdir(), 'reddb-itinerary-'))
   const engine = browser.browserType()

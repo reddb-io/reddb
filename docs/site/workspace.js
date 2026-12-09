@@ -1,3 +1,15 @@
+// Refresh previously installed labs from ordinary reader pages too. An older
+// worker may still control the next Algorithms visit while another tab is open.
+if (navigator.onLine && navigator.serviceWorker) {
+  const root = new URL(document.body.dataset.root, document.baseURI)
+  const labs = ['algorithms/', 'types/flight-fares/'].map(path => new URL(path + 'fare-api-worker.js', root).href)
+  navigator.serviceWorker.getRegistrations().then(registrations => {
+    for (const registration of registrations) {
+      if (labs.includes(registration.active?.scriptURL)) registration.update().catch(() => {})
+    }
+  }).catch(() => {})
+}
+
 const mobile = matchMedia('(max-width: 48rem)')
 // Preserve section bookmarks when an example moves to a different guide.
 function followMovedSection() {

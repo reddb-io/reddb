@@ -22,6 +22,7 @@ self.addEventListener('install', event => event.waitUntil((async () => {
     }
     const remaining = requests.filter(request => !binaries.includes(request))
     for (let i = 0; i < remaining.length; i += 8) await cache.addAll(remaining.slice(i, i + 8))
+    await self.skipWaiting()
   } catch (error) {
     await caches.delete(cacheName)
     throw error
@@ -39,8 +40,27 @@ self.addEventListener('fetch', event => {
   url.hash = ''
   url.search = ''
   const target = request.mode === 'navigate' && url.href === self.registration.scope ? shell : url.href
-  if (assets.has(target)) event.respondWith(caches.open(cacheName).then(async cache => await cache.match(target) || fetch(request)))
+  if (assets.has(target)) event.respondWith(readAsset(request, target))
 })
+
+// Keep the installed snapshot intact for offline sessions. While online, the stable
+// page and asset URLs must follow the current deployment, including under this scope.
+async function readAsset(request, target) {
+  const cached = () => caches.match(target, { cacheName })
+  // Vite fingerprints every browser/assets URL, including the Wasm binaries and sample database.
+  if (!self.navigator.onLine || new URL(target).pathname.includes('/browser/assets/')) {
+    const snapshot = await cached()
+    if (snapshot) return snapshot
+  }
+  try {
+    const response = await fetch(request, { cache: 'no-cache' })
+    return response.status >= 500 ? await cached() || response : response
+  } catch (error) {
+    const snapshot = await cached()
+    if (snapshot) return snapshot
+    throw error
+  }
+}
 
 async function reply(event) {
   const headers = { 'Cache-Control': 'no-store' }
