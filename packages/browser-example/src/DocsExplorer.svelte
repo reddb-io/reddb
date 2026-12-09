@@ -132,7 +132,7 @@
         </select></label>
       {/if}
       {#if result}<Button variant="secondary" disabled={busy} onclick={viewQuery}>View query in console</Button>{/if}
-      <Button variant="ghost" disabled={busy} onclick={edit}>Edit SQL</Button>
+      {#if !result?.transaction}<Button variant="ghost" disabled={busy} onclick={edit}>Edit SQL</Button>{/if}
     </div>
     {#if flight && cityCount}
       <label class="city-search">Find a city or airport

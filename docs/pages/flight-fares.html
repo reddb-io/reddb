@@ -3,6 +3,18 @@
 <h2 id="price-history">Fare history and daily changes</h2>
 <p>Choose <strong>Load daily quotes</strong> to plot June 1–7 in UTC. Click a price or date to inspect its native point in the drawer. A value of <code>108025</code> represents €1,080.25. Use <strong>Run in drawer</strong> for the full table of daily changes and forecasts.</p>
 {{example:fareHistory}}
+<h2 id="transactions">Commit or roll back a fare</h2>
+<p>Start with a GIG–LHR quote of €1,080.25. Enter a new price in euros and stage the change. RedDB opens a transaction, updates one table row and reads it back on the same connection. Predict the price a read will return after each decision.</p>
+<form data-fare-transaction>
+  <fieldset disabled><legend>GIG–LHR fare transaction</legend>
+    <label>New fare (EUR) <input name="fare" type="number" min="0" max="10000" step="0.01" required value="950.00"></label>
+    <button name="action" value="stage" type="submit">Stage price change</button>
+    <button name="action" value="COMMIT" type="submit" disabled>COMMIT</button>
+    <button name="action" value="ROLLBACK" type="submit" disabled>ROLLBACK</button>
+  </fieldset>
+  <p role="status" aria-live="polite">Each run starts with a fresh in-memory fare table.</p>
+</form>
+<p>The drawer shows each read in euros. The SQL stores the price in whole cents, so €950.00 appears as <code>95000</code> in the query. Choose <strong>View query in console</strong> to inspect each SQL statement and its elapsed time in the browser. The sandbox closes after the final read. Your saved quote history stays in <code>fare_ticks</code>. <a href="{{page:transactions}}">Read the table transaction contract</a>.</p>
 <h2 id="moving-average">A three-quote moving average</h2>
 <p>The second line estimates each fare from the three preceding observations. The SQL query computes a rolling <code>AVG(value)</code> inside RedDB. Each forecast uses the preceding three quotes. The first three observations establish the baseline. On June 4 the forecast is €1,080 and the quote is €1,120, a difference of €40.</p>
 <details><summary>Try a native time-series query</summary>

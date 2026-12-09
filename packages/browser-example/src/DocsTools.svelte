@@ -13,6 +13,7 @@
   import * as engine from './docs-engine'
   import type { ExplorerCollection } from './docs-collections'
   import { isFlightMode, flightQuery, flightLegs, flightDetailsQuery, flightResult } from './docs-flights'
+  import { bindFareTransaction, formatFare } from './fare-transaction'
   import { bindRouteLab, openRouteLab } from './route-lab'
 
   import CodeField from '@reddb-io/design-system/data/CodeField'
@@ -291,6 +292,33 @@
       if (error || !result) return { error: error || 'No query result.' }
       return { sql: statement, columns: result.columns, rows: result.rows, phases: history.at(-1)?.phases }
     })
+    const transactionForm = document.querySelector<HTMLFormElement>('[data-fare-transaction]')
+    const unbindTransaction = transactionForm && bindFareTransaction(transactionForm, {
+      acquire() {
+        if (busy) return false
+        busy = true
+        return true
+      },
+      release() { busy = false },
+      record({ sql, began, durationMs, responseBody, error }) {
+        const startedAt = performance.timeOrigin + began
+        const method = sql.split(' ')[0]
+        save([...history, {
+          id: crypto.randomUUID(), sql, mode: 'fare-transaction', start: '', end: '', method,
+          target: sql.slice(method.length).trim() || 'GIG–LHR', source: 'Fare lab (memory)',
+          timeLabel: new Date(startedAt).toLocaleTimeString(), startedAt, durationMs,
+          phases: [{ label: 'Wasm query', startMs: 0, durationMs }], status: error ? 'Error' : 'OK',
+          requestBody: sql, responseBody, error,
+        }])
+      },
+      show(decision, rows) {
+        resetResult()
+        mode = ''
+        title = 'GIG–LHR fare · ' + decision
+        result = { transaction: decision, columns: ['Read', 'Fare (EUR)'], rows: rows.map(([label, cents]) => [label, formatFare(cents)]) }
+        drawerOpen = true
+      },
+    })
     const trigger = document.querySelector<HTMLButtonElement>('[data-explore]')!
     const open = () => { drawerOpen = true; if (!collections && !busy && !setup) void browse() }
     const fareLab = Boolean(document.querySelector('[data-fare-request]'))
@@ -316,6 +344,7 @@
     return () => {
       document.removeEventListener('reddb:contents-state', syncContents)
       unbindLab?.()
+      unbindTransaction?.()
       document.removeEventListener('reddb:open-contents', closeConsole)
       trigger.removeEventListener('click', open); document.removeEventListener('click', examples)
       if (fareLab) navigator.serviceWorker?.removeEventListener('message', serveFareRequests)
@@ -362,7 +391,7 @@
         {#if storageNote}<p role="status">{storageNote}</p>{/if}
         <div class="query-history" use:colorQueries>
           <DeveloperRequestInspector requests={shown} onrequestschange={() => save([])}>
-            {#snippet requestActions(request)}<Button size="sm" variant="secondary" onclick={() => editEntry(request)}>Edit query</Button>{/snippet}
+            {#snippet requestActions(request)}{#if (request as Entry).mode !== 'fare-transaction'}<Button size="sm" variant="secondary" onclick={() => editEntry(request)}>Edit query</Button>{/if}{/snippet}
           </DeveloperRequestInspector>
         </div>
       </div>

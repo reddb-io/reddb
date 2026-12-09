@@ -100,7 +100,7 @@ test('every indexed result resolves to a published documentation section', async
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
+    const expected = ['reference/transactions/', 'engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
       ...['collection-models', 'drivers', 'postgresql', 'embedded', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
@@ -157,6 +157,51 @@ test('WebMCP reads a published contract and runs the linked private graph', asyn
     }
     assert.ok(!downloads.some(path => path.includes('flight-sample')))
   } finally { await agentBrowser.close() }
+})
+
+test('fare transactions expose the staged and final table reads and each timed SQL call', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'reference/')
+    await page.locator('article').getByRole('link', { name: 'Transactions', exact: true }).click()
+    await page.locator('article').getByRole('link', { name: 'fare transaction lab' }).click()
+    const form = page.locator('[data-fare-transaction]')
+    const price = form.getByRole('spinbutton')
+    const stage = form.getByRole('button', { name: 'Stage price change' })
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    const requests = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('reddb-docs-query-history-v1') || '[]'))
+    await stage.waitFor()
+    await price.fill('-1')
+    await stage.click()
+    assert.deepEqual(await requests(), [])
+    for (const [decision, input, pending, final, cents] of [['COMMIT', '950.01', '€950.01', '€950.01', 95001], ['ROLLBACK', '0', '€0.00', '€1,080.25', 108025]]) {
+      if (decision === 'ROLLBACK') await page.setViewportSize({ width: 390, height: 844 })
+      assert.equal(await form.getByRole('button', { name: decision, exact: true }).isDisabled(), true)
+      await price.fill(input)
+      await stage.click()
+      await form.getByText('Pending price: ' + pending + '.', { exact: false }).waitFor()
+      assert.equal(await stage.isDisabled(), true)
+      await form.getByRole('button', { name: decision, exact: true }).click()
+      await drawer.getByText('After ' + decision, { exact: true }).waitFor()
+      assert.deepEqual(await cells(page), ['Before BEGIN', '€1,080.25', 'After UPDATE', pending, 'After ' + decision, final])
+      const log = (await requests()).slice(-8)
+      assert.deepEqual(log.map(row => row.method), ['CREATE', 'INSERT', 'SELECT', 'BEGIN', 'UPDATE', 'SELECT', decision, 'SELECT'])
+      for (const row of log) {
+        assert.equal(row.source, 'Fare lab (memory)')
+        assert.equal(row.status, 'OK')
+        assert.equal(row.requestBody, row.sql)
+        assert.ok(Number.isFinite(row.durationMs) && row.durationMs >= 0)
+        assert.equal(row.phases[0].durationMs, row.durationMs)
+      }
+      assert.equal(JSON.parse(log.at(-1).responseBody).rows[0][0], cents)
+      if (decision === 'COMMIT') await closeExplorer(page)
+    }
+    await drawer.getByRole('button', { name: 'View query in console' }).click()
+    const panel = page.locator('[data-developer-panel]')
+    await panel.getByText('16 queries this session').waitFor()
+    await panel.getByRole('tab', { name: 'Timing', exact: true }).click()
+    await panel.getByText('Wasm query', { exact: true }).waitFor()
+  } finally { await page.close() }
 })
 
 test('directed path reference opens a shareable private graph experiment', async () => {

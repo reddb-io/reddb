@@ -1,5 +1,4 @@
-import { openEmbedded } from '@reddb-io/browser'
-import RedDBWorker from '@reddb-io/browser/worker?worker'
+import { openPrivateLab } from './private-lab'
 import { flightQuery } from './docs-flights'
 import { highlightSql } from './sql-grammar'
 
@@ -12,9 +11,7 @@ export async function openRouteLab(direct: number) {
     "INSERT INTO flight_network EDGE (label,from,to,weight) VALUES " +
       "('flight','LIS','FCO'," + direct + "),('flight','LIS','MAD',4000),('flight','MAD','CIA',5500)",
   ]
-  const worker = new RedDBWorker()
-  try { return await openEmbedded({ worker, initialSql }) }
-  catch (error) { worker.terminate(); throw error }
+  return openPrivateLab(initialSql)
 }
 
 type LabSubmit = SubmitEvent & { agentInvoked?: boolean; respondWith: (result: Promise<unknown>) => void }
