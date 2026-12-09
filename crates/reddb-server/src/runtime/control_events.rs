@@ -72,6 +72,11 @@ pub enum EventKind {
     /// A password login was refused (unknown principal, disabled account,
     /// wrong password). The reason stays generic on purpose.
     AuthLoginFailed,
+    /// Repeated failed logins started a source ban or an account lock. One
+    /// event per ban (rate-limited), never one per refused attempt.
+    AuthLoginBan,
+    /// An operator lifted login bans through the admin API.
+    AuthLoginBanRelease,
     /// The server booted with authentication disabled (`--no-auth` /
     /// `--dev`).
     AuthDisabled,
@@ -111,6 +116,8 @@ impl EventKind {
             Self::PolicyBreakGlass => "policy.break_glass",
             Self::AuthLogin => "auth.login",
             Self::AuthLoginFailed => "auth.login_failed",
+            Self::AuthLoginBan => "auth.login_ban",
+            Self::AuthLoginBanRelease => "auth.login_ban_release",
             Self::AuthDisabled => "auth.disabled",
         }
     }

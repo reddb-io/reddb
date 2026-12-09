@@ -1449,6 +1449,209 @@ mod tests {
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
 
+    /// The HTTP config API applies login settings like `SET CONFIG`: admin
+    /// only, bounds-checked, live, and listed with their source.
+    #[test]
+    fn http_config_api_guards_and_applies_login_settings() {
+        let (server, store) = server_with_open_store();
+        // A write-role user may change ordinary config, not login settings.
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &[u8], token: &str| {
+            let mut request = request_with_bearer(method, path, body.to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            server.route(request)
+        };
+        let key = "/config/auth.login.ban.max_retry";
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/durability.mode",
+                br#"{"value": "sync"}"#,
+                &writer
+            )
+            .status,
+            200,
+            "ordinary config is still writable by a write role"
+        );
+        assert_eq!(call("PUT", key, br#"{"value": 3}"#, &writer).status, 403);
+        assert_eq!(call("PUT", key, br#"{"value": 5000}"#, &boss).status, 400);
+        assert_eq!(call("PUT", key, br#"{"value": 3}"#, &boss).status, 200);
+        assert_eq!(store.login_guard().config().source.max_retry, 3);
+
+        let import = br#"{"config": {"auth": {"login": {"principal": {"burst": 4}}}}}"#;
+        assert_eq!(call("POST", "/config", import, &writer).status, 403);
+        assert_eq!(call("POST", "/config", import, &boss).status, 200);
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
+
+        // A write role cannot delete one either. (An admin's DELETE hits a
+        // pre-existing refusal of kv operations on red.config.)
+        assert_eq!(call("DELETE", key, b"", &writer).status, 403);
+        assert_eq!(store.login_guard().config().source.max_retry, 3);
+
+        let listed = server.handle_admin_login_guard();
+        let body: crate::json::Value = crate::json::from_slice(&listed.body).expect("json body");
+        let settings = body.get("settings").and_then(|v| v.as_array()).unwrap();
+        let burst = settings
+            .iter()
+            .find(|s| s.get("key").and_then(|k| k.as_str()) == Some("auth.login.principal.burst"))
+            .unwrap();
+        assert_eq!(burst.get("value").and_then(|v| v.as_str()), Some("4"));
+        assert_eq!(burst.get("source").and_then(|v| v.as_str()), Some("config"));
+    }
+
+    /// Review of #3281: only an admin reads or releases the login guard.
+    #[test]
+    fn review_login_guard_admin_routes_require_admin() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        for (method, path, body) in [
+            ("GET", "/admin/auth/login-guard", b"".to_vec()),
+            ("GET", "/v1/admin/auth/login-guard", b"".to_vec()),
+            (
+                "POST",
+                "/admin/auth/login-guard/release",
+                br#"{"all":true}"#.to_vec(),
+            ),
+            (
+                "POST",
+                "/v1/admin/auth/login-guard/release",
+                br#"{"all":true}"#.to_vec(),
+            ),
+        ] {
+            let anon = server.route(request_with(method, path, body.clone()));
+            let mut r = request_with_bearer(method, path, body.clone(), &reader);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let as_reader = server.route(r);
+            let mut r = request_with_bearer(method, path, body.clone(), &boss);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let as_admin = server.route(r);
+            assert!(
+                anon.status == 401 || anon.status == 403,
+                "{method} {path} anon {}",
+                anon.status
+            );
+            assert!(
+                as_reader.status == 401 || as_reader.status == 403,
+                "{method} {path} reader {}",
+                as_reader.status
+            );
+            assert_eq!(as_admin.status, 200, "{method} {path} admin");
+        }
+    }
+
+    #[test]
+    fn failed_logins_ban_the_peer_with_429_and_admin_can_release_it() {
+        use crate::auth::login_guard::{LoginGuard, LoginGuardConfig, SourceBanConfig};
+        use crate::auth::login_rate_limit::tests::ManualClock;
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("svc", "pw", crate::auth::Role::Write)
+            .expect("user");
+        let clock = ManualClock::new();
+        store.set_login_rate_limiter(login_limiter((0, 0.0), (0, 0.0), clock.clone()));
+        store.set_login_guard(LoginGuard::with_clock(
+            LoginGuardConfig {
+                source: SourceBanConfig {
+                    enabled: true,
+                    max_retry: 3,
+                    ..SourceBanConfig::default()
+                },
+                ..LoginGuardConfig::default()
+            },
+            clock,
+        ));
+        // Successes never count, however many.
+        for _ in 0..20 {
+            assert_eq!(
+                server
+                    .route(login_request("svc", "pw", Some("10.0.0.1")))
+                    .status,
+                200
+            );
+        }
+        for user in ["a", "b", "c"] {
+            let failed = server.route(login_request(user, "x", Some("10.0.0.1")));
+            assert_eq!(failed.status, 401);
+        }
+        let hashes = store.password_verification_count();
+        let refused = server.route(login_request("svc", "pw", Some("10.0.0.1")));
+        assert_eq!(refused.status, 429);
+        assert_eq!(retry_after(&refused).as_deref(), Some("600"));
+        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("json body");
+        assert_eq!(
+            body.get("error_code").and_then(|v| v.as_str()),
+            Some("AUTH_LOGIN_RATE_LIMITED")
+        );
+        assert_eq!(
+            body.get("scope").and_then(|v| v.as_str()),
+            Some("source_ban")
+        );
+        assert_eq!(store.password_verification_count(), hashes);
+        assert_eq!(
+            server
+                .route(login_request("svc", "pw", Some("10.0.0.2")))
+                .status,
+            200
+        );
+
+        let metrics = server.handle_metrics();
+        let text = String::from_utf8_lossy(&metrics.body);
+        for line in [
+            "reddb_auth_login_guard_refused_total{scope=\"source_ban\"} 1",
+            "reddb_auth_login_failures_total 3",
+            "reddb_auth_login_bans_total{kind=\"source\"} 1",
+            "reddb_auth_login_bans_active{scope=\"source\"} 1",
+        ] {
+            assert!(text.contains(line), "missing {line}: {text}");
+        }
+
+        assert!(RedDBServer::discovered_route("GET", "/admin/auth/login-guard").is_some());
+        assert!(RedDBServer::discovered_route("POST", "/admin/auth/login-guard/release").is_some());
+        let listed = server.handle_admin_login_guard();
+        let body: crate::json::Value = crate::json::from_slice(&listed.body).expect("json body");
+        let sources = body
+            .get("sources")
+            .and_then(|v| v.as_array())
+            .expect("sources");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].get("source").and_then(|v| v.as_str()),
+            Some("10.0.0.1")
+        );
+        let released = server.handle_admin_login_guard_release(
+            &BTreeMap::new(),
+            br#"{"source":"10.0.0.1"}"#.to_vec(),
+        );
+        assert_eq!(released.status, 200);
+        assert_eq!(
+            server
+                .route(login_request("svc", "pw", Some("10.0.0.1")))
+                .status,
+            200
+        );
+        let bad = server
+            .handle_admin_login_guard_release(&BTreeMap::new(), br#"{"source":"nope"}"#.to_vec());
+        assert_eq!(bad.status, 400);
+    }
+
     #[test]
     fn overlong_login_name_is_refused_without_hashing() {
         let (server, store) = server_with_open_store();

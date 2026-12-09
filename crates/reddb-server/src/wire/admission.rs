@@ -129,6 +129,29 @@ where
     }
 }
 
+tokio::task_local! {
+    /// Transport peer address of the connection this task serves. Set by
+    /// the TCP accept loops so the login guard can key failed SCRAM and
+    /// password logins by the real client address.
+    static CONNECTION_PEER: Option<std::net::IpAddr>;
+}
+
+/// Run `future` (one connection's whole session) with `peer` as its
+/// [`connection_peer`].
+pub(crate) async fn with_connection_peer<F: std::future::Future>(
+    peer: Option<std::net::IpAddr>,
+    future: F,
+) -> F::Output {
+    CONNECTION_PEER.scope(peer, future).await
+}
+
+/// The transport peer of the current connection, when the accept loop
+/// recorded one. Unix sockets, the WebSocket bridge and in-process tests
+/// have none.
+pub(crate) fn connection_peer() -> Option<std::net::IpAddr> {
+    CONNECTION_PEER.try_with(|peer| *peer).ok().flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

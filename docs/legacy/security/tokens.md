@@ -100,7 +100,7 @@ token from two buckets. A refused attempt costs no hash and no ledger append.
 
 | Bucket | Key | Default burst | Default refill |
 |:-------|:----|:--------------|:---------------|
-| principal | 16-byte BLAKE3 digest of `(tenant, username)` as sent | 10 | 1 per second |
+| principal | 16-byte keyed BLAKE3 digest of `(tenant, username)` as sent | 10 | 1 per second |
 | source | TCP peer address; IPv6 masked to its /64, IPv4-mapped IPv6 as IPv4 | 0 (off) | 2 per second |
 
 Successful and failed attempts both spend a token. A refused attempt spends
@@ -121,10 +121,16 @@ than 128 bytes is refused as invalid credentials before it reaches the
 buckets.
 
 The buckets cover HTTP `POST /auth/login` and `/auth/browser/login` (and their
-`/v1/` aliases), gRPC `AuthLogin` (principal and source), and the MCP
-`reddb_auth_login` tool and the PostgreSQL wire cleartext password login
-(principal only). RedWire has no password login: it authenticates with SCRAM
-or a bearer token.
+`/v1/` aliases), gRPC `AuthLogin` and the PostgreSQL wire cleartext password
+login (principal and source), and the MCP `reddb_auth_login` tool (principal
+only).
+
+SCRAM logins over RedWire and the PostgreSQL wire take a token from their own
+per-principal bucket instead: 100 burst, refilled at 1 per second. A
+successful exchange gives its token back, so a connection pool can open all
+its connections at once and as often as it likes; only failed proofs drain
+the bucket. The source bucket does not apply to SCRAM, whose server side is a
+few HMACs rather than Argon2.
 
 A throttled HTTP login answers `429 Too Many Requests` with a `Retry-After`
 header in whole seconds (rounded up, at least 1):
@@ -151,10 +157,185 @@ refusals since the previous warning.
 | `REDDB_AUTH_LOGIN_PRINCIPAL_REFILL_PER_SEC` | `1` | Principal tokens per second; `0` disables it |
 | `REDDB_AUTH_LOGIN_SOURCE_BURST` | `0` | Source bucket size; `0` (the default) disables it |
 | `REDDB_AUTH_LOGIN_SOURCE_REFILL_PER_SEC` | `2` | Source tokens per second; `0` disables it |
+| `REDDB_AUTH_LOGIN_SCRAM_BURST` | `100` | SCRAM bucket size per principal; `0` disables it |
+| `REDDB_AUTH_LOGIN_SCRAM_REFILL_PER_SEC` | `1` | SCRAM tokens per second; `0` disables it |
 | `REDDB_AUTH_LOGIN_RATE_MAX_KEYS` | `10000` | Buckets kept per scope; refilled buckets are dropped first |
 
-The variables are read when the server starts. An invalid value keeps the
-default and logs a warning.
+Every variable has a `red.config` key (`auth.login.*`, listed in
+[Configuration](../getting-started/configuration.md#auth-auth)) that an admin
+can change with `SET CONFIG` or the HTTP config API, without a restart:
+
+```sql
+SET CONFIG auth.login.principal.burst = 20;
+SHOW CONFIG auth.login;   -- key, effective value, source (env | config | default)
+```
+
+The environment variable wins over `red.config`, so a platform operator can
+set a floor that a database admin cannot lower. A `red.config` value out of
+range is refused when it is written; an invalid environment variable is
+ignored with a warning. Changing a limit keeps existing buckets, bans and
+delays: a bucket keeps its tokens (capped at the new burst), and a ban keeps
+its end time.
+
+### Failed-login guard: source bans and account delay
+
+The rate limit above counts every attempt. A second layer counts only failed
+logins (wrong password or SCRAM proof, unknown or disabled account) and
+punishes repeated failure. A successful login is never counted against
+anyone. The guard refuses before the Argon2 verification, the SCRAM exchange
+and the ledger append, and it is consulted before the rate limit, so a
+refused attempt spends no rate-limit token either.
+
+Almost everything here depends on whether the engine sees the real client
+address. Behind a load balancer or gateway that does not preserve it, every
+client has the gateway's address. `REDDB_AUTH_BAN_SOURCE=on` declares that
+peer addresses are real clients. Forwarded headers (`X-Forwarded-For`) are
+never trusted, and PROXY protocol is not supported yet.
+
+**Source ban** (with `REDDB_AUTH_BAN_SOURCE=on`, after fail2ban). 5 failures
+from one source within 10 minutes ban that source for 10 minutes. Each
+further ban of the same source within a day lasts twice as long as the
+previous one (fail2ban `bantime.increment`), up to 24 hours. The 5th ban
+within a day is the recidive ban, which also lasts 24 hours unless
+`REDDB_AUTH_BAN_RECIDIVE_BANTIME_SECS` sets it (fail2ban uses a week). The
+source is the TCP peer address, with IPv6 masked to its /64. A successful
+login from the source does not clear its failures, so a valid account cannot
+be used to launder failures against other accounts. Loopback is never
+banned. Behind a carrier-grade NAT or a corporate proxy, one address is many
+users and one of them can get all of them banned: add such ranges to
+`REDDB_AUTH_BAN_IGNORE_CIDRS`.
+
+**Account delay** (with `REDDB_AUTH_BAN_SOURCE=on`, after MySQL
+`connection_control`). The delay is kept per account and source. From the
+5th consecutive failure of one account from one source, the next attempt
+from that source is admitted only after a delay that grows by 1 second per
+failure, capped at 30 seconds. An early attempt is refused with
+`Retry-After` instead of being held open, so a delayed login costs no
+thread, lock or connection slot. Once the account has failed from that
+source, an attempt still in flight counts as a failure until its outcome is
+known, so parallel connections cannot run ahead of the delay. An attempt that
+ends without a verdict (refused by the rate limit, account expired,
+connection limit, client gone) stops counting. Before any failure, nothing
+counts as in flight, so a pool logging in with the right password is never
+delayed; the first burst of guesses is bounded by the rate limit. A
+successful login clears it. Failures are
+forgotten after 15 minutes without a new one. Because the delay belongs to
+the source, an attacker slows only their own attempts; the owner logging in
+from elsewhere is not affected.
+
+A distributed attacker gets 5 attempts per address. Once one account has 50
+consecutive failures from all sources together, the delay also applies to
+every source that has not logged in to that account successfully in the last
+30 days, one admission at a time. Addresses that have logged in successfully
+keep working; they are remembered apart from failures, so a spray of failures
+cannot make the engine forget them.
+
+Without `REDDB_AUTH_BAN_SOURCE=on` the account delay is off. Keyed by account
+alone, it would let anyone who knows a username keep its owner out by taking
+each admission slot the moment it opens. `REDDB_AUTH_ACCOUNT_DELAY=on` turns
+it on anyway, keyed by account alone, for deployments that accept that
+trade-off. `off` disables it everywhere.
+
+**Account lock** (off by default, after MySQL `FAILED_LOGIN_ATTEMPTS` /
+`PASSWORD_LOCK_TIME`). With `REDDB_AUTH_ACCOUNT_LOCK_FAILURES=N`, N
+consecutive failures lock the account for `REDDB_AUTH_ACCOUNT_LOCK_SECS`, and
+even the right password is refused until the lock expires. Enable it only if
+you accept that anyone who knows a username can lock its owner out.
+
+Accounts are tracked by a keyed BLAKE3 digest of `(tenant, username)` as
+sent, with a per-process random key. Existing and unknown accounts behave the
+same, so no refusal reveals whether an account exists, and a digest in a log
+or in the admin listing cannot be reversed with a dictionary.
+
+The guard and the rate limit cover these transports:
+
+| Transport | Rate limit | Failed-login guard |
+|:----------|:-----------|:-------------------|
+| HTTP `POST /auth/login`, `/auth/browser/login` | principal, source | all |
+| gRPC `AuthLogin` | principal, source | all |
+| PostgreSQL wire, cleartext password | principal, source | all |
+| PostgreSQL wire, SCRAM | SCRAM bucket | all |
+| RedWire SCRAM (TCP and TLS listeners) | SCRAM bucket | all |
+| RedWire over the WebSocket bridge, Unix sockets | SCRAM bucket | account only (no peer address) |
+| MCP `reddb_auth_login` | principal | account only (no peer address) |
+
+API keys, session tokens, OAuth JWTs and client certificates are not
+passwords and are not counted.
+
+A refused login answers like a rate-limited one: HTTP `429` with
+`Retry-After` and `error_code` `AUTH_LOGIN_RATE_LIMITED`, gRPC
+`RESOURCE_EXHAUSTED` with `retry-after`, PostgreSQL SQLSTATE `53400`, and a
+RedWire `AuthFail`. The `scope` field is `source_ban`, `account_delay` or
+`account_lock`. A `429` is used rather than `403` because the refusal is
+temporary and the client is expected to retry after `Retry-After`.
+
+Each ban (a source ban or an account lock, not a delay) logs one
+`reddb::security` warning and writes one `auth.login_ban` event to the
+control-event ledger. Ban events share a global limit of 30 in a burst and
+then one per 10 seconds, so a flood of bans cannot flood the ledger; the next
+event that is written carries the number skipped. Refused attempts are only
+counted in metrics:
+
+| Metric | Meaning |
+|:-------|:--------|
+| `reddb_auth_login_guard_refused_total{scope}` | Refusals: `source_ban`, `account_delay`, `account_lock` |
+| `reddb_auth_login_failures_total` | Failed logins recorded |
+| `reddb_auth_login_bans_total{kind}` | Bans started: `source`, `source_recidive`, `account_lock` |
+| `reddb_auth_login_bans_active{scope}` | Bans in force: `source`, `account` |
+| `reddb_auth_login_guard_tracked_keys{scope}` | Entries held: `source`, `account` |
+| `reddb_auth_login_ban_audits_suppressed_total` | Bans not written to the ledger |
+
+Operators can list and lift bans with the admin token or an admin bearer.
+Each release writes an `auth.login_ban_release` ledger event naming the
+actor:
+
+```bash
+# Tracked sources and accounts (accounts by digest, with their source)
+curl -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
+  http://127.0.0.1:5000/admin/auth/login-guard
+
+# Lift a source ban, an account's delays and lock, or everything
+curl -X POST -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
+  -d '{"source": "203.0.113.7"}' http://127.0.0.1:5000/admin/auth/login-guard/release
+curl -X POST -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
+  -d '{"username": "alice", "tenant_id": "acme"}' http://127.0.0.1:5000/admin/auth/login-guard/release
+curl -X POST -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
+  -d '{"all": true}' http://127.0.0.1:5000/admin/auth/login-guard/release
+```
+
+Each setting below also has a `red.config` key under `auth.login.*`, with the
+same precedence and live reload as the rate limit (see above); the admin
+listing shows the effective value of each and its source under `settings`.
+
+The guard keeps its state in memory on each node. A restart clears it, and
+each node of a cluster counts on its own. Persisting failures would let an
+attacker turn every guess into a durable write. At most 10,000 entries are
+kept per map. Expired entries go first, then entries without a ban or delay
+in force, then those with the fewest failures. Durations are capped at a
+year.
+
+| Environment variable | Default | Meaning |
+|:---------------------|:--------|:--------|
+| `REDDB_AUTH_BAN_SOURCE` | `off` | `on` declares peer addresses real clients: enables source bans and the per-source account delay |
+| `REDDB_AUTH_BAN_MAXRETRY` | `5` | Failures within the find time that ban a source |
+| `REDDB_AUTH_BAN_FINDTIME_SECS` | `600` | Window for counting failures |
+| `REDDB_AUTH_BAN_BANTIME_SECS` | `600` | First ban |
+| `REDDB_AUTH_BAN_FACTOR` | `1` | Multiplier on the doubling ban time |
+| `REDDB_AUTH_BAN_MAXTIME_SECS` | `86400` | Cap on the doubling ban time and default recidive ban |
+| `REDDB_AUTH_BAN_RECIDIVE_MAXBANS` | `5` | Bans within the recidive window that trigger the recidive ban; `0` disables it |
+| `REDDB_AUTH_BAN_RECIDIVE_FINDTIME_SECS` | `86400` | Recidive window; past bans are remembered this long |
+| `REDDB_AUTH_BAN_RECIDIVE_BANTIME_SECS` | unset (= max time) | Recidive ban |
+| `REDDB_AUTH_BAN_IGNORE_CIDRS` | `127.0.0.0/8,::1/128` | Sources never banned, comma-separated |
+| `REDDB_AUTH_ACCOUNT_DELAY` | `auto` | `auto`: per source, only with `REDDB_AUTH_BAN_SOURCE=on`; `on`: also keyed by account alone; `off` |
+| `REDDB_AUTH_ACCOUNT_DELAY_THRESHOLD` | `5` | Consecutive failures from one source before the delay; `0` disables it |
+| `REDDB_AUTH_ACCOUNT_DELAY_MIN_MS` | `1000` | Delay added per failure from the threshold on |
+| `REDDB_AUTH_ACCOUNT_DELAY_MAX_MS` | `30000` | Delay cap |
+| `REDDB_AUTH_ACCOUNT_FAILURE_RESET_SECS` | `900` | Failures forgotten after this long without one |
+| `REDDB_AUTH_ACCOUNT_DELAY_ALL_SOURCES_THRESHOLD` | `50` | Consecutive failures from all sources before unknown sources are delayed; `0` disables it |
+| `REDDB_AUTH_KNOWN_SOURCE_TTL_SECS` | `2592000` | How long a source stays known after a successful login |
+| `REDDB_AUTH_ACCOUNT_LOCK_FAILURES` | `0` | Consecutive failures that lock the account; `0` (the default) disables it |
+| `REDDB_AUTH_ACCOUNT_LOCK_SECS` | `900` | Lock duration |
+| `REDDB_AUTH_LOGIN_GUARD_MAX_KEYS` | `10000` | Entries kept per map |
 
 Services should not log in per request or per connection. A session token is
 valid for one hour (`expires_at` in the login response is a Unix timestamp in

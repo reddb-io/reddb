@@ -701,6 +701,95 @@ impl RedDBServer {
                     limiter.rejected_total(scope)
                 );
             }
+
+            // Failed-login guard: refusals, failures, bans started and
+            // in force. See `crate::auth::login_guard`.
+            use crate::auth::login_guard::LoginGuardCounter as C;
+            let guard = auth_store.login_guard();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_guard_refused_total Logins refused by the failed-login guard before any credential check, by scope."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_guard_refused_total counter");
+            for (scope, counter) in [
+                ("source_ban", C::RefusedSourceBan),
+                ("account_delay", C::RefusedAccountDelay),
+                ("account_lock", C::RefusedAccountLock),
+            ] {
+                let _ = writeln!(
+                    body,
+                    "reddb_auth_login_guard_refused_total{{scope=\"{scope}\"}} {}",
+                    guard.counter(counter)
+                );
+            }
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_failures_total Failed password and SCRAM logins recorded by the failed-login guard."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_failures_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_failures_total {}",
+                guard.counter(C::Failures)
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_bans_total Bans started by repeated failed logins, by kind."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_bans_total counter");
+            let source_bans = guard.counter(C::SourceBans);
+            let recidive_bans = guard.counter(C::RecidiveBans);
+            for (kind, value) in [
+                ("source", source_bans.saturating_sub(recidive_bans)),
+                ("source_recidive", recidive_bans),
+                ("account_lock", guard.counter(C::AccountLocks)),
+            ] {
+                let _ = writeln!(
+                    body,
+                    "reddb_auth_login_bans_total{{kind=\"{kind}\"}} {value}"
+                );
+            }
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_ban_audits_suppressed_total Bans not written to the control-event ledger because of the ban audit rate limit."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_auth_login_ban_audits_suppressed_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_ban_audits_suppressed_total {}",
+                guard.counter(C::BanAuditsSuppressed)
+            );
+            let (banned_sources, locked_accounts) = guard.active_bans();
+            let (tracked_sources, tracked_accounts) = guard.tracked_keys();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_bans_active Bans in force now, by scope."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_bans_active gauge");
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_bans_active{{scope=\"source\"}} {banned_sources}"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_bans_active{{scope=\"account\"}} {locked_accounts}"
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_guard_tracked_keys Entries held by the failed-login guard, by scope."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_guard_tracked_keys gauge");
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_guard_tracked_keys{{scope=\"source\"}} {tracked_sources}"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_auth_login_guard_tracked_keys{{scope=\"account\"}} {tracked_accounts}"
+            );
         }
 
         // PLAN.md Phase 11.4 — commit waiter outcome counters and

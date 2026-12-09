@@ -1234,6 +1234,12 @@ impl RedDBRuntime {
                 // (old `default.*` provider/model and per-alias base_url shape)
                 // with a didactic error naming the replacement key.
                 crate::ai::validate_ai_config_key_on_write(key)?;
+                // Login protection: bounds-checked here so an invalid value is
+                // refused instead of being ignored at the next reload.
+                let login_settings = crate::auth::login_config::setting(key).is_some();
+                if login_settings {
+                    crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
+                }
                 let control_events_retention = key == super::control_events_retention::CONFIG_KEY;
                 if control_events_retention {
                     let raw = match value {
@@ -1263,6 +1269,9 @@ impl RedDBRuntime {
                             .try_set_config_tree(key, &json_val)
                             .map_err(RedDBError::from)?;
                         update_current_config_value(key, value.clone());
+                        if login_settings {
+                            self.reload_login_settings();
+                        }
                         if control_events_retention {
                             self.apply_control_events_retention()?;
                         }
@@ -1409,6 +1418,15 @@ impl RedDBRuntime {
                     super::impl_config::validate_red_config_content_key("red.config", prefix)?;
                 }
                 self.check_config_read_privilege()?;
+                // Login protection: the value in force and where it comes
+                // from (`env`, `config` or `default`), not just what is
+                // stored in red.config.
+                if let Some(prefix) = prefix
+                    .as_deref()
+                    .filter(|p| *p == "auth.login" || p.starts_with("auth.login."))
+                {
+                    return Ok(self.show_login_settings(query, mode, prefix, as_json));
+                }
                 let store = self.inner.db.store();
                 let all_collections = store.list_collections();
                 if !all_collections.contains(&"red.config".to_string()) {

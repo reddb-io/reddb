@@ -114,7 +114,9 @@ async fn serve_redwire_tcp(
         tokio::spawn(async move {
             let _connection = connection;
             let _permit = _permit;
-            if let Err(err) = handle_standalone(stream, rt, auth, oauth).await {
+            let session = handle_standalone(stream, rt, auth, oauth);
+            let peer_ip = Some(peer.ip());
+            if let Err(err) = crate::wire::admission::with_connection_peer(peer_ip, session).await {
                 tracing::warn!(
                     transport = "redwire",
                     peer = %peer_str,
@@ -229,7 +231,11 @@ async fn serve_redwire_tls(
             };
             match accepted {
                 Ok(tls_stream) => {
-                    if let Err(err) = handle_standalone_tls(tls_stream, rt).await {
+                    let session = handle_standalone_tls(tls_stream, rt);
+                    let peer_ip = Some(peer.ip());
+                    if let Err(err) =
+                        crate::wire::admission::with_connection_peer(peer_ip, session).await
+                    {
                         tracing::warn!(
                             transport = "redwire+tls",
                             peer = %peer_str,
@@ -265,7 +271,9 @@ pub async fn handle_router_connection(
         .node_load_telemetry()
         .accept(ConnectionTransport::RedWire);
     let auth_store = runtime.auth_store();
-    handle_standalone(stream, runtime, auth_store, None).await
+    let peer = stream.peer_addr().ok().map(|addr| addr.ip());
+    let session = handle_standalone(stream, runtime, auth_store, None);
+    crate::wire::admission::with_connection_peer(peer, session).await
 }
 
 /// Consume the RedWire magic byte off an arbitrary async byte stream,

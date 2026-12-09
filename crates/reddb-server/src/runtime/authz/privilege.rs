@@ -1806,6 +1806,9 @@ impl RedDBRuntime {
         // the backup head or switch secret decryption on.
         let lowered = key.to_ascii_lowercase();
         let admin_only = [
+            // Login protection and session lifetime: a write-role principal
+            // must not switch off brute-force protection.
+            "auth.",
             "ai.",
             "backup.",
             "wal.",

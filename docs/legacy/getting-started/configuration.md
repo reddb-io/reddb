@@ -384,8 +384,45 @@ For a container environment override, set
 | Key | Default | Description |
 |:----|:--------|:------------|
 | `auth.enabled` | `false` | Enable authentication |
-| `auth.session_ttl_secs` | `3600` | Session TTL (1 hour) |
+| `auth.session_ttl_secs` | `3600` | Session token lifetime, 60 s to 30 days (`REDDB_AUTH_SESSION_TTL_SECS`) |
 | `auth.require_auth` | `false` | Require auth for all operations |
+| `auth.login.*` | see below | Login rate limit, source bans and account delay |
+
+Every `auth.*` key is admin-only. The login-protection keys and
+`auth.session_ttl_secs` take effect immediately, without a restart, and an
+out-of-range value is refused when it is written (`SET CONFIG` or the HTTP
+config API). Each has an environment variable that **wins over `red.config`**,
+so a platform operator can enforce a protection floor that a database admin
+cannot lower. `SHOW CONFIG auth.login` lists every login-protection setting
+with its effective value and its source (`env`, `config` or `default`).
+
+| Key | Env | Default |
+|:----|:----|:--------|
+| `auth.login.principal.burst` / `.refill_per_sec` | `REDDB_AUTH_LOGIN_PRINCIPAL_BURST` / `_REFILL_PER_SEC` | `10` / `1` |
+| `auth.login.source.burst` / `.refill_per_sec` | `REDDB_AUTH_LOGIN_SOURCE_BURST` / `_REFILL_PER_SEC` | `0` / `2` |
+| `auth.login.scram.burst` / `.refill_per_sec` | `REDDB_AUTH_LOGIN_SCRAM_BURST` / `_REFILL_PER_SEC` | `100` / `1` |
+| `auth.login.max_keys` | `REDDB_AUTH_LOGIN_RATE_MAX_KEYS` | `10000` |
+| `auth.login.ban.source` | `REDDB_AUTH_BAN_SOURCE` | `off` |
+| `auth.login.ban.max_retry` | `REDDB_AUTH_BAN_MAXRETRY` | `5` |
+| `auth.login.ban.find_time_secs` | `REDDB_AUTH_BAN_FINDTIME_SECS` | `600` |
+| `auth.login.ban.ban_time_secs` | `REDDB_AUTH_BAN_BANTIME_SECS` | `600` |
+| `auth.login.ban.factor` | `REDDB_AUTH_BAN_FACTOR` | `1` |
+| `auth.login.ban.max_time_secs` | `REDDB_AUTH_BAN_MAXTIME_SECS` | `86400` |
+| `auth.login.ban.recidive.max_bans` | `REDDB_AUTH_BAN_RECIDIVE_MAXBANS` | `5` |
+| `auth.login.ban.recidive.find_time_secs` | `REDDB_AUTH_BAN_RECIDIVE_FINDTIME_SECS` | `86400` |
+| `auth.login.ban.recidive.ban_time_secs` | `REDDB_AUTH_BAN_RECIDIVE_BANTIME_SECS` | unset (max time) |
+| `auth.login.ban.ignore_cidrs` | `REDDB_AUTH_BAN_IGNORE_CIDRS` | `127.0.0.0/8,::1/128` |
+| `auth.login.account_delay.mode` | `REDDB_AUTH_ACCOUNT_DELAY` | `auto` |
+| `auth.login.account_delay.threshold` | `REDDB_AUTH_ACCOUNT_DELAY_THRESHOLD` | `5` |
+| `auth.login.account_delay.min_ms` / `.max_ms` | `REDDB_AUTH_ACCOUNT_DELAY_MIN_MS` / `_MAX_MS` | `1000` / `30000` |
+| `auth.login.account_delay.failure_reset_secs` | `REDDB_AUTH_ACCOUNT_FAILURE_RESET_SECS` | `900` |
+| `auth.login.account_delay.all_sources_threshold` | `REDDB_AUTH_ACCOUNT_DELAY_ALL_SOURCES_THRESHOLD` | `50` |
+| `auth.login.known_source_ttl_secs` | `REDDB_AUTH_KNOWN_SOURCE_TTL_SECS` | `2592000` |
+| `auth.login.account_lock.failures` / `.secs` | `REDDB_AUTH_ACCOUNT_LOCK_FAILURES` / `_SECS` | `0` / `900` |
+| `auth.login.guard.max_keys` | `REDDB_AUTH_LOGIN_GUARD_MAX_KEYS` | `10000` |
+
+Durations are capped at a year. What each setting does is described in
+[Auth Methods, Tokens & Keys](../security/tokens.md#login-rate-limiting).
 
 ### Control events (`control_events.*`)
 

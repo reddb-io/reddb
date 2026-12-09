@@ -203,6 +203,19 @@ impl RedDBServer {
             None => payload.clone(),
         };
 
+        // Login-protection settings: admin only, bounds-checked, audited
+        // and applied right away.
+        let mut leaves = Vec::new();
+        flatten_json(&key, &value, &mut leaves);
+        let writes: Vec<(String, Option<Value>)> = leaves
+            .iter()
+            .map(|(leaf, json)| (leaf.clone(), Some(config_json_to_value(json))))
+            .collect();
+        let login_settings = match self.runtime.check_login_settings_write(&writes) {
+            Ok(touched) => touched,
+            Err(err) => return login_settings_error(err),
+        };
+
         // If value is an object, set as subtree
         if let JsonValue::Object(_) = &value {
             let store = self.runtime.db().store();
@@ -210,6 +223,9 @@ impl RedDBServer {
                 Ok(count) => count,
                 Err(err) => return json_error(400, err.to_string()),
             };
+            if login_settings {
+                self.runtime.finish_login_settings_write(&writes);
+            }
             let mut obj = Map::new();
             obj.insert("ok".to_string(), JsonValue::Bool(true));
             obj.insert("key".to_string(), JsonValue::String(key));
@@ -217,20 +233,7 @@ impl RedDBServer {
             return json_response(200, JsonValue::Object(obj));
         }
 
-        let store_value = match &value {
-            JsonValue::String(s) => Value::text(s.clone()),
-            JsonValue::Integer(n) => Value::Integer(*n),
-            JsonValue::Number(n) => {
-                if n.fract().abs() < f64::EPSILON {
-                    Value::Integer(*n as i64)
-                } else {
-                    Value::Float(*n)
-                }
-            }
-            JsonValue::Bool(b) => Value::Boolean(*b),
-            JsonValue::Null => Value::Null,
-            other => Value::text(crate::json::to_string(other).unwrap_or_default()),
-        };
+        let store_value = config_json_to_value(&value);
 
         let _ = self
             .entity_use_cases()
@@ -242,6 +245,9 @@ impl RedDBServer {
             metadata: Vec::new(),
         }) {
             Ok(_) => {
+                if login_settings {
+                    self.runtime.finish_login_settings_write(&writes);
+                }
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
                 obj.insert("key".to_string(), JsonValue::String(key));
@@ -263,11 +269,19 @@ impl RedDBServer {
                 ),
             );
         }
+        let writes = [(key.clone(), None)];
+        let login_settings = match self.runtime.check_login_settings_write(&writes) {
+            Ok(touched) => touched,
+            Err(err) => return login_settings_error(err),
+        };
         match self
             .entity_use_cases()
             .delete_kv(RED_CONFIG_COLLECTION, &key)
         {
             Ok(true) => {
+                if login_settings {
+                    self.runtime.finish_login_settings_write(&writes);
+                }
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
                 obj.insert("deleted".to_string(), JsonValue::String(key));
@@ -312,25 +326,21 @@ impl RedDBServer {
             );
         }
 
+        let writes: Vec<(String, Option<Value>)> = pairs
+            .iter()
+            .map(|(key, json)| (key.clone(), Some(config_json_to_value(json))))
+            .collect();
+        let login_settings = match self.runtime.check_login_settings_write(&writes) {
+            Ok(touched) => touched,
+            Err(err) => return login_settings_error(err),
+        };
+
         let mut saved = 0usize;
         for (key, value) in &pairs {
             let _ = self
                 .entity_use_cases()
                 .delete_kv(RED_CONFIG_COLLECTION, key);
-            let store_value = match value {
-                JsonValue::String(s) => Value::text(s.clone()),
-                JsonValue::Integer(n) => Value::Integer(*n),
-                JsonValue::Number(n) => {
-                    if n.fract().abs() < f64::EPSILON {
-                        Value::Integer(*n as i64)
-                    } else {
-                        Value::Float(*n)
-                    }
-                }
-                JsonValue::Bool(b) => Value::Boolean(*b),
-                JsonValue::Null => Value::Null,
-                other => Value::text(crate::json::to_string(other).unwrap_or_default()),
-            };
+            let store_value = config_json_to_value(value);
             if self
                 .entity_use_cases()
                 .create_kv(CreateKvInput {
@@ -345,6 +355,9 @@ impl RedDBServer {
             }
         }
 
+        if login_settings {
+            self.runtime.finish_login_settings_write(&writes);
+        }
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
         object.insert("imported".to_string(), JsonValue::Number(saved as f64));
@@ -2502,6 +2515,36 @@ fn insert_nested(root: &mut Map<String, JsonValue>, parts: &[&str], value: JsonV
 }
 
 /// Flatten a nested JSON object into dot-notation key-value pairs.
+/// The `red.config` value an HTTP config write stores for a JSON scalar.
+fn config_json_to_value(value: &JsonValue) -> Value {
+    match value {
+        JsonValue::String(s) => Value::text(s.clone()),
+        JsonValue::Integer(n) => Value::Integer(*n),
+        JsonValue::Number(n) => {
+            if n.fract().abs() < f64::EPSILON {
+                Value::Integer(*n as i64)
+            } else {
+                Value::Float(*n)
+            }
+        }
+        JsonValue::Bool(b) => Value::Boolean(*b),
+        JsonValue::Null => Value::Null,
+        other => Value::text(crate::json::to_string(other).unwrap_or_default()),
+    }
+}
+
+/// `403` for a caller who may not change login protection, `400` for a
+/// value out of bounds.
+fn login_settings_error(err: crate::RedDBError) -> HttpResponse {
+    let message = err.to_string();
+    let status = if message.contains("permission denied") {
+        403
+    } else {
+        400
+    };
+    json_error(status, message)
+}
+
 fn flatten_json(prefix: &str, value: &JsonValue, out: &mut Vec<(String, JsonValue)>) {
     match value {
         JsonValue::Object(map) => {

@@ -20,7 +20,8 @@ use super::credential_registry::{
     owner_key, session_keys, CredentialRegistry, Grant as SessionGrant,
 };
 use super::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
-use super::login_rate_limit::{LoginRateLimitConfig, LoginRateLimiter};
+use super::login_guard::{LoginBan, LoginBanTarget, LoginGuard, Reservation};
+use super::login_rate_limit::LoginRateLimiter;
 use super::managed_policy::{ManagedPolicyDecision, ManagedPolicyGate, PolicyOp};
 use super::policies::{self as iam_policies, EvalContext, Policy, ResourceRef, SimulationOutcome};
 use super::privileges::{
@@ -223,12 +224,56 @@ pub struct AuthStore {
     /// Token buckets consulted by every password-login transport before
     /// the Argon2 verification. See [`super::login_rate_limit`].
     login_rate_limiter: parking_lot::RwLock<Arc<LoginRateLimiter>>,
+    /// Failure-driven source bans and account delay, consulted before the
+    /// rate limiter. See [`super::login_guard`].
+    login_guard: parking_lot::RwLock<Arc<LoginGuard>>,
+    /// Session lifetime in force: `AuthConfig::session_ttl_secs` unless
+    /// `REDDB_AUTH_SESSION_TTL_SECS` or `auth.session_ttl_secs` says
+    /// otherwise. See [`super::login_config`].
+    session_ttl_secs: AtomicU64,
+    /// Effective login-protection settings and their sources, as last
+    /// resolved. Read by `SHOW CONFIG auth.login` and the admin listing.
+    login_settings: parking_lot::RwLock<Arc<Vec<super::login_config::Effective>>>,
     /// Password verifications run by login since construction.
     password_verifications: AtomicU64,
     /// Per-principal count of durable-grant revocations. Bumped under the
     /// user-map write lock; a login compares it around its out-of-lock
     /// grant write so a revocation that lands in between wins.
     durable_revocations: parking_lot::Mutex<HashMap<UserId, u64>>,
+}
+
+/// An admitted login attempt. Settle it with
+/// [`AuthStore::record_login_outcome`]; dropped unsettled (a bucket
+/// refusal, an aborted exchange, a client that hung up), it releases its
+/// in-flight reservation in the failed-login guard, so an attempt that
+/// never reaches a verdict can never count as a failure.
+pub struct LoginAttempt {
+    guard: Arc<LoginGuard>,
+    limiter: Arc<LoginRateLimiter>,
+    id: UserId,
+    principal: String,
+    source: Option<std::net::IpAddr>,
+    reservation: Reservation,
+    scram: bool,
+    settled: bool,
+}
+
+impl Drop for LoginAttempt {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.guard
+                .release(&self.principal, self.source, self.reservation);
+        }
+    }
+}
+
+impl std::fmt::Debug for LoginAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginAttempt")
+            .field("principal", &self.id)
+            .field("scram", &self.scram)
+            .finish_non_exhaustive()
+    }
 }
 
 /// RAII reservation for a long-lived wire connection. Dropping the lease
@@ -453,6 +498,9 @@ impl AuthStore {
     // -----------------------------------------------------------------
 
     pub fn new(config: AuthConfig) -> Self {
+        // The environment alone until the runtime layers `red.config` on
+        // top (see `apply_login_settings`).
+        let resolved = super::login_config::resolve_from_env(config.session_ttl_secs);
         Self {
             users: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
@@ -486,8 +534,11 @@ impl AuthStore {
             ),
             control_events: RwLock::new(None),
             login_rate_limiter: parking_lot::RwLock::new(Arc::new(LoginRateLimiter::new(
-                LoginRateLimitConfig::from_env(),
+                resolved.limiter,
             ))),
+            login_guard: parking_lot::RwLock::new(Arc::new(LoginGuard::new(resolved.guard))),
+            session_ttl_secs: AtomicU64::new(resolved.session_ttl_secs),
+            login_settings: parking_lot::RwLock::new(Arc::new(resolved.effective)),
             password_verifications: AtomicU64::new(0),
             durable_revocations: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -503,16 +554,90 @@ impl AuthStore {
         *self.login_rate_limiter.write() = Arc::new(limiter);
     }
 
+    /// Apply resolved login-protection settings in place: the limiter and
+    /// the guard keep their buckets, bans and failures, and take the new
+    /// limits from the next attempt. Called on boot and whenever an
+    /// `auth.login.*` or `auth.session_ttl_secs` config value changes.
+    pub fn apply_login_settings(&self, resolved: super::login_config::Resolved) {
+        self.login_rate_limiter().reconfigure(resolved.limiter);
+        self.login_guard().reconfigure(resolved.guard);
+        self.session_ttl_secs
+            .store(resolved.session_ttl_secs, Ordering::Relaxed);
+        *self.login_settings.write() = Arc::new(resolved.effective);
+    }
+
+    /// Effective login-protection settings and where each came from.
+    pub fn login_settings(&self) -> Arc<Vec<super::login_config::Effective>> {
+        Arc::clone(&self.login_settings.read())
+    }
+
+    /// Default session lifetime, before the environment and `red.config`.
+    pub fn default_session_ttl_secs(&self) -> u64 {
+        self.config.session_ttl_secs
+    }
+
+    /// Session lifetime in force.
+    pub fn session_ttl_secs(&self) -> u64 {
+        self.session_ttl_secs.load(Ordering::Relaxed)
+    }
+
+    /// The failed-login guard shared by every password and SCRAM transport.
+    pub fn login_guard(&self) -> Arc<LoginGuard> {
+        Arc::clone(&self.login_guard.read())
+    }
+
+    /// Replace the failed-login guard (tests, or a config reload).
+    pub fn set_login_guard(&self, guard: LoginGuard) {
+        *self.login_guard.write() = Arc::new(guard);
+    }
+
     /// Admit one password-login attempt for `(tenant_id, username)` from
     /// `source`. Transports call this before any credential work so a
-    /// throttled attempt costs neither an Argon2 verification nor a
-    /// control-event ledger append. Never bans: an empty bucket refills.
+    /// refused attempt costs neither an Argon2 verification nor a
+    /// control-event ledger append. The failed-login guard (source ban,
+    /// account delay or lock) is consulted first, then the token buckets,
+    /// so a banned caller spends no token. `source` must be the real
+    /// client address (the transport peer), never a forwarded header.
+    /// Hand the returned attempt to [`Self::record_login_outcome`]; dropped
+    /// without an outcome, it is released.
     pub fn admit_login(
         &self,
         tenant_id: Option<&str>,
         username: &str,
         source: Option<std::net::IpAddr>,
-    ) -> Result<(), AuthError> {
+    ) -> Result<LoginAttempt, AuthError> {
+        let attempt = self.admit_guarded(tenant_id, username, source, false)?;
+        // Refused here, the attempt is dropped and its reservation released.
+        self.login_rate_limiter
+            .read()
+            .check(&attempt.principal, source)
+            .map_err(AuthError::RateLimited)?;
+        Ok(attempt)
+    }
+
+    /// Admit one SCRAM exchange: the failed-login guard, then the SCRAM
+    /// bucket of the rate limit, whose token a successful exchange refunds.
+    pub fn admit_scram_login(
+        &self,
+        tenant_id: Option<&str>,
+        username: &str,
+        source: Option<std::net::IpAddr>,
+    ) -> Result<LoginAttempt, AuthError> {
+        let attempt = self.admit_guarded(tenant_id, username, source, true)?;
+        self.login_rate_limiter
+            .read()
+            .check_scram(&attempt.principal)
+            .map_err(AuthError::RateLimited)?;
+        Ok(attempt)
+    }
+
+    fn admit_guarded(
+        &self,
+        tenant_id: Option<&str>,
+        username: &str,
+        source: Option<std::net::IpAddr>,
+        scram: bool,
+    ) -> Result<LoginAttempt, AuthError> {
         // No account can be named this long; refuse before the name reaches
         // the buckets or the ledger, with the same error as a bad password.
         if username.len() > MAX_LOGIN_USERNAME_BYTES
@@ -520,11 +645,194 @@ impl AuthStore {
         {
             return Err(AuthError::InvalidCredentials);
         }
-        let principal = UserId::from_parts(tenant_id, username).to_string();
-        self.login_rate_limiter
-            .read()
+        let principal = super::login_rate_limit::login_principal(tenant_id, username);
+        let guard = self.login_guard();
+        let reservation = guard
             .check(&principal, source)
-            .map_err(AuthError::RateLimited)
+            .map_err(AuthError::RateLimited)?;
+        Ok(LoginAttempt {
+            guard,
+            limiter: self.login_rate_limiter(),
+            id: UserId::from_parts(tenant_id, username),
+            principal,
+            source,
+            reservation,
+            scram,
+            settled: false,
+        })
+    }
+
+    /// Feed a login outcome to the failed-login guard. Only
+    /// `InvalidCredentials` (wrong password or proof, unknown or disabled
+    /// account) counts as a failure; a success clears the account's
+    /// consecutive failures (and refunds a SCRAM token); any other error
+    /// (expired account, connection limit, ledger outage) only releases the
+    /// attempt.
+    pub fn record_login_outcome<T>(
+        &self,
+        mut attempt: LoginAttempt,
+        outcome: &Result<T, AuthError>,
+    ) {
+        attempt.settled = true;
+        let guard = &attempt.guard;
+        match outcome {
+            Ok(_) => {
+                guard.record_success(&attempt.principal, attempt.source, attempt.reservation);
+                if attempt.scram {
+                    attempt.limiter.refund_scram(&attempt.principal);
+                }
+            }
+            Err(AuthError::InvalidCredentials) => {
+                for ban in
+                    guard.record_failure(&attempt.principal, attempt.source, attempt.reservation)
+                {
+                    self.report_login_ban(&ban, &attempt.id);
+                }
+            }
+            Err(_) => guard.release(&attempt.principal, attempt.source, attempt.reservation),
+        }
+    }
+
+    /// Admit, run `login`, and record its outcome: the whole guarded
+    /// password-login sequence for transports that verify synchronously.
+    pub fn guarded_password_login<T>(
+        &self,
+        tenant_id: Option<&str>,
+        username: &str,
+        source: Option<std::net::IpAddr>,
+        login: impl FnOnce() -> Result<T, AuthError>,
+    ) -> Result<T, AuthError> {
+        let attempt = self.admit_login(tenant_id, username, source)?;
+        let outcome = login();
+        self.record_login_outcome(attempt, &outcome);
+        outcome
+    }
+
+    /// Record an operator lifting login bans: one warning and one ledger
+    /// event naming the actor and what was released.
+    pub fn report_login_guard_release(
+        &self,
+        actor: Option<&UserId>,
+        target: &str,
+        released: usize,
+    ) {
+        tracing::warn!(
+            target: "reddb::security",
+            actor = %actor.map_or_else(|| "admin-token".to_string(), UserId::to_string),
+            target,
+            released,
+            "operator released failed-login guard entries"
+        );
+        let Some(configured) = self.configured_control_events() else {
+            return;
+        };
+        let ctx = ControlEventCtx {
+            actor: match actor {
+                Some(id) => crate::runtime::control_events::ActorRef::User(id),
+                None => crate::runtime::control_events::ActorRef::System("admin_token"),
+            },
+            scope: actor.and_then(|id| id.tenant.as_deref()).map(Cow::Borrowed),
+            request_id: None,
+            trace_id: None,
+        };
+        let mut fields: HashMap<String, Sensitivity> = HashMap::new();
+        fields.insert(
+            "released".to_string(),
+            Sensitivity::raw(released.to_string()),
+        );
+        let event = ControlEvent {
+            kind: EventKind::AuthLoginBanRelease,
+            outcome: Outcome::Allowed,
+            action: Cow::Borrowed(EventKind::AuthLoginBanRelease.as_str()),
+            resource: Some(target.to_string()),
+            reason: None,
+            matched_policy_id: None,
+            fields,
+        };
+        if let Err(err) = configured.ledger.emit(&ctx, event) {
+            tracing::warn!(
+                target: "reddb::security",
+                error = %err,
+                "control-event ledger refused a login ban release event"
+            );
+        }
+    }
+
+    /// One warning and (rate-limited) one ledger event per ban started,
+    /// never per refused attempt.
+    fn report_login_ban(&self, ban: &LoginBan, id: &UserId) {
+        let (scope, resource) = match ban.target {
+            LoginBanTarget::Source(ip) => ("source", format!("source:{ip}")),
+            LoginBanTarget::Account => ("account", format!("principal:{id}")),
+        };
+        if !ban.audit {
+            tracing::debug!(
+                target: "reddb::security",
+                scope,
+                resource = %resource,
+                "login ban started (audit rate-limited)"
+            );
+            return;
+        }
+        tracing::warn!(
+            target: "reddb::security",
+            scope,
+            resource = %resource,
+            ban_secs = ban.duration.as_secs(),
+            ban_number = ban.ban_number,
+            recidive = ban.recidive,
+            unaudited_bans_since_last = ban.audit_suppressed,
+            "login ban started after repeated failed logins"
+        );
+        let Some(configured) = self.configured_control_events() else {
+            return;
+        };
+        let actor = match ban.target {
+            LoginBanTarget::Source(_) => {
+                crate::runtime::control_events::ActorRef::System("login_guard")
+            }
+            LoginBanTarget::Account => crate::runtime::control_events::ActorRef::User(id),
+        };
+        let ctx = ControlEventCtx {
+            actor,
+            scope: id.tenant.as_deref().map(Cow::Borrowed),
+            request_id: None,
+            trace_id: None,
+        };
+        let mut fields: HashMap<String, Sensitivity> = HashMap::new();
+        fields.insert("scope".to_string(), Sensitivity::raw(scope));
+        fields.insert(
+            "ban_secs".to_string(),
+            Sensitivity::raw(ban.duration.as_secs().to_string()),
+        );
+        fields.insert(
+            "ban_number".to_string(),
+            Sensitivity::raw(ban.ban_number.to_string()),
+        );
+        fields.insert(
+            "recidive".to_string(),
+            Sensitivity::raw(ban.recidive.to_string()),
+        );
+        fields.insert(
+            "unaudited_bans_since_last".to_string(),
+            Sensitivity::raw(ban.audit_suppressed.to_string()),
+        );
+        let event = ControlEvent {
+            kind: EventKind::AuthLoginBan,
+            outcome: Outcome::Denied,
+            action: Cow::Borrowed(EventKind::AuthLoginBan.as_str()),
+            resource: Some(resource),
+            reason: Some("repeated failed logins".to_string()),
+            matched_policy_id: None,
+            fields,
+        };
+        if let Err(err) = configured.ledger.emit(&ctx, event) {
+            tracing::warn!(
+                target: "reddb::security",
+                error = %err,
+                "control-event ledger refused a login ban event"
+            );
+        }
     }
 
     fn durable_revocation_count(&self, id: &UserId) -> u64 {
@@ -2457,7 +2765,7 @@ impl AuthStore {
             tenant_id: user.tenant_id.clone(),
             role: user.role,
             created_at: now,
-            expires_at: now + (self.config.session_ttl_secs as u128 * 1000),
+            expires_at: now + (u128::from(self.session_ttl_secs()) * 1000),
         };
 
         // The durable grant is stamped with the account and role read under
@@ -6850,6 +7158,359 @@ mod tests {
             .admit_login(None, &"u".repeat(MAX_LOGIN_USERNAME_BYTES), None)
             .expect("the limit itself is accepted");
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
+    }
+
+    /// Failed-login guard wired into the store: refusals happen before the
+    /// Argon2 verification and the ledger, successes are never punished,
+    /// one ledger event per ban, and unknown accounts look like known ones.
+    mod login_guard_integration {
+        use super::*;
+        use crate::auth::login_guard::{
+            AccountDelayMode, AccountGuardConfig, LoginGuard, LoginGuardConfig, SourceBanConfig,
+        };
+        use crate::auth::login_rate_limit::tests::ManualClock;
+        use crate::auth::login_rate_limit::{
+            BucketLimit, LoginRateLimitConfig, LoginRateLimiter, LoginRateScope,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::Duration;
+
+        fn src(last: u8) -> Option<IpAddr> {
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, last)))
+        }
+
+        fn store_with_guard(
+            clock: Arc<ManualClock>,
+            source_max_retry: u32,
+            delay_threshold: u32,
+        ) -> (AuthStore, Arc<RecordingLedger>) {
+            let store = AuthStore::new(test_config());
+            store.create_user("alice", "right", Role::Read).unwrap();
+            store.create_user("bob", "right", Role::Read).unwrap();
+            // Volume buckets off: this module tests the failure layer alone.
+            store.set_login_rate_limiter(LoginRateLimiter::new(LoginRateLimitConfig {
+                principal: BucketLimit {
+                    burst: 0,
+                    refill_per_sec: 0.0,
+                },
+                ..LoginRateLimitConfig::default()
+            }));
+            store.set_login_guard(LoginGuard::with_clock(
+                LoginGuardConfig {
+                    source: SourceBanConfig {
+                        enabled: source_max_retry > 0,
+                        max_retry: source_max_retry,
+                        ..SourceBanConfig::default()
+                    },
+                    account: AccountGuardConfig {
+                        delay_mode: AccountDelayMode::On,
+                        delay_threshold,
+                        ..AccountGuardConfig::default()
+                    },
+                    ..LoginGuardConfig::default()
+                },
+                clock,
+            ));
+            let ledger = Arc::new(RecordingLedger(std::sync::Mutex::new(Vec::new())));
+            store.configure_control_events(
+                ledger.clone(),
+                crate::runtime::control_events::ControlEventConfig::default(),
+            );
+            (store, ledger)
+        }
+
+        fn login(
+            store: &AuthStore,
+            user: &str,
+            password: &str,
+            source: Option<IpAddr>,
+        ) -> Result<Session, AuthError> {
+            store.guarded_password_login(None, user, source, || {
+                store.authenticate_active(None, user, password)
+            })
+        }
+
+        fn refusal_scope(result: Result<Session, AuthError>) -> Option<LoginRateScope> {
+            match result {
+                Err(AuthError::RateLimited(limited)) => Some(limited.scope),
+                _ => None,
+            }
+        }
+
+        #[test]
+        fn account_delay_refuses_before_the_hash_and_the_ledger() {
+            let clock = ManualClock::new();
+            let (store, ledger) = store_with_guard(clock.clone(), 0, 2);
+            for _ in 0..2 {
+                assert!(matches!(
+                    login(&store, "alice", "wrong", src(1)),
+                    Err(AuthError::InvalidCredentials)
+                ));
+            }
+            let hashes = store.password_verification_count();
+            let events = ledger.0.lock().unwrap().len();
+            for _ in 0..20 {
+                assert_eq!(
+                    refusal_scope(login(&store, "alice", "right", src(1))),
+                    Some(LoginRateScope::AccountDelay)
+                );
+            }
+            assert_eq!(store.password_verification_count(), hashes, "no Argon2");
+            assert_eq!(ledger.0.lock().unwrap().len(), events, "no ledger append");
+            // After the delay, the right password gets in and clears it.
+            clock.advance(Duration::from_secs(1));
+            login(&store, "alice", "right", src(1)).expect("delay served");
+            login(&store, "alice", "right", src(1)).expect("cleared by success");
+        }
+
+        #[test]
+        fn successful_logins_are_never_punished() {
+            let clock = ManualClock::new();
+            let (store, _) = store_with_guard(clock, 3, 3);
+            for _ in 0..20 {
+                login(&store, "alice", "right", src(1)).expect("success never counts");
+            }
+            assert_eq!(
+                store
+                    .login_guard()
+                    .counter(crate::auth::login_guard::LoginGuardCounter::Failures),
+                0
+            );
+        }
+
+        #[test]
+        fn source_ban_spans_accounts_and_is_audited_once() {
+            let clock = ManualClock::new();
+            let (store, ledger) = store_with_guard(clock.clone(), 3, 0);
+            // Password spraying: one failure per account from one source.
+            for user in ["alice", "bob", "nobody"] {
+                assert!(matches!(
+                    login(&store, user, "guess", src(7)),
+                    Err(AuthError::InvalidCredentials)
+                ));
+            }
+            let hashes = store.password_verification_count();
+            for _ in 0..50 {
+                assert_eq!(
+                    refusal_scope(login(&store, "bob", "right", src(7))),
+                    Some(LoginRateScope::SourceBan)
+                );
+            }
+            assert_eq!(store.password_verification_count(), hashes);
+            let bans = ledger
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(kind, _)| kind == "auth.login_ban")
+                .count();
+            assert_eq!(bans, 1, "one audit event per ban, not per refusal");
+            // Other sources and the same accounts elsewhere are unaffected.
+            login(&store, "bob", "right", src(8)).expect("other source");
+            clock.advance(Duration::from_secs(600));
+            login(&store, "bob", "right", src(7)).expect("ban expired");
+        }
+
+        #[test]
+        fn unknown_accounts_are_delayed_exactly_like_existing_ones() {
+            let clock = ManualClock::new();
+            let (store, _) = store_with_guard(clock, 0, 3);
+            let trace = |user: &str| {
+                (0..6)
+                    .map(|_| refusal_scope(login(&store, user, "wrong", None)))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(trace("alice"), trace("nobody"));
+        }
+
+        #[test]
+        fn errors_other_than_bad_credentials_are_not_failures() {
+            let clock = ManualClock::new();
+            let (store, _) = store_with_guard(clock, 1, 1);
+            for _ in 0..5 {
+                let attempt = store.admit_login(None, "alice", src(1)).unwrap();
+                let outcome: Result<(), AuthError> = Err(AuthError::Internal("ledger down".into()));
+                store.record_login_outcome(attempt, &outcome);
+                let attempt = store.admit_login(None, "alice", src(1)).unwrap();
+                let outcome: Result<(), AuthError> = Err(AuthError::Forbidden("expired".into()));
+                store.record_login_outcome(attempt, &outcome);
+            }
+            login(&store, "alice", "right", src(1)).expect("nothing counted");
+        }
+
+        /// Second round of the #3281 review, inverted: SCRAM pools are not
+        /// throttled, and attempts that end without a credential verdict
+        /// never count as failures.
+        mod review_3281_delta {
+            use super::*;
+            use crate::auth::login_guard::LoginGuardCounter;
+
+            const SRC: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
+
+            /// Trusted-source config (REDDB_AUTH_BAN_SOURCE=on, delay Auto).
+            fn store(bucket_burst: u32) -> AuthStore {
+                let store = AuthStore::new(test_config());
+                store.create_user("svc", "right", Role::Read).unwrap();
+                store.set_login_rate_limiter(LoginRateLimiter::new(LoginRateLimitConfig {
+                    principal: BucketLimit {
+                        burst: bucket_burst,
+                        refill_per_sec: 0.0001,
+                    },
+                    ..LoginRateLimitConfig::default()
+                }));
+                store.set_login_guard(LoginGuard::new(LoginGuardConfig {
+                    source: SourceBanConfig {
+                        enabled: true,
+                        ..SourceBanConfig::default()
+                    },
+                    ..LoginGuardConfig::default()
+                }));
+                store
+            }
+
+            fn scope<T>(result: Result<T, AuthError>) -> Option<LoginRateScope> {
+                match result {
+                    Err(AuthError::RateLimited(limited)) => Some(limited.scope),
+                    _ => None,
+                }
+            }
+
+            /// A pool of 50 SCRAM connections of one principal opening at
+            /// once, all with the right proof, is admitted whole, and keeps
+            /// being admitted: successes refund their token.
+            #[test]
+            fn review_scram_pool_vs_default_bucket() {
+                let store = AuthStore::new(test_config());
+                store.create_user("svc", "right", Role::Read).unwrap();
+                for _round in 0..20 {
+                    let pool: Vec<LoginAttempt> = (0..50)
+                        .filter_map(|_| store.admit_scram_login(None, "svc", None).ok())
+                        .collect();
+                    assert_eq!(pool.len(), 50);
+                    for attempt in pool {
+                        store.record_login_outcome::<()>(attempt, &Ok(()));
+                    }
+                }
+                // Failed proofs are still charged.
+                let mut failures = 0;
+                while let Ok(attempt) = store.admit_scram_login(None, "svc", None) {
+                    store.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
+                    failures += 1;
+                }
+                // The burst, plus whatever refilled at 1/s while looping.
+                let burst = crate::auth::login_rate_limit::DEFAULT_SCRAM_BURST;
+                assert!((burst..burst + 3).contains(&failures), "{failures}");
+            }
+
+            /// A pool of 20 in flight from one trusted source with the right
+            /// password is never delayed by its own attempts.
+            #[test]
+            fn review_pool_refused_by_its_own_in_flight_attempts() {
+                let store = store(1000);
+                let pool: Vec<LoginAttempt> = (0..20)
+                    .filter_map(|_| store.admit_login(None, "svc", SRC).ok())
+                    .collect();
+                assert_eq!(pool.len(), 20);
+            }
+
+            /// Attempts the volume bucket refuses release their reservation:
+            /// a client retrying with the right password is throttled by the
+            /// bucket only, never delayed by the guard.
+            #[test]
+            fn review_phantom_pending_from_bucket_refusals() {
+                let store = store(1);
+                let ok = store.guarded_password_login(None, "svc", SRC, || {
+                    store.authenticate_active(None, "svc", "right")
+                });
+                assert!(ok.is_ok());
+                for _ in 0..8 {
+                    assert_eq!(
+                        scope(store.admit_login(None, "svc", SRC)),
+                        Some(LoginRateScope::Principal)
+                    );
+                }
+                assert_eq!(store.login_guard().counter(LoginGuardCounter::Failures), 0);
+            }
+
+            /// Non-credential errors (expired account, CONNECTION LIMIT,
+            /// ledger outage) release the attempt, also after a real failure.
+            #[test]
+            fn review_phantom_pending_from_non_credential_errors() {
+                let store = store(1000);
+                let attempt = store.admit_login(None, "svc", SRC).unwrap();
+                store.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
+                for _ in 0..50 {
+                    let attempt = store
+                        .admit_login(None, "svc", SRC)
+                        .expect("only one real failure");
+                    let outcome: Result<(), AuthError> =
+                        Err(AuthError::Forbidden("connection limit".into()));
+                    store.record_login_outcome(attempt, &outcome);
+                }
+                // Dropped attempts (an abandoned SCRAM exchange) too.
+                for _ in 0..50 {
+                    drop(store.admit_scram_login(None, "svc", SRC).expect("released"));
+                }
+            }
+
+            /// The reviewer's first-round burst, through the whole admission:
+            /// the first burst is bounded by the volume bucket, later ones
+            /// by the in-flight count.
+            #[test]
+            fn adv_parallel_burst_below_threshold_then_reset() {
+                let store = AuthStore::new(test_config());
+                store.set_login_guard(LoginGuard::new(LoginGuardConfig {
+                    account: AccountGuardConfig {
+                        delay_mode: AccountDelayMode::On,
+                        ..AccountGuardConfig::default()
+                    },
+                    ..LoginGuardConfig::default()
+                }));
+                let burst = crate::auth::login_rate_limit::DEFAULT_PRINCIPAL_BURST as usize;
+                let pool: Vec<LoginAttempt> = (0..1_000)
+                    .filter_map(|_| store.admit_login(None, "alice", None).ok())
+                    .collect();
+                assert_eq!(pool.len(), burst, "first burst bounded by the bucket");
+                for attempt in pool {
+                    store.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
+                }
+                let pool: Vec<LoginAttempt> = (0..1_000)
+                    .filter_map(|_| store.admit_login(None, "alice", None).ok())
+                    .collect();
+                assert!(pool.is_empty(), "delay after the burst");
+            }
+        }
+
+        /// Review of #3281: `(None, "acme/alice")` rendered like
+        /// `(Some("acme"), "alice")`, so one account's success cleared the
+        /// other's delay.
+        #[test]
+        fn tenant_and_platform_namesakes_never_share_guard_state() {
+            let clock = ManualClock::new();
+            let (store, _) = store_with_guard(clock, 0, 2);
+            store
+                .create_user("acme/alice", "right", Role::Read)
+                .unwrap();
+            store
+                .create_user_in_tenant(Some("acme"), "alice", "right", Role::Read)
+                .unwrap();
+            let tenant_login = |password: &str| {
+                store.guarded_password_login(Some("acme"), "alice", None, || {
+                    store.authenticate_active(Some("acme"), "alice", password)
+                })
+            };
+            assert!(tenant_login("wrong").is_err());
+            assert!(tenant_login("wrong").is_err());
+            assert!(matches!(
+                tenant_login("right"),
+                Err(AuthError::RateLimited(_))
+            ));
+            login(&store, "acme/alice", "right", None).expect("platform namesake");
+            assert!(matches!(
+                tenant_login("right"),
+                Err(AuthError::RateLimited(_))
+            ));
+        }
     }
 
     #[test]

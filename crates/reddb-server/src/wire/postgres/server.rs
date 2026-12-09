@@ -384,7 +384,9 @@ pub async fn start_pg_wire_listener_on(
         tokio::spawn(async move {
             let _connection = connection;
             let _permit = permit;
-            if let Err(e) = handle_connection(stream, rt, cfg, acceptor, sessions).await {
+            let session = handle_connection(stream, rt, cfg, acceptor, sessions);
+            let peer_ip = Some(peer.ip());
+            if let Err(e) = crate::wire::admission::with_connection_peer(peer_ip, session).await {
                 tracing::warn!(
                     transport = "pg-wire",
                     peer = %peer_str,
@@ -1858,9 +1860,32 @@ where
     if config.scram_auth {
         let principal =
             crate::auth::UserId::from_parts(params.get("tenant"), params.get("user").unwrap_or(""));
-        let context =
-            super::scram::authenticate(stream, &auth_store, principal, tls.and_then(|tls| tls.0))
-                .await?;
+        let source = crate::wire::admission::connection_peer();
+        // Refused before the SASL exchange starts: no salt, no proof check.
+        let attempt = match auth_store.admit_scram_login(
+            principal.tenant.as_deref(),
+            &principal.username,
+            source,
+        ) {
+            Ok(attempt) => attempt,
+            Err(err @ crate::auth::AuthError::RateLimited(_)) => {
+                send_error(stream, "53400", &err.to_string()).await?;
+                return Ok(None);
+            }
+            Err(_) => {
+                send_error(stream, "28P01", "password authentication failed").await?;
+                return Ok(None);
+            }
+        };
+        // An exchange that errors out drops `attempt`, which releases it.
+        let context = super::scram::authenticate(
+            stream,
+            &auth_store,
+            principal,
+            tls.and_then(|tls| tls.0),
+            attempt,
+        )
+        .await?;
         return Ok(context.map(Some));
     }
     if tls.is_none() && !is_loopback_bind(&config.bind_addr) {
@@ -1887,22 +1912,18 @@ where
         return Ok(None);
     };
     // Throttled before the Argon2 verification; the error names neither
-    // the account nor whether it exists.
-    match auth_store.admit_login(tenant, username, None) {
-        Ok(()) => {}
+    // the account nor whether it exists. A missing user and a wrong password
+    // both surface as the same error class — no user-existence oracle leaks
+    // over the wire.
+    let source = crate::wire::admission::connection_peer();
+    let (session, lease) = match auth_store.guarded_password_login(tenant, username, source, || {
+        auth_store.authenticate_connection(tenant, username, &password)
+    }) {
+        Ok(authenticated) => authenticated,
         Err(err @ crate::auth::AuthError::RateLimited(_)) => {
             send_error(stream, "53400", &err.to_string()).await?;
             return Ok(None);
         }
-        Err(_) => {
-            send_error(stream, "28P01", "password authentication failed").await?;
-            return Ok(None);
-        }
-    }
-    // A missing user and a wrong password both surface as the same error
-    // class below — no user-existence oracle leaks over the wire.
-    let (session, lease) = match auth_store.authenticate_connection(tenant, username, &password) {
-        Ok(authenticated) => authenticated,
         Err(_) => {
             send_error(stream, "28P01", "password authentication failed").await?;
             return Ok(None);
@@ -3544,6 +3565,14 @@ mod tests {
     async fn assert_pg_password_rejected(auth: Arc<AuthStore>, username: &str, password: &str) {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         runtime.set_auth_store(auth);
+        assert_pg_password_rejected_on(runtime, username, password).await;
+    }
+
+    async fn assert_pg_password_rejected_on(
+        runtime: Arc<RedDBRuntime>,
+        username: &str,
+        password: &str,
+    ) {
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -3618,6 +3647,175 @@ mod tests {
         let mut eof = [0u8; 1];
         assert_eq!(client_io.read(&mut eof).await.unwrap(), 0);
         server.await.unwrap();
+    }
+
+    /// Start a SCRAM login from `peer` and send a proof that is always
+    /// wrong. Returns the SQLSTATE the server ends with and whether it sent
+    /// a SASL challenge first.
+    async fn pg_scram_bad_proof(
+        runtime: Arc<RedDBRuntime>,
+        peer: std::net::IpAddr,
+        username: &str,
+    ) -> (bool, String) {
+        let config = Arc::new(PgWireConfig {
+            scram_auth: true,
+            ..PgWireConfig::default()
+        });
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(crate::wire::admission::with_connection_peer(
+            Some(peer),
+            async move {
+                let _ =
+                    handle_connection(server_io, runtime, config, None, Default::default()).await;
+            },
+        ));
+        write_startup_params(&mut client_io, &[("user", username)]).await;
+        let (tag, body) = read_backend_frame(&mut client_io).await;
+        if tag == b'E' {
+            server.await.unwrap();
+            return (
+                false,
+                error_response_field(&body, b'C').unwrap().to_string(),
+            );
+        }
+        assert_eq!(tag, b'R');
+        assert_eq!(i32::from_be_bytes(body[..4].try_into().unwrap()), 10);
+        let first = b"n,,n=,r=clientnonce";
+        let mut initial = b"SCRAM-SHA-256\0".to_vec();
+        initial.extend_from_slice(&(first.len() as i32).to_be_bytes());
+        initial.extend_from_slice(first);
+        write_frontend_frame(&mut client_io, b'p', initial).await;
+        let (tag, body) = read_backend_frame(&mut client_io).await;
+        assert_eq!(tag, b'R');
+        assert_eq!(i32::from_be_bytes(body[..4].try_into().unwrap()), 11);
+        let server_first = std::str::from_utf8(&body[4..]).unwrap();
+        let nonce = server_first
+            .split(',')
+            .find_map(|attr| attr.strip_prefix("r="))
+            .unwrap();
+        let proof = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode([0u8; 32])
+        };
+        let last = format!("c=biws,r={nonce},p={proof}");
+        write_frontend_frame(&mut client_io, b'p', last.into_bytes()).await;
+        let (tag, body) = read_backend_frame(&mut client_io).await;
+        assert_eq!(tag, b'E');
+        server.await.unwrap();
+        (true, error_response_field(&body, b'C').unwrap().to_string())
+    }
+
+    /// PG SCRAM had no throttle: a failed proof now counts, and a delayed
+    /// `(account, source)` or banned source is refused before the SASL
+    /// exchange, while the owner from another address is not.
+    #[tokio::test]
+    async fn pgwire_scram_failures_are_guarded_before_the_sasl_exchange() {
+        use crate::auth::login_guard::{
+            AccountGuardConfig, LoginGuard, LoginGuardConfig, SourceBanConfig,
+        };
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("alice", "secret", Role::Write).unwrap();
+        // Attaching the store applies the environment and red.config; the
+        // test's guard goes on afterwards.
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        runtime.set_auth_store(auth.clone());
+        auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
+            source: SourceBanConfig {
+                enabled: true,
+                max_retry: 2,
+                ..SourceBanConfig::default()
+            },
+            account: AccountGuardConfig {
+                delay_threshold: 1,
+                min_delay: std::time::Duration::from_secs(60),
+                max_delay: std::time::Duration::from_secs(60),
+                ..AccountGuardConfig::default()
+            },
+            ..LoginGuardConfig::default()
+        }));
+        let attacker: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        let other: std::net::IpAddr = "203.0.113.6".parse().unwrap();
+
+        assert_eq!(
+            pg_scram_bad_proof(runtime.clone(), attacker, "alice").await,
+            (true, "28P01".to_string())
+        );
+        // The attacker's (alice, address) is delayed: refused before any
+        // challenge...
+        assert_eq!(
+            pg_scram_bad_proof(runtime.clone(), attacker, "alice").await,
+            (false, "53400".to_string())
+        );
+        // ...while alice from another address still gets her challenge.
+        assert_eq!(
+            pg_scram_bad_proof(runtime.clone(), other, "alice").await,
+            (true, "28P01".to_string())
+        );
+        // A second failure from the attacker (unknown account) bans it.
+        assert_eq!(
+            pg_scram_bad_proof(runtime.clone(), attacker, "nobody").await,
+            (true, "28P01".to_string())
+        );
+        assert_eq!(
+            pg_scram_bad_proof(runtime.clone(), attacker, "carol").await,
+            (false, "53400".to_string())
+        );
+        // Another address still gets its challenge (and, at its second
+        // failure, its own ban).
+        assert_eq!(
+            pg_scram_bad_proof(runtime.clone(), other, "carol").await,
+            (true, "28P01".to_string())
+        );
+    }
+
+    /// The cleartext path counts failures through the same guard, and the
+    /// refusal comes before the Argon2 verification.
+    #[tokio::test]
+    async fn pgwire_cleartext_delay_refuses_before_the_hash() {
+        use crate::auth::login_guard::{
+            AccountDelayMode, AccountGuardConfig, LoginGuard, LoginGuardConfig,
+        };
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("alice", "secret", Role::Write).unwrap();
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        runtime.set_auth_store(auth.clone());
+        auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
+            account: AccountGuardConfig {
+                delay_mode: AccountDelayMode::On,
+                delay_threshold: 1,
+                min_delay: std::time::Duration::from_secs(60),
+                max_delay: std::time::Duration::from_secs(60),
+                ..AccountGuardConfig::default()
+            },
+            ..LoginGuardConfig::default()
+        }));
+        assert_pg_password_rejected_on(runtime.clone(), "alice", "wrong").await;
+        let hashes = auth.password_verification_count();
+
+        let config = Arc::new(PgWireConfig::default());
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            handle_connection(server_io, runtime, config, None, Default::default())
+                .await
+                .unwrap();
+        });
+        write_startup_params(&mut client_io, &[("user", "alice")]).await;
+        let (tag, _) = read_backend_frame(&mut client_io).await;
+        assert_eq!(tag, b'R');
+        write_frontend_frame(&mut client_io, b'p', cstring_body("secret")).await;
+        let (tag, body) = read_backend_frame(&mut client_io).await;
+        assert_eq!(tag, b'E');
+        assert_eq!(error_response_field(&body, b'C'), Some("53400"));
+        server.await.unwrap();
+        assert_eq!(auth.password_verification_count(), hashes, "no Argon2");
     }
 
     #[tokio::test]

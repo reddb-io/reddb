@@ -1808,6 +1808,22 @@ where
         }
         _ => unreachable!("client-first step must request a verifier or fail"),
     };
+    // The failed-login guard runs before the verifier lookup, so a banned
+    // source or a delayed account gets no salt and no proof check.
+    // An exchange that errors out or is abandoned drops `attempt`, which
+    // releases it.
+    let source = crate::wire::admission::connection_peer();
+    let attempt = match store.admit_scram_login(None, &username, source) {
+        Ok(attempt) => attempt,
+        Err(err) => {
+            let reason = match err {
+                crate::auth::AuthError::RateLimited(_) => err.to_string(),
+                _ => "authentication refused".to_string(),
+            };
+            send_auth_refusal(stream, client_first.correlation_id, &reason).await?;
+            return Ok(None);
+        }
+    };
     let verifier = store.lookup_scram_verifier_global(&username);
     let (challenge_correlation_id, challenge_payload) =
         match handshake.step(ScramServerInput::Verifier(verifier)) {
@@ -1833,13 +1849,20 @@ where
         }) {
             ScramServerOutput::Authenticated {
                 correlation_id,
-                username,
+                username: proven,
                 server_signature,
-            } => (correlation_id, username, server_signature),
+            } => {
+                store.record_login_outcome::<()>(attempt, &Ok(()));
+                (correlation_id, proven, server_signature)
+            }
             ScramServerOutput::Failed {
                 correlation_id,
                 reason,
             } => {
+                store.record_login_outcome::<()>(
+                    attempt,
+                    &Err(crate::auth::AuthError::InvalidCredentials),
+                );
                 let fail = encode_frame(&reply_frame_or_io_error(
                     correlation_id,
                     MessageKind::AuthFail,
@@ -3540,6 +3563,115 @@ mod tests {
             qr.result.records.is_empty(),
             "oversize batch leaked rows into storage"
         );
+    }
+
+    /// Drive one RedWire SCRAM login from `peer`. `Ok(true)` on AuthOk,
+    /// `Ok(false)` on a refused proof, `Err(reason)` when the server refused
+    /// before sending its challenge (no salt, no proof check).
+    async fn redwire_scram_login(
+        runtime: Arc<RedDBRuntime>,
+        store: Arc<AuthStore>,
+        peer: std::net::IpAddr,
+        username: &str,
+        password: &str,
+    ) -> Result<bool, String> {
+        use reddb_wire::redwire::scram::{ScramClientHandshake, ScramClientOutput};
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(crate::wire::admission::with_connection_peer(
+            Some(peer),
+            async move {
+                let _ = handle_session(server_io, runtime, Some(store), None).await;
+            },
+        ));
+        client.write_all(&[1u8]).await.unwrap();
+        let hello =
+            reddb_wire::redwire::build_client_hello_frame(1, ["scram-sha-256"], 0, None).unwrap();
+        client.write_all(&encode_frame(&hello)).await.unwrap();
+        let ack = read_frame_async(&mut client).await.unwrap();
+        assert_eq!(ack.kind, MessageKind::HelloAck);
+        let mut scram = ScramClientHandshake::new(username, password, "clientnonce").unwrap();
+        let ScramClientOutput::Response(first) = scram.start().unwrap() else {
+            panic!("client-first");
+        };
+        let frame = reddb_wire::redwire::build_auth_response_frame(2, first).unwrap();
+        client.write_all(&encode_frame(&frame)).await.unwrap();
+        let challenge = read_frame_async(&mut client).await.unwrap();
+        if challenge.kind == MessageKind::AuthFail {
+            server.await.unwrap();
+            return Err(String::from_utf8_lossy(&challenge.payload).into_owned());
+        }
+        assert_eq!(challenge.kind, MessageKind::AuthRequest);
+        let ScramClientOutput::Response(last) =
+            scram.step(challenge.kind, &challenge.payload).unwrap()
+        else {
+            panic!("client-final");
+        };
+        let frame = reddb_wire::redwire::build_auth_response_frame(3, last).unwrap();
+        client.write_all(&encode_frame(&frame)).await.unwrap();
+        let outcome = read_frame_async(&mut client).await.unwrap();
+        drop(client);
+        server.await.unwrap();
+        Ok(outcome.kind == MessageKind::AuthOk)
+    }
+
+    /// Reviewer finding on #3270: RedWire SCRAM had no throttle at all.
+    #[tokio::test]
+    async fn redwire_scram_failures_ban_the_source_and_delay_the_account() {
+        use crate::auth::login_guard::{
+            AccountGuardConfig, LoginGuard, LoginGuardConfig, SourceBanConfig,
+        };
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        store.create_user("alice", "secret", Role::Read).unwrap();
+        store.create_user("bob", "secret", Role::Read).unwrap();
+        store.set_login_guard(LoginGuard::new(LoginGuardConfig {
+            source: SourceBanConfig {
+                enabled: true,
+                max_retry: 3,
+                ..SourceBanConfig::default()
+            },
+            account: AccountGuardConfig {
+                delay_threshold: 2,
+                min_delay: std::time::Duration::from_secs(60),
+                max_delay: std::time::Duration::from_secs(60),
+                ..AccountGuardConfig::default()
+            },
+            ..LoginGuardConfig::default()
+        }));
+        let attacker: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        let other: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let login = |peer, user: &'static str, password: &'static str| {
+            redwire_scram_login(runtime.clone(), store.clone(), peer, user, password)
+        };
+
+        // Successful logins are never counted.
+        for _ in 0..5 {
+            assert_eq!(login(attacker, "bob", "secret").await, Ok(true));
+        }
+        // Two failed proofs on alice from the attacker's address start the
+        // delay of (alice, that address): its next attempt is refused before
+        // the challenge, even with the right password...
+        assert_eq!(login(attacker, "alice", "guess-1").await, Ok(false));
+        assert_eq!(login(attacker, "alice", "guess-2").await, Ok(false));
+        let refused = login(attacker, "alice", "secret").await.unwrap_err();
+        assert!(refused.contains("too many login attempts"), "{refused}");
+        // ...while alice from her own address gets in.
+        assert_eq!(login(other, "alice", "secret").await, Ok(true));
+        // A third failure from the attacker's address (an unknown account,
+        // indistinguishable from a known one) bans the source for everyone.
+        assert_eq!(login(attacker, "nobody", "guess-3").await, Ok(false));
+        let refused = login(attacker, "bob", "secret").await.unwrap_err();
+        assert!(refused.contains("too many login attempts"), "{refused}");
+        // Bob from another address is fine.
+        assert_eq!(login(other, "bob", "secret").await, Ok(true));
+        let guard = store.login_guard();
+        use crate::auth::login_guard::LoginGuardCounter as C;
+        assert_eq!(guard.counter(C::Failures), 3);
+        assert_eq!(guard.counter(C::SourceBans), 1);
     }
 }
 

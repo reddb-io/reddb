@@ -226,14 +226,12 @@ impl RedDBServer {
         };
         let tenant_id = json_string_field(&payload, "tenant_id");
 
-        match auth_store.admit_login(tenant_id.as_deref(), &username, source) {
-            Ok(()) => {}
-            Err(AuthError::RateLimited(limited)) => return login_rate_limited_response(&limited),
-            Err(err) => return json_error(401, err.to_string()),
-        }
-
         let caller_id = UserId::from_parts(tenant_id.as_deref(), &username);
-        match auth_store.authenticate_active(tenant_id.as_deref(), &username, &password) {
+        let tenant = tenant_id.as_deref();
+        match auth_store.guarded_password_login(tenant, &username, source, || {
+            auth_store.authenticate_active(tenant, &username, &password)
+        }) {
+            Err(AuthError::RateLimited(limited)) => login_rate_limited_response(&limited),
             Ok(session) => {
                 tracing::info!(
                     target: "reddb::http_auth",
@@ -275,6 +273,131 @@ impl RedDBServer {
                 json_error(401, err.to_string())
             }
         }
+    }
+
+    /// GET /admin/auth/login-guard
+    ///
+    /// Sources and accounts the failed-login guard is tracking: bans,
+    /// delays and locks in force, and recent failures. Accounts are listed
+    /// by digest; the guard never stores names.
+    pub(crate) fn handle_admin_login_guard(&self) -> HttpResponse {
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
+        };
+        let guard = auth_store.login_guard();
+        let (sources, accounts) = guard.snapshot();
+        let secs = |v: Option<u64>| v.map_or(JsonValue::Null, |s| JsonValue::Number(s as f64));
+        let sources = sources
+            .into_iter()
+            .map(|view| {
+                let mut object = Map::new();
+                object.insert("source".into(), JsonValue::String(view.source.to_string()));
+                object.insert("banned_for_secs".into(), secs(view.banned_for_secs));
+                object.insert(
+                    "recent_failures".into(),
+                    JsonValue::Number(view.recent_failures as f64),
+                );
+                object.insert(
+                    "recent_bans".into(),
+                    JsonValue::Number(view.recent_bans as f64),
+                );
+                JsonValue::Object(object)
+            })
+            .collect();
+        let accounts = accounts
+            .into_iter()
+            .map(|view| {
+                let mut object = Map::new();
+                object.insert("key".into(), JsonValue::String(view.key));
+                object.insert(
+                    "source".into(),
+                    view.source
+                        .map_or(JsonValue::Null, |ip| JsonValue::String(ip.to_string())),
+                );
+                object.insert(
+                    "consecutive_failures".into(),
+                    JsonValue::Number(f64::from(view.consecutive_failures)),
+                );
+                object.insert("delayed_for_secs".into(), secs(view.delayed_for_secs));
+                object.insert("locked_for_secs".into(), secs(view.locked_for_secs));
+                JsonValue::Object(object)
+            })
+            .collect();
+        let config = guard.config();
+        let mut object = Map::new();
+        object.insert("ok".into(), JsonValue::Bool(true));
+        object.insert(
+            "source_bans_enabled".into(),
+            JsonValue::Bool(config.source.is_enabled()),
+        );
+        object.insert("sources".into(), JsonValue::Array(sources));
+        object.insert("accounts".into(), JsonValue::Array(accounts));
+        let settings = auth_store
+            .login_settings()
+            .iter()
+            .map(|setting| {
+                let mut entry = Map::new();
+                entry.insert("key".into(), JsonValue::String(setting.key.to_string()));
+                entry.insert("value".into(), JsonValue::String(setting.value.clone()));
+                entry.insert(
+                    "source".into(),
+                    JsonValue::String(setting.source.as_str().to_string()),
+                );
+                JsonValue::Object(entry)
+            })
+            .collect();
+        object.insert("settings".into(), JsonValue::Array(settings));
+        json_response(200, JsonValue::Object(object))
+    }
+
+    /// POST /admin/auth/login-guard/release
+    ///
+    /// Lift bans and forget failures. Body, one of:
+    /// `{"source": "203.0.113.7"}`, `{"username": "alice", "tenant_id": "acme"}`
+    /// (`tenant_id` optional), or `{"all": true}`. Audited with the actor:
+    /// the admin bearer's principal, or the operator admin token.
+    pub(crate) fn handle_admin_login_guard_release(
+        &self,
+        headers: &BTreeMap<String, String>,
+        body: Vec<u8>,
+    ) -> HttpResponse {
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
+        };
+        let payload = match parse_json_body(&body) {
+            Ok(value) => value,
+            Err(resp) => return resp,
+        };
+        let guard = auth_store.login_guard();
+        let (target, released) = if payload.get("all").and_then(JsonValue::as_bool) == Some(true) {
+            ("all".to_string(), guard.release_all())
+        } else if let Some(source) = json_string_field(&payload, "source") {
+            match source.parse::<std::net::IpAddr>() {
+                Ok(ip) => (
+                    format!("source:{ip}"),
+                    usize::from(guard.release_source(ip)),
+                ),
+                Err(_) => return json_error(400, "'source' is not an IP address"),
+            }
+        } else if let Some(username) = json_string_field(&payload, "username") {
+            let tenant_id = json_string_field(&payload, "tenant_id");
+            let principal =
+                crate::auth::login_rate_limit::login_principal(tenant_id.as_deref(), &username);
+            let id = UserId::from_parts(tenant_id.as_deref(), &username);
+            (format!("principal:{id}"), guard.release_account(&principal))
+        } else {
+            return json_error(400, "expected 'source', 'username' or 'all': true");
+        };
+        let actor = headers
+            .get("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .and_then(|token| auth_store.validate_token_full(token))
+            .map(|(id, _)| id);
+        auth_store.report_login_guard_release(actor.as_ref(), &target, released);
+        let mut object = Map::new();
+        object.insert("ok".into(), JsonValue::Bool(true));
+        object.insert("released".into(), JsonValue::Number(released as f64));
+        json_response(200, JsonValue::Object(object))
     }
 
     /// POST /auth/users
