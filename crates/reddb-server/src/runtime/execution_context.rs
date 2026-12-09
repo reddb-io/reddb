@@ -798,18 +798,14 @@ mod tests {
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
         let runtime = super::super::RedDBRuntime::in_memory().expect("runtime");
         let store = runtime.db().store();
-        let manager = store.get_or_create_collection("red_config");
-        assert!(Arc::ptr_eq(
-            &manager,
-            &store.get_collection("red.config").unwrap()
-        ));
+        let manager = store.get_or_create_collection("red.config");
         for (id, key, value, tombstone) in [
             (1, "theme", "dark", false),
             (2, "theme", "light", false),
             (3, "other", "hidden", true),
         ] {
             let mut entity =
-                UnifiedEntity::table_row(EntityId::new(2_000_000 + id), "red_config", id, vec![]);
+                UnifiedEntity::table_row(EntityId::new(2_000_000 + id), "red.config", id, vec![]);
             entity.data = EntityData::Row(RowData {
                 columns: vec![],
                 schema: None,
@@ -882,9 +878,13 @@ mod tests {
 
     #[test]
     fn is_config_collection_matches_system_config_stores() {
-        assert!(is_config_collection("red_config"));
-        assert!(is_config_collection("RED_CONFIG"));
         assert!(is_config_collection("red.config"));
+        assert!(is_config_collection("RED.CONFIG"));
+        // The retired spelling is not the config store and is never readable
+        // through the inline `KV(collection, key)` path.
+        assert!(!is_config_collection("red_config"));
+        assert!(!kv_read_permitted("red_config", "theme"));
+        assert!(!kv_read_permitted("RED_CONFIG", "theme"));
         assert!(!is_config_collection("users"));
         assert!(!is_config_collection("red_kv"));
     }
@@ -907,8 +907,7 @@ mod tests {
 fn latest_config_snapshot(db: &RedDB) -> RedDBResult<HashMap<String, Value>> {
     let mut latest: HashMap<String, (u64, Arc<Value>)> = HashMap::new();
 
-    // The store canonicalizes the legacy `red_config` collection name to `red.config`.
-    // Scan it once, preserving both bare and namespaced resolver keys.
+    // Scan the config collection once, preserving both bare and namespaced resolver keys.
     if let Some(manager) = db.store().get_collection("red.config") {
         super::function_budget::try_scan(
             |visit| manager.try_for_each_entity(usize::MAX, visit),
@@ -994,8 +993,7 @@ fn is_reserved_config_key(key: &str) -> bool {
 /// collection aliases are normalized at this boundary, while other collections
 /// remain unaffected (#1743).
 fn is_config_collection(collection: &str) -> bool {
-    let normalized = collection.to_ascii_lowercase();
-    reddb_engine::storage::system_collection_names::canonical_or_self(&normalized) == "red.config"
+    collection.trim().eq_ignore_ascii_case("red.config")
 }
 
 fn config_resource_target(key: &str) -> String {
@@ -1044,7 +1042,7 @@ fn config_key_read_allowed(
 }
 
 /// Whether the current principal may read config `key` through the inline
-/// `$config`/`CONFIG()`/`KV('red_config', …)` resolver. Used by the db-fallback
+/// `$config`/`CONFIG()`/`KV('red.config', …)` resolver. Used by the db-fallback
 /// lookup paths that bypass [`current_config_value`] (#1743).
 pub(crate) fn config_read_permitted(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
@@ -1055,9 +1053,12 @@ pub(crate) fn config_read_permitted(key: &str) -> bool {
 }
 
 /// Gate a raw `KV(collection, key)` read: config system collections go through
-/// the `$config` gate; every other collection is unaffected (#1743).
+/// the `$config` gate; the retired `red_config` spelling is refused; every
+/// other collection is unaffected (#1743).
 pub(crate) fn kv_read_permitted(collection: &str, key: &str) -> bool {
-    if is_config_collection(collection) {
+    if crate::runtime::impl_kv::is_retired_config_alias(collection) {
+        false
+    } else if is_config_collection(collection) {
         config_read_permitted(key)
     } else {
         true

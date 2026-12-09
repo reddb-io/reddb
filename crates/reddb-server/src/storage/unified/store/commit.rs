@@ -1723,23 +1723,18 @@ impl StoreCommitCoordinator {
         }
     }
 
-    pub(crate) fn replay_into(
-        &self,
-        store: &UnifiedStore,
-        boot_wal: Option<&crate::storage::compact::boot_system_wal::BootSystemWalPlan>,
-    ) -> io::Result<()> {
-        Self::replay_from_wal(store, &self.wal_path, Some(self), boot_wal)
+    pub(crate) fn replay_into(&self, store: &UnifiedStore) -> io::Result<()> {
+        Self::replay_from_wal(store, &self.wal_path, Some(self))
     }
 
     pub(crate) fn replay_read_only(store: &UnifiedStore, wal_path: &Path) -> io::Result<()> {
-        Self::replay_from_wal(store, wal_path, None, None)
+        Self::replay_from_wal(store, wal_path, None)
     }
 
     fn replay_from_wal(
         store: &UnifiedStore,
         wal_path: &Path,
         coordinator: Option<&Self>,
-        boot_wal: Option<&crate::storage::compact::boot_system_wal::BootSystemWalPlan>,
     ) -> io::Result<()> {
         if !wal_path.exists() {
             return Ok(());
@@ -1792,10 +1787,7 @@ impl StoreCommitCoordinator {
                         );
                         store.remember_replayed_rows(references);
                     }
-                    for (index, payload) in actions.into_iter().enumerate() {
-                        if boot_wal.is_some_and(|proof| proof.skips_action(lsn, index)) {
-                            continue;
-                        }
+                    for payload in actions {
                         let action = StoreWalAction::decode(&payload)?;
                         applied = true;
                         store.apply_replayed_action(&action, false).map_err(|err| {

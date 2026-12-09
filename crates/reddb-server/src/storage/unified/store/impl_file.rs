@@ -208,18 +208,18 @@ mod aux_metadata_dump_tests {
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
         store
             .insert_auto(
-                "red_config",
+                "red_queue_meta",
                 UnifiedEntity::table_row(
                     EntityId::new(1),
-                    "red_config",
+                    "red_queue_meta",
                     1,
                     vec![Value::text("preserved")],
                 ),
             )
             .expect("config row");
         let mut legacy = store.to_binary_dump_bytes();
-        let canonical = b"red.config";
-        let old = b"red_config";
+        let canonical = b"red.queue.meta";
+        let old = b"red_queue_meta";
         let mut replacements = 0;
         for offset in 0..=legacy.len() - canonical.len() {
             if &legacy[offset..offset + canonical.len()] == canonical {
@@ -235,14 +235,17 @@ mod aux_metadata_dump_tests {
         reddb_file::append_native_store_crc32_footer(&mut legacy);
 
         let migrated = UnifiedStore::load_from_bytes(&legacy).expect("legacy snapshot");
-        assert_eq!(migrated.list_collections(), vec!["red.config".to_string()]);
+        assert_eq!(
+            migrated.list_collections(),
+            vec!["red.queue.meta".to_string()]
+        );
         assert_eq!(
             migrated
-                .get("red.config", EntityId::new(1))
+                .get("red.queue.meta", EntityId::new(1))
                 .expect("preserved row")
                 .kind
                 .collection(),
-            "red.config"
+            "red.queue.meta"
         );
         let republished = migrated.to_binary_dump_bytes();
         assert!(

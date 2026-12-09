@@ -16,9 +16,7 @@ use std::{
     sync::Arc,
 };
 mod assets;
-pub(crate) mod boot_system_wal;
 mod catalog;
-pub(crate) mod catalog_aliases;
 mod internal_metadata;
 #[cfg(test)]
 pub(crate) mod legacy_fixture;
@@ -47,24 +45,17 @@ pub struct CompactionReport {
     pub trees: usize,
     /// Historical stale backlinks reconstructed from validated forward/owner order.
     pub repaired_leaf_backlinks: u64,
-    /// Only operator-selected canonical recovery can retire boot-derived WAL actions.
-    pub retired_boot_system_wal_actions: usize,
-    pub reconciled_system_collections: usize,
-    pub imported_system_records: usize,
 }
 
 impl CompactionReport {
     pub fn machine_json(&self) -> String {
         format!(
-            r#"{{"source_bytes":{},"destination_bytes":{},"records":{},"trees":{},"repaired_leaf_backlinks":{},"retired_boot_system_wal_actions":{},"reconciled_system_collections":{},"imported_system_records":{},"source_allocated_bytes":{},"destination_allocated_bytes":{}}}"#,
+            r#"{{"source_bytes":{},"destination_bytes":{},"records":{},"trees":{},"repaired_leaf_backlinks":{},"source_allocated_bytes":{},"destination_allocated_bytes":{}}}"#,
             self.source_bytes,
             self.destination_bytes,
             self.records,
             self.trees,
             self.repaired_leaf_backlinks,
-            self.retired_boot_system_wal_actions,
-            self.reconciled_system_collections,
-            self.imported_system_records,
             self.source_allocated_bytes
                 .map_or_else(|| "null".into(), |n| n.to_string()),
             self.destination_allocated_bytes
@@ -77,44 +68,17 @@ impl CompactionReport {
 /// directory. On failure the source is unchanged and the incomplete output is
 /// retained for diagnosis. This does not switch a serving database or vacuum MVCC.
 pub fn compact_paged(source: &Path, destination: &Path) -> Result<CompactionReport> {
-    compact_paged_inner(source, destination, None, None, false)
-}
-
-/// Rewrite a closed store while explicitly retiring the obsolete physical
-/// `red_config` identity. A populated legacy tree is promoted when the
-/// canonical tree is empty. When both trees are populated, `red.config` is
-/// retained in full and the legacy tree is retired. The source remains
-/// unchanged and ordinary compaction never enables this.
-pub fn compact_paged_canonical_system_config(
-    source: &Path,
-    destination: &Path,
-) -> Result<CompactionReport> {
-    compact_paged_inner(source, destination, None, None, true)
+    compact_paged_inner(source, destination, None, None)
 }
 
 /// Replay a supported pending unified WAL only against an isolated copy, then
 /// publish a validated compacted database. The locked source is never opened
 /// by a writer. Unsupported WAL families and ambiguous recovery fail closed.
 pub fn recover_paged_wal(source: &Path, destination: &Path) -> Result<CompactionReport> {
-    recover_paged_wal_inner(source, destination, false)
+    recover_paged_wal_inner(source, destination)
 }
 
-/// Recover an isolated copy while explicitly retaining `red.config`.
-/// WAL actions targeting the divergent `red_config` are refused, except for
-/// proven process metadata recreated at boot. Those actions are retired without
-/// retargeting their entity IDs; every other committed action is replayed.
-pub fn recover_paged_wal_canonical_system_config(
-    source: &Path,
-    destination: &Path,
-) -> Result<CompactionReport> {
-    recover_paged_wal_inner(source, destination, true)
-}
-
-fn recover_paged_wal_inner(
-    source: &Path,
-    destination: &Path,
-    retain_canonical_system_config: bool,
-) -> Result<CompactionReport> {
+fn recover_paged_wal_inner(source: &Path, destination: &Path) -> Result<CompactionReport> {
     use crate::storage::wal::{WalReader, WalRecord};
     let source = source.canonicalize()?;
     let parent = destination
@@ -151,18 +115,8 @@ fn recover_paged_wal_inner(
         !guard.header.checkpoint_in_progress || pending_engine,
         "interrupted page checkpoint requires its engine WAL",
     )?;
-    let mut boot_wal =
-        if retain_canonical_system_config && pending_unified && !guard.pending_double_write {
-            boot_system_wal::BootSystemWalPlan::prepare(&guard, &wal, pending_engine)?
-        } else {
-            boot_system_wal::BootSystemWalPlan::default()
-        };
     let pending_ownership = if pending_unified {
-        verify_wal_recovery_records(
-            &wal,
-            retain_canonical_system_config && !guard.pending_double_write,
-            &boot_wal,
-        )?
+        verify_wal_recovery_records(&wal)?
     } else {
         false
     };
@@ -238,45 +192,13 @@ fn recover_paged_wal_inner(
         writer.truncate()?;
         writer.sync()?;
     }
-    if retain_canonical_system_config && pending_unified && guard.pending_double_write {
-        // Restore the copy's DWB before trusting catalog roots or deletion IDs.
-        // The preserved source and its pending frame remain untouched.
-        {
-            let pager = Pager::open(
-                &staged_source,
-                PagerConfig {
-                    disk_residency: config.resident_memory_bytes_max.is_some(),
-                    ..PagerConfig::default()
-                },
-            )?;
-            pager.sync()?;
-        }
-        let checkpoint = Arc::new(Source::open_for_wal_recovery(&staged_source)?);
-        let staged_wal = f::unified_wal_path(&staged_source);
-        boot_wal =
-            boot_system_wal::BootSystemWalPlan::prepare(&checkpoint, &staged_wal, pending_engine)?;
-        verify_wal_recovery_records(&staged_wal, true, &boot_wal)?;
-    }
-    let catalog_plan = if retain_canonical_system_config {
-        catalog_aliases::CanonicalCatalogPlan::prepare(
-            &staged_source,
-            &f::unified_wal_path(&staged_source),
-        )?
-    } else {
-        catalog_aliases::CanonicalCatalogPlan::default()
-    };
     let probabilistic_deltas;
     let mut has_vector_cache = false;
     {
         let store = crate::storage::unified::UnifiedStore::open_with_config_for_recovery(
             &staged_source,
             config,
-            retain_canonical_system_config,
-            Some(&boot_wal),
-            Some(&catalog_plan),
         )?;
-        boot_wal.preserve_identity_floors(&store)?;
-        catalog_plan.restore(&store)?;
         if pending_engine || guard.pending_double_write {
             store.reconcile_physical_recovery()?;
         }
@@ -376,10 +298,7 @@ fn recover_paged_wal_inner(
         scrub::verify_recovery_vector_pages(&staged_source)?;
     }
     let validated_dir = stage.join("validated");
-    let mut report = compact_paged(&staged_source, &validated_dir)?;
-    report.retired_boot_system_wal_actions = boot_wal.action_count();
-    report.reconciled_system_collections = catalog_plan.reconciled_count();
-    report.imported_system_records = catalog_plan.imported_count();
+    let report = compact_paged(&staged_source, &validated_dir)?;
     let verified = scrub_paged(&validated_dir.join(name))?;
     ensure(
         verified.assets_verified
@@ -409,37 +328,18 @@ fn recover_paged_wal_inner(
     Ok(report)
 }
 
-fn verify_wal_recovery_records(
-    wal: &Path,
-    retain_canonical_system_config: bool,
-    boot_wal: &boot_system_wal::BootSystemWalPlan,
-) -> Result<bool> {
+fn verify_wal_recovery_records(wal: &Path) -> Result<bool> {
     use crate::storage::wal::{WalReader, WalRecord};
     let mut pending_ownership = false;
     for entry in WalReader::open(wal)?.iter() {
-        let (lsn, record) = entry?;
-        match record {
+        match entry?.1 {
             WalRecord::PageWrite { data, .. } => {
-                verify_wal_recovery_action(&data, retain_canonical_system_config)?
+                f::decode_store_wal_action_frame(&data)?;
             }
             WalRecord::TxCommitBatch { actions, .. } => {
-                for (index, action) in actions.iter().enumerate() {
-                    if !boot_wal.skips_action(lsn, index) {
-                        verify_wal_recovery_action(action, retain_canonical_system_config)?;
-                    }
+                for action in &actions {
+                    f::decode_store_wal_action_frame(action)?;
                 }
-            }
-            WalRecord::VectorInsert { collection, .. } => {
-                ensure(
-                    !retain_canonical_system_config || collection != "red_config",
-                    "WAL references divergent legacy red_config",
-                )?;
-            }
-            WalRecord::ProbabilisticDelta { name, .. } => {
-                ensure(
-                    !retain_canonical_system_config || name != "red_config",
-                    "WAL references divergent legacy red_config",
-                )?;
             }
             WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. } => {
                 pending_ownership = true
@@ -448,233 +348,6 @@ fn verify_wal_recovery_records(
         }
     }
     Ok(pending_ownership)
-}
-
-fn verify_wal_recovery_action(bytes: &[u8], retain_canonical_system_config: bool) -> Result<()> {
-    let action = f::decode_store_wal_action_frame(bytes)?;
-    if retain_canonical_system_config {
-        let name = match &action {
-            f::StoreWalActionFrame::CreateCollection { name }
-            | f::StoreWalActionFrame::DropCollection { name } => Some(name),
-            f::StoreWalActionFrame::UpsertEntityRecord { collection, .. }
-            | f::StoreWalActionFrame::DeleteEntityRecord { collection, .. }
-            | f::StoreWalActionFrame::BulkUpsertEntityRecords { collection, .. }
-            | f::StoreWalActionFrame::RefreshCollection { collection, .. } => Some(collection),
-            f::StoreWalActionFrame::SetAuxMetadata { bytes } => {
-                if bytes.first() == Some(&b'[') {
-                    let contracts: crate::serde_json::Value = crate::serde_json::from_slice(bytes)?;
-                    let contracts = contracts.as_array().ok_or("invalid WAL contract catalog")?;
-                    ensure(
-                        contracts.iter().all(|contract| {
-                            contract
-                                .get("name")
-                                .and_then(crate::serde_json::Value::as_str)
-                                != Some("red_config")
-                        }),
-                        "WAL references divergent legacy red_config",
-                    )?;
-                }
-                None
-            }
-        };
-        ensure(
-            name.is_none_or(|name| name != "red_config"),
-            "WAL references divergent legacy red_config",
-        )?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod canonical_config_wal_tests {
-    use super::*;
-
-    fn legacy_config_without_resume(path: &Path) -> crate::storage::unified::UnifiedStoreConfig {
-        use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
-
-        let config = crate::storage::unified::UnifiedStoreConfig::default();
-        {
-            let store =
-                crate::storage::unified::UnifiedStore::open_with_config(path, config.clone())
-                    .expect("create legacy fixture");
-            store
-                .create_collection("cfg_legacy")
-                .expect("create legacy config collection");
-            store
-                .insert_auto(
-                    "cfg_legacy",
-                    UnifiedEntity::new(
-                        EntityId::new(1),
-                        EntityKind::TableRow {
-                            table: "red_config".into(),
-                            row_id: 1,
-                        },
-                        EntityData::Row(RowData::with_names(
-                            vec![
-                                reddb_types::Value::text("red.auth.require_auth"),
-                                reddb_types::Value::Boolean(true),
-                            ],
-                            vec!["key".into(), "value".into()],
-                        )),
-                    ),
-                )
-                .expect("insert legacy config row");
-            store.persist().expect("publish prepared fixture");
-        }
-
-        let source = Arc::new(Source::open(path).expect("open prepared fixture"));
-        let mut catalog = Catalog::read(&source).expect("read prepared catalog");
-        assert!(!source.header.requires_disk_residency());
-        assert!(
-            catalog.resume.is_none(),
-            "legacy fixture has no resume trailer"
-        );
-        let config_root = catalog
-            .roots
-            .iter_mut()
-            .find(|root| root.collection == "cfg_legacy")
-            .expect("legacy fixture root");
-        config_root.collection = "red_config".into();
-        let identity = catalog
-            .roots
-            .iter()
-            .map(|root| (root.root_page, root.root_page))
-            .collect();
-        let encoded = catalog
-            .encode_with_proofs(&identity, None)
-            .expect("encode legacy catalog");
-        drop(source);
-
-        let pager = Pager::open(path, PagerConfig::default()).expect("open fixture pager");
-        catalog::write_catalog(&pager, &encoded).expect("publish no-resume legacy catalog");
-        pager.sync().expect("sync no-resume legacy catalog");
-        drop(pager);
-        crate::storage::operational_manifest::OperationalManifest::for_db_path(path)
-            .rename_collections(&[("cfg_legacy", "red_config")])
-            .expect("publish legacy operational name");
-
-        let source = Arc::new(Source::open(path).expect("reopen no-resume fixture"));
-        let catalog = Catalog::read(&source).expect("read no-resume catalog");
-        assert!(catalog.resume.is_none());
-        assert!(catalog
-            .roots
-            .iter()
-            .any(|root| root.collection == "red_config"));
-        config
-    }
-
-    #[test]
-    fn canonical_compaction_prepares_legacy_catalog_without_resume_trailer() {
-        let directory = tempfile::tempdir().expect("temporary store");
-        let source = directory.path().join("data.rdb");
-        let destination = directory.path().join("compacted");
-        let config = legacy_config_without_resume(&source);
-        let original = std::fs::read(&source).expect("source bytes");
-        let snapshot = f::support_dir_for(&source).join("snapshots/legacy.tv");
-        std::fs::create_dir_all(snapshot.parent().expect("snapshot directory"))
-            .expect("legacy support layout");
-        f::write_turboquant_snapshot(&snapshot, 2, 0x7155_8807_FED4_2913, 0, &[])
-            .expect("valid legacy turbo snapshot");
-        let snapshot_original = std::fs::read(&snapshot).expect("snapshot bytes");
-
-        let report = compact_paged_canonical_system_config(&source, &destination)
-            .expect("compact and prepare legacy catalog");
-
-        assert_eq!(report.reconciled_system_collections, 1);
-        assert_eq!(report.imported_system_records, 1);
-        assert_eq!(std::fs::read(&source).unwrap(), original);
-        let output = destination.join("data.rdb");
-        assert_eq!(std::fs::read(&snapshot).unwrap(), snapshot_original);
-        assert!(!f::support_dir_for(&output)
-            .join("snapshots/legacy.tv")
-            .exists());
-        {
-            let prepared = Arc::new(Source::open(&output).expect("inspect compacted store"));
-            assert!(!prepared.header.requires_disk_residency());
-            let catalog = Catalog::read(&prepared).expect("read compacted catalog");
-            assert!(catalog.resume.is_none());
-            assert!(catalog
-                .roots
-                .iter()
-                .all(|root| root.collection != "red_config"));
-        }
-        for _ in 0..2 {
-            let compacted =
-                crate::storage::unified::UnifiedStore::open_with_config(&output, config.clone())
-                    .expect("cold reopen compacted store");
-            assert_eq!(compacted.list_collections(), vec!["red.config".to_string()]);
-            assert_eq!(
-                compacted.get_config("auth.require_auth"),
-                Some(reddb_types::Value::Boolean(true))
-            );
-            assert_eq!(compacted.legacy_red_config_key_count().unwrap(), 0);
-        }
-    }
-
-    #[test]
-    fn compaction_progress_is_machine_readable() {
-        let directory = tempfile::tempdir().expect("progress directory");
-        write_compaction_progress(directory.path(), "rewrite", 2, 5, 1_000)
-            .expect("write progress");
-        let progress: crate::serde_json::Value = crate::serde_json::from_slice(
-            &std::fs::read(directory.path().join("compaction.progress.json"))
-                .expect("progress file"),
-        )
-        .expect("progress JSON");
-        assert_eq!(progress["phase"].as_str(), Some("rewrite"));
-        assert_eq!(progress["completed_trees"].as_u64(), Some(2));
-        assert_eq!(progress["total_trees"].as_u64(), Some(5));
-        assert_eq!(progress["records"].as_u64(), Some(1_000));
-    }
-
-    #[test]
-    fn every_legacy_collection_action_is_rejected_before_name_normalization() {
-        use f::StoreWalActionFrame as Action;
-
-        let actions = [
-            Action::CreateCollection {
-                name: "red_config".into(),
-            },
-            Action::DropCollection {
-                name: "red_config".into(),
-            },
-            Action::UpsertEntityRecord {
-                collection: "red_config".into(),
-                record: vec![1],
-            },
-            Action::DeleteEntityRecord {
-                collection: "red_config".into(),
-                entity_id: 1,
-            },
-            Action::BulkUpsertEntityRecords {
-                collection: "red_config".into(),
-                records: vec![vec![1]],
-            },
-            Action::RefreshCollection {
-                collection: "red_config".into(),
-                records: vec![vec![1]],
-            },
-        ];
-        for action in actions {
-            let bytes = f::encode_store_wal_action_frame(&action).unwrap();
-            assert!(verify_wal_recovery_action(&bytes, false).is_ok());
-            assert!(verify_wal_recovery_action(&bytes, true)
-                .unwrap_err()
-                .to_string()
-                .contains("WAL references divergent legacy red_config"));
-        }
-        let canonical = f::encode_store_wal_action_frame(&Action::DeleteEntityRecord {
-            collection: "red.config".into(),
-            entity_id: 1,
-        })
-        .unwrap();
-        assert!(verify_wal_recovery_action(&canonical, true).is_ok());
-        let legacy_contract = f::encode_store_wal_action_frame(&Action::SetAuxMetadata {
-            bytes: br#"[{"name":"red\u005fconfig"}]"#.to_vec(),
-        })
-        .unwrap();
-        assert!(verify_wal_recovery_action(&legacy_contract, true).is_err());
-    }
 }
 
 fn verify_turbo_snapshots(
@@ -854,7 +527,6 @@ fn compact_paged_inner(
     destination: &Path,
     salvage: Option<&PagedIndexSalvageReport>,
     lost_collections: Option<&PagedCollectionSalvageReport>,
-    retain_canonical_system_config: bool,
 ) -> Result<CompactionReport> {
     let source_path = source.canonicalize()?;
     let parent = destination
@@ -875,70 +547,8 @@ fn compact_paged_inner(
     }
     let source = Arc::new(Source::open(&source_path)?);
     let mut catalog = Catalog::read(&source)?;
-    let prepare_legacy_catalog = retain_canonical_system_config && catalog.resume.is_none();
-    let had_legacy_system_config = catalog
-        .roots
-        .iter()
-        .any(|root| root.collection == "red_config");
-    let had_canonical_system_config = catalog
-        .roots
-        .iter()
-        .any(|root| root.collection == "red.config");
-    let migrated_system_config = retain_canonical_system_config && had_legacy_system_config;
-    if prepare_legacy_catalog {
-        let legacy_roots = catalog
-            .roots
-            .iter()
-            .filter(|root| root.collection == "red_config")
-            .count();
-        let canonical_roots = catalog
-            .roots
-            .iter()
-            .filter(|root| root.collection == "red.config")
-            .count();
-        ensure(
-            legacy_roots <= 1 && canonical_roots <= 1,
-            "canonical config migration requires unique config roots",
-        )?;
-        ensure(
-            legacy_roots + canonical_roots > 0,
-            "canonical config migration requires a config root",
-        )?;
-        ensure(
-            salvage.is_none() && lost_collections.is_none(),
-            "legacy catalog preparation cannot be combined with salvage",
-        )?;
-        ensure(
-            !wal_has_records(&f::unified_wal_path(&source_path))?
-                && !wal_has_records(&f::engine_wal_path(&source_path))?,
-            "legacy catalog preparation requires checkpointed WALs",
-        )?;
-        if migrated_system_config {
-            catalog.verify_alias_has_no_references("red_config")?;
-        }
-    }
-    let both_system_config_trees_populated = catalog.resume.as_ref().is_some_and(|resume| {
-        resume
-            .collections
-            .get("red_config")
-            .is_some_and(|state| state.entities > 0)
-            && resume
-                .collections
-                .get("red.config")
-                .is_some_and(|state| state.entities > 0)
-    });
-    let mut migrated_system_config_records = 0;
-    if retain_canonical_system_config && !prepare_legacy_catalog {
-        if both_system_config_trees_populated {
-            catalog.retain_canonical_system_config()?;
-        } else {
-            migrated_system_config_records = catalog.migrate_legacy_system_config()?;
-        }
-    }
     ensure(
-        !source.header.requires_disk_residency()
-            || catalog.resume.is_some()
-            || prepare_legacy_catalog,
+        !source.header.requires_disk_residency() || catalog.resume.is_some(),
         "prepared disk-resident file has no resume catalog",
     )?;
     if let Some(salvage) = salvage {
@@ -1025,8 +635,6 @@ fn compact_paged_inner(
     let mut recovered_trees = BTreeMap::new();
     let mut records = 0;
     let mut repaired_leaf_backlinks = 0;
-    let mut legacy_config_records = 0;
-    let mut canonical_config_records = 0;
     for collection in &catalog.roots {
         let loss = lost_collections.and_then(|report| {
             report
@@ -1054,13 +662,6 @@ fn compact_paged_inner(
                 resume.collections[&collection.collection].entities == count,
                 "collection count disagrees with resume",
             )?;
-        }
-        if prepare_legacy_catalog {
-            match collection.collection.as_str() {
-                "red_config" => legacy_config_records = count,
-                "red.config" => canonical_config_records = count,
-                _ => {}
-            }
         }
         records += count;
         completed_trees += 1;
@@ -1112,15 +713,6 @@ fn compact_paged_inner(
                     records,
                 )?;
             }
-        }
-    }
-    if prepare_legacy_catalog {
-        ensure(
-            legacy_config_records == 0 || canonical_config_records == 0,
-            "both red_config and red.config contain records; refusing lossy migration",
-        )?;
-        if legacy_config_records > 0 {
-            migrated_system_config_records = usize::try_from(legacy_config_records)?;
         }
     }
     write_compaction_progress(destination, "assets", completed_trees, total_trees, records)?;
@@ -1290,10 +882,7 @@ fn compact_paged_inner(
             "native asset failed readback parity",
         )?;
     }
-    let mut report = CompactionReport {
-        retired_boot_system_wal_actions: 0,
-        reconciled_system_collections: usize::from(migrated_system_config),
-        imported_system_records: migrated_system_config_records,
+    let report = CompactionReport {
         source_bytes: source.bytes,
         destination_bytes: reopened.bytes,
         source_allocated_bytes: allocated_bytes(&source_path)?,
@@ -1304,24 +893,10 @@ fn compact_paged_inner(
     };
     drop(reopened);
     copy_sidecars(&source_path, &output, false)?;
-    if retain_canonical_system_config && had_legacy_system_config {
-        let operational_path = output.with_file_name(format!("{}.ops", f::data_file_name(&output)));
-        if operational_path.exists() {
-            let collision = if !had_canonical_system_config || migrated_system_config_records > 0 {
-                ("red_config", "red.config", "red.config")
-            } else {
-                ("red.config", "red_config", "red.config")
-            };
-            crate::storage::operational_manifest::OperationalManifest::for_db_path(&output)
-                .reconcile_collection_collisions(&[collision])?;
-        }
-    }
-    if !prepare_legacy_catalog {
-        write_new(
-            &destination.join("compaction.json"),
-            report.machine_json().as_bytes(),
-        )?;
-    }
+    write_new(
+        &destination.join("compaction.json"),
+        report.machine_json().as_bytes(),
+    )?;
     if let Some(salvage) = salvage {
         write_new(
             &destination.join("salvage.json"),
@@ -1347,61 +922,6 @@ fn compact_paged_inner(
     sync_directory(destination)?;
     std::fs::remove_file(&temporary)?;
     sync_directory(destination)?;
-    if prepare_legacy_catalog {
-        write_compaction_progress(
-            destination,
-            "prepare",
-            completed_trees,
-            total_trees,
-            records,
-        )?;
-        let config = crate::storage::unified::UnifiedStoreConfig {
-            resident_memory_bytes_max: source
-                .header
-                .requires_disk_residency()
-                .then_some(64 * 1024 * 1024),
-            ..Default::default()
-        };
-        {
-            let prepared =
-                crate::storage::unified::UnifiedStore::open_with_config(&output, config)?;
-            prepared.persist()?;
-        }
-        let verified = scrub_paged(&output)?;
-        ensure(
-            verified.assets_verified
-                && verified.trees.findings.is_empty()
-                && verified.unclassified_pages == 0,
-            "prepared legacy catalog failed scrub",
-        )?;
-        let prepared = Arc::new(Source::open(&output)?);
-        let prepared_catalog = Catalog::read(&prepared)?;
-        ensure(
-            !source.header.requires_disk_residency() || prepared_catalog.resume.is_some(),
-            "disk-resident legacy catalog preparation did not publish a resume catalog",
-        )?;
-        ensure(
-            prepared_catalog
-                .roots
-                .iter()
-                .all(|root| root.collection != "red_config")
-                && prepared_catalog
-                    .roots
-                    .iter()
-                    .any(|root| root.collection == "red.config"),
-            "legacy config identity survived catalog preparation",
-        )?;
-        drop(prepared);
-        report.destination_bytes = std::fs::metadata(&output)?.len();
-        report.destination_allocated_bytes = allocated_bytes(&output)?;
-        report.records = verified.trees.records_verified;
-        report.trees = usize::try_from(verified.trees.trees_verified)?;
-        write_new(
-            &destination.join("compaction.json"),
-            report.machine_json().as_bytes(),
-        )?;
-        sync_directory(destination)?;
-    }
     if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
         sync_directory(parent)?;
     }

@@ -96,10 +96,9 @@ impl VaultEntry {
 ///
 /// All three verbs delegate to the runtime's existing `create_kv` / `get_kv` /
 /// `delete_kv` plumbing; this struct adds the auto-create and upsert logic.
-/// The retired `red_config` spelling. It survives only where old stores are
-/// migrated (WAL and entity decoding, boot catalog rename, offline
-/// compaction); every API refuses it as reserved, so it never reaches
-/// `red.config`.
+/// The retired `red_config` spelling of `red.config`. Nothing maps it any
+/// more (not even WAL/entity decoding or the boot catalog); every API refuses
+/// it as reserved, and boot reports a physical collection still carrying it.
 pub(crate) fn is_retired_config_alias(collection: &str) -> bool {
     collection
         .trim()

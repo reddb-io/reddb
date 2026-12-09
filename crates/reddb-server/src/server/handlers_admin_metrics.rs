@@ -810,6 +810,27 @@ impl RedDBServer {
             }
         }
 
+        // A physical collection under a retired spelling (e.g. `red_config`
+        // from before the red.config rename) is no longer migrated. Boot logs
+        // an error; this gauge lets an operator alert on it.
+        let _ = writeln!(
+            body,
+            "# HELP reddb_storage_retired_collection_present Physical collections under a retired name that this release no longer migrates (1 = present; upgrade through the last migrating release)."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_storage_retired_collection_present gauge"
+        );
+        let present = self.runtime.db().store().retired_collections_present();
+        for &(retired, _, _) in reddb_engine::storage::system_collection_names::RETIRED_NAMES {
+            let _ = writeln!(
+                body,
+                "reddb_storage_retired_collection_present{{collection=\"{}\"}} {}",
+                retired,
+                u8::from(present.contains(&retired))
+            );
+        }
+
         // PLAN.md Phase 11.4 — commit waiter outcome counters and
         // last-wait gauge. Operators alert when `timed_out` rises
         // (policy too tight or replicas stalled) and watch the

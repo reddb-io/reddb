@@ -1,4 +1,4 @@
-//! #1743 — the inline `$config` / `CONFIG()` / `KV('red_config', …)` resolver
+//! #1743 — the inline `$config` / `CONFIG()` / `KV('red.config', …)` resolver
 //! must gate reads on `config:read`, mirroring the `$secret` sibling. An
 //! authenticated tenant without `config:read` is refused (deny → SQL NULL);
 //! a principal that holds `config:read` still reads the value.
@@ -92,8 +92,8 @@ fn inline_config_resolver_gates_on_config_read() {
             "$config read must be denied without config:read"
         );
         assert!(
-            !resolver_matches(&rt, "KV('red_config', 'ai.openrouter.default.key')"),
-            "KV('red_config', …) read must be denied without config:read"
+            !resolver_matches(&rt, "KV('red.config', 'ai.openrouter.default.key')"),
+            "KV('red.config', …) read must be denied without config:read"
         );
     });
 
@@ -104,8 +104,12 @@ fn inline_config_resolver_gates_on_config_read() {
             "$config read must succeed with config:read"
         );
         assert!(
-            resolver_matches(&rt, "KV('red_config', 'ai.openrouter.default.key')"),
-            "KV('red_config', …) read must succeed with config:read"
+            resolver_matches(&rt, "KV('red.config', 'ai.openrouter.default.key')"),
+            "KV('red.config', …) read must succeed with config:read"
+        );
+        assert!(
+            !resolver_matches(&rt, "KV('red_config', 'ai.openrouter.default.key')"),
+            "the retired KV('red_config', …) spelling must never resolve"
         );
     });
 }

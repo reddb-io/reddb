@@ -1453,6 +1453,23 @@ mod tests {
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
 
+    /// A physical `red_config` collection is no longer migrated; `/metrics`
+    /// names it so an operator can alert and upgrade through 1.51.5.
+    #[test]
+    fn metrics_report_retired_red_config_collection() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let server = RedDBServer::new(runtime.clone());
+        let gauge = |server: &RedDBServer| {
+            let metrics = server.handle_metrics();
+            String::from_utf8_lossy(&metrics.body).into_owned()
+        };
+        assert!(gauge(&server)
+            .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 0"));
+        runtime.db().store().get_or_create_collection("red_config");
+        assert!(gauge(&server)
+            .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 1"));
+    }
+
     /// Security review: the HTTP config API, the keyed `PUT CONFIG
     /// red.config` surface and SQL must all refuse a non-admin on the
     /// admin-only namespaces, key by key, and accept an admin.

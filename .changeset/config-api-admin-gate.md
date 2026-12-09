@@ -1,5 +1,9 @@
 ---
-"@reddb-io/cli": patch
+"@reddb-io/cli": minor
 ---
 
 Close every way around the `red.config` permissions. The HTTP config API (`PUT`/`DELETE /config/{key}`, `POST /config`), keyed `PUT CONFIG red.config`, `POST /ai/credentials` and the local AI model registry now require an admin for the `auth`, `ai`, `backup`, `wal`, `secret`, `iam`, `acl` and `replication` namespaces, check each key and audit HTTP writes with the actor. `red.config` is now a system collection: the generic collection APIs (rows, entities, scan, KV, bulk, watch) and SQL never write it and serve it only to admins, and non-admins see `<redacted>` instead of sensitive values in `SHOW CONFIG` and `GET /config`. The retired `red_config` name is refused as reserved on every API. A login-protection environment variable with an invalid value now keeps its key locked at the default, logs an error and is reported as `env-invalid` instead of silently falling back to `red.config`.
+
+The retired `red_config` spelling of `red.config` is no longer migrated anywhere: WAL and entity decoding, the boot catalog rename and offline compaction no longer map it, and the `--retain-canonical-system-config` option of `red compact` and `red recover-paged-wal` (with its divergent-config and duplicate runtime-catalog reconciliation) was removed. A store that still contains a physical `red_config` collection now boots without touching it, logs an error naming it and reports `reddb_storage_retired_collection_present{collection="red_config"} 1`.
+
+Upgrade notes: a store written before the `red.config` rename must first be opened and checkpointed by RedDB 1.51.5, the last release that migrates `red_config` (use that release's `red compact`/`red recover-paged-wal --retain-canonical-system-config` when both spellings hold rows), before it is opened by this release. Otherwise its pre-rename configuration stays in the untouched `red_config` collection and is not used.
