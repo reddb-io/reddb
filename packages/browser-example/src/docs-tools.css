@@ -118,9 +118,9 @@ dialog .visualization { margin-inline: var(--inset); }
 @media (max-width: 48rem) {
   .has-dock .panel-space.collapsed { visibility: hidden; }
   .docs-dock { display: block; flex: none; pointer-events: auto; }
-  .docs-dock nav { min-height: var(--dock); background: var(--reddb-color-paper); }
-  .docs-dock ul { padding-block: 0; }
-  .docs-dock :is(a,button) { gap: 0; padding-block: 0; }
+  .docs-dock nav { display: flex; flex-direction: column; min-height: var(--dock); background: var(--reddb-color-paper); }
+  .docs-dock ul { flex: 1; padding-block: 0; }
+  .docs-dock :is(a,button) { height: 100%; gap: 0; padding-block: 0; }
   .docs-dock button[aria-expanded="true"] { background: var(--reddb-color-neutral-200); }
 }
 @media (max-width: 38rem) {
