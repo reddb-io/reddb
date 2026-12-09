@@ -216,7 +216,7 @@ pub(crate) fn runtime_vector_matches(
             k.saturating_mul(RERANK_OVERFETCH).min(collection_count)
         };
         let raw = {
-            let index = state.index.lock();
+            let index = state.index.read();
             stats.approximate_distance_evaluations = index.len() as u64;
             if crate::runtime::function_budget::active() {
                 index.search_checked(

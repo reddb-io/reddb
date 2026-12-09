@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::storage::engine::distance::DistanceMetric;
 use crate::storage::engine::turboquant::extent::TurboExtent;
@@ -77,7 +77,7 @@ pub fn is_turbo(store: &UnifiedStore, collection: &str) -> bool {
 pub struct TurboCollectionState {
     pub dim: usize,
     pub metric: DistanceMetric,
-    pub index: Mutex<TurboQuantIndex>,
+    pub index: RwLock<TurboQuantIndex>,
     pub extent: Mutex<Option<TurboExtent>>,
     /// Set once the lazy rebuild from persisted vector entities has
     /// happened. Subsequent INSERT/SEARCH calls skip the scan.
@@ -113,7 +113,7 @@ impl TurboCollectionState {
         Self {
             dim,
             metric,
-            index: Mutex::new(index),
+            index: RwLock::new(index),
             extent: Mutex::new(extent),
             populated: std::sync::atomic::AtomicBool::new(false),
             ready: std::sync::atomic::AtomicBool::new(false),
@@ -199,7 +199,7 @@ impl TurboCollectionState {
         if self.populated.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut index = self.index.lock();
+        let mut index = self.index.write();
         // Double-checked: another writer may have populated while we
         // were waiting for the lock.
         if self.populated.load(Ordering::Acquire) {
@@ -293,7 +293,7 @@ impl TurboCollectionState {
         // blocked on snapshot fsync (acceptance criterion #674.5).
         let dim = self.dim as u32;
         let captured: Vec<(u64, Vec<f32>)> = {
-            let guard = self.index.lock();
+            let guard = self.index.read();
             guard
                 .iter_persisted()
                 .map(|(id, v)| (id.raw(), v.to_vec()))

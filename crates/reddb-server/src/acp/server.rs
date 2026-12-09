@@ -843,7 +843,7 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
         let _cancellation = active.cancellation.install();
         let scope = runtime.ai_scope();
         let _scope = AskScopeGuard::install(&runtime, &scope);
-        runtime.execute_ask("ASK <acp>", &ask_query(job.question))
+        runtime.execute_ask("ASK <acp>", &ask_query(job.question, job.session_id.clone()))
     });
 
     let cancelled = active.cancelled.load(Ordering::Acquire);
@@ -896,12 +896,14 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
     }
 }
 
-fn ask_query(question: String) -> reddb_rql::ast::AskQuery {
+fn ask_query(question: String, session_id: String) -> reddb_rql::ast::AskQuery {
     reddb_rql::ast::AskQuery {
         explain: false,
         question,
         question_param: None,
-        thread: None,
+        // Bind each ACP session to its own ASK conversation thread so follow-up
+        // turns retain prior session context natively (#3127).
+        thread: Some(session_id),
         provider: None,
         model: None,
         depth: None,

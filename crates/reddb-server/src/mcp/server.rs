@@ -99,8 +99,8 @@ impl McpServer {
         tracing::info!(target: "reddb::mcp", "server started, waiting for messages on stdin");
 
         loop {
-            let payload = match protocol::read_payload(&mut reader) {
-                Ok(Some(p)) => p,
+            let (payload, framing) = match protocol::read_payload_auto(&mut reader) {
+                Ok(Some(pair)) => pair,
                 Ok(None) => {
                     tracing::info!(target: "reddb::mcp", "stdin closed, shutting down");
                     break;
@@ -116,14 +116,14 @@ impl McpServer {
                 Err(e) => {
                     tracing::warn!(target: "reddb::mcp", err = %e, "invalid JSON");
                     let msg = protocol::build_error_message(None, -32700, "parse error");
-                    let _ = protocol::write_message(&mut writer, &msg);
+                    let _ = protocol::write_message_with_framing(&mut writer, &msg, framing);
                     continue;
                 }
             };
 
             let response = self.handle_message(&request);
             if let Some(resp) = response {
-                if let Err(e) = protocol::write_message(&mut writer, &resp) {
+                if let Err(e) = protocol::write_message_with_framing(&mut writer, &resp, framing) {
                     tracing::error!(target: "reddb::mcp", err = %e, "write error");
                     break;
                 }
@@ -213,6 +213,10 @@ impl McpServer {
         let defs = tools::all_tools();
         let mut tools_json: Vec<JsonValue> = defs
             .into_iter()
+            .filter(|def| {
+                self.capability
+                    .permits(super::capability::tool_capability(def.name))
+            })
             .map(|def| {
                 let mut obj = Map::new();
                 obj.insert("name".to_string(), JsonValue::String(def.name.to_string()));
@@ -221,10 +225,21 @@ impl McpServer {
                     JsonValue::String(def.descriptor_description()),
                 );
                 obj.insert("inputSchema".to_string(), def.input_schema);
+                obj.insert(
+                    "annotations".to_string(),
+                    tools::tool_annotations(def.name, self.capability),
+                );
                 JsonValue::Object(obj)
             })
             .collect();
-        tools_json.push(tools::ask_descriptor());
+        if self
+            .capability
+            .permits(super::capability::tool_capability(
+                crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
+            ))
+        {
+            tools_json.push(tools::ask_descriptor());
+        }
 
         let mut result = Map::new();
         result.insert("tools".to_string(), JsonValue::Array(tools_json));
@@ -1176,8 +1191,19 @@ impl McpServer {
         } else {
             return Err("'set' must be a JSON object".to_string());
         }
-        if !where_clause.is_empty() {
-            sql.push_str(&format!(" WHERE {}", where_clause));
+        let where_trimmed = where_clause.trim();
+        let allow_all = args
+            .get("allow_all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if where_trimmed.is_empty() && !allow_all {
+            return Err(
+                "refusing full-collection update without 'where_filter'; provide 'where_filter' or set 'allow_all': true"
+                    .to_string(),
+            );
+        }
+        if !where_trimmed.is_empty() {
+            sql.push_str(&format!(" WHERE {}", where_trimmed));
         }
 
         let uc = &self.runtime;
@@ -1935,6 +1961,56 @@ mod tests {
                 .tool_update(&parse_json(args))
                 .expect_err("crafted identifier must be refused");
             assert!(err.contains("invalid"), "{err}");
+        }
+
+        // Omitting where_filter without allow_all must be refused to prevent
+        // accidental full-collection overwrites by agents.
+        let err = srv
+            .tool_update(&parse_json(
+                r#"{"collection":"mcp_upd","set":{"name":"oops"}}"#,
+            ))
+            .expect_err("unfiltered update without allow_all must be refused");
+        assert!(err.contains("allow_all"), "{err}");
+
+        // Explicit allow_all=true still allows intentional bulk updates.
+        srv.tool_update(&parse_json(
+            r#"{"collection":"mcp_upd","set":{"name":"all_updated"},"allow_all":true}"#,
+        ))
+        .expect("explicit allow_all update succeeds");
+    }
+
+    #[test]
+    fn read_only_tools_list_filters_mutating_tools_and_exposes_annotations() {
+        let srv = make_read_only_server();
+        let response = srv.handle_tools_list(Some(&JsonValue::Number(1.0)));
+        let parsed = parse_json(&response);
+        let tools = parsed
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonValue::as_array)
+            .expect("tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(JsonValue::as_str))
+            .collect();
+
+        assert!(names.contains(&"reddb_query"));
+        assert!(names.contains(&"reddb_collections"));
+        assert!(names.contains(&"reddb.ask"));
+        assert!(!names.contains(&"reddb_drop_collection"));
+        assert!(!names.contains(&"reddb_vault_unseal"));
+        assert!(!names.contains(&"reddb_config_resolve"));
+
+        for tool in tools {
+            let ann = tool
+                .get("annotations")
+                .and_then(JsonValue::as_object)
+                .expect("every advertised tool carries MCP annotations");
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(JsonValue::as_bool),
+                Some(true),
+                "read-only session tool must advertise readOnlyHint=true: {tool:?}"
+            );
         }
     }
 

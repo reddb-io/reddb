@@ -43,7 +43,66 @@ pub fn ask_descriptor() -> JsonValue {
         panic!("reddb.ask descriptor is an object");
     };
     object.insert("description".to_string(), JsonValue::String(decorated));
+    object.insert(
+        "annotations".to_string(),
+        tool_annotations(
+            crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
+            crate::mcp::capability::McpCapability::ReadOnly,
+        ),
+    );
     descriptor
+}
+
+/// Build standard MCP tool annotations (`readOnlyHint`, `destructiveHint`,
+/// `idempotentHint`, `openWorldHint`) so AI clients can safely auto-approve
+/// read-only introspection tools and gate destructive mutations.
+pub fn tool_annotations(
+    tool_name: &str,
+    session_capability: crate::mcp::capability::McpCapability,
+) -> JsonValue {
+    use crate::mcp::capability::{tool_capability, McpCapability};
+
+    let (read_only, destructive, idempotent, open_world) = match tool_name {
+        "reddb_query" => {
+            if session_capability == McpCapability::ReadOnly {
+                (true, false, true, false)
+            } else {
+                (false, true, false, false)
+            }
+        }
+        "reddb.ask" => (true, false, false, true),
+        "reddb_drop_collection" | "reddb_delete" | "reddb_update" | "reddb_kv_invalidate_tags" => {
+            (false, true, false, false)
+        }
+        "reddb_kv_set" | "reddb_config_put" => (false, false, true, false),
+        "reddb_insert_row"
+        | "reddb_insert_node"
+        | "reddb_insert_edge"
+        | "reddb_insert_vector"
+        | "reddb_insert_document"
+        | "reddb_create_collection" => (false, false, false, false),
+        "reddb_config_resolve"
+        | "reddb_vault_get"
+        | "reddb_vault_reveal"
+        | "reddb_vault_unseal"
+        | "reddb_auth_list_users" => (true, false, true, false),
+        "reddb_vault_put"
+        | "reddb_auth_bootstrap"
+        | "reddb_auth_create_user"
+        | "reddb_auth_login"
+        | "reddb_auth_create_api_key" => (false, false, false, false),
+        _ => match tool_capability(tool_name) {
+            McpCapability::ReadOnly => (true, false, true, false),
+            McpCapability::Write | McpCapability::Admin => (false, true, false, false),
+        },
+    };
+
+    let mut ann = Map::new();
+    ann.insert("readOnlyHint".to_string(), JsonValue::Bool(read_only));
+    ann.insert("destructiveHint".to_string(), JsonValue::Bool(destructive));
+    ann.insert("idempotentHint".to_string(), JsonValue::Bool(idempotent));
+    ann.insert("openWorldHint".to_string(), JsonValue::Bool(open_world));
+    JsonValue::Object(ann)
 }
 
 fn descriptor_description(tool_name: &str, description: &str, command_id: &str) -> String {
@@ -710,7 +769,13 @@ pub fn all_tools() -> Vec<ToolDef> {
                     (
                         "where_filter",
                         string_field(
-                            "Optional SQL WHERE clause (e.g., \"age > 21\")",
+                            "SQL WHERE clause (e.g., \"age > 21\"). Required unless allow_all is true.",
+                        ),
+                    ),
+                    (
+                        "allow_all",
+                        boolean_field(
+                            "Set true to intentionally update every entity in the collection when where_filter is omitted.",
                         ),
                     ),
                 ],

@@ -1249,7 +1249,7 @@ fn execute_runtime_canonical_table_query_inner(
                 // Keep exact WHERE, projection, ordering and pagination in the normal plan.
                 let ids = store.cron_candidates(&query.table, column, start, end);
                 if let Some(ids) = &ids {
-                    if std::env::var("REDDB_INDEX_TRACE").as_deref() == Ok("1") {
+                    if super::expression_residual::index_trace_enabled() {
                         eprintln!(
                             "cron_index_lookup table={} column={} candidates={}",
                             query.table,

@@ -6,6 +6,7 @@ use reddb_engine::storage::entity_cache::EntityCache;
 use reddb_engine::storage::page::{Page, PageType};
 use reddb_engine::storage::page_cache::PageCache;
 use reddb_engine::storage::segment::{GrowingSegment, SegmentConfig, UnifiedSegment};
+use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::server::{RedDBServer, ServerOptions};
 use reddb_server::storage::engine::distance::DistanceMetric;
 use reddb_server::storage::engine::turboquant::index::TurboQuantIndex;
@@ -124,14 +125,19 @@ fn bench_sealed_hypertable_unfiltered() {
     );
 }
 
-fn send_http_post_keepalive(
+fn send_http_post_keepalive_auth(
     stream: &mut TcpStream,
     reader: &mut BufReader<TcpStream>,
     path: &str,
     body: &str,
+    bearer: Option<&str>,
 ) -> usize {
+    let auth_hdr = match bearer {
+        Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+        None => String::new(),
+    };
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{auth_hdr}Connection: keep-alive\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).expect("write req");
@@ -139,10 +145,6 @@ fn send_http_post_keepalive(
 
     let mut status_line = String::new();
     reader.read_line(&mut status_line).expect("read status");
-    assert!(
-        status_line.contains("200"),
-        "unexpected status: {status_line}"
-    );
     let mut content_len = 0usize;
     loop {
         let mut line = String::new();
@@ -156,7 +158,21 @@ fn send_http_post_keepalive(
     }
     let mut resp_buf = vec![0u8; content_len];
     reader.read_exact(&mut resp_buf).expect("read body");
+    assert!(
+        status_line.contains("200"),
+        "unexpected status: {status_line} body={}",
+        String::from_utf8_lossy(&resp_buf)
+    );
     content_len
+}
+
+fn send_http_post_keepalive(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    path: &str,
+    body: &str,
+) -> usize {
+    send_http_post_keepalive_auth(stream, reader, path, body, None)
 }
 
 fn bench_http_post_query() {
@@ -580,18 +596,287 @@ fn bench_growing_segment_bulk_insert() {
     );
 }
 
+fn bench_http_post_query_authed() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable cache");
+    rt.execute_query("CREATE TABLE users (id BIGINT, name TEXT, score BIGINT)")
+        .expect("create users");
+    rt.execute_query("CREATE INDEX idx_users_id ON users (id)")
+        .expect("create idx");
+    let tuples = (0..1000)
+        .map(|i| format!("({i}, 'user_{i}', {})", i * 10))
+        .collect::<Vec<_>>()
+        .join(",");
+    rt.execute_query(&format!(
+        "INSERT INTO users (id, name, score) VALUES {tuples}"
+    ))
+    .expect("seed users");
+
+    let auth = Arc::new(AuthStore::new(AuthConfig {
+        enabled: true,
+        require_auth: true,
+        ..AuthConfig::default()
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server =
+        RedDBServer::with_options(rt, ServerOptions::default()).with_auth(Arc::clone(&auth));
+    auth.create_user("bench_admin", "bench-password-123", Role::Admin)
+        .expect("create auth user");
+    let session = auth
+        .authenticate("bench_admin", "bench-password-123")
+        .expect("authenticate");
+    let api_key = auth
+        .create_api_key("bench_admin", "bench_key", Role::Admin)
+        .expect("create api key");
+    assert!(
+        auth.validate_token_full(&session.token).is_some(),
+        "session token invalid: ttl={} created={} expires={} enabled={} tok_prefix={:?}",
+        auth.session_ttl_secs(),
+        session.created_at,
+        session.expires_at,
+        auth.is_enabled(),
+        &session.token[..session.token.len().min(8)]
+    );
+    assert!(
+        auth.validate_token_full(&api_key.key).is_some(),
+        "api key invalid: tok_prefix={:?}",
+        &api_key.key[..api_key.key.len().min(8)]
+    );
+    let _handle = server.serve_in_background_on(listener);
+    std::thread::sleep(Duration::from_millis(80));
+
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream.set_nodelay(true).expect("nodelay");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+    let body_trivial = r#"{"query":"SELECT 1"}"#;
+    for _ in 0..30 {
+        send_http_post_keepalive_auth(
+            &mut stream,
+            &mut reader,
+            "/query",
+            body_trivial,
+            Some(&session.token),
+        );
+    }
+    let mut samples_jwt = Vec::with_capacity(400);
+    for _ in 0..400 {
+        let t0 = Instant::now();
+        let _ = send_http_post_keepalive_auth(
+            &mut stream,
+            &mut reader,
+            "/query",
+            body_trivial,
+            Some(&session.token),
+        );
+        samples_jwt.push(t0.elapsed());
+    }
+    let (p50, p95, mean) = stats_us(&mut samples_jwt);
+    println!(
+        "[12a_http_authed_session_select_1] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
+        p50,
+        p95,
+        mean,
+        1e6 / mean
+    );
+
+    let body_indexed =
+        r#"{"query":"SELECT id, name, score FROM users WHERE id = $1","params":[42]}"#;
+    for _ in 0..30 {
+        send_http_post_keepalive_auth(
+            &mut stream,
+            &mut reader,
+            "/query",
+            body_indexed,
+            Some(&api_key.key),
+        );
+    }
+    let mut samples_key = Vec::with_capacity(400);
+    for _ in 0..400 {
+        let t0 = Instant::now();
+        let _ = send_http_post_keepalive_auth(
+            &mut stream,
+            &mut reader,
+            "/query",
+            body_indexed,
+            Some(&api_key.key),
+        );
+        samples_key.push(t0.elapsed());
+    }
+    let (p50, p95, mean) = stats_us(&mut samples_key);
+    println!(
+        "[12b_http_authed_apikey_indexed] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
+        p50,
+        p95,
+        mean,
+        1e6 / mean
+    );
+}
+
+fn bench_turboquant_concurrent_6t() {
+    const DIM: usize = 128;
+    const N: usize = 10_000;
+    const QUERIES_PER_THREAD: usize = 80;
+    let mut index = TurboQuantIndex::new(DIM, 42);
+    for i in 0..N {
+        let mut v = Vec::with_capacity(DIM);
+        for d in 0..DIM {
+            v.push(((i * 31 + d * 17) % 997) as f32 / 997.0 - 0.5);
+        }
+        index.insert(EntityId::new(i as u64 + 1), v);
+    }
+    let query: Arc<Vec<f32>> = Arc::new(
+        (0..DIM)
+            .map(|d| ((d * 13) % 997) as f32 / 997.0 - 0.5)
+            .collect(),
+    );
+
+    // Compare serialized Mutex (old) vs shared RwLock (Phase 2) under 6 reader threads
+    let rw = Arc::new(parking_lot::RwLock::new(index));
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let idx = Arc::clone(&rw);
+        let q = Arc::clone(&query);
+        handles.push(std::thread::spawn(move || {
+            let mut sum = 0usize;
+            for _ in 0..QUERIES_PER_THREAD {
+                let guard = idx.read();
+                sum += guard.search(&q, 10, DistanceMetric::Cosine).len();
+            }
+            sum
+        }));
+    }
+    let mut total = 0usize;
+    for h in handles {
+        total += h.join().expect("join rw");
+    }
+    let rw_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let inner = Arc::try_unwrap(rw).ok().expect("unwrap rw").into_inner();
+    let mtx = Arc::new(std::sync::Mutex::new(inner));
+    let t1 = Instant::now();
+    let mut mhandles = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let idx = Arc::clone(&mtx);
+        let q = Arc::clone(&query);
+        mhandles.push(std::thread::spawn(move || {
+            let mut sum = 0usize;
+            for _ in 0..QUERIES_PER_THREAD {
+                let guard = idx.lock().expect("lock mtx");
+                sum += guard.search(&q, 10, DistanceMetric::Cosine).len();
+            }
+            sum
+        }));
+    }
+    for h in mhandles {
+        total += h.join().expect("join mtx");
+    }
+    let mtx_ms = t1.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box(total);
+    let total_q = (6 * QUERIES_PER_THREAD) as f64;
+    println!(
+        "[13_turboquant_concurrent_6t] rwlock={:.2}ms ({:.0} q/s) vs mutex={:.2}ms ({:.0} q/s) speedup={:.2}x",
+        rw_ms,
+        total_q / (rw_ms / 1e3),
+        mtx_ms,
+        total_q / (mtx_ms / 1e3),
+        mtx_ms / rw_ms
+    );
+}
+
+fn bench_redwire_frame_decode() {
+    use reddb_wire::redwire::{
+        decode_frame_parts, decode_frame_parts_owned, encode_frame, Frame, MessageKind,
+        FRAME_HEADER_SIZE,
+    };
+
+    const PAYLOAD_BYTES: usize = 4096;
+    const ITERS: usize = 100_000;
+    let payload = vec![0x5Au8; PAYLOAD_BYTES];
+    let frame = Frame::new(MessageKind::Query, 42, payload);
+    let wire = encode_frame(&frame);
+    let header: [u8; FRAME_HEADER_SIZE] = wire[..FRAME_HEADER_SIZE]
+        .try_into()
+        .expect("header slice");
+    let body = &wire[FRAME_HEADER_SIZE..];
+
+    // Old path: allocate read buffer (as read_frame_async does), then decode_frame_parts clones it
+    let t0 = Instant::now();
+    let mut acc = 0usize;
+    for _ in 0..ITERS {
+        let read_buf = body.to_vec();
+        let decoded = decode_frame_parts(&header, &read_buf).expect("decode copy");
+        acc += decoded.payload.len();
+    }
+    let copy_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    // New Phase 2 path: move read buffer directly into decode_frame_parts_owned
+    let t1 = Instant::now();
+    for _ in 0..ITERS {
+        let read_buf = body.to_vec();
+        let decoded = decode_frame_parts_owned(&header, read_buf).expect("decode owned");
+        acc += decoded.payload.len();
+    }
+    let owned_ms = t1.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box(acc);
+    println!(
+        "[14_redwire_frame_decode_4k_100k] copy={:.2}ms ({:.0} frames/s) | owned={:.2}ms ({:.0} frames/s) speedup={:.2}x",
+        copy_ms,
+        ITERS as f64 / (copy_ms / 1e3),
+        owned_ms,
+        ITERS as f64 / (owned_ms / 1e3),
+        copy_ms / owned_ms
+    );
+}
+
 fn main() {
+    let filter = std::env::var("REDDB_BENCH_FILTER").ok();
+    let want = |name: &str| filter.as_deref().map_or(true, |f| name.contains(f));
     println!("=== RedDB Hot-Path Performance Study ===");
-    bench_memory_layout();
-    bench_sealed_hypertable_unfiltered();
-    bench_http_post_query();
-    bench_where_rid_in();
-    bench_insert_on_conflict();
-    bench_graph_adjacency_index();
-    bench_entity_cache();
-    bench_page_cache();
-    bench_rql_lexer_parse();
-    bench_turboquant_search();
-    bench_growing_segment_bulk_insert();
+    if want("01") {
+        bench_memory_layout();
+    }
+    if want("02") {
+        bench_sealed_hypertable_unfiltered();
+    }
+    if want("03") {
+        bench_http_post_query();
+    }
+    if want("04") {
+        bench_where_rid_in();
+    }
+    if want("05") {
+        bench_insert_on_conflict();
+    }
+    if want("06") {
+        bench_graph_adjacency_index();
+    }
+    if want("07") {
+        bench_entity_cache();
+    }
+    if want("08") {
+        bench_page_cache();
+    }
+    if want("09") {
+        bench_rql_lexer_parse();
+    }
+    if want("10") {
+        bench_turboquant_search();
+    }
+    if want("11") {
+        bench_growing_segment_bulk_insert();
+    }
+    if want("12") {
+        bench_http_post_query_authed();
+    }
+    if want("13") {
+        bench_turboquant_concurrent_6t();
+    }
+    if want("14") {
+        bench_redwire_frame_decode();
+    }
     println!("=== Done ===");
 }
