@@ -1478,8 +1478,9 @@ mod tests {
         let pruned = text
             .lines()
             .filter_map(|line| crate::serde_json::from_str::<crate::serde_json::Value>(line).ok())
-            .filter(|event| event.get("action").and_then(|v| v.as_str()) == Some("audit.archive_pruned"))
-            .last()
+            .find(|event| {
+                event.get("action").and_then(|v| v.as_str()) == Some("audit.archive_pruned")
+            })
             .expect("pruning recorded in the kept log");
         let anchor = pruned
             .get("detail")
