@@ -752,6 +752,91 @@ pub fn native_store_payload(bytes: &[u8], version: u32) -> RdbFileResult<&[u8]> 
     Ok(&bytes[..footer_at])
 }
 
+/// Sentinel marking a ZSTD-compressed body inside a `COMPACT_SNAPSHOT_VERSION`
+/// (15) or `FOREIGN_KEY_SNAPSHOT_VERSION` (16) snapshot. Its leading `u32::MAX`
+/// cannot collide with a valid uncompressed `collection_count` (which would
+/// require >8 GiB of collection headers), preserving exact header versions and
+/// CRC32 footer framing for `EmbeddedRdbArtifact`, `salvage`, and legacy tests.
+const SNAPSHOT_ZSTD_SENTINEL: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, b'R', b'D', b'Z', b'1'];
+const SNAPSHOT_ZSTD_MIN_BODY_BYTES: usize = 64 * 1024;
+const SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES: usize = 512 * 1024 * 1024;
+
+/// Compress a compact snapshot's body (bytes after the 8-byte `RDST` + version
+/// header, before the CRC32 footer) with ZSTD level 3 when the snapshot is
+/// >= 64 KiB and compression meaningfully reduces size.
+pub fn compress_native_store_snapshot_if_smaller(raw: Vec<u8>, version: u32) -> Vec<u8> {
+    if version < COMPACT_SNAPSHOT_VERSION || raw.len() < 8 + SNAPSHOT_ZSTD_MIN_BODY_BYTES {
+        return raw;
+    }
+    let body = &raw[8..];
+    let Ok(orig_len) = u32::try_from(body.len()) else {
+        return raw;
+    };
+    let Ok(compressed) = zstd::bulk::compress(body, 3) else {
+        return raw;
+    };
+    let framed_len = 8 + SNAPSHOT_ZSTD_SENTINEL.len() + 4 + compressed.len();
+    if framed_len >= raw.len() {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(framed_len + 4);
+    out.extend_from_slice(&raw[..8]);
+    out.extend_from_slice(&SNAPSHOT_ZSTD_SENTINEL);
+    out.extend_from_slice(&orig_len.to_le_bytes());
+    out.extend_from_slice(&compressed);
+    out
+}
+
+/// Verify the snapshot CRC32 footer and transparently decompress a ZSTD-framed
+/// compact snapshot body if present; borrows uncompressed snapshots zero-copy.
+pub fn native_store_payload_decoded(
+    bytes: &[u8],
+    version: u32,
+) -> RdbFileResult<std::borrow::Cow<'_, [u8]>> {
+    let payload = native_store_payload(bytes, version)?;
+    if version >= COMPACT_SNAPSHOT_VERSION
+        && payload.get(8..16) == Some(SNAPSHOT_ZSTD_SENTINEL.as_slice())
+    {
+        let len_bytes: [u8; 4] = payload
+            .get(16..20)
+            .ok_or_else(|| {
+                RdbFileError::InvalidOperation("truncated compressed snapshot length".into())
+            })?
+            .try_into()
+            .map_err(|_| {
+                RdbFileError::InvalidOperation("truncated compressed snapshot length".into())
+            })?;
+        let orig_len = u32::from_le_bytes(len_bytes) as usize;
+        if orig_len > SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES {
+            return Err(RdbFileError::InvalidOperation(format!(
+                "compressed snapshot claims {orig_len} bytes above safety cap"
+            )));
+        }
+        let zstd_body = &payload[20..];
+        let frame_size = zstd::zstd_safe::get_frame_content_size(zstd_body).map_err(|_| {
+            RdbFileError::InvalidOperation("invalid zstd snapshot frame header".into())
+        })?;
+        if frame_size != Some(orig_len as u64) {
+            return Err(RdbFileError::InvalidOperation(
+                "compressed snapshot frame size does not match declared length".into(),
+            ));
+        }
+        let decompressed = zstd::bulk::decompress(zstd_body, orig_len).map_err(|err| {
+            RdbFileError::InvalidOperation(format!("failed to decompress snapshot: {err}"))
+        })?;
+        if decompressed.len() != orig_len {
+            return Err(RdbFileError::InvalidOperation(
+                "decompressed snapshot length mismatch".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(8 + orig_len);
+        out.extend_from_slice(&payload[..8]);
+        out.extend_from_slice(&decompressed);
+        return Ok(std::borrow::Cow::Owned(out));
+    }
+    Ok(std::borrow::Cow::Borrowed(payload))
+}
+
 fn native_store_dump_crc32(bytes: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(bytes);

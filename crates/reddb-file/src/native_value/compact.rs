@@ -55,6 +55,16 @@ impl StorageValueWriter {
             Value::RowRef(n, id) => (0, n.as_ref(), *id),
             Value::VectorRef(n, id) => (1, n.as_ref(), *id),
             Value::DocRef(n, id) => (2, n.as_ref(), *id),
+            Value::BigInt(i) => {
+                let zigzag = ((*i as u64) << 1) ^ ((*i >> 63) as u64);
+                if var_len(zigzag) < 8 {
+                    out.push(0xd9);
+                    write_native_varu64(out, zigzag);
+                } else {
+                    write_native_value(out, value);
+                }
+                return;
+            }
             Value::Integer(i) => {
                 let zigzag = ((*i as u64) << 1) ^ ((*i >> 63) as u64);
                 if var_len(zigzag) < 8 {
@@ -183,6 +193,11 @@ pub(super) fn read_reference(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbF
         1 => Value::VectorRef(name, id),
         _ => Value::DocRef(name, id),
     })
+}
+
+pub(super) fn read_bigint(r: &mut NativeReader<'_, '_>) -> RdbFileResult<Value> {
+    let n = r.variable_u64()?;
+    Ok(Value::BigInt(((n >> 1) as i64) ^ -((n & 1) as i64)))
 }
 
 pub(super) fn read_integer(r: &mut NativeReader<'_, '_>, signed: bool) -> RdbFileResult<Value> {

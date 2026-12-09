@@ -276,6 +276,7 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     Ok(match tag {
         0xd0..=0xd8 => compact::read_reference(reader, tag)?,
+        0xd9 => compact::read_bigint(reader)?,
         0xda | 0xdb => compact::read_integer(reader, tag == 0xda)?,
         0xdc..=0xdf => compact::read_array(reader, tag)?,
         0 => Value::Null,

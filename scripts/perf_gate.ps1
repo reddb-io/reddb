@@ -46,7 +46,7 @@ try {
     if (-not $SkipTruthSuite) {
         Write-Host ""
         Write-Host "[Stage 1/3] Running anti-gaming truth suite (--release)..." -ForegroundColor Yellow
-        cargo test -p reddb-io-server --test perf_and_space_truth --release -- --nocapture
+        cargo test -p reddb-io-server --test perf_and_space_truth --release -- --test-threads=1 --nocapture
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Truth suite failed with exit code $LASTEXITCODE"
             exit $LASTEXITCODE

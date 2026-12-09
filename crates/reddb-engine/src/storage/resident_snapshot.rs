@@ -344,6 +344,7 @@ impl ResidentStore {
             fv
         };
         buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(envelope));
+        let mut buf = reddb_file::compress_native_store_snapshot_if_smaller(buf, envelope);
         reddb_file::append_native_store_crc32_footer(&mut buf);
         buf
     }

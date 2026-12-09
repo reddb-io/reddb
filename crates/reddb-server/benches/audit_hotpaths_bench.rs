@@ -1085,7 +1085,10 @@ fn bench_disk_space_10k_rows(metrics: &mut BenchMetrics) {
             let snap = reddb_file::EmbeddedRdbArtifact::read_snapshot(&artifact)
                 .expect("snap")
                 .expect("present");
-            let rer3 = snap.windows(4).filter(|w| *w == b"RER3").count();
+            let ver = reddb_file::decode_native_store_header(&snap).expect("snap header");
+            let decoded =
+                reddb_file::native_store_payload_decoded(&snap, ver).expect("decode snap");
+            let rer3 = decoded.windows(4).filter(|w| *w == b"RER3").count();
             (rer3, snap.len())
         };
         (file_bytes, bpr, shared, snap_bytes)

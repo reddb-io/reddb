@@ -379,6 +379,11 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                     }
                 }
             }
+            let avg_used = leaf_used / dict.max(1);
+            assert!(
+                avg_used >= 13_000,
+                "paged B-tree rightmost-append packing regressed below 13,000 B/leaf (got {avg_used} B)"
+            );
             (
                 dict,
                 0usize,
@@ -386,7 +391,7 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                     "pages={} leaf_cells={} avg_used_per_leaf={}B by_type={by_type:?}",
                     image.len() / PAGED_PAGE_SIZE,
                     leaf_cells,
-                    leaf_used / dict.max(1)
+                    avg_used
                 ),
             )
         } else {
@@ -394,14 +399,18 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             let snap = reddb_file::EmbeddedRdbArtifact::read_snapshot(&artifact)
                 .expect("read snapshot")
                 .expect("snapshot present");
-            let rer3 = snap.windows(4).filter(|w| *w == b"RER3").count();
+            let ver = reddb_file::decode_native_store_header(&snap).expect("snap header");
+            let decoded =
+                reddb_file::native_store_payload_decoded(&snap, ver).expect("decode snapshot");
+            let rer3 = decoded.windows(4).filter(|w| *w == b"RER3").count();
             (
                 rer3,
                 snap.len(),
                 format!(
-                    "snap_bytes={} ({:.1} B/row)",
+                    "snap_bytes={} ({:.1} B/row, raw={}B)",
                     snap.len(),
-                    snap.len() as f64 / N as f64
+                    snap.len() as f64 / N as f64,
+                    decoded.len()
                 ),
             )
         };
@@ -465,32 +474,33 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     let (_emb_bytes, emb_bpr, emb_rer3_hits, emb_snap_bytes) = seed_and_verify("embedded", false);
     let emb_snap_bpr = emb_snap_bytes as f64 / N as f64;
 
-    // Paged `.rdb` (16 KiB pages): proves RER2 shared leaf vocabularies are
-    // live on disk and guards against file-size regressions (includes fixed
-    // 64-page DWB + superblock, 50% sequential split fill, and CoW shadow tree
-    // retired to freelist on checkpoint).
+    // Paged `.rdb` (16 KiB pages): proves RER2 shared leaf vocabularies + ~95%
+    // rightmost-append packing + BigInt varints are live on disk (down from
+    // 861.8 B/row in Phase 4 to ~489.9 B/row in Phase 5, including fixed 1 MiB
+    // DWB/superblock, Merkle proofs, and CoW shadow tree).
     assert!(
         paged_dict_pages > 0,
         "paged B-tree leaves must actually share RER2 table/column vocabularies (got 0 dictionary pages)"
     );
     assert!(
-        paged_bpr <= 920.0,
-        "paged .rdb regressed above 920 B/row for 10-col rows (got {paged_bpr:.1} B/row)"
+        paged_bpr <= 540.0,
+        "paged .rdb regressed above 540 B/row for 10-col rows (got {paged_bpr:.1} B/row)"
     );
-    // Embedded `.rdb`: proves RER3 snapshot deduplication compresses the actual
-    // persisted snapshot below 165 B/row (vs 216 B/row un-interned V14 records)
-    // and guards total file bytes (including retained WAL reservation) <= 490 B/row.
+    // Embedded `.rdb`: proves RER3 + BigInt varint + ZSTD compact snapshot
+    // compresses the persisted snapshot below 35 B/row (vs 216 B/row legacy
+    // V14 and 151.2 B/row uncompressed RER3) and keeps total file <= 130 B/row
+    // (including dual-snapshot fallback + embedded WAL headroom).
     assert!(
         emb_rer3_hits >= N - 16,
         "embedded snapshot must deduplicate repeated table/column schemas via RER3 (got {emb_rer3_hits})"
     );
     assert!(
-        emb_snap_bpr <= 165.0,
-        "embedded compact RER3 snapshot regressed above 165 B/row (got {emb_snap_bpr:.1} B/row)"
+        emb_snap_bpr <= 35.0,
+        "embedded compact ZSTD+RER3 snapshot regressed above 35 B/row (got {emb_snap_bpr:.1} B/row)"
     );
     assert!(
-        emb_bpr <= 490.0,
-        "embedded .rdb total file regressed above 490 B/row (got {emb_bpr:.1} B/row)"
+        emb_bpr <= 155.0,
+        "embedded .rdb total file regressed above 155 B/row (got {emb_bpr:.1} B/row)"
     );
 }
 
