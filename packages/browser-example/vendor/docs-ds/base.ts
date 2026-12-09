@@ -36,3 +36,4 @@ export { default as Stack } from "../../../../vendor/ds/kits/base/src/Stack.svel
 export { default as Text } from "../../../../vendor/ds/kits/base/src/Text.svelte";
 export type { ImageAsset } from "../../../../vendor/ds/kits/base/src/image.variants";
 export type { ButtonVariant } from "./kits/base/dist/src/button.variants";
+export { default as Card } from "../../../../vendor/ds/kits/base/src/Card.svelte";

@@ -67,7 +67,7 @@ function example(id) {
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
-const footerNotices = `<label data-analytics-preference hidden><input type="checkbox"> Allow usage analytics</label>
+const footerNotices = `<button type="button" data-cookie-settings hidden>Cookie settings</button>
   <small class="recaptcha-disclosure">This site is protected by reCAPTCHA and the Google
     <a href="https://policies.google.com/privacy">Privacy Policy</a> and
     <a href="https://policies.google.com/terms">Terms of Service</a> apply.</small>`

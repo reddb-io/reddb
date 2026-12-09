@@ -7,6 +7,7 @@
 @import '../vendor/docs-ds/packages/tokens/dist/density-comfortable.css';
 @import '../vendor/docs-ds/packages/tokens/dist/density-tiny.css';
 @source '../vendor/docs-ds/kits';
+@source '../../../vendor/ds/kits/data/src/CodeField.svelte';
 @source '../../../vendor/ds/kits/data/src/TimeSeries.svelte';
 @source '../../../vendor/ds/kits/data/src/chart.variants.ts';
 @source '../../../vendor/ds/kits/data/src/geo-map.variants.ts';
@@ -50,11 +51,32 @@
 .tools-row label, .db-tools label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--gap); }
 .tools-row input, .tools-row select, .db-tools select { min-height: var(--reddb-spatial-target-min); padding-inline: .35rem; border: 1px solid var(--edge); background: white; border-radius: .2rem; max-width: 100%; }
 .tools-row input { width: 8rem; }
-.panel-space :is(select, .tools-row input, textarea) { color: var(--reddb-color-foreground); background: var(--reddb-color-elevation-sunken-surface); }
+.panel-space :is(select, .tools-row input) { color: var(--reddb-color-foreground); background: var(--reddb-color-elevation-sunken-surface); }
 .panel-space .tool-error { color: var(--reddb-color-feedback-danger-foreground); }
 .panel-space :focus-visible { outline-color: var(--reddb-color-focus); }
 .tools-form { padding: var(--gap) var(--inset); }
-.tools-form textarea { display: block; width: 100%; height: 3em; resize: vertical; padding: var(--gap) var(--inset); margin-bottom: var(--gap); border-radius: .2rem; background: var(--reddb-color-neutral-900); color: white; font: .8rem/1.35 var(--mono); }
+.tools-form :has(> [data-code-highlight]) { min-height: 0; }
+.tools-form [data-code-highlight], .tools-form textarea { font: .75rem/1.5 var(--mono); }
+.tools-form > .tools-row { margin-top: .25rem; }
+.tools-form button[type="submit"] { margin-inline-start: auto; }
+.query-history ::highlight(docs-sql-keyword), .tools-form [data-token-kind="keyword"] { color: #f8a7c4; }
+.query-history ::highlight(docs-sql-string), .tools-form [data-token-kind="string"] { color: #9fe1bd; }
+.query-history ::highlight(docs-sql-number), .tools-form [data-token-kind="number"] { color: #f4bc84; }
+.query-history ::highlight(docs-sql-type), .tools-form [data-token-kind="type"] { color: #9fcaff; }
+.query-history ::highlight(docs-sql-comment), .tools-form [data-token-kind="comment"] { color: #a7b2c3; }
+.db-stats { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin: 0; padding-bottom: .5rem; border-bottom: 1px solid var(--edge); }
+.db-stats dt { color: #b6bdca; }
+.db-stats dd { margin: 0; font: 600 .8rem/1.5 var(--mono); }
+.panel-space { --edge: #424853; --surface: #232830; }
+[data-developer-panel] { background: #101318; }
+.panel-space [role="tab"] { font-size: .75rem; line-height: 1.4; }
+.panel-space [role="tab"][aria-selected="true"] { color: white; background: #353c48; }
+.query-history [aria-label="Request list"] { --reddb-spatial-gap-sm: .375rem; }
+.query-history [aria-label="Request list"] button { min-height: 1.7rem; padding-block: .15rem; font-size: .75rem; line-height: 1.4; }
+.query-history [aria-label="Request details"] { background: #191d24; font-size: .75rem; line-height: 1.5; }
+dialog.explorer { font-size: .75rem; line-height: 1.5; }
+dialog.explorer :is(button, select, [role="tab"], td, th) { font-size: .75rem; line-height: 1.4; }
+.consent-banner { position: fixed; z-index: 8; left: 1rem; bottom: calc(max(var(--dock, 0px), var(--bar, 2rem)) + .5rem); max-width: min(25rem, calc(100vw - 2rem)); background: white; box-shadow: 0 .3rem 1rem #0003; border-radius: .5rem; }
 .db-tools { display: grid; align-content: start; gap: var(--inset); padding: var(--inset); }
 .db-tools h3, .view-toolbar h3 { font-weight: 650; }
 .db-tools input[type=file] { max-width: 100%; }
@@ -90,7 +112,7 @@ dialog .visualization { margin-inline: var(--inset); }
 .view-toolbar button[aria-pressed="true"] { color: white; background: var(--reddb-color-neutral-800); }
 .tool-error, .tool-message { padding: var(--inset); }
 .tool-error { color: var(--reddb-color-red-700); overflow-wrap: anywhere; }
-@media (pointer: coarse) { .tools-form textarea, .tools-row input, .tools-row select, .db-tools select { font-size: 1rem; } }
+@media (pointer: coarse) { .tools-row input, .tools-row select, .db-tools select { font-size: 1rem; } }
 .group-title { margin: 0 0 .4rem; font: 600 .69rem var(--reddb-font-family-mono); text-transform: uppercase; color: var(--reddb-color-neutral-600); }
 .docs-dock { display: none; }
 @media (max-width: 48rem) {

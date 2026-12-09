@@ -171,6 +171,8 @@
     "packages/theme/dist/theme-marketing.css": "b34984f1cdca9c1a4ab1ff149d719cb1d875c81995c69ba5a45c8a9313654630",
     "packages/theme/dist/theme.css": "fb102c1aeb942305748c0522307b0a6d98471d17de6d58d7901d08a007aec74d",
     "packages/tokens/dist/density-comfortable.css": "84a6890f62f7e602507fce49e61c1856649f5586255e5c60f1bb7a50280fc241",
-    "packages/tokens/dist/density-tiny.css": "586b575ed101967e7d24aa0537c33a02f2bbd4fe27cfbd02acb2923c1571a864"
+    "packages/tokens/dist/density-tiny.css": "586b575ed101967e7d24aa0537c33a02f2bbd4fe27cfbd02acb2923c1571a864",
+    "kits/marketing/dist/src/composites/Banner.svelte": "53d6a7391445cef105c5286371cc6d51671e36d5958d87cc5b43ee8fed41474f",
+    "kits/marketing/dist/src/core/contracts/banner.ts": "7879c809fbbee97de225d428baee00b824cf46230392bf68835b305830088200"
   }
 }

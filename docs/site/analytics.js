@@ -1,16 +1,15 @@
 // Match the landing site's GTM contract. Local previews and offline lab copies
 // have no measurement transport.
 if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
-  const preference = document.querySelector('[data-analytics-preference]')
-  const checkbox = preference.querySelector('input')
   const cookie = '__rdb_consent='
   const saved = document.cookie.split('; ').find(entry => entry.startsWith(cookie))
   let choice = {}
-  let allowed = !navigator.globalPrivacyControl
   if (saved) {
     try { choice = JSON.parse(decodeURIComponent(saved.slice(cookie.length))) ?? {} } catch {}
-    allowed &&= choice.analytics_storage === 'granted'
   }
+  let decided = ['granted', 'denied'].includes(choice.analytics_storage)
+  const privacyControl = Boolean(navigator.globalPrivacyControl)
+  let allowed = !privacyControl && choice.analytics_storage === 'granted'
 
   const state = () => ({
     analytics_storage: allowed ? 'granted' : 'denied',
@@ -34,11 +33,9 @@ if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
     // The published Google tag sends the initial page_view automatically.
   }
 
-  checkbox.checked = allowed
-  checkbox.disabled = Boolean(navigator.globalPrivacyControl)
-  preference.hidden = false
-  checkbox.addEventListener('change', () => {
-    allowed = checkbox.checked
+  function choose(accept) {
+    decided = true
+    allowed = accept && !privacyControl
     const consent = state()
     document.cookie = cookie + encodeURIComponent(JSON.stringify({ ...choice, analytics_storage: consent.analytics_storage })) + '; Max-Age=31536000; Path=/; SameSite=Lax; Secure'
     for (const listener of listeners) listener(consent)
@@ -53,9 +50,11 @@ if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
             document.cookie = name + '=; Max-Age=0; Path=/' + domain
         }
       }
-      location.reload()
+      if (loaded) location.reload()
     }
-  })
+  }
+  window.docsConsent = { get decided() { return decided }, privacyControl, choose }
+  window.dispatchEvent(new Event('rdb:consent-ready'))
   for (const link of document.querySelectorAll('[data-signup]')) {
     link.addEventListener('click', () => {
       if (allowed) gtag('event', 'docs_signup_click', { send_to: 'G-VN07HK084H', placement: link.dataset.signup, transport_type: 'beacon' })

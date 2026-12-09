@@ -8,9 +8,13 @@
   let name = $state(engine.databaseName()), names = $state<string[]>([])
   let message = $state(''), error = $state(''), deleting = $state(false)
   let upload: HTMLInputElement
+  let stats = $state<ReturnType<typeof engine.databaseStats>>()
   async function refresh() {
     names = await engine.files()
     name = names.includes(engine.databaseName()) ? engine.databaseName() : ''
+    stats = name ? engine.databaseStats(name) : undefined
+    // The file may disappear while another tab removes it. The await block reports the error.
+    stats?.catch(() => {})
   }
   $effect(() => { if (!busy) void refresh().catch(e => error = e.message) })
   async function action(fn: () => Promise<void>, success: string, switched = false, deleted?: string) {
@@ -34,8 +38,16 @@
   }
 </script>
 <div class="db-tools">
-  <h3>Local database</h3>
-  <p>Selected file: <strong>{name ? name + '.rdb' : 'None'}</strong></p>
+  <dl class="db-stats">
+    <div><dt>Local files</dt><dd>{names.length}</dd></div>
+    {#if name && stats}
+      {#await stats}<div><dt>Database statistics</dt><dd>Reading…</dd></div>
+      {:then info}
+        <div><dt>Data file</dt><dd title={info.bytes + ' bytes'}>{(info.bytes / 1048576).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB</dd></div>
+        <div><dt>User collections</dt><dd>{#if info.collections !== undefined}{info.collections}{:else}<Button size="sm" onclick={() => action(() => engine.selectFile(name), 'Database opened.', true)}>Connect to count</Button>{/if}</dd></div>
+      {:catch failure}<div><dt>Database statistics</dt><dd>{failure.message}</dd></div>{/await}
+    {/if}
+  </dl>
   <div class="tools-row">
     {#if !name}<Button disabled={busy} onclick={openExplorer}>Open Data Explorer</Button>{/if}
     {#if names.length}<label>Database <select value={name} disabled={busy} onchange={e => { const selected = e.currentTarget.value; if (selected) void action(() => engine.selectFile(selected), 'Database opened.', true) }}>
