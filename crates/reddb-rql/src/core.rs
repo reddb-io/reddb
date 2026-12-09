@@ -137,7 +137,7 @@ pub enum QueryExpr {
     /// thread-local that `CURRENT_TENANT()` reads and that RLS
     /// policies combine with via `USING (tenant_id = CURRENT_TENANT())`.
     /// `None` clears the current tenant (RESET TENANT or SET TENANT
-    /// NULL). Unlike `SetConfig` this is *not* persisted to red_config —
+    /// NULL). Unlike `SetConfig` this is *not* persisted to red.config —
     /// it lives for the connection's lifetime only.
     SetTenant(Option<String>),
     /// `SHOW TENANT` — returns the thread-local tenant id (or NULL).
@@ -191,7 +191,7 @@ pub enum QueryExpr {
     /// `CREATE SCHEMA [IF NOT EXISTS] name`
     ///
     /// Phase 1.3 (PG parity): schemas are logical namespaces stored in
-    /// `red_config` under the key `schema.{name}`. Tables created inside a
+    /// `red.config` under the key `schema.{name}`. Tables created inside a
     /// schema use `schema.table` qualified names (collection name = "schema.table").
     CreateSchema(CreateSchemaQuery),
     /// `DROP SCHEMA [IF EXISTS] name [CASCADE]`
@@ -199,7 +199,7 @@ pub enum QueryExpr {
     /// `CREATE SEQUENCE [IF NOT EXISTS] name [START [WITH] n] [INCREMENT [BY] n]`
     ///
     /// Phase 1.3 (PG parity): sequences are 64-bit monotonic counters persisted
-    /// in `red_config` under the key `sequence.{name}`. Values are produced by
+    /// in `red.config` under the key `sequence.{name}`. Values are produced by
     /// the scalar functions `nextval('name')` and `currval('name')`.
     CreateSequence(CreateSequenceQuery),
     /// `DROP SEQUENCE [IF EXISTS] name`
@@ -212,7 +212,7 @@ pub enum QueryExpr {
     /// `CREATE [OR REPLACE] [MATERIALIZED] VIEW [IF NOT EXISTS] name AS SELECT ...`
     ///
     /// Phase 2.1 (PG parity): views are stored as `view.{name}` entries in
-    /// `red_config`. Materialized views additionally allocate a slot in the
+    /// `red.config`. Materialized views additionally allocate a slot in the
     /// shared `MaterializedViewCache`; `REFRESH MATERIALIZED VIEW` re-runs
     /// the underlying query and repopulates the cache.
     CreateView(CreateViewQuery),
@@ -550,7 +550,7 @@ pub enum PolicyTargetKind {
 
 impl PolicyTargetKind {
     /// Lowercase identifier for UX — used in messages and the
-    /// `red_config.rls.policies.*` persistence key.
+    /// `rls.policies.*` key in red.config.
     pub fn as_ident(&self) -> &'static str {
         match self {
             Self::Table => "table",
@@ -2487,7 +2487,7 @@ pub enum AlterOperation {
     ///
     /// Binds an existing child table to the parent partitioned table.
     /// The `bound` string captures the raw bound expression so the
-    /// runtime can round-trip it back into `red_config` without a
+    /// runtime can round-trip it back into `red.config` without a
     /// dedicated per-kind AST.
     AttachPartition {
         child: String,

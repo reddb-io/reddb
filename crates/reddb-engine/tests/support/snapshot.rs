@@ -66,17 +66,17 @@ fn system_aliases_with_empty_peer() {
         bytes
     }
     for entries in [
-        [("red.config", false), ("red_config", true)],
-        [("red_config", true), ("red.config", false)],
-        [("red.config", true), ("red_config", false)],
-        [("red_config", false), ("red.config", true)],
-        [("red_config", false), ("red.config", false)],
+        [("red.queue.meta", false), ("red_queue_meta", true)],
+        [("red_queue_meta", true), ("red.queue.meta", false)],
+        [("red.queue.meta", true), ("red_queue_meta", false)],
+        [("red_queue_meta", false), ("red.queue.meta", true)],
+        [("red_queue_meta", false), ("red.queue.meta", false)],
     ] {
         let (store, _) =
             ResidentStore::from_snapshot(&fixture(&entries), &ManagerConfig::default(), true, 1000)
                 .expect("an empty alias must not block migration");
         let manager = store
-            .get_collection("red.config")
+            .get_collection("red.queue.meta")
             .expect("canonical collection");
         assert_eq!(
             manager.count(),
@@ -87,7 +87,7 @@ fn system_aliases_with_empty_peer() {
                 let entity = manager
                     .get(EntityId::new(100 + index as u64))
                     .expect("original row");
-                assert_eq!(entity.kind.collection(), "red.config");
+                assert_eq!(entity.kind.collection(), "red.queue.meta");
                 assert_eq!(
                     entity.data.as_row().expect("seeded table row").columns,
                     vec![Value::text(format!("value-{name}"))]
@@ -97,14 +97,14 @@ fn system_aliases_with_empty_peer() {
         let image = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
         let mut decoded = Restored::default();
         visit_snapshot(&image, &mut decoded).expect("decode canonical snapshot");
-        assert!(!decoded.collections.contains_key("red_config"));
-        assert_eq!(decoded.collections["red.config"].len(), manager.count());
+        assert!(!decoded.collections.contains_key("red_queue_meta"));
+        assert_eq!(decoded.collections["red.queue.meta"].len(), manager.count());
         let (reopened, _) =
             ResidentStore::from_snapshot(&image, &ManagerConfig::default(), true, 1000)
                 .expect("reopen canonical snapshot");
         assert_eq!(
             reopened
-                .get_collection("red.config")
+                .get_collection("red.queue.meta")
                 .expect("reopened canonical collection")
                 .count(),
             manager.count()
@@ -132,8 +132,8 @@ fn system_aliases_with_empty_peer() {
         }
     }
     for entries in [
-        [("red.config", true), ("red_config", true)],
-        [("red_config", true), ("red.config", true)],
+        [("red.queue.meta", true), ("red_queue_meta", true)],
+        [("red_queue_meta", true), ("red.queue.meta", true)],
     ] {
         let error = match ResidentStore::from_snapshot(
             &fixture(&entries),
@@ -145,7 +145,7 @@ fn system_aliases_with_empty_peer() {
             Err(error) => error,
         };
         assert!(
-            error.contains("red_config") && error.contains("red.config"),
+            error.contains("red_queue_meta") && error.contains("red.queue.meta"),
             "{error}"
         );
     }

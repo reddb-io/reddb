@@ -2,9 +2,13 @@
 //!
 //! These names are persisted. This table alone does not migrate a store: a
 //! caller must reconcile its catalogue, WAL and manifest before publishing it.
+//!
+//! The retired `red_config` spelling of `red.config` is intentionally absent.
+//! Stores last opened by 1.48.5+ already use `red.config`; a store that still
+//! carries `red_config` must first be opened (and, when both spellings hold
+//! rows, offline-reconciled) by 1.51.5, the last release that migrates it.
 
 pub const LEGACY_NAMES: &[(&str, &str)] = &[
-    ("red_config", "red.config"),
     ("red_stats", "red.query.stats_catalog"),
     ("red_index_registry", "red.index.registry"),
     ("red_queue_meta", "red.queue.meta"),
@@ -29,6 +33,12 @@ pub const LEGACY_NAMES: &[(&str, &str)] = &[
     ("red_remotes", "red.vcs.remotes"),
     ("red_vcs_settings", "red.vcs.settings"),
 ];
+
+/// Spellings that are no longer migrated: `(retired, canonical, last release
+/// that migrates it)`. A store that still carries one boots without touching
+/// it, and the server reports it loudly so an operator can upgrade through the
+/// named release.
+pub const RETIRED_NAMES: &[(&str, &str, &str)] = &[("red_config", "red.config", "1.51.5")];
 
 /// Find the canonical identity of an exact legacy collection name.
 pub fn canonical_name(name: &str) -> Option<&'static str> {
@@ -92,22 +102,38 @@ mod tests {
 
     #[test]
     fn migration_plan_rejects_collisions_and_is_idempotent() {
-        let plan = migration_plan(["users", "red_config", "red_queue_meta"])
+        let plan = migration_plan(["users", "red_stats", "red_queue_meta"])
             .expect("distinct destinations");
         assert_eq!(
             plan,
             vec![
-                ("red_config", "red.config"),
+                ("red_stats", "red.query.stats_catalog"),
                 ("red_queue_meta", "red.queue.meta")
             ]
         );
         assert_eq!(
-            migration_plan(["red.config", "red.queue.meta"]),
+            migration_plan(["red.query.stats_catalog", "red.queue.meta"]),
             Ok(Vec::new())
         );
         assert_eq!(
-            migration_plan(["red_config", "red.config", "red_queue_meta"]),
-            Err(("red_config", "red.config")),
+            migration_plan(["red_queue_meta", "red.queue.meta", "red_stats"]),
+            Err(("red_queue_meta", "red.queue.meta")),
         );
+    }
+
+    #[test]
+    fn retired_names_are_never_mapped() {
+        for &(retired, canonical, _) in RETIRED_NAMES {
+            assert_eq!(canonical_name(retired), None);
+            assert!(LEGACY_NAMES.iter().all(|&(legacy, _)| legacy != retired));
+            assert!(canonical.starts_with("red."));
+        }
+    }
+
+    #[test]
+    fn retired_config_spelling_is_not_mapped() {
+        assert_eq!(canonical_name("red_config"), None);
+        assert_eq!(canonical_or_self("red_config"), "red_config");
+        assert_eq!(migration_plan(["red_config", "red.config"]), Ok(Vec::new()));
     }
 }

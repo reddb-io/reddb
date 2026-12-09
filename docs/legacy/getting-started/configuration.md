@@ -280,9 +280,49 @@ curl -X PUT http://127.0.0.1:5000/config/ai.inference.provider \
   -H 'content-type: application/json' \
   -d '{"value": "groq"}'
 
-# Delete a key
-curl -X DELETE http://127.0.0.1:5000/config/ai.ask.model
 ```
+
+`red.config` keeps a versioned history per key and has no delete: to change
+a setting, set it to the value you want. `DELETE /config/{key}` checks the
+same permissions and then answers `400`.
+
+Every config write path (`SET CONFIG`, `PUT CONFIG red.config …`, these HTTP
+routes, `POST /config`, `/v1/config/red.config/…`, the MCP config tools,
+`POST /ai/credentials` and the local AI model registry) applies the same
+permissions, key by key: under IAM the `config:write` capability, otherwise
+a write role, and an **admin** for the `auth`, `ai`, `backup`, `wal`,
+`secret`, `iam`, `acl` and `replication` namespaces (the namespace key and
+everything under it, in any case). Keys must be dot-separated segments
+without spaces or `/`. HTTP writes are recorded in the control-event ledger
+with the actor, one `config.write` event per key.
+
+Reads (`SHOW CONFIG`, `GET /config`, `GET /config/{key}`, `GET`/`LIST
+CONFIG red.config`) need `config:read` under IAM, and show `<redacted>` in
+place of the values in those sensitive namespaces to anyone but an admin.
+The inline SQL resolvers (`CONFIG('key')`, `$config.key`,
+`KV('red.config', 'key')`) follow the same rule: for a non-admin a key in a
+sensitive namespace resolves to `NULL`.
+
+`red.config` is a system collection, not a KV or row collection. The generic
+collection surfaces (`/collections/red.config/…` rows, entities, scan, kvs,
+bulk and watch, `/v1/kv/red.config/…`, `KV PUT/GET/LIST/DELETE`) and SQL
+(`SELECT … FROM red.config`, joins and subqueries included) never write it,
+and serve it only to an admin. Search (`/search`, `/text/search`,
+`/multimodal/search`, `/hybrid/search`, `/context`, similarity and IVF
+search, `SEARCH` commands, ASK retrieval and `SELECT … FROM any`) never reads
+or scores `red.config` or any other system collection (`red`, `red.*`) for a
+non-admin.
+
+On a server with auth enabled but login not required (`--auth` without
+`--require-auth`), a request without credentials gets no more than an
+authenticated non-admin: sensitive values resolve to `NULL` or show
+`<redacted>`, system collections are not readable or searchable, and it writes
+no config at all. Only embedded/library use and a server with auth entirely
+off skip these checks; such a server has no access protection at all.
+
+The retired `red_config` name is reserved: every API refuses it
+and no collection can be created with it (in any case). Stores still holding
+it are covered in the offline compaction guide.
 
 ### Resolution Order
 
@@ -391,10 +431,15 @@ For a container environment override, set
 Every `auth.*` key is admin-only. The login-protection keys and
 `auth.session_ttl_secs` take effect immediately, without a restart, and an
 out-of-range value is refused when it is written (`SET CONFIG` or the HTTP
-config API). Each has an environment variable that **wins over `red.config`**,
-so a platform operator can enforce a protection floor that a database admin
-cannot lower. `SHOW CONFIG auth.login` lists every login-protection setting
-with its effective value and its source (`env`, `config` or `default`).
+config API). Each has an environment variable that **locks** the key: the
+environment value wins over `red.config` (even when `red.config` is
+stricter), so a platform operator can pin a setting that a database admin
+cannot change. An invalid environment value keeps the key locked at its
+default and is reported as `env-invalid`. `SHOW CONFIG auth.login` lists every
+login-protection setting with its effective value and its source (`env`,
+`env-invalid`, `config` or `default`). Lowering `auth.session_ttl_secs` only
+affects sessions issued afterwards; see
+[Auth Methods, Tokens & Keys](../security/tokens.md#login-rate-limiting).
 
 | Key | Env | Default |
 |:----|:----|:--------|

@@ -86,6 +86,63 @@ impl RedDBRuntime {
         cmd: &reddb_rql::ast::ConfigCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::ast::ConfigCommand;
+        // `red.config` written through the keyed CONFIG surface (`PUT
+        // CONFIG red.config …`, `/v1/config/red.config/…`, the MCP config
+        // tools) takes the same gate as `SET CONFIG`: admin-only
+        // namespaces, login-protection bounds, and a reload afterwards.
+        let red_config_key = match cmd {
+            ConfigCommand::Put {
+                collection,
+                key,
+                value,
+                ..
+            }
+            | ConfigCommand::Rotate {
+                collection,
+                key,
+                value,
+                ..
+            } if is_red_config_collection(collection) => {
+                self.authorize_keyed_red_config_write(key)?;
+                crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
+                Some(key.as_str())
+            }
+            ConfigCommand::Delete { collection, key } if is_red_config_collection(collection) => {
+                self.authorize_keyed_red_config_write(key)?;
+                Some(key.as_str())
+            }
+            _ => None,
+        };
+        let mut result = self.execute_config_command_versioned(raw_query, cmd);
+        if result.is_ok()
+            && red_config_key.is_some_and(|key| crate::auth::login_config::setting(key).is_some())
+        {
+            self.reload_login_settings();
+        }
+        // Reads of red.config redact sensitive values for non-admins, like
+        // SHOW CONFIG.
+        let red_config_read = match cmd {
+            ConfigCommand::Get { collection, .. }
+            | ConfigCommand::Resolve { collection, .. }
+            | ConfigCommand::History { collection, .. }
+            | ConfigCommand::List { collection, .. }
+            | ConfigCommand::Watch { collection, .. } => is_red_config_collection(collection),
+            _ => false,
+        };
+        if red_config_read {
+            if let Ok(output) = result.as_mut() {
+                self.redact_sensitive_config_records(&mut output.result);
+            }
+        }
+        result
+    }
+
+    fn execute_config_command_versioned(
+        &self,
+        raw_query: &str,
+        cmd: &reddb_rql::ast::ConfigCommand,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        use reddb_rql::ast::ConfigCommand;
         if let ConfigCommand::Put { collection, .. }
         | ConfigCommand::Rotate { collection, .. }
         | ConfigCommand::Delete { collection, .. } = cmd
@@ -1603,6 +1660,13 @@ impl RedDBRuntime {
         }
         self.audit_log().record_event(builder.build());
     }
+}
+
+/// Whether `collection` names `red.config` (any spelling of it).
+fn is_red_config_collection(collection: &str) -> bool {
+    reddb_engine::storage::system_collection_names::canonical_or_self(
+        &collection.to_ascii_lowercase(),
+    ) == "red.config"
 }
 
 pub(super) fn validate_red_config_content_key(collection: &str, key: &str) -> RedDBResult<()> {

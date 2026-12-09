@@ -141,17 +141,16 @@ pub fn all_commands() -> Vec<CommandDef> {
       flags: vec![
         FlagSchema::new("source").with_description("Closed, checkpointed source .rdb; preserved unchanged"),
         FlagSchema::new("destination-dir").with_description("New output directory; must not exist"),
-        FlagSchema::boolean("retain-canonical-system-config").with_description("Migrate a populated red_config tree into an empty red.config identity and retire the obsolete name"),
       ],
     },
     CommandDef {
       name: "recover-paged-wal",
       summary: "Replay a supported pending WAL against an isolated copy",
-      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--json]",
+      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--reconcile-legacy-runtime-catalogs] [--json]",
       flags: vec![
         FlagSchema::new("source").with_description("Closed source .rdb; preserved unchanged"),
         FlagSchema::new("destination-dir").with_description("New output directory; must not exist"),
-        FlagSchema::boolean("retain-canonical-system-config").with_description("On the isolated copy, retain red.config and reject WAL actions for red_config"),
+        FlagSchema::boolean("reconcile-legacy-runtime-catalogs").with_description("On the isolated copy, reconcile duplicate legacy/canonical runtime catalogs (planner stats, index descriptors, queue groups, materialized-view definitions); also runs without pending WAL"),
       ],
     },
     CommandDef {

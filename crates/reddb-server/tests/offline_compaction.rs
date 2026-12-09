@@ -1858,7 +1858,9 @@ fn system_collection_aliases_persist_under_canonical_names_without_renaming_user
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("names.rdb");
     let names = [
-        ("red_config", "red.config"),
+        ("red_index_registry", "red.index.registry"),
+        // Retired spelling: no longer mapped, so it persists under its own name.
+        ("red_config", "red_config"),
         ("red_queue_meta", "red.queue.meta"),
         ("red.timeseries.meta", "red.timeseries.meta"),
         ("red_queue_meta_user", "red_queue_meta_user"),
@@ -2951,7 +2953,7 @@ fn collection_salvage_never_discards_damaged_system_collections() {
             collection_count: 1,
         },
     );
-    reddb_file::encode_native_paged_collection_root(&mut metadata, "red_config", root);
+    reddb_file::encode_native_paged_collection_root(&mut metadata, "red.config", root);
     metadata.extend_from_slice(&0u32.to_le_bytes());
     let mut catalog = Page::new(PageType::Header, 1);
     catalog.content_mut()[..metadata.len()].copy_from_slice(&metadata);

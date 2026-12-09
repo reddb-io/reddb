@@ -9,7 +9,7 @@ fn historical_empty_system_aliases_survive_runtime_cold_boot() {
     let path = directory.path().join("historical.rdb");
     let mut bytes = reddb_file::encode_native_store_header(12);
     reddb_file::encode_native_dump_count(&mut bytes, 3);
-    for name in ["red_config", "red.config"] {
+    for name in ["red_queue_meta", "red.queue.meta"] {
         reddb_file::encode_native_dump_collection_header(&mut bytes, name, 0);
     }
     reddb_file::encode_native_dump_collection_header(&mut bytes, "fixture_owner", 1);
@@ -40,9 +40,47 @@ fn historical_empty_system_aliases_survive_runtime_cold_boot() {
         assert!(store
             .list_collections()
             .iter()
-            .all(|name| name != "red_config"));
-        assert!(store.get_collection("red.config").is_some());
+            .all(|name| name != "red_queue_meta"));
+        assert!(store.get_collection("red.queue.meta").is_some());
         runtime.flush().expect("checkpoint migrated data");
+    }
+}
+
+/// The retired `red_config` spelling is no longer migrated: a store that still
+/// carries it boots, keeps it untouched beside `red.config`, and reports it.
+#[test]
+fn retired_red_config_collection_boots_untouched_and_is_reported() {
+    use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
+    use reddb_types::Value;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let path = directory.path().join("retired.rdb");
+    {
+        let store = UnifiedStore::open(&path).expect("paged store");
+        store
+            .insert_auto(
+                "red_config",
+                UnifiedEntity::table_row(
+                    EntityId::new(1),
+                    "red_config",
+                    1,
+                    vec![Value::text("pre-rename")],
+                ),
+            )
+            .expect("physical retired collection");
+        store.persist().expect("checkpoint");
+    }
+    for _ in 0..2 {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
+            .expect("boot is not refused");
+        let store = runtime.db().store();
+        assert_eq!(store.retired_collections_present(), vec!["red_config"]);
+        let retired = store
+            .get_collection("red_config")
+            .expect("retired collection left in place");
+        assert_eq!(retired.count(), 1, "no row was migrated or dropped");
+        assert!(store.get_collection("red.config").is_some());
+        assert!(runtime.execute_query("SELECT * FROM red_config").is_err());
+        runtime.flush().expect("checkpoint");
     }
 }
 

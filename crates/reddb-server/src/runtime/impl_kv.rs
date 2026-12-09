@@ -96,6 +96,48 @@ impl VaultEntry {
 ///
 /// All three verbs delegate to the runtime's existing `create_kv` / `get_kv` /
 /// `delete_kv` plumbing; this struct adds the auto-create and upsert logic.
+/// The retired `red_config` spelling of `red.config`. Nothing maps it any
+/// more (not even WAL/entity decoding or the boot catalog); every API refuses
+/// it as reserved, and boot reports a physical collection still carrying it.
+pub(crate) fn is_retired_config_alias(collection: &str) -> bool {
+    collection
+        .trim()
+        .trim_matches('.')
+        .eq_ignore_ascii_case("red_config")
+}
+
+/// Whether `collection` names `red.config` (any case, stray dots), the
+/// retired `red_config`, or the reserved name `red`, which
+/// `KV PUT red.config.x` and `/v1/kv/red.config/x` parse into.
+pub(crate) fn is_red_config_name(collection: &str) -> bool {
+    let normalized = collection.trim().trim_matches('.').to_ascii_lowercase();
+    normalized == "red" || normalized == "red.config" || is_retired_config_alias(&normalized)
+}
+
+/// The refusal every API gives for the retired `red_config` name.
+pub(crate) fn retired_config_alias_error() -> RedDBError {
+    RedDBError::Query(
+        "collection name `red_config` is reserved (retired); configuration lives in red.config, read and written through SHOW CONFIG / SET CONFIG or the /config API"
+            .to_string(),
+    )
+}
+
+/// `red.config` holds engine configuration (backup and WAL destinations,
+/// AI egress, secret handling, IAM, login protection). It is read and
+/// written only through `SET CONFIG` / `SHOW CONFIG`, the config API
+/// (`/config`) and the keyed CONFIG commands, which check config
+/// permissions key by key; the generic KV surfaces (REST `kvs`, `/v1/kv`,
+/// `KV PUT/GET/DELETE`) would bypass them, under any spelling of the name.
+pub(crate) fn reject_red_config_kv(collection: &str) -> RedDBResult<()> {
+    if is_red_config_name(collection) {
+        return Err(RedDBError::Query(
+            "permission denied: red.config is not a KV collection; use SET CONFIG, SHOW CONFIG or the /config API"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub struct KvAtomicOps<'a> {
     runtime: &'a RedDBRuntime,
     tenant: Option<String>,
@@ -213,6 +255,7 @@ impl<'a> KvAtomicOps<'a> {
         if_not_exists: bool,
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+        reject_red_config_kv(collection)?;
         // PUT, INCR and CAS serialize replacement of the same physical key.
         let vault_model = model == crate::catalog::CollectionModel::Vault;
         if vault_model {
@@ -435,6 +478,7 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         key: &str,
     ) -> RedDBResult<Option<reddb_types::Value>> {
+        reject_red_config_kv(collection)?;
         if model == CollectionModel::Vault {
             self.runtime
                 .check_vault_capability("vault:read_metadata", collection, key)
@@ -458,6 +502,7 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         key: &str,
     ) -> RedDBResult<bool> {
+        reject_red_config_kv(collection)?;
         let lock = (model != CollectionModel::Vault)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
@@ -715,6 +760,7 @@ impl<'a> KvAtomicOps<'a> {
         by: i64,
         ttl_ms: Option<u64>,
     ) -> RedDBResult<i64> {
+        reject_red_config_kv(collection)?;
         if model == crate::catalog::CollectionModel::Vault {
             return Err(RedDBError::InvalidOperation(
                 "VAULT INCR is not supported for sealed secrets".to_string(),
@@ -1019,6 +1065,7 @@ impl<'a> KvAtomicOps<'a> {
         new_value: reddb_types::Value,
         ttl_ms: Option<u64>,
     ) -> RedDBResult<(bool, Option<reddb_types::Value>)> {
+        reject_red_config_kv(collection)?;
         if model == crate::catalog::CollectionModel::Vault {
             return Err(RedDBError::InvalidOperation(
                 "VAULT CAS is not supported for sealed secrets".to_string(),
@@ -1121,6 +1168,7 @@ impl<'a> KvAtomicOps<'a> {
     }
 
     pub fn invalidate_tags(&self, collection: &str, tags: &[String]) -> RedDBResult<usize> {
+        reject_red_config_kv(collection)?;
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime.check_kv_invalidate_policy(collection)?;
@@ -1226,6 +1274,7 @@ impl<'a> KvAtomicOps<'a> {
 
     /// Read authoritative tags, propagating cold storage errors to the caller.
     pub fn try_tags_for_key(&self, collection: &str, key: &str) -> RedDBResult<Vec<String>> {
+        reject_red_config_kv(collection)?;
         let store = self.runtime.inner.db.store();
         if !self.is_versioned_collection(CollectionModel::Kv, collection)?
             && !store
@@ -2714,6 +2763,24 @@ impl RedDBRuntime {
         cmd: &reddb_rql::ast::KvCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::ast::KvCommand;
+
+        // Every KV verb names a collection; none may reach red.config,
+        // whatever branch (row or JSON listing, history, watch) it takes.
+        let collection = match cmd {
+            KvCommand::Put { collection, .. }
+            | KvCommand::InvalidateTags { collection, .. }
+            | KvCommand::Get { collection, .. }
+            | KvCommand::Reveal { collection, .. }
+            | KvCommand::Rotate { collection, .. }
+            | KvCommand::History { collection, .. }
+            | KvCommand::List { collection, .. }
+            | KvCommand::Purge { collection, .. }
+            | KvCommand::Watch { collection, .. }
+            | KvCommand::Delete { collection, .. }
+            | KvCommand::Incr { collection, .. }
+            | KvCommand::Cas { collection, .. } => collection,
+        };
+        reject_red_config_kv(collection)?;
 
         let ops = KvAtomicOps::new(self);
 
@@ -4754,6 +4821,7 @@ mod tests {
         }
 
         let bundle = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::platform("alice")),

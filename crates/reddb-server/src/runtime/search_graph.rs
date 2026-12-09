@@ -522,6 +522,7 @@ impl RedDBRuntime {
             .list_collections()
             .into_iter()
             .filter(|collection| scope.is_none_or(|scope| scope.contains(collection)))
+            .filter(|collection| self.search_collection_visible(collection))
             .collect();
         let mut graph = SearchGraphRead {
             runtime: self,

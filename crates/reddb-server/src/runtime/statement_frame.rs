@@ -576,15 +576,13 @@ impl StatementExecutionFrame {
         // sites refuse on `None`.
         let visible_collections = match (runtime.inner.auth_store.read().clone(), identity.as_ref())
         {
-            (Some(store), Some((principal, role))) => {
-                let collections = runtime.inner.db.store().list_collections();
-                Some(store.visible_collections_for_scope(
-                    effective_scope.as_deref(),
-                    *role,
-                    principal,
-                    &collections,
-                ))
-            }
+            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+                &runtime.inner.db,
+                &store,
+                effective_scope.as_deref(),
+                *role,
+                principal,
+            )),
             _ => None,
         };
 
@@ -1191,15 +1189,13 @@ impl RedDBRuntime {
             |context| context.snapshot.clone(),
         );
         let visible_collections = match (self.inner.auth_store.read().clone(), identity.as_ref()) {
-            (Some(store), Some((principal, role))) => {
-                let collections = self.inner.db.store().list_collections();
-                Some(store.visible_collections_for_scope(
-                    tenant.as_deref(),
-                    *role,
-                    principal,
-                    &collections,
-                ))
-            }
+            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+                &self.inner.db,
+                &store,
+                tenant.as_deref(),
+                *role,
+                principal,
+            )),
             _ => None,
         };
         EffectiveScope {
@@ -2536,4 +2532,23 @@ mod tests {
             "expr frame must never serve from the result cache"
         );
     }
+}
+
+/// The collections a principal may read for AI and search scopes. The grant
+/// engine decides per collection; system collections (`red`, `red.*`, the
+/// retired `red_config`) are then removed for a non-admin, after the shared
+/// per-principal cache, by the same rule as sensitive config redaction.
+fn scope_visible_collections(
+    db: &crate::storage::RedDB,
+    store: &crate::auth::store::AuthStore,
+    tenant: Option<&str>,
+    role: crate::auth::Role,
+    principal: &str,
+) -> std::collections::HashSet<String> {
+    let collections = db.store().list_collections();
+    let mut visible = store.visible_collections_for_scope(tenant, role, principal, &collections);
+    if !role.can_admin() {
+        visible.retain(|name| !super::impl_ddl::is_system_schema_name(name));
+    }
+    visible
 }

@@ -1230,6 +1230,7 @@ impl RedDBRuntime {
                         "config key `{key}` is invalid inside red.config: omit the redundant `red.` prefix"
                     )));
                 }
+                super::impl_login_protection::validate_config_key_shape(key)?;
                 // ADR-0068 §5 clean break: reject the removed AI config keys
                 // (old `default.*` provider/model and per-alias base_url shape)
                 // with a didactic error naming the replacement key.
@@ -1455,6 +1456,9 @@ impl RedDBRuntime {
                     .get_collection("red.config")
                     .ok_or_else(|| RedDBError::NotFound("red.config".to_string()))?;
                 let mut latest = std::collections::BTreeMap::<String, (u64, Value, Value)>::new();
+                // Sensitive namespaces (secret.*, backup.*, ai.*, …) show
+                // redacted values to non-admins.
+                let reveal = self.may_read_sensitive_config();
                 // Under bounded disk residency a checkpointed row is on disk,
                 // and `query_all` only walks the resident ones: a value set
                 // before the last restart was missing from this listing while
@@ -1468,10 +1472,16 @@ impl RedDBRuntime {
                             return true;
                         };
                         let key_val = named.get("key").cloned().unwrap_or(Value::Null);
-                        let val = named.get("value").cloned().unwrap_or(Value::Null);
                         let key_str = match &key_val {
                             Value::Text(s) => s.as_ref(),
                             _ => return true,
+                        };
+                        let val = if !reveal
+                            && super::impl_login_protection::is_sensitive_config_key(key_str)
+                        {
+                            Value::text(super::impl_login_protection::REDACTED_CONFIG_VALUE)
+                        } else {
+                            named.get("value").cloned().unwrap_or(Value::Null)
                         };
                         if key_str == super::function_catalog::REGISTRY_KEY {
                             return true;

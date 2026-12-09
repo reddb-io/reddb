@@ -711,6 +711,7 @@ mod security_boundary_tests {
             .expect("foreign row");
 
         let bundle = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
@@ -807,6 +808,7 @@ mod security_boundary_tests {
         }
 
         let bundle = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("alice")),

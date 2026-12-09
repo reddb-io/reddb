@@ -279,7 +279,7 @@ fn compiled_projection_rejects_a_different_explicit_row_shape() {
 
 #[test]
 fn recovery_preserves_named_system_metadata_for_bootstrap_readers() {
-    for collection in ["red_config", "red_materialized_view_defs", "red.config"] {
+    for collection in ["red_queue_meta", "red_materialized_view_defs", "red.config"] {
         let manager = SegmentManager::new(collection);
         let mut entity = UnifiedEntity::table_row(EntityId::new(1), collection, 1, vec![]);
         entity.data = EntityData::Row(RowData::with_names(

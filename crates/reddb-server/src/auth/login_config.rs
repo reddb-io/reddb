@@ -5,9 +5,13 @@
 //! failed-login guard ([`super::login_guard`]) and the session lifetime has a
 //! `red.config` key (`auth.login.*`, `auth.session_ttl_secs`) and an
 //! environment variable. Precedence is **environment > `red.config` >
-//! default**: the environment is the operator's lock, so a platform can
-//! enforce a protection floor that a database admin cannot lower with
-//! `SET CONFIG`.
+//! default**, and the environment is a per-key **lock**: a key set in the
+//! environment takes that value whatever `red.config` says, so a platform
+//! can pin a setting that a database admin cannot change with
+//! `SET CONFIG`. It is not a floor: the environment value wins even when
+//! `red.config` asks for stricter protection. A key set in the environment
+//! to an invalid value stays locked (at its default, never at the
+//! `red.config` value), logs an error and is reported as `env-invalid`.
 //!
 //! A `red.config` value is validated against the same bounds when it is
 //! written ([`validate`]), so an invalid value is refused at `SET CONFIG`
@@ -25,6 +29,8 @@ use super::login_rate_limit::LoginRateLimitConfig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingSource {
     Env,
+    /// Set in the environment to an invalid value: locked at the default.
+    EnvInvalid,
     Config,
     Default,
 }
@@ -33,6 +39,7 @@ impl SettingSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Env => "env",
+            Self::EnvInvalid => "env-invalid",
             Self::Config => "config",
             Self::Default => "default",
         }
@@ -276,7 +283,9 @@ pub const SETTINGS: &[Setting] = &[
 
 /// The setting stored under `key`, if it is a login-protection key.
 pub fn setting(key: &str) -> Option<&'static Setting> {
-    SETTINGS.iter().find(|setting| setting.key == key)
+    SETTINGS
+        .iter()
+        .find(|setting| setting.key.eq_ignore_ascii_case(key))
 }
 
 /// Whether writing `key` (a key or a subtree prefix) can change a setting.
@@ -392,9 +401,10 @@ pub struct Resolved {
 }
 
 /// Combine the environment, `red.config` and the defaults. A value that
-/// fails validation is skipped with a warning, so an invalid environment
-/// variable falls back to `red.config`, and a `red.config` value written
-/// before a bound existed falls back to the default.
+/// fails validation is skipped: an invalid environment variable logs an
+/// error and locks the key at its default (the operator meant to pin it, so
+/// `red.config` must not take over), and a `red.config` value written
+/// before a bound existed falls back to the default with a warning.
 pub fn resolve(
     env: impl Fn(&str) -> Option<String>,
     config: impl Fn(&str) -> Option<Value>,
@@ -403,9 +413,21 @@ pub fn resolve(
     let mut chosen: Vec<(&'static str, String)> = Vec::with_capacity(SETTINGS.len());
     let mut effective = Vec::with_capacity(SETTINGS.len());
     for setting in SETTINGS {
-        let from_env = env(setting.env)
-            .map(|text| text.trim().to_string())
-            .filter(|text| valid_or_warn(setting, text, "environment"));
+        let raw_env = env(setting.env).map(|text| text.trim().to_string());
+        let env_invalid = raw_env
+            .as_deref()
+            .is_some_and(|text| setting.check(text).is_err());
+        if let (true, Some(text)) = (env_invalid, raw_env.as_deref()) {
+            let error = setting.check(text).unwrap_err();
+            tracing::error!(
+                target: "reddb::security",
+                key = setting.key,
+                env = setting.env,
+                %error,
+                "invalid login protection environment variable: the key stays locked at its default"
+            );
+        }
+        let from_env = raw_env.filter(|_| !env_invalid);
         let from_config = || {
             config(setting.key)
                 .and_then(|value| value_text(&value))
@@ -413,6 +435,19 @@ pub fn resolve(
         };
         let (value, source) = match from_env {
             Some(text) => (text, SettingSource::Env),
+            None if env_invalid => {
+                let default = if setting.key == SESSION_TTL_KEY {
+                    default_session_ttl_secs.to_string()
+                } else {
+                    setting.default.to_string()
+                };
+                effective.push(Effective {
+                    key: setting.key,
+                    value: default,
+                    source: SettingSource::EnvInvalid,
+                });
+                continue;
+            }
             None => match from_config() {
                 Some(text) => (text, SettingSource::Config),
                 None => {
@@ -557,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_is_a_floor_a_config_write_cannot_lower() {
+    fn the_environment_locks_a_key_against_config_writes() {
         // A platform enforces bans; a database admin tries to turn them off.
         let resolved = resolve_with(
             &[(g::ENV_SOURCE_BAN, "on"), (g::ENV_SOURCE_MAX_RETRY, "5")],
@@ -571,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_values_fall_back_in_precedence_order() {
+    fn an_invalid_env_value_keeps_the_key_locked_and_is_reported() {
         let resolved = resolve_with(
             &[(r::ENV_PRINCIPAL_BURST, "lots")],
             &[
@@ -579,7 +614,16 @@ mod tests {
                 ("auth.login.ban.max_retry", Value::Integer(-1)),
             ],
         );
-        assert_eq!(resolved.limiter.principal.burst, 4, "bad env -> config");
+        // The operator meant to pin the key: red.config must not take over.
+        assert_eq!(
+            resolved.limiter.principal.burst,
+            r::DEFAULT_PRINCIPAL_BURST,
+            "bad env -> locked at the default, not the config value"
+        );
+        assert_eq!(
+            source(&resolved, "auth.login.principal.burst"),
+            ("10".to_string(), SettingSource::EnvInvalid)
+        );
         assert_eq!(
             resolved.guard.source.max_retry,
             g::DEFAULT_SOURCE_MAX_RETRY,
@@ -592,7 +636,12 @@ mod tests {
         let ok = |key: &str, value: Value| validate(key, &value).expect(key);
         let bad = |key: &str, value: Value| {
             let error = validate(key, &value).expect_err(key);
-            assert!(error.contains(key), "{error}");
+            assert!(
+                error
+                    .to_ascii_lowercase()
+                    .contains(&key.to_ascii_lowercase()),
+                "{error}"
+            );
         };
         ok("auth.login.principal.burst", Value::Integer(0));
         bad("auth.login.principal.burst", Value::Integer(-1));
@@ -629,6 +678,8 @@ mod tests {
         bad(SESSION_TTL_KEY, Value::Integer(30 * 24 * 3600 + 1));
         bad("auth.login.max_keys", Value::Integer(0));
         bad("auth.login.principal.burst", Value::Null);
+        // Key case does not dodge the bounds.
+        bad("AUTH.LOGIN.PRINCIPAL.BURST", Value::text("x"));
         // Keys outside the catalog are not ours to judge.
         ok("durability.mode", Value::text("anything"));
     }

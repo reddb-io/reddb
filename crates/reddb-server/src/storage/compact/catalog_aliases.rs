@@ -1,5 +1,7 @@
-//! Reconcile known runtime metadata on an isolated canonical-config recovery.
-//! No arbitrary collection, queue delivery state or conflicting definition is discarded.
+//! Reconcile duplicate legacy/canonical runtime catalogs on an isolated
+//! recovery copy (`red recover-paged-wal --reconcile-legacy-runtime-catalogs`).
+//! No arbitrary collection, queue delivery state or conflicting definition is
+//! discarded. The retired `red_config` pair is not handled here.
 use super::*;
 use crate::storage::wal::{WalReader, WalRecord};
 use crate::storage::{unified::UnifiedStore, EntityId, EntityKind, UnifiedEntity};
@@ -33,8 +35,6 @@ struct Alias {
 #[derive(Default)]
 pub(crate) struct CanonicalCatalogPlan {
     aliases: Vec<Alias>,
-    single_legacy_config: bool,
-    single_legacy_config_records: usize,
 }
 
 fn text_field(fields: &Fields, name: &str) -> Result<String> {
@@ -122,13 +122,6 @@ impl CanonicalCatalogPlan {
             return Ok(Self::default());
         };
         let mut plan = Self::default();
-        if let (Some(legacy), None) = (
-            resume.collections.get("red_config"),
-            resume.collections.get("red.config"),
-        ) {
-            plan.single_legacy_config = true;
-            plan.single_legacy_config_records = usize::try_from(legacy.entities)?;
-        }
         let mut bytes_read = 0usize;
         for &(legacy, canonical) in PAIRS {
             let (Some(a), Some(b)) = (
@@ -262,11 +255,10 @@ impl CanonicalCatalogPlan {
             .any(|a| a.legacy == legacy && a.canonical == canonical)
     }
     pub(super) fn reconciled_count(&self) -> usize {
-        self.aliases.len() + usize::from(self.single_legacy_config)
+        self.aliases.len()
     }
     pub(super) fn imported_count(&self) -> usize {
         self.aliases.iter().map(|a| a.missing.len()).sum::<usize>()
-            + self.single_legacy_config_records
     }
 
     pub(super) fn restore(&self, store: &UnifiedStore) -> Result<()> {

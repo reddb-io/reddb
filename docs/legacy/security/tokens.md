@@ -170,12 +170,25 @@ SET CONFIG auth.login.principal.burst = 20;
 SHOW CONFIG auth.login;   -- key, effective value, source (env | config | default)
 ```
 
-The environment variable wins over `red.config`, so a platform operator can
-set a floor that a database admin cannot lower. A `red.config` value out of
-range is refused when it is written; an invalid environment variable is
-ignored with a warning. Changing a limit keeps existing buckets, bans and
-delays: a bucket keeps its tokens (capped at the new burst), and a ban keeps
-its end time.
+An environment variable **locks** its key: the key takes the environment
+value whatever `red.config` says, so a platform operator can pin a setting
+that a database admin cannot change. It is a lock, not a floor: the
+environment value wins even when `red.config` asks for stricter protection,
+so pin the values you want enforced. A `red.config` value out of range is
+refused when it is written. An environment variable with an invalid value
+keeps its key locked at the built-in default (never at the `red.config`
+value), logs an error at every reload, shows as `env-invalid` in
+`SHOW CONFIG auth.login`, and sets
+`reddb_auth_login_settings_invalid_env{key}` to 1. Changing a limit keeps
+existing buckets, bans and delays: a bucket keeps its tokens (capped at the
+new burst), and a ban keeps its end time.
+
+Lowering `auth.session_ttl_secs` only applies to sessions issued after the
+change; a session already issued keeps its `expires_at`. To end existing
+sessions early, revoke a token with `POST /auth/logout`, or run
+`ALTER USER <name> DISABLE` (which drops every session and persistent grant
+of that user) followed by `ALTER USER <name> ENABLE`. There is no command
+that shortens every live session at once.
 
 ### Failed-login guard: source bans and account delay
 
