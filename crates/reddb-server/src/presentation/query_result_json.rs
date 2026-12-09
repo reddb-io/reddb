@@ -106,6 +106,326 @@ pub(crate) fn runtime_query_json(
     JsonValue::Object(object)
 }
 
+/// Stream the canonical query response envelope directly to `out` without
+/// constructing intermediate `JsonValue` / `BTreeMap` trees for the envelope,
+/// descriptor, stats, or table rows. Emits byte-for-byte identical JSON to
+/// [`runtime_query_json`] followed by `write_compact_to`.
+pub(crate) fn write_runtime_query_json<W: std::fmt::Write + ?Sized>(
+    result: &RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+    out: &mut W,
+) -> std::fmt::Result {
+    use reddb_types::serde_json::{write_quoted_string, write_u64};
+
+    let records = crate::presentation::query_view::filter_query_records(
+        &result.result.records,
+        entity_types,
+        capabilities,
+    );
+
+    // Keys emitted in exact BTreeMap alphabetical order:
+    // [affected_rows], [bookmark], capability, descriptor, engine, mode,
+    // [notice], ok, query, record_count, result, selection, statement, [statement_type]
+    out.write_str("{")?;
+    let mut need_comma = false;
+    let write_comma = |out: &mut W, need: &mut bool| -> std::fmt::Result {
+        if *need {
+            out.write_str(",")?;
+        }
+        *need = true;
+        Ok(())
+    };
+
+    if result.affected_rows > 0 {
+        write_comma(out, &mut need_comma)?;
+        out.write_str("\"affected_rows\":")?;
+        write_u64(out, result.affected_rows)?;
+    }
+    if let Some(bookmark) = result.bookmark.as_deref() {
+        write_comma(out, &mut need_comma)?;
+        out.write_str("\"bookmark\":")?;
+        write_quoted_string(out, bookmark)?;
+    }
+    write_comma(out, &mut need_comma)?;
+    out.write_str("\"capability\":")?;
+    write_quoted_string(out, query_mode_capability_from_runtime_result(result))?;
+
+    out.write_str(",\"descriptor\":")?;
+    write_descriptor_json(&result.result, &records, out)?;
+
+    out.write_str(",\"engine\":")?;
+    write_quoted_string(out, result.engine)?;
+
+    out.write_str(",\"mode\":")?;
+    write_quoted_string(out, query_mode_name(result.mode))?;
+
+    if let Some(notice) = result.notice.as_deref() {
+        out.write_str(",\"notice\":")?;
+        write_quoted_string(out, notice)?;
+    }
+
+    out.write_str(",\"ok\":true,\"query\":")?;
+    write_quoted_string(out, &result.query)?;
+
+    out.write_str(",\"record_count\":")?;
+    write_u64(out, records.len() as u64)?;
+
+    out.write_str(",\"result\":")?;
+    if result.statement == "ask" {
+        let rendered: Vec<JsonValue> = super::query_result::ask_json(&records)
+            .into_iter()
+            .collect();
+        unified_result_json_with_rendered_records(&result.result, rendered)
+            .write_compact_to(out)?;
+    } else {
+        write_unified_result_json(&result.result, &records, out)?;
+    }
+
+    out.write_str(",\"selection\":")?;
+    write_search_selection_json(entity_types, capabilities, out)?;
+
+    out.write_str(",\"statement\":")?;
+    write_quoted_string(out, result.statement)?;
+
+    if result.statement_type != "select" {
+        out.write_str(",\"statement_type\":")?;
+        write_quoted_string(out, result.statement_type)?;
+    }
+
+    out.write_str("}")
+}
+
+fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
+    result: &UnifiedResult,
+    records: &[UnifiedRecord],
+    out: &mut W,
+) -> std::fmt::Result {
+    use reddb_types::serde_json::{write_quoted_string, write_u64};
+
+    let mut rows = 0usize;
+    let mut nodes = 0usize;
+    let mut edges = 0usize;
+    let mut paths = 0usize;
+    let mut vector_matches = 0usize;
+
+    for record in records {
+        if record.iter_fields().next().is_some() {
+            rows += 1;
+        }
+        nodes += record.nodes.len();
+        edges += record.edges.len();
+        paths += record.paths.len();
+        vector_matches += record.vector_results.len();
+    }
+
+    let has_table = rows > 0 || !result.columns.is_empty();
+    let has_graph = nodes > 0 || edges > 0 || paths > 0;
+    let has_vector = vector_matches > 0;
+
+    let result_kind = match (has_table, has_graph, has_vector) {
+        (false, false, false) => "empty",
+        (true, false, false) => "table",
+        (false, true, false) => "graph",
+        (false, false, true) => "vector",
+        _ => "mixed",
+    };
+
+    // Alphabetical keys: columns, counts_by_kind, has_graph, has_metrics,
+    // has_queue, has_table, has_timeseries, has_vector, models_present,
+    // renderer_hints, result_kind
+    out.write_str("{\"columns\":[")?;
+    for (idx, name) in result.columns.iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
+        }
+        let (ty, nullable) = infer_column_type(name, records);
+        out.write_str("{\"name\":")?;
+        write_quoted_string(out, name)?;
+        out.write_str(",\"nullable\":")?;
+        out.write_str(if nullable { "true" } else { "false" })?;
+        out.write_str(",\"type\":")?;
+        write_quoted_string(out, ty)?;
+        out.write_str("}")?;
+    }
+    out.write_str("],\"counts_by_kind\":{\"edges\":")?;
+    write_u64(out, edges as u64)?;
+    out.write_str(",\"nodes\":")?;
+    write_u64(out, nodes as u64)?;
+    out.write_str(",\"paths\":")?;
+    write_u64(out, paths as u64)?;
+    out.write_str(",\"rows\":")?;
+    write_u64(out, rows as u64)?;
+    out.write_str(",\"vector_matches\":")?;
+    write_u64(out, vector_matches as u64)?;
+
+    out.write_str("},\"has_graph\":")?;
+    out.write_str(if has_graph { "true" } else { "false" })?;
+    out.write_str(",\"has_metrics\":false,\"has_queue\":false,\"has_table\":")?;
+    out.write_str(if has_table { "true" } else { "false" })?;
+    out.write_str(",\"has_timeseries\":false,\"has_vector\":")?;
+    out.write_str(if has_vector { "true" } else { "false" })?;
+
+    out.write_str(",\"models_present\":[")?;
+    let mut need_comma = false;
+    for (present, label) in [
+        (has_table, "\"table\""),
+        (has_graph, "\"graph\""),
+        (has_vector, "\"vector\""),
+    ] {
+        if present {
+            if need_comma {
+                out.write_str(",")?;
+            }
+            need_comma = true;
+            out.write_str(label)?;
+        }
+    }
+
+    out.write_str("],\"renderer_hints\":[")?;
+    match result_kind {
+        "empty" => out.write_str("\"empty\"")?,
+        "table" => out.write_str("\"table\"")?,
+        "graph" => out.write_str("\"graph\"")?,
+        "vector" => out.write_str("\"vector\"")?,
+        _ => {
+            let mut need_comma = false;
+            for (present, label) in [
+                (has_graph, "\"graph\""),
+                (has_vector, "\"vector\""),
+                (has_table, "\"table\""),
+            ] {
+                if present {
+                    if need_comma {
+                        out.write_str(",")?;
+                    }
+                    need_comma = true;
+                    out.write_str(label)?;
+                }
+            }
+        }
+    }
+    out.write_str("],\"result_kind\":")?;
+    write_quoted_string(out, result_kind)?;
+    out.write_str("}")
+}
+
+fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
+    result: &UnifiedResult,
+    records: &[UnifiedRecord],
+    out: &mut W,
+) -> std::fmt::Result {
+    use reddb_types::serde_json::write_quoted_string;
+
+    // Alphabetical keys: columns, records, stats
+    out.write_str("{\"columns\":[")?;
+    for (idx, col) in result.columns.iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
+        }
+        write_quoted_string(out, col)?;
+    }
+
+    // Pre-sort and deduplicate column names once per query so each row
+    // serializes `values` in BTreeMap order without allocating a map.
+    let mut sorted_columns: Vec<&str> = result.columns.iter().map(String::as_str).collect();
+    sorted_columns.sort_unstable();
+    sorted_columns.dedup();
+
+    out.write_str("],\"records\":[")?;
+    for (idx, record) in records.iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
+        }
+        crate::query_payload_render::write_unified_record_json(
+            out,
+            record,
+            &result.columns,
+            &sorted_columns,
+        )?;
+    }
+
+    out.write_str("],\"stats\":")?;
+    write_query_stats_json(&result.stats, out)?;
+    out.write_str("}")
+}
+
+fn write_query_stats_json<W: std::fmt::Write + ?Sized>(
+    stats: &QueryStats,
+    out: &mut W,
+) -> std::fmt::Result {
+    use reddb_types::serde_json::write_u64;
+
+    if stats.vector.is_some() {
+        return query_stats_json(stats).write_compact_to(out);
+    }
+
+    // Alphabetical keys: edges_scanned, exec_time_us, nodes_scanned,
+    // rows_scanned, segments_pruned, segments_scanned, segments_total
+    out.write_str("{\"edges_scanned\":")?;
+    write_u64(out, stats.edges_scanned as u64)?;
+    out.write_str(",\"exec_time_us\":")?;
+    write_u64(out, stats.exec_time_us)?;
+    out.write_str(",\"nodes_scanned\":")?;
+    write_u64(out, stats.nodes_scanned as u64)?;
+    out.write_str(",\"rows_scanned\":")?;
+    write_u64(out, stats.rows_scanned as u64)?;
+    out.write_str(",\"segments_pruned\":")?;
+    write_u64(out, stats.segments_pruned as u64)?;
+    out.write_str(",\"segments_scanned\":")?;
+    write_u64(out, stats.segments_scanned as u64)?;
+    out.write_str(",\"segments_total\":")?;
+    write_u64(out, stats.segments_total as u64)?;
+    out.write_str("}")
+}
+
+fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+    out: &mut W,
+) -> std::fmt::Result {
+    use reddb_types::serde_json::write_quoted_string;
+
+    let entity_types = entity_types.as_ref().filter(|value| !value.is_empty());
+    let capabilities = capabilities.as_ref().filter(|value| !value.is_empty());
+    let has_filter = entity_types.is_some() || capabilities.is_some();
+
+    // Alphabetical keys: [capabilities], [entity_types], scope
+    out.write_str("{")?;
+    let mut need_comma = false;
+    if let Some(caps) = capabilities {
+        out.write_str("\"capabilities\":[")?;
+        for (idx, cap) in caps.iter().enumerate() {
+            if idx > 0 {
+                out.write_str(",")?;
+            }
+            write_quoted_string(out, cap)?;
+        }
+        out.write_str("]")?;
+        need_comma = true;
+    }
+    if let Some(types) = entity_types {
+        if need_comma {
+            out.write_str(",")?;
+        }
+        out.write_str("\"entity_types\":[")?;
+        for (idx, ty) in types.iter().enumerate() {
+            if idx > 0 {
+                out.write_str(",")?;
+            }
+            write_quoted_string(out, ty)?;
+        }
+        out.write_str("]")?;
+        need_comma = true;
+    }
+    if need_comma {
+        out.write_str(",")?;
+    }
+    out.write_str("\"scope\":")?;
+    out.write_str(if has_filter { "\"filtered\"" } else { "\"any\"" })?;
+    out.write_str("}")
+}
+
 /// #737 — additive query-result descriptor metadata.
 ///
 /// Lets Red UI (and any other client) pick a stable renderer for the
@@ -633,7 +953,10 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
 fn query_mode_capability_from_runtime_result(result: &RuntimeQueryResult) -> &'static str {
     match result.mode {
         QueryMode::Sql => {
-            if is_any_table_query(&result.query) {
+            if result.statement == "join" {
+                return "multi";
+            }
+            if query_may_be_universal_or_join(&result.query) && is_any_table_query(&result.query) {
                 "multi"
             } else {
                 query_mode_capability(result.mode)
@@ -641,6 +964,58 @@ fn query_mode_capability_from_runtime_result(result: &RuntimeQueryResult) -> &'s
         }
         mode => query_mode_capability(mode),
     }
+}
+
+/// Fast zero-allocation pre-filter before calling `parse_multi` to detect
+/// `QueryExpr::Join` or universal table sources (`any`, `_any`, `all`,
+/// `entity`, `universal`, `mixed`, `*`). Eliminates a redundant full SQL
+/// lex+parse on every ordinary `SELECT` over HTTP and RedWire.
+fn query_may_be_universal_or_join(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    if bytes.len() < 4 {
+        return false;
+    }
+    // Any Join query contains ASCII case-insensitive `JOIN`.
+    if bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"join")) {
+        return true;
+    }
+    // Check tokens immediately following an ASCII case-insensitive `FROM`
+    // keyword boundary.
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"from")
+            && (i == 0 || !is_ident(bytes[i - 1]))
+            && (i + 4 == bytes.len() || !is_ident(bytes[i + 4]))
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                break;
+            }
+            let first = bytes[j];
+            // Comment or parenthesized/subquery/quoted source: fall back to parser.
+            if first == b'/' || first == b'-' || first == b'(' || first == b'"' || first == b'`' {
+                return true;
+            }
+            if first == b'*' {
+                return true;
+            }
+            let start = j;
+            while j < bytes.len() && is_ident(bytes[j]) {
+                j += 1;
+            }
+            if is_universal_table_source(&query[start..j]) {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_any_table_query(query: &str) -> bool {
@@ -992,5 +1367,94 @@ mod descriptor_tests {
         ] {
             assert!(obj.contains_key(key), "missing key {key} in {obj:?}");
         }
+    }
+
+    #[test]
+    fn streaming_runtime_query_json_matches_dom_encoder_byte_for_byte() {
+        use crate::runtime::RuntimeQueryResult;
+        use reddb_rql::modes::QueryMode;
+
+        // Exercise rich scalar types, special JSON escapes, metadata fields,
+        // graph/vector fields, bookmarks, notices, affected_rows, and filters.
+        let schema = arc_schema(&["z_text", "a_num", "m_float", "b_null", "rid"]);
+        let mut rec1 = UnifiedRecord::with_schema(
+            Arc::clone(&schema),
+            vec![
+                StorageValue::Text(Arc::from("line1\n\"quoted\"\t\\slash\x01ok")),
+                StorageValue::Integer(42),
+                StorageValue::Float(3.5),
+                StorageValue::Null,
+                StorageValue::UnsignedInteger(99),
+            ],
+        );
+        rec1.nodes.insert(
+            "n1".into(),
+            MatchedNode {
+                id: "n1".into(),
+                label: "Alice".into(),
+                node_label: "Person".into(),
+                properties: HashMap::new(),
+            },
+        );
+        rec1.vector_results
+            .push(VectorSearchResult::new(7, "docs", 0.25));
+
+        let rec2 = UnifiedRecord::with_schema(
+            schema,
+            vec![
+                StorageValue::Text(Arc::from("plain")),
+                StorageValue::Integer(i64::MAX),
+                StorageValue::Float(f64::NAN),
+                StorageValue::Boolean(false),
+                StorageValue::UnsignedInteger(100),
+            ],
+        );
+
+        let mut unified = UnifiedResult::with_columns(vec![
+            "z_text".into(),
+            "a_num".into(),
+            "m_float".into(),
+            "b_null".into(),
+        ]);
+        unified.push(rec1);
+        unified.push(rec2);
+        unified.stats.rows_scanned = 2;
+        unified.stats.exec_time_us = 123;
+
+        let runtime_result = RuntimeQueryResult {
+            query: "SELECT z_text, a_num, m_float, b_null FROM items".to_string(),
+            mode: QueryMode::Sql,
+            statement: "select",
+            engine: "unified",
+            result: unified,
+            affected_rows: 2,
+            statement_type: "update",
+            bookmark: Some("lsn:42".to_string()),
+            notice: Some("ok".to_string()),
+        };
+
+        let entity_types = Some(vec!["table".to_string()]);
+        let capabilities = None;
+
+        let expected = runtime_query_json(&runtime_result, &entity_types, &capabilities)
+            .to_string_compact();
+        let mut streamed = String::new();
+        write_runtime_query_json(&runtime_result, &entity_types, &capabilities, &mut streamed)
+            .expect("streamed JSON writes cleanly");
+        assert_eq!(streamed, expected);
+
+        // Also test universal table source capability detection.
+        let mut empty_any = runtime_result;
+        empty_any.query = "SELECT * FROM any LIMIT 5".to_string();
+        empty_any.affected_rows = 0;
+        empty_any.statement_type = "select";
+        empty_any.bookmark = None;
+        empty_any.notice = None;
+        let expected_any = runtime_query_json(&empty_any, &None, &None).to_string_compact();
+        let mut streamed_any = String::new();
+        write_runtime_query_json(&empty_any, &None, &None, &mut streamed_any)
+            .expect("streamed universal JSON writes cleanly");
+        assert_eq!(streamed_any, expected_any);
+        assert!(streamed_any.contains("\"capability\":\"multi\""));
     }
 }

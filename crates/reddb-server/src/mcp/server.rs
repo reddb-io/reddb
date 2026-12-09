@@ -60,6 +60,28 @@ impl McpServer {
         }
     }
 
+    /// Create an MCP server bound to an already-configured runtime and auth
+    /// store (used by Streamable HTTP `/mcp` so it inherits the HTTP server's
+    /// live auth/RBAC state without mutating `runtime.set_auth_store`).
+    pub(crate) fn from_shared(
+        runtime: RedDBRuntime,
+        auth_store: Arc<AuthStore>,
+        capability: McpCapability,
+    ) -> Self {
+        Self {
+            runtime,
+            auth_store,
+            initialized: false,
+            capability,
+        }
+    }
+
+    /// Dispatch one decoded JSON-RPC 2.0 request object and return the compact
+    /// JSON response string (or `None` for notifications).
+    pub fn handle_json_rpc(&mut self, msg: &JsonValue) -> Option<String> {
+        self.handle_message(msg)
+    }
+
     /// Set the session's capability level. The default is read-only; the
     /// CLI raises it from `--allow-write` / `--allow-admin`.
     pub fn with_capability(mut self, capability: McpCapability) -> Self {
@@ -137,7 +159,7 @@ impl McpServer {
         let id = msg.get("id");
 
         match method {
-            "initialize" => Some(self.handle_initialize(id)),
+            "initialize" => Some(self.handle_initialize(id, msg.get("params"))),
             "initialized" | "notifications/initialized" => {
                 // Notification -- no response required.
                 None
@@ -166,8 +188,20 @@ impl McpServer {
     // MCP lifecycle
     // ------------------------------------------------------------------
 
-    fn handle_initialize(&mut self, id: Option<&JsonValue>) -> String {
+    fn handle_initialize(
+        &mut self,
+        id: Option<&JsonValue>,
+        params: Option<&JsonValue>,
+    ) -> String {
         self.initialized = true;
+
+        let requested_version = params
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(JsonValue::as_str);
+        let negotiated_version = match requested_version {
+            Some("2025-03-26") => "2025-03-26",
+            _ => "2024-11-05",
+        };
 
         let mut capabilities = Map::new();
         {
@@ -197,7 +231,7 @@ impl McpServer {
         let mut result = Map::new();
         result.insert(
             "protocolVersion".to_string(),
-            JsonValue::String("2024-11-05".to_string()),
+            JsonValue::String(negotiated_version.to_string()),
         );
         result.insert("capabilities".to_string(), JsonValue::Object(capabilities));
         result.insert("serverInfo".to_string(), JsonValue::Object(server_info));
@@ -369,6 +403,12 @@ impl McpServer {
                 "reddb_rql_explain" => self.tool_rql_explain(args),
                 "reddb_type_of" => self.tool_type_of(args),
                 "reddb_explain_connection" => self.tool_explain_connection(args),
+                "reddb_vcs_status" => self.tool_vcs_status(),
+                "reddb_vcs_branches" => self.tool_vcs_branches(),
+                "reddb_vcs_branch_create" => self.tool_vcs_branch_create(args),
+                "reddb_vcs_checkout" => self.tool_vcs_checkout(args),
+                "reddb_vcs_checkpoint" => self.tool_vcs_checkpoint(args),
+                "reddb_vcs_merge" => self.tool_vcs_merge(args),
                 "reddb_auth_bootstrap" => self.tool_auth_bootstrap(args),
                 "reddb_auth_create_user" => self.tool_auth_create_user(args),
                 "reddb_auth_login" => self.tool_auth_login(args),
@@ -1904,6 +1944,201 @@ impl McpServer {
             .collect();
         json_to_string(&JsonValue::Array(arr))
     }
+
+    // ------------------------------------------------------------------
+    // VCS sandbox tools (branching, checkpoints, checkout, merge)
+    // ------------------------------------------------------------------
+
+    fn tool_vcs_status(&self) -> Result<String, String> {
+        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let status = self
+            .runtime
+            .vcs_status(crate::application::vcs::StatusInput {
+                connection_id: conn_id,
+            })
+            .map_err(|e| e.to_string())?;
+        let mut obj = Map::new();
+        obj.insert(
+            "head_ref".into(),
+            status
+                .head_ref
+                .map_or(JsonValue::Null, JsonValue::String),
+        );
+        obj.insert(
+            "head_commit".into(),
+            status
+                .head_commit
+                .map_or(JsonValue::Null, JsonValue::String),
+        );
+        obj.insert("detached".into(), JsonValue::Bool(status.detached));
+        obj.insert(
+            "staged_changes".into(),
+            JsonValue::Number(status.staged_changes as f64),
+        );
+        obj.insert(
+            "working_changes".into(),
+            JsonValue::Number(status.working_changes as f64),
+        );
+        obj.insert(
+            "unresolved_conflicts".into(),
+            JsonValue::Number(status.unresolved_conflicts as f64),
+        );
+        obj.insert(
+            "merge_state_id".into(),
+            status
+                .merge_state_id
+                .map_or(JsonValue::Null, JsonValue::String),
+        );
+        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+    }
+
+    fn tool_vcs_branches(&self) -> Result<String, String> {
+        let refs = self
+            .runtime
+            .vcs_list_refs(Some("refs/heads/"))
+            .map_err(|e| e.to_string())?;
+        let arr: Vec<JsonValue> = refs
+            .into_iter()
+            .map(|r| {
+                let mut obj = Map::new();
+                obj.insert("name".into(), JsonValue::String(r.name));
+                obj.insert("target".into(), JsonValue::String(r.target));
+                obj.insert("protected".into(), JsonValue::Bool(r.protected));
+                JsonValue::Object(obj)
+            })
+            .collect();
+        json_to_string(&JsonValue::Array(arr)).map_err(|e| format!("serialization error: {e}"))
+    }
+
+    fn tool_vcs_branch_create(&self, args: &JsonValue) -> Result<String, String> {
+        let name = get_str_field(args, "name")?;
+        let from = args
+            .get("from")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let created = self
+            .runtime
+            .vcs_branch_create(crate::application::vcs::CreateBranchInput {
+                name: name.to_string(),
+                from,
+                connection_id: conn_id,
+            })
+            .map_err(|e| e.to_string())?;
+        let mut obj = Map::new();
+        obj.insert("ok".into(), JsonValue::Bool(true));
+        obj.insert("name".into(), JsonValue::String(created.name));
+        obj.insert("target".into(), JsonValue::String(created.target));
+        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+    }
+
+    fn tool_vcs_checkout(&self, args: &JsonValue) -> Result<String, String> {
+        use crate::application::vcs::{CheckoutInput, CheckoutTarget};
+        let target_str = get_str_field(args, "target")?;
+        let force = args
+            .get("force")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let target = if target_str.starts_with("refs/tags/") {
+            CheckoutTarget::Tag(target_str.to_string())
+        } else if target_str.len() == 64 && target_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            CheckoutTarget::Commit(target_str.to_string())
+        } else {
+            CheckoutTarget::Branch(target_str.to_string())
+        };
+        let checked_out = self
+            .runtime
+            .vcs_checkout(CheckoutInput {
+                connection_id: conn_id,
+                target,
+                force,
+            })
+            .map_err(|e| e.to_string())?;
+        let mut obj = Map::new();
+        obj.insert("ok".into(), JsonValue::Bool(true));
+        obj.insert("head_ref".into(), JsonValue::String(checked_out.name));
+        obj.insert("target".into(), JsonValue::String(checked_out.target));
+        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+    }
+
+    fn tool_vcs_checkpoint(&self, args: &JsonValue) -> Result<String, String> {
+        use crate::application::vcs::{Author, CreateCommitInput};
+        let message = get_str_field(args, "message")?;
+        let author_name = args
+            .get("author")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("reddb-mcp");
+        let allow_empty = args
+            .get("allow_empty")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let commit = self
+            .runtime
+            .vcs_commit(CreateCommitInput {
+                connection_id: conn_id,
+                message: message.to_string(),
+                author: Author {
+                    name: author_name.to_string(),
+                    email: format!("{author_name}@reddb.local"),
+                },
+                committer: None,
+                amend: false,
+                allow_empty,
+            })
+            .map_err(|e| e.to_string())?;
+        let mut obj = Map::new();
+        obj.insert("ok".into(), JsonValue::Bool(true));
+        obj.insert("hash".into(), JsonValue::String(commit.hash));
+        obj.insert("height".into(), JsonValue::Number(commit.height as f64));
+        obj.insert("message".into(), JsonValue::String(commit.message));
+        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+    }
+
+    fn tool_vcs_merge(&self, args: &JsonValue) -> Result<String, String> {
+        use crate::application::vcs::{Author, MergeInput, MergeOpts};
+        let branch = get_str_field(args, "branch")?;
+        let message = args
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let abort_on_conflict = args
+            .get("abort_on_conflict")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let outcome = self
+            .runtime
+            .vcs_merge(MergeInput {
+                connection_id: conn_id,
+                from: branch.to_string(),
+                opts: MergeOpts {
+                    message,
+                    abort_on_conflict,
+                    ..MergeOpts::default()
+                },
+                author: Author {
+                    name: "reddb-mcp".to_string(),
+                    email: "reddb-mcp@reddb.local".to_string(),
+                },
+            })
+            .map_err(|e| e.to_string())?;
+        let mut obj = Map::new();
+        obj.insert("ok".into(), JsonValue::Bool(outcome.is_clean()));
+        obj.insert("fast_forward".into(), JsonValue::Bool(outcome.fast_forward));
+        obj.insert(
+            "merge_commit".into(),
+            outcome
+                .merge_commit
+                .map_or(JsonValue::Null, |c| JsonValue::String(c.hash)),
+        );
+        obj.insert(
+            "conflicts".into(),
+            JsonValue::Number(outcome.conflicts.len() as f64),
+        );
+        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -2012,6 +2247,44 @@ mod tests {
                 "read-only session tool must advertise readOnlyHint=true: {tool:?}"
             );
         }
+    }
+
+    #[test]
+    fn vcs_sandbox_tools_lifecycle_checkpoint_branch_checkout_and_status() {
+        let srv = make_server();
+        let status_json = parse_json(&srv.tool_vcs_status().expect("vcs status"));
+        assert!(status_json.get("detached").is_some());
+
+        let cp = parse_json(
+            &srv.tool_vcs_checkpoint(&parse_json(
+                r#"{"message":"initial snapshot","allow_empty":true}"#,
+            ))
+            .expect("checkpoint"),
+        );
+        assert_eq!(cp.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert!(cp.get("hash").and_then(JsonValue::as_str).is_some());
+
+        let created = parse_json(
+            &srv.tool_vcs_branch_create(&parse_json(r#"{"name":"agent-sandbox"}"#))
+                .expect("create branch"),
+        );
+        assert_eq!(created.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+        let branches = parse_json(&srv.tool_vcs_branches().expect("list branches"));
+        let arr = branches.as_array().expect("branches array");
+        assert!(
+            arr.iter().any(|b| b
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|n| n.ends_with("agent-sandbox"))),
+            "agent-sandbox missing from {branches:?}"
+        );
+
+        let checked = parse_json(
+            &srv.tool_vcs_checkout(&parse_json(r#"{"target":"agent-sandbox"}"#))
+                .expect("checkout"),
+        );
+        assert_eq!(checked.get("ok").and_then(JsonValue::as_bool), Some(true));
     }
 
     #[test]
@@ -2130,7 +2403,7 @@ mod tests {
     #[test]
     fn initialize_advertises_resources_capability() {
         let mut srv = make_server();
-        let response = srv.handle_initialize(Some(&JsonValue::Number(1.0)));
+        let response = srv.handle_initialize(Some(&JsonValue::Number(1.0)), None);
         let parsed = parse_json(&response);
         let resources = parsed
             .get("result")

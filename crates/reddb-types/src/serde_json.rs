@@ -116,14 +116,14 @@ impl Value {
     }
 
     /// Write canonical compact JSON to a fallible sink without an intermediate string.
-    pub fn write_compact_to(&self, out: &mut impl fmt::Write) -> fmt::Result {
+    pub fn write_compact_to<W: fmt::Write + ?Sized>(&self, out: &mut W) -> fmt::Result {
         match self {
             Value::Null => out.write_str("null")?,
             Value::Bool(value) => out.write_str(if *value { "true" } else { "false" })?,
-            Value::Integer(value) => write!(out, "{value}")?,
+            Value::Integer(value) => write_i64(out, *value)?,
             Value::Number(value) => {
                 if value.fract() == 0.0 {
-                    write!(out, "{}", *value as i64)?;
+                    write_i64(out, *value as i64)?;
                 } else {
                     write!(out, "{value}")?;
                 }
@@ -225,22 +225,88 @@ impl fmt::Write for BoundedJsonString {
     }
 }
 
-fn write_quoted_string(out: &mut impl fmt::Write, value: &str) -> fmt::Result {
-    out.write_char('"')?;
-    for ch in value.chars() {
-        match ch {
-            '"' => out.write_str("\\\"")?,
-            '\\' => out.write_str("\\\\")?,
-            '\n' => out.write_str("\\n")?,
-            '\r' => out.write_str("\\r")?,
-            '\t' => out.write_str("\\t")?,
-            '\u{08}' => out.write_str("\\b")?,
-            '\u{0C}' => out.write_str("\\f")?,
-            ch if (ch as u32) < 0x20 => write!(out, "\\u{:04x}", ch as u32)?,
-            ch => out.write_char(ch)?,
+/// Write a signed 64-bit integer without `core::fmt` overhead.
+pub fn write_i64<W: fmt::Write + ?Sized>(out: &mut W, value: i64) -> fmt::Result {
+    let mut buf = [0u8; 24];
+    let neg = value < 0;
+    let mut n = value.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
         }
     }
-    out.write_char('"')
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: `buf[pos..]` contains only ASCII digits and optional leading '-'.
+    let s = std::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits");
+    out.write_str(s)
+}
+
+/// Write an unsigned 64-bit integer without `core::fmt` overhead.
+pub fn write_u64<W: fmt::Write + ?Sized>(out: &mut W, mut value: u64) -> fmt::Result {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let s = std::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits");
+    out.write_str(s)
+}
+
+/// Write a RFC 8259 JSON-quoted string, flushing contiguous unescaped UTF-8
+/// spans in bulk instead of calling `write_char` per character.
+pub fn write_quoted_string<W: fmt::Write + ?Sized>(out: &mut W, value: &str) -> fmt::Result {
+    out.write_str("\"")?;
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if start < i {
+                out.write_str(&value[start..i])?;
+            }
+            match b {
+                b'"' => out.write_str("\\\"")?,
+                b'\\' => out.write_str("\\\\")?,
+                b'\n' => out.write_str("\\n")?,
+                b'\r' => out.write_str("\\r")?,
+                b'\t' => out.write_str("\\t")?,
+                0x08 => out.write_str("\\b")?,
+                0x0C => out.write_str("\\f")?,
+                ctrl => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(ctrl >> 4) as usize],
+                        HEX[(ctrl & 0x0F) as usize],
+                    ];
+                    let s = std::str::from_utf8(&esc).expect("ASCII hex escape");
+                    out.write_str(s)?;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.write_str(&value[start..])?;
+    }
+    out.write_str("\"")
 }
 
 fn escape_string(input: &str) -> String {
@@ -248,22 +314,43 @@ fn escape_string(input: &str) -> String {
     // Previous version silently dropped control bytes other than \n \r \t — see
     // F-01 in docs/security/serialization-boundary-audit-2026-05-06.md and
     // ADR 0010 (serialization-boundary discipline).
-    use std::fmt::Write as _;
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if start < i {
+                out.push_str(&input[start..i]);
             }
-            c => out.push(c),
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                0x08 => out.push_str("\\b"),
+                0x0C => out.push_str("\\f"),
+                ctrl => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(ctrl >> 4) as usize],
+                        HEX[(ctrl & 0x0F) as usize],
+                    ];
+                    out.push_str(std::str::from_utf8(&esc).expect("ASCII hex escape"));
+                }
+            }
+            start = i + 1;
         }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&input[start..]);
     }
     out
 }

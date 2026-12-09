@@ -630,6 +630,9 @@ fn bench_http_post_query_authed() {
     let api_key = auth
         .create_api_key("bench_admin", "bench_key", Role::Admin)
         .expect("create api key");
+    // Sleep past the 50 ms CredentialRegistry mtime freshness guard so 12a
+    // reflects steady-state active sessions rather than a <1 ms old login.
+    std::thread::sleep(Duration::from_millis(65));
     assert!(
         auth.validate_token_full(&session.token).is_some(),
         "session token invalid: ttl={} created={} expires={} enabled={} tok_prefix={:?}",
@@ -832,6 +835,63 @@ fn bench_redwire_frame_decode() {
     );
 }
 
+fn bench_http_select_1000_rows() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable cache");
+    rt.execute_query(
+        "CREATE TABLE catalog_items (id BIGINT, sku TEXT, title TEXT, category TEXT, price DOUBLE, active BOOLEAN)",
+    )
+    .expect("create catalog_items");
+    for batch in (0..1_000).step_by(250) {
+        let tuples = (batch..batch + 250)
+            .map(|i| {
+                format!(
+                    "({i}, 'SKU-{i:06}', 'Product item number {i} with \"quoted\" spec', 'cat_{}', {:.2}, {})",
+                    i % 12,
+                    19.95 + (i as f64) * 0.5,
+                    if i % 2 == 0 { "true" } else { "false" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        rt.execute_query(&format!(
+            "INSERT INTO catalog_items (id, sku, title, category, price, active) VALUES {tuples}"
+        ))
+        .expect("seed catalog_items");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = RedDBServer::with_options(rt, ServerOptions::default());
+    let _handle = server.serve_in_background_on(listener);
+    std::thread::sleep(Duration::from_millis(80));
+
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream.set_nodelay(true).expect("nodelay");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+    let body = r#"{"query":"SELECT id, sku, title, category, price, active FROM catalog_items LIMIT 1000"}"#;
+    let mut payload_bytes = 0usize;
+    for _ in 0..5 {
+        payload_bytes = send_http_post_keepalive(&mut stream, &mut reader, "/query", body);
+    }
+    let mut samples = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let t0 = Instant::now();
+        payload_bytes = send_http_post_keepalive(&mut stream, &mut reader, "/query", body);
+        samples.push(t0.elapsed());
+    }
+    let (p50, p95, mean) = stats_ms(&mut samples);
+    println!(
+        "[15_http_select_1000_rows] p50={:.3}ms p95={:.3}ms mean={:.3}ms body={}KiB",
+        p50,
+        p95,
+        mean,
+        payload_bytes / 1024
+    );
+}
+
 fn main() {
     let filter = std::env::var("REDDB_BENCH_FILTER").ok();
     let want = |name: &str| filter.as_deref().map_or(true, |f| name.contains(f));
@@ -877,6 +937,9 @@ fn main() {
     }
     if want("14") {
         bench_redwire_frame_decode();
+    }
+    if want("15") {
+        bench_http_select_1000_rows();
     }
     println!("=== Done ===");
 }

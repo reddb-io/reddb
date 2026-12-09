@@ -38,14 +38,16 @@ impl RedDBServer {
                     }
                     return response;
                 }
-                let value = crate::presentation::query_result_json::runtime_query_json(
-                    &result,
-                    &entity_types,
-                    &capabilities,
-                );
                 if result.statement_type == "select" {
                     use crate::runtime::memory_buffers::QueryBufferError;
-                    return match self.runtime.serialize_query_json(&value) {
+                    return match self.runtime.serialize_query_json_with(|out| {
+                        crate::presentation::query_result_json::write_runtime_query_json(
+                            &result,
+                            &entity_types,
+                            &capabilities,
+                            out,
+                        )
+                    }) {
                         Ok(body) => HttpResponse {
                             status: 200,
                             body,
@@ -67,7 +69,20 @@ impl RedDBServer {
                 }
                 // Acknowledgements follow committed DML/DDL. Do not turn a
                 // successful write into a late memory-admission failure.
-                json_response(200, value)
+                let mut body = String::with_capacity(384);
+                crate::presentation::query_result_json::write_runtime_query_json(
+                    &result,
+                    &entity_types,
+                    &capabilities,
+                    &mut body,
+                )
+                .expect("writing JSON to String cannot fail");
+                HttpResponse {
+                    status: 200,
+                    body: body.into_bytes().into(),
+                    content_type: "application/json",
+                    extra_headers: Vec::new(),
+                }
             }
             Err(err) => {
                 if stream_ask {

@@ -80,7 +80,11 @@ pub fn tool_annotations(
         | "reddb_insert_edge"
         | "reddb_insert_vector"
         | "reddb_insert_document"
-        | "reddb_create_collection" => (false, false, false, false),
+        | "reddb_create_collection"
+        | "reddb_vcs_branch_create"
+        | "reddb_vcs_checkpoint"
+        | "reddb_vcs_merge" => (false, false, false, false),
+        "reddb_vcs_checkout" => (false, false, true, false),
         "reddb_config_resolve"
         | "reddb_vault_get"
         | "reddb_vault_reveal"
@@ -951,6 +955,88 @@ pub fn all_tools() -> Vec<ToolDef> {
                     "Connection URI to explain, e.g. memory://, file:///data.rdb, reds://host, grpc://host, or https://host",
                 )],
                 vec!["uri"],
+            ),
+        },
+        // VCS sandbox tools: Git-style branching, checkpoints, and merges so
+        // AI agents can safely isolate and verify schema or data changes.
+        ToolDef {
+            name: "reddb_vcs_status",
+            command_id: "query.execute",
+            description: "Inspect the current VCS working-set status (HEAD ref, commit hash, detached flag, staged/working change counts, and unresolved merge conflicts).",
+            input_schema: schema(vec![], vec![]),
+        },
+        ToolDef {
+            name: "reddb_vcs_branches",
+            command_id: "query.execute",
+            description: "List all VCS branches (`refs/heads/*`) with their target commit hashes and protection status.",
+            input_schema: schema(vec![], vec![]),
+        },
+        ToolDef {
+            name: "reddb_vcs_branch_create",
+            command_id: "query.execute",
+            description: "Create a new VCS branch to isolate agent experiments or migrations before merging.",
+            input_schema: schema_with_nested(
+                vec![
+                    ("name", string_field("Branch name to create (e.g. 'agent-experiment')")),
+                    (
+                        "from",
+                        string_field("Optional base ref or commit hash (defaults to current HEAD)"),
+                    ),
+                ],
+                vec!["name"],
+            ),
+        },
+        ToolDef {
+            name: "reddb_vcs_checkout",
+            command_id: "query.execute",
+            description: "Switch the current working set to a branch, tag, or commit hash.",
+            input_schema: schema_with_nested(
+                vec![
+                    (
+                        "target",
+                        string_field("Branch name, `refs/tags/<tag>`, or commit hash to check out"),
+                    ),
+                    (
+                        "force",
+                        boolean_field("Force checkout even with uncommitted working-set changes (default false)"),
+                    ),
+                ],
+                vec!["target"],
+            ),
+        },
+        ToolDef {
+            name: "reddb_vcs_checkpoint",
+            command_id: "query.execute",
+            description: "Create a VCS checkpoint commit recording the current working set.",
+            input_schema: schema_with_nested(
+                vec![
+                    ("message", string_field("Commit / checkpoint message")),
+                    (
+                        "author",
+                        string_field("Optional author name (default 'reddb-mcp')"),
+                    ),
+                    (
+                        "allow_empty",
+                        boolean_field("Allow creating a checkpoint when no changes are staged (default false)"),
+                    ),
+                ],
+                vec!["message"],
+            ),
+        },
+        ToolDef {
+            name: "reddb_vcs_merge",
+            command_id: "query.execute",
+            description: "Merge a source branch or commit into the current HEAD. Defaults to `abort_on_conflict: true` so conflicting merges fail cleanly without leaving partial state.",
+            input_schema: schema_with_nested(
+                vec![
+                    ("branch", string_field("Source branch name or commit hash to merge into HEAD")),
+                    ("message", string_field("Optional custom merge commit message")),
+                    (
+                        "abort_on_conflict",
+                        boolean_field("Abort cleanly on merge conflict instead of leaving conflict shadow docs (default true)"),
+                    ),
+                ],
+                vec!["branch"],
             ),
         },
     ]);

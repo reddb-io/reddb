@@ -2,12 +2,30 @@
 //! share this state independently of the snapshot they booted from.
 use super::UserId;
 use crate::api::RedDBOptions;
-use crate::storage::backend::{AtomicRemoteBackend, BackendError, ConditionalPut, LocalBackend};
+use crate::storage::backend::{
+    local::local_control_record_stamp, AtomicRemoteBackend, BackendError, ConditionalPut,
+    LocalBackend,
+};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// Cap on cached local owner records so memory stays strictly bounded.
+const LOCAL_CACHE_MAX_OWNERS: usize = 1_024;
+/// Minimum mtime age before trusting `(mtime, len)` without re-reading bytes.
+/// Exceeds Windows' 15.6 ms NTFS coarse clock tick so rapid external-handle
+/// revocations can never collide with a cached stamp.
+const MTIME_FRESHNESS_GUARD: Duration = Duration::from_millis(50);
+
+pub(crate) struct CachedLocalGrants {
+    modified: Option<SystemTime>,
+    len: u64,
+    hash: blake3::Hash,
+    grants: Arc<Grants>,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Grant {
@@ -54,6 +72,14 @@ pub(crate) fn session_keys(token: &str) -> Option<(&str, String)> {
 
 pub(crate) enum CredentialRegistry {
     Memory(Mutex<BTreeMap<String, Grants>>),
+    /// Local filesystem registry backed by `LocalBackend` with a bounded
+    /// metadata + blake3-validated in-memory cache to avoid re-opening and
+    /// re-parsing credential JSON on every authenticated request.
+    Local {
+        backend: Arc<dyn AtomicRemoteBackend>,
+        root: String,
+        cache: RwLock<HashMap<String, CachedLocalGrants>>,
+    },
     Shared(Arc<dyn AtomicRemoteBackend>, String),
     Unsupported,
 }
@@ -80,7 +106,11 @@ impl CredentialRegistry {
 
     pub(crate) fn local(path: &std::path::Path) -> Self {
         match reddb_file::layout::credential_registry_path(path).to_str() {
-            Some(key) => Self::Shared(Arc::new(LocalBackend), key.to_owned()),
+            Some(key) => Self::Local {
+                backend: Arc::new(LocalBackend),
+                root: key.to_owned(),
+                cache: RwLock::new(HashMap::new()),
+            },
             None => Self::Unsupported,
         }
     }
@@ -89,7 +119,7 @@ impl CredentialRegistry {
         let count = |g: &Grants| g.keys().filter(|k| k.starts_with("r:")).count();
         match self {
             Self::Memory(all) => Ok(all.lock().values().map(count).sum()),
-            Self::Shared(backend, root) => {
+            Self::Local { backend, root, .. } | Self::Shared(backend, root) => {
                 let prefix = format!("{root}/");
                 let mut total = 0;
                 for key in backend.list(&prefix).map_err(|e| e.to_string())? {
@@ -117,6 +147,82 @@ impl CredentialRegistry {
         }
     }
 
+    fn read_local_grants(
+        backend: &dyn AtomicRemoteBackend,
+        root: &str,
+        cache: &RwLock<HashMap<String, CachedLocalGrants>>,
+        owner: &str,
+    ) -> Result<Option<Arc<Grants>>, String> {
+        let key = format!("{root}/{owner}");
+        let stamp = local_control_record_stamp(&key).map_err(|e| e.to_string())?;
+        let Some((modified, len)) = stamp else {
+            // File disappeared / never existed: purge any stale cache entry.
+            if cache.read().contains_key(owner) {
+                cache.write().remove(owner);
+            }
+            return Ok(None);
+        };
+
+        // Fast path: stat stamp matches and file is older than the OS clock
+        // granularity guard, so no external write could have collided.
+        let mtime_is_stable = modified
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= MTIME_FRESHNESS_GUARD);
+        if mtime_is_stable {
+            if let Some(entry) = cache.read().get(owner) {
+                if entry.modified == modified && entry.len == len {
+                    return Ok(Some(Arc::clone(&entry.grants)));
+                }
+            }
+        }
+
+        // Slow/freshness path: read raw bytes and validate blake3 hash before
+        // paying for JSON deserialization.
+        let Some(bytes) = backend
+            .read_control_record(&key)
+            .map_err(|e| e.to_string())?
+        else {
+            if cache.read().contains_key(owner) {
+                cache.write().remove(owner);
+            }
+            return Ok(None);
+        };
+        let hash = blake3::hash(&bytes);
+        {
+            let guard = cache.read();
+            if let Some(entry) = guard.get(owner) {
+                if entry.hash == hash {
+                    let grants = Arc::clone(&entry.grants);
+                    if entry.modified != modified || entry.len != len {
+                        drop(guard);
+                        if let Some(slot) = cache.write().get_mut(owner) {
+                            slot.modified = modified;
+                            slot.len = len;
+                        }
+                    }
+                    return Ok(Some(grants));
+                }
+            }
+        }
+
+        let record: RemoteRecord = ::serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let grants = Arc::new(record.grants);
+        let mut guard = cache.write();
+        if guard.len() >= LOCAL_CACHE_MAX_OWNERS && !guard.contains_key(owner) {
+            guard.clear();
+        }
+        guard.insert(
+            owner.to_owned(),
+            CachedLocalGrants {
+                modified,
+                len,
+                hash,
+                grants: Arc::clone(&grants),
+            },
+        );
+        Ok(Some(grants))
+    }
+
     fn read_grant(
         &self,
         owner: &str,
@@ -124,6 +230,14 @@ impl CredentialRegistry {
     ) -> Result<Option<Grant>, String> {
         match self {
             Self::Memory(all) => Ok(all.lock().get(owner).and_then(select)),
+            Self::Local {
+                backend,
+                root,
+                cache,
+            } => Ok(
+                Self::read_local_grants(&**backend, root, cache, owner)?
+                    .and_then(|grants| select(&grants)),
+            ),
             Self::Shared(backend, root) => {
                 let record = Self::remote_read(&**backend, &format!("{root}/{owner}"))?;
                 Ok(select(&record.grants))
@@ -148,10 +262,13 @@ impl CredentialRegistry {
             let (key, grant) = grants.range(prefix.clone()..).next()?;
             key.starts_with(&prefix).then(|| grant.clone())
         };
-        let Self::Shared(backend, root) = self else {
-            return self
-                .read_grant(owner, select)
-                .map(|grant| grant.map(Arc::new));
+        let (backend, root) = match self {
+            Self::Local { backend, root, .. } | Self::Shared(backend, root) => (backend, root),
+            _ => {
+                return self
+                    .read_grant(owner, select)
+                    .map(|grant| grant.map(Arc::new));
+            }
         };
         let Some(bytes) = backend
             .read_control_record(&format!("{root}/{owner}"))
@@ -178,6 +295,58 @@ impl CredentialRegistry {
     ) -> Result<bool, String> {
         match self {
             Self::Memory(all) => Ok(apply(all.lock().entry(owner.to_owned()).or_default())),
+            Self::Local {
+                backend,
+                root,
+                cache,
+            } => {
+                let key = format!("{root}/{owner}");
+                for _ in 0..32 {
+                    let version = backend.object_version(&key).map_err(|e| e.to_string())?;
+                    let mut record = Self::remote_read(&**backend, &key)?;
+                    if !apply(&mut record.grants) {
+                        return Ok(false);
+                    }
+                    record.revision = record
+                        .revision
+                        .checked_add(1)
+                        .ok_or("credential revision exhausted")?;
+                    let bytes = ::serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+                    let hash = blake3::hash(&bytes);
+                    let mut tmp = tempfile::Builder::new()
+                        .prefix("reddb-credential-")
+                        .tempfile_in(reddb_file::host::scratch_dir())
+                        .map_err(|e| e.to_string())?;
+                    std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
+                    let cond = version.map_or(ConditionalPut::IfAbsent, ConditionalPut::IfVersion);
+                    match backend.upload_conditional(tmp.path(), &key, cond) {
+                        Ok(_) => {
+                            let (modified, len) = local_control_record_stamp(&key)
+                                .ok()
+                                .flatten()
+                                .unwrap_or((None, bytes.len() as u64));
+                            let mut guard = cache.write();
+                            if guard.len() >= LOCAL_CACHE_MAX_OWNERS && !guard.contains_key(owner)
+                            {
+                                guard.clear();
+                            }
+                            guard.insert(
+                                owner.to_owned(),
+                                CachedLocalGrants {
+                                    modified,
+                                    len,
+                                    hash,
+                                    grants: Arc::new(record.grants),
+                                },
+                            );
+                            return Ok(true);
+                        }
+                        Err(BackendError::PreconditionFailed(_)) => continue,
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Err("credential registry is busy".into())
+            }
             Self::Shared(backend, root) => {
                 let key = format!("{root}/{owner}");
                 for _ in 0..32 {
@@ -210,5 +379,75 @@ impl CredentialRegistry {
             }
             Self::Unsupported => Err("shared credentials require a CAS-capable backend".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_registry_cache_hits_and_reflects_external_revocation_immediately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("auth.rdb");
+        let reg1 = CredentialRegistry::local(&db_path);
+        let reg2 = CredentialRegistry::local(&db_path);
+
+        let owner = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let grant = Grant {
+            account: Some("acct1".into()),
+            username: "alice".into(),
+            tenant: None,
+            role: "admin".into(),
+            expires_ms: u128::MAX,
+        };
+
+        assert!(reg1
+            .update(owner, |g| {
+                g.insert("tok1".into(), grant.clone());
+                true
+            })
+            .expect("insert grant"));
+        assert_eq!(
+            reg1.get(owner, "tok1").expect("get1").map(|g| g.username),
+            Some("alice".into())
+        );
+
+        // External handle revokes immediately (< 50 ms): freshness guard must
+        // observe the revocation with zero staleness.
+        assert!(reg2
+            .update(owner, |g| g.remove("tok1").is_some())
+            .expect("external revoke"));
+        assert!(
+            reg1.get(owner, "tok1").expect("get after revoke").is_none(),
+            "revocation from sibling handle must be visible immediately"
+        );
+
+        // Re-insert and sleep past the 50 ms mtime stability guard so the
+        // stat-only fast path is exercised and verified too.
+        assert!(reg1
+            .update(owner, |g| {
+                g.insert("tok2".into(), grant.clone());
+                true
+            })
+            .expect("re-insert grant"));
+        std::thread::sleep(Duration::from_millis(65));
+        assert_eq!(
+            reg1.get(owner, "tok2")
+                .expect("get stable")
+                .map(|g| g.username),
+            Some("alice".into())
+        );
+        // External revocation AFTER the stable window must still invalidate via
+        // mtime/len change.
+        assert!(reg2
+            .update(owner, |g| g.remove("tok2").is_some())
+            .expect("external revoke after stable"));
+        assert!(
+            reg1.get(owner, "tok2")
+                .expect("get after stable revoke")
+                .is_none(),
+            "post-stability revocation must invalidate cached stamp"
+        );
     }
 }

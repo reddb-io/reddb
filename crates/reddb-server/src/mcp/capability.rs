@@ -113,7 +113,9 @@ pub fn tool_capability(tool_name: &str) -> McpCapability {
         | "reddb_rql_validate"
         | "reddb_rql_explain"
         | "reddb_type_of"
-        | "reddb_explain_connection" => McpCapability::ReadOnly,
+        | "reddb_explain_connection"
+        | "reddb_vcs_status"
+        | "reddb_vcs_branches" => McpCapability::ReadOnly,
 
         // Data and schema mutation.
         "reddb_insert_row"
@@ -127,7 +129,11 @@ pub fn tool_capability(tool_name: &str) -> McpCapability {
         | "reddb_delete"
         | "reddb_update"
         | "reddb_create_collection"
-        | "reddb_drop_collection" => McpCapability::Write,
+        | "reddb_drop_collection"
+        | "reddb_vcs_branch_create"
+        | "reddb_vcs_checkout"
+        | "reddb_vcs_checkpoint"
+        | "reddb_vcs_merge" => McpCapability::Write,
 
         // Secrets and principals (`reddb_config_resolve` resolves vault secret
         // references into plaintext, so it belongs to the admin surface).
