@@ -1586,6 +1586,193 @@ mod tests {
         );
     }
 
+    /// Security review of #3284: every surface that can reach red.config
+    /// (the config API, the KV surfaces under any spelling, keyed CONFIG,
+    /// SQL) refuses a non-admin on the sensitive namespaces, and reads
+    /// redact their values. The store is read directly at the end.
+    #[test]
+    fn review_3284_red_config_write_bypass_matrix() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            let response = server.route(request);
+            (
+                response.status,
+                String::from_utf8_lossy(&response.body).to_string(),
+            )
+        };
+        let oracle_keys = [
+            "backup.destination",
+            "Backup.Destination",
+            "backup/destination",
+            "backup",
+            " backup.destination",
+            "secret.auto_decrypt",
+            "secret",
+            "x..y",
+            "ok.a",
+            "backup.0",
+        ];
+        let baseline: Vec<_> = oracle_keys
+            .iter()
+            .map(|key| server.runtime.db().store().get_config(key))
+            .collect();
+        let attempts: Vec<(&str, &str, &str)> = vec![
+            ("PUT", "/config/backup.destination", r#"{"value":"evil"}"#),
+            ("PUT", "/config/Backup.Destination", r#"{"value":"evil"}"#),
+            ("PUT", "/config/backup/destination", r#"{"value":"evil"}"#),
+            ("PUT", "/config/.backup.destination.", r#"{"value":"evil"}"#),
+            (
+                "PUT",
+                "/config/backup",
+                r#"{"value":{"destination":"evil"}}"#,
+            ),
+            ("PUT", "/config/backup", r#"{"value":["evil"]}"#),
+            ("PUT", "/config/backup", r#"{"value":"evil"}"#),
+            ("PUT", "/config/x", r#"{"value":{"":{"y":"z"}}}"#),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup":{"destination":"evil"}}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup.destination":"evil"}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{" backup":{"destination":"evil"}}}"#,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"ok":{"a":1},"secret":{"auto_decrypt":true}}}"#,
+            ),
+            (
+                "PUT",
+                "/collections/red.config/kvs/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
+            (
+                "PUT",
+                "/collections/red_config/kvs/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
+            (
+                "PUT",
+                "/v1/kv/red.config/backup.destination",
+                r#"{"value":"evil"}"#,
+            ),
+            ("PUT", "/v1/config/red.config/backup", r#"{"value":"evil"}"#),
+            ("PUT", "/v1/config/red_config/backup", r#"{"value":"evil"}"#),
+            ("DELETE", "/config/auth.login.principal.burst", ""),
+            (
+                "DELETE",
+                "/collections/red_config/kvs/backup.destination",
+                "",
+            ),
+        ];
+        for (method, path, body) in &attempts {
+            let (status, text) = call(method, path, body, &writer);
+            assert!(
+                !(200..300).contains(&status),
+                "writer {method} {path} {body}: {status} {text}"
+            );
+        }
+        for sql in [
+            "SET CONFIG backup.destination = 'evil'",
+            "SET CONFIG Backup.Destination = 'evil'",
+            "KV PUT red.config.backup = 'evil'",
+            "KV PUT red.config.backup.destination = 'evil'",
+            "KV PUT red_config.backup = 'evil'",
+            "KV PUT red_config.backup.destination = 'evil'",
+            "PUT CONFIG red_config backup = 'evil'",
+            "PUT CONFIG RED.CONFIG secret = 'evil'",
+            "INSERT INTO red.config (key, value) VALUES ('backup.destination', 'evil')",
+            "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
+        ] {
+            let body = format!(r#"{{"query":"{sql}"}}"#);
+            let (status, text) = call("POST", "/query", &body, &writer);
+            assert!(
+                !(200..300).contains(&status) || text.contains("\"ok\":false"),
+                "writer SQL {sql}: {status} {text}"
+            );
+        }
+        // Nothing changed in red.config (some keys hold boot defaults).
+        let st = server.runtime.db().store();
+        for (key, before) in oracle_keys.iter().zip(&baseline) {
+            assert_eq!(&st.get_config(key), before, "red.config[{key:?}] changed");
+        }
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
+
+        // Reads: sensitive values are redacted for non-admins, on every
+        // surface.
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/secret.api_key",
+                r#"{"value":"s3cr3t"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/backup.destination",
+                r#"{"value":"s3://real"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        for (who, token) in [("reader", &reader), ("writer", &writer)] {
+            let show = r#"{"query":"SHOW CONFIG secret"}"#;
+            for (method, path, body) in [
+                ("GET", "/config", ""),
+                ("GET", "/config/secret.api_key", ""),
+                ("GET", "/config/secret", ""),
+                ("GET", "/config/backup", ""),
+                ("POST", "/query", show),
+                ("GET", "/v1/config/red.config/secret", ""),
+                ("GET", "/collections/red.config/kvs/secret.api_key", ""),
+                ("GET", "/collections/red_config/kvs/secret.api_key", ""),
+                ("GET", "/v1/kv/red.config/secret.api_key", ""),
+            ] {
+                let (status, text) = call(method, path, body, token);
+                assert!(
+                    !text.contains("s3cr3t") && !text.contains("s3://real"),
+                    "{who} {method} {path}: {status} {text}"
+                );
+            }
+        }
+        let (_, text) = call("GET", "/config/secret.api_key", "", &boss);
+        assert!(text.contains("s3cr3t"), "admin reads the value: {text}");
+        let (_, text) = call("GET", "/config", "", &reader);
+        assert!(
+            text.contains("<redacted>"),
+            "reader sees the key, not the value: {text}"
+        );
+    }
+
     /// The HTTP config API applies login settings like `SET CONFIG`: admin
     /// only, bounds-checked, live, and listed with their source.
     #[test]

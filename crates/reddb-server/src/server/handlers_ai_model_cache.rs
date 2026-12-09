@@ -24,7 +24,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::request_body::parse_json_body_allow_empty;
 use super::transport::{json_error, json_response};
-use crate::application::CreateKvInput;
 use crate::json::{parse_json, to_string as json_to_string, Map, Value as JsonValue};
 use crate::RedDBServer;
 use reddb_file::{
@@ -36,7 +35,6 @@ use reddb_file::{
 };
 use reddb_types::Value;
 
-const RED_CONFIG_COLLECTION: &str = "red.config";
 const AI_MODEL_KEY_PREFIX: &str = "ai.models.";
 const AI_LOCAL_CACHE_DIR_KEY: &str = "ai.local.cache_dir";
 const AI_LOCAL_FIXTURE_DIR_KEY: &str = "ai.local.fixture_dir";
@@ -290,11 +288,8 @@ impl RedDBServer {
                 if kv_key.starts_with("red.secret.") {
                     return Ok(self.runtime().vault_kv_get(kv_key));
                 }
-                match self
-                    .entity_use_cases()
-                    .get_kv(RED_CONFIG_COLLECTION, kv_key)
-                {
-                    Ok(Some((Value::Text(secret), _))) => Ok(Some(secret.to_string())),
+                match self.read_red_config(kv_key) {
+                    Ok(Some(Value::Text(secret))) => Ok(Some(secret.to_string())),
                     Ok(_) => Ok(None),
                     Err(err) => Err(crate::RedDBError::Query(format!(
                         "failed to read AI credential store: {err}"
@@ -325,8 +320,8 @@ impl RedDBServer {
 
     fn read_model_entry(&self, name: &str) -> Result<Option<JsonValue>, String> {
         let key = format!("{AI_MODEL_KEY_PREFIX}{name}");
-        match self.entity_use_cases().get_kv(RED_CONFIG_COLLECTION, &key) {
-            Ok(Some((Value::Text(text), _))) => match parse_json(&text) {
+        match self.read_red_config(&key) {
+            Ok(Some(Value::Text(text))) => match parse_json(&text) {
                 Ok(parsed) => Ok(Some(JsonValue::from(parsed))),
                 Err(err) => Err(format!("model entry for '{name}' is corrupted: {err}")),
             },
@@ -336,8 +331,8 @@ impl RedDBServer {
     }
 
     fn read_config_text(&self, key: &str) -> Option<String> {
-        match self.entity_use_cases().get_kv(RED_CONFIG_COLLECTION, key) {
-            Ok(Some((Value::Text(s), _))) => {
+        match self.read_red_config(key) {
+            Ok(Some(Value::Text(s))) => {
                 let trimmed = s.trim().to_string();
                 if trimmed.is_empty() {
                     None
@@ -427,8 +422,8 @@ impl RedDBServer {
         edit: F,
     ) -> Result<(), String> {
         let key = format!("{AI_MODEL_KEY_PREFIX}{name}");
-        let raw = match self.entity_use_cases().get_kv(RED_CONFIG_COLLECTION, &key) {
-            Ok(Some((Value::Text(s), _))) => s.to_string(),
+        let raw = match self.read_red_config(&key) {
+            Ok(Some(Value::Text(s))) => s.to_string(),
             Ok(_) => return Err(format!("local AI model '{name}' is not registered")),
             Err(err) => return Err(format!("failed to read model registry: {err}")),
         };
@@ -445,18 +440,22 @@ impl RedDBServer {
         edit(object);
         let encoded = json_to_string(&value)
             .map_err(|err| format!("failed to re-encode model entry: {err}"))?;
-        let _ = self
-            .entity_use_cases()
-            .delete_kv(RED_CONFIG_COLLECTION, &key);
-        self.entity_use_cases()
-            .create_kv(CreateKvInput {
-                collection: RED_CONFIG_COLLECTION.to_string(),
-                key,
-                value: Value::text(encoded),
-                metadata: Vec::new(),
-            })
+        self.runtime()
+            .db()
+            .store()
+            .try_set_config_tree(&key, &JsonValue::String(encoded))
             .map(|_| ())
             .map_err(|err| format!("failed to persist model update: {err}"))
+    }
+
+    /// Read one `red.config` value through the config store (red.config is
+    /// not reachable through the KV surfaces).
+    fn read_red_config(&self, key: &str) -> Result<Option<Value>, String> {
+        self.runtime()
+            .db()
+            .store()
+            .try_get_config(key)
+            .map_err(|err| err.to_string())
     }
 }
 

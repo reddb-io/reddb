@@ -1741,7 +1741,7 @@ mod impl_catalog_accessors;
 mod impl_cdc;
 mod impl_config;
 mod impl_config_secret;
-mod impl_login_protection;
+pub(crate) mod impl_login_protection;
 pub(crate) mod impl_core;
 mod impl_core_outer_scope;
 mod impl_core_result_cache_scopes;

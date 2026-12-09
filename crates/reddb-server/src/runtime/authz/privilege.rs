@@ -1818,7 +1818,10 @@ impl RedDBRuntime {
             "replication.",
         ]
         .iter()
-        .any(|prefix| lowered.starts_with(prefix));
+        .any(|prefix| {
+            // The namespace key itself (`backup`, `secret`, …) too.
+            lowered.starts_with(prefix) || lowered == prefix.trim_end_matches('.')
+        });
         let allowed = if admin_only {
             role.can_admin()
         } else {

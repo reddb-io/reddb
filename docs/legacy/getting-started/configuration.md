@@ -280,18 +280,30 @@ curl -X PUT http://127.0.0.1:5000/config/ai.inference.provider \
   -H 'content-type: application/json' \
   -d '{"value": "groq"}'
 
-# Delete a key
-curl -X DELETE http://127.0.0.1:5000/config/ai.ask.model
 ```
 
+`red.config` keeps a versioned history per key and has no delete: to change
+a setting, set it to the value you want. `DELETE /config/{key}` checks the
+same permissions and then answers `400`.
+
 Every config write path (`SET CONFIG`, `PUT CONFIG red.config …`, these HTTP
-routes, `POST /config`, `/v1/config/red.config/…` and the MCP config tools)
-applies the same permissions, key by key: under IAM the `config:write`
-capability, otherwise a write role, and an **admin** for the keys under
-`auth.`, `ai.`, `backup.`, `wal.`, `secret.`, `iam.`, `acl.` and
-`replication.`. Reads (`GET /config`, `GET /config/{key}`, `SHOW CONFIG`)
-need `config:read` under IAM. HTTP writes are recorded in the control-event
-ledger with the actor, one `config.write` event per key.
+routes, `POST /config`, `/v1/config/red.config/…`, the MCP config tools,
+`POST /ai/credentials` and the local AI model registry) applies the same
+permissions, key by key: under IAM the `config:write` capability, otherwise
+a write role, and an **admin** for the `auth`, `ai`, `backup`, `wal`,
+`secret`, `iam`, `acl` and `replication` namespaces (the namespace key and
+everything under it, in any case). Keys must be dot-separated segments
+without spaces or `/`. HTTP writes are recorded in the control-event ledger
+with the actor, one `config.write` event per key.
+
+Reads (`SHOW CONFIG`, `GET /config`, `GET /config/{key}`, `GET`/`LIST
+CONFIG red.config`) need `config:read` under IAM, and show `<redacted>` in
+place of the values in those sensitive namespaces to anyone but an admin.
+
+`red.config` is not a KV collection: the KV surfaces (`/collections/red.config/kvs/…`
+and its `red_config` alias, `/v1/kv/red.config/…`, `KV PUT/GET/DELETE`)
+refuse it under every spelling of the name, so configuration cannot be read
+or written around these checks.
 
 ### Resolution Order
 

@@ -734,7 +734,7 @@ RedDB ships with a multi-provider AI layer. Every provider that exposes an OpenA
 
 ### Credential Configuration
 
-`POST /ai/credentials` stores API keys in the encrypted `red.vault` collection and writes only non-secret provider settings or a secret reference into `red.config`. You can store keys by provider name and optional alias.
+`POST /ai/credentials` stores API keys in the encrypted `red.vault` collection and writes only non-secret provider settings or a secret reference into `red.config`. You can store keys by provider name and optional alias. It writes `ai.*` configuration (provider endpoints and the default provider), so it requires an admin, like `SET CONFIG ai.…`.
 
 Credentials and their non-secret settings use these canonical paths:
 

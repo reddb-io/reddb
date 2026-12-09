@@ -1,6 +1,7 @@
 use super::*;
 
 const RED_CONFIG_COLLECTION: &str = "red.config";
+const REDACTED: &str = crate::runtime::impl_login_protection::REDACTED_CONFIG_VALUE;
 const DEFAULT_MAX_INPUTS: usize = 256;
 const DEFAULT_MAX_PROMPTS: usize = 256;
 
@@ -36,10 +37,12 @@ struct AiPromptSaveOptions {
 impl RedDBServer {
     /// GET /config — export all red.config KV pairs as a nested JSON tree.
     pub(crate) fn handle_config_export(&self) -> HttpResponse {
-        // The same read gate as `SHOW CONFIG`.
+        // The same read gate as `SHOW CONFIG`, with sensitive values
+        // redacted for non-admins.
         if let Err(err) = self.runtime.check_config_read_privilege() {
             return json_error(403, err.to_string());
         }
+        let reveal = self.runtime.may_read_sensitive_config();
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return json_response(200, JsonValue::Object(Map::new()));
@@ -58,7 +61,13 @@ impl RedDBServer {
                                 _ => None,
                             })
                             .unwrap_or("");
-                        let v = named.get("value").cloned().unwrap_or(Value::Null);
+                        let v = if !reveal
+                            && crate::runtime::impl_login_protection::is_sensitive_config_key(k)
+                        {
+                            Value::text(REDACTED)
+                        } else {
+                            named.get("value").cloned().unwrap_or(Value::Null)
+                        };
                         (k.to_string(), v)
                     }
                     None => return true,
@@ -105,6 +114,7 @@ impl RedDBServer {
         if let Err(err) = self.runtime.check_config_read_privilege() {
             return json_error(403, err.to_string());
         }
+        let reveal = self.runtime.may_read_sensitive_config();
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return json_error(404, format!("config key not found: {key_path}"));
@@ -128,7 +138,13 @@ impl RedDBServer {
                 if key.is_empty() {
                     return true;
                 }
-                let value = named.get("value").cloned().unwrap_or(Value::Null);
+                let value = if !reveal
+                    && crate::runtime::impl_login_protection::is_sensitive_config_key(key)
+                {
+                    Value::text(REDACTED)
+                } else {
+                    named.get("value").cloned().unwrap_or(Value::Null)
+                };
                 let json_val = match &value {
                     Value::Text(s) => JsonValue::String(s.to_string()),
                     Value::Integer(n) => JsonValue::Number(*n as f64),
@@ -238,17 +254,10 @@ impl RedDBServer {
             return json_response(200, JsonValue::Object(obj));
         }
 
-        let store_value = config_json_to_value(&value);
-
-        let _ = self
-            .entity_use_cases()
-            .delete_kv(RED_CONFIG_COLLECTION, &key);
-        match self.entity_use_cases().create_kv(CreateKvInput {
-            collection: RED_CONFIG_COLLECTION.to_string(),
-            key: key.clone(),
-            value: store_value,
-            metadata: Vec::new(),
-        }) {
+        // Through the config store, like `SET CONFIG`: red.config is not
+        // reachable through the KV surfaces.
+        let store = self.runtime.db().store();
+        match store.try_set_config_tree(&key, &config_scalar_json(&value)) {
             Ok(_) => {
                 self.runtime.finish_red_config_writes(&writes);
                 let mut obj = Map::new();
@@ -276,20 +285,14 @@ impl RedDBServer {
         if let Err(err) = self.runtime.check_red_config_writes(&writes) {
             return config_write_error(err);
         }
-        match self
-            .entity_use_cases()
-            .delete_kv(RED_CONFIG_COLLECTION, &key)
-        {
-            Ok(true) => {
-                self.runtime.finish_red_config_writes(&writes);
-                let mut obj = Map::new();
-                obj.insert("ok".to_string(), JsonValue::Bool(true));
-                obj.insert("deleted".to_string(), JsonValue::String(key));
-                json_response(200, JsonValue::Object(obj))
-            }
-            Ok(false) => json_error(404, format!("config key not found: {key}")),
-            Err(err) => json_error(400, err.to_string()),
-        }
+        // red.config keeps a versioned history per key and has no delete;
+        // this route used to go through the KV surface, which refused it.
+        json_error(
+            400,
+            format!(
+                "deleting config key `{key}` is not supported; set it to the value you want with PUT /config/{key} or SET CONFIG"
+            ),
+        )
     }
 
     /// POST /config — import a JSON tree as flat dot-notation KV pairs into red.config.
@@ -335,19 +338,10 @@ impl RedDBServer {
         }
 
         let mut saved = 0usize;
+        let store = self.runtime.db().store();
         for (key, value) in &pairs {
-            let _ = self
-                .entity_use_cases()
-                .delete_kv(RED_CONFIG_COLLECTION, key);
-            let store_value = config_json_to_value(value);
-            if self
-                .entity_use_cases()
-                .create_kv(CreateKvInput {
-                    collection: RED_CONFIG_COLLECTION.to_string(),
-                    key: key.clone(),
-                    value: store_value,
-                    metadata: Vec::new(),
-                })
+            if store
+                .try_set_config_tree(key, &config_scalar_json(value))
                 .is_ok()
             {
                 saved += 1;
@@ -1346,10 +1340,18 @@ impl RedDBServer {
             return json_error(400, "at least 'api_key' or 'api_base' must be provided");
         }
 
-        let metadata = match parse_metadata_entries(payload.get("metadata")) {
-            Ok(value) => value,
-            Err(err) => return json_error(400, err),
-        };
+        // Still validated, though red.config rows carry no metadata.
+        if let Err(err) = parse_metadata_entries(payload.get("metadata")) {
+            return json_error(400, err);
+        }
+
+        // The settings below live under `ai.`, an admin-only config
+        // namespace: the same gate as `SET CONFIG`, before anything is
+        // stored (vault included).
+        let gate_key = format!("ai.providers.{}.credential", provider.token());
+        if let Err(err) = self.runtime.authorize_red_config_write(&gate_key) {
+            return config_write_error(err);
+        }
 
         let mut saved_keys = Vec::new();
 
@@ -1364,34 +1366,18 @@ impl RedDBServer {
             }
 
             let key_name = crate::ai::ai_api_secret_ref_config_key(&provider, alias);
-            let _ = self
-                .entity_use_cases()
-                .delete_kv(RED_CONFIG_COLLECTION, &key_name);
-            match self.entity_use_cases().create_kv(CreateKvInput {
-                collection: RED_CONFIG_COLLECTION.to_string(),
-                key: key_name.clone(),
-                value: Value::text(secret_path.clone()),
-                metadata: metadata.clone(),
-            }) {
-                Ok(output) => saved_keys.push((key_name, output.id.raw())),
-                Err(err) => return json_error(400, format!("failed to store credential: {err}")),
+            match self.write_red_config_text(&key_name, &secret_path) {
+                Ok(()) => saved_keys.push(key_name),
+                Err(err) => return config_write_error(err),
             }
         }
 
         // Save API base URL (ADR-0068 §5: per-provider, no credential alias).
         if let Some(api_base) = &api_base {
             let base_key = crate::ai::provider_base_url_key(&provider);
-            let _ = self
-                .entity_use_cases()
-                .delete_kv(RED_CONFIG_COLLECTION, &base_key);
-            match self.entity_use_cases().create_kv(CreateKvInput {
-                collection: RED_CONFIG_COLLECTION.to_string(),
-                key: base_key.clone(),
-                value: Value::text(api_base.clone()),
-                metadata: Vec::new(),
-            }) {
-                Ok(output) => saved_keys.push((base_key, output.id.raw())),
-                Err(err) => return json_error(400, format!("failed to store base URL: {err}")),
+            match self.write_red_config_text(&base_key, api_base) {
+                Ok(()) => saved_keys.push(base_key),
+                Err(err) => return config_write_error(err),
             }
         }
 
@@ -1416,10 +1402,9 @@ impl RedDBServer {
             JsonValue::Array(
                 saved_keys
                     .iter()
-                    .map(|(k, id)| {
+                    .map(|k| {
                         let mut o = Map::new();
                         o.insert("key".to_string(), JsonValue::String(k.clone()));
-                        o.insert("id".to_string(), JsonValue::Number(*id as f64));
                         JsonValue::Object(o)
                     })
                     .collect(),
@@ -1438,17 +1423,7 @@ impl RedDBServer {
             // task pointer at it too so it becomes the default for both
             // modalities; otherwise leave the embeddings pointer untouched.
             let set_pointer = |key: String, value: String| {
-                let _ = self
-                    .entity_use_cases()
-                    .delete_kv(RED_CONFIG_COLLECTION, &key);
-                self.entity_use_cases()
-                    .create_kv(CreateKvInput {
-                        collection: RED_CONFIG_COLLECTION.to_string(),
-                        key,
-                        value: Value::text(value),
-                        metadata: Vec::new(),
-                    })
-                    .map(|_| ())
+                self.write_red_config_text(&key, &value)
                     .map_err(|err| err.to_string())
             };
 
@@ -1490,6 +1465,32 @@ impl RedDBServer {
         }
 
         json_response(200, JsonValue::Object(object))
+    }
+
+    /// Read one `red.config` value through the config store, shaped like a
+    /// KV read (red.config is not reachable through the KV surfaces).
+    fn red_config_kv(&self, key: &str) -> crate::RedDBResult<Option<(Value, ())>> {
+        self.runtime
+            .db()
+            .store()
+            .try_get_config(key)
+            .map(|value| value.map(|value| (value, ())))
+            .map_err(crate::RedDBError::from)
+    }
+
+    /// Store one text value in `red.config` the way `SET CONFIG` does:
+    /// the config-write gate for the key, the config store (red.config is
+    /// not reachable through the KV surfaces), and an audit event.
+    fn write_red_config_text(&self, key: &str, value: &str) -> Result<(), crate::RedDBError> {
+        self.runtime.authorize_red_config_write(key)?;
+        self.runtime
+            .db()
+            .store()
+            .try_set_config_tree(key, &JsonValue::String(value.to_string()))
+            .map_err(crate::RedDBError::from)?;
+        self.runtime
+            .audit_red_config_write(key, Some(&Value::text(value.to_string())));
+        Ok(())
     }
 
     fn collect_ai_embedding_inputs(
@@ -1764,7 +1765,7 @@ impl RedDBServer {
             Err(err) => return json_error(400, err),
         };
         let key = ai_model_config_key(&spec.name);
-        match self.entity_use_cases().get_kv(RED_CONFIG_COLLECTION, &key) {
+        match self.red_config_kv(&key) {
             Ok(Some(_)) => {
                 return json_error(
                     409,
@@ -1781,13 +1782,8 @@ impl RedDBServer {
             Ok(s) => s,
             Err(err) => return json_error(500, format!("failed to encode model entry: {err}")),
         };
-        if let Err(err) = self.entity_use_cases().create_kv(CreateKvInput {
-            collection: RED_CONFIG_COLLECTION.to_string(),
-            key,
-            value: Value::text(stored_text),
-            metadata: Vec::new(),
-        }) {
-            return json_error(400, format!("failed to register model: {err}"));
+        if let Err(err) = self.write_red_config_text(&key, &stored_text) {
+            return config_write_error(err);
         }
 
         let mut object = Map::new();
@@ -1824,10 +1820,7 @@ impl RedDBServer {
         }
         spec.name = name.to_string();
         let key = ai_model_config_key(name);
-        let existing: Option<JsonValue> = match self
-            .entity_use_cases()
-            .get_kv(RED_CONFIG_COLLECTION, &key)
-        {
+        let existing: Option<JsonValue> = match self.red_config_kv(&key) {
             Ok(Some((Value::Text(text), _))) => {
                 crate::json::parse_json(&text).ok().map(JsonValue::from)
             }
@@ -1848,16 +1841,8 @@ impl RedDBServer {
             Ok(s) => s,
             Err(err) => return json_error(500, format!("failed to encode model entry: {err}")),
         };
-        let _ = self
-            .entity_use_cases()
-            .delete_kv(RED_CONFIG_COLLECTION, &key);
-        if let Err(err) = self.entity_use_cases().create_kv(CreateKvInput {
-            collection: RED_CONFIG_COLLECTION.to_string(),
-            key,
-            value: Value::text(stored_text),
-            metadata: Vec::new(),
-        }) {
-            return json_error(400, format!("failed to update model: {err}"));
+        if let Err(err) = self.write_red_config_text(&key, &stored_text) {
+            return config_write_error(err);
         }
 
         let mut object = Map::new();
@@ -1888,7 +1873,7 @@ impl RedDBServer {
             return json_error(400, "model name path segment cannot be empty");
         }
         let key = ai_model_config_key(name);
-        match self.entity_use_cases().get_kv(RED_CONFIG_COLLECTION, &key) {
+        match self.red_config_kv(&key) {
             Ok(Some((Value::Text(text), _))) => match crate::json::parse_json(&text) {
                 Ok(model) => {
                     let model: JsonValue = model.into();
@@ -2512,6 +2497,15 @@ fn insert_nested(root: &mut Map<String, JsonValue>, parts: &[&str], value: JsonV
 }
 
 /// Flatten a nested JSON object into dot-notation key-value pairs.
+/// The JSON an HTTP config write stores for a leaf: scalars as they are,
+/// arrays as their JSON text (as the KV-based writer used to store them).
+fn config_scalar_json(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Array(_) => JsonValue::String(crate::json::to_string(value).unwrap_or_default()),
+        other => other.clone(),
+    }
+}
+
 /// The `red.config` value an HTTP config write stores for a JSON scalar.
 fn config_json_to_value(value: &JsonValue) -> Value {
     match value {
@@ -2733,11 +2727,7 @@ mod tests {
                     "{body}"
                 );
                 assert!(server
-                    .entity_use_cases()
-                    .get_kv(
-                        RED_CONFIG_COLLECTION,
-                        &format!("ai.providers.{provider}.base_url")
-                    )
+                    .red_config_kv(&format!("ai.providers.{provider}.base_url"))
                     .expect("read config")
                     .is_none());
             }
@@ -2796,8 +2786,7 @@ mod tests {
 
         let ref_key = crate::ai::ai_api_secret_ref_config_key(&AiProvider::OpenAi, &alias);
         let ref_value = server
-            .entity_use_cases()
-            .get_kv(RED_CONFIG_COLLECTION, &ref_key)
+            .red_config_kv(&ref_key)
             .expect("read ref")
             .expect("ref exists")
             .0;
@@ -2806,8 +2795,7 @@ mod tests {
         let removed_legacy = format!("ai.openai.{alias}.key");
         assert!(
             server
-                .entity_use_cases()
-                .get_kv(RED_CONFIG_COLLECTION, &removed_legacy)
+                .red_config_kv(&removed_legacy)
                 .expect("read legacy")
                 .is_none(),
             "legacy plaintext config key must not be written"
@@ -2846,6 +2834,15 @@ mod tests {
     // the local-embedding suite. Without this lock the parallel test
     // runner interleaves `install` and `clear`, and the disabled-feature
     // path either disappears or leaks into the success tests.
+    /// Serializes the tests that set or clear the HuggingFace credential
+    /// environment variables, which are process-wide.
+    fn hf_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        L.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn backend_test_lock() -> &'static std::sync::Mutex<()> {
         static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         L.get_or_init(|| std::sync::Mutex::new(()))
@@ -2904,8 +2901,7 @@ mod tests {
         // edit the registry KV in place.
         let key = format!("ai.models.{name}");
         let entry = server
-            .entity_use_cases()
-            .get_kv(RED_CONFIG_COLLECTION, &key)
+            .red_config_kv(&key)
             .expect("read")
             .expect("registered");
         let raw = match entry.0 {
@@ -2920,17 +2916,11 @@ mod tests {
             );
         }
         let encoded = crate::json::to_string(&parsed).expect("re-encode");
-        let _ = server
-            .entity_use_cases()
-            .delete_kv(RED_CONFIG_COLLECTION, &key);
         server
-            .entity_use_cases()
-            .create_kv(CreateKvInput {
-                collection: RED_CONFIG_COLLECTION.to_string(),
-                key,
-                value: Value::text(encoded),
-                metadata: Vec::new(),
-            })
+            .runtime
+            .db()
+            .store()
+            .try_set_config_tree(&key, &JsonValue::String(encoded))
             .expect("stamp installed");
     }
 
@@ -3285,8 +3275,7 @@ mod tests {
         );
         let key = format!("ai.models.mini");
         let (value, _) = server
-            .entity_use_cases()
-            .get_kv(RED_CONFIG_COLLECTION, &key)
+            .red_config_kv(&key)
             .expect("read")
             .expect("registered");
         let Value::Text(raw) = value else {
@@ -3369,8 +3358,7 @@ mod tests {
     fn stamp_policy_on_entry(server: &RedDBServer, name: &str, policy: &str) {
         let key = format!("ai.models.{name}");
         let (value, _) = server
-            .entity_use_cases()
-            .get_kv(RED_CONFIG_COLLECTION, &key)
+            .red_config_kv(&key)
             .expect("read")
             .expect("registered");
         let Value::Text(raw) = value else {
@@ -3384,17 +3372,11 @@ mod tests {
             );
         }
         let encoded = crate::json::to_string(&parsed).expect("re-encode");
-        let _ = server
-            .entity_use_cases()
-            .delete_kv(RED_CONFIG_COLLECTION, &key);
         server
-            .entity_use_cases()
-            .create_kv(CreateKvInput {
-                collection: RED_CONFIG_COLLECTION.to_string(),
-                key,
-                value: Value::text(encoded),
-                metadata: Vec::new(),
-            })
+            .runtime
+            .db()
+            .store()
+            .try_set_config_tree(&key, &JsonValue::String(encoded))
             .expect("stamp policy");
     }
 
@@ -3480,6 +3462,7 @@ mod tests {
         // provider=local request that fails locally is NOT routed to
         // the remote HuggingFace transport.
         let _g = install_fake_backend();
+        let _env = hf_env_lock();
         let (server, path) = make_server("no_silent_fb");
         register_local_model(&server, "mini", 4);
         // Don't stamp installed.
@@ -3527,6 +3510,7 @@ mod tests {
         // been stored at red.secret.ai.providers.huggingface.tokens.hf_prod,
         // so the pull must fail before touching the cache and the error must
         // point the operator at the vault path.
+        let _env = hf_env_lock();
         let (server, path) = make_server("pull_alias_unset");
         let resp =
             register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
@@ -3550,6 +3534,7 @@ mod tests {
         // Stage a vault secret at the canonical path and confirm the
         // pull resolves it (and proceeds to the fixture-dir check,
         // which fails next — but with a *different* error class).
+        let _env = hf_env_lock();
         let (server, path) = make_server("pull_alias_ok");
         let resp =
             register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
@@ -3576,8 +3561,7 @@ mod tests {
         // model entry KV.
         let key = format!("ai.models.mini");
         let (value, _) = server
-            .entity_use_cases()
-            .get_kv(RED_CONFIG_COLLECTION, &key)
+            .red_config_kv(&key)
             .expect("read")
             .expect("registered");
         let Value::Text(raw) = value else {

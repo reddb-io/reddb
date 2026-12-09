@@ -96,6 +96,28 @@ impl VaultEntry {
 ///
 /// All three verbs delegate to the runtime's existing `create_kv` / `get_kv` /
 /// `delete_kv` plumbing; this struct adds the auto-create and upsert logic.
+/// `red.config` holds engine configuration (backup and WAL destinations,
+/// AI egress, secret handling, IAM, login protection). It is read and
+/// written only through `SET CONFIG` / `SHOW CONFIG`, the config API
+/// (`/config`) and the keyed CONFIG commands, which check config
+/// permissions key by key; the generic KV surfaces (REST `kvs`, `/v1/kv`,
+/// `KV PUT/GET/DELETE`) would bypass them, under any spelling of the name.
+pub(crate) fn reject_red_config_kv(collection: &str) -> RedDBResult<()> {
+    let normalized = collection.trim().trim_matches('.').to_ascii_lowercase();
+    // `red` too: `KV PUT red.config.x` (and `/v1/kv/red.config/x`) parses
+    // as collection `red`, key `config.x`; `red` is a reserved name.
+    if normalized == "red"
+        || reddb_engine::storage::system_collection_names::canonical_or_self(&normalized)
+            == "red.config"
+    {
+        return Err(RedDBError::Query(
+            "permission denied: red.config is not a KV collection; use SET CONFIG, SHOW CONFIG or the /config API"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub struct KvAtomicOps<'a> {
     runtime: &'a RedDBRuntime,
     tenant: Option<String>,
@@ -213,6 +235,7 @@ impl<'a> KvAtomicOps<'a> {
         if_not_exists: bool,
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+        reject_red_config_kv(collection)?;
         // PUT, INCR and CAS serialize replacement of the same physical key.
         let vault_model = model == crate::catalog::CollectionModel::Vault;
         if vault_model {
@@ -435,6 +458,7 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         key: &str,
     ) -> RedDBResult<Option<reddb_types::Value>> {
+        reject_red_config_kv(collection)?;
         if model == CollectionModel::Vault {
             self.runtime
                 .check_vault_capability("vault:read_metadata", collection, key)
@@ -458,6 +482,7 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         key: &str,
     ) -> RedDBResult<bool> {
+        reject_red_config_kv(collection)?;
         let lock = (model != CollectionModel::Vault)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
@@ -715,6 +740,7 @@ impl<'a> KvAtomicOps<'a> {
         by: i64,
         ttl_ms: Option<u64>,
     ) -> RedDBResult<i64> {
+        reject_red_config_kv(collection)?;
         if model == crate::catalog::CollectionModel::Vault {
             return Err(RedDBError::InvalidOperation(
                 "VAULT INCR is not supported for sealed secrets".to_string(),
@@ -1019,6 +1045,7 @@ impl<'a> KvAtomicOps<'a> {
         new_value: reddb_types::Value,
         ttl_ms: Option<u64>,
     ) -> RedDBResult<(bool, Option<reddb_types::Value>)> {
+        reject_red_config_kv(collection)?;
         if model == crate::catalog::CollectionModel::Vault {
             return Err(RedDBError::InvalidOperation(
                 "VAULT CAS is not supported for sealed secrets".to_string(),
@@ -1121,6 +1148,7 @@ impl<'a> KvAtomicOps<'a> {
     }
 
     pub fn invalidate_tags(&self, collection: &str, tags: &[String]) -> RedDBResult<usize> {
+        reject_red_config_kv(collection)?;
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime.check_kv_invalidate_policy(collection)?;
@@ -1226,6 +1254,7 @@ impl<'a> KvAtomicOps<'a> {
 
     /// Read authoritative tags, propagating cold storage errors to the caller.
     pub fn try_tags_for_key(&self, collection: &str, key: &str) -> RedDBResult<Vec<String>> {
+        reject_red_config_kv(collection)?;
         let store = self.runtime.inner.db.store();
         if !self.is_versioned_collection(CollectionModel::Kv, collection)?
             && !store

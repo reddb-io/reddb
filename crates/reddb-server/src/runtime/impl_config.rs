@@ -113,11 +113,26 @@ impl RedDBRuntime {
             }
             _ => None,
         };
-        let result = self.execute_config_command_versioned(raw_query, cmd);
+        let mut result = self.execute_config_command_versioned(raw_query, cmd);
         if result.is_ok()
             && red_config_key.is_some_and(|key| crate::auth::login_config::setting(key).is_some())
         {
             self.reload_login_settings();
+        }
+        // Reads of red.config redact sensitive values for non-admins, like
+        // SHOW CONFIG.
+        let red_config_read = match cmd {
+            ConfigCommand::Get { collection, .. }
+            | ConfigCommand::Resolve { collection, .. }
+            | ConfigCommand::History { collection, .. }
+            | ConfigCommand::List { collection, .. }
+            | ConfigCommand::Watch { collection, .. } => is_red_config_collection(collection),
+            _ => false,
+        };
+        if red_config_read {
+            if let Ok(output) = result.as_mut() {
+                self.redact_sensitive_config_records(&mut output.result);
+            }
         }
         result
     }

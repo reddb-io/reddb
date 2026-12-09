@@ -5,7 +5,103 @@
 
 use super::*;
 
+/// Config namespaces whose values only an admin may read (or write): they
+/// steer where data goes (backup, WAL archive, AI egress, replication) or
+/// who may read it (secrets, IAM, ACL, auth).
+pub(crate) const SENSITIVE_CONFIG_NAMESPACES: &[&str] = &[
+    "secret",
+    "backup",
+    "ai",
+    "auth",
+    "iam",
+    "acl",
+    "wal",
+    "replication",
+];
+
+/// What a non-admin sees instead of a sensitive config value.
+pub(crate) const REDACTED_CONFIG_VALUE: &str = "<redacted>";
+
+/// Columns of a config listing that describe a value without revealing it.
+const CONFIG_METADATA_COLUMNS: &[&str] = &[
+    "collection",
+    "key",
+    "version",
+    "value_type",
+    "schema_version",
+    "tags",
+    "tombstone",
+    "op",
+    "created_at_ms",
+    "source",
+    "lsn",
+];
+
+/// Whether `key` is in a sensitive config namespace (any case).
+pub(crate) fn is_sensitive_config_key(key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    SENSITIVE_CONFIG_NAMESPACES.iter().any(|namespace| {
+        key == *namespace
+            || key
+                .strip_prefix(namespace)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// A config key every write path accepts: dot-separated, non-empty
+/// segments, no whitespace, no `/`, no control characters.
+pub(crate) fn validate_config_key_shape(key: &str) -> RedDBResult<()> {
+    let malformed = key.is_empty()
+        || key.split('.').any(str::is_empty)
+        || key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/');
+    if malformed {
+        return Err(RedDBError::Query(format!(
+            "invalid config key `{key}`: use dot-separated segments without spaces or `/`"
+        )));
+    }
+    Ok(())
+}
+
 impl RedDBRuntime {
+    /// Whether the caller may read sensitive config values: an admin, or a
+    /// caller with no authenticated identity on a store that lets it in
+    /// (embedded use, anonymous access with auth not required), the same
+    /// rule the config write gate applies.
+    pub(crate) fn may_read_sensitive_config(&self) -> bool {
+        if self.auth_store().is_none() {
+            return true;
+        }
+        match super::execution_context::current_auth_identity() {
+            Some((_, role)) => role.can_admin(),
+            None => true,
+        }
+    }
+
+    /// Replace the values of sensitive config keys with
+    /// [`REDACTED_CONFIG_VALUE`] in a config listing, unless the caller may
+    /// read them. The `key` column decides; metadata columns stay.
+    pub(crate) fn redact_sensitive_config_records(&self, result: &mut UnifiedResult) {
+        if self.may_read_sensitive_config() {
+            return;
+        }
+        for record in result.records.iter_mut() {
+            let sensitive = matches!(
+                record.get("key"),
+                Some(Value::Text(key)) if is_sensitive_config_key(key)
+            );
+            if !sensitive {
+                continue;
+            }
+            for column in record.column_names() {
+                if !CONFIG_METADATA_COLUMNS.contains(&column.as_ref()) {
+                    record.set(&column, Value::text(REDACTED_CONFIG_VALUE));
+                }
+            }
+        }
+    }
+
     /// The gate every `red.config` write path applies to each key it
     /// writes or deletes, the same one `SET CONFIG` uses: the managed-config
     /// guardrail, then the config-write privilege (IAM `config:write`, or
@@ -13,6 +109,7 @@ impl RedDBRuntime {
     /// namespaces: `auth.`, `ai.`, `backup.`, `wal.`, `secret.`, `iam.`,
     /// `acl.`, `replication.`).
     pub(crate) fn authorize_red_config_write(&self, key: &str) -> RedDBResult<()> {
+        validate_config_key_shape(key)?;
         self.check_managed_config_write_for_set_config(key)?;
         self.check_config_write_privilege(key)
     }
@@ -127,14 +224,17 @@ impl RedDBRuntime {
             .into_iter()
             .filter(|e| e.key == prefix || e.key.starts_with(&format!("{prefix}.")))
             .collect();
+        let reveal = self.may_read_sensitive_config();
         if as_json {
             let mut map = crate::serde_json::Map::new();
             for setting in &settings {
                 let mut entry = crate::serde_json::Map::new();
-                entry.insert(
-                    "value".to_string(),
-                    crate::serde_json::Value::String(setting.value.clone()),
-                );
+                let value = if reveal {
+                    setting.value.clone()
+                } else {
+                    REDACTED_CONFIG_VALUE.to_string()
+                };
+                entry.insert("value".to_string(), crate::serde_json::Value::String(value));
                 entry.insert(
                     "source".to_string(),
                     crate::serde_json::Value::String(setting.source.as_str().to_string()),
@@ -160,6 +260,7 @@ impl RedDBRuntime {
             record.set("source", Value::text(setting.source.as_str().to_string()));
             result.push(record);
         }
+        self.redact_sensitive_config_records(&mut result);
         RuntimeQueryResult {
             query: query.to_string(),
             mode,
