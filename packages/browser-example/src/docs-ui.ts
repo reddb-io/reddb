@@ -1,6 +1,7 @@
 import { mount, type ComponentProps } from 'svelte'
 import { BookOpen, FlaskConical, Cpu, Layers, Plug, Server, Terminal, Type } from '@lucide/svelte'
-import DocsConsent from './DocsConsent.svelte'
+import ConsentBanner from '../vendor/docs-ds/rio-consent/ConsentBanner.svelte'
+import { startDocsMeasurement } from './docs-measurement'
 import DocsTools from './DocsTools.svelte'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
@@ -67,8 +68,17 @@ for (const host of document.querySelectorAll<HTMLElement>('[data-native-values]'
   inline.set(host.dataset.nativeValues!, lab.show)
 }
 
-if (location.hostname === 'docs.reddb.io') {
+if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
+  const essentialOnly = Boolean((navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl)
+  startDocsMeasurement(essentialOnly)
   const host = document.createElement('div')
   document.body.append(host)
-  mount(DocsConsent, { target: surface(host, 'comfortable') })
+  mount(ConsentBanner, { target: surface(host, 'comfortable'), props: {
+    advertising: false, essentialOnly,
+    description: essentialOnly ? 'Your browser has requested essential cookies only.'
+      : 'Allow Google Analytics to measure documentation visits and clicks on sign-up links? You can change your choice in Cookie settings.',
+  } })
+  const settings = document.querySelector<HTMLButtonElement>('[data-cookie-settings]')!
+  settings.hidden = false
+  settings.addEventListener('click', () => window.dispatchEvent(new Event('rdb:consent-open')))
 }
