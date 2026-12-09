@@ -29,6 +29,7 @@ jobs:
       - name: Verify the worker and prepare identical source trees
         env:
           EXECUTION_ENVIRONMENT: ${{ runner.environment }}
+          REQUIRE_IO_URING: ${{ inputs.pilot_image }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
@@ -59,14 +60,17 @@ jobs:
               if (fd < 0) {
                   int error = errno;
                   printf("native io_uring_setup: errno=%d (%s)\n", error, strerror(error));
-              } else {
-                  puts("native io_uring_setup: success");
-                  close(fd);
+                  return 1;
               }
+              puts("native io_uring_setup: success");
+              close(fd);
               return 0;
           }
           C
-          "$RUNNER_TEMP/check-ring"
+          if ! "$RUNNER_TEMP/check-ring" && [[ "$REQUIRE_IO_URING" == true ]]; then
+            echo "::error::The dedicated pilot runner must support native io_uring"
+            exit 1
+          fi
           sha=aa4c7f2c06ebed837be64fd68c57852d9d5b67b9
           git fetch --depth=1 origin "$sha"
           for tool in cargo blaze; do git worktree add --detach "$RUNNER_TEMP/pilot-$tool" "$sha"; done
@@ -97,6 +101,7 @@ jobs:
       - name: Record observations and Blaze diagnostics in the job log
         if: always()
         run: |
+          test -f "$RUNNER_TEMP/pilot-results/observations.json" || exit 0
           cd "$RUNNER_TEMP/pilot-results"
           cat observations.json
           for log in blaze-baseline.log blaze-negative.log; do head -c 8192 "$log"; echo; done
