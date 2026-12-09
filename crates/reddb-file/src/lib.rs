@@ -108,7 +108,9 @@ pub use append_only_segment::{
     AppendOnlySegmentBloom, AppendOnlySegmentChunkChecksum, AppendOnlySegmentCodec,
     AppendOnlySegmentRow, APPEND_ONLY_SEGMENT_CHUNK_BYTES, APPEND_ONLY_SEGMENT_VERSION,
 };
-pub use audit_log::{prune_audit_log_archives, rotate_audit_log, AuditLogRotation};
+pub use audit_log::{
+    prune_audit_log_archives, rotate_audit_log, AuditArchivePrune, AuditLogRotation,
+};
 pub use backup_manifest::{
     archived_snapshot_key, archived_wal_segment_key, backup_head_artifact, backup_head_key,
     backup_root_from_snapshot_prefix, backup_snapshot_dir, backup_snapshot_dir_prefix,

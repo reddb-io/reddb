@@ -1687,7 +1687,7 @@ fn copy_sidecars(source: &Path, destination: &Path, recovery: bool) -> Result<()
     if support.exists() {
         if recovery {
             validate_recovery_support(&support, 0, false)?;
-            copy_directory(&support, &f::support_dir_for(destination), 0)?;
+            copy_recovery_support(&support, &f::support_dir_for(destination))?;
         } else {
             validate_compaction_support(&support, 0, false)?;
             copy_compaction_support(&support, &f::support_dir_for(destination), 0, false)?;
@@ -1742,7 +1742,11 @@ fn copy_file_verified(source: &Path, destination: &Path) -> Result<()> {
 }
 
 fn audit_log_family(data_path: &Path) -> Result<Vec<PathBuf>> {
-    let active = f::legacy_audit_log_path(data_path);
+    audit_log_family_at(f::legacy_audit_log_path(data_path))
+}
+
+/// Rotated archives of `active` in rotation order, then `active` itself.
+fn audit_log_family_at(active: PathBuf) -> Result<Vec<PathBuf>> {
     let parent = active.parent().ok_or("audit log parent is missing")?;
     let mut rotated = Vec::new();
     for entry in std::fs::read_dir(parent)? {
@@ -1791,9 +1795,13 @@ fn copy_audit_log_family(source: &Path, destination: &Path) -> Result<()> {
 }
 
 pub(super) fn verify_audit_log_family(data_path: &Path) -> Result<()> {
+    verify_audit_log_paths(audit_log_family(data_path)?)
+}
+
+fn verify_audit_log_paths(family: Vec<PathBuf>) -> Result<()> {
     let mut previous = None;
     let mut has_events = false;
-    for path in audit_log_family(data_path)? {
+    for path in family {
         let input = File::open(&path)?;
         if path
             .extension()
@@ -1904,6 +1912,72 @@ fn copy_directory(source: &Path, destination: &Path, depth: usize) -> Result<()>
     }
     sync_directory(destination)
 }
+/// How a top-level support entry written by a running server is carried over.
+enum ServerSupportEntry {
+    /// Scratch files are process-private and never copied.
+    Scratch,
+    /// The server audit log: verified as one hash chain, then copied.
+    Logs,
+}
+
+fn server_support_entry(entry: &std::fs::DirEntry) -> Result<Option<ServerSupportEntry>> {
+    if !entry.file_type()?.is_dir() {
+        return Ok(None);
+    }
+    let name = entry.file_name();
+    if name == reddb_file::host::SCRATCH_DIR_NAME {
+        return Ok(Some(ServerSupportEntry::Scratch));
+    }
+    let logs = f::layout::audit_log_path_in(Path::new(""));
+    if logs.parent().is_some_and(|logs| logs.as_os_str() == name) {
+        return Ok(Some(ServerSupportEntry::Logs));
+    }
+    Ok(None)
+}
+
+/// The audit family inside `<support>/logs`, verified end to end. Any other
+/// file there needs its own qualification.
+fn verified_support_audit_logs(logs: &Path) -> Result<Vec<PathBuf>> {
+    let support = logs.parent().ok_or("support logs parent is missing")?;
+    let active = f::layout::audit_log_path_in(support);
+    let family = audit_log_family_at(active)?;
+    for entry in std::fs::read_dir(logs)? {
+        let entry = entry?;
+        ensure(
+            family.contains(&entry.path()),
+            "support logs hold a file other than the audit log",
+        )?;
+    }
+    verify_audit_log_paths(family.clone())?;
+    Ok(family)
+}
+
+fn copy_support_audit_logs(logs: &Path, destination: &Path) -> Result<()> {
+    let family = verified_support_audit_logs(logs)?;
+    reddb_file::host::create_private_dir(destination)?;
+    for old in family {
+        let name = old.file_name().ok_or("audit log filename is missing")?;
+        copy_file_verified(&old, &destination.join(name))?;
+    }
+    sync_directory(destination)
+}
+
+/// Copy a recovery support tree, leaving out the scratch directory.
+fn copy_recovery_support(source: &Path, destination: &Path) -> Result<()> {
+    std::fs::create_dir(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        match server_support_entry(&entry)? {
+            Some(ServerSupportEntry::Scratch) => {}
+            Some(ServerSupportEntry::Logs) => {
+                copy_support_audit_logs(&entry.path(), &destination.join(entry.file_name()))?
+            }
+            None => copy_directory(&entry.path(), &destination.join(entry.file_name()), 1)?,
+        }
+    }
+    sync_directory(destination)
+}
+
 fn validate_compaction_support(path: &Path, depth: usize, snapshots: bool) -> Result<()> {
     ensure(depth < 32, "support directory nesting exceeds limit")?;
     ensure(
@@ -1912,6 +1986,16 @@ fn validate_compaction_support(path: &Path, depth: usize, snapshots: bool) -> Re
     )?;
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
+        if depth == 0 {
+            match server_support_entry(&entry)? {
+                Some(ServerSupportEntry::Scratch) => continue,
+                Some(ServerSupportEntry::Logs) => {
+                    verified_support_audit_logs(&entry.path())?;
+                    continue;
+                }
+                None => {}
+            }
+        }
         let kind = entry.file_type()?;
         if kind.is_dir() {
             validate_compaction_support(
@@ -1944,6 +2028,16 @@ fn copy_compaction_support(
     std::fs::create_dir(destination)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
+        if depth == 0 {
+            match server_support_entry(&entry)? {
+                Some(ServerSupportEntry::Scratch) => continue,
+                Some(ServerSupportEntry::Logs) => {
+                    copy_support_audit_logs(&entry.path(), &destination.join(entry.file_name()))?;
+                    continue;
+                }
+                None => {}
+            }
+        }
         let kind = entry.file_type()?;
         if kind.is_dir() {
             copy_compaction_support(
@@ -1973,6 +2067,16 @@ fn validate_recovery_support(path: &Path, depth: usize, snapshots: bool) -> Resu
     )?;
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
+        if depth == 0 {
+            match server_support_entry(&entry)? {
+                Some(ServerSupportEntry::Scratch) => continue,
+                Some(ServerSupportEntry::Logs) => {
+                    verified_support_audit_logs(&entry.path())?;
+                    continue;
+                }
+                None => {}
+            }
+        }
         let kind = entry.file_type()?;
         if kind.is_dir() {
             validate_recovery_support(

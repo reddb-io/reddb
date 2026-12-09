@@ -194,7 +194,9 @@ impl CredentialRegistry {
                     // bare file issued one write(2) per JSON token, ~40 per
                     // live grant, on every login.
                     let bytes = ::serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-                    let mut tmp = tempfile::NamedTempFile::new_in(reddb_file::host::scratch_dir())
+                    let mut tmp = tempfile::Builder::new()
+                        .prefix("reddb-credential-")
+                        .tempfile_in(reddb_file::host::scratch_dir())
                         .map_err(|e| e.to_string())?;
                     std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
                     let cond = version.map_or(ConditionalPut::IfAbsent, ConditionalPut::IfVersion);

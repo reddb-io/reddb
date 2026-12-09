@@ -43,12 +43,24 @@ pub fn rotate_audit_log(active: &Path, timestamp_nanos: u128) -> io::Result<Audi
     })
 }
 
+/// What [`prune_audit_log_archives`] removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditArchivePrune {
+    pub removed: Vec<PathBuf>,
+    /// `prev_hash` of the oldest kept archive's first event: the hash of the
+    /// last removed event, so the remaining chain stays anchored.
+    pub last_removed_hash: Option<String>,
+}
+
 /// Remove the oldest rotated archives of `active` so at most `keep` remain.
-/// Returns how many were removed. Archives are ordered by the rotation
-/// timestamp in their name, not by file time.
-pub fn prune_audit_log_archives(active: &Path, keep: usize) -> io::Result<usize> {
+/// Archives are ordered by the rotation timestamp in their name, not by file
+/// time. Returns `None` when nothing was removed.
+pub fn prune_audit_log_archives(
+    active: &Path,
+    keep: usize,
+) -> io::Result<Option<AuditArchivePrune>> {
     let Some(dir) = active.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
-        return Ok(0);
+        return Ok(None);
     };
     let mut archives = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -63,10 +75,40 @@ pub fn prune_audit_log_archives(active: &Path, keep: usize) -> io::Result<usize>
     }
     archives.sort();
     let excess = archives.len().saturating_sub(keep);
-    for (_, path) in &archives[..excess] {
-        fs::remove_file(path)?;
+    if excess == 0 {
+        return Ok(None);
     }
-    Ok(excess)
+    let mut removed = Vec::with_capacity(excess);
+    for (_, path) in archives.drain(..excess) {
+        fs::remove_file(&path)?;
+        removed.push(path);
+    }
+    let last_removed_hash = match archives.first() {
+        Some((_, oldest_kept)) => first_event_prev_hash(oldest_kept)?,
+        None => None,
+    };
+    Ok(Some(AuditArchivePrune {
+        removed,
+        last_removed_hash,
+    }))
+}
+
+fn first_event_prev_hash(archive: &Path) -> io::Result<Option<String>> {
+    use std::io::BufRead;
+    let file = fs::File::open(archive)?;
+    let compressed = archive
+        .extension()
+        .is_some_and(|ext| ext == crate::layout::AUDIT_LOG_ROTATED_COMPRESSED_EXTENSION);
+    let reader: Box<dyn io::Read> = if compressed {
+        Box::new(zstd::stream::read::Decoder::new(file)?)
+    } else {
+        Box::new(file)
+    };
+    let mut line = String::new();
+    io::BufReader::new(reader).read_line(&mut line)?;
+    Ok(serde_json::from_str::<serde_json::Value>(line.trim_end())
+        .ok()
+        .and_then(|event| event.get("prev_hash")?.as_str().map(str::to_owned)))
 }
 
 #[cfg(test)]
@@ -102,13 +144,22 @@ mod tests {
         let dir = tempfile::tempdir().expect("fixture");
         let active = dir.path().join("audit.log");
         fs::write(&active, b"live\n").expect("active");
-        for stamp in [30u128, 4, 200, 1000] {
+        for stamp in [30u128, 4, 1000] {
             fs::write(
                 crate::layout::audit_log_rotated_compressed_path(&active, stamp),
                 b"z",
             )
             .expect("archive");
         }
+        let anchored = format!(
+            "{{\"action\":\"a\",\"prev_hash\":\"{}\"}}\n",
+            "ab".repeat(32)
+        );
+        fs::write(
+            crate::layout::audit_log_rotated_compressed_path(&active, 200),
+            zstd::bulk::compress(anchored.as_bytes(), 3).expect("compress"),
+        )
+        .expect("anchored archive");
         // A rotation whose compression failed leaves a plaintext archive.
         fs::write(
             crate::layout::audit_log_rotated_plain_path(&active, 7),
@@ -117,7 +168,11 @@ mod tests {
         .expect("plain");
         fs::write(dir.path().join("audit.log.notes"), b"other").expect("unrelated");
 
-        assert_eq!(prune_audit_log_archives(&active, 2).expect("prune"), 3);
+        let pruned = prune_audit_log_archives(&active, 2)
+            .expect("prune")
+            .expect("removed archives");
+        assert_eq!(pruned.removed.len(), 3);
+        assert_eq!(pruned.last_removed_hash, Some("ab".repeat(32)));
         let mut left: Vec<_> = fs::read_dir(dir.path())
             .expect("list")
             .map(|entry| {
@@ -138,5 +193,6 @@ mod tests {
                 "audit.log.notes"
             ]
         );
+        assert_eq!(prune_audit_log_archives(&active, 2).expect("noop"), None);
     }
 }
