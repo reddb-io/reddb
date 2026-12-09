@@ -1,6 +1,12 @@
 name: RedDB Blaze pilot on company x64
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      pilot_image:
+        description: Use the dedicated worker with Blaze preinstalled
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -9,8 +15,8 @@ jobs:
   compare:
     if: github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/codex/blaze-company-x64-20261206'
     runs-on:
-      group: reddb-ci-public
-      labels: reddb-public-linux-x64
+      group: ${{ inputs.pilot_image && 'reddb-ci-blaze-pilot' || 'reddb-ci-public' }}
+      labels: ${{ inputs.pilot_image && 'reddb-blaze-pilot-linux-x64' || 'reddb-public-linux-x64' }}
     timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "1"
@@ -68,6 +74,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Install the pinned Linux x64 build of Blaze
+        if: ${{ !inputs.pilot_image }}
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -78,6 +85,12 @@ jobs:
           curl -fLsS --retry 3 -o install-blaze.sh "https://raw.githubusercontent.com/indexable-inc/blaze/v0.20261122.0/site/install.sh"
           echo "1c350bf14ec305c4f39b6f24debb59ee1dc341208090324be1a7f34427f66cbc  install-blaze.sh" | sha256sum -c
           BLAZE_ARCHIVE="$PWD/$name" sh install-blaze.sh
+          blaze --version
+      - name: Verify Blaze from the pilot image
+        if: inputs.pilot_image
+        run: |
+          set -euo pipefail
+          test "$(command -v blaze)" = /opt/blaze/blaze
           blaze --version
       - name: Run both suites, inject the regression and time five edits
         run: python3 .github/scripts/blaze-native-pilot.py
