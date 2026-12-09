@@ -1,0 +1,8 @@
+{
+  "repository": "reddb-io/rio-lair",
+  "revision": "ef3f4c49e6622ba6bdd11254a068ba31d82f2fd3",
+  "files": {
+    "ConsentBanner.svelte": "55b60563e6023667b373143c79130c637a0fc4bff7d3c7015ead73cf39ec1304",
+    "index.ts": "f0af518e4c0706af43337bc444b713f49e75aa83edbd11c5193bcd8a431b8bde"
+  }
+}

@@ -22,6 +22,10 @@ The airport map reads `GEOPOINT` values from `flight_airport_points`. Its eight 
 
 The fare chart queries its local native time series and computes the three-quote moving average using the RedDB SQL window aggregate.
 
+## Consent
+
+The landing site and docs use the Svelte component and consent store from rio-lair’s `packages/consent/src/`. To update both vendored files and their receipt, run `node scripts/vendor-docs-consent.mjs <rio-lair-checkout> <full-commit-sha>`. Make component and persistence changes upstream. The docs configure analytics-only consent and load their GTM container after opt-in.
+
 ## Preview
 
 From the repository root, build the browser tools and serve the assembled site locally.

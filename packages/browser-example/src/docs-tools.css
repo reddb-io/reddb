@@ -76,7 +76,7 @@
 .query-history [aria-label="Request details"] { background: #191d24; font-size: .75rem; line-height: 1.5; }
 dialog.explorer { font-size: .75rem; line-height: 1.5; }
 dialog.explorer :is(button, select, [role="tab"], td, th) { font-size: .75rem; line-height: 1.4; }
-.consent-banner { position: fixed; z-index: 8; left: 1rem; bottom: calc(max(var(--dock, 0px), var(--bar, 2rem)) + .5rem); max-width: min(25rem, calc(100vw - 2rem)); background: white; box-shadow: 0 .3rem 1rem #0003; border-radius: .5rem; }
+[data-consent-banner] { position: fixed; z-index: 8; left: 1rem; bottom: calc(max(var(--dock, 0px), var(--bar, 2rem)) + .5rem); max-width: min(25rem, calc(100vw - 2rem)); background: white; box-shadow: 0 .3rem 1rem #0003; border-radius: .5rem; }
 .db-tools { display: grid; align-content: start; gap: var(--inset); padding: var(--inset); }
 .db-tools h3, .view-toolbar h3 { font-weight: 650; }
 .db-tools input[type=file] { max-width: 100%; }
