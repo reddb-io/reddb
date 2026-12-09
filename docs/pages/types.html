@@ -1,6 +1,6 @@
 <h1>Column types</h1>
-<p class="lead">A column type determines which values a column accepts and how RedDB stores them. In the airport sample, <code>flight_airport_points</code> is a collection with the <code>table</code> model. Its <code>position</code> column has the <a href="./geo/#geopoint"><code>GEOPOINT</code></a> type.</p>
-<p>To choose between a table, a document, a graph and a key–value collection, see <a href="../getting-started/collection-models/">Collection models</a>.</p>
+<p class="lead">A column type determines which values a column accepts and how RedDB stores them. In the airport sample, <code>flight_airport_points</code> is a collection with the <code>table</code> model. Its <code>position</code> column has the <a href="{{page:types/geo}}#geopoint"><code>GEOPOINT</code></a> type.</p>
+<p>To choose between a table, a document, a graph and a key–value collection, see <a href="{{page:collection-models}}">Collection models</a>.</p>
 <h2 id="type-reference">Column type reference</h2>
 {{list:types}}
 <h2 id="airport-country-codes">Country codes and local currencies</h2>
@@ -12,13 +12,13 @@
 INSERT INTO demo_airport_codes VALUES ('GIG', 'br', 'bra', 'brl');
 SELECT airport, alpha2, alpha3, local_currency FROM demo_airport_codes;</code></pre>
 </details>
-<p>The country types check the number of ASCII letters. Supply both values from the <a href="https://unstats.un.org/unsd/methodology/m49/overview/">ISO country-code list published by the UN</a>. See the <a href="./locale/#country2">locale type reference</a> for each column type.</p>
+<p>The country types check the number of ASCII letters. Supply both values from the <a href="https://unstats.un.org/unsd/methodology/m49/overview/">ISO country-code list published by the UN</a>. See the <a href="{{page:types/locale}}#country2">locale type reference</a> for each column type.</p>
 <h2 id="numbers-text-and-booleans">Numbers, text, and booleans</h2>
 <p>The Lisbon–Madrid leg has two text airport codes, an integer duration and a fare in cents. Comparing the duration with 120 minutes produces a boolean.</p>
 {{example:primitives}}
 <div data-pagefind-ignore>
-<a class="moved-section" id="airport-tables" href="../getting-started/collection-models/#airport-tables">Tables · look up an airport and its flights · Collection models</a>
-<a class="moved-section" id="airport-documents" href="../getting-started/collection-models/#airport-documents">Documents · read an arrival guide · Collection models</a>
-<a class="moved-section" id="airport-graph" href="../getting-started/collection-models/#airport-graph">Graph · follow the route to Rome · Collection models</a>
-<a class="moved-section" id="orlando-sao-paulo-rio-london" href="../getting-started/collection-models/#orlando-sao-paulo-rio-london">Orlando, São Paulo, Rio de Janeiro and London · Collection models</a>
+<a class="moved-section" id="airport-tables" href="{{page:collection-models}}#airport-tables">Tables · look up an airport and its flights · Collection models</a>
+<a class="moved-section" id="airport-documents" href="{{page:collection-models}}#airport-documents">Documents · read an arrival guide · Collection models</a>
+<a class="moved-section" id="airport-graph" href="{{page:collection-models}}#airport-graph">Graph · follow the route to Rome · Collection models</a>
+<a class="moved-section" id="orlando-sao-paulo-rio-london" href="{{page:collection-models}}#orlando-sao-paulo-rio-london">Orlando, São Paulo, Rio de Janeiro and London · Collection models</a>
 </div>

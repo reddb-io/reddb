@@ -28,3 +28,11 @@ export { type DropdownMenuEntry } from "./kits/base/dist/src/dropdown-menu.behav
 export { type IconGlyph } from "./kits/base/dist/src/Icon.svelte";
 export { type ToggleGroupOption } from "./kits/base/dist/src/toggle-group.variants";
 export { type Tone } from "./kits/base/dist/src/tone";
+export { default as Container } from "../../../../vendor/ds/kits/base/src/Container.svelte";
+export { default as Eyebrow } from "../../../../vendor/ds/kits/base/src/Eyebrow.svelte";
+export { default as Heading } from "../../../../vendor/ds/kits/base/src/Heading.svelte";
+export { default as Image } from "../../../../vendor/ds/kits/base/src/Image.svelte";
+export { default as Stack } from "../../../../vendor/ds/kits/base/src/Stack.svelte";
+export { default as Text } from "../../../../vendor/ds/kits/base/src/Text.svelte";
+export type { ImageAsset } from "../../../../vendor/ds/kits/base/src/image.variants";
+export type { ButtonVariant } from "./kits/base/dist/src/button.variants";
