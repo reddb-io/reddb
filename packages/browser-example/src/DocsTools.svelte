@@ -15,7 +15,9 @@
   import { isFlightMode, flightQuery, flightLegs, flightDetailsQuery, flightResult } from './docs-flights'
   import { bindRouteLab, openRouteLab } from './route-lab'
 
-  import type { TimeInterval } from '../vendor/docs-ds/kits/data/dist/src/intervals'
+  import CodeField from '@reddb-io/design-system/data/CodeField'
+  import { colorQueries } from './docs-query-colors'
+  import { sqlGrammar } from './sql-grammar'
   import type { RequestPhase } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
 
   let { navigation, showInline }: { navigation?: Pick<ComponentProps<typeof BottomNavigation>, 'items' | 'label' | 'currentId'>
@@ -48,32 +50,23 @@
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let preset = $state(false)
   let directCents = $state(16000)
-  let title = $state('Query result'), error = $state(''), status = $state('')
+  let title = $state('Query result'), error = $state('')
   let result = $state.raw<Result>(), edges = $state.raw<Rows>(), collections = $state.raw<ExplorerCollection[]>()
   let setup = $state<{ note: string; resume: () => Promise<void> }>()
   let progress = $state<{ label: string; fraction?: number }>()
   const report: engine.Progress = (label, fraction) => { progress = { label, fraction } }
   let cityCountries = $state.raw(new Map<string, string>())
   let airports = $state.raw(new Map<string, string>())
-  let editor = $state<HTMLTextAreaElement>()
+  let editor = $state<HTMLFormElement>()
   let panelVersion = $state(0), composing = $state(false), outcome = $state('all')
   const shown = $derived(history.filter(entry => outcome === 'all' || entry.status === outcome))
-  const intervals = $derived.by((): TimeInterval[] => {
-    const measured = shown.filter(entry => entry.startedAt !== undefined && entry.durationMs !== undefined).slice(-40)
-    return measured.map(entry => {
-      const start = entry.startedAt! - measured[0].startedAt!
-      return { id: entry.id, label: entry.sql, start, end: start + entry.durationMs!,
-        tone: entry.error ? 'danger' : 'success', attributes: { Status: entry.status, Result: entry.error || entry.responseBody || '' } }
-    })
-  })
-  const ms = (value: number) => value < 1000 ? value.toFixed(1) + ' ms' : (value / 1000).toFixed(2) + ' s'
   function save(entries: Entry[]) {
     history = entries
     try { sessionStorage.setItem(historyKey, JSON.stringify(entries)); storageNote = '' }
     catch { storageNote = 'Session storage is unavailable or full. New queries are kept on this page.' }
   }
   function resetResult(deleted?: string, lastFile = false) {
-    result = undefined; edges = undefined; collections = undefined; error = ''; status = ''
+    result = undefined; edges = undefined; collections = undefined; error = ''
     setup = undefined; progress = undefined
     if (deleted) save(lastFile ? [] : history.filter(entry => entry.source !== deleted))
     if (isFlightMode(mode)) { mode = ''; airports = new Map(); cityCountries = new Map() }
@@ -189,7 +182,6 @@
       finishPhase()
       error = e instanceof Error ? e.message : String(e)
     } finally { busy = false; progress = undefined }
-    status = error ? 'Failed' : summary
     save([...history, {
       id: crypto.randomUUID(), sql: statement, mode: algorithm, start, end, preset: flight && preset, method: statement.trim().split(/\s+/)[0].toUpperCase(),
       target: flight ? start + ' → ' + end + ' · ' + criterion : statement.trim().replace(/^\S+\s*/, ''),
@@ -215,7 +207,7 @@
       const response = await fetchFare(refresh)
       responseHeaders = [...response.headers]
       const body = await response.json()
-      status = String(response.status)
+      const status = String(response.status)
       title = 'GET latest fare · ' + status + ' · Cache ' + response.headers.get('X-Fare-Cache')
       responseBody = JSON.stringify(body)
       if (!response.ok) throw new Error(body.error || status)
@@ -271,7 +263,7 @@
     if (!editor?.isConnected) panelVersion++
     composing = true; drawerOpen = false; consoleOpen = true
     await tick()
-    editor?.focus()
+    editor?.querySelector('textarea')?.focus()
   }
   async function viewQuery() {
     panelVersion++
@@ -342,8 +334,8 @@
 <div class="tools-edge" class:has-dock={navigation} bind:this={toolsEdge}>
 <div class="panel-space" data-color-scheme="dark" class:collapsed={!consoleOpen} id="docs-console-space">
 {#key panelVersion}
-<DeveloperPanel contained label={'Developer console' + (status ? ' · ' + status : '')} bind:open={consoleOpen} onopenchange={restoreDockFocus}
-  contexts={[{ value: 'requests', label: 'Queries' }, { value: 'timings', label: 'Waterfall' }, { value: 'database', label: 'Local database' }]}>
+<DeveloperPanel contained label="Developer Console" bind:open={consoleOpen} onopenchange={restoreDockFocus}
+  contexts={[{ value: 'requests', label: 'Queries' }, { value: 'database', label: 'Local database' }]}>
   {#snippet contextContent({ value })}
     {#if value === 'requests'}
       <div class="query-console">
@@ -353,30 +345,27 @@
           <Button variant="secondary" size="sm" aria-expanded={composing} onclick={() => composing = !composing}>SQL editor</Button>
         </div>
         {#if composing}
-          <div class="tools-form">
-            <textarea aria-label="SQL editor" bind:this={editor} bind:value={sql} spellcheck="false"
-              oninput={() => { if (isFlightMode(mode) || ['graph', 'documents', 'kv'].includes(mode)) mode = '' }} onkeydown={e => {
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); title = 'Query result'; void execute() }
-            }}></textarea>
-            <div class="tools-row"><Button size="sm" disabled={busy || !sql.trim()} onclick={() => { title = 'Query result'; void execute() }}>Run query</Button>
-              {#if mode === 'route-lab'}<span>Private graph · direct fare {directCents} cents</span>
-              {:else if mode}<span>{mode}</span><Button size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}</div>
-          </div>
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions: the form delegates Ctrl+Enter from the native SQL textbox. -->
+          <form class="tools-form" bind:this={editor} onsubmit={e => {
+            e.preventDefault()
+            if (!busy && sql.trim()) { title = 'Query result'; void execute() }
+          }} onkeydown={e => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.currentTarget.requestSubmit() }
+          }}>
+            <CodeField label="SQL editor" bind:value={sql} grammar={sqlGrammar} gutter rows={3}
+              onvaluechange={() => { if (isFlightMode(mode) || ['graph', 'documents', 'kv'].includes(mode)) mode = '' }}/>
+            <div class="tools-row">{#if mode === 'route-lab'}<span>Private graph · direct fare {directCents} cents</span>
+              {:else if mode}<span>{mode}</span><Button type="button" size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}
+              <Button type="submit" size="sm" disabled={busy || !sql.trim()}>Run query</Button></div>
+          </form>
         {/if}
         {#if storageNote}<p role="status">{storageNote}</p>{/if}
-        <div class="query-history">
+        <div class="query-history" use:colorQueries>
           <DeveloperRequestInspector requests={shown} onrequestschange={() => save([])}>
             {#snippet requestActions(request)}<Button size="sm" variant="secondary" onclick={() => editEntry(request)}>Edit query</Button>{/snippet}
           </DeveloperRequestInspector>
         </div>
       </div>
-    {:else if value === 'timings'}
-      <div class="tools-row console-controls">{@render outcomeFilter()}<span>Last {intervals.length} measured queries</span></div>
-      {#if intervals.length}
-        {#await import('../vendor/docs-ds/kits/data/dist/src/TraceWaterfall.svelte') then chart}
-          <chart.default label="Query waterfall" data={intervals} formatTime={ms} formatDuration={ms} height={Math.max(90, intervals.length * 19 + 48)}/>
-        {/await}
-      {:else}<p class="tool-message">Run a matching query to see its timing.</p>{/if}
     {:else}<DocsDatabase bind:busy changed={(deleted, last) => { resetResult(deleted, last); showInline() }} openExplorer={() => { drawerOpen = true; void browse() }}/>{/if}
   {/snippet}
 </DeveloperPanel>

@@ -30,30 +30,33 @@ test('the static documentation uses the pinned design system release', async () 
 test('docs analytics loads once on production and sends signup intent only while allowed', async () => {
   const script = await readFile(new URL('analytics.js', site), 'utf8');
   function open({ hostname = 'docs.reddb.io', cookie = '', globalPrivacyControl = false } = {}) {
-    const scripts = [], checkbox = new EventTarget(), signup = Object.assign(new EventTarget(), { dataset: { signup: 'navbar' } }),
-      hero = Object.assign(new EventTarget(), { dataset: { signup: 'hero' } });
-    const preference = { querySelector: () => checkbox };
-    const window = {};
+    const scripts = [], signup = Object.assign(new EventTarget(), { dataset: { signup: 'navbar' } });
+    const window = new EventTarget();
     const document = { cookie, head: { append: el => scripts.push(el.src) }, createElement: () => ({}),
-      querySelector: () => preference, querySelectorAll: () => [signup, hero] };
-    vm.runInNewContext(script, { window, document, location: { hostname, reload() {} }, navigator: { onLine: true, globalPrivacyControl } });
-    return { window, scripts, checkbox, signup, hero, document };
+      querySelectorAll: () => [signup] };
+    vm.runInNewContext(script, { Event, window, document, location: { hostname, reload() {} }, navigator: { onLine: true, globalPrivacyControl } });
+    return { window, scripts, signup, document };
   }
   assert.equal(open({ hostname: 'localhost' }).scripts.length, 0);
-  assert.equal(open({ globalPrivacyControl: true }).scripts.length, 0);
-  assert.equal(open({ cookie: '__rdb_consent=broken' }).scripts.length, 0);
-  const { window, scripts, checkbox, signup, hero, document } = open();
-  signup.dispatchEvent(new Event('click'));
-  assert.deepEqual(scripts, ['https://www.googletagmanager.com/gtm.js?id=GTM-KZGJ67RF']);
-  assert.equal(window.dataLayer.filter(entry => entry.event === 'gtm.js').length, 1);
+  assert.equal(open({ cookie: '__rdb_consent=broken' }).window.docsConsent.decided, false);
+  const { window, scripts, signup, document } = open();
   const clicks = () => window.dataLayer.filter(entry => entry[0] === 'event' && entry[1] === 'docs_signup_click');
-  hero.dispatchEvent(new Event('click'));
-  assert.deepEqual(Array.from(clicks(), event => event[2].placement), ['navbar', 'hero']);
-  checkbox.checked = false;
-  checkbox.dispatchEvent(new Event('change'));
   signup.dispatchEvent(new Event('click'));
-  assert.equal(clicks().length, 2);
-  assert.equal(open({ cookie: document.cookie.split(';')[0] }).scripts.length, 0);
+  assert.deepEqual(scripts, []);
+  assert.equal(clicks().length, 0);
+  window.docsConsent.choose(true);
+  assert.equal(open({ cookie: document.cookie }).scripts.length, 1);
+  window.docsConsent.choose(true);
+  assert.deepEqual(scripts, ['https://www.googletagmanager.com/gtm.js?id=GTM-KZGJ67RF']);
+  signup.dispatchEvent(new Event('click'));
+  assert.equal(clicks()[0][2].placement, 'navbar');
+  window.docsConsent.choose(false);
+  signup.dispatchEvent(new Event('click'));
+  assert.equal(clicks().length, 1);
+  assert.equal(open({ cookie: document.cookie }).scripts.length, 0);
+  const privateBrowser = open({ globalPrivacyControl: true });
+  privateBrowser.window.docsConsent.choose(true);
+  assert.deepEqual(privateBrowser.scripts, []);
 });
 
 test('bookmarks from the Docsify site open the corresponding archived guide', async () => {

@@ -1,5 +1,6 @@
 import { mount, type ComponentProps } from 'svelte'
 import { BookOpen, FlaskConical, Cpu, Layers, Plug, Server, Terminal, Type } from '@lucide/svelte'
+import DocsConsent from './DocsConsent.svelte'
 import DocsTools from './DocsTools.svelte'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
@@ -64,4 +65,10 @@ const tools = mount(DocsTools, { target: surface(document.querySelector('#docs-t
 for (const host of document.querySelectorAll<HTMLElement>('[data-native-values]')) {
   const lab = mount(DocsNativeValues, { target: surface(host, 'comfortable'), props: { inspect: tools.inspectNative } })
   inline.set(host.dataset.nativeValues!, lab.show)
+}
+
+if (location.hostname === 'docs.reddb.io') {
+  const host = document.createElement('div')
+  document.body.append(host)
+  mount(DocsConsent, { target: surface(host, 'comfortable') })
 }
