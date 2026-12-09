@@ -6,7 +6,7 @@ export function colorQueries(inspector: HTMLElement) {
   const colors = new Map<string, Highlight>()
   function paint() {
     for (const highlight of colors.values()) highlight.clear()
-    const fields = inspector.querySelectorAll('[aria-label="Request list"] button span:has(> span.shrink-0 + span[title]) > span, [data-developer-request-summary] [title], [aria-label="Request details"] pre')
+    const fields = inspector.querySelectorAll('[aria-label="Request list"] button span:has(> span:not([title]) + span[title]) > span, [data-developer-request-summary] [title], [aria-label="Request details"] pre')
     for (const field of fields) {
       const text = field.firstChild
       if (!(text instanceof Text)) continue

@@ -55,6 +55,7 @@
 .panel-space .tool-error { color: var(--reddb-color-feedback-danger-foreground); }
 .panel-space :focus-visible { outline-color: var(--reddb-color-focus); }
 .tools-form { padding: var(--gap) var(--inset); }
+.tools-form :has(> [data-code-highlight]) { min-height: 0; }
 .tools-form [data-code-highlight], .tools-form textarea { font: .75rem/1.5 var(--mono); }
 .tools-form > .tools-row { margin-top: .25rem; }
 .tools-form button[type="submit"] { margin-inline-start: auto; }
@@ -70,6 +71,7 @@
 [data-developer-panel] { background: #101318; }
 .panel-space [role="tab"] { font-size: .75rem; line-height: 1.4; }
 .panel-space [role="tab"][aria-selected="true"] { color: white; background: #353c48; }
+.query-history [aria-label="Request list"] { --reddb-spatial-gap-sm: .375rem; }
 .query-history [aria-label="Request list"] button { min-height: 1.7rem; padding-block: .15rem; font-size: .75rem; line-height: 1.4; }
 .query-history [aria-label="Request details"] { background: #191d24; font-size: .75rem; line-height: 1.5; }
 dialog.explorer { font-size: .75rem; line-height: 1.5; }
