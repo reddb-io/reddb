@@ -81,8 +81,9 @@ article :is(h1,h2,h3,h4,h5,h6)[id] { scroll-margin-top: calc(var(--top) + 1rem);
 code, pre, kbd, samp { font-family: var(--mono); }
 article :not(pre) > code { border-radius: .2em; background: var(--reddb-color-neutral-50); padding: .1em .24em; font-size: .86em; }
 pre { overflow: auto; }
+.reading pre { font-size: var(--reddb-font-size-xs); }
 .reader-examples > pre, pre:has(> .language-sql):not(.example pre), .example { border-radius: .6rem; background: var(--reddb-color-neutral-900); color: var(--reddb-color-neutral-50); }
-.reader-examples > pre, pre:has(> .language-sql):not(.example pre) { padding: 1rem 1.2rem; margin: 1rem 0; font-size: .84rem; }
+.reader-examples > pre, pre:has(> .language-sql):not(.example pre) { padding: 1rem 1.2rem; margin: 1rem 0; }
 .sql-keyword { color: var(--reddb-color-red-300); font-weight: 600; }
 .sql-type { color: var(--reddb-color-azure-400); }
 .sql-string { color: var(--reddb-color-green-400); }
@@ -93,7 +94,7 @@ pre { overflow: auto; }
 .example figcaption { border-bottom: 1px solid var(--reddb-color-neutral-700); font-size: .85rem; }
 .example i { margin-right: .55rem; color: var(--reddb-color-red-300); font: 600 1rem var(--mono); }
 .example small, .example > div > span { font: .72rem var(--mono); color: var(--reddb-color-neutral-300); }
-.example pre { padding: 1.45rem 1.15rem; font-size: .93rem; }
+.example pre { padding: 1.45rem 1.15rem; }
 .example > div { flex-wrap: wrap; background: var(--reddb-color-neutral-800); }
 .example button { background: var(--reddb-color-neutral-0); color: var(--ink); border-radius: .35rem; padding: .35rem .75rem; font-size: .83rem; font-weight: 600; }
 .example button:hover { background: var(--reddb-color-red-100); }
