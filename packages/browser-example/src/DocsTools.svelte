@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, type ComponentProps } from 'svelte'
-  import { Terminal } from '@lucide/svelte'
+  import { List, Terminal } from '@lucide/svelte'
   import BottomNavigation from '../vendor/docs-ds/kits/app/dist/src/composites/BottomNavigation.svelte'
   import DeveloperPanel from '../vendor/docs-ds/kits/data/dist/src/DeveloperPanel.svelte'
   import DeveloperRequestInspector from '../vendor/docs-ds/kits/data/dist/src/DeveloperRequestInspector.svelte'
@@ -20,6 +20,7 @@
 
   let { navigation, showInline }: { navigation?: Pick<ComponentProps<typeof BottomNavigation>, 'items' | 'label' | 'currentId'>
     showInline: (example?: string, value?: Result) => void } = $props()
+  let contentsOpen = $state(false)
   let toolsEdge: HTMLDivElement
   async function toggleConsole() {
     consoleOpen = !consoleOpen
@@ -312,10 +313,14 @@
     }
     trigger.addEventListener('click', open)
     trigger.disabled = false
+    const syncContents = () => { contentsOpen = document.querySelector('[data-menu][aria-expanded]')?.getAttribute('aria-expanded') === 'true' }
+    syncContents()
+    document.addEventListener('reddb:contents-state', syncContents)
     const closeConsole = () => { consoleOpen = false }
     document.addEventListener('reddb:open-contents', closeConsole)
     document.addEventListener('click', examples)
     return () => {
+      document.removeEventListener('reddb:contents-state', syncContents)
       unbindLab?.()
       document.removeEventListener('reddb:open-contents', closeConsole)
       trigger.removeEventListener('click', open); document.removeEventListener('click', examples)
@@ -378,7 +383,8 @@
 {#if navigation}
   <div class="docs-dock" data-density="comfortable">
     <BottomNavigation label={navigation.label} currentId={navigation.currentId} items={[
-      ...navigation.items,
+      { id: 'contents', label: 'Contents', icon: List, expanded: contentsOpen, onselect: () => document.dispatchEvent(new Event('reddb:toggle-contents')) },
+      ...navigation.items.filter(item => ['Collections', 'Queries', 'Lab'].includes(item.label)),
       { id: 'console', label: 'Console', icon: Terminal, expanded: consoleOpen, controls: 'docs-console-space', onselect: toggleConsole },
     ]}/>
   </div>

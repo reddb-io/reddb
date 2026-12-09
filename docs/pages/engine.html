@@ -1,0 +1,10 @@
+<h1>Engine</h1>
+<p class="lead">A query describes a result. The engine decides which records or edges to visit to produce it. Start with a directed path and follow that decision from input to returned rows.</p>
+<h2 id="paths">How the engine selects a path</h2>
+<p>In the browser route lab, the native engine builds outgoing adjacency from the eligible graph edges. <strong>BFS minimizes the number of edges.</strong> From Lisbon it can reach Fiumicino in one leg. <strong>Dijkstra minimizes total weight.</strong> With either Rome airport eligible, it can choose two legs through Madrid to Ciampino for €95 instead of the €160 direct flight.</p>
+<p>The search records the predecessor edge and reconstructs the selected path. Two edges can join the same airports. The returned <code>edge_rid</code> identifies the specific flight selected. Equal-cost paths can yield different edge sequences. <a href="{{page:directed-path-edges}}#execution">Read the execution order and slicing contract</a>.</p>
+<aside class="reader-tip"><strong>Try changing the destination</strong><p>In the <a href="{{page:route-selection}}#experiment">four-airport lab</a>, allow only FCO. Predict whether the route through Madrid still qualifies, then inspect the returned endpoint in the Explorer.</p></aside>
+<h2 id="indexes">Graph algorithms and vector indexes</h2>
+<p>Use the <a href="{{page:algorithms}}#graph-reference">graph algorithm reference</a> for traversal and topology. For vector retrieval, start with <a href="{{page:algorithms/vectors/hnsw}}">HNSW</a> and <a href="{{page:algorithms/vectors/ivf}}">IVF</a> to compare how candidates are found.</p>
+<h2 id="persistence">Persistence and replication</h2>
+<p>A read replica bootstraps from a snapshot and replays later write-ahead log records. Its applied position can trail the primary. A read that must observe a write just acknowledged by the primary should go to the primary. <a href="{{page:deploy-server}}#replica">Inspect the primary and replica in a running deployment</a>.</p>

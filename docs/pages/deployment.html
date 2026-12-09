@@ -1,0 +1,6 @@
+<h1>Deployment</h1>
+<p class="lead">Choose the process that owns the database and where its durable state lives. That choice determines how your application connects and what has to survive a restart.</p>
+<h2 id="embedded">Inside an application</h2><p><a href="{{page:deploy-embedded}}">Embedded mode</a> opens the engine in the application process. Choose an in-memory database for a disposable experiment or a persistent file for data you need to reopen.</p>
+<h2 id="server">Across a network</h2><p>Use a <a href="{{page:deploy-server}}">server</a> when several clients share a database. For read replicas, configure the primary and give each process its own persistent volume.</p>
+<h2 id="distributed">Distributed deployments</h2><p>In a <a href="{{page:deploy-cluster}}">cluster</a>, different nodes own ranges. In <a href="{{page:deploy-serverless}}">serverless mode</a>, compute can stop and recover database state from remote storage. Follow the deployment guide for the mode you operate.</p>
+<aside class="reader-tip"><strong>Container storage</strong><p>The 1.51.0 server image uses <code>/data/red/database.rdb</code> by default. <a href="{{page:deploy-server}}#volumes">Mount the data directory</a> so the database and its adjacent recovery files survive container replacement.</p></aside>

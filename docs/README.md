@@ -37,7 +37,7 @@ Open `http://127.0.0.1:8000/`. The [manual Pages workflow](../.github/workflows/
 
 ## Section search
 
-Pagefind builds one record per published heading under `guide/`, `types/`, `algorithms/` and `reference/directed-path-edges/`. The directed path reference links into the lab with the example inputs in the URL. The lab creates its four-airport graph in a fresh unnamed Wasm database on each run. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the route exercise, the playground and the archive are outside the index.
+Pagefind builds one record per published heading under `guide/`, `types/`, `algorithms/`, `reference/`, `engine/` and `deployment/`. The directed path reference links into the lab with the example inputs in the URL. The lab creates its four-airport graph in a fresh unnamed Wasm database on each run. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the route exercise, the playground and the archive are outside the index.
 
 ### WebMCP tools
 
@@ -57,7 +57,7 @@ To try it, enable WebMCP testing in a compatible Chromium browser and open the d
 2. Create a dedicated documentation index. In the crawler created by onboarding, use the section URLs below as start URLs, set `renderJavaScript: false`, and replace the default discovery patterns and actions with the scope below. Keep the index name assigned by Algolia and the dashboard's index settings.
 
 ```js
-const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/', 'https://docs.reddb.io/reference/directed-path-edges/', 'https://docs.reddb.io/guide/getting-started/']
+const startUrls = ['https://docs.reddb.io/types/', 'https://docs.reddb.io/algorithms/', 'https://docs.reddb.io/reference/', 'https://docs.reddb.io/engine/', 'https://docs.reddb.io/deployment/', 'https://docs.reddb.io/guide/getting-started/']
 const discoveryPatterns = startUrls.map(url => url.replace('/guide/getting-started/', '/guide/') + '**')
 const actions = [{
   indexName: 'YOUR_ASSIGNED_INDEX',

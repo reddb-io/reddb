@@ -3,6 +3,7 @@ import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { renderDocsHero } from '../browser-example/scripts/render-docs-hero.mjs'
+import { readerColumns } from './reader-columns.mjs'
 import { Marked } from 'marked'
 import { decodeHTML } from 'entities'
 import { highlightSql } from '../browser-example/src/sql-grammar.ts'
@@ -18,21 +19,23 @@ const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
 const signup = 'https://app.reddb.io/register?source=docs'
 const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
-  { path: 'reference', file: 'reference', title: 'Reference', summary: 'Look up RedDB contracts, types and algorithms.' },
-  { path: 'reference/directed-path-edges', file: 'directed-path-edges', title: 'directed_path_edges', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
-  { path: 'lab', file: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
-  { path: 'lab/route-selection', file: 'route-selection', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
-  { path: 'guide/getting-started', file: 'getting-started', title: 'Getting started', summary: 'Understand collections, choose a deployment and connect to RedDB.' },
-  { path: 'guide/collection-models', file: 'collection-models', title: 'Collection models', summary: 'Choose a collection model and try its native operations.' },
-  { path: 'guide/drivers', file: 'drivers', title: 'Language drivers', summary: 'Find your language binding and check its deployment coverage.' },
-  { path: 'guide/postgresql', file: 'postgresql', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
-  { path: 'guide/embedded', file: 'deploy-embedded', deployment: true, title: 'Embedded', summary: 'Open RedDB in memory or in a persistent file inside your application.' },
-  { path: 'guide/server', file: 'deploy-server', deployment: true, title: 'Server and read replicas', summary: 'Start a container, mount a volume and configure a primary and read replica.' },
-  { path: 'guide/cluster', file: 'deploy-cluster', deployment: true, title: 'Cluster', summary: 'Configure cluster members and understand range ownership.' },
-  { path: 'guide/serverless', file: 'deploy-serverless', deployment: true, title: 'Serverless', summary: 'Understand cold start, remote storage and writer leases.' },
-  { path: 'types', file: 'types', title: 'Column types', summary: 'Look up column types, their accepted values and their SQL declarations.' },
-  { path: 'types/flight-fares', file: 'flight-fares', title: 'Flight fare lab', summary: 'Explore fare history, a moving average, a local API and cache hits.' },
-  { path: 'algorithms', file: 'algorithms', title: 'Algorithms', summary: 'Explore graph algorithms and vector search in RedDB.' },
+  { path: 'reference', file: 'reference', section: 'queries', title: 'Queries', summary: 'Look up RedDB contracts, types and algorithms.' },
+  { path: 'reference/directed-path-edges', file: 'directed-path-edges', section: 'queries', title: 'directed_path_edges', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
+  { path: 'lab', file: 'lab', section: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
+  { path: 'lab/route-selection', file: 'route-selection', section: 'lab', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
+  { path: 'guide/getting-started', file: 'getting-started', section: 'introduction', title: 'Getting started', summary: 'Understand collections, choose a deployment and connect to RedDB.' },
+  { path: 'guide/collection-models', file: 'collection-models', section: 'collections', title: 'Collection models', summary: 'Choose a collection model and try its native operations.' },
+  { path: 'guide/drivers', file: 'drivers', section: 'drivers', title: 'Language drivers', summary: 'Find your language binding and check its deployment coverage.' },
+  { path: 'guide/postgresql', file: 'postgresql', section: 'drivers', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
+  { path: 'guide/embedded', file: 'deploy-embedded', section: 'deployment', title: 'Embedded', summary: 'Open RedDB in memory or in a persistent file inside your application.' },
+  { path: 'guide/server', file: 'deploy-server', section: 'deployment', title: 'Server and read replicas', summary: 'Start a container, mount a volume and configure a primary and read replica.' },
+  { path: 'guide/cluster', file: 'deploy-cluster', section: 'deployment', title: 'Cluster', summary: 'Configure cluster members and understand range ownership.' },
+  { path: 'guide/serverless', file: 'deploy-serverless', section: 'deployment', title: 'Serverless', summary: 'Understand cold start, remote storage and writer leases.' },
+  { path: 'engine', file: 'engine', section: 'engine', title: 'Engine', summary: 'Follow path selection, vector lookup and storage recovery.' },
+  { path: 'deployment', file: 'deployment', section: 'deployment', title: 'Deployment', summary: 'Choose where to run RedDB and how it persists your data.' },
+  { path: 'types', file: 'types', section: 'types', title: 'Column types', summary: 'Look up column types, their accepted values and their SQL declarations.' },
+  { path: 'types/flight-fares', file: 'flight-fares', section: 'lab', title: 'Flight fare lab', summary: 'Explore fare history, a moving average, a local API and cache hits.' },
+  { path: 'algorithms', file: 'algorithms', section: 'engine', title: 'Algorithms', summary: 'Explore graph algorithms and vector search in RedDB.' },
 ]
 const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 const icon = path => `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`
@@ -43,7 +46,7 @@ for (const [family, slugs] of Object.entries(families)) {
     const [, title, body] = /^# ([^\r\n]+)\r?\n+([\s\S]*)$/.exec(source)
     const path = (family === 'types' ? 'types/' : 'algorithms/' + family + '/') + slug
     referencePaths.set('/' + family + '/' + slug + '.md', path)
-    pages.push({ path, title, summary: title + ' reference for RedDB.', family, slug, body })
+    pages.push({ path, section: family === 'types' ? 'types' : 'engine', title, summary: title + ' reference for RedDB.', family, slug, body })
   }
 }
 
@@ -76,15 +79,18 @@ const searchConfig = docsearch.every(Boolean)
 
 for (const page of pages) {
   const sectionPath = page.path.split('/')[0]
-  const section = sections.find(item => item.path === sectionPath)
+  const section = sections.find(item => item.id === page.section)
   const root = page.path ? '../'.repeat(page.path.split('/').length) : './'
   const href = path => root + (path ? path + '/' : '')
   const link = item => `<a href="${href(item.path)}"${item.path === page.path ? ' aria-current="page"' : ''}>${escape(item.title)}</a>`
   const list = family => pages.filter(item => item.family === family).map(link).join('')
-  const primary = pages.filter(item => item.path && item.file && (!item.path.includes('/') || ['getting-started', 'postgresql', 'flight-fares'].includes(item.file)))
-  let nav = '<div class="nav-group"><h3>Documentation</h3>' + primary.map(link).join('') + '</div>'
-    + Object.keys(families).filter(f => sectionPath === (f === 'types' ? 'types' : 'algorithms')).map(f =>
-      '<div class="nav-group"><h3>' + ({ types: 'Column types', graph: 'Graph', vectors: 'Vectors' })[f] + '</h3>' + list(f) + '</div>').join('')
+  const peers = pages.filter(item => item.file && item.section === page.section && item.path)
+  let nav = section ? '<div class="nav-group"><h3>' + section.label + '</h3>' + peers.map(link).join('') + '</div>' : ''
+  for (const family of Object.keys(families)) {
+    if (page.section === (family === 'types' ? 'types' : 'engine')) {
+      nav += '<div class="nav-group"><h3>' + ({ types: 'Column types', graph: 'Graph', vectors: 'Vectors' })[family] + '</h3>' + list(family) + '</div>'
+    }
+  }
   let article
   if (page.file) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
@@ -92,7 +98,7 @@ for (const page of pages) {
       .replace('{{footerNotices}}', footerNotices)
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
-      .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.path === path).icon))
+      .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.id === path).icon))
     if (page.file === 'home') {
       const hero = await renderDocsHero({ getStarted: href(pagePath('getting-started')), signup })
       article = article.replace('{{hero}}', () => hero.html)
@@ -111,15 +117,11 @@ for (const page of pages) {
       })
       article = article.replace('{{driverRows}}', rows.join(''))
     }
-    if (sectionPath === 'guide' || sectionPath === 'reference' || sectionPath === 'lab') {
-      const guide = sectionPath === 'guide'
+    if (section) {
       const headings = [...article.matchAll(/<h2 id="([^"]+)">([^<]+)<\/h2>/g)]
       const anchors = headings.map(([, id, label]) => '<a href="#' + id + '">' + label + '</a>')
       const toc = anchors.length ? '<div class="nav-group"><h3>On this page</h3>' + anchors.join('') + '</div>' : ''
-      const siblings = pages.filter(item => item.path.startsWith(sectionPath + '/'))
-      const sectionMenu = '<div class="nav-group"><h3>' + section.label + '</h3>' + siblings.filter(item => !item.deployment).map(link).join('') + '</div>'
-      const deployMenu = guide ? '<div class="nav-group"><h3>Deployment</h3>' + siblings.filter(item => item.deployment).map(link).join('') + '</div>' : ''
-      nav = guide ? sectionMenu + deployMenu + toc : toc + sectionMenu + nav
+      nav += toc
       if (page.file === 'getting-started') {
         article = article.replace('{{guideContents}}', '<nav class="guide-toc" aria-label="On this page"><strong>On this page</strong><ul>'
           + anchors.map(anchor => '<li>' + anchor + '</li>').join('') + '</ul></nav>')
@@ -163,11 +165,11 @@ for (const page of pages) {
   }
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
     (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
-  const rail = sections.map(s => `<a href="${href(s.entry ?? s.path)}"${s.path === sectionPath ? ' class="selected"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
-  const readerParts = { root, article, footerNotices, section: section?.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
+  const readerParts = { root, article: page.path ? readerColumns(article) : article, footerNotices, section: section?.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { signup, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
-    pageClass: sectionPath === 'guide' ? 'reader guide' : page.path ? 'reader' : 'landing',
+    pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',
     density: page.path ? 'comfortable' : 'spacious', searchConfig,
     pageStyles: page.path ? '' : '<link rel="stylesheet" href="./hero.css"><link rel="stylesheet" href="./landing.css">',
     legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
@@ -175,7 +177,7 @@ for (const page of pages) {
   await mkdir(dirname(dest), { recursive: true })
   const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
   await writeFile(dest, html)
-  if (['types', 'algorithms', 'guide'].includes(sectionPath) || page.file === 'directed-path-edges') searchPages.push({ path: page.path, title: escape(page.title), article })
+  if (['types', 'algorithms', 'guide'].includes(sectionPath) || ['directed-path-edges', 'engine', 'deployment', 'reference'].includes(page.file)) searchPages.push({ path: page.path, title: escape(page.title), article })
 }
 
 // GitHub Pages serves a static entry for each previous route. Bookmarks retain
