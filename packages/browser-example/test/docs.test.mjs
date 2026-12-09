@@ -192,6 +192,7 @@ test('directed path reference opens a shareable private graph experiment', async
     await closeExplorer(page)
     await form.getByLabel('Targets').selectOption('CIA,FCO')
     await form.getByLabel(/fare \(cents\)/).fill('9499')
+    await page.locator('.article-toc summary').click()
     await page.getByRole('navigation', { name: 'On this page' }).getByRole('link', { name: 'Find the fare that changes the path' }).click()
     assert.equal(new URL(page.url()).searchParams.get('direct'), '9499')
     await page.reload()
@@ -1116,18 +1117,22 @@ test('Getting started leads from the hero to the browser example and local setup
     await page.getByRole('heading', { name: 'Getting started', level: 1 }).waitFor()
     const sidebar = page.locator('#sidebar')
     const guide = sidebar.getByRole('navigation', { name: 'Introduction', exact: true })
-    const topics = sidebar.getByRole('navigation', { name: 'On this page' })
-    await topics.waitFor()
+    const toggle = page.locator('.article-toc summary')
+    await toggle.click()
+    const topics = page.getByRole('navigation', { name: 'On this page' })
+    await guide.getByRole('link', { name: 'Getting started' }).waitFor()
     assert.deepEqual(await guide.getByRole('link').allInnerTexts(), ['Getting started'])
     assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'Getting started')
     const headings = await page.locator('article h2[id]').evaluateAll(nodes => nodes.map(h => [h.id, h.textContent]))
     assert.equal(headings[0][0], 'collections')
-    assert.equal(await sidebar.getByRole('link').count(), headings.length + 1)
+    assert.equal(await sidebar.getByRole('link').count(), 1)
+    assert.equal(await topics.getByRole('link').count(), headings.length)
     for (const [id, label] of headings) {
       await topics.getByRole('link', { name: label, exact: true }).click()
       assert.equal(await page.locator('article :target').getAttribute('id'), id)
     }
     await topics.getByRole('link', { name: 'Run SQL in your browser' }).click()
+    await toggle.click()
     await page.locator('article [data-example=first] [data-run]').click()
     await page.locator('[data-table-explorer] tbody tr').first().waitFor()
     assert.deepEqual(await cells(page), ['LIS'])
@@ -1140,8 +1145,8 @@ test('Getting started leads from the hero to the browser example and local setup
     await rail.getByRole('link', { name: 'Introduction' }).click()
     await page.waitForLoadState('load')
     await page.setViewportSize({ width: 375, height: 780 })
-    const mobileTopics = page.locator('article').getByRole('navigation', { name: 'On this page' })
-    await mobileTopics.getByRole('link', { name: 'Install the CLI' }).click()
+    await toggle.click()
+    await topics.getByRole('link', { name: 'Install the CLI' }).click()
     assert.equal(new URL(page.url()).hash, '#install')
     assert.equal(await sidebar.isVisible(), false)
   } finally { await page.close() }
@@ -1278,6 +1283,27 @@ test('the rail and dock can reopen contents on the current page or in another se
       assert.equal(await menu.isVisible(), false)
     } finally { await page.close() }
   }
+})
+
+test('the contents of each article stay in the example column while scrolling', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 800 } })
+  try {
+    for (const path of ['guide/drivers/', 'types/geo/']) {
+      await page.goto(url + path)
+      const toc = page.locator('.article-toc')
+      assert.equal(await page.locator('#sidebar a[href^="#"]').count(), 0)
+      await toc.locator('summary').press('Enter')
+      const example = page.locator('.reader-examples').first()
+      const left = await page.locator('.reader-prose').first().boundingBox()
+      assert.ok((await toc.boundingBox()).x >= left.x + left.width)
+      if (await example.count()) assert.ok(Math.abs((await toc.boundingBox()).x - (await example.boundingBox()).x) <= 1)
+      await page.evaluate(() => window.scrollTo(0, 500))
+      const box = await toc.boundingBox(), header = await page.locator('.topbar').boundingBox()
+      assert.ok(box.y >= header.height && box.y < header.height + 16)
+      await toc.locator('summary').press('Enter')
+      assert.ok((await toc.boundingBox()).height < box.height)
+    }
+  } finally { await page.close() }
 })
 
 test('the reader keeps graph SQL beside its contract and returns it to reading order on mobile', async () => {

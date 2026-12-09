@@ -117,18 +117,7 @@ for (const page of pages) {
       })
       article = article.replace('{{driverRows}}', rows.join(''))
     }
-    if (section) {
-      const headings = [...article.matchAll(/<h2 id="([^"]+)">([^<]+)<\/h2>/g)]
-      const anchors = headings.map(([, id, label]) => '<a href="#' + id + '">' + label + '</a>')
-      const toc = anchors.length ? '<div class="nav-group"><h3>On this page</h3>' + anchors.join('') + '</div>' : ''
-      nav += toc
-      if (page.file === 'getting-started') {
-        article = article.replace('{{guideContents}}', '<nav class="guide-toc" aria-label="On this page"><strong>On this page</strong><ul>'
-          + anchors.map(anchor => '<li>' + anchor + '</li>').join('') + '</ul></nav>')
-      }
-    }
   } else {
-    const headings = []
     const slugs = new Set()
     const md = new Marked({ renderer: {
       heading({ tokens, depth, text }) {
@@ -136,7 +125,6 @@ for (const page of pages) {
         let id = base
         for (let i = 1; slugs.has(id); i++) id = base + '-' + i
         slugs.add(id)
-        if (depth === 2) headings.push('<a href="#' + id + '">' + escape(text) + '</a>')
         return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>`
       },
     }, walkTokens(token) {
@@ -161,12 +149,15 @@ for (const page of pages) {
       : 'Try this SQL alongside the type reference.'
     article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + '<p class="companion">' + note + '</p>'
       + example(id) + md.parse(reference).replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
-    if (headings.length) nav = '<div class="nav-group"><h3>On this page</h3>' + headings.join('') + '</div>' + nav
   }
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
     (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
   const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
-  const readerParts = { root, article: page.path ? readerColumns(article) : article, footerNotices, section: section?.label, rail, nav, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
+    '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
+  const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
+    + anchors.join('') + '</nav></details>' : ''
+  const readerParts = { root, article: page.path ? readerColumns(article) : article, footerNotices, section: section?.label, rail, nav, toc, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { signup, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',
