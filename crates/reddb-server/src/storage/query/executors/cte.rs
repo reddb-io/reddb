@@ -506,15 +506,11 @@ where
                 50u8.hash(hasher);
                 code.hash(hasher);
             }
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            } => {
+            Value::Money(money) => {
                 51u8.hash(hasher);
-                asset_code.hash(hasher);
-                minor_units.hash(hasher);
-                scale.hash(hasher);
+                money.asset_code.hash(hasher);
+                money.minor_units.hash(hasher);
+                money.scale.hash(hasher);
             }
             Value::ColorAlpha(rgba) => {
                 42u8.hash(hasher);
@@ -524,10 +520,10 @@ where
                 43u8.hash(hasher);
                 v.hash(hasher);
             }
-            Value::KeyRef(col, key) => {
+            Value::KeyRef(pair) => {
                 44u8.hash(hasher);
-                col.hash(hasher);
-                key.hash(hasher);
+                pair.0.hash(hasher);
+                pair.1.hash(hasher);
             }
             Value::DocRef(col, id) => {
                 45u8.hash(hasher);

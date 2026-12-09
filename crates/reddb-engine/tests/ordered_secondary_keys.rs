@@ -61,8 +61,8 @@ fn ordered_secondary_encoding_matches_canonical_order_and_is_prefix_free() {
             Value::VectorRef(text.into(), u64::MAX),
             Value::RowRef(text.into(), 1),
             Value::DocRef(text.into(), 1),
-            Value::KeyRef(text.into(), "".into()),
-            Value::KeyRef(text.into(), "\0".into()),
+            Value::key_ref(text, ""),
+            Value::key_ref(text, "\0"),
         ]);
     }
     for bytes in [

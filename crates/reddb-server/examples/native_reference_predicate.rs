@@ -6,7 +6,7 @@ use std::{hint::black_box, time::Instant};
 
 fn main() {
     let values: Vec<_> = (0..4096)
-        .map(|i| Value::VectorRef(format!("collection_{:016x}", i % 32), u64::MAX - i))
+        .map(|i| Value::VectorRef(format!("collection_{:016x}", i % 32).into(), u64::MAX - i))
         .collect();
     let encoded: Vec<_> = values
         .iter()

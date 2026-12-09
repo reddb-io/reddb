@@ -1476,14 +1476,14 @@ fn test_timeseries_time_bucket_aggregate_query() {
                 series: "cpu_metrics".to_string(),
                 metric: "cpu.usage".to_string(),
             })),
-            EntityData::TimeSeries(TimeSeriesData {
+            EntityData::TimeSeries(Box::new(TimeSeriesData {
                 metric: "cpu.usage".to_string(),
                 series_id: None,
                 timestamp_ns,
                 value,
                 tags: HashMap::new(),
                 fields: HashMap::new(),
-            }),
+            })),
         );
         store
             .insert_auto("cpu_metrics", entity)

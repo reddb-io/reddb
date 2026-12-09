@@ -39,6 +39,77 @@ fn selected_slot<F: VfsFile>(
     )
 }
 
+pub(super) struct GuardedAuthority {
+    selected: reddb_file::PagedSuperblockSelection,
+    image: [u8; PAGED_SUPERBLOCK_SLOT_SIZE],
+}
+
+impl GuardedAuthority {
+    fn write_next(
+        &mut self,
+        file: &mut impl VfsFile,
+        publication: DwbPublication,
+        slots: usize,
+    ) -> Result<(), PagerIoError> {
+        f::set_database_header_dwb_publication(&mut self.image, Some(publication))
+            .map_err(|error| invalid(&error.to_string()))?;
+        for _ in 0..slots {
+            let next = reddb_file::paged_superblock_next_copy(Some(self.selected));
+            let generation = self
+                .selected
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("superblock generation exhausted"))?;
+            write_superblock_slot(file, &mut self.image, next, generation)?;
+            self.selected = reddb_file::PagedSuperblockSelection {
+                copy_index: next,
+                generation,
+            };
+        }
+        Ok(())
+    }
+
+    /// Publish to both superblock slots (used for `Preparing` and `Consumed`
+    /// fences so neither slot can fall back to an incompatible phase).
+    pub(super) fn publish_both(
+        &mut self,
+        file: &mut impl VfsFile,
+        publication: DwbPublication,
+    ) -> Result<(), PagerIoError> {
+        self.write_next(file, publication, reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT)
+    }
+
+    /// Publish `Ready` to the next stale superblock slot only (1 fsync instead
+    /// of 2). Safe because `publish_both(Preparing(digest))` already fenced
+    /// both slots to the exact same digest and the DWB frame already crossed
+    /// its sync barrier: if the newer `Ready` slot is damaged, fallback sees
+    /// `Preparing(digest)` with a complete matching DWB frame and `plan()`
+    /// still returns `Recovery::Apply`.
+    pub(super) fn publish_ready_single(
+        &mut self,
+        file: &mut impl VfsFile,
+        publication: DwbPublication,
+    ) -> Result<(), PagerIoError> {
+        assert_eq!(publication.phase, DwbPhase::Ready);
+        self.write_next(file, publication, 1)
+    }
+
+    pub(super) fn consume(
+        &mut self,
+        file: &mut impl VfsFile,
+        mut publication: DwbPublication,
+        clear_pages: u32,
+    ) -> Result<(), PagerIoError> {
+        publication.phase = DwbPhase::Consumed;
+        self.publish_both(file, publication)?;
+        clear_dwb_prefix(file, clear_pages)
+    }
+}
+
+pub(super) fn authority<F: VfsFile>(file: &mut F) -> Result<Option<GuardedAuthority>, PagerIoError> {
+    Ok(selected_slot(file)?.map(|(selected, image)| GuardedAuthority { selected, image }))
+}
+
 pub(super) fn enabled<F: VfsFile>(file: &mut F) -> Result<bool, PagerIoError> {
     Ok(selected_slot(file)?.is_some())
 }
@@ -47,23 +118,9 @@ pub(super) fn publish<F: VfsFile>(
     file: &mut F,
     publication: DwbPublication,
 ) -> Result<(), PagerIoError> {
-    let (mut selected, mut image) = selected_slot(file)?
+    let mut auth = authority(file)?
         .ok_or_else(|| invalid("publication requires a fenced reader capability"))?;
-    f::set_database_header_dwb_publication(&mut image, Some(publication))
-        .map_err(|error| invalid(&error.to_string()))?;
-    for _ in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
-        let next = reddb_file::paged_superblock_next_copy(Some(selected));
-        let generation = selected
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| invalid("superblock generation exhausted"))?;
-        write_superblock_slot(file, &mut image, next, generation)?;
-        selected = reddb_file::PagedSuperblockSelection {
-            copy_index: next,
-            generation,
-        };
-    }
-    Ok(())
+    auth.publish_both(file, publication)
 }
 
 pub(super) fn publication(buffer: &[u8]) -> DwbPublication {

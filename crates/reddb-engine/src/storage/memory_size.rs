@@ -110,19 +110,23 @@ fn scalar_heap_bytes(value: &Value) -> usize {
         Value::Text(value) => value.len(),
         Value::Blob(value) | Value::Json(value) | Value::Secret(value) => value.len(),
         Value::Vector(value) => std::mem::size_of_val(value.as_slice()),
+        Value::VectorRef(value, _)
+        | Value::RowRef(value, _)
+        | Value::DocRef(value, _) => value.len().saturating_add(2 * std::mem::size_of::<usize>()),
         Value::NodeRef(value)
         | Value::EdgeRef(value)
-        | Value::VectorRef(value, _)
-        | Value::RowRef(value, _)
-        | Value::DocRef(value, _)
         | Value::TableRef(value)
         | Value::Email(value)
         | Value::Url(value)
         | Value::Password(value)
         | Value::DecimalText(value)
         | Value::AssetCode(value) => value.len(),
-        Value::KeyRef(collection, key) => collection.len().saturating_add(key.len()),
-        Value::Money { asset_code, .. } => asset_code.len(),
+        Value::KeyRef(pair) => std::mem::size_of::<(String, String)>()
+            .saturating_add(pair.0.len())
+            .saturating_add(pair.1.len()),
+        Value::Money(money) => {
+            std::mem::size_of::<reddb_types::MoneyValue>().saturating_add(money.asset_code.len())
+        }
         _ => 0,
     }
 }

@@ -351,7 +351,7 @@ pub(crate) fn execute_runtime_indexed_join(
             IndexedBuckets::RowRefs(refs)
                 if let Some(Value::RowRef(name, id)) = right_column.value(record) =>
             {
-                refs.entry((name.as_str(), *id)).or_default().push(position);
+                refs.entry((name.as_ref(), *id)).or_default().push(position);
                 continue;
             }
             IndexedBuckets::References(refs)
@@ -385,7 +385,7 @@ pub(crate) fn execute_runtime_indexed_join(
             IndexedBuckets::RowRefs(refs)
                 if let Some(Value::RowRef(name, id)) = left_column.value(left_record) =>
             {
-                refs.get(&(name.as_str(), *id))
+                refs.get(&(name.as_ref(), *id))
             }
             IndexedBuckets::References(refs)
                 if let Some(key) = left_column.reference_key(left_record) =>

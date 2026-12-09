@@ -1,0 +1,35 @@
+{
+  "latency": {
+    "graph_edge_insert_1k_ms": 2335.8354,
+    "growing_segment_bulk_25k_p50_ms": 8.933200000000001,
+    "http_authed_apikey_p50_us": 437.8,
+    "http_authed_session_p50_us": 230.7,
+    "http_select_1000_rows_p50_ms": 8.699300000000001,
+    "http_select_1_p50_us": 164.8,
+    "http_select_indexed_p50_us": 415.8,
+    "insert_on_conflict_100_ops_ms": 115.0828,
+    "rql_parse_multi_avg_us": 16.36224,
+    "sealed_count_no_time_filter_p50_ms": 92.3681,
+    "sealed_count_with_time_filter_p50_ms": 114.9592,
+    "turboquant_search_10k_p50_us": 111.8,
+    "where_rid_in_20k_p50_us": 329.7
+  },
+  "structural": {
+    "dwb_fsyncs_per_frame": 8,
+    "entity_data_bytes": 104,
+    "growing_segment_should_seal": true,
+    "rdb_10k_rows_bytes_per_row": 861.7984,
+    "rdb_embedded_10k_rows_bytes_per_row": 444.4298,
+    "rdb_embedded_snapshot_bytes_per_row": 151.1562,
+    "turboquant_10k_128d_ram_bytes": 1422192,
+    "unified_entity_bytes": 216,
+    "value_bytes": 32,
+    "where_rid_in_rows_scanned": 0
+  },
+  "throughput": {
+    "entity_cache_6t_ops_per_sec": 8631652.846431386,
+    "page_cache_6t_ops_per_sec": 4423454.334469178,
+    "redwire_owned_frames_per_sec": 10137155.716848966,
+    "turboquant_6t_qps": 29376.30433851295
+  }
+}

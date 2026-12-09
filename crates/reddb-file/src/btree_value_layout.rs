@@ -272,7 +272,12 @@ pub fn btree_reference_parts(stored: &[u8]) -> Option<(&[u8], &[u8])> {
     // The special record contains one sample index and no per-row metadata.
     let sealed = names[prefix..].starts_with(SEALED_SERIES_MAGIC)
         && matches!(body, [1, 0, 0, 0, _, 0, 0, 0, 0]);
-    if !sealed && (prefix != 1 || names.len() + 2 > body.len()) {
+    // Since `prefix == 1` caps `names.len() <= 128` (entry cost v <= 130 B),
+    // requiring `v <= 2 * body.len()` bounds split-spanning duplication below
+    // 130 / 278 (~46.8%) of leaf bytes (< 1889 B), guaranteeing every leaf
+    // split always fits in two pages even under worst-case interleaved schemas
+    // while allowing compact integer-heavy rows to share table/column names.
+    if !sealed && (prefix != 1 || names.len() + 2 > body.len().saturating_mul(2)) {
         return None;
     }
     Some((names, body))

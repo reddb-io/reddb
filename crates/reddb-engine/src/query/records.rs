@@ -1173,7 +1173,7 @@ pub fn apply_runtime_identity_hints(record: &mut UnifiedRecord, entity: &Unified
     for cross_ref in entity.cross_refs() {
         let value = match cross_ref.ref_type {
             RefType::VectorToRow | RefType::NodeToRow => Some(Value::RowRef(
-                cross_ref.target_collection.clone(),
+                cross_ref.target_collection.as_str().into(),
                 cross_ref.target.raw(),
             )),
             RefType::VectorToNode | RefType::RowToNode => Some(Value::NodeRef(format!(

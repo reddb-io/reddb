@@ -337,17 +337,13 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             out.push(value.scale());
             out.extend_from_slice(&value.minor_units().to_le_bytes());
         }
-        Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        } => {
+        Value::Money(money) => {
             out.push(DataType::Money.to_byte());
-            let bytes = asset_code.as_bytes();
+            let bytes = money.asset_code.as_bytes();
             write_varint(out, bytes.len() as u64);
             out.extend_from_slice(bytes);
-            out.push(*scale);
-            out.extend_from_slice(&minor_units.to_le_bytes());
+            out.push(money.scale);
+            out.extend_from_slice(&money.minor_units.to_le_bytes());
         }
         Value::ColorAlpha(rgba) => {
             out.push(DataType::ColorAlpha.to_byte());
@@ -357,12 +353,12 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             out.push(DataType::BigInt.to_byte());
             out.extend_from_slice(&v.to_le_bytes());
         }
-        Value::KeyRef(col, key) => {
+        Value::KeyRef(pair) => {
             out.push(DataType::KeyRef.to_byte());
-            let col_bytes = col.as_bytes();
+            let col_bytes = pair.0.as_bytes();
             write_varint(out, col_bytes.len() as u64);
             out.extend_from_slice(col_bytes);
-            let key_bytes = key.as_bytes();
+            let key_bytes = pair.1.as_bytes();
             write_varint(out, key_bytes.len() as u64);
             out.extend_from_slice(key_bytes);
         }
@@ -603,7 +599,7 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += len as usize;
             let vector_id = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
             offset += 8;
-            Value::VectorRef(collection, vector_id)
+            Value::VectorRef(collection.into(), vector_id)
         }
         DataType::RowRef => {
             let (len, len_bytes) = read_varint(&data[offset..])?;
@@ -615,7 +611,7 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += len as usize;
             let row_id = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
             offset += 8;
-            Value::RowRef(table, row_id)
+            Value::RowRef(table.into(), row_id)
         }
         DataType::Color => {
             if data.len() < offset + 3 {
@@ -892,11 +888,7 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += 1;
             let minor_units = i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
             offset += 8;
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            }
+            Value::money(asset_code, minor_units, scale)
         }
         DataType::ColorAlpha => {
             if data.len() < offset + 4 {
@@ -931,7 +923,7 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             let key = String::from_utf8(data[offset..offset + key_len as usize].to_vec())
                 .map_err(|_| ValueError::InvalidUtf8)?;
             offset += key_len as usize;
-            Value::KeyRef(col, key)
+            Value::key_ref(col, key)
         }
         DataType::DocRef => {
             let (col_len, col_varint) = read_varint(&data[offset..])?;
@@ -944,7 +936,7 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += col_len as usize;
             let id = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
             offset += 8;
-            Value::DocRef(col, id)
+            Value::DocRef(col.into(), id)
         }
         DataType::TableRef => {
             let (len, varint_size) = read_varint(&data[offset..])?;
@@ -1186,8 +1178,8 @@ mod tests {
             Value::Uuid([7; 16]),
             Value::NodeRef("node".to_string()),
             Value::EdgeRef("edge".to_string()),
-            Value::VectorRef("vectors".to_string(), 8),
-            Value::RowRef("rows".to_string(), 9),
+            Value::VectorRef("vectors".into(), 8),
+            Value::RowRef("rows".into(), 9),
             Value::Color([0xAA, 0xBB, 0xCC]),
             Value::Email("a@example.com".to_string()),
             Value::Url("https://example.com".to_string()),
@@ -1214,15 +1206,11 @@ mod tests {
             Value::Lang5(*b"pt-BR"),
             Value::Currency(*b"USD"),
             Value::AssetCode("BTC".to_string()),
-            Value::Money {
-                asset_code: "USD".to_string(),
-                minor_units: 1234,
-                scale: 2,
-            },
+            Value::money("USD", 1234, 2),
             Value::ColorAlpha([1, 2, 3, 4]),
             Value::BigInt(-10),
-            Value::KeyRef("kv".to_string(), "key".to_string()),
-            Value::DocRef("docs".to_string(), 42),
+            Value::key_ref("kv", "key"),
+            Value::DocRef("docs".into(), 42),
             Value::TableRef("users".to_string()),
             Value::PageRef(99),
             Value::Secret(vec![9, 8, 7]),

@@ -47,7 +47,7 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
             let mut object = Map::new();
             object.insert(
                 "collection".to_string(),
-                JsonValue::String(collection.clone()),
+                JsonValue::String(collection.to_string()),
             );
             object.insert("id".to_string(), exact_u64_to_json(*id));
             JsonValue::Object(object)
@@ -119,33 +119,38 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::Currency(c) => JsonValue::String(String::from_utf8_lossy(c).to_string()),
         Value::AssetCode(code) => JsonValue::String(code.clone()),
         Value::Temperature(_) | Value::Cron(_) => value.to_json(),
-        Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        } => {
+        Value::Money(money) => {
             let mut object = Map::new();
             object.insert(
                 "asset_code".to_string(),
-                JsonValue::String(asset_code.clone()),
+                JsonValue::String(money.asset_code.clone()),
             );
-            object.insert("minor_units".to_string(), exact_i64_to_json(*minor_units));
-            object.insert("scale".to_string(), exact_i64_to_json(i64::from(*scale)));
+            object.insert(
+                "minor_units".to_string(),
+                exact_i64_to_json(money.minor_units),
+            );
+            object.insert(
+                "scale".to_string(),
+                exact_i64_to_json(i64::from(money.scale)),
+            );
             JsonValue::Object(object)
         }
         Value::ColorAlpha([r, g, b, a]) => {
             JsonValue::String(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a))
         }
         Value::BigInt(v) => exact_i64_to_json(*v),
-        Value::KeyRef(col, key) => {
+        Value::KeyRef(pair) => {
             let mut object = Map::new();
-            object.insert("collection".to_string(), JsonValue::String(col.clone()));
-            object.insert("key".to_string(), JsonValue::String(key.clone()));
+            object.insert("collection".to_string(), JsonValue::String(pair.0.clone()));
+            object.insert("key".to_string(), JsonValue::String(pair.1.clone()));
             JsonValue::Object(object)
         }
         Value::DocRef(col, id) => {
             let mut object = Map::new();
-            object.insert("collection".to_string(), JsonValue::String(col.clone()));
+            object.insert(
+                "collection".to_string(),
+                JsonValue::String(col.to_string()),
+            );
             object.insert("id".to_string(), exact_u64_to_json(*id));
             JsonValue::Object(object)
         }

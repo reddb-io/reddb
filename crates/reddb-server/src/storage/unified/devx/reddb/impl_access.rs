@@ -810,13 +810,13 @@ impl RedDB {
             Value::Lang5(c) => Some(String::from_utf8_lossy(c).to_string()),
             Value::Currency(c) => Some(String::from_utf8_lossy(c).to_string()),
             Value::AssetCode(code) => Some(code.clone()),
-            Value::Money { .. } => Some(value.display_string()),
+            Value::Money(_) => Some(value.display_string()),
             Value::Temperature(_) | Value::Cron(_) => Some(value.display_string()),
             Value::ColorAlpha([r, g, b, a]) => {
                 Some(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a))
             }
             Value::BigInt(v) => Some(v.to_string()),
-            Value::KeyRef(col, key) => Some(format!("{}:{}", col, key)),
+            Value::KeyRef(pair) => Some(format!("{}:{}", pair.0, pair.1)),
             Value::DocRef(col, id) => Some(format!("{}#{}", col, id)),
             Value::TableRef(name) => Some(name.clone()),
             Value::PageRef(page_id) => Some(format!("page:{}", page_id)),

@@ -5,17 +5,100 @@ use reddb_engine::storage::entity::{EntityData, EntityId, EntityKind, RowData, U
 use reddb_engine::storage::entity_cache::EntityCache;
 use reddb_engine::storage::page::{Page, PageType};
 use reddb_engine::storage::page_cache::PageCache;
+use reddb_engine::storage::pager::{NoWal, Pager, PagerConfig};
+use reddb_engine::storage::pager_io;
 use reddb_engine::storage::segment::{GrowingSegment, SegmentConfig, UnifiedSegment};
+use reddb_file::{
+    file_format::{
+        self as ff, paged_page_id, paged_page_right_child, paged_page_type, PAGED_PAGE_SIZE,
+    },
+    VfsFile,
+};
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::server::{RedDBServer, ServerOptions};
 use reddb_server::storage::engine::distance::DistanceMetric;
 use reddb_server::storage::engine::turboquant::index::TurboQuantIndex;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::cell::RefCell;
+use std::io::{self, BufRead, BufReader, Read, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct BenchMetrics {
+    // Structural (deterministic, noise-free)
+    value_bytes: Option<usize>,
+    entity_data_bytes: Option<usize>,
+    unified_entity_bytes: Option<usize>,
+    turboquant_10k_128d_ram_bytes: Option<usize>,
+    rdb_10k_rows_bytes_per_row: Option<f64>,
+    rdb_embedded_10k_rows_bytes_per_row: Option<f64>,
+    rdb_embedded_snapshot_bytes_per_row: Option<f64>,
+    dwb_fsyncs_per_frame: Option<usize>,
+    where_rid_in_rows_scanned: Option<u64>,
+    growing_segment_should_seal: Option<bool>,
+    // Latency (lower is better)
+    sealed_count_no_time_filter_p50_ms: Option<f64>,
+    sealed_count_with_time_filter_p50_ms: Option<f64>,
+    http_select_1_p50_us: Option<f64>,
+    http_select_indexed_p50_us: Option<f64>,
+    where_rid_in_20k_p50_us: Option<f64>,
+    insert_on_conflict_100_ops_ms: Option<f64>,
+    graph_edge_insert_1k_ms: Option<f64>,
+    rql_parse_multi_avg_us: Option<f64>,
+    turboquant_search_10k_p50_us: Option<f64>,
+    growing_segment_bulk_25k_p50_ms: Option<f64>,
+    http_authed_session_p50_us: Option<f64>,
+    http_authed_apikey_p50_us: Option<f64>,
+    http_select_1000_rows_p50_ms: Option<f64>,
+    // Throughput (higher is better)
+    entity_cache_6t_ops_per_sec: Option<f64>,
+    page_cache_6t_ops_per_sec: Option<f64>,
+    turboquant_6t_qps: Option<f64>,
+    redwire_owned_frames_per_sec: Option<f64>,
+}
+
+impl BenchMetrics {
+    fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "structural": {
+                "value_bytes": self.value_bytes,
+                "entity_data_bytes": self.entity_data_bytes,
+                "unified_entity_bytes": self.unified_entity_bytes,
+                "turboquant_10k_128d_ram_bytes": self.turboquant_10k_128d_ram_bytes,
+                "rdb_10k_rows_bytes_per_row": self.rdb_10k_rows_bytes_per_row,
+                "rdb_embedded_10k_rows_bytes_per_row": self.rdb_embedded_10k_rows_bytes_per_row,
+                "rdb_embedded_snapshot_bytes_per_row": self.rdb_embedded_snapshot_bytes_per_row,
+                "dwb_fsyncs_per_frame": self.dwb_fsyncs_per_frame,
+                "where_rid_in_rows_scanned": self.where_rid_in_rows_scanned,
+                "growing_segment_should_seal": self.growing_segment_should_seal,
+            },
+            "latency": {
+                "sealed_count_no_time_filter_p50_ms": self.sealed_count_no_time_filter_p50_ms,
+                "sealed_count_with_time_filter_p50_ms": self.sealed_count_with_time_filter_p50_ms,
+                "http_select_1_p50_us": self.http_select_1_p50_us,
+                "http_select_indexed_p50_us": self.http_select_indexed_p50_us,
+                "where_rid_in_20k_p50_us": self.where_rid_in_20k_p50_us,
+                "insert_on_conflict_100_ops_ms": self.insert_on_conflict_100_ops_ms,
+                "graph_edge_insert_1k_ms": self.graph_edge_insert_1k_ms,
+                "rql_parse_multi_avg_us": self.rql_parse_multi_avg_us,
+                "turboquant_search_10k_p50_us": self.turboquant_search_10k_p50_us,
+                "growing_segment_bulk_25k_p50_ms": self.growing_segment_bulk_25k_p50_ms,
+                "http_authed_session_p50_us": self.http_authed_session_p50_us,
+                "http_authed_apikey_p50_us": self.http_authed_apikey_p50_us,
+                "http_select_1000_rows_p50_ms": self.http_select_1000_rows_p50_ms,
+            },
+            "throughput": {
+                "entity_cache_6t_ops_per_sec": self.entity_cache_6t_ops_per_sec,
+                "page_cache_6t_ops_per_sec": self.page_cache_6t_ops_per_sec,
+                "turboquant_6t_qps": self.turboquant_6t_qps,
+                "redwire_owned_frames_per_sec": self.redwire_owned_frames_per_sec,
+            }
+        })
+    }
+}
 
 fn stats_ms(samples: &mut [Duration]) -> (f64, f64, f64) {
     samples.sort_unstable();
@@ -30,20 +113,23 @@ fn stats_us(samples: &mut [Duration]) -> (f64, f64, f64) {
     (p50 * 1e3, p95 * 1e3, mean * 1e3)
 }
 
-fn bench_memory_layout() {
+fn bench_memory_layout(metrics: &mut BenchMetrics) {
     let val_sz = std::mem::size_of::<Value>();
     let kind_sz = std::mem::size_of::<EntityKind>();
     let data_sz = std::mem::size_of::<EntityData>();
     let row_sz = std::mem::size_of::<RowData>();
     let ent_sz = std::mem::size_of::<UnifiedEntity>();
     let est_100k_rows_mb = ((ent_sz + 10 * val_sz) * 100_000) as f64 / (1024.0 * 1024.0);
+    metrics.value_bytes = Some(val_sz);
+    metrics.entity_data_bytes = Some(data_sz);
+    metrics.unified_entity_bytes = Some(ent_sz);
     println!(
         "[01_memory_layout] Value={}B EntityKind={}B EntityData={}B RowData={}B UnifiedEntity={}B est_100k_10col_rows={:.2}MiB",
         val_sz, kind_sz, data_sz, row_sz, ent_sz, est_100k_rows_mb
     );
 }
 
-fn bench_sealed_hypertable_unfiltered() {
+fn bench_sealed_hypertable_unfiltered(metrics: &mut BenchMetrics) {
     const HOUR_NS: u64 = 3_600_000_000_000;
     const ROWS_PER_HOUR: u64 = 10_000;
     const BATCH: u64 = 250;
@@ -100,6 +186,7 @@ fn bench_sealed_hypertable_unfiltered() {
         assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(10_000)));
     }
     let (p50, p95, mean) = stats_ms(&mut samples_seq);
+    metrics.sealed_count_no_time_filter_p50_ms = Some(p50);
     println!(
         "[02a_sealed_count_no_time_filter] p50={:.3}ms p95={:.3}ms mean={:.3}ms (20k rows, WHERE seq>=5000)",
         p50, p95, mean
@@ -119,6 +206,7 @@ fn bench_sealed_hypertable_unfiltered() {
         assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(18_001)));
     }
     let (p50, p95, mean) = stats_ms(&mut samples_time);
+    metrics.sealed_count_with_time_filter_p50_ms = Some(p50);
     println!(
         "[02b_sealed_count_with_time_filter] p50={:.3}ms p95={:.3}ms mean={:.3}ms (20k rows, time window)",
         p50, p95, mean
@@ -175,7 +263,7 @@ fn send_http_post_keepalive(
     send_http_post_keepalive_auth(stream, reader, path, body, None)
 }
 
-fn bench_http_post_query() {
+fn bench_http_post_query(metrics: &mut BenchMetrics) {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
@@ -214,6 +302,7 @@ fn bench_http_post_query() {
         samples_1.push(t0.elapsed());
     }
     let (p50, p95, mean) = stats_us(&mut samples_1);
+    metrics.http_select_1_p50_us = Some(p50);
     println!(
         "[03a_http_post_select_1] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
         p50,
@@ -235,6 +324,7 @@ fn bench_http_post_query() {
         samples_2.push(t0.elapsed());
     }
     let (p50, p95, mean) = stats_us(&mut samples_2);
+    metrics.http_select_indexed_p50_us = Some(p50);
     println!(
         "[03b_http_post_select_indexed] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
         p50,
@@ -244,7 +334,7 @@ fn bench_http_post_query() {
     );
 }
 
-fn bench_where_rid_in() {
+fn bench_where_rid_in(metrics: &mut BenchMetrics) {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
@@ -282,6 +372,8 @@ fn bench_where_rid_in() {
 
     let warm = rt.execute_query(&q).expect("warm rid in");
     assert_eq!(warm.result.records.len(), 6);
+    let rows_scanned = warm.result.stats.rows_scanned;
+    metrics.where_rid_in_rows_scanned = Some(rows_scanned);
 
     let mut samples = Vec::with_capacity(40);
     for _ in 0..40 {
@@ -291,13 +383,14 @@ fn bench_where_rid_in() {
         assert_eq!(res.result.records.len(), 6);
     }
     let (p50, p95, mean) = stats_us(&mut samples);
+    metrics.where_rid_in_20k_p50_us = Some(p50);
     println!(
-        "[04_where_rid_in_20k_rows] p50={:.1}us p95={:.1}us mean={:.1}us (6 rids out of 20k)",
-        p50, p95, mean
+        "[04_where_rid_in_20k_rows] p50={:.1}us p95={:.1}us mean={:.1}us rows_scanned={} (6 rids out of 20k)",
+        p50, p95, mean, rows_scanned
     );
 }
 
-fn bench_insert_on_conflict() {
+fn bench_insert_on_conflict(metrics: &mut BenchMetrics) {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
     rt.execute_query("CREATE TABLE accounts (id BIGINT, email TEXT, name TEXT)")
         .expect("create accounts");
@@ -333,6 +426,7 @@ fn bench_insert_on_conflict() {
         rt.execute_query(&q).expect("on conflict miss");
     }
     let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+    metrics.insert_on_conflict_100_ops_ms = Some(total_ms);
     println!(
         "[05_insert_on_conflict_5k_rows] total_100_ops={:.2}ms avg={:.3}ms/op (50 hits + 50 misses)",
         total_ms,
@@ -340,7 +434,7 @@ fn bench_insert_on_conflict() {
     );
 }
 
-fn bench_graph_adjacency_index() {
+fn bench_graph_adjacency_index(metrics: &mut BenchMetrics) {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
     rt.execute_query("CREATE GRAPH social").expect("create graph");
     // Insert 400 nodes first
@@ -374,6 +468,7 @@ fn bench_graph_adjacency_index() {
         .expect("insert edge");
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    metrics.graph_edge_insert_1k_ms = Some(elapsed_ms);
     println!(
         "[06_graph_edge_insert_1k] total={:.2}ms avg={:.2}us/edge (400 nodes, 1k edges)",
         elapsed_ms,
@@ -381,7 +476,7 @@ fn bench_graph_adjacency_index() {
     );
 }
 
-fn bench_entity_cache() {
+fn bench_entity_cache(metrics: &mut BenchMetrics) {
     let cache = Arc::new(EntityCache::new());
     let schema = Arc::new(vec!["id".to_string(), "name".to_string()]);
     for i in 1..=10_000u64 {
@@ -428,16 +523,18 @@ fn bench_entity_cache() {
     let total_hits: usize = handles.into_iter().map(|h| h.join().expect("join")).sum();
     let mt_ms = t1.elapsed().as_secs_f64() * 1e3;
     assert!(total_hits > 200_000);
+    let mt_ops = 300_000.0 / (mt_ms / 1e3);
+    metrics.entity_cache_6t_ops_per_sec = Some(mt_ops);
     println!(
         "[07_entity_cache_hits] 1t_50k={:.2}ms ({:.0} ops/s) | 6t_300k={:.2}ms ({:.0} ops/s)",
         st_ms,
         50_000.0 / (st_ms / 1e3),
         mt_ms,
-        300_000.0 / (mt_ms / 1e3)
+        mt_ops
     );
 }
 
-fn bench_page_cache() {
+fn bench_page_cache(metrics: &mut BenchMetrics) {
     let cache = Arc::new(PageCache::new(1024));
     for pid in 1..=1024u32 {
         let mut p = Page::new(PageType::BTreeLeaf, pid);
@@ -478,16 +575,18 @@ fn bench_page_cache() {
     }
     let mt_ms = t1.elapsed().as_secs_f64() * 1e3;
     std::hint::black_box(acc);
+    let mt_ops = 300_000.0 / (mt_ms / 1e3);
+    metrics.page_cache_6t_ops_per_sec = Some(mt_ops);
     println!(
         "[08_page_cache_hits] 1t_50k={:.2}ms ({:.0} ops/s) | 6t_300k={:.2}ms ({:.0} ops/s)",
         st_ms,
         50_000.0 / (st_ms / 1e3),
         mt_ms,
-        300_000.0 / (mt_ms / 1e3)
+        mt_ops
     );
 }
 
-fn bench_rql_lexer_parse() {
+fn bench_rql_lexer_parse(metrics: &mut BenchMetrics) {
     let query = "SELECT organization_account_identifier, primary_contact_email_address, \
         subscription_billing_tier_name, monthly_recurring_revenue_cents, \
         active_workspace_member_count, last_authenticated_session_timestamp, \
@@ -507,15 +606,17 @@ fn bench_rql_lexer_parse() {
         std::hint::black_box(expr);
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let avg_us = elapsed_ms * 1e3 / 5000.0;
+    metrics.rql_parse_multi_avg_us = Some(avg_us);
     println!(
         "[09_rql_parse_multi_5k] total={:.2}ms avg={:.2}us/parse ops/s={:.0}",
         elapsed_ms,
-        elapsed_ms * 1e3 / 5000.0,
+        avg_us,
         5000.0 / (elapsed_ms / 1e3)
     );
 }
 
-fn bench_turboquant_search() {
+fn bench_turboquant_search(metrics: &mut BenchMetrics) {
     const DIM: usize = 128;
     const N: usize = 10_000;
     let mut index = TurboQuantIndex::new(DIM, 42);
@@ -541,13 +642,24 @@ fn bench_turboquant_search() {
         assert_eq!(res.len(), 10);
     }
     let (p50, p95, mean) = stats_us(&mut samples);
+    let ram_bytes = index.estimated_memory_bytes();
+    let raw_fp32_bytes = N * DIM * std::mem::size_of::<f32>();
+    metrics.turboquant_search_10k_p50_us = Some(p50);
+    metrics.turboquant_10k_128d_ram_bytes = Some(ram_bytes);
     println!(
         "[10_turboquant_search_10k_128d] p50={:.1}us p95={:.1}us mean={:.1}us (k=10)",
         p50, p95, mean
     );
+    println!(
+        "[17_turboquant_ram_10k_128d] resident={}KiB ({}B) vs raw_fp32={}KiB ratio={:.3}x",
+        ram_bytes / 1024,
+        ram_bytes,
+        raw_fp32_bytes / 1024,
+        ram_bytes as f64 / raw_fp32_bytes as f64
+    );
 }
 
-fn bench_growing_segment_bulk_insert() {
+fn bench_growing_segment_bulk_insert(metrics: &mut BenchMetrics) {
     const N: usize = 25_000;
     let schema = Arc::new(vec![
         "id".to_string(),
@@ -590,13 +702,15 @@ fn bench_growing_segment_bulk_insert() {
         flat_should_seal = seg.should_seal(&cfg);
     }
     let (p50, p95, mean) = stats_ms(&mut samples);
+    metrics.growing_segment_bulk_25k_p50_ms = Some(p50);
+    metrics.growing_segment_should_seal = Some(flat_should_seal);
     println!(
         "[11_growing_segment_bulk_25k] p50={:.2}ms p95={:.2}ms mean={:.2}ms should_seal_at_10k={}",
         p50, p95, mean, flat_should_seal
     );
 }
 
-fn bench_http_post_query_authed() {
+fn bench_http_post_query_authed(metrics: &mut BenchMetrics) {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
@@ -677,6 +791,7 @@ fn bench_http_post_query_authed() {
         samples_jwt.push(t0.elapsed());
     }
     let (p50, p95, mean) = stats_us(&mut samples_jwt);
+    metrics.http_authed_session_p50_us = Some(p50);
     println!(
         "[12a_http_authed_session_select_1] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
         p50,
@@ -709,6 +824,7 @@ fn bench_http_post_query_authed() {
         samples_key.push(t0.elapsed());
     }
     let (p50, p95, mean) = stats_us(&mut samples_key);
+    metrics.http_authed_apikey_p50_us = Some(p50);
     println!(
         "[12b_http_authed_apikey_indexed] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
         p50,
@@ -718,7 +834,7 @@ fn bench_http_post_query_authed() {
     );
 }
 
-fn bench_turboquant_concurrent_6t() {
+fn bench_turboquant_concurrent_6t(metrics: &mut BenchMetrics) {
     const DIM: usize = 128;
     const N: usize = 10_000;
     const QUERIES_PER_THREAD: usize = 80;
@@ -780,17 +896,19 @@ fn bench_turboquant_concurrent_6t() {
     let mtx_ms = t1.elapsed().as_secs_f64() * 1e3;
     std::hint::black_box(total);
     let total_q = (6 * QUERIES_PER_THREAD) as f64;
+    let rw_qps = total_q / (rw_ms / 1e3);
+    metrics.turboquant_6t_qps = Some(rw_qps);
     println!(
         "[13_turboquant_concurrent_6t] rwlock={:.2}ms ({:.0} q/s) vs mutex={:.2}ms ({:.0} q/s) speedup={:.2}x",
         rw_ms,
-        total_q / (rw_ms / 1e3),
+        rw_qps,
         mtx_ms,
         total_q / (mtx_ms / 1e3),
         mtx_ms / rw_ms
     );
 }
 
-fn bench_redwire_frame_decode() {
+fn bench_redwire_frame_decode(metrics: &mut BenchMetrics) {
     use reddb_wire::redwire::{
         decode_frame_parts, decode_frame_parts_owned, encode_frame, Frame, MessageKind,
         FRAME_HEADER_SIZE,
@@ -825,17 +943,19 @@ fn bench_redwire_frame_decode() {
     }
     let owned_ms = t1.elapsed().as_secs_f64() * 1e3;
     std::hint::black_box(acc);
+    let owned_fps = ITERS as f64 / (owned_ms / 1e3);
+    metrics.redwire_owned_frames_per_sec = Some(owned_fps);
     println!(
         "[14_redwire_frame_decode_4k_100k] copy={:.2}ms ({:.0} frames/s) | owned={:.2}ms ({:.0} frames/s) speedup={:.2}x",
         copy_ms,
         ITERS as f64 / (copy_ms / 1e3),
         owned_ms,
-        ITERS as f64 / (owned_ms / 1e3),
+        owned_fps,
         copy_ms / owned_ms
     );
 }
 
-fn bench_http_select_1000_rows() {
+fn bench_http_select_1000_rows(metrics: &mut BenchMetrics) {
     let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
@@ -883,6 +1003,7 @@ fn bench_http_select_1000_rows() {
         samples.push(t0.elapsed());
     }
     let (p50, p95, mean) = stats_ms(&mut samples);
+    metrics.http_select_1000_rows_p50_ms = Some(p50);
     println!(
         "[15_http_select_1000_rows] p50={:.3}ms p95={:.3}ms mean={:.3}ms body={}KiB",
         p50,
@@ -892,54 +1013,308 @@ fn bench_http_select_1000_rows() {
     );
 }
 
+fn bench_disk_space_10k_rows(metrics: &mut BenchMetrics) {
+    const N: usize = 10_000;
+    const BATCH: usize = 250;
+    let regions = ["us-east-1", "us-west-2", "eu-west-1", "sa-east-1"];
+    let plans = ["free", "pro", "team", "enterprise"];
+    let statuses = ["paid", "pending", "refunded"];
+
+    let run_profile = |paged: bool| -> (u64, f64, usize, usize) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("orders.rdb");
+        let opts = {
+            let base = RedDBOptions::persistent(&path).with_auto_checkpoint(0);
+            if paged {
+                base.with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                    .expect("paged profile")
+            } else {
+                base
+            }
+        };
+        {
+            let rt = RedDBRuntime::with_options(opts).expect("open");
+            rt.execute_query(
+                "CREATE TABLE orders (id BIGINT, customer_id BIGINT, tenant_id BIGINT, \
+                 status TEXT, region TEXT, plan TEXT, amount_cents BIGINT, currency TEXT, \
+                 email TEXT, created_at BIGINT)",
+            )
+            .expect("create orders");
+            for batch in (0..N).step_by(BATCH) {
+                let end = (batch + BATCH).min(N);
+                let tuples = (batch..end)
+                    .map(|i| {
+                        format!(
+                            "({i}, {}, {}, '{}', '{}', '{}', {}, 'USD', 'user{i}@acme.io', {})",
+                            (i % 2000) + 1,
+                            (i % 50) + 1,
+                            statuses[i % statuses.len()],
+                            regions[i % regions.len()],
+                            plans[i % plans.len()],
+                            1_999 + (i % 500) * 100,
+                            1_700_000_000 + i
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO orders (id, customer_id, tenant_id, status, region, plan, \
+                     amount_cents, currency, email, created_at) VALUES {tuples}"
+                ))
+                .expect("insert batch");
+            }
+            rt.checkpoint().expect("checkpoint");
+        }
+        let file_bytes = std::fs::metadata(&path).expect("metadata").len();
+        let bpr = file_bytes as f64 / N as f64;
+        let (shared, snap_bytes) = if paged {
+            let image = std::fs::read(&path).expect("read rdb");
+            let dicts = image
+                .chunks_exact(PAGED_PAGE_SIZE)
+                .enumerate()
+                .filter(|(id, bytes)| {
+                    let page: &[u8; PAGED_PAGE_SIZE] = (*bytes).try_into().expect("page");
+                    paged_page_id(page) as usize == *id
+                        && paged_page_type(page) == PageType::BTreeLeaf as u8
+                        && paged_page_right_child(page) != 0
+                })
+                .count();
+            (dicts, 0usize)
+        } else {
+            let artifact = reddb_file::EmbeddedRdbArtifact::open(&path).expect("artifact");
+            let snap = reddb_file::EmbeddedRdbArtifact::read_snapshot(&artifact)
+                .expect("snap")
+                .expect("present");
+            let rer3 = snap.windows(4).filter(|w| *w == b"RER3").count();
+            (rer3, snap.len())
+        };
+        (file_bytes, bpr, shared, snap_bytes)
+    };
+
+    let (paged_bytes, paged_bpr, paged_dict_pages, _) = run_profile(true);
+    let (emb_bytes, emb_bpr, emb_rer3, emb_snap_bytes) = run_profile(false);
+    let emb_snap_bpr = emb_snap_bytes as f64 / N as f64;
+    // Compute exact legacy V14 single-record size (before Phase 4 interning &
+    // varint integers) on the identical 10-column row shape for honest comparison.
+    let sample_cols = vec![
+        ("id", Value::BigInt(4242)),
+        ("customer_id", Value::BigInt(243)),
+        ("tenant_id", Value::BigInt(43)),
+        ("status", Value::text("paid")),
+        ("region", Value::text("us-east-1")),
+        ("plan", Value::text("pro")),
+        ("amount_cents", Value::BigInt(26_199)),
+        ("currency", Value::text("USD")),
+        ("email", Value::text("user4242@acme.io")),
+        ("created_at", Value::BigInt(1_700_004_242)),
+    ];
+    let sample_names: Vec<String> = sample_cols.iter().map(|(k, _)| (*k).to_string()).collect();
+    let sample_vals: Vec<Value> = sample_cols.into_iter().map(|(_, v)| v).collect();
+    let sample_ent = UnifiedEntity::new(
+        EntityId::new(4242),
+        EntityKind::TableRow {
+            table: Arc::from("orders"),
+            row_id: 4242,
+        },
+        EntityData::Row(RowData::with_names(sample_vals, sample_names)),
+    );
+    let legacy_row_bytes = reddb_engine::storage::metadata_codec::serialize_entity_record(
+        &sample_ent,
+        None,
+        reddb_file::STORE_VERSION_CURRENT,
+    )
+    .len();
+    let compact_row_bytes = reddb_engine::storage::metadata_codec::serialize_paged_entity_record(
+        &sample_ent,
+        None,
+        reddb_file::STORE_VERSION_CURRENT,
+    )
+    .len();
+    metrics.rdb_10k_rows_bytes_per_row = Some(paged_bpr);
+    metrics.rdb_embedded_10k_rows_bytes_per_row = Some(emb_bpr);
+    metrics.rdb_embedded_snapshot_bytes_per_row = Some(emb_snap_bpr);
+    println!(
+        "[16_disk_space_10k_rows] legacy_raw_row={}B | compact_row={}B | paged={}KiB ({:.1} B/row, dict_leaves={}) | embedded={}KiB ({:.1} B/row, snap={:.1} B/row, rer3_rows={})",
+        legacy_row_bytes,
+        compact_row_bytes,
+        paged_bytes / 1024,
+        paged_bpr,
+        paged_dict_pages,
+        emb_bytes / 1024,
+        emb_bpr,
+        emb_snap_bpr,
+        emb_rer3
+    );
+}
+
+#[derive(Default)]
+struct CountingMemVfs {
+    bytes: RefCell<Vec<u8>>,
+    durable: RefCell<Vec<u8>>,
+    position: u64,
+    sync_count: RefCell<usize>,
+}
+
+impl CountingMemVfs {
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            durable: RefCell::new(bytes.clone()),
+            bytes: RefCell::new(bytes),
+            ..Self::default()
+        }
+    }
+}
+
+impl VfsFile for CountingMemVfs {
+    fn try_clone(&self) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn file_len(&self) -> io::Result<u64> {
+        Ok(self.bytes.borrow().len() as u64)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        let len = usize::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
+        self.bytes.borrow_mut().resize(len, 0);
+        Ok(())
+    }
+    fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
+        let start = usize::try_from(self.position).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut bytes = self.bytes.borrow_mut();
+        if bytes.len() < start + buffer.len() {
+            bytes.resize(start + buffer.len(), 0);
+        }
+        bytes[start..start + buffer.len()].copy_from_slice(buffer);
+        self.position += buffer.len() as u64;
+        Ok(())
+    }
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let start = usize::try_from(self.position).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let bytes = self.bytes.borrow();
+        let avail = bytes.len().saturating_sub(start).min(buffer.len());
+        if avail > 0 {
+            buffer[..avail].copy_from_slice(&bytes[start..start + avail]);
+        }
+        self.position += avail as u64;
+        Ok(avail)
+    }
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.position = match position {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.file_len()?.checked_add_signed(offset),
+        }
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+    fn sync_all(&self) -> io::Result<()> {
+        *self.sync_count.borrow_mut() += 1;
+        *self.durable.borrow_mut() = self.bytes.borrow().clone();
+        Ok(())
+    }
+}
+
+fn bench_dwb_checkpoint_fsyncs(metrics: &mut BenchMetrics) {
+    let home = pager_io::FIRST_ALLOCATABLE_PAGE;
+    let pager = Pager::open_owned(
+        CountingMemVfs::default(),
+        "bench-dwb.rdb".into(),
+        PagerConfig::default(),
+        NoWal,
+        true,
+    )
+    .expect("pager");
+    pager
+        .fence_required_capabilities(ff::FILE_CAPABILITY_DWB_PUBLICATION)
+        .expect("fence DWB");
+    let _ = pager.allocate_page(PageType::BTreeLeaf).expect("alloc");
+    let mut p0 = Page::new(PageType::BTreeLeaf, home);
+    p0.insert_cell(b"k", b"before").expect("cell");
+    p0.update_checksum();
+    pager.write_page(home, p0).expect("write");
+    pager.sync().expect("sync");
+    let baseline = pager
+        .with_file(|f| f.durable.borrow().clone())
+        .expect("baseline");
+    drop(pager);
+
+    let mut p1 = Page::new(PageType::BTreeLeaf, home);
+    p1.insert_cell(b"k", b"after").expect("cell");
+    p1.update_checksum();
+    let mut file = CountingMemVfs::from_bytes(baseline);
+    pager_io::write_pages(&mut file, &[(home, p1)], true).expect("guarded write");
+    let fsyncs = *file.sync_count.borrow();
+    metrics.dwb_fsyncs_per_frame = Some(fsyncs);
+    println!("[18_dwb_checkpoint_fsyncs] guarded_dwb_fsyncs_per_frame={fsyncs}");
+}
+
 fn main() {
     let filter = std::env::var("REDDB_BENCH_FILTER").ok();
+    let mut json_out = std::env::var("REDDB_BENCH_JSON").ok();
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--json") {
+        if let Some(path) = args.get(pos + 1) {
+            json_out = Some(path.clone());
+        }
+    }
     let want = |name: &str| filter.as_deref().map_or(true, |f| name.contains(f));
+    let mut metrics = BenchMetrics::default();
     println!("=== RedDB Hot-Path Performance Study ===");
     if want("01") {
-        bench_memory_layout();
+        bench_memory_layout(&mut metrics);
     }
     if want("02") {
-        bench_sealed_hypertable_unfiltered();
+        bench_sealed_hypertable_unfiltered(&mut metrics);
     }
     if want("03") {
-        bench_http_post_query();
+        bench_http_post_query(&mut metrics);
     }
     if want("04") {
-        bench_where_rid_in();
+        bench_where_rid_in(&mut metrics);
     }
     if want("05") {
-        bench_insert_on_conflict();
+        bench_insert_on_conflict(&mut metrics);
     }
     if want("06") {
-        bench_graph_adjacency_index();
+        bench_graph_adjacency_index(&mut metrics);
     }
     if want("07") {
-        bench_entity_cache();
+        bench_entity_cache(&mut metrics);
     }
     if want("08") {
-        bench_page_cache();
+        bench_page_cache(&mut metrics);
     }
     if want("09") {
-        bench_rql_lexer_parse();
+        bench_rql_lexer_parse(&mut metrics);
     }
-    if want("10") {
-        bench_turboquant_search();
+    if want("10") || want("17") {
+        bench_turboquant_search(&mut metrics);
     }
     if want("11") {
-        bench_growing_segment_bulk_insert();
+        bench_growing_segment_bulk_insert(&mut metrics);
     }
     if want("12") {
-        bench_http_post_query_authed();
+        bench_http_post_query_authed(&mut metrics);
     }
     if want("13") {
-        bench_turboquant_concurrent_6t();
+        bench_turboquant_concurrent_6t(&mut metrics);
     }
     if want("14") {
-        bench_redwire_frame_decode();
+        bench_redwire_frame_decode(&mut metrics);
     }
     if want("15") {
-        bench_http_select_1000_rows();
+        bench_http_select_1000_rows(&mut metrics);
+    }
+    if want("16") {
+        bench_disk_space_10k_rows(&mut metrics);
+    }
+    if want("18") {
+        bench_dwb_checkpoint_fsyncs(&mut metrics);
+    }
+    if let Some(path) = json_out {
+        let payload = serde_json::to_string_pretty(&metrics.to_json_value())
+            .expect("serialize benchmark json");
+        std::fs::write(&path, payload).expect("write benchmark json");
+        println!("[json] wrote metrics to {path}");
     }
     println!("=== Done ===");
 }

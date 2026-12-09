@@ -52,9 +52,7 @@ pub fn serialize_paged_entity_record(
 ) -> Vec<u8> {
     let mut writer = reddb_file::native_value::StorageValueWriter::default();
     let mut body = Vec::with_capacity(256);
-    super::entity_codec::write_entity_values(&mut body, entity, version, |out, v| {
-        writer.write(out, v)
-    });
+    super::entity_codec::write_entity_paged(&mut body, entity, version, &mut writer);
     let metadata = metadata
         .filter(|m| !m.is_empty())
         .map(|m| serialize_metadata(Some(m)));

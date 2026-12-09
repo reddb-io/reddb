@@ -269,15 +269,16 @@ impl ResidentStore {
                             && !hidden_graph_ids.contains(&r.target)
                     });
                 }
-                compact = compact
-                    || super::entity_codec::required_file_capabilities(&entity)
-                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
-                        != 0;
                 let record = super::metadata_codec::serialize_paged_entity_record(
                     &entity,
                     metadata.as_ref(),
                     fv,
                 );
+                compact = compact
+                    || record.starts_with(b"RER2")
+                    || super::entity_codec::required_file_capabilities(&entity)
+                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
+                        != 0;
                 names.write_record(&mut records, &record);
                 count += 1;
                 true

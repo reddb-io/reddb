@@ -18,7 +18,7 @@
 use std::mem::{align_of, size_of};
 use std::net::IpAddr;
 
-use reddb_types::Value;
+use reddb_types::{MoneyValue, Value};
 
 /// One measured variant: its name, the size of its payload (the fields it
 /// carries), and whether it owns a heap allocation.
@@ -66,8 +66,8 @@ fn measure() -> Vec<VariantMeasure> {
         v!("Uuid", [u8; 16], heap = false, scalar = false),
         v!("NodeRef", String, heap = true, scalar = false),
         v!("EdgeRef", String, heap = true, scalar = false),
-        v!("VectorRef", (String, u64), heap = true, scalar = false),
-        v!("RowRef", (String, u64), heap = true, scalar = false),
+        v!("VectorRef", (std::sync::Arc<str>, u64), heap = true, scalar = false),
+        v!("RowRef", (std::sync::Arc<str>, u64), heap = true, scalar = false),
         v!("Color", [u8; 3], heap = false, scalar = true),
         v!("Email", String, heap = true, scalar = false),
         v!("Url", String, heap = true, scalar = false),
@@ -93,11 +93,11 @@ fn measure() -> Vec<VariantMeasure> {
         v!("Lang5", [u8; 5], heap = false, scalar = true),
         v!("Currency", [u8; 3], heap = false, scalar = true),
         v!("AssetCode", String, heap = true, scalar = false),
-        v!("Money", (String, i64, u8), heap = true, scalar = false),
+        v!("Money", Box<MoneyValue>, heap = true, scalar = false),
         v!("ColorAlpha", [u8; 4], heap = false, scalar = true),
         v!("BigInt", i64, heap = false, scalar = true),
-        v!("KeyRef", (String, String), heap = true, scalar = false),
-        v!("DocRef", (String, u64), heap = true, scalar = false),
+        v!("KeyRef", Box<(String, String)>, heap = true, scalar = false),
+        v!("DocRef", (std::sync::Arc<str>, u64), heap = true, scalar = false),
         v!("TableRef", String, heap = true, scalar = false),
         v!("PageRef", u32, heap = false, scalar = true),
         v!("Secret", Vec<u8>, heap = true, scalar = false),
@@ -168,40 +168,32 @@ fn value_layout_report() {
 
     // --- Findings, encoded as regression-guarding assertions ---
 
-    // 1. The enum is dominated by multi-field heap variants. With at least one
-    //    `(String, _, _)` / `(String, String)` payload present, the enum cannot
-    //    shrink below two pointer-words of payload plus discriminant.
+    // 1. After boxing Money/KeyRef and switching *Ref to (Arc<str>, u64),
+    //    no variant payload exceeds a single Vec/String header (24 bytes on 64-bit).
     assert!(
-        max_payload >= size_of::<(String, i64, u8)>().min(size_of::<(String, String)>()),
-        "expected a multi-field heap variant to dominate the payload"
+        max_payload <= size_of::<String>(),
+        "expected no Value payload to exceed String ({} bytes), got {max_payload}",
+        size_of::<String>()
     );
 
-    // 2. `Money` and `KeyRef` are the rare, wide variants that set the floor —
-    //    the whole point of the measurement. Guard that they remain the (or a)
-    //    dominant variant so a regression here is visible.
-    let dominant_names: Vec<&str> = dominant.iter().map(|m| m.name).collect();
+    // 2. Keep Value tightly bounded at 32 bytes (half a cache line on 64-bit)
+    //    so rare multi-field variants never re-inflate every row cell.
     assert!(
-        dominant_names.contains(&"Money") || dominant_names.contains(&"KeyRef"),
-        "expected Money/KeyRef among layout-driving variants, got {dominant_names:?}"
+        value_size <= 32,
+        "Value grew beyond 32 bytes ({value_size} bytes) — re-evaluate boxing wide variants"
     );
 
     // 3. The common case really is common: the large majority of variants are
-    //    cheap word-sized scalars, distinguishing them from the rare wide ones.
+    //    cheap word-sized scalars, distinguishing them from heap variants.
     assert!(
         small_scalar_count * 2 > measures.len(),
         "expected most variants to be small word-sized scalars"
     );
 
-    // 4. The enum holds every payload (it is at least as large as the widest)
-    //    and stays within a small, fixed cache-friendly bound. 64 bytes = one
-    //    typical cache line; we assert the enum does not silently exceed it.
+    // 4. The enum holds every payload (it is at least as large as the widest).
     assert!(
         value_size >= max_payload,
         "enum smaller than its widest payload"
-    );
-    assert!(
-        value_size <= 64,
-        "Value grew beyond one cache line ({value_size} bytes) — re-evaluate boxing rare variants"
     );
 
     println!("\n-- conclusion --");

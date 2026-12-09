@@ -681,7 +681,7 @@ fn coarse_type_for(value: &StorageValue) -> &'static str {
         | StorageValue::Semver(_) => "string",
         StorageValue::Blob(_) | StorageValue::Secret(_) => "binary",
         StorageValue::Array(_) => "array",
-        StorageValue::Json(_) | StorageValue::Money { .. } => "object",
+        StorageValue::Json(_) | StorageValue::Money(_) => "object",
         StorageValue::Temperature(_) => "object",
         StorageValue::Cron(_) => "string",
         StorageValue::Vector(_) => "vector",
@@ -689,7 +689,7 @@ fn coarse_type_for(value: &StorageValue) -> &'static str {
         | StorageValue::EdgeRef(_)
         | StorageValue::VectorRef(_, _)
         | StorageValue::RowRef(_, _)
-        | StorageValue::KeyRef(_, _)
+        | StorageValue::KeyRef(_)
         | StorageValue::DocRef(_, _)
         | StorageValue::TableRef(_)
         | StorageValue::PageRef(_) => "reference",
