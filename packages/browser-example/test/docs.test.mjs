@@ -1598,7 +1598,7 @@ test('narrow dock keeps its captions inside each action and switches between con
     const bar = await dock.boundingBox()
     for (const action of await actions.all()) {
       const label = await action.locator('[data-nav-label]').boundingBox()
-      const box = await action.boundingBox()
+      const box = await action.evaluate(el => el.getBoundingClientRect().toJSON())
       assert.ok(box.width >= 44 && box.height >= 44, 'Every dock action is a touch target')
       assert.ok(Math.abs(box.y + box.height / 2 - bar.y - bar.height / 2) <= 1, 'Dock actions are centered vertically')
       assert.ok(label.x >= box.x - 1 && label.x + label.width <= box.x + box.width + 1, 'Caption fits its action')
