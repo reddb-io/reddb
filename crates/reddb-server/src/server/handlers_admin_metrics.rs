@@ -790,6 +790,24 @@ impl RedDBServer {
                 body,
                 "reddb_auth_login_guard_tracked_keys{{scope=\"account\"}} {tracked_accounts}"
             );
+
+            // Login-protection environment variables set to an invalid
+            // value: the key is locked at its default, and an operator
+            // should know their lock is not what they wrote.
+            let _ = writeln!(
+                body,
+                "# HELP reddb_auth_login_settings_invalid_env Login-protection environment variables with an invalid value (key locked at its default), by key."
+            );
+            let _ = writeln!(body, "# TYPE reddb_auth_login_settings_invalid_env gauge");
+            for setting in auth_store.login_settings().iter() {
+                if setting.source == crate::auth::login_config::SettingSource::EnvInvalid {
+                    let _ = writeln!(
+                        body,
+                        "reddb_auth_login_settings_invalid_env{{key=\"{}\"}} 1",
+                        setting.key
+                    );
+                }
+            }
         }
 
         // PLAN.md Phase 11.4 — commit waiter outcome counters and

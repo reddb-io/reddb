@@ -694,21 +694,36 @@ impl DelayEntry {
     }
 }
 
-/// Which in-flight counters an admitted attempt incremented. Hand it back
-/// with the outcome (or to [`LoginGuard::release`]) so exactly those are
-/// decremented.
+/// The in-flight counters an admitted attempt incremented, by key. Hand it
+/// back with the outcome (or to [`LoginGuard::release`]) so exactly those
+/// entries are decremented, even if a reload changed how attempts are keyed
+/// in between.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reservation {
-    pair: bool,
-    account: bool,
+    pair: Option<PairKey>,
+    account: Option<PrincipalKey>,
 }
 
 impl Reservation {
     /// No in-flight counter (an outcome recorded without an admission).
     pub const NONE: Self = Self {
-        pair: false,
-        account: false,
+        pair: None,
+        account: None,
     };
+}
+
+/// Stop counting a reservation's attempts as in flight, without touching
+/// the delay windows (the caller records the outcome next).
+fn unreserve(state: &mut State, reservation: Reservation) {
+    if let Some(entry) = reservation.pair.and_then(|key| state.pairs.get_mut(&key)) {
+        entry.pending = entry.pending.saturating_sub(1);
+    }
+    if let Some(entry) = reservation
+        .account
+        .and_then(|key| state.accounts.get_mut(&key))
+    {
+        entry.pending = entry.pending.saturating_sub(1);
+    }
 }
 
 /// Sources that logged in successfully to one account, with when.
@@ -1005,12 +1020,16 @@ impl LoginGuard {
         if subject.pair {
             if let Some(entry) = state.pairs.get_mut(&pair_key) {
                 let threshold = config.delay_threshold;
-                reservation.pair = entry.admit(config, threshold, now).unwrap_or(false);
+                if entry.admit(config, threshold, now).unwrap_or(false) {
+                    reservation.pair = Some(pair_key);
+                }
             }
         }
         if subject.account_wide && all_sources > 0 && !known {
             if let Some(entry) = state.accounts.get_mut(&subject.account) {
-                reservation.account = entry.admit(config, all_sources, now).unwrap_or(false);
+                if entry.admit(config, all_sources, now).unwrap_or(false) {
+                    reservation.account = Some(subject.account);
+                }
             }
         }
         Ok(reservation)
@@ -1038,6 +1057,7 @@ impl LoginGuard {
         if now.saturating_duration_since(state.last_sweep) >= SWEEP_INTERVAL {
             self.sweep(&cfg, &mut state, now);
         }
+        unreserve(&mut state, reservation);
         let mut bans = Vec::new();
         if let Some(ip) = banned_source {
             if let Some(ban) = self.source_failure(&cfg, &mut state, ip, now, max_keys) {
@@ -1053,17 +1073,12 @@ impl LoginGuard {
                 };
                 let entry = delay_entry(&mut state.pairs, key, config, now, max_keys);
                 entry.expire(config, now);
-                entry.fail(config, config.delay_threshold, reservation.pair, now);
+                entry.fail(config, config.delay_threshold, false, now);
             }
             if subject.account_wide {
-                if let Some(ban) = self.account_failure(
-                    &cfg,
-                    &mut state,
-                    subject.account,
-                    reservation,
-                    now,
-                    max_keys,
-                ) {
+                if let Some(ban) =
+                    self.account_failure(&cfg, &mut state, subject.account, now, max_keys)
+                {
                     bans.push(ban);
                 }
             }
@@ -1091,6 +1106,10 @@ impl LoginGuard {
         let max_keys = cfg.max_tracked_keys.max(1);
         let config = &cfg.account;
         let mut state = self.state.lock();
+        unreserve(&mut state, reservation);
+        if let Some(key) = reservation.pair {
+            state.pairs.remove(&key);
+        }
         state.pairs.remove(&PairKey {
             account: subject.account,
             source: subject.source,
@@ -1099,9 +1118,6 @@ impl LoginGuard {
             return;
         }
         if let Some(entry) = state.accounts.get_mut(&subject.account) {
-            if reservation.account {
-                entry.pending = entry.pending.saturating_sub(1);
-            }
             entry.expire(config, now);
             entry.consecutive = 0;
             entry.not_before = None;
@@ -1141,30 +1157,22 @@ impl LoginGuard {
     /// An admitted attempt ended without a credential verdict (refused by
     /// the rate limit, account expired, connection limit, ledger outage,
     /// client hung up): it stops counting as in flight.
-    pub fn release(&self, principal: &str, source: Option<IpAddr>, reservation: Reservation) {
+    pub fn release(&self, reservation: Reservation) {
         if reservation == Reservation::NONE {
             return;
         }
         let cfg = self.config();
-        let Some(subject) = Self::subject(&cfg, principal, source) else {
-            return;
-        };
         let config = &cfg.account;
         let mut state = self.state.lock();
-        if reservation.pair {
-            let key = PairKey {
-                account: subject.account,
-                source: subject.source,
-            };
-            if let Some(entry) = state.pairs.get_mut(&key) {
-                entry.release(config, config.delay_threshold);
-            }
+        if let Some(entry) = reservation.pair.and_then(|key| state.pairs.get_mut(&key)) {
+            entry.release(config, config.delay_threshold);
         }
-        if reservation.account {
-            let threshold = Self::all_sources_threshold(&cfg);
-            if let Some(entry) = state.accounts.get_mut(&subject.account) {
-                entry.release(config, threshold);
-            }
+        let threshold = Self::all_sources_threshold(&cfg);
+        if let Some(entry) = reservation
+            .account
+            .and_then(|key| state.accounts.get_mut(&key))
+        {
+            entry.release(config, threshold);
         }
     }
 
@@ -1242,7 +1250,6 @@ impl LoginGuard {
         cfg: &LoginGuardConfig,
         state: &mut State,
         key: PrincipalKey,
-        reservation: Reservation,
         now: Instant,
         max_keys: usize,
     ) -> Option<LoginBan> {
@@ -1251,12 +1258,9 @@ impl LoginGuard {
         let entry = delay_entry(&mut state.accounts, key, config, now, max_keys);
         entry.expire(config, now);
         if entry.is_locked(now) {
-            if reservation.account {
-                entry.pending = entry.pending.saturating_sub(1);
-            }
             return None;
         }
-        entry.fail(config, all_sources, reservation.account, now);
+        entry.fail(config, all_sources, false, now);
         if !config.lock_enabled() || entry.consecutive < config.lock_failures {
             return None;
         }
@@ -1737,11 +1741,34 @@ mod tests {
         let second = guard.check("alice", None).unwrap();
         assert!(guard.check("alice", None).is_err(), "presumed failures");
         // Both end without a verdict (rate limit, connection limit, hang-up).
-        guard.release("alice", None, first);
-        guard.release("alice", None, second);
+        guard.release(first);
+        guard.release(second);
         guard
             .check("alice", None)
             .expect("only the real failure counts");
+    }
+
+    #[test]
+    fn a_reservation_is_released_on_the_entry_it_was_taken_from() {
+        // Security review of the #3281 follow-up: release recomputed the key
+        // from the current configuration, so a reload in between leaked the
+        // in-flight count on the original entry.
+        let mut trusted = trusted_config();
+        trusted.account.delay_threshold = 2;
+        let guard = LoginGuard::new(trusted.clone());
+        fail(&guard, "alice", ip(66));
+        let reservation = guard.check("alice", ip(66)).expect("second attempt");
+        assert!(guard.check("alice", ip(66)).is_err(), "in flight");
+        // Reload: sources no longer trusted, attempts keyed by account alone.
+        let mut untrusted = trusted.clone();
+        untrusted.source.enabled = false;
+        untrusted.account.delay_mode = AccountDelayMode::On;
+        guard.reconfigure(untrusted);
+        guard.release(reservation);
+        guard.reconfigure(trusted);
+        guard
+            .check("alice", ip(66))
+            .expect("the in-flight count was released where it was taken");
     }
 
     #[test]

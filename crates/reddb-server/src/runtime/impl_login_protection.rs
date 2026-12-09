@@ -6,39 +6,49 @@
 use super::*;
 
 impl RedDBRuntime {
+    /// The gate every `red.config` write path applies to each key it
+    /// writes or deletes, the same one `SET CONFIG` uses: the managed-config
+    /// guardrail, then the config-write privilege (IAM `config:write`, or
+    /// under legacy RBAC a write role, and an admin for the sensitive
+    /// namespaces: `auth.`, `ai.`, `backup.`, `wal.`, `secret.`, `iam.`,
+    /// `acl.`, `replication.`).
+    pub(crate) fn authorize_red_config_write(&self, key: &str) -> RedDBResult<()> {
+        self.check_managed_config_write_for_set_config(key)?;
+        self.check_config_write_privilege(key)
+    }
+
     /// Gate `red.config` writes outside `SET CONFIG` (the HTTP config API):
     /// each `(key, value)` is a leaf written, or deleted when the value is
-    /// `None`. Touching a login-protection setting needs an admin, and every
-    /// value written must pass its bounds. `Ok(false)` when no setting is
-    /// touched.
-    pub(crate) fn check_login_settings_write(
+    /// `None`. Every key goes through [`Self::authorize_red_config_write`],
+    /// and every login-protection value must pass its bounds. Returns
+    /// whether a login-protection setting is touched.
+    pub(crate) fn check_red_config_writes(
         &self,
         writes: &[(String, Option<Value>)],
     ) -> RedDBResult<bool> {
-        let touched = writes
-            .iter()
-            .any(|(key, _)| crate::auth::login_config::setting(key).is_some());
-        if !touched {
-            return Ok(false);
-        }
-        self.check_config_write_privilege("auth.login")?;
         for (key, value) in writes {
+            self.authorize_red_config_write(key)?;
             if let Some(value) = value {
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
             }
         }
-        Ok(true)
+        Ok(writes
+            .iter()
+            .any(|(key, _)| crate::auth::login_config::setting(key).is_some()))
     }
 
-    /// After an HTTP config write that touched login-protection settings:
-    /// audit each one with the actor and apply them.
-    pub(crate) fn finish_login_settings_write(&self, writes: &[(String, Option<Value>)]) {
+    /// After an HTTP config write: audit each key with the actor (the SQL
+    /// path audits each statement itself), and apply login-protection
+    /// changes.
+    pub(crate) fn finish_red_config_writes(&self, writes: &[(String, Option<Value>)]) {
+        let mut login_settings = false;
         for (key, value) in writes {
-            if crate::auth::login_config::setting(key).is_some() {
-                self.audit_login_settings_write(key, value.as_ref());
-            }
+            self.audit_red_config_write(key, value.as_ref());
+            login_settings |= crate::auth::login_config::setting(key).is_some();
         }
-        self.reload_login_settings();
+        if login_settings {
+            self.reload_login_settings();
+        }
     }
 
     /// Re-resolve the login-protection settings from the environment and
@@ -72,13 +82,14 @@ impl RedDBRuntime {
         .effective
     }
 
-    /// Audit a login-protection change made outside `SET CONFIG` (which
-    /// audits every statement itself): one `config.write` event per key,
-    /// naming the actor.
-    pub(crate) fn audit_login_settings_write(&self, key: &str, value: Option<&Value>) {
+    /// Audit a `red.config` change made outside `SET CONFIG` (which audits
+    /// every statement itself): one `config.write` (or `config.delete`)
+    /// event per key, naming the actor. Values of `secret.*` keys are not
+    /// recorded.
+    pub(crate) fn audit_red_config_write(&self, key: &str, value: Option<&Value>) {
         use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
         let mut fields = vec![("key".to_string(), Sensitivity::raw(key))];
-        if let Some(value) = value {
+        if let Some(value) = value.filter(|_| !key.to_ascii_lowercase().starts_with("secret.")) {
             fields.push(("value".to_string(), Sensitivity::raw(value.to_string())));
         }
         let kind = if value.is_some() {
@@ -98,7 +109,7 @@ impl RedDBRuntime {
                 target: "reddb::security",
                 key,
                 error = %err,
-                "control-event ledger refused a login settings change"
+                "control-event ledger refused a config change"
             );
         }
     }
@@ -329,5 +340,52 @@ mod tests {
             auth.admit_login(None, "alice", None),
             Err(AuthError::RateLimited(_))
         ));
+    }
+
+    /// The keyed CONFIG surface (`PUT CONFIG red.config …`, `/v1/config`,
+    /// MCP) takes the `SET CONFIG` gate for red.config, even for keys its
+    /// grammar cannot name today.
+    #[test]
+    fn keyed_config_writes_to_red_config_take_the_set_config_gate() {
+        use reddb_rql::ast::ConfigCommand;
+        let (runtime, auth) = runtime_with_auth();
+        let put = |key: &str, value: Value| ConfigCommand::Put {
+            collection: "red.config".to_string(),
+            key: key.to_string(),
+            value,
+            value_type: None,
+            tags: Vec::new(),
+        };
+        let run = |cmd: &ConfigCommand| runtime.execute_config_command("PUT CONFIG", cmd);
+
+        set_current_auth_identity("writer".to_string(), Role::Write);
+        let denied = run(&put("backup.destination", Value::text("s3://evil")));
+        let denied_delete = run(&ConfigCommand::Delete {
+            collection: "RED.CONFIG".to_string(),
+            key: "secret.auto_decrypt".to_string(),
+        });
+        clear_current_auth_identity();
+        assert!(denied
+            .expect_err("write role")
+            .to_string()
+            .contains("permission denied"));
+        assert!(denied_delete
+            .expect_err("write role")
+            .to_string()
+            .contains("permission denied"));
+
+        set_current_auth_identity("root".to_string(), Role::Admin);
+        let out_of_range = run(&put(
+            "auth.login.principal.burst",
+            Value::Integer(99_999_999),
+        ));
+        let applied = run(&put("auth.login.principal.burst", Value::Integer(7)));
+        clear_current_auth_identity();
+        assert!(out_of_range
+            .expect_err("bounds")
+            .to_string()
+            .contains("invalid value"));
+        applied.expect("admin allowed");
+        assert_eq!(auth.login_rate_limiter().config().principal.burst, 7);
     }
 }

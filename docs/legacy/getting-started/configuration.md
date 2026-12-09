@@ -284,6 +284,15 @@ curl -X PUT http://127.0.0.1:5000/config/ai.inference.provider \
 curl -X DELETE http://127.0.0.1:5000/config/ai.ask.model
 ```
 
+Every config write path (`SET CONFIG`, `PUT CONFIG red.config …`, these HTTP
+routes, `POST /config`, `/v1/config/red.config/…` and the MCP config tools)
+applies the same permissions, key by key: under IAM the `config:write`
+capability, otherwise a write role, and an **admin** for the keys under
+`auth.`, `ai.`, `backup.`, `wal.`, `secret.`, `iam.`, `acl.` and
+`replication.`. Reads (`GET /config`, `GET /config/{key}`, `SHOW CONFIG`)
+need `config:read` under IAM. HTTP writes are recorded in the control-event
+ledger with the actor, one `config.write` event per key.
+
 ### Resolution Order
 
 For any setting, RedDB checks in order:
@@ -391,10 +400,15 @@ For a container environment override, set
 Every `auth.*` key is admin-only. The login-protection keys and
 `auth.session_ttl_secs` take effect immediately, without a restart, and an
 out-of-range value is refused when it is written (`SET CONFIG` or the HTTP
-config API). Each has an environment variable that **wins over `red.config`**,
-so a platform operator can enforce a protection floor that a database admin
-cannot lower. `SHOW CONFIG auth.login` lists every login-protection setting
-with its effective value and its source (`env`, `config` or `default`).
+config API). Each has an environment variable that **locks** the key: the
+environment value wins over `red.config` (even when `red.config` is
+stricter), so a platform operator can pin a setting that a database admin
+cannot change. An invalid environment value keeps the key locked at its
+default and is reported as `env-invalid`. `SHOW CONFIG auth.login` lists every
+login-protection setting with its effective value and its source (`env`,
+`env-invalid`, `config` or `default`). Lowering `auth.session_ttl_secs` only
+affects sessions issued afterwards; see
+[Auth Methods, Tokens & Keys](../security/tokens.md#login-rate-limiting).
 
 | Key | Env | Default |
 |:----|:----|:--------|

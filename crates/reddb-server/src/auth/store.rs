@@ -261,8 +261,7 @@ pub struct LoginAttempt {
 impl Drop for LoginAttempt {
     fn drop(&mut self) {
         if !self.settled {
-            self.guard
-                .release(&self.principal, self.source, self.reservation);
+            self.guard.release(self.reservation);
         }
     }
 }
@@ -689,7 +688,7 @@ impl AuthStore {
                     self.report_login_ban(&ban, &attempt.id);
                 }
             }
-            Err(_) => guard.release(&attempt.principal, attempt.source, attempt.reservation),
+            Err(_) => guard.release(attempt.reservation),
         }
     }
 

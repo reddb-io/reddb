@@ -36,6 +36,10 @@ struct AiPromptSaveOptions {
 impl RedDBServer {
     /// GET /config — export all red.config KV pairs as a nested JSON tree.
     pub(crate) fn handle_config_export(&self) -> HttpResponse {
+        // The same read gate as `SHOW CONFIG`.
+        if let Err(err) = self.runtime.check_config_read_privilege() {
+            return json_error(403, err.to_string());
+        }
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return json_response(200, JsonValue::Object(Map::new()));
@@ -97,6 +101,9 @@ impl RedDBServer {
                     "config key `{prefix}` is invalid inside red.config: omit the redundant `red.` prefix"
                 ),
             );
+        }
+        if let Err(err) = self.runtime.check_config_read_privilege() {
+            return json_error(403, err.to_string());
         }
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
@@ -203,18 +210,18 @@ impl RedDBServer {
             None => payload.clone(),
         };
 
-        // Login-protection settings: admin only, bounds-checked, audited
-        // and applied right away.
+        // The same gate as `SET CONFIG` for every leaf written (admin-only
+        // namespaces, IAM, managed keys), login-protection bounds, and an
+        // audit event per key.
         let mut leaves = Vec::new();
         flatten_json(&key, &value, &mut leaves);
         let writes: Vec<(String, Option<Value>)> = leaves
             .iter()
             .map(|(leaf, json)| (leaf.clone(), Some(config_json_to_value(json))))
             .collect();
-        let login_settings = match self.runtime.check_login_settings_write(&writes) {
-            Ok(touched) => touched,
-            Err(err) => return login_settings_error(err),
-        };
+        if let Err(err) = self.runtime.check_red_config_writes(&writes) {
+            return config_write_error(err);
+        }
 
         // If value is an object, set as subtree
         if let JsonValue::Object(_) = &value {
@@ -223,9 +230,7 @@ impl RedDBServer {
                 Ok(count) => count,
                 Err(err) => return json_error(400, err.to_string()),
             };
-            if login_settings {
-                self.runtime.finish_login_settings_write(&writes);
-            }
+            self.runtime.finish_red_config_writes(&writes);
             let mut obj = Map::new();
             obj.insert("ok".to_string(), JsonValue::Bool(true));
             obj.insert("key".to_string(), JsonValue::String(key));
@@ -245,9 +250,7 @@ impl RedDBServer {
             metadata: Vec::new(),
         }) {
             Ok(_) => {
-                if login_settings {
-                    self.runtime.finish_login_settings_write(&writes);
-                }
+                self.runtime.finish_red_config_writes(&writes);
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
                 obj.insert("key".to_string(), JsonValue::String(key));
@@ -270,18 +273,15 @@ impl RedDBServer {
             );
         }
         let writes = [(key.clone(), None)];
-        let login_settings = match self.runtime.check_login_settings_write(&writes) {
-            Ok(touched) => touched,
-            Err(err) => return login_settings_error(err),
-        };
+        if let Err(err) = self.runtime.check_red_config_writes(&writes) {
+            return config_write_error(err);
+        }
         match self
             .entity_use_cases()
             .delete_kv(RED_CONFIG_COLLECTION, &key)
         {
             Ok(true) => {
-                if login_settings {
-                    self.runtime.finish_login_settings_write(&writes);
-                }
+                self.runtime.finish_red_config_writes(&writes);
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
                 obj.insert("deleted".to_string(), JsonValue::String(key));
@@ -330,10 +330,9 @@ impl RedDBServer {
             .iter()
             .map(|(key, json)| (key.clone(), Some(config_json_to_value(json))))
             .collect();
-        let login_settings = match self.runtime.check_login_settings_write(&writes) {
-            Ok(touched) => touched,
-            Err(err) => return login_settings_error(err),
-        };
+        if let Err(err) = self.runtime.check_red_config_writes(&writes) {
+            return config_write_error(err);
+        }
 
         let mut saved = 0usize;
         for (key, value) in &pairs {
@@ -355,9 +354,7 @@ impl RedDBServer {
             }
         }
 
-        if login_settings {
-            self.runtime.finish_login_settings_write(&writes);
-        }
+        self.runtime.finish_red_config_writes(&writes);
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
         object.insert("imported".to_string(), JsonValue::Number(saved as f64));
@@ -2533,9 +2530,9 @@ fn config_json_to_value(value: &JsonValue) -> Value {
     }
 }
 
-/// `403` for a caller who may not change login protection, `400` for a
-/// value out of bounds.
-fn login_settings_error(err: crate::RedDBError) -> HttpResponse {
+/// `403` for a caller who may not write the key, `400` for a value out of
+/// bounds.
+fn config_write_error(err: crate::RedDBError) -> HttpResponse {
     let message = err.to_string();
     let status = if message.contains("permission denied") {
         403

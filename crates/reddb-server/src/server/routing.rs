@@ -1449,6 +1449,143 @@ mod tests {
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
 
+    /// Security review: the HTTP config API, the keyed `PUT CONFIG
+    /// red.config` surface and SQL must all refuse a non-admin on the
+    /// admin-only namespaces, key by key, and accept an admin.
+    #[test]
+    fn review_config_write_matrix() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            let response = server.route(request);
+            let text = String::from_utf8_lossy(&response.body).to_string();
+            (response.status, text)
+        };
+        let refused = |(status, body): (u16, String), what: &str| {
+            assert!(
+                !(200..300).contains(&status) && !body.contains("\"ok\":true"),
+                "{what}: {status} {body}"
+            );
+        };
+        let sensitive = [
+            "backup.destination",
+            "secret.auto_decrypt",
+            "iam.enabled",
+            "ai.default_provider",
+            "replication.role",
+            "wal.archive.destination",
+            "auth.require_auth",
+            "AUTH.LOGIN.PRINCIPAL.BURST",
+        ];
+        for (who, token) in [("writer", &writer), ("reader", &reader)] {
+            for key in sensitive {
+                let path = format!("/config/{key}");
+                let response = call("PUT", &path, r#"{"value":"x"}"#, token);
+                assert!(
+                    response.0 == 401 || response.0 == 403,
+                    "PUT {path} as {who}: {response:?}"
+                );
+                refused(
+                    call("DELETE", &path, "", token),
+                    &format!("DELETE {path} as {who}"),
+                );
+            }
+            let import = r#"{"config":{"backup":{"destination":"s3://evil"}}}"#;
+            refused(
+                call("POST", "/config", import, token),
+                &format!("POST /config as {who}"),
+            );
+            refused(
+                call(
+                    "PUT",
+                    "/v1/config/red.config/auth.login.principal.burst",
+                    r#"{"value":0}"#,
+                    token,
+                ),
+                &format!("PUT /v1/config/red.config as {who}"),
+            );
+            // (The keyed CONFIG surface cannot name a dotted red.config key;
+            // its gate is covered in the `impl_login_protection` tests.)
+            for sql in [
+                "SET CONFIG backup.destination = 'x'",
+                "SET CONFIG auth.login.principal.burst = 0",
+                "INSERT INTO red.config (key, value) VALUES ('auth.login.principal.burst', 0)",
+            ] {
+                let body = format!(r#"{{"query":"{}"}}"#, sql.replace('"', "\\\""));
+                refused(
+                    call("POST", "/query", &body, token),
+                    &format!("{sql} as {who}"),
+                );
+            }
+        }
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
+        assert!(server
+            .runtime
+            .db()
+            .store()
+            .get_config("backup.destination")
+            .is_none());
+
+        // Ordinary keys stay writable by a write role.
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value":"sync"}"#,
+                &writer
+            )
+            .0,
+            200
+        );
+
+        // An admin passes every gate, on every path.
+        for key in &sensitive[..7] {
+            let path = format!("/config/{key}");
+            let response = call("PUT", &path, r#"{"value":"x"}"#, &boss);
+            assert_eq!(response.0, 200, "PUT {path} as admin: {response:?}");
+        }
+        let import = r#"{"config":{"backup":{"destination":"s3://ok"}}}"#;
+        assert_eq!(call("POST", "/config", import, &boss).0, 200);
+        // Login keys keep their bounds, whatever the case of the key.
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/AUTH.LOGIN.PRINCIPAL.BURST",
+                r#"{"value":"x"}"#,
+                &boss
+            )
+            .0,
+            400
+        );
+        let body = r#"{"query":"SET CONFIG auth.login.principal.burst = 7"}"#;
+        let response = call("POST", "/query", body, &boss);
+        assert_eq!(response.0, 200, "{response:?}");
+        assert_eq!(store.login_rate_limiter().config().principal.burst, 7);
+
+        // Reads keep the SHOW CONFIG gate (any authenticated role under
+        // legacy RBAC).
+        assert_eq!(call("GET", "/config", "", &reader).0, 200);
+        assert_eq!(
+            call("GET", "/config/backup.destination", "", &reader).0,
+            200
+        );
+    }
+
     /// The HTTP config API applies login settings like `SET CONFIG`: admin
     /// only, bounds-checked, live, and listed with their source.
     #[test]
