@@ -299,14 +299,21 @@ with the actor, one `config.write` event per key.
 Reads (`SHOW CONFIG`, `GET /config`, `GET /config/{key}`, `GET`/`LIST
 CONFIG red.config`) need `config:read` under IAM, and show `<redacted>` in
 place of the values in those sensitive namespaces to anyone but an admin.
+The inline SQL resolvers (`CONFIG('key')`, `$config.key`,
+`KV('red.config', 'key')`) follow the same rule: for a non-admin a key in a
+sensitive namespace resolves to `NULL`.
 
 `red.config` is a system collection, not a KV or row collection. The generic
 collection surfaces (`/collections/red.config/…` rows, entities, scan, kvs,
 bulk and watch, `/v1/kv/red.config/…`, `KV PUT/GET/LIST/DELETE`) and SQL
 (`SELECT … FROM red.config`, joins and subqueries included) never write it,
-and serve it only to an admin. The retired `red_config` name is refused
-everywhere as reserved; it is still recognized only when an old store is
-migrated on open or compacted offline.
+and serve it only to an admin. Search (`/search`, `/text/search`,
+`/multimodal/search`, `/hybrid/search`, `/context`, similarity and IVF
+search, `SEARCH` commands, ASK retrieval and `SELECT … FROM any`) never reads
+or scores `red.config` or any other system collection (`red`, `red.*`) for a
+non-admin. The retired `red_config` name is reserved: every API refuses it
+and no collection can be created with it (in any case). Stores still holding
+it are covered in the offline compaction guide.
 
 ### Resolution Order
 

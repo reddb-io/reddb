@@ -103,12 +103,12 @@ impl RedDBRuntime {
                 value,
                 ..
             } if is_red_config_collection(collection) => {
-                self.authorize_red_config_write(key)?;
+                self.authorize_keyed_red_config_write(key)?;
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 Some(key.as_str())
             }
             ConfigCommand::Delete { collection, key } if is_red_config_collection(collection) => {
-                self.authorize_red_config_write(key)?;
+                self.authorize_keyed_red_config_write(key)?;
                 Some(key.as_str())
             }
             _ => None,

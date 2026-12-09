@@ -1696,7 +1696,7 @@ impl UnifiedStore {
         path: impl AsRef<Path>,
         config: UnifiedStoreConfig,
     ) -> Result<Self, StoreError> {
-        Self::open_with_config_for_recovery(path, config)
+        Self::open_with_config_for_recovery(path, config, None)
     }
 
     /// Recover a native database into a private read view. No WAL writer,
@@ -1729,7 +1729,7 @@ impl UnifiedStore {
         let wal_path = reddb_file::layout::unified_wal_path(path);
         StoreCommitCoordinator::restore_checkpoint_page_images_from_path(&store, &wal_path)
             .map_err(StoreError::Io)?;
-        let catalog = store.load_from_pages()?;
+        let catalog = store.load_from_pages(None)?;
         StoreCommitCoordinator::replay_read_only(&store, &wal_path).map_err(StoreError::Io)?;
         store.load_result_cache_epoch()?;
         store.require_normalized_red_config_keys()?;
@@ -1785,6 +1785,7 @@ impl UnifiedStore {
     pub(crate) fn open_with_config_for_recovery(
         path: impl AsRef<Path>,
         config: UnifiedStoreConfig,
+        catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
         let mut pager_config = PagerConfig {
@@ -1902,7 +1903,7 @@ impl UnifiedStore {
         );
         // Load existing data from pages if database exists
         let page_load_started = std::time::Instant::now();
-        let catalog_load = store.load_from_pages()?;
+        let catalog_load = store.load_from_pages(catalog_plan)?;
         trace_startup_phase(path, "paged_catalog_and_roots", page_load_started);
         let wal_replay_started = std::time::Instant::now();
         if let Some(commit) = &store.commit {
@@ -2135,7 +2136,10 @@ impl UnifiedStore {
     }
 
     /// Read the B-tree indices and reconstruct collections from pages.
-    fn load_from_pages(&self) -> Result<CatalogLoadOutcome, StoreError> {
+    fn load_from_pages(
+        &self,
+        catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
+    ) -> Result<CatalogLoadOutcome, StoreError> {
         let pager = match &self.pager {
             Some(p) => p,
             None => return Ok(CatalogLoadOutcome::default()), // No pager, nothing to load
@@ -2217,6 +2221,11 @@ impl UnifiedStore {
                         legacy_state.entities == 0,
                         canonical_state.entities == 0,
                     ) {
+                        // Only an operator-selected recovery copy carries a
+                        // proof that both populated catalogs reconcile.
+                        _ if catalog_plan.is_some_and(|plan| plan.retires(legacy, canonical)) => {
+                            (canonical, legacy)
+                        }
                         (false, true) => (legacy, canonical),
                         (true, false) | (true, true) => (canonical, legacy),
                         (false, false) if shared_physical_state => (canonical, legacy),
@@ -5141,6 +5150,310 @@ mod checkpoint_work_tests {
             legacy_key_root,
             legacy_secondary_root,
             index_identity,
+        }
+    }
+
+    /// Every still-migrating runtime catalog pair, each populated on both
+    /// sides. Spellings have equal lengths so only catalog identities move.
+    const RUNTIME_CATALOG_PAIRS: [(&str, &str, &str, &str); 4] = [
+        (
+            "old_stats",
+            "new.query.stats_catalog",
+            "red_stats",
+            "red.query.stats_catalog",
+        ),
+        (
+            "old_index_registry",
+            "new.index.registry",
+            "red_index_registry",
+            "red.index.registry",
+        ),
+        (
+            "old_queue_meta",
+            "new.queue.meta",
+            "red_queue_meta",
+            "red.queue.meta",
+        ),
+        (
+            "old_materialized_view_defs",
+            "new.materialized_view.definitions",
+            "red_materialized_view_defs",
+            "red.materialized_view.definitions",
+        ),
+    ];
+
+    fn legacy_runtime_catalog_fixture(
+        case: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, UnifiedStoreConfig) {
+        use crate::storage::{EntityData, RowData};
+        let directory = tempfile::tempdir().expect("temporary store");
+        let path = directory.path().join("data.rdb");
+        let config = UnifiedStoreConfig {
+            page_cache_slots: Some(32),
+            resident_memory_bytes_max: Some(2 * 1024 * 1024),
+            ..UnifiedStoreConfig::default()
+        };
+        {
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("paged store");
+            for (pair_index, (old, new, legacy, canonical)) in
+                RUNTIME_CATALOG_PAIRS.iter().enumerate()
+            {
+                for (is_old, name, table) in [(true, *old, *legacy), (false, *new, *canonical)] {
+                    store.create_collection(name).unwrap();
+                    let text = |s: &str| Value::text(s);
+                    let mut fields = match pair_index {
+                        0 => vec![
+                            ("kind", text("table")),
+                            ("table", text("users")),
+                            ("row_count", Value::Integer(if is_old { 1 } else { 2 })),
+                            ("avg_row_size", Value::Integer(20)),
+                            ("page_count", Value::Integer(1)),
+                        ],
+                        1 => vec![
+                            ("collection", text("users")),
+                            (
+                                "name",
+                                text(if is_old {
+                                    "legacy_only"
+                                } else {
+                                    "canonical_only"
+                                }),
+                            ),
+                            ("columns", text("id")),
+                            ("method", text("hash")),
+                            ("resolution", Value::Integer(0)),
+                            ("unique", Value::Boolean(false)),
+                            ("dropped", Value::Boolean(false)),
+                        ],
+                        2 => vec![
+                            ("kind", text("queue_group")),
+                            ("queue", text("jobs")),
+                            ("group", text("workers")),
+                            (
+                                "created_at_ns",
+                                Value::UnsignedInteger(if is_old { 1 } else { 2 }),
+                            ),
+                        ],
+                        _ => vec![
+                            ("name", text("view")),
+                            ("refresh_every_ms", Value::UnsignedInteger(1000)),
+                            ("retention_duration_ms", Value::UnsignedInteger(0)),
+                            ("source_collections", text("users")),
+                            (
+                                "source_sql",
+                                text(if case == "view-conflict" && !is_old {
+                                    "SELECT 2"
+                                } else {
+                                    "SELECT 1"
+                                }),
+                            ),
+                        ],
+                    };
+                    if case == "queue-delivery" && pair_index == 2 && is_old {
+                        fields[0].1 = text("queue_pending");
+                    }
+                    let id = if is_old {
+                        10000 + pair_index as u64
+                    } else {
+                        100 + pair_index as u64
+                    };
+                    let entity = UnifiedEntity::new(
+                        EntityId::new(id),
+                        EntityKind::TableRow {
+                            table: Arc::from(table),
+                            row_id: id,
+                        },
+                        EntityData::Row(RowData {
+                            columns: vec![],
+                            named: Some(
+                                fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                            ),
+                            schema: None,
+                        }),
+                    );
+                    store.insert_auto(name, entity).unwrap();
+                }
+            }
+            store
+                .persist()
+                .expect("checkpoint duplicate runtime catalogs");
+        }
+        let names: Vec<(&str, &str)> = RUNTIME_CATALOG_PAIRS
+            .iter()
+            .flat_map(|(old, new, legacy, canonical)| [(*old, *legacy), (*new, *canonical)])
+            .collect();
+        {
+            let pager = Pager::open(
+                &path,
+                PagerConfig {
+                    disk_residency: true,
+                    ..PagerConfig::default()
+                },
+            )
+            .expect("open pager");
+            let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
+            let bytes = metadata.as_mut_slice();
+            for (source, destination) in &names {
+                let (source, destination) = (source.as_bytes(), destination.as_bytes());
+                assert_eq!(source.len(), destination.len());
+                let mut replacements = 0;
+                for offset in 0..=bytes.len() - source.len() {
+                    if &bytes[offset..offset + source.len()] == source {
+                        bytes[offset..offset + destination.len()].copy_from_slice(destination);
+                        replacements += 1;
+                    }
+                }
+                assert!(replacements >= 1, "catalog must contain the source name");
+            }
+            // Re-encode the resume trailer so its own framing covers the new names.
+            let resume = reddb_file::native_resume::decode_catalog_resume(&metadata)
+                .unwrap()
+                .unwrap();
+            let trailer = metadata
+                .windows(4)
+                .rposition(|bytes| bytes == b"RDRS")
+                .unwrap();
+            metadata.truncate(trailer);
+            reddb_file::native_resume::encode_catalog_resume(&mut metadata, &resume).unwrap();
+            publish_paged_metadata(&pager, &metadata).unwrap();
+            pager.sync().unwrap();
+        }
+        crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
+            .rename_collections(&names)
+            .unwrap();
+        (directory, path, config)
+    }
+
+    #[test]
+    fn legacy_runtime_catalog_recovery_reconciles_all_pairs_and_keeps_missing_index() {
+        use crate::storage::wal::{WalRecord, WalWriter};
+        for case in [
+            "valid",
+            "valid-without-wal",
+            "view-conflict",
+            "queue-delivery",
+            "legacy-wal",
+            "canonical-wal",
+        ] {
+            let (directory, path, config) = legacy_runtime_catalog_fixture(case);
+            let wal = reddb_file::unified_wal_path(&path);
+            if case != "valid-without-wal" {
+                let mut writer = WalWriter::open(&wal).unwrap();
+                let name = match case {
+                    "legacy-wal" => "red_index_registry",
+                    "canonical-wal" => "red.index.registry",
+                    _ => "durable_rows",
+                };
+                writer
+                    .append(&WalRecord::TxCommitBatch {
+                        tx_id: 1001,
+                        actions: vec![reddb_file::encode_store_wal_action_frame(
+                            &reddb_file::StoreWalActionFrame::CreateCollection {
+                                name: name.into(),
+                            },
+                        )
+                        .unwrap()],
+                    })
+                    .unwrap();
+                writer.sync().unwrap();
+            }
+            let original = std::fs::read(&path).unwrap();
+            let original_wal = std::fs::read(&wal).ok();
+            let baseline = UnifiedStore::open_with_config_for_recovery(&path, config.clone(), None)
+                .err()
+                .expect("duplicate populated catalogs still fail an ordinary open");
+            assert!(baseline.to_string().contains("red_stats"), "{baseline}");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            if case == "valid-without-wal" {
+                let plain = directory.path().join("plain-recovered");
+                let error = crate::storage::compact::recover_paged_wal(&path, &plain)
+                    .expect_err("plain recovery has nothing pending");
+                assert!(error.to_string().contains("no pending recovery"), "{error}");
+            }
+            let destination = directory.path().join("catalog-recovered");
+            let result =
+                crate::storage::compact::recover_paged_wal_reconciling_legacy_runtime_catalogs(
+                    &path,
+                    &destination,
+                );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::read(&wal).ok(), original_wal);
+            if !case.starts_with("valid") {
+                let error = result.expect_err(case).to_string();
+                let expected = match case {
+                    "view-conflict" => "conflicting canonical definition",
+                    "queue-delivery" => "unsupported legacy metadata",
+                    _ => "WAL changes metadata",
+                };
+                assert!(error.contains(expected), "{case}: {error}");
+                assert!(!destination.join("data.rdb").exists());
+                continue;
+            }
+            let report = result.expect("recover all supported pairs together");
+            assert_eq!(report.reconciled_system_collections, 4);
+            assert_eq!(report.imported_system_records, 1);
+            for _ in 0..2 {
+                let store =
+                    UnifiedStore::open_with_config(destination.join("data.rdb"), config.clone())
+                        .unwrap();
+                assert_eq!(
+                    store.get_collection("durable_rows").is_some(),
+                    case == "valid"
+                );
+                for (_, _, legacy, _) in RUNTIME_CATALOG_PAIRS {
+                    assert!(!store.list_collections().iter().any(|name| name == legacy));
+                }
+                let mut imported = Vec::new();
+                store
+                    .get_collection("red.index.registry")
+                    .unwrap()
+                    .try_for_each_entity(4 * 1024 * 1024, |entity| {
+                        if entity.data.as_row().and_then(|r| r.get_field("name"))
+                            == Some(&Value::text("legacy_only"))
+                        {
+                            imported.push(entity.clone());
+                        }
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(imported.len(), 1, "legacy-only index must survive");
+                assert!(
+                    imported[0].id.raw() > 10003,
+                    "all retired identities must be reserved first"
+                );
+                assert!(
+                    matches!(imported[0].kind, EntityKind::TableRow { row_id, .. } if row_id > 10001)
+                );
+                assert_eq!(imported[0].logical_id(), imported[0].id);
+                assert!(store
+                    .get("red.index.registry", EntityId::new(10001))
+                    .is_none());
+                assert!(store
+                    .get("red.index.registry", EntityId::new(101))
+                    .is_some());
+                assert!(store
+                    .get("red.query.stats_catalog", EntityId::new(100))
+                    .is_some());
+                assert!(store
+                    .get("red.query.stats_catalog", EntityId::new(10000))
+                    .is_none());
+                assert_eq!(store.get_collection("red.queue.meta").unwrap().count(), 1);
+                assert_eq!(
+                    store
+                        .get_collection("red.materialized_view.definitions")
+                        .unwrap()
+                        .count(),
+                    1
+                );
+                assert!(
+                    store
+                        .get_collection("red.index.registry")
+                        .unwrap()
+                        .identity_counters()
+                        .0
+                        > 10001
+                );
+            }
         }
     }
 

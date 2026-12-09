@@ -114,6 +114,18 @@ impl RedDBRuntime {
         self.check_config_write_privilege(key)
     }
 
+    /// [`Self::authorize_red_config_write`] for the keyed CONFIG surface
+    /// (`PUT`/`ROTATE`/`DELETE CONFIG red.config <key>`), whose IAM
+    /// resource is `config:red.config/<key>`.
+    pub(crate) fn authorize_keyed_red_config_write(&self, key: &str) -> RedDBResult<()> {
+        validate_config_key_shape(key)?;
+        self.check_managed_config_write_for_set_config(key)?;
+        self.check_config_write_privilege_on(
+            key,
+            &format!("red.config/{}", key.to_ascii_lowercase()),
+        )
+    }
+
     /// Gate `red.config` writes outside `SET CONFIG` (the HTTP config API):
     /// each `(key, value)` is a leaf written, or deleted when the value is
     /// `None`. Every key goes through [`Self::authorize_red_config_write`],

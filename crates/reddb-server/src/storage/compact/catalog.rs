@@ -189,6 +189,15 @@ impl Catalog {
         Ok(())
     }
 
+    pub(super) fn verify_alias_has_no_references(&self, legacy: &str) -> Result<()> {
+        ensure(
+            self.references
+                .iter()
+                .all(|r| r.target_collection != legacy),
+            "legacy runtime metadata has incoming references",
+        )
+    }
+
     pub fn encode(&self, roots: &BTreeMap<u32, u32>) -> Result<Vec<u8>> {
         self.encode_with_proofs(roots, self.proofs.as_deref())
     }

@@ -467,6 +467,34 @@ impl RedDBRuntime {
         }
     }
 
+    /// Whether search may read or score `collection` for the caller. System
+    /// collections (`red`, `red.*`, the retired `red_config`) are visible only
+    /// to an admin, by the same rule as sensitive config redaction.
+    pub(crate) fn search_collection_visible(&self, collection: &str) -> bool {
+        !super::impl_ddl::is_system_schema_name(collection) || self.may_read_sensitive_config()
+    }
+
+    /// The collections a search may touch: the requested ones (default: all)
+    /// minus the system collections the caller may not read. Decided on the
+    /// request thread, before any fan-out.
+    pub(crate) fn search_scope(&self, collections: Option<Vec<String>>) -> Option<Vec<String>> {
+        let mut scope = runtime_search_collections(&self.inner.db, collections);
+        if let Some(names) = scope.as_mut() {
+            names.retain(|name| self.search_collection_visible(name.trim()));
+        }
+        scope
+    }
+
+    fn require_search_collection_visible(&self, collection: &str) -> RedDBResult<()> {
+        if self.search_collection_visible(collection) {
+            Ok(())
+        } else {
+            Err(RedDBError::Query(format!(
+                "permission denied: system collection `{collection}` is not searchable by this caller"
+            )))
+        }
+    }
+
     pub fn search_similar(
         &self,
         collection: &str,
@@ -474,6 +502,7 @@ impl RedDBRuntime {
         k: usize,
         min_score: f32,
     ) -> RedDBResult<Vec<SimilarResult>> {
+        self.require_search_collection_visible(collection)?;
         crate::application::collection_contract_enforcer::ensure_collection_model_read(
             &self.db(),
             collection,
@@ -504,6 +533,7 @@ impl RedDBRuntime {
         n_lists: usize,
         n_probes: Option<usize>,
     ) -> RedDBResult<RuntimeIvfSearchResult> {
+        self.require_search_collection_visible(collection)?;
         crate::application::collection_contract_enforcer::ensure_collection_model_read(
             &self.db(),
             collection,
@@ -605,7 +635,7 @@ impl RedDBRuntime {
             ));
         }
 
-        let collection_scope = runtime_search_collections(&self.inner.db, collections);
+        let collection_scope = self.search_scope(collections);
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
                 items
@@ -627,6 +657,9 @@ impl RedDBRuntime {
 
         let mut scored: HashMap<u64, (UnifiedEntity, usize)> = HashMap::new();
         for hit in &hits {
+            if !self.search_collection_visible(&hit.collection) {
+                continue;
+            }
             if let Some(entity) = store.get(&hit.collection, hit.entity_id) {
                 scored
                     .entry(hit.entity_id.raw())
@@ -715,7 +748,7 @@ impl RedDBRuntime {
             ));
         }
 
-        let collection_scope = runtime_search_collections(&self.inner.db, collections.clone());
+        let collection_scope = self.search_scope(collections.clone());
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
                 items
@@ -753,6 +786,7 @@ impl RedDBRuntime {
         let mut result = DslQueryResult {
             matches: hits
                 .into_iter()
+                .filter(|hit| self.search_collection_visible(&hit.collection))
                 .filter_map(|hit| {
                     store.get(&hit.collection, hit.entity_id).map(|entity| {
                         ScoredMatch {
@@ -794,7 +828,7 @@ impl RedDBRuntime {
         fuzzy: bool,
     ) -> RedDBResult<DslQueryResult> {
         let mut builder = TextSearchBuilder::new(query);
-        let collection_scope = runtime_search_collections(&self.inner.db, collections);
+        let collection_scope = self.search_scope(collections);
 
         if let Some(collections) = collection_scope {
             for collection in collections {
@@ -857,6 +891,9 @@ impl RedDBRuntime {
     ) -> bool {
         use crate::runtime::impl_core::entity_visible_with_context;
 
+        if !self.search_collection_visible(collection) {
+            return false;
+        }
         if !entity_visible_with_context(snap_ctx, entity) {
             return false;
         }
@@ -968,7 +1005,7 @@ impl RedDBRuntime {
         let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
         let store = self.inner.db.store();
-        let collection_scope = runtime_search_collections(&self.inner.db, input.collections);
+        let collection_scope = self.search_scope(input.collections);
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
                 items

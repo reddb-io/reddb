@@ -17,6 +17,7 @@ use std::{
 };
 mod assets;
 mod catalog;
+pub(crate) mod catalog_aliases;
 mod internal_metadata;
 #[cfg(test)]
 pub(crate) mod legacy_fixture;
@@ -45,17 +46,24 @@ pub struct CompactionReport {
     pub trees: usize,
     /// Historical stale backlinks reconstructed from validated forward/owner order.
     pub repaired_leaf_backlinks: u64,
+    /// Legacy/canonical runtime catalog pairs reconciled by
+    /// `recover_paged_wal_reconciling_legacy_runtime_catalogs`.
+    pub reconciled_system_collections: usize,
+    /// Legacy-only definitions imported into their canonical catalogs.
+    pub imported_system_records: usize,
 }
 
 impl CompactionReport {
     pub fn machine_json(&self) -> String {
         format!(
-            r#"{{"source_bytes":{},"destination_bytes":{},"records":{},"trees":{},"repaired_leaf_backlinks":{},"source_allocated_bytes":{},"destination_allocated_bytes":{}}}"#,
+            r#"{{"source_bytes":{},"destination_bytes":{},"records":{},"trees":{},"repaired_leaf_backlinks":{},"reconciled_system_collections":{},"imported_system_records":{},"source_allocated_bytes":{},"destination_allocated_bytes":{}}}"#,
             self.source_bytes,
             self.destination_bytes,
             self.records,
             self.trees,
             self.repaired_leaf_backlinks,
+            self.reconciled_system_collections,
+            self.imported_system_records,
             self.source_allocated_bytes
                 .map_or_else(|| "null".into(), |n| n.to_string()),
             self.destination_allocated_bytes
@@ -75,10 +83,28 @@ pub fn compact_paged(source: &Path, destination: &Path) -> Result<CompactionRepo
 /// publish a validated compacted database. The locked source is never opened
 /// by a writer. Unsupported WAL families and ambiguous recovery fail closed.
 pub fn recover_paged_wal(source: &Path, destination: &Path) -> Result<CompactionReport> {
-    recover_paged_wal_inner(source, destination)
+    recover_paged_wal_inner(source, destination, false)
 }
 
-fn recover_paged_wal_inner(source: &Path, destination: &Path) -> Result<CompactionReport> {
+/// Recover an isolated copy while reconciling duplicate legacy/canonical
+/// runtime catalogs (planner statistics, index descriptors, queue groups and
+/// materialized-view definitions) that ordinary boot refuses as ambiguous.
+/// Canonical observations are kept, equal definitions are required for keys
+/// present on both sides, and legacy-only definitions are imported. Unlike
+/// plain recovery this also runs on a checkpointed store with no pending WAL.
+/// The retired `red_config` pair is not reconciled.
+pub fn recover_paged_wal_reconciling_legacy_runtime_catalogs(
+    source: &Path,
+    destination: &Path,
+) -> Result<CompactionReport> {
+    recover_paged_wal_inner(source, destination, true)
+}
+
+fn recover_paged_wal_inner(
+    source: &Path,
+    destination: &Path,
+    reconcile_legacy_catalogs: bool,
+) -> Result<CompactionReport> {
     use crate::storage::wal::{WalReader, WalRecord};
     let source = source.canonicalize()?;
     let parent = destination
@@ -105,7 +131,8 @@ fn recover_paged_wal_inner(source: &Path, destination: &Path) -> Result<Compacti
     let pending_unified = wal_has_records(&wal)?;
     let pending_engine = wal_has_records(&engine_wal)?;
     ensure(
-        pending_unified
+        reconcile_legacy_catalogs
+            || pending_unified
             || pending_engine
             || guard.pending_double_write
             || guard.header.checkpoint_in_progress,
@@ -192,13 +219,35 @@ fn recover_paged_wal_inner(source: &Path, destination: &Path) -> Result<Compacti
         writer.truncate()?;
         writer.sync()?;
     }
+    if reconcile_legacy_catalogs && guard.pending_double_write {
+        // Restore the copy's DWB before trusting catalog roots. The preserved
+        // source and its pending frame remain untouched.
+        let pager = Pager::open(
+            &staged_source,
+            PagerConfig {
+                disk_residency: config.resident_memory_bytes_max.is_some(),
+                ..PagerConfig::default()
+            },
+        )?;
+        pager.sync()?;
+    }
+    let catalog_plan = if reconcile_legacy_catalogs {
+        catalog_aliases::CanonicalCatalogPlan::prepare(
+            &staged_source,
+            &f::unified_wal_path(&staged_source),
+        )?
+    } else {
+        catalog_aliases::CanonicalCatalogPlan::default()
+    };
     let probabilistic_deltas;
     let mut has_vector_cache = false;
     {
         let store = crate::storage::unified::UnifiedStore::open_with_config_for_recovery(
             &staged_source,
             config,
+            Some(&catalog_plan),
         )?;
+        catalog_plan.restore(&store)?;
         if pending_engine || guard.pending_double_write {
             store.reconcile_physical_recovery()?;
         }
@@ -298,7 +347,9 @@ fn recover_paged_wal_inner(source: &Path, destination: &Path) -> Result<Compacti
         scrub::verify_recovery_vector_pages(&staged_source)?;
     }
     let validated_dir = stage.join("validated");
-    let report = compact_paged(&staged_source, &validated_dir)?;
+    let mut report = compact_paged(&staged_source, &validated_dir)?;
+    report.reconciled_system_collections = catalog_plan.reconciled_count();
+    report.imported_system_records = catalog_plan.imported_count();
     let verified = scrub_paged(&validated_dir.join(name))?;
     ensure(
         verified.assets_verified
@@ -883,6 +934,8 @@ fn compact_paged_inner(
         )?;
     }
     let report = CompactionReport {
+        reconciled_system_collections: 0,
+        imported_system_records: 0,
         source_bytes: source.bytes,
         destination_bytes: reopened.bytes,
         source_allocated_bytes: allocated_bytes(&source_path)?,

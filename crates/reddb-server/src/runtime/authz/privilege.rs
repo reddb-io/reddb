@@ -422,8 +422,14 @@ impl RedDBRuntime {
         {
             return Err(crate::runtime::impl_kv::retired_config_alias_error().to_string());
         }
+        // Keyed `GET`/`LIST`/`PUT CONFIG red.config` is the config surface
+        // itself: it has its own gate (`config:read`/`config:write`, the
+        // admin-only namespaces and redaction), so only table reads of
+        // red.config are refused here.
+        let config_surface = matches!(expr, QueryExpr::ConfigCommand(_));
         if let Some((username, role)) = identity.as_ref().filter(|(_, role)| !role.can_admin()) {
             if auth_store.is_some()
+                && !config_surface
                 && table_refs
                     .iter()
                     .any(|table| crate::runtime::impl_kv::is_red_config_name(table))
@@ -1806,6 +1812,19 @@ impl RedDBRuntime {
     /// vault secret is sent as a bearer) is admin-only. Embedded callers with
     /// no identity pass, as everywhere else in this gate.
     pub(crate) fn check_config_write_privilege(&self, key: &str) -> RedDBResult<()> {
+        self.check_config_write_privilege_on(key, key)
+    }
+
+    /// [`Self::check_config_write_privilege`] with the IAM resource named
+    /// by the calling surface: `SET CONFIG` and the HTTP config API use
+    /// `config:<key>`, the keyed `PUT CONFIG red.config <key>` surface
+    /// `config:red.config/<key>`. The admin-only namespaces and the
+    /// function-catalog guard always apply to `key`.
+    pub(crate) fn check_config_write_privilege_on(
+        &self,
+        key: &str,
+        iam_resource: &str,
+    ) -> RedDBResult<()> {
         if key == super::super::function_catalog::REGISTRY_KEY {
             return Err(RedDBError::Query(
                 "function catalog is managed through CREATE/ALTER/DROP FUNCTION".into(),
@@ -1820,8 +1839,10 @@ impl RedDBRuntime {
         let tenant = current_tenant();
         if auth_store.iam_authorization_enabled() {
             let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
-            let mut resource =
-                crate::auth::policies::ResourceRef::new("config".to_string(), key.to_string());
+            let mut resource = crate::auth::policies::ResourceRef::new(
+                "config".to_string(),
+                iam_resource.to_string(),
+            );
             if let Some(tenant) = &tenant {
                 resource = resource.with_tenant(tenant.clone());
             }
@@ -1837,7 +1858,7 @@ impl RedDBRuntime {
             }
             return Err(RedDBError::Query(format!(
                 "permission denied: principal=`{}` action=`config:write` resource=`config:{}` denied by IAM policy",
-                principal, key
+                principal, iam_resource
             )));
         }
         // Namespaces that steer where data goes or who may read it: the AI

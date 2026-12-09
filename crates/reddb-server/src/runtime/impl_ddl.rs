@@ -2458,8 +2458,15 @@ impl RedDBRuntime {
 }
 
 pub(crate) fn is_system_schema_name(name: &str) -> bool {
-    let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
-    name == "red" || name.starts_with("red.") || name.starts_with("__red_schema_")
+    let lower = name.trim().to_ascii_lowercase();
+    let name = reddb_engine::storage::system_collection_names::canonical_or_self(&lower);
+    name == "red"
+        || name.starts_with("red.")
+        || name.starts_with("__red_schema_")
+        // Retired spelling of `red.config`: every API refuses it, so a user
+        // collection with this name would be unreachable and would trip the
+        // retired-collection alarm.
+        || crate::runtime::impl_kv::is_retired_config_alias(name)
 }
 
 fn entity_index_fields(data: &EntityData) -> Vec<(String, Value)> {

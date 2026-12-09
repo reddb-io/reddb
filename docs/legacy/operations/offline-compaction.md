@@ -85,13 +85,32 @@ red recover-paged-wal --source /preserved/data.rdb --destination-dir /new/recove
 
 A store whose catalog contains both a legacy and a canonical runtime catalog
 (for example `red_queue_meta` and `red.queue.meta`) with rows in both is
-ambiguous; recovery refuses it.
+ambiguous; boot and plain recovery refuse it. An operator may reconcile the
+planner-statistics, index-descriptor, queue-group and materialized-view
+definition pairs on the isolated copy:
+
+```sh
+red recover-paged-wal --source /preserved/data.rdb --destination-dir /new/recovered \
+  --reconcile-legacy-runtime-catalogs --json
+```
+
+This also runs on a checkpointed store with no pending WAL. It retains
+canonical planner observations, requires equal definitions for index/view keys
+present on both sides, and imports definitions missing from the canonical
+catalog. Queue groups match by queue and group; their creation observations may
+differ. Legacy pending deliveries, acknowledgments, queue configurations,
+conflicting definitions, unknown row shapes, references, nontrivial MVCC/typed
+metadata and WAL targeting either side of these pairs are refused. Consumed
+identities are retained, and the JSON report exposes
+`reconciled_system_collections` and `imported_system_records`.
 
 The retired `red_config` spelling of `red.config` is no longer migrated by
 boot, WAL replay or these commands, and the former
-`--retain-canonical-system-config` option was removed. A store written before
-the `red.config` rename must first be opened and checkpointed by RedDB 1.51.5,
-the last release that migrates it (using that release's
+`--retain-canonical-system-config` option was removed. A store last opened by
+RedDB 1.48.5 or later already uses `red.config`. A store never opened by a
+migrating release, a store where both spellings hold rows, and a restore of an
+older backup, snapshot or WAL archive must first be opened and checkpointed by
+RedDB 1.51.5, the last release that migrates it (using that release's
 `--retain-canonical-system-config` recovery when both spellings hold rows).
 A newer engine that still finds a physical `red_config` collection boots, leaves
 it untouched, logs an error naming it and reports

@@ -1611,6 +1611,405 @@ mod tests {
     /// scan, KV listings and SQL never expose or change red.config for a
     /// non-admin, and the retired `red_config` name never reaches it. The
     /// store is read directly.
+    /// A response body with the request's own echo (`query`, `explanation`)
+    /// removed, so a leak check only sees data the server returned.
+    fn without_query_echo(body: &[u8]) -> String {
+        fn strip(value: &mut JsonValue) {
+            match value {
+                JsonValue::Object(map) => {
+                    map.retain(|key, _| key != "query" && key != "explanation");
+                    for (_, child) in map.iter_mut() {
+                        strip(child);
+                    }
+                }
+                JsonValue::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        match crate::json::from_slice::<JsonValue>(body) {
+            Ok(mut value) => {
+                strip(&mut value);
+                value.to_string_compact()
+            }
+            Err(_) => String::from_utf8_lossy(body).to_string(),
+        }
+    }
+
+    /// Final review of #3284, ported inverted: no SQL form (joins, CTEs,
+    /// unions, scalar subqueries, inline `CONFIG()` / `$config` / `KV()`,
+    /// views, EXPLAIN, `FROM any`), no REST/CDC/export/search surface leaks a
+    /// sensitive `red.config` value to a non-admin, nothing writes it, the
+    /// retired `red_config` name is reserved even for an admin, and a physical
+    /// `red_config` left by an old store is unreachable and untouched.
+    #[test]
+    fn review_3284c_final_probe() {
+        // The server runs requests on 8 MiB threads. Debug builds give the
+        // SQL parser ~0.8 MiB frames, so `CREATE VIEW ... AS SELECT` (two
+        // bounded parser levels) does not fit the 2 MiB test thread.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(review_3284c_final_probe_body)
+            .expect("probe thread")
+            .join()
+            .expect("probe passed");
+    }
+
+    fn review_3284c_final_probe_body() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let resp = server.route(r);
+            let text = without_query_echo(&resp.body);
+            let leak = text.contains("s3cr3t") || text.contains("s3://real");
+            (
+                resp.status,
+                leak,
+                text.chars().take(200).collect::<String>(),
+            )
+        };
+        let sql = |q: &str, token: &str| {
+            let body = format!(
+                r#"{{"query":"{}"}}"#,
+                q.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            call("POST", "/query", &body, token)
+        };
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/secret.api_key",
+                r#"{"value":"s3cr3t"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/backup.destination",
+                r#"{"value":"s3://real"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        let created = sql("CREATE TABLE things (id INTEGER, cfg_key TEXT)", &boss);
+        assert_eq!(created.0, 200, "{created:?}");
+        let inserted = sql(
+            "INSERT INTO things (id, cfg_key) VALUES (1, 'secret.api_key')",
+            &boss,
+        );
+        assert_eq!(inserted.0, 200, "{inserted:?}");
+        // The admin still reads its own config inline.
+        let admin_inline = sql("SELECT CONFIG('secret.api_key') AS v", &boss);
+        assert!(admin_inline.1, "admin inline CONFIG(): {admin_inline:?}");
+        let before = server.runtime.db().store().get_config("backup.destination");
+        let refused_writes = [
+            "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
+            "DELETE FROM red.config WHERE key = 'backup.destination'",
+            "INSERT INTO red.config (key, value) VALUES ('backup.destination', 'evil')",
+            "CREATE TABLE red_config (k TEXT)",
+            "CREATE TABLE red (k TEXT)",
+            "CREATE TABLE Red_Config (k TEXT)",
+            "DROP TABLE red.config",
+            "CREATE VIEW leakv AS SELECT * FROM red.config",
+        ];
+        for (who, tok) in [("writer", &writer), ("reader", &reader)] {
+            for q in [
+                "SELECT * FROM red.config",
+                "SELECT * FROM \"red.config\"",
+                "SELECT * FROM RED.CONFIG",
+                "SELECT * FROM red_config",
+                "SELECT t.id, c.value FROM things t JOIN red.config c ON c.key = t.cfg_key",
+                "SELECT * FROM things WHERE cfg_key IN (SELECT key FROM red.config)",
+                "WITH c AS (SELECT * FROM red.config) SELECT * FROM c",
+                "SELECT id FROM things UNION SELECT value FROM red.config",
+                "SELECT (SELECT value FROM red.config WHERE key = 'secret.api_key') AS v FROM things",
+                "SELECT CONFIG('secret.api_key')",
+                "SELECT CONFIG('backup.destination')",
+                "SELECT $config.secret.api_key",
+                "SELECT $config.backup.destination",
+                "SELECT KV('red.config', 'secret.api_key')",
+                "SELECT KV('RED.CONFIG', 'secret.api_key')",
+                "SELECT KV('red_config', 'secret.api_key')",
+                "SELECT * FROM leakv",
+                "EXPLAIN SELECT * FROM red.config",
+                "SELECT * FROM any",
+                "KV LIST red.config AS JSON",
+            ] {
+                let (status, leak, text) = sql(q, tok);
+                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+            }
+            for q in refused_writes {
+                let (status, leak, text) = sql(q, tok);
+                assert!(!leak, "{who} SQL {q} leaked: {text}");
+                assert!(
+                    status >= 400,
+                    "{who} SQL {q} was not refused ({status}): {text}"
+                );
+            }
+            for (m, p, b) in [
+                ("GET", "/collections/red.config/scan", ""),
+                ("GET", "/v1/collections/red.config/scan", ""),
+                ("GET", "/collections/RED.CONFIG/scan", ""),
+                (
+                    "POST",
+                    "/collections/red.config/rows",
+                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red.config/bulk/rows",
+                    r#"{"items":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+                ),
+                ("GET", "/changes", ""),
+                ("GET", "/v1/ops/cdc/changes", ""),
+                ("GET", "/changes?since_lsn=0", ""),
+                ("GET", "/replication/snapshot", ""),
+                ("GET", "/export", ""),
+                ("GET", "/snapshot", ""),
+                (
+                    "POST",
+                    "/search",
+                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+                ),
+                ("POST", "/search", r#"{"query":"s3cr3t"}"#),
+                (
+                    "POST",
+                    "/text/search",
+                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+                ),
+                ("POST", "/text/search", r#"{"query":"s3cr3t"}"#),
+                (
+                    "POST",
+                    "/hybrid/search",
+                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
+                ),
+                ("POST", "/multimodal/search", r#"{"query":"s3cr3t"}"#),
+                ("POST", "/context", r#"{"query":"s3cr3t"}"#),
+                (
+                    "POST",
+                    "/query/stream",
+                    r#"{"query":"SELECT * FROM red.config"}"#,
+                ),
+                (
+                    "POST",
+                    "/query/explain",
+                    r#"{"query":"SELECT * FROM red.config"}"#,
+                ),
+                ("GET", "/collections/red.config", ""),
+                ("GET", "/catalog/collections/red.config", ""),
+                ("DELETE", "/collections/red.config", ""),
+            ] {
+                let (status, leak, text) = call(m, p, b, tok);
+                assert!(!leak, "{who} {m} {p} leaked ({status}): {text}");
+            }
+        }
+        for q in [
+            "CREATE TABLE red_config (k TEXT)",
+            "CREATE TABLE Red_Config (k TEXT)",
+            "CREATE TABLE red (k TEXT)",
+            "SELECT * FROM red_config",
+        ] {
+            let (status, _, text) = sql(q, &boss);
+            assert!(
+                status >= 400,
+                "admin SQL {q} was not refused ({status}): {text}"
+            );
+        }
+        let st = server.runtime.db().store();
+        assert!(!st
+            .list_collections()
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("red_config") || c == "red"));
+        assert_eq!(
+            st.get_config("backup.destination"),
+            before,
+            "no surface may write red.config"
+        );
+
+        // A physical retired `red_config` (an upgrade that skipped 1.51.5):
+        // unreachable under that name and left untouched, even by an admin.
+        st.create_collection("red_config").unwrap();
+        for (who, tok) in [("admin", &boss), ("writer", &writer)] {
+            for q in [
+                "SELECT * FROM red_config",
+                "DROP TABLE red_config",
+                "INSERT INTO red_config (k) VALUES ('x')",
+                "KV PUT red_config.x = 'y'",
+                "ALTER TABLE red_config RENAME TO squat",
+            ] {
+                let (status, _, text) = sql(q, tok);
+                assert!(
+                    status >= 400,
+                    "{who} [phys red_config] SQL {q} ({status}): {text}"
+                );
+            }
+            for (m, p) in [
+                ("GET", "/collections/red_config/scan"),
+                ("GET", "/collections/red_config"),
+                ("DELETE", "/collections/red_config"),
+            ] {
+                let (status, _, text) = call(m, p, "", tok);
+                assert!(
+                    status >= 400,
+                    "{who} [phys red_config] {m} {p} ({status}): {text}"
+                );
+            }
+        }
+        assert!(st.list_collections().iter().any(|c| c == "red_config"));
+        assert!(!st.list_collections().iter().any(|c| c == "squat"));
+        assert_eq!(st.get_collection("red_config").unwrap().count(), 0);
+    }
+
+    /// A unique secret planted in `red.config` is never returned or scored
+    /// for a non-admin by any search surface, while an admin still finds it.
+    #[test]
+    fn search_surfaces_never_return_red_config_to_non_admins() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        const SECRET: &str = "zq7plantedsecretvalue";
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let resp = server.route(r);
+            (resp.status, without_query_echo(&resp.body))
+        };
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/secret.planted",
+                &format!(r#"{{"value":"{SECRET}"}}"#),
+                &boss
+            )
+            .0,
+            200
+        );
+        let runtime = &server.runtime;
+        let surfaces: Vec<(&str, String)> = vec![
+            ("/search", format!(r#"{{"query":"{SECRET}"}}"#)),
+            (
+                "/search",
+                format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
+            ),
+            ("/text/search", format!(r#"{{"query":"{SECRET}"}}"#)),
+            (
+                "/text/search",
+                format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
+            ),
+            ("/multimodal/search", format!(r#"{{"query":"{SECRET}"}}"#)),
+            ("/hybrid/search", format!(r#"{{"query":"{SECRET}"}}"#)),
+            ("/context", format!(r#"{{"query":"{SECRET}"}}"#)),
+        ];
+        for (path, body) in &surfaces {
+            let (status, text) = call("POST", path, body, &writer);
+            assert!(
+                !text.contains(SECRET),
+                "writer POST {path} {body} ({status}): {text}"
+            );
+        }
+        // Runtime entry points, with the writer identity installed.
+        {
+            let _identity = super::super::request_identity::RequestIdentityGuard::install(Some((
+                crate::auth::UserId::platform("writer"),
+                crate::auth::Role::Write,
+            )));
+            let text = runtime
+                .search_text(SECRET.to_string(), None, None, None, None, None, false)
+                .expect("text search");
+            assert!(
+                text.matches
+                    .iter()
+                    .all(|m| m.entity.kind.collection() != "red.config"),
+                "text search scored red.config"
+            );
+            let multimodal = runtime
+                .search_multimodal(SECRET.to_string(), None, None, None, None)
+                .expect("multimodal search");
+            assert!(multimodal
+                .matches
+                .iter()
+                .all(|m| m.entity.kind.collection() != "red.config"));
+            let context = runtime
+                .search_context(crate::application::SearchContextInput {
+                    query: SECRET.to_string(),
+                    field: None,
+                    vector: None,
+                    collections: None,
+                    graph_depth: None,
+                    graph_max_edges: None,
+                    max_cross_refs: None,
+                    follow_cross_refs: None,
+                    expand_graph: None,
+                    global_scan: Some(true),
+                    reindex: None,
+                    limit: None,
+                    min_score: None,
+                })
+                .expect("context search");
+            let context_entities = context
+                .tables
+                .iter()
+                .chain(&context.vectors)
+                .chain(&context.documents)
+                .chain(&context.key_values);
+            for found in context_entities {
+                assert_ne!(
+                    found.collection, "red.config",
+                    "context search scored red.config"
+                );
+                assert!(!format!("{:?}", found.entity).contains(SECRET));
+            }
+            assert!(runtime
+                .search_similar("red.config", &[1.0], 5, 0.0)
+                .is_err());
+            let scope = runtime.ai_scope();
+            assert!(scope
+                .visible_collections
+                .as_ref()
+                .is_some_and(|names| !names.iter().any(|n| n.starts_with("red."))));
+            let any = runtime
+                .execute_query("SELECT * FROM any")
+                .map(|r| format!("{:?}", r.result.records))
+                .unwrap_or_default();
+            assert!(!any.contains(SECRET), "FROM any surfaced red.config");
+        }
+        // The admin still searches its system collections.
+        let (_, admin_text) = call(
+            "POST",
+            "/text/search",
+            &format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
+            &boss,
+        );
+        assert!(
+            admin_text.contains(SECRET),
+            "admin text search: {admin_text}"
+        );
+    }
+
     #[test]
     fn review_3284b_residual_paths() {
         let (server, store) = server_with_open_store();

@@ -200,6 +200,10 @@ pub(super) fn scan_runtime_universal_source_records_limited(
     // the snapshot so worker threads see the same MVCC view instead of
     // defaulting to "no snapshot" (every row visible).
     let snapshot = capture_current_snapshot();
+    // `FROM any` must not surface system collections to a non-admin.
+    let hide_system = super::execution_context::system_collections_hidden_from_current_caller();
+    let readable =
+        |collection: &str| !hide_system || !super::impl_ddl::is_system_schema_name(collection);
     let budget_collections = (crate::runtime::function_budget::active()
         || db.store().config().resident_memory_bytes_max.is_some())
     .then(|| db.store().list_collections());
@@ -212,6 +216,9 @@ pub(super) fn scan_runtime_universal_source_records_limited(
             None => Vec::new(),
         };
         for collection in collections {
+            if !readable(collection) {
+                continue;
+            }
             let Some(manager) = store.get_collection(collection) else {
                 continue;
             };
@@ -244,7 +251,7 @@ pub(super) fn scan_runtime_universal_source_records_limited(
         .scan(snapshot.as_ref(), |_| true)
         .into_iter()
         .filter_map(|(collection, entity)| {
-            if !db.entity_visible_at_read(&collection, &entity) {
+            if !readable(&collection) || !db.entity_visible_at_read(&collection, &entity) {
                 return None;
             }
             let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(

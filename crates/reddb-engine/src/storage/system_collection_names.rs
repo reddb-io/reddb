@@ -3,9 +3,10 @@
 //! These names are persisted. This table alone does not migrate a store: a
 //! caller must reconcile its catalogue, WAL and manifest before publishing it.
 //!
-//! The retired `red_config` spelling of `red.config` is intentionally absent:
-//! stores that still carry it must first be opened (and, when both spellings
-//! hold rows, offline-reconciled) by 1.51.5, the last release that migrates it.
+//! The retired `red_config` spelling of `red.config` is intentionally absent.
+//! Stores last opened by 1.48.5+ already use `red.config`; a store that still
+//! carries `red_config` must first be opened (and, when both spellings hold
+//! rows, offline-reconciled) by 1.51.5, the last release that migrates it.
 
 pub const LEGACY_NAMES: &[(&str, &str)] = &[
     ("red_stats", "red.query.stats_catalog"),

@@ -1017,6 +1017,12 @@ fn config_key_read_allowed(
     let Some(store) = store else {
         return true;
     };
+    // Sensitive namespaces (`secret.`, `backup.`, `ai.`, ...) follow the same
+    // rule as `SHOW CONFIG`/`GET /config` redaction: only an admin reads
+    // them, whatever IAM policy says.
+    if sensitive_config_hidden_from(identity.map(|(_, role, _)| *role), key) {
+        return false;
+    }
     if !store.iam_authorization_enabled() {
         return true;
     }
@@ -1041,6 +1047,24 @@ fn config_key_read_allowed(
     store.check_policy_authz_with_role(&principal, "config:read", &resource, &ctx, *role)
 }
 
+/// A sensitive config key (see
+/// [`super::impl_login_protection::is_sensitive_config_key`]) is hidden from
+/// an authenticated non-admin. No identity means no authenticated caller
+/// (embedded or auth disabled), which keeps reading as before.
+fn sensitive_config_hidden_from(role: Option<crate::auth::Role>, key: &str) -> bool {
+    let bare = key.strip_prefix("red.config/").unwrap_or(key);
+    role.is_some_and(|role| !role.can_admin())
+        && super::impl_login_protection::is_sensitive_config_key(bare)
+}
+
+/// Whether the authenticated caller on this thread is barred from system
+/// collections (`red`, `red.*`, the retired `red_config`): an authenticated
+/// non-admin. Callers that fan out to worker threads must decide this on the
+/// request thread, where the identity is installed.
+pub(crate) fn system_collections_hidden_from_current_caller() -> bool {
+    current_auth_identity().is_some_and(|(_, role)| !role.can_admin())
+}
+
 /// Whether the current principal may read config `key` through the inline
 /// `$config`/`CONFIG()`/`KV('red.config', …)` resolver. Used by the db-fallback
 /// lookup paths that bypass [`current_config_value`] (#1743).
@@ -1048,7 +1072,13 @@ pub(crate) fn config_read_permitted(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     CURRENT_CONFIG_RESOLVER.with(|cell| match cell.borrow().as_ref() {
         Some(resolver) => resolver.can_read(&key),
-        None => !is_reserved_config_key(&key),
+        None => {
+            !is_reserved_config_key(&key)
+                && !sensitive_config_hidden_from(
+                    current_auth_identity().map(|(_, role)| role),
+                    &key,
+                )
+        }
     })
 }
 

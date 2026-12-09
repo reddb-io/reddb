@@ -146,10 +146,11 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "recover-paged-wal",
       summary: "Replay a supported pending WAL against an isolated copy",
-      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--json]",
+      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--reconcile-legacy-runtime-catalogs] [--json]",
       flags: vec![
         FlagSchema::new("source").with_description("Closed source .rdb; preserved unchanged"),
         FlagSchema::new("destination-dir").with_description("New output directory; must not exist"),
+        FlagSchema::boolean("reconcile-legacy-runtime-catalogs").with_description("On the isolated copy, reconcile duplicate legacy/canonical runtime catalogs (planner stats, index descriptors, queue groups, materialized-view definitions); also runs without pending WAL"),
       ],
     },
     CommandDef {

@@ -196,13 +196,14 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
     let payload = format!(
         r#"{{"name":"{name}","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"main","engine":"candle","dimensions":{dimensions},"status":"installed","pull_policy":"if_missing"}}"#
     );
-    EntityUseCases::new(rt)
-        .create_kv(reddb::application::CreateKvInput {
-            collection: "red.config".to_string(),
-            key: format!("ai.models.{name}"),
-            value: Value::text(payload),
-            metadata: Vec::new(),
-        })
+    // Model registry entries live in the config store, as production
+    // writes them; red.config is not a KV collection.
+    rt.db()
+        .store()
+        .try_set_config_tree(
+            &format!("ai.models.{name}"),
+            &reddb::json::Value::String(payload),
+        )
         .expect("register model entry");
 }
 

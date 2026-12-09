@@ -1,7 +1,9 @@
 //! #1743 — the inline `$config` / `CONFIG()` / `KV('red.config', …)` resolver
 //! must gate reads on `config:read`, mirroring the `$secret` sibling. An
 //! authenticated tenant without `config:read` is refused (deny → SQL NULL);
-//! a principal that holds `config:read` still reads the value.
+//! a principal that holds `config:read` still reads an ordinary key. A key in
+//! a sensitive namespace (`ai.`, `secret.`, `backup.`, …) stays NULL for any
+//! non-admin, by the same rule as `SHOW CONFIG` redaction (#3284).
 
 use std::sync::Arc;
 
@@ -66,7 +68,9 @@ fn inline_config_resolver_gates_on_config_read() {
     rt.execute_query("INSERT INTO t (id) VALUES (1)")
         .expect("insert t");
     rt.execute_query("SET CONFIG ai.openrouter.default.key = 'sk-secret'")
-        .expect("stage config key");
+        .expect("stage sensitive config key");
+    rt.execute_query("SET CONFIG app.feature.key = 'sk-secret'")
+        .expect("stage ordinary config key");
 
     // Wire IAM: `reader` holds `config:read`, `tenant` does not. The first
     // policy write flips `iam_authorization_enabled` on.
@@ -85,28 +89,46 @@ fn inline_config_resolver_gates_on_config_read() {
     attach(&auth, &UserId::platform("tenant"), &table_read);
     rt.set_auth_store(auth);
 
-    // Tenant without `config:read`: both inline paths deny → SQL NULL.
+    // Tenant without `config:read`: every inline path denies → SQL NULL.
     as_user("tenant", Role::Read, || {
-        assert!(
-            !resolver_matches(&rt, "$config.ai.openrouter.default.key"),
-            "$config read must be denied without config:read"
-        );
-        assert!(
-            !resolver_matches(&rt, "KV('red.config', 'ai.openrouter.default.key')"),
-            "KV('red.config', …) read must be denied without config:read"
-        );
+        for key in ["app.feature.key", "ai.openrouter.default.key"] {
+            for expr in [
+                format!("$config.{key}"),
+                format!("CONFIG('{key}')"),
+                format!("KV('red.config', '{key}')"),
+            ] {
+                assert!(
+                    !resolver_matches(&rt, &expr),
+                    "{expr} must be denied without config:read"
+                );
+            }
+        }
     });
 
-    // Principal with `config:read`: the value resolves through both paths.
+    // Principal with `config:read`: an ordinary key resolves through every
+    // path; a sensitive one stays hidden from a non-admin.
     as_user("reader", Role::Read, || {
-        assert!(
-            resolver_matches(&rt, "$config.ai.openrouter.default.key"),
-            "$config read must succeed with config:read"
-        );
-        assert!(
-            resolver_matches(&rt, "KV('red.config', 'ai.openrouter.default.key')"),
-            "KV('red.config', …) read must succeed with config:read"
-        );
+        for expr in [
+            "$config.app.feature.key",
+            "CONFIG('app.feature.key')",
+            "KV('red.config', 'app.feature.key')",
+        ] {
+            assert!(
+                resolver_matches(&rt, expr),
+                "{expr} must succeed with config:read"
+            );
+        }
+        for expr in [
+            "$config.ai.openrouter.default.key",
+            "CONFIG('ai.openrouter.default.key')",
+            "KV('red.config', 'ai.openrouter.default.key')",
+            "KV('RED.CONFIG', 'ai.openrouter.default.key')",
+        ] {
+            assert!(
+                !resolver_matches(&rt, expr),
+                "{expr} must stay NULL for a non-admin even with config:read"
+            );
+        }
         assert!(
             !resolver_matches(&rt, "KV('red_config', 'ai.openrouter.default.key')"),
             "the retired KV('red_config', …) spelling must never resolve"
