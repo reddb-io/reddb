@@ -12,6 +12,28 @@
 use super::impl_config_secret::seed_storage_deploy_config;
 use super::*;
 
+/// Cap on bytes held in the scratch directory: `REDDB_TEMP_MAX_BYTES`
+/// (`0` = no cap), else a quarter of the free space on its volume at open, so
+/// a runaway spill fails its query before the database's own writes do.
+fn scratch_limit_bytes(dir: &std::path::Path) -> Option<u64> {
+    if let Some(bytes) = std::env::var("REDDB_TEMP_MAX_BYTES")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+    {
+        return (bytes > 0).then_some(bytes);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let probe = dir.ancestors().find(|path| path.exists())?;
+        fs2::available_space(probe).ok().map(|free| free / 4)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 fn boot_cache_u64(
     store: &crate::storage::UnifiedStore,
     env: &HashMap<String, String>,
@@ -273,6 +295,27 @@ impl RedDBRuntime {
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
+        // Claim before opening so boot-time staging (restore, lease hydration)
+        // already lands there. The claim's own lock keeps a second process
+        // from emptying a directory that is still in use.
+        let scratch_dir = match (&options.scratch_dir, &options.data_path) {
+            (Some(dir), Some(data_path)) => Some(
+                reddb_file::host::ScratchDir::claim(dir, data_path, scratch_limit_bytes(dir))
+                    .map_err(|err| {
+                        RedDBError::InvalidConfig(format!(
+                            "scratch directory {}: {err}",
+                            dir.display()
+                        ))
+                    })?,
+            ),
+            (Some(dir), None) => {
+                return Err(RedDBError::InvalidConfig(format!(
+                    "scratch directory {} needs a data path",
+                    dir.display()
+                )))
+            }
+            (None, _) => None,
+        };
         let db = Arc::new(RedDB::open_with_options(&options).map_err(|err| {
             match err.downcast::<crate::storage::StoreError>() {
                 Ok(store_err) => RedDBError::from(*store_err),
@@ -593,7 +636,22 @@ impl RedDBRuntime {
                     // never writes the slow-query log as a sibling of the
                     // `.rdb`. Route to a process-unique temp dir when embedded,
                     // regardless of the data path.
-                    let fallback_dir = if embedded_single_file || options.read_only {
+                    // A server (one that owns a scratch directory) keeps even
+                    // this fallback on its data volume, beside the audit log.
+                    let server_logs = options
+                        .scratch_dir
+                        .as_ref()
+                        .and(options.data_path.as_deref())
+                        .and_then(|data_path| {
+                            reddb_file::layout::audit_log_path_in(
+                                &reddb_file::layout::support_dir_for(data_path),
+                            )
+                            .parent()
+                            .map(std::path::Path::to_path_buf)
+                        });
+                    let fallback_dir = if let Some(server_logs) = server_logs {
+                        server_logs
+                    } else if embedded_single_file || options.read_only {
                         reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
                             .join(format!("slow-{}", reddb_file::host::instance_id()))
@@ -658,6 +716,7 @@ impl RedDBRuntime {
                 chain_integrity_broken: parking_lot::Mutex::new(HashMap::new()),
                 integrity_tombstones: parking_lot::Mutex::new(Vec::new()),
                 integrity_tombstones_state: std::sync::atomic::AtomicU8::new(0),
+                _scratch_dir: scratch_dir,
             }),
         };
 

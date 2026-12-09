@@ -123,9 +123,7 @@ impl StorageLayout {
     /// Default audit-log destination for this tier, before any override.
     pub fn default_audit_log_in(self, support_dir: &Path) -> LogDestination {
         match self {
-            Self::Performance | Self::Max => {
-                LogDestination::File(support_dir.join("logs").join("audit.log"))
-            }
+            Self::Performance | Self::Max => LogDestination::File(audit_log_path_in(support_dir)),
             Self::Minimal | Self::Standard => LogDestination::Stderr,
         }
     }
@@ -379,6 +377,11 @@ pub fn sidecar_file_name(path: &Path, extension: &str) -> String {
         .and_then(|name| name.to_str())
         .unwrap_or(DEFAULT_DATABASE_FILE_NAME)
         .to_string()
+}
+
+/// Durable audit log inside a store's support directory.
+pub fn audit_log_path_in(support_dir: &Path) -> PathBuf {
+    support_dir.join("logs").join("audit.log")
 }
 
 pub fn support_dir_for(data_path: &Path) -> PathBuf {

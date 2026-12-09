@@ -46,7 +46,7 @@ pub fn spill_file_name(segment: &str, pid: u32) -> String {
 }
 
 pub fn default_spill_dir() -> PathBuf {
-    std::env::temp_dir().join(DEFAULT_SPILL_DIR_NAME)
+    crate::host::scratch_dir().join(DEFAULT_SPILL_DIR_NAME)
 }
 
 pub fn is_spill_file_path(path: &Path) -> bool {

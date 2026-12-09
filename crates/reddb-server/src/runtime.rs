@@ -1517,6 +1517,8 @@ struct RuntimeInner {
     integrity_tombstones:
         parking_lot::Mutex<Vec<crate::runtime::integrity_tombstone::TombstoneRange>>,
     integrity_tombstones_state: std::sync::atomic::AtomicU8,
+    /// Exclusive claim on `RedDBOptions::scratch_dir`; released last.
+    _scratch_dir: Option<reddb_file::host::ScratchDir>,
 }
 
 #[derive(Clone)]
