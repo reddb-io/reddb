@@ -4,5 +4,5 @@
   "private": true,
   "type": "module",
   "scripts": { "build": "node build.mjs" },
-  "devDependencies": { "entities": "9.0.0", "marked": "15.0.12", "pagefind": "1.6.0" }
+  "devDependencies": { "entities": "9.0.0", "marked": "15.0.12", "pagefind": "1.6.0", "parse5": "8.0.0" }
 }

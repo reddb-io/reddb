@@ -2,8 +2,8 @@
 <p class="lead">A collection is a named set of data. Its model determines how records are organized and which operations you can run. For example, <code>flight_network</code> uses the <code>graph</code> model to connect airports by directed flight legs.</p>
 <p>Use an empty tutorial database on RedDB server 1.51.0 for the declarations below. To run queries against prepared collections, jump to the <a href="#browser-examples">airport examples in your browser</a>.</p>
 <h2 id="catalog">Inspect the catalog</h2>
-<pre><code class="language-sql">SELECT name, model FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
 <p>The <code>model</code> column identifies the collection contract. For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="{{page:types}}">column type reference</a> for the values each type accepts. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
+<pre><code class="language-sql">SELECT name, model FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
 <h2 id="records">Tables and documents</h2>
 <p>A <strong>table</strong> gives each airport the same columns. A <strong>document</strong> can carry a nested arrival guide whose fields vary by airport. To see the difference, <a href="#airport-tables">read a Lisbon airport row</a>, then <a href="#airport-documents">inspect its arrival document</a>.</p>
 <pre><code class="language-sql">CREATE TABLE airports (code TEXT, city TEXT);

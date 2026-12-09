@@ -28,6 +28,7 @@ function syncPanels() {
     document.body.classList.toggle('menu-closed', !showMenu)
     for (const button of document.querySelectorAll('[data-menu]')) button.setAttribute('aria-expanded', String(showMenu))
   }
+  document.dispatchEvent(new Event('reddb:contents-state'))
   main.inert = mobile.matches && showMenu
 }
 
@@ -46,13 +47,14 @@ function setMenu(open) {
 
 function toggleMenu() { setMenu(!(mobile.matches ? mobileMenu : desktopMenu)) }
 
+document.addEventListener('reddb:toggle-contents', toggleMenu)
 for (const b of document.querySelectorAll('[data-menu]')) b.addEventListener('click', toggleMenu)
 document.addEventListener('click', event => {
   if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
   const path = event.composedPath()
   const link = path.find(node => node instanceof HTMLAnchorElement)
   if (!link || link.origin !== location.origin) return
-  if (path.some(node => node instanceof Element && node.matches('.rail, [data-bottom-navigation]'))) {
+  if (path.some(node => node instanceof Element && node.matches('.rail, .section-picker, [data-bottom-navigation]'))) {
     if (document.body.classList.contains('menu-closed') && link.matches('.selected, [aria-current="page"]')) {
       event.preventDefault()
       setMenu(true)

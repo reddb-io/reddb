@@ -92,7 +92,7 @@ test('every indexed result resolves to a published documentation section', async
         paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
       }
       for (const [path, anchors] of paths) {
-        if (!/^(types|algorithms|guide)\//.test(path) && path !== 'reference/directed-path-edges/') { failures.push(path); continue }
+        if (!/^(types|algorithms|guide|reference|engine|deployment)\//.test(path)) { failures.push(path); continue }
         const response = await fetch(new URL(path, root))
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
         const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
@@ -100,7 +100,7 @@ test('every indexed result resolves to a published documentation section', async
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
+    const expected = ['engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
       ...['collection-models', 'drivers', 'postgresql', 'embedded', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
@@ -165,7 +165,7 @@ test('directed path reference opens a shareable private graph experiment', async
     const downloads = []
     page.on('request', request => { if (/\.wasm(?:$|\?)|flight-sample.*\.gz/.test(request.url())) downloads.push(request.url()) })
     await page.goto(url)
-    await page.getByRole('link', { name: /^Reference / }).click()
+    await page.getByRole('link', { name: /^Queries / }).click()
     await page.locator('article').getByRole('link', { name: 'Directed path queries' }).click()
     await page.locator('article #empty-result').waitFor()
     assert.deepEqual(downloads, [])
@@ -1048,7 +1048,7 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
     assert.equal(new Set(colors).size, 3)
     assert.equal(await blocks.filter({ hasText: 'JavaScript' }).locator('[class^="sql-"]').count(), 0)
     await page.goto(url + 'types/geo/')
-    assert.ok(await page.locator('article > pre code.language-sql .sql-keyword').count() > 0)
+    assert.ok(await page.locator('article .reader-examples > pre code.language-sql .sql-keyword').count() > 0)
     assert.ok(await page.locator('figure[data-example] code .sql-keyword').count() > 0)
   } finally { await page.close() }
 })
@@ -1115,16 +1115,14 @@ test('Getting started leads from the hero to the browser example and local setup
     await hero.getByRole('link', { name: /Get started/i }).click()
     await page.getByRole('heading', { name: 'Getting started', level: 1 }).waitFor()
     const sidebar = page.locator('#sidebar')
-    const guide = sidebar.getByRole('navigation', { name: 'Guide', exact: true })
+    const guide = sidebar.getByRole('navigation', { name: 'Introduction', exact: true })
     const topics = sidebar.getByRole('navigation', { name: 'On this page' })
     await topics.waitFor()
-    assert.deepEqual(await guide.getByRole('link').allInnerTexts(), ['Getting started', 'Collection models', 'Language drivers', 'PostgreSQL connections'])
-    const deployments = sidebar.getByRole('navigation', { name: 'Deployment', exact: true })
-    assert.deepEqual(await deployments.getByRole('link').allInnerTexts(), ['Embedded', 'Server and read replicas', 'Cluster', 'Serverless'])
+    assert.deepEqual(await guide.getByRole('link').allInnerTexts(), ['Getting started'])
     assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'Getting started')
     const headings = await page.locator('article h2[id]').evaluateAll(nodes => nodes.map(h => [h.id, h.textContent]))
     assert.equal(headings[0][0], 'collections')
-    assert.equal(await sidebar.getByRole('link').count(), headings.length + 8)
+    assert.equal(await sidebar.getByRole('link').count(), headings.length + 1)
     for (const [id, label] of headings) {
       await topics.getByRole('link', { name: label, exact: true }).click()
       assert.equal(await page.locator('article :target').getAttribute('id'), id)
@@ -1134,9 +1132,12 @@ test('Getting started leads from the hero to the browser example and local setup
     await page.locator('[data-table-explorer] tbody tr').first().waitFor()
     assert.deepEqual(await cells(page), ['LIS'])
     await closeExplorer(page)
-    await guide.getByRole('link', { name: 'PostgreSQL connections' }).click()
-    assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'PostgreSQL connections')
-    await guide.getByRole('link', { name: 'Getting started' }).click()
+    const rail = page.locator('[data-sidebar-rail]')
+    await rail.getByRole('link', { name: 'Drivers' }).click()
+    const drivers = sidebar.getByRole('navigation', { name: 'Drivers', exact: true })
+    await drivers.getByRole('link', { name: 'PostgreSQL connections' }).click()
+    assert.equal(await drivers.locator('[aria-current="page"]').innerText(), 'PostgreSQL connections')
+    await rail.getByRole('link', { name: 'Introduction' }).click()
     await page.waitForLoadState('load')
     await page.setViewportSize({ width: 375, height: 780 })
     const mobileTopics = page.locator('article').getByRole('navigation', { name: 'On this page' })
@@ -1219,7 +1220,7 @@ test('the native rail fills its reader column down to the console and scrolls on
       assert.ok(Math.abs(nav.y + nav.height - panel.y) <= 1)
       assert.equal((await page.locator('#sidebar').boundingBox()).x, nav.x + nav.width)
     }
-    await rail.getByRole('link', { name: 'Guide' }).press('End')
+    await rail.getByRole('link', { name: 'Introduction' }).press('End')
     const last = await rail.getByRole('link', { name: 'Lab' }).boundingBox()
     const nav = await rail.boundingBox()
     assert.ok(last.y >= nav.y && last.y + last.height <= nav.y + nav.height)
@@ -1260,12 +1261,16 @@ test('the rail and dock can reopen contents on the current page or in another se
       const toggle = page.getByRole('button', { name: 'Toggle contents', includeHidden: true })
       if (width === 375) await toggle.click()
       await menu.getByRole('button', { name: 'Hide contents' }).click()
-      await rail.getByRole('link', { name: 'Guide' }).press('Enter')
+      if (width === 375) await rail.getByRole('button', { name: 'Contents' }).press('Enter')
+      else await rail.getByRole('link', { name: 'Drivers' }).press('Enter')
       assert.equal(page.url(), path)
       assert.equal(await menu.isVisible(), true)
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
       await menu.getByRole('button', { name: 'Hide contents' }).click()
-      await rail.getByRole('link', { name: 'Column types' }).click()
+      if (width === 375) {
+        await rail.getByRole('button', { name: 'Contents' }).click()
+        await menu.locator('.section-picker').getByRole('link', { name: 'Types' }).click()
+      } else await rail.getByRole('link', { name: 'Types' }).click()
       await page.waitForURL(url + 'types/')
       await menu.getByRole('link', { name: 'Geo Types' }).waitFor()
       await menu.getByRole('button', { name: 'Hide contents' }).click()
@@ -1273,6 +1278,35 @@ test('the rail and dock can reopen contents on the current page or in another se
       assert.equal(await menu.isVisible(), false)
     } finally { await page.close() }
   }
+})
+
+test('the reader keeps graph SQL beside its contract and returns it to reading order on mobile', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  try {
+    await page.goto(url + 'guide/collection-models/#graph')
+    const rail = page.locator('[data-sidebar-rail]')
+    const sections = ['Introduction', 'Collections', 'Types', 'Queries', 'Engine', 'Drivers', 'Deployment', 'Lab']
+    assert.deepEqual(await rail.locator('[data-sidebar-rail-label]').allTextContents(), sections)
+    assert.equal(await rail.locator('[data-sidebar-rail-item] svg').count(), sections.length)
+    const pair = page.locator('.reader-pair').filter({ has: page.locator('#graph') })
+    const prose = pair.locator('.reader-prose'), example = pair.locator('.reader-examples')
+    assert.match(await example.textContent(), /CREATE GRAPH routes/)
+    const left = await prose.boundingBox(), right = await example.boundingBox()
+    assert.ok(right.x >= left.x + left.width && right.y < left.y + left.height)
+    await page.getByRole('button', { name: 'Explore data' }).click()
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    await drawer.waitFor()
+    assert.equal(await example.isVisible(), false)
+    assert.ok(Math.abs((await drawer.boundingBox()).x - right.x) < 2)
+    await closeExplorer(page)
+    assert.equal(await example.isVisible(), true)
+    await page.setViewportSize({ width: 375, height: 780 })
+    const narrow = await prose.boundingBox(), inline = await example.boundingBox()
+    assert.ok(inline.y >= narrow.y + narrow.height - 1)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await page.locator('[data-bottom-navigation]').getByRole('button', { name: 'Contents' }).click()
+    assert.deepEqual(await page.locator('.section-picker a').allTextContents(), sections)
+  } finally { await page.close() }
 })
 
 test('reader controls, editable results, recovery and independent tabs', async () => {
@@ -1352,7 +1386,8 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   await dock.waitFor()
   const { y, height } = await dock.boundingBox()
   assert.equal(Math.round(y + height), 780)
-  await rail.getByRole('link', { name: 'Column types' }).click()
+  await rail.getByRole('button', { name: 'Contents' }).click()
+  await page.locator('.section-picker').getByRole('link', { name: 'Types' }).click()
   await page.getByRole('navigation', { name: 'Documentation menu' }).getByRole('link', { name: 'Geo Types' }).click()
   await page.locator('[data-run]').click()
   await finished(page)
@@ -1396,8 +1431,8 @@ test('mobile reader keeps the console and every dock action in separate touch ar
     await toggle.tap()
     await toggle.tap()
     assert.equal(await panel.isVisible(), false)
-    await dock.getByRole('link', { name: 'Column types' }).tap()
-    await page.waitForURL(url + 'types/')
+    await dock.getByRole('link', { name: 'Queries' }).tap()
+    await page.waitForURL(url + 'reference/')
     await page.setViewportSize({ width: 1024, height: 768 })
     await page.getByRole('button', { name: /Developer console/i }).waitFor()
     assert.equal(await dock.isVisible(), false)
@@ -1415,7 +1450,7 @@ test('narrow dock keeps its captions inside each action and switches between con
     const dock = page.locator('[data-bottom-navigation]')
     const actions = dock.locator('[data-nav-item]')
     await dock.waitFor()
-    assert.equal(await actions.count(), 6)
+    assert.deepEqual(await actions.locator('[data-nav-label]').allTextContents(), ['Contents', 'Collections', 'Queries', 'Lab', 'Console'])
     assert.equal(await dock.getByRole('link', { name: 'Overview' }).count(), 0)
     for (const action of await actions.all()) {
       const label = await action.locator('[data-nav-label]').boundingBox()
@@ -1423,7 +1458,7 @@ test('narrow dock keeps its captions inside each action and switches between con
       assert.ok(box.width >= 44 && box.height >= 44, 'Every dock action is a touch target')
       assert.ok(label.x >= box.x - 1 && label.x + label.width <= box.x + box.width + 1, 'Caption fits its action')
     }
-    const guide = dock.getByRole('link', { name: 'Guide' })
+    const guide = dock.getByRole('button', { name: 'Contents' })
     const consoleToggle = dock.getByRole('button', { name: 'Console' })
     const menu = page.locator('#sidebar')
     await guide.tap()

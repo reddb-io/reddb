@@ -2,10 +2,10 @@
 <p class="lead"><code>directed_path_edges</code> returns one row per edge on one directed path from a set of source labels to a set of target labels. BFS minimizes the edge count. Dijkstra minimizes the sum of native edge weights.</p>
 <p>This contract applies to the browser lab’s pinned <code>@reddb-io/browser@0.9.1-directed-path.1</code> build.</p>
 <h2 id="signature">Signature and arguments</h2>
+<p><code>graph</code> names a graph collection. Pass <code>'bfs'</code> or <code>'dijkstra'</code> as the algorithm. Each remaining argument is a SQL string containing a JSON array of node labels. The optional fifth array restricts the entire path, including its endpoints, to the listed labels. Repeated input labels count once.</p>
 <pre><code class="language-sql">SELECT * FROM directed_path_edges(
   graph, algorithm, sources_json, targets_json [, allowed_json]
 ) ORDER BY step</code></pre>
-<p><code>graph</code> names a graph collection. Pass <code>'bfs'</code> or <code>'dijkstra'</code> as the algorithm. Each remaining argument is a SQL string containing a JSON array of node labels. The optional fifth array restricts the entire path, including its endpoints, to the listed labels. Repeated input labels count once.</p>
 <pre><code class="language-sql">SELECT * FROM directed_path_edges(
   flight_network, 'dijkstra', '["LIS"]', '["CIA","FCO"]'
 ) ORDER BY step</code></pre>
