@@ -1223,6 +1223,18 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
+    // ── FAST PATH: `WHERE rid IN (...)` resolves O(k) candidates directly ──
+    if !is_universal_query_source(&query.table) {
+        if let Some(candidate_ids) =
+            super::helpers::extract_entity_ids_in_from_filter(&effective_filter)
+        {
+            if candidate_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            return execute_table_plan_with_candidates(db, query, Some(&candidate_ids));
+        }
+    }
+
     let requires_mvcc_index_fallback =
         crate::runtime::impl_core::current_snapshot_requires_index_fallback();
 

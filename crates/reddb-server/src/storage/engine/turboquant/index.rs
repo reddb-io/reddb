@@ -102,14 +102,24 @@ impl TurboQuantIndex {
             })
             .collect::<Result<Vec<_>, E>>()?;
         check(0)?;
-        results.sort_by(|left, right| {
+        let cmp = |left: &TurboSearchResult, right: &TurboSearchResult| {
             right
                 .score
                 .partial_cmp(&left.score)
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| left.entity_id.raw().cmp(&right.entity_id.raw()))
-        });
-        results.truncate(k);
+        };
+        if k == 0 {
+            results.clear();
+        } else if k < results.len() {
+            // Partition in O(N) and sort only the top-k prefix in O(k log k)
+            // instead of sorting all N scored vectors in O(N log N).
+            results.select_nth_unstable_by(k - 1, cmp);
+            results.truncate(k);
+            results.sort_unstable_by(cmp);
+        } else {
+            results.sort_unstable_by(cmp);
+        }
         check(0)?;
         Ok(results)
     }

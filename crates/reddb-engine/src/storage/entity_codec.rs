@@ -450,14 +450,14 @@ pub(super) fn read_entity_from_reader(
             } else {
                 HashMap::new()
             };
-            EntityData::TimeSeries(TimeSeriesData {
+            EntityData::TimeSeries(Box::new(TimeSeriesData {
                 metric,
                 timestamp_ns,
                 value,
                 series_id,
                 tags,
                 fields,
-            })
+            }))
         }
         5 => EntityData::QueueMessage(QueueMessageData {
             payload: reader.value()?,

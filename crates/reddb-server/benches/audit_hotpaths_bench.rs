@@ -1,0 +1,597 @@
+//! Comprehensive before/after performance study benchmark for RedDB hot paths.
+//! Run with: cargo bench -p reddb-io-server --bench audit_hotpaths_bench
+
+use reddb_engine::storage::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+use reddb_engine::storage::entity_cache::EntityCache;
+use reddb_engine::storage::page::{Page, PageType};
+use reddb_engine::storage::page_cache::PageCache;
+use reddb_engine::storage::segment::{GrowingSegment, SegmentConfig, UnifiedSegment};
+use reddb_server::server::{RedDBServer, ServerOptions};
+use reddb_server::storage::engine::distance::DistanceMetric;
+use reddb_server::storage::engine::turboquant::index::TurboQuantIndex;
+use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_types::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn stats_ms(samples: &mut [Duration]) -> (f64, f64, f64) {
+    samples.sort_unstable();
+    let p50 = samples[samples.len().div_ceil(2) - 1].as_secs_f64() * 1e3;
+    let p95 = samples[(95 * samples.len()).div_ceil(100) - 1].as_secs_f64() * 1e3;
+    let mean = samples.iter().map(|d| d.as_secs_f64() * 1e3).sum::<f64>() / samples.len() as f64;
+    (p50, p95, mean)
+}
+
+fn stats_us(samples: &mut [Duration]) -> (f64, f64, f64) {
+    let (p50, p95, mean) = stats_ms(samples);
+    (p50 * 1e3, p95 * 1e3, mean * 1e3)
+}
+
+fn bench_memory_layout() {
+    let val_sz = std::mem::size_of::<Value>();
+    let kind_sz = std::mem::size_of::<EntityKind>();
+    let data_sz = std::mem::size_of::<EntityData>();
+    let row_sz = std::mem::size_of::<RowData>();
+    let ent_sz = std::mem::size_of::<UnifiedEntity>();
+    let est_100k_rows_mb = ((ent_sz + 10 * val_sz) * 100_000) as f64 / (1024.0 * 1024.0);
+    println!(
+        "[01_memory_layout] Value={}B EntityKind={}B EntityData={}B RowData={}B UnifiedEntity={}B est_100k_10col_rows={:.2}MiB",
+        val_sz, kind_sz, data_sz, row_sz, ent_sz, est_100k_rows_mb
+    );
+}
+
+fn bench_sealed_hypertable_unfiltered() {
+    const HOUR_NS: u64 = 3_600_000_000_000;
+    const ROWS_PER_HOUR: u64 = 10_000;
+    const BATCH: u64 = 250;
+    const SAMPLES: usize = 9;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let options = RedDBOptions::persistent(dir.path().join("sealed.rdb"))
+        .with_bounded_disk_residency(true)
+        .with_memory_budget(64 << 20)
+        .with_auto_checkpoint(0);
+
+    {
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query(
+            "CREATE HYPERTABLE events TIME_COLUMN emitted CHUNK_INTERVAL '1h' NO COLUMNAR",
+        )
+        .expect("create hypertable");
+        let body = "sensor telemetry payload reading from station alpha ".repeat(4);
+        for hour in 0..2 {
+            for batch in (0..ROWS_PER_HOUR).step_by(BATCH as usize) {
+                let end = (batch + BATCH).min(ROWS_PER_HOUR);
+                let tuples = (batch..end)
+                    .map(|seq| format!("({}, {seq}, '{body}')", hour * HOUR_NS + seq))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO events (emitted, seq, body) VALUES {tuples}"
+                ))
+                .expect("insert batch");
+            }
+        }
+        rt.compact_append_only_history("events")
+            .expect("compact sealed blocks");
+        rt.checkpoint().expect("checkpoint");
+    }
+
+    let rt = RedDBRuntime::with_options(options).expect("reopen");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable cache");
+
+    // Non-time-filtered COUNT(*) with WHERE on seq (no time_filter -> hits SealedBlockCache=None bug!)
+    let q_seq = "SELECT COUNT(*) AS n FROM events WHERE seq >= 5000";
+    // Warmup
+    let warm = rt.execute_query(q_seq).expect("warmup seq count");
+    assert_eq!(warm.result.records[0].get("n"), Some(&Value::Integer(10_000)));
+
+    let mut samples_seq = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        let res = rt.execute_query(q_seq).expect("seq count");
+        samples_seq.push(t0.elapsed());
+        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(10_000)));
+    }
+    let (p50, p95, mean) = stats_ms(&mut samples_seq);
+    println!(
+        "[02a_sealed_count_no_time_filter] p50={:.3}ms p95={:.3}ms mean={:.3}ms (20k rows, WHERE seq>=5000)",
+        p50, p95, mean
+    );
+
+    // Time-filtered COUNT(*) across wide window (for comparison)
+    let q_time = format!(
+        "SELECT COUNT(*) AS n FROM events WHERE emitted >= 1000 AND emitted <= {}",
+        HOUR_NS + 9000
+    );
+    let _ = rt.execute_query(&q_time).expect("warmup time count");
+    let mut samples_time = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        let res = rt.execute_query(&q_time).expect("time count");
+        samples_time.push(t0.elapsed());
+        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(18_001)));
+    }
+    let (p50, p95, mean) = stats_ms(&mut samples_time);
+    println!(
+        "[02b_sealed_count_with_time_filter] p50={:.3}ms p95={:.3}ms mean={:.3}ms (20k rows, time window)",
+        p50, p95, mean
+    );
+}
+
+fn send_http_post_keepalive(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    path: &str,
+    body: &str,
+) -> usize {
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write req");
+    stream.flush().expect("flush req");
+
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).expect("read status");
+    assert!(
+        status_line.contains("200"),
+        "unexpected status: {status_line}"
+    );
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read hdr");
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_len = rest.trim().parse().expect("parse content-length");
+        }
+    }
+    let mut resp_buf = vec![0u8; content_len];
+    reader.read_exact(&mut resp_buf).expect("read body");
+    content_len
+}
+
+fn bench_http_post_query() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable cache");
+    rt.execute_query("CREATE TABLE users (id BIGINT, name TEXT, score BIGINT)")
+        .expect("create users");
+    rt.execute_query("CREATE INDEX idx_users_id ON users (id)")
+        .expect("create idx");
+    let tuples = (0..1000)
+        .map(|i| format!("({i}, 'user_{i}', {})", i * 10))
+        .collect::<Vec<_>>()
+        .join(",");
+    rt.execute_query(&format!(
+        "INSERT INTO users (id, name, score) VALUES {tuples}"
+    ))
+    .expect("seed users");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = RedDBServer::with_options(rt, ServerOptions::default());
+    let _handle = server.serve_in_background_on(listener);
+    std::thread::sleep(Duration::from_millis(80));
+
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream.set_nodelay(true).expect("nodelay");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+    // 1. SELECT 1 (trivial scalar)
+    let body_trivial = r#"{"query":"SELECT 1"}"#;
+    for _ in 0..30 {
+        send_http_post_keepalive(&mut stream, &mut reader, "/query", body_trivial);
+    }
+    let mut samples_1 = Vec::with_capacity(400);
+    for _ in 0..400 {
+        let t0 = Instant::now();
+        let _ = send_http_post_keepalive(&mut stream, &mut reader, "/query", body_trivial);
+        samples_1.push(t0.elapsed());
+    }
+    let (p50, p95, mean) = stats_us(&mut samples_1);
+    println!(
+        "[03a_http_post_select_1] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
+        p50,
+        p95,
+        mean,
+        1e6 / mean
+    );
+
+    // 2. Parameterized indexed SELECT
+    let body_indexed =
+        r#"{"query":"SELECT id, name, score FROM users WHERE id = $1","params":[42]}"#;
+    for _ in 0..30 {
+        send_http_post_keepalive(&mut stream, &mut reader, "/query", body_indexed);
+    }
+    let mut samples_2 = Vec::with_capacity(400);
+    for _ in 0..400 {
+        let t0 = Instant::now();
+        let _ = send_http_post_keepalive(&mut stream, &mut reader, "/query", body_indexed);
+        samples_2.push(t0.elapsed());
+    }
+    let (p50, p95, mean) = stats_us(&mut samples_2);
+    println!(
+        "[03b_http_post_select_indexed] p50={:.1}us p95={:.1}us mean={:.1}us ops/s={:.0}",
+        p50,
+        p95,
+        mean,
+        1e6 / mean
+    );
+}
+
+fn bench_where_rid_in() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable cache");
+    rt.execute_query("CREATE TABLE items (code BIGINT, label TEXT)")
+        .expect("create items");
+    for batch in (0..20_000).step_by(500) {
+        let tuples = (batch..batch + 500)
+            .map(|i| format!("({i}, 'item_label_{i}')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        rt.execute_query(&format!("INSERT INTO items (code, label) VALUES {tuples}"))
+            .expect("insert items");
+    }
+    // Grab 6 actual rids spread across the table
+    let probe = rt
+        .execute_query("SELECT rid FROM items WHERE code IN (10, 500, 2500, 9999, 15000, 19999)")
+        .expect("probe rids");
+    let rids: Vec<u64> = probe
+        .result
+        .records
+        .iter()
+        .filter_map(|r| match r.get("rid") {
+            Some(Value::UnsignedInteger(v)) => Some(*v),
+            Some(Value::Integer(v)) => Some(*v as u64),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rids.len(), 6);
+    let rid_list = rids
+        .iter()
+        .map(|r| r.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let q = format!("SELECT rid, code, label FROM items WHERE rid IN ({rid_list})");
+
+    let warm = rt.execute_query(&q).expect("warm rid in");
+    assert_eq!(warm.result.records.len(), 6);
+
+    let mut samples = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let t0 = Instant::now();
+        let res = rt.execute_query(&q).expect("rid in");
+        samples.push(t0.elapsed());
+        assert_eq!(res.result.records.len(), 6);
+    }
+    let (p50, p95, mean) = stats_us(&mut samples);
+    println!(
+        "[04_where_rid_in_20k_rows] p50={:.1}us p95={:.1}us mean={:.1}us (6 rids out of 20k)",
+        p50, p95, mean
+    );
+}
+
+fn bench_insert_on_conflict() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    rt.execute_query("CREATE TABLE accounts (id BIGINT, email TEXT, name TEXT)")
+        .expect("create accounts");
+    rt.execute_query("CREATE UNIQUE INDEX idx_accounts_email ON accounts (email)")
+        .expect("create unique idx");
+    for batch in (0..5_000).step_by(500) {
+        let tuples = (batch..batch + 500)
+            .map(|i| format!("({i}, 'user{i}@example.com', 'User {i}')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        rt.execute_query(&format!(
+            "INSERT INTO accounts (id, email, name) VALUES {tuples}"
+        ))
+        .expect("seed accounts");
+    }
+
+    // 50 conflict hits + 50 fresh inserts
+    let t0 = Instant::now();
+    for i in 0..50 {
+        let q = format!(
+            "INSERT INTO accounts (id, email, name) VALUES ({}, 'user{}@example.com', 'Dup') ON CONFLICT (email) DO NOTHING",
+            10_000 + i,
+            i * 50
+        );
+        rt.execute_query(&q).expect("on conflict hit");
+    }
+    for i in 0..50 {
+        let q = format!(
+            "INSERT INTO accounts (id, email, name) VALUES ({}, 'fresh{}@example.com', 'Fresh') ON CONFLICT (email) DO NOTHING",
+            20_000 + i,
+            i
+        );
+        rt.execute_query(&q).expect("on conflict miss");
+    }
+    let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "[05_insert_on_conflict_5k_rows] total_100_ops={:.2}ms avg={:.3}ms/op (50 hits + 50 misses)",
+        total_ms,
+        total_ms / 100.0
+    );
+}
+
+fn bench_graph_adjacency_index() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    rt.execute_query("CREATE GRAPH social").expect("create graph");
+    // Insert 400 nodes first
+    for i in 1..=400u64 {
+        rt.execute_query(&format!(
+            "INSERT INTO social NODE (label, name) VALUES ('Person', 'p_{i}')"
+        ))
+        .expect("insert node");
+    }
+    let node_ids: Vec<u64> = rt
+        .execute_query("SELECT rid FROM social")
+        .expect("list nodes")
+        .result
+        .records
+        .iter()
+        .filter_map(|r| match r.get("rid") {
+            Some(Value::UnsignedInteger(v)) => Some(*v),
+            Some(Value::Integer(v)) => Some(*v as u64),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(node_ids.len(), 400);
+
+    let t0 = Instant::now();
+    for e in 0..1_000usize {
+        let src = node_ids[e % 400];
+        let dst = node_ids[(e * 7 + 13) % 400];
+        rt.execute_query(&format!(
+            "INSERT INTO social EDGE (label, from_rid, to_rid) VALUES ('FOLLOWS', {src}, {dst})"
+        ))
+        .expect("insert edge");
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "[06_graph_edge_insert_1k] total={:.2}ms avg={:.2}us/edge (400 nodes, 1k edges)",
+        elapsed_ms,
+        elapsed_ms * 1e3 / 1000.0
+    );
+}
+
+fn bench_entity_cache() {
+    let cache = Arc::new(EntityCache::new());
+    let schema = Arc::new(vec!["id".to_string(), "name".to_string()]);
+    for i in 1..=10_000u64 {
+        let mut row = RowData::new(vec![Value::Integer(i as i64), Value::text("alice")]);
+        row.schema = Some(Arc::clone(&schema));
+        let ent = UnifiedEntity::new(
+            EntityId::new(i),
+            EntityKind::TableRow {
+                table: Arc::from("users"),
+                row_id: i,
+            },
+            EntityData::Row(row),
+        );
+        cache.insert(i, ("users".to_string(), ent));
+    }
+
+    // 1-thread
+    let t0 = Instant::now();
+    let mut hits = 0usize;
+    for i in 0..50_000u64 {
+        if cache.get((i % 9_000) + 1).is_some() {
+            hits += 1;
+        }
+    }
+    let st_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(hits > 40_000);
+
+    // 6-thread concurrent hits
+    let t1 = Instant::now();
+    let handles: Vec<_> = (0..6u64)
+        .map(|tid| {
+            let c = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let mut h = 0usize;
+                for i in 0..50_000u64 {
+                    if c.get(((i + tid * 131) % 9_000) + 1).is_some() {
+                        h += 1;
+                    }
+                }
+                h
+            })
+        })
+        .collect();
+    let total_hits: usize = handles.into_iter().map(|h| h.join().expect("join")).sum();
+    let mt_ms = t1.elapsed().as_secs_f64() * 1e3;
+    assert!(total_hits > 200_000);
+    println!(
+        "[07_entity_cache_hits] 1t_50k={:.2}ms ({:.0} ops/s) | 6t_300k={:.2}ms ({:.0} ops/s)",
+        st_ms,
+        50_000.0 / (st_ms / 1e3),
+        mt_ms,
+        300_000.0 / (mt_ms / 1e3)
+    );
+}
+
+fn bench_page_cache() {
+    let cache = Arc::new(PageCache::new(1024));
+    for pid in 1..=1024u32 {
+        let mut p = Page::new(PageType::BTreeLeaf, pid);
+        p.as_bytes_mut()[32] = (pid & 0xff) as u8;
+        let _ = cache.insert(pid, p);
+    }
+
+    // 1-thread
+    let t0 = Instant::now();
+    let mut acc = 0u64;
+    for i in 0..50_000u32 {
+        let pid = (i % 1024) + 1;
+        if let Some(p) = cache.get(pid) {
+            acc += p.as_bytes()[32] as u64;
+        }
+    }
+    let st_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    // 6-thread concurrent hits
+    let t1 = Instant::now();
+    let handles: Vec<_> = (0..6u32)
+        .map(|tid| {
+            let c = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let mut a = 0u64;
+                for i in 0..50_000u32 {
+                    let pid = ((i + tid * 17) % 1024) + 1;
+                    if let Some(p) = c.get(pid) {
+                        a += p.as_bytes()[32] as u64;
+                    }
+                }
+                a
+            })
+        })
+        .collect();
+    for h in handles {
+        acc += h.join().expect("join");
+    }
+    let mt_ms = t1.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box(acc);
+    println!(
+        "[08_page_cache_hits] 1t_50k={:.2}ms ({:.0} ops/s) | 6t_300k={:.2}ms ({:.0} ops/s)",
+        st_ms,
+        50_000.0 / (st_ms / 1e3),
+        mt_ms,
+        300_000.0 / (mt_ms / 1e3)
+    );
+}
+
+fn bench_rql_lexer_parse() {
+    let query = "SELECT organization_account_identifier, primary_contact_email_address, \
+        subscription_billing_tier_name, monthly_recurring_revenue_cents, \
+        active_workspace_member_count, last_authenticated_session_timestamp, \
+        feature_flag_configuration_snapshot, compliance_audit_retention_days \
+        FROM enterprise_customer_organizations \
+        WHERE subscription_billing_tier_name = 'enterprise_cloud' \
+          AND monthly_recurring_revenue_cents >= 50000 \
+          AND active_workspace_member_count > 10 \
+        ORDER BY last_authenticated_session_timestamp DESC LIMIT 100";
+
+    for _ in 0..200 {
+        let _ = reddb_rql::modes::parse_multi(query).expect("warm parse");
+    }
+    let t0 = Instant::now();
+    for _ in 0..5_000 {
+        let expr = reddb_rql::modes::parse_multi(query).expect("parse");
+        std::hint::black_box(expr);
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "[09_rql_parse_multi_5k] total={:.2}ms avg={:.2}us/parse ops/s={:.0}",
+        elapsed_ms,
+        elapsed_ms * 1e3 / 5000.0,
+        5000.0 / (elapsed_ms / 1e3)
+    );
+}
+
+fn bench_turboquant_search() {
+    const DIM: usize = 128;
+    const N: usize = 10_000;
+    let mut index = TurboQuantIndex::new(DIM, 42);
+    for i in 0..N {
+        let mut v = Vec::with_capacity(DIM);
+        for d in 0..DIM {
+            let x = ((i * 31 + d * 17) % 997) as f32 / 997.0 - 0.5;
+            v.push(x);
+        }
+        index.insert(EntityId::new(i as u64 + 1), v);
+    }
+    let query: Vec<f32> = (0..DIM)
+        .map(|d| ((d * 13) % 997) as f32 / 997.0 - 0.5)
+        .collect();
+
+    // Single-threaded search
+    let _ = index.search(&query, 10, DistanceMetric::Cosine);
+    let mut samples = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let t0 = Instant::now();
+        let res = index.search(&query, 10, DistanceMetric::Cosine);
+        samples.push(t0.elapsed());
+        assert_eq!(res.len(), 10);
+    }
+    let (p50, p95, mean) = stats_us(&mut samples);
+    println!(
+        "[10_turboquant_search_10k_128d] p50={:.1}us p95={:.1}us mean={:.1}us (k=10)",
+        p50, p95, mean
+    );
+}
+
+fn bench_growing_segment_bulk_insert() {
+    const N: usize = 25_000;
+    let schema = Arc::new(vec![
+        "id".to_string(),
+        "name".to_string(),
+        "category".to_string(),
+        "score".to_string(),
+    ]);
+    let template: Vec<UnifiedEntity> = (0..N)
+        .map(|i| {
+            let mut row = RowData::new(vec![
+                Value::Integer(i as i64),
+                Value::text(format!("event_payload_{i}")),
+                Value::text(format!("cat_{}", i % 16)),
+                Value::Float(i as f64 * 0.25),
+            ]);
+            row.schema = Some(Arc::clone(&schema));
+            UnifiedEntity::new(
+                EntityId::new(i as u64 + 1),
+                EntityKind::TableRow {
+                    table: Arc::from("events"),
+                    row_id: i as u64 + 1,
+                },
+                EntityData::Row(row),
+            )
+        })
+        .collect();
+
+    let mut samples = Vec::with_capacity(5);
+    let mut flat_should_seal = false;
+    for _ in 0..5 {
+        let batch = template.clone();
+        let mut seg = GrowingSegment::new(1, "events");
+        let t0 = Instant::now();
+        let _ = seg.bulk_insert(batch);
+        samples.push(t0.elapsed());
+        let cfg = SegmentConfig {
+            max_entities: 10_000,
+            ..SegmentConfig::default()
+        };
+        flat_should_seal = seg.should_seal(&cfg);
+    }
+    let (p50, p95, mean) = stats_ms(&mut samples);
+    println!(
+        "[11_growing_segment_bulk_25k] p50={:.2}ms p95={:.2}ms mean={:.2}ms should_seal_at_10k={}",
+        p50, p95, mean, flat_should_seal
+    );
+}
+
+fn main() {
+    println!("=== RedDB Hot-Path Performance Study ===");
+    bench_memory_layout();
+    bench_sealed_hypertable_unfiltered();
+    bench_http_post_query();
+    bench_where_rid_in();
+    bench_insert_on_conflict();
+    bench_graph_adjacency_index();
+    bench_entity_cache();
+    bench_page_cache();
+    bench_rql_lexer_parse();
+    bench_turboquant_search();
+    bench_growing_segment_bulk_insert();
+    println!("=== Done ===");
+}

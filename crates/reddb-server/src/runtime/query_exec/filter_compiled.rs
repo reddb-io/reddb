@@ -1403,14 +1403,14 @@ mod tests {
                     metric: "cpu.usage".to_string(),
                 },
             )),
-            crate::storage::EntityData::TimeSeries(crate::storage::TimeSeriesData {
+            crate::storage::EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                 metric: "cpu.usage".to_string(),
                 series_id: None,
                 timestamp_ns: 42,
                 value: 10.5,
                 tags: std::collections::HashMap::new(),
                 fields: std::collections::HashMap::new(),
-            }),
+            })),
         );
 
         assert_eq!(

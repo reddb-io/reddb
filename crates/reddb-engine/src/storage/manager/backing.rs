@@ -1106,7 +1106,10 @@ impl SegmentManager {
         identities.dedup();
         let mut identities = identities.into_iter().peekable();
         let mut cursor = backing.source.cursor()?;
-        let mut sealed_cache = time_filter.map(|_| SealedBlockCache::default());
+        // Always reuse a single bounded decoded block across adjacent selectors
+        // in the same scan — not only when a time_filter is active — so full
+        // and non-time-filtered scans do not decompress each 8-row LZ4 block 8x.
+        let mut sealed_cache = Some(SealedBlockCache::default());
         loop {
             let base = cursor.peek_id()?;
             let resident = identities.peek().copied();

@@ -2255,14 +2255,14 @@ fn decode_metric_batch(
                     series: collection.to_string(),
                     metric: metric.clone(),
                 })),
-                EntityData::TimeSeries(crate::storage::TimeSeriesData {
+                EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                     metric: metric.clone(),
                     series_id: None,
                     timestamp_ns,
                     value: sample.value,
                     tags: tags.clone(),
                     fields: HashMap::new(),
-                }),
+                })),
             );
             entities.push(entity);
             accepted_samples += 1;
@@ -2494,14 +2494,14 @@ fn materialize_metrics_rollups(
                     series: rollup_collection.clone(),
                     metric: key.metric.clone(),
                 })),
-                EntityData::TimeSeries(crate::storage::TimeSeriesData {
+                EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                     metric: key.metric,
                     series_id: None,
                     timestamp_ns: key.bucket_ns,
                     value: accumulator.value(&policy.aggregation),
                     tags,
                     fields: HashMap::new(),
-                }),
+                })),
             ));
         }
         if !entities.is_empty() {

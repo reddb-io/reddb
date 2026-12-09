@@ -97,8 +97,9 @@ pub enum EntityData {
     Edge(EdgeData),
     /// Vector data
     Vector(VectorData),
-    /// Time-series data point
-    TimeSeries(TimeSeriesData),
+    /// Time-series data point (boxed so its 152 B payload does not bloat every
+    /// `EntityData::Row` / `Node` / `Edge` / `Vector` inline in memory).
+    TimeSeries(Box<TimeSeriesData>),
     /// Queue message data
     QueueMessage(QueueMessageData),
 }

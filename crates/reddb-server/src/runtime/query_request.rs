@@ -567,6 +567,7 @@ enum BoundStatement {
 pub struct BoundRequest {
     statement: BoundStatement,
     commit_policy: Option<crate::replication::CommitPolicy>,
+    statement_kind: (bool, bool),
 }
 
 impl BoundRequest {
@@ -598,17 +599,19 @@ impl<'a> QueryRequestExecutor<'a> {
             .into_iter()
             .map(Value::from)
             .collect::<Vec<_>>();
-        let statement = match request.source {
+        let (statement, statement_kind) = match request.source {
             QuerySource::Sql(sql) => {
-                self.reject_weaker_commit_policy(&sql, commit_policy)?;
-                BoundStatement::Sql { sql, params }
+                let kind = commit_statement_kind(&sql, None)?;
+                if kind.0 {
+                    self.runtime.validated_request_commit_policy(commit_policy)?;
+                }
+                (BoundStatement::Sql { sql, params }, kind)
             }
             QuerySource::Prepared(id) => {
                 let prepared = self.prepared.get(id)?;
                 if prepared.ddl_epoch != self.runtime.ddl_epoch() {
                     return Err(RedDBError::Query("prepared_needs_replan".to_string()));
                 }
-                self.reject_weaker_commit_policy(&prepared.sql, commit_policy)?;
                 let expr = match prepared.binding {
                     ParamBinding::UserPlaceholders => {
                         user_params::bind(&prepared.shape, &params)
@@ -626,15 +629,23 @@ impl<'a> QueryRequestExecutor<'a> {
                             .ok_or_else(|| RedDBError::Query("prepared bind failed".to_string()))?
                     }
                 };
-                BoundStatement::Prepared {
-                    sql: prepared.sql,
-                    expr: Box::new(expr),
+                let kind = commit_statement_kind(&prepared.sql, Some(&expr))?;
+                if kind.0 {
+                    self.runtime.validated_request_commit_policy(commit_policy)?;
                 }
+                (
+                    BoundStatement::Prepared {
+                        sql: prepared.sql,
+                        expr: Box::new(expr),
+                    },
+                    kind,
+                )
             }
         };
         Ok(BoundRequest {
             statement,
             commit_policy,
+            statement_kind,
         })
     }
 
@@ -644,10 +655,7 @@ impl<'a> QueryRequestExecutor<'a> {
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
         let connection = super::execution_context::current_connection_id();
         let in_transaction = self.runtime.current_xid().is_some();
-        let sql = match &bound.statement {
-            BoundStatement::Sql { sql, .. } | BoundStatement::Prepared { sql, .. } => sql,
-        };
-        let (is_write, is_commit) = commit_statement_kind(sql, bound.prepared_expr())?;
+        let (is_write, is_commit) = bound.statement_kind;
         let is_commit = in_transaction && is_commit;
         let mut effective = None;
         if is_write || is_commit {
