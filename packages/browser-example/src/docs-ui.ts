@@ -1,5 +1,5 @@
 import { mount, type ComponentProps } from 'svelte'
-import { BookOpen, Database, FlaskConical, Home, Library, Network } from '@lucide/svelte'
+import { BookOpen, Database, FlaskConical, Library, Network } from '@lucide/svelte'
 import DocsTools from './DocsTools.svelte'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
@@ -18,7 +18,7 @@ function surface(host: HTMLElement, density: 'tiny' | 'comfortable') {
   shadow.append(target)
   return target
 }
-const icons: Record<string, typeof Home> = { Overview: Home, Guide: BookOpen, 'Column types': Database, Algorithms: Network, Reference: Library, Lab: FlaskConical }
+const icons: Record<string, typeof BookOpen> = { Guide: BookOpen, 'Column types': Database, Algorithms: Network, Reference: Library, Lab: FlaskConical }
 let navigation: ComponentProps<typeof DocsTools>['navigation']
 
 // Keep the static links as the no-script version and the source of truth for routes.

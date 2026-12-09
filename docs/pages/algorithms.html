@@ -1,7 +1,7 @@
 <h1>Algorithms</h1>
 <p class="lead">Plan a flight between cities, trace a path between airports, or rank nearby points.</p>
 <h2 id="lisbon-to-rome">Flight itineraries · Lisbon to Rome and beyond</h2>
-<p><a href="../reference/directed-path-edges/#signature">Directed path query signature</a> · <a href="../lab/route-selection/#experiment">Experiment with a four-airport graph</a></p>
+<p><a href="{{page:directed-path-edges}}#signature">Directed path query signature</a> · <a href="{{page:route-selection}}#experiment">Experiment with a four-airport graph</a></p>
 <p>Choose cities across Europe, North America, Central America, the Caribbean and South America. Search by city, country or airport code, then compare the fewest connections with the lowest fare. A direct flight from Lisbon reaches Rome Fiumicino (FCO) for €160. Flying via Madrid reaches Rome Ciampino (CIA) for €95. Try São Paulo (GRU) to Madrid (MAD) for a transatlantic comparison.</p>
 <p>The offline directory includes municipalities served by land airports and seaplane bases in the <a href="https://ourairports.com/data/">OurAirports snapshot</a>. Region codes distinguish places with the same name. The local <code>flight_network</code> graph contains 36,107 airports and 72,220 directed flight legs. RedDB runs breadth-first search for the fewest legs or Dijkstra for the lowest total edge weight in cents. Each city can have several airports. The drawer shows the chosen flights in order. Open <strong>View query in console</strong> to inspect the SQL and see how long the search took. The flights, fares and durations are fictional.</p>
 {{example:itinerary}}
@@ -9,7 +9,7 @@
 <h2 id="orlando-sao-paulo-rio-london">Orlando → São Paulo → Rio de Janeiro → London</h2>
 <p>Choose a trip to see its route in the graph drawer. The query selects MCO, GRU, GIG and LHR plus two connecting airports, New York (JFK) and Madrid (MAD). For Rio to London, switch from <strong>Fewest connections</strong> to <strong>Lowest fare</strong> to add a stop in New York and save €70 with the sample fares. Open <strong>View query in console</strong> to inspect the SQL and routing time. Use the <a href="#lisbon-to-rome">full network planner</a> for other airports.</p>
 {{example:cityTrips}}
-<p><a href="../getting-started/collection-models/#orlando-sao-paulo-rio-london">Look up MCO, GRU, GIG and LHR and explore their arrival guides.</a></p>
+<p><a href="{{page:collection-models}}#orlando-sao-paulo-rio-london">Look up MCO, GRU, GIG and LHR and explore their arrival guides.</a></p>
 <h2 id="find-a-shortest-path">Find a shortest path</h2>
 <p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the airport codes in the data explorer to trace another route, such as LIS to JFK.</p>
 {{example:bfs}}

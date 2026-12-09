@@ -92,7 +92,7 @@ test('every indexed result resolves to a published documentation section', async
         paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
       }
       for (const [path, anchors] of paths) {
-        if (!/^(types|algorithms|getting-started)\//.test(path) && path !== 'reference/directed-path-edges/') { failures.push(path); continue }
+        if (!/^(types|algorithms|guide)\//.test(path) && path !== 'reference/directed-path-edges/') { failures.push(path); continue }
         const response = await fetch(new URL(path, root))
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
         const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
@@ -100,8 +100,8 @@ test('every indexed result resolves to a published documentation section', async
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'getting-started/',
-      ...['collection-models', 'drivers', 'postgresql', 'embedded', 'server', 'cluster', 'serverless'].map(slug => 'getting-started/' + slug + '/')]
+    const expected = ['types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
+      ...['collection-models', 'drivers', 'postgresql', 'embedded', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
@@ -254,7 +254,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await page.locator('#docs-search button').click()
     await input.fill('pgx')
     await page.getByRole('link', { name: 'Go with pgx · PostgreSQL connections', exact: true }).click()
-    await page.waitForURL(url + 'getting-started/postgresql/#pgx')
+    await page.waitForURL(url + 'guide/postgresql/#pgx')
     await page.locator('#docs-search button').click()
     await input.fill('Weight and path selection')
     await page.getByRole('link', { name: 'Weight and path selection · directed_path_edges', exact: true }).click()
@@ -276,7 +276,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
 
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-  const paths = ['', 'getting-started/', 'getting-started/collection-models/', 'types/', 'types/flight-fares/', 'algorithms/']
+  const paths = ['', 'lab/', 'guide/getting-started/', 'guide/collection-models/', 'types/', 'types/flight-fares/', 'algorithms/']
   for (const [family, slugs] of Object.entries(families)) {
     for (const slug of slugs) paths.push((family === 'types' ? '' : 'algorithms/') + family + '/' + slug + '/')
   }
@@ -292,7 +292,7 @@ test('published reference pages execute their own examples, including stored and
       await finished(page)
       const values = await cells(page)
       assert.ok(values.length, path)
-      if (!path) {
+      if (path === 'lab/') {
         assert.equal(values.length, 1)
         assert.ok(Math.abs(Number(values[0]) - 1839.55) < 0.01, values[0])
       }
@@ -317,7 +317,7 @@ test('Lisbon examples read the local table row, editable JSON guide and graph ed
   const drawer = page.getByRole('dialog', { name: 'Data explorer' })
   try {
     await page.goto(url + 'types/#airport-tables', { waitUntil: 'commit' })
-    await page.waitForURL(url + 'getting-started/collection-models/#airport-tables')
+    await page.waitForURL(url + 'guide/collection-models/#airport-tables')
     await run('airport')
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS', 'Lisbon', 'Lisbon Humberto Delgado Airport'])
@@ -349,7 +349,7 @@ test('four airport records, arrival guides and three route presets use the local
   const drawer = page.getByRole('dialog', { name: 'Data explorer' })
   const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
   try {
-    await page.goto(url + 'getting-started/collection-models/#orlando-sao-paulo-rio-london')
+    await page.goto(url + 'guide/collection-models/#orlando-sao-paulo-rio-london')
     await run('tripAirports')
     await finished(page)
     assert.deepEqual((await cells(page)).filter((_, i) => i % 3 === 0), ['GIG', 'GRU', 'LHR', 'MCO'])
@@ -799,7 +799,7 @@ test('collection picker opens graph, document, key–value, table, map and time 
 test('confirmed setup installs the complete flight database before a city or graph is selected', async () => {
   const page = await browser.newPage()
   try {
-    await page.goto(url + 'getting-started/')
+    await page.goto(url + 'guide/getting-started/')
     await page.getByRole('button', { name: 'Explore data' }).click()
     await page.getByRole('button', { name: 'Create local database' }).click()
     await page.getByLabel('Collection', { exact: true }).waitFor()
@@ -854,7 +854,7 @@ test('a missing remembered file requires confirmation, retries a failed download
   const page = await browser.newPage()
   try {
     const sample = 'reddb-docs-samples-v1-3'
-    await page.goto(url + 'getting-started/')
+    await page.goto(url + 'guide/getting-started/')
     await page.evaluate(name => sessionStorage.setItem('reddb-docs-selected-database', name), sample)
     await page.reload()
     const downloads = []
@@ -902,7 +902,7 @@ test('a missing remembered file requires confirmation, retries a failed download
 test('canceling setup from a stored example leaves the database and the query history empty', async () => {
   const page = await browser.newPage()
   try {
-    await page.goto(url + 'getting-started/collection-models/')
+    await page.goto(url + 'guide/collection-models/')
     const run = page.locator('[data-example=airport] [data-run]')
     await run.click()
     await page.getByRole('button', { name: 'Create local database' }).waitFor()
@@ -1034,7 +1034,7 @@ test('the expanded directory extends an existing flight database while preservin
 test('SQL is highlighted in the static guides, reference and runnable examples', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
-    await page.goto(url + 'getting-started/collection-models/')
+    await page.goto(url + 'guide/collection-models/')
     const blocks = page.locator('article pre code')
     const sql = blocks.filter({ hasNotText: 'JavaScript' })
     assert.ok(await sql.count() > 0)
@@ -1074,12 +1074,24 @@ test('the navbar centers desktop search and keeps all four mobile actions reacha
     await search.waitFor()
     const box = await search.boundingBox()
     assert.ok(Math.abs(box.x + box.width / 2 - 640) < 2)
-    assert.equal(await page.locator('.query-stage').evaluate(el => getComputedStyle(el, '::before').animationName), 'none')
-    await page.getByRole('button', { name: 'Run example' }).click()
-    await finished(page)
-    assert.ok(Math.abs(Number((await cells(page))[0]) - 1839.55) < 0.01)
-    await closeExplorer(page)
-    await page.setViewportSize({ width: 320, height: 640 })
+    for (const width of [1280, 320]) {
+      await page.setViewportSize({ width, height: 800 })
+      let homeHeader, homeSearch
+      for (const path of ['', 'guide/getting-started/']) {
+        await page.goto(url + path)
+        await search.waitFor()
+        const bar = await header.boundingBox()
+        const trigger = await search.boundingBox()
+        assert.ok(Math.abs(trigger.y + trigger.height / 2 - bar.y - bar.height / 2) <= 1)
+        if (path) {
+          assert.equal(bar.height, homeHeader)
+          assert.equal(trigger.height, homeSearch)
+        } else {
+          homeHeader = bar.height
+          homeSearch = trigger.height
+        }
+      }
+    }
     const actions = [search, header.getByRole('link', { name: /GitHub/ }), header.getByRole('link', { name: 'Sign up' }), header.getByRole('button', { name: 'Explore data' })]
     let right = 0
     for (const action of actions) {
@@ -1096,7 +1108,10 @@ test('Getting started leads from the hero to the browser example and local setup
   try {
     await page.goto(url)
     const hero = page.locator('.landing-hero')
-    assert.equal(await hero.locator('.stage-mark').count(), 0)
+    assert.equal(await hero.locator('[data-hero-cta]').count(), 2)
+    assert.equal(await hero.getByRole('link', { name: 'Get a free database' }).getAttribute('href'), 'https://app.reddb.io/register?source=docs')
+    assert.ok(await hero.locator('img').evaluate(img => img.complete && img.naturalWidth > 0))
+    assert.deepEqual(await page.locator('.landing-inner > section h2').allTextContents(), ['What is RedDB?', 'Explore the docs'])
     await hero.getByRole('link', { name: /Get started/i }).click()
     await page.getByRole('heading', { name: 'Getting started', level: 1 }).waitFor()
     const sidebar = page.locator('#sidebar')
@@ -1134,7 +1149,7 @@ test('Getting started leads from the hero to the browser example and local setup
 test('the reCAPTCHA badge moves to an inline disclosure when a widget is present', async () => {
   const page = await browser.newPage({ viewport: { width: 320, height: 640 } })
   try {
-    for (const path of ['', 'getting-started/collection-models/']) {
+    for (const path of ['', 'guide/collection-models/']) {
       await page.goto(url + path)
       const notice = page.locator('footer .recaptcha-disclosure')
       assert.equal(await notice.count(), 1)
@@ -1157,9 +1172,9 @@ test('the reCAPTCHA badge moves to an inline disclosure when a widget is present
 test('landing links enter the reader without requiring JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
   await page.goto(url)
-  const links = page.locator('main a:visible')
+  const links = page.locator('main a[href^="./"]:visible')
   const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
-  assert.deepEqual([...new Set(paths)], ['./getting-started/', './reference/', './lab/', './getting-started/collection-models/', './types/', './algorithms/'])
+  assert.deepEqual([...new Set(paths)], ['./guide/getting-started/', './reference/', './lab/', './guide/collection-models/', './types/', './algorithms/'])
   for (let i = 0; i < paths.length; i++) {
     await links.nth(i).click()
     await page.waitForURL(new URL(paths[i], url).href)
@@ -1172,10 +1187,25 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   await page.close()
 })
 
+test('previous Guide bookmarks retain their query and heading under the section prefix', async () => {
+  const page = await browser.newPage()
+  try {
+    for (const [oldPath, newPath] of [
+      ['guide/', 'guide/getting-started/'], ['getting-started/', 'guide/getting-started/'],
+      ...['collection-models', 'drivers', 'postgresql', 'embedded', 'server', 'cluster', 'serverless']
+        .map(slug => ['getting-started/' + slug + '/', 'guide/' + slug + '/']),
+    ]) {
+      await page.goto(url + oldPath + '?source=bookmark#content')
+      await page.waitForURL(url + newPath + '?source=bookmark#content')
+      assert.equal(await page.locator('main:target').count(), 1)
+    }
+  } finally { await page.close() }
+})
+
 test('the native rail fills its reader column down to the console and scrolls on short screens', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
   try {
-    await page.goto(url + 'getting-started/collection-models/')
+    await page.goto(url + 'guide/collection-models/')
     const rail = page.locator('[data-sidebar-rail]')
     await rail.waitFor()
     const header = await page.locator('.topbar').boundingBox()
@@ -1203,7 +1233,7 @@ test('the native rail fills its reader column down to the console and scrolls on
 test('closing contents gives its column to the article on guide and reference pages', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   try {
-    for (const path of ['getting-started/drivers/', 'types/geo/']) {
+    for (const path of ['guide/drivers/', 'types/geo/']) {
       await page.goto(url + path)
       const article = page.locator('article')
       const open = await article.boundingBox()
@@ -1223,7 +1253,7 @@ test('the rail and dock can reopen contents on the current page or in another se
   for (const width of [1280, 375]) {
     const page = await browser.newPage({ viewport: { width, height: 800 } })
     try {
-      const path = url + 'getting-started/drivers/#coverage'
+      const path = url + 'guide/drivers/#coverage'
       await page.goto(path)
       const menu = page.locator('#sidebar')
       const rail = page.getByRole('navigation', { name: 'Documentation sections' })
@@ -1303,7 +1333,7 @@ test('reader controls, editable results, recovery and independent tabs', async (
   assert.equal(await page.getByLabel('SQL editor').inputValue(), 'SELECT 6 * 7 AS edited')
 
   const other = await context.newPage()
-  await other.goto(url + 'getting-started/collection-models/')
+  await other.goto(url + 'guide/collection-models/')
   await other.locator('[data-example=airport] [data-run]').click()
   await finished(other)
   assert.ok((await cells(other)).includes('Lisbon'))
@@ -1316,9 +1346,6 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   const rail = page.getByRole('navigation', { name: 'Documentation sections' })
   assert.equal(await rail.count(), 0)
   assert.equal(await page.locator('#sidebar, [data-menu]').count(), 0)
-  await page.getByRole('button', { name: 'Run example' }).click()
-  await finished(page)
-  await closeExplorer(page)
   await page.getByRole('link', { name: 'Get started', exact: false }).click()
   assert.equal(await page.locator('#sidebar').isVisible(), false)
   const dock = page.locator('[data-bottom-navigation]')
@@ -1338,7 +1365,7 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
 test('mobile reader keeps the console and every dock action in separate touch areas', async () => {
   const page = await browser.newPage({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true })
   try {
-    await page.goto(url + 'getting-started/')
+    await page.goto(url + 'guide/getting-started/')
     const dock = page.locator('[data-bottom-navigation]')
     const toggle = dock.getByRole('button', { name: 'Console', exact: true })
     const panel = page.locator('[data-developer-panel]')
@@ -1384,11 +1411,12 @@ test('mobile reader keeps the console and every dock action in separate touch ar
 test('narrow dock keeps its captions inside each action and switches between contents and console', async () => {
   const page = await browser.newPage({ viewport: { width: 320, height: 640 }, hasTouch: true })
   try {
-    await page.goto(url + 'getting-started/')
+    await page.goto(url + 'guide/getting-started/')
     const dock = page.locator('[data-bottom-navigation]')
     const actions = dock.locator('[data-nav-item]')
     await dock.waitFor()
-    assert.equal(await actions.count(), 7)
+    assert.equal(await actions.count(), 6)
+    assert.equal(await dock.getByRole('link', { name: 'Overview' }).count(), 0)
     for (const action of await actions.all()) {
       const label = await action.locator('[data-nav-label]').boundingBox()
       const box = await action.boundingBox()
@@ -1425,7 +1453,7 @@ test('narrow dock keeps its captions inside each action and switches between con
 test('narrow drawer and console keep the query, history and timings reachable', async () => {
   const page = await browser.newPage({ viewport: { width: 320, height: 640 }, hasTouch: true })
   try {
-    await page.goto(url + 'getting-started/')
+    await page.goto(url + 'guide/getting-started/')
     await page.locator('[data-example=first] [data-run]').tap()
     const dialog = page.getByRole('dialog', { name: 'Data explorer' })
     await dialog.locator('tbody tr').first().waitFor()

@@ -1,0 +1,22 @@
+import { fileURLToPath } from 'node:url'
+import { svelte } from '@sveltejs/vite-plugin-svelte'
+import tailwindcss from '@tailwindcss/vite'
+import { createServer } from 'vite'
+
+// Prerender the native components so both actions work before any client JS loads.
+export async function renderDocsHero(props) {
+  const server = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL('../', import.meta.url)),
+    plugins: [tailwindcss(), svelte({ configFile: fileURLToPath(new URL('../../../svelte.config.js', import.meta.url)) })],
+    server: { middlewareMode: true, hmr: false, watch: null },
+  })
+  try {
+    const { default: Hero } = await server.ssrLoadModule('/src/DocsHero.svelte')
+    const { render } = await server.ssrLoadModule('svelte/server')
+    const { default: css } = await server.ssrLoadModule('/src/docs-hero.css?inline')
+    return { html: render(Hero, { props }).body, css }
+  } finally {
+    await server.close()
+  }
+}

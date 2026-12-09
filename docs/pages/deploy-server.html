@@ -9,7 +9,7 @@ docker stop reddb-guide</code></pre>
 <h2 id="volumes">Choose the data directory</h2>
 <p>The release image defaults to <code>REDDB_DATA_PATH=/data/red/database.rdb</code>. Mount persistent storage at <code>/data</code> so the database, write-ahead log (WAL) and adjacent recovery files survive container replacement. For a host bind mount, provide a writable <code>red</code> subdirectory for the container’s non-root user. With a release binary, <code>--path</code> selects the database file. Use a separate directory and volume for every primary and replica.</p>
 <h2 id="primary">Configure the primary</h2>
-<p>For a two-process trial, install the <a href="../#install">release binary</a> and create <code>primary-data</code> and <code>replica-data</code> in a writable directory. Run these commands in separate terminals on the same machine. All listeners in this exercise are on loopback.</p>
+<p>For a two-process trial, install the <a href="{{page:getting-started}}#install">release binary</a> and create <code>primary-data</code> and <code>replica-data</code> in a writable directory. Run these commands in separate terminals on the same machine. All listeners in this exercise are on loopback.</p>
 <pre><code>red server --role primary --storage-preset primary-replica-dev --no-auth --path ./primary-data/airports.rdb --grpc --grpc-bind 127.0.0.1:55055 --http --http-bind 127.0.0.1:5000</code></pre>
 <p>gRPC is the protocol the replica uses to fetch the initial snapshot and follow the WAL. HTTP is the request/response protocol used here for status. The primary’s HTTP status address is <code>http://127.0.0.1:5000/replication/status</code>.</p>
 <h2 id="replica">Connect and check a replica</h2>

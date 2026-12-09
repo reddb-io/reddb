@@ -3,7 +3,7 @@
 <p>Use an empty tutorial database on RedDB server 1.51.0 for the declarations below. To run queries against prepared collections, jump to the <a href="#browser-examples">airport examples in your browser</a>.</p>
 <h2 id="catalog">Inspect the catalog</h2>
 <pre><code class="language-sql">SELECT name, model FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
-<p>The <code>model</code> column identifies the collection contract. For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="../../types/">column type reference</a> for the values each type accepts. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
+<p>The <code>model</code> column identifies the collection contract. For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="{{page:types}}">column type reference</a> for the values each type accepts. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
 <h2 id="records">Tables and documents</h2>
 <p>A <strong>table</strong> gives each airport the same columns. A <strong>document</strong> can carry a nested arrival guide whose fields vary by airport. To see the difference, <a href="#airport-tables">read a Lisbon airport row</a>, then <a href="#airport-documents">inspect its arrival document</a>.</p>
 <pre><code class="language-sql">CREATE TABLE airports (code TEXT, city TEXT);
@@ -24,17 +24,17 @@ GET CONFIG planner_settings currency;</code></pre>
 <pre><code class="language-sql">CREATE VAULT planner_secrets;
 VAULT PUT planner_secrets.provider_token = 'example-only';</code></pre>
 <h2 id="graph">Graphs</h2>
-<p>In a <strong>graph</strong>, nodes have identities and edges have direction. Here the edge goes from LIS to FCO and carries a fare of 16,000 euro cents. The <a href="../../lab/route-selection/">route lab</a> adds a competing route so you can compare edge count with total weight.</p>
+<p>In a <strong>graph</strong>, nodes have identities and edges have direction. Here the edge goes from LIS to FCO and carries a fare of 16,000 euro cents. The <a href="{{page:route-selection}}">route lab</a> adds a competing route so you can compare edge count with total weight.</p>
 <pre><code class="language-sql">CREATE GRAPH routes;
 INSERT INTO routes NODE (label) VALUES ('LIS'), ('FCO');
 INSERT INTO routes EDGE (label, from, to, weight) VALUES ('flight', 'LIS', 'FCO', 16000);</code></pre>
 <h2 id="vectors">Vectors</h2>
-<p>A <strong>vector</strong> represents an item as a fixed number of coordinates. Here a guide has two illustrative coordinates and text to return with the match. For semantic retrieval, generate the query vector and stored embeddings with the same model and dimension. The <a href="../../algorithms/vectors/hnsw/">HNSW reference</a> describes approximate nearest-neighbor lookup.</p>
+<p>A <strong>vector</strong> represents an item as a fixed number of coordinates. Here a guide has two illustrative coordinates and text to return with the match. For semantic retrieval, generate the query vector and stored embeddings with the same model and dimension. The <a href="{{page:algorithms/vectors/hnsw}}">HNSW reference</a> describes approximate nearest-neighbor lookup.</p>
 <pre><code class="language-sql">CREATE VECTOR guide_embeddings DIM 2 METRIC cosine;
 INSERT INTO guide_embeddings VECTOR (dense, content) VALUES ([0.8,0.2], 'Lisbon arrivals');
 VECTOR SEARCH guide_embeddings SIMILAR TO [1,0] MODE EXACT LIMIT 1;</code></pre>
 <h2 id="time">Time series, metrics and hypertables</h2>
-<p>A <strong>time series</strong> records a numeric observation at a time. Here the value is a fare in cents, with a route tag and a Unix timestamp in nanoseconds. The <a href="../../types/flight-fares/">fare lab</a> queries these observations in time order.</p>
+<p>A <strong>time series</strong> records a numeric observation at a time. Here the value is a fare in cents, with a route tag and a Unix timestamp in nanoseconds. The <a href="{{page:flight-fares}}">fare lab</a> queries these observations in time order.</p>
 <pre><code class="language-sql">CREATE TIMESERIES fares;
 INSERT INTO fares (metric, value, tags, timestamp)
 VALUES ('fare_cents', 16000, {"route":"LIS-FCO"}, 1704067200000000000);</code></pre>
@@ -60,7 +60,7 @@ SKETCH ADD searches 'LIS-FCO' 2;</code></pre>
 <pre><code class="language-sql">CREATE FILTER seen_bookings;
 FILTER ADD seen_bookings 'booking-1';</code></pre>
 <h2 id="cache">Blob Cache</h2>
-<p>The native <strong>Blob Cache</strong> addresses bytes by namespace and key, with optional expiry. Open the <a href="../../types/flight-fares/">fare lab</a> and request the latest quote twice. On a miss the lab queries the time series and caches the response for 30 seconds. A hit serves the saved bytes. The time series still holds the underlying history after the cached response expires.</p>
+<p>The native <strong>Blob Cache</strong> addresses bytes by namespace and key, with optional expiry. Open the <a href="{{page:flight-fares}}">fare lab</a> and request the latest quote twice. On a miss the lab queries the time series and caches the response for 30 seconds. A hit serves the saved bytes. The time series still holds the underlying history after the cached response expires.</p>
 <pre><code>// JavaScript, using the lab’s open browser database
 const cache = db.cache('flight-fares')
 await cache.put('LIS-FCO', JSON.stringify({ fare_cents: 16000 }), { ttl_ms: 30000 })
@@ -85,7 +85,7 @@ SELECT airport_code, arrival.meeting_point AS meeting_point
 FROM arrival_guides WHERE airport_code = 'LIS';</code></pre>
 </details>
 <h3 id="airport-graph">Graph · follow the route to Rome</h3>
-<p>Airport codes are vertices. The <code>flight_network</code> graph contains an airport node for each code and a directed edge for each flight leg. Run the query to read the edges from RedDB Wasm and follow the shortest path by number of legs from LIS to FCO. Change the destination to CIA to reach Rome via Madrid. <a href="../../algorithms/#lisbon-to-rome">Compare connections and fares in the itinerary planner.</a></p>
+<p>Airport codes are vertices. The <code>flight_network</code> graph contains an airport node for each code and a directed edge for each flight leg. Run the query to read the edges from RedDB Wasm and follow the shortest path by number of legs from LIS to FCO. Change the destination to CIA to reach Rome via Madrid. <a href="{{page:algorithms}}#lisbon-to-rome">Compare connections and fares in the itinerary planner.</a></p>
 {{example:bfs}}
 <p>Run native breadth-first search to see how many hops connect Lisbon to Fiumicino.</p>
 {{example:nativePath}}
@@ -103,6 +103,6 @@ GRAPH SHORTEST_PATH FROM 'LIS' TO 'FCO' ALGORITHM dijkstra;</code></pre>
 {{example:tripAirports}}
 {{example:tripGuides}}
 {{example:rioGuide}}
-<p><a href="../../algorithms/#orlando-sao-paulo-rio-london">Plan the three trips between these cities.</a></p>
-<p><a href="../../types/flight-fares/">Explore Rio–London fare history, a moving average and a cached browser API.</a></p>
-<p><a href="../../types/flight-fares/#airport-map">Select an airport on the map to inspect its native GEOPOINT.</a></p>
+<p><a href="{{page:algorithms}}#orlando-sao-paulo-rio-london">Plan the three trips between these cities.</a></p>
+<p><a href="{{page:flight-fares}}">Explore Rio–London fare history, a moving average and a cached browser API.</a></p>
+<p><a href="{{page:flight-fares}}#airport-map">Select an airport on the map to inspect its native GEOPOINT.</a></p>

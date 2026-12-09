@@ -1,39 +1,26 @@
 .landing .workspace { grid-template-columns: minmax(0, 1fr) auto; }
 .landing main { grid-column: 1; container-type: inline-size; }
-.landing-inner { max-width: 84rem; padding: 0 clamp(1.25rem, 5cqi, 5rem) 4rem; margin-inline: auto; }
-.landing-hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
-  align-items: center;
-  gap: clamp(2rem, 5cqi, 5rem);
-  padding-block: clamp(2.5rem, 5.5cqi, var(--reddb-spatial-section-inset));
-}
-.landing-hero h1 { margin: 0; font-size: clamp(2.65rem, 5.6cqi, 5.35rem); line-height: .99; }
-.landing-hero h1 span { display: block; }
-.landing-hero p { max-width: 40ch; margin: 1.35rem 0 1.65rem; color: var(--muted); font-size: 1.13rem; }
-.start-guide { display: inline-flex; align-items: center; gap: 1.5rem; padding: .72rem 1.15rem; border-radius: .4rem; background: var(--ink); color: white; font-weight: 600; text-decoration: none; }
-.start-guide:hover { background: var(--accent); color: white; }
-.query-stage {
-  min-width: 0;
-  padding: 2rem clamp(1rem, 3cqi, 2.75rem);
-  border-radius: .9rem;
-  background-color: var(--reddb-color-red-50);
-  background-image: radial-gradient(color-mix(in srgb, var(--accent) 24%, transparent) .8px, transparent .8px);
-  background-size: 12px 12px;
-}
-.query-stage { position: relative; isolation: isolate; overflow: hidden; }
-.query-stage::before {
-  content: ''; position: absolute; z-index: -1; inset: -30%;
-  background: repeating-radial-gradient(ellipse at 15% 70%, transparent 0 20px, color-mix(in srgb, var(--accent) 17%, transparent) 21px, transparent 22px 40px);
-}
-@media (prefers-reduced-motion: no-preference) {
-  .query-stage::before { animation: flight-rings 4s ease-out both; }
-  @keyframes flight-rings { from { transform: translateX(-5%) scale(.95); } to { transform: none; } }
-}
-.query-stage .example > div { justify-content: flex-end; }
-.query-stage .example { width: 100%; min-width: 0; margin: 0; box-shadow: 0 .6rem 1rem -.65rem var(--reddb-color-red-900); }
-.landing-guides { border-top: 1px solid var(--line); padding-top: 2rem; }
-.landing-guides h2 { margin: 0 0 1.1rem; font-size: clamp(1.6rem, 2.5cqi, 2.2rem); }
+.landing-inner { max-width: 86rem; padding: 0 clamp(1.1rem, 5cqi, 5rem) 4rem; margin-inline: auto; }
+.landing-hero { padding-block: clamp(3rem, 6cqi, 6rem); }
+.landing-hero [data-container] { padding: 0; max-width: none; }
+.landing-hero [data-hero-layout] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: clamp(2rem, 5cqi, 5rem); }
+.landing-hero [data-stack] { display: flex; flex-direction: column; align-items: flex-start; gap: var(--reddb-spatial-inset-lg); }
+.landing-hero [data-eyebrow] { display: flex; align-items: center; gap: .7rem; margin: 0; font: 600 .76rem/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+.landing-hero [data-eyebrow]::before { content: ''; width: 1.6rem; height: .17rem; background: var(--accent); }
+.landing-hero h1 { margin: 0; max-width: 13ch; font-size: clamp(3rem, 5.5cqi, 5.4rem); line-height: 1; letter-spacing: -.065em; text-wrap: balance; }
+.landing-hero h1 em { color: var(--accent); font-style: normal; }
+.landing-hero [data-hero-description] { margin: 0; max-width: 43ch; color: var(--muted); font-size: clamp(1rem, 1.45cqi, 1.2rem); }
+.landing-hero [data-hero-actions] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--reddb-spatial-gap-md); }
+.landing-hero [data-hero-cta] { text-decoration: none; border-style: solid; }
+.landing-hero [data-hero-media] { overflow: hidden; border-radius: var(--reddb-radius-lg); background: var(--reddb-color-neutral-100); }
+.landing-hero img { display: block; width: 100%; height: auto; aspect-ratio: 1.19; object-fit: cover; }
+.landing-intro { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); align-items: baseline; gap: var(--reddb-spatial-layout-gap-lg); padding-block: clamp(2rem, 4.5cqi, 4rem); border-block: 1px solid var(--line); }
+.landing-intro h2, .landing-guides h2 { margin: 0; font-size: clamp(1.8rem, 3cqi, 2.8rem); line-height: 1.1; }
+.landing-intro p { margin: 0; max-width: 65ch; }
+.landing-intro p:first-child { font-size: clamp(1.12rem, 1.65cqi, 1.45rem); line-height: 1.45; }
+.landing-intro p + p { margin-top: 1rem; color: var(--muted); }
+.landing-guides { padding-block-start: clamp(2rem, 4.5cqi, 4rem); }
+.landing-guides h2 { margin-bottom: 1.4rem; }
 .guide-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
 .guide-cards a { position: relative; display: grid; align-content: start; padding: 1.35rem; border: 1px solid var(--line); border-radius: .65rem; text-decoration: none; }
 .guide-cards svg { color: var(--accent); }
@@ -41,19 +28,16 @@
 .guide-cards strong { margin: 1rem 0 .25rem; font-size: 1.18rem; letter-spacing: -.025em; }
 .guide-cards span { max-width: 34ch; color: var(--muted); font-size: .94rem; }
 .guide-cards a:hover { border-color: var(--accent); background: var(--reddb-color-red-50); }
-.landing-story { margin-top: 2rem; border-top: 1px solid var(--line); padding-top: 2rem; }
-.landing-story h2 { margin: 0 0 .6rem; }
-.landing-story > p, .landing-story dd { max-width: 64ch; color: var(--muted); }
-.landing-story dl { display: grid; grid-template-columns: minmax(12rem, 1fr) 2fr; gap: 1rem 2rem; margin: 1.5rem 0; }
-.landing-story dt { font-weight: 600; }
-.landing-story dd { margin: 0; }
-@container (max-width: 52rem) {
-  .landing-hero { grid-template-columns: 1fr; gap: 1.7rem; }
-  .query-stage { padding: 1.2rem; }
+@container (max-width: 48rem) {
+  .landing-hero [data-hero-layout], .landing-intro { grid-template-columns: 1fr; gap: 1.5rem; }
+  .landing-hero [data-stack] { gap: 1.2rem; }
+  .landing-hero img { aspect-ratio: 2.15; }
+}
+@container (max-width: 28rem) {
+  .landing-hero [data-hero-actions] { align-self: stretch; }
+  .landing-hero [data-hero-cta] { flex: 1 1 auto; padding-inline: .75rem; }
 }
 @container (max-width: 40rem) {
-  .landing-story dl { grid-template-columns: 1fr; gap: .25rem; }
-  .landing-story dd + dt { margin-top: .75rem; }
   .guide-cards { grid-template-columns: 1fr; gap: .65rem; }
   .guide-cards a { grid-template-columns: 1.5rem 1fr; gap: .15rem .8rem; padding: 1rem 2.4rem 1rem 1rem; }
   .guide-cards svg { grid-row: span 2; margin-top: .2rem; }

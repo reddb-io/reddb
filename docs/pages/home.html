@@ -1,35 +1,23 @@
 <main id="content" tabindex="-1">
   <div class="landing-inner">
-    <section class="landing-hero" aria-labelledby="landing-title">
+    {{hero}}
+    <section class="landing-intro" aria-labelledby="about-title">
+      <h2 id="about-title">What is RedDB?</h2>
       <div>
-        <h1 id="landing-title">RedDB <span>documentation</span></h1>
-        <p>Learn how RedDB collections work, choose where to run the engine and test queries in your browser.</p>
-        <a class="start-guide" href="./getting-started/">Get started <span aria-hidden="true">→</span></a>
-      </div>
-      <div class="query-stage">
-        {{example:distance}}
+        <p>RedDB is a multi-model database. A single database can hold a table of products, a graph of their relationships and a vector index for similarity search.</p>
+        <p>Each named collection has a model that determines how you store and query its data. Use SQL to filter rows, graph operations to follow edges, or a nearest-neighbor query to find related items. The reference documents those operations, and the lab lets you run them in your browser.</p>
       </div>
     </section>
     <section class="landing-guides" aria-labelledby="explore-title">
       <h2 id="explore-title">Explore the docs</h2>
       <div class="guide-cards">
-        <a href="./reference/">{{icon:reference}}<strong>Reference</strong><span>Look up query signatures, return values and execution behavior.</span></a>
-        <a href="./lab/">{{icon:lab}}<strong>Lab</strong><span>Change inputs, run native queries and inspect their results.</span></a>
-        <a href="./getting-started/">{{icon:getting-started}}<strong>Getting started</strong><span>Learn what a collection is and choose how to run RedDB.</span></a>
-        <a href="./getting-started/collection-models/">{{icon:types}}<strong>Collection models</strong><span>Compare tables, documents, graphs and key–value collections.</span></a>
-        <a href="./types/">{{icon:types}}<strong>Column types</strong><span>Choose column types and see how RedDB handles values.</span></a>
-        <a href="./algorithms/">{{icon:algorithms}}<strong>Algorithms</strong><span>Trace a path through a graph or find the nearest vectors.</span></a>
+        <a href="{{page:reference}}">{{icon:reference}}<strong>Reference</strong><span>Look up query signatures, return values and execution behavior.</span></a>
+        <a href="{{page:lab}}">{{icon:lab}}<strong>Lab</strong><span>Change inputs, run native queries and inspect their results.</span></a>
+        <a href="{{page:getting-started}}">{{icon:guide}}<strong>Getting started</strong><span>Learn what a collection is and choose how to run RedDB.</span></a>
+        <a href="{{page:collection-models}}">{{icon:types}}<strong>Collection models</strong><span>Compare tables, documents, graphs and key–value collections.</span></a>
+        <a href="{{page:types}}">{{icon:types}}<strong>Column types</strong><span>Choose column types and see how RedDB handles values.</span></a>
+        <a href="{{page:algorithms}}">{{icon:algorithms}}<strong>Algorithms</strong><span>Trace a path through a graph or find the nearest vectors.</span></a>
       </div>
-    </section>
-    <section class="landing-story" aria-labelledby="flight-title">
-      <h2 id="flight-title">What can you ask about a flight?</h2>
-      <p>The airport labs use a different model for each part of planning a trip.</p>
-      <dl>
-        <dt>Where is Lisbon airport?</dt><dd>A table maps the airport code <code>LIS</code> to a city and coordinates. A lookup returns the matching row.</dd>
-        <dt>Which flights connect Lisbon and Rome?</dt><dd>A graph stores airports as nodes and flights as edges. Breadth-first search finds the fewest legs. Dijkstra’s algorithm can minimize their total fare.</dd>
-        <dt>How has the Rio–London fare changed?</dt><dd>A time series keeps each quote with its timestamp. The fare lab uses those observations to calculate a moving average.</dd>
-      </dl>
-      <a href="./getting-started/collection-models/">See how to model the data</a>
     </section>
     <footer>{{footerNotices}}</footer>
   </div>
