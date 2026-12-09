@@ -43,6 +43,32 @@ pub fn rotate_audit_log(active: &Path, timestamp_nanos: u128) -> io::Result<Audi
     })
 }
 
+/// Remove the oldest rotated archives of `active` so at most `keep` remain.
+/// Returns how many were removed. Archives are ordered by the rotation
+/// timestamp in their name, not by file time.
+pub fn prune_audit_log_archives(active: &Path, keep: usize) -> io::Result<usize> {
+    let Some(dir) = active.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return Ok(0);
+    };
+    let mut archives = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(stamp) = crate::layout::parse_audit_log_rotated_timestamp(active, name) {
+            archives.push((stamp, entry.path()));
+        }
+    }
+    archives.sort();
+    let excess = archives.len().saturating_sub(keep);
+    for (_, path) in &archives[..excess] {
+        fs::remove_file(path)?;
+    }
+    Ok(excess)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +95,48 @@ mod tests {
         assert_eq!(plain, b"{\"event\":1}\n");
 
         let _ = fs::remove_file(compressed);
+    }
+
+    #[test]
+    fn prune_audit_log_archives_keeps_the_newest() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let active = dir.path().join("audit.log");
+        fs::write(&active, b"live\n").expect("active");
+        for stamp in [30u128, 4, 200, 1000] {
+            fs::write(
+                crate::layout::audit_log_rotated_compressed_path(&active, stamp),
+                b"z",
+            )
+            .expect("archive");
+        }
+        // A rotation whose compression failed leaves a plaintext archive.
+        fs::write(
+            crate::layout::audit_log_rotated_plain_path(&active, 7),
+            b"p",
+        )
+        .expect("plain");
+        fs::write(dir.path().join("audit.log.notes"), b"other").expect("unrelated");
+
+        assert_eq!(prune_audit_log_archives(&active, 2).expect("prune"), 3);
+        let mut left: Vec<_> = fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("utf8")
+            })
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "audit.log",
+                "audit.log.1000.zst",
+                "audit.log.200.zst",
+                "audit.log.notes"
+            ]
+        );
     }
 }

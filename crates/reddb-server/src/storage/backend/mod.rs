@@ -147,7 +147,7 @@ pub trait AtomicRemoteBackend: RemoteBackend {
     /// during download, so open the finished path after a successful transfer.
     fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
         let io_error = |e: std::io::Error| BackendError::Transport(e.to_string());
-        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let tmp = tempfile::tempdir_in(reddb_file::host::scratch_dir()).map_err(io_error)?;
         let path = tmp.path().join("record");
         if !self.download(key, &path)? {
             return Ok(None);

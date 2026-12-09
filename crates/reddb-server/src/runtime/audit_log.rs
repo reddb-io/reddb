@@ -18,7 +18,8 @@
 //!     (default 64 MiB) the writer renames it to
 //!     `.audit.log.<ms>.zst`, zstd-compresses it, and starts a fresh
 //!     active file. The repo already pulls `zstd`; we don't add a gzip
-//!     dependency.
+//!     dependency. Only the newest `RED_AUDIT_MAX_ARCHIVES` (default 16,
+//!     `0` = all) archives are kept, so the log's disk use is bounded.
 //!   * **Hash chain (tamper-evidence)**: each event carries a
 //!     `prev_hash` field — the sha256 of the previous JSON line. An
 //!     auditor verifying the file recomputes the chain; a single edit
@@ -1128,8 +1129,30 @@ fn rotate(active: &Path) -> std::io::Result<()> {
             "audit rotation: zstd compress failed; leaving plaintext"
         );
     }
+    let keep = archive_retention();
+    if keep > 0 {
+        if let Err(err) = reddb_file::prune_audit_log_archives(active, keep) {
+            tracing::warn!(
+                target: "reddb::audit",
+                error = %err,
+                "audit rotation: pruning old archives failed"
+            );
+        }
+    }
     Ok(())
 }
+
+/// Rotated archives kept next to the active file (`RED_AUDIT_MAX_ARCHIVES`,
+/// default 16; `0` keeps all). Bounds the log's disk use to about
+/// `RED_AUDIT_MAX_BYTES` plus that many compressed archives.
+fn archive_retention() -> usize {
+    std::env::var("RED_AUDIT_MAX_ARCHIVES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_AUDIT_MAX_ARCHIVES)
+}
+
+const DEFAULT_AUDIT_MAX_ARCHIVES: usize = 16;
 
 // ---------------------------------------------------------------------------
 // SIEM streaming (fire-and-forget)

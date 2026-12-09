@@ -293,9 +293,11 @@ impl SpillDirectory {
             Self::Temporary(directory) => {
                 let dir = match directory {
                     Some(dir) => dir,
-                    None => {
-                        directory.insert(tempfile::Builder::new().prefix("reddb-agg-").tempdir()?)
-                    }
+                    None => directory.insert(
+                        tempfile::Builder::new()
+                            .prefix("reddb-agg-")
+                            .tempdir_in(reddb_file::host::scratch_dir())?,
+                    ),
                 };
                 Ok(dir.path())
             }

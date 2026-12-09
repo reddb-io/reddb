@@ -273,6 +273,18 @@ impl RedDBRuntime {
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
+        // Claim before opening so boot-time staging (restore, lease hydration)
+        // already lands there. The claim's own lock keeps a second process
+        // from emptying a directory that is still in use.
+        let scratch_dir = options
+            .scratch_dir
+            .as_ref()
+            .map(|dir| {
+                reddb_file::host::ScratchDir::claim(dir).map_err(|err| {
+                    RedDBError::InvalidConfig(format!("scratch directory {}: {err}", dir.display()))
+                })
+            })
+            .transpose()?;
         let db = Arc::new(RedDB::open_with_options(&options).map_err(|err| {
             match err.downcast::<crate::storage::StoreError>() {
                 Ok(store_err) => RedDBError::from(*store_err),
@@ -658,6 +670,7 @@ impl RedDBRuntime {
                 chain_integrity_broken: parking_lot::Mutex::new(HashMap::new()),
                 integrity_tombstones: parking_lot::Mutex::new(Vec::new()),
                 integrity_tombstones_state: std::sync::atomic::AtomicU8::new(0),
+                _scratch_dir: scratch_dir,
             }),
         };
 

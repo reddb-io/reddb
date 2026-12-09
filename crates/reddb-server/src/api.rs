@@ -265,6 +265,11 @@ pub struct RedDBOptions {
     /// the file upgrades its writer format; retain an unconverted downgrade copy.
     /// This is not a guarantee that every server workspace is memory-bounded.
     pub bounded_disk_residency: bool,
+    /// Directory this runtime owns for transient files (aggregate spill,
+    /// backup and lease staging). Claimed exclusively and emptied at open.
+    /// `None` uses `REDDB_TEMP_DIR`, else the system temp dir. A server sets
+    /// it on its data volume.
+    pub scratch_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for RedDBOptions {
@@ -306,6 +311,7 @@ impl fmt::Debug for RedDBOptions {
             .field("storage_profile", &self.storage_profile)
             .field("memory_budget_bytes", &self.memory_budget_bytes)
             .field("bounded_disk_residency", &self.bounded_disk_residency)
+            .field("scratch_dir", &self.scratch_dir)
             .finish()
     }
 }
@@ -346,6 +352,7 @@ impl Clone for RedDBOptions {
             layout_explicit: self.layout_explicit,
             memory_budget_bytes: self.memory_budget_bytes,
             bounded_disk_residency: self.bounded_disk_residency,
+            scratch_dir: self.scratch_dir.clone(),
         }
     }
 }
@@ -394,6 +401,7 @@ impl Default for RedDBOptions {
             layout_explicit: false,
             memory_budget_bytes: None,
             bounded_disk_residency: false,
+            scratch_dir: None,
         }
     }
 }

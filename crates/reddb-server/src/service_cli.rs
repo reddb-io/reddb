@@ -281,6 +281,34 @@ use crate::api::NO_AUTH_META;
 const NO_AUTH_WARNING: &str =
     "⚠ auth disabled (--no-auth) — anonymous access, do NOT use in production";
 
+/// Keep a writable server's transient files and audit log on its data
+/// volume. The library defaults put both in the system temp dir: embedded
+/// single-file mode keeps the `.rdb` free of siblings (#1375), which for a
+/// server meant an unbounded audit log in a container's small `/tmp`.
+fn apply_server_volume_paths(options: &mut RedDBOptions) {
+    let Some(data_path) = options.data_path.clone() else {
+        return;
+    };
+    if options.read_only
+        || options
+            .metadata
+            .contains_key(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
+    {
+        return;
+    }
+    options.scratch_dir = Some(reddb_file::host::server_scratch_dir_for(&data_path));
+    let embedded_single_file = options.storage_profile.deploy_profile
+        == crate::storage::DeployProfile::Embedded
+        && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
+    if embedded_single_file && options.layout_overrides.logs.audit_log.is_none() {
+        options.layout_overrides.logs.audit_log = Some(
+            crate::storage::layout::LogDestination::File(reddb_file::layout::audit_log_path_in(
+                &reddb_file::layout::support_dir_for(&data_path),
+            )),
+        );
+    }
+}
+
 impl ServerCommandConfig {
     fn to_db_options(&self) -> Result<RedDBOptions, String> {
         let mut options = match &self.path {
@@ -458,6 +486,8 @@ impl ServerCommandConfig {
             selection.managed_backup = true;
             options.storage_profile = selection.validate()?;
         }
+
+        apply_server_volume_paths(&mut options);
 
         Ok(options)
     }
@@ -3235,6 +3265,45 @@ mod tests {
             .try_get_config(BOOTSTRAP_COMPLETED_KEY)
             .expect("completion lookup")
             .is_none());
+    }
+
+    #[test]
+    fn writable_server_keeps_scratch_and_audit_log_on_the_data_volume() {
+        let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let volume = tempfile::tempdir().expect("data volume");
+        let data_path = volume.path().join("reddb.rdb");
+        let support = reddb_file::layout::support_dir_for(&data_path);
+        let scratch = support.join(reddb_file::host::SCRATCH_DIR_NAME);
+        let mut config = no_auth_test_config(true);
+        config.path = Some(data_path.clone());
+
+        let options = config.to_db_options().expect("server options");
+        assert_eq!(options.scratch_dir.as_deref(), Some(scratch.as_path()));
+        assert_eq!(
+            options.layout_overrides.logs.audit_log,
+            Some(crate::storage::layout::LogDestination::File(
+                support.join("logs").join("audit.log")
+            ))
+        );
+
+        // A crashed predecessor left a spill batch behind.
+        let stale = scratch.join("reddb-agg-stale");
+        std::fs::create_dir_all(&stale).expect("stale spill directory");
+        std::fs::write(stale.join("spill_0.bin"), b"batch").expect("stale spill");
+
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        assert!(!stale.exists(), "open must empty the scratch directory");
+        assert_eq!(reddb_file::host::scratch_dir(), scratch);
+        let Err(second) = RedDBRuntime::with_options(options) else {
+            panic!("a second runtime must not claim the same scratch directory");
+        };
+        assert!(second.to_string().contains("scratch directory"), "{second}");
+        drop(runtime);
+        assert_ne!(reddb_file::host::scratch_dir(), scratch);
+
+        config.read_only = true;
+        let read_only = config.to_db_options().expect("read-only options");
+        assert_eq!(read_only.scratch_dir, None);
     }
 
     #[test]

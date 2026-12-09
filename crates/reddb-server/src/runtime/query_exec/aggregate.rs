@@ -796,7 +796,7 @@ fn aggregate_rows(
 
     // Work-mem cap: 64 MB mirrors PostgreSQL's work_mem GUC default.
     // When the in-memory HashMap exceeds `max_groups` entries, we flush the
-    // current partial state to a SpilledHashAgg batch file on tmpfs and reset
+    // current partial state to a SpilledHashAgg batch file in the scratch dir and reset
     // the local HashMap.  The final drain() merges all on-disk batches back.
     const WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
     // Approximate per-entry cost: 128 B for AggState + 64 B for group key + overhead
