@@ -3858,7 +3858,9 @@ impl RedDBRuntime {
 
     #[cfg(target_family = "wasm")]
     fn forward_ask_side_effects_to_primary(&self, _payload: crate::json::Value) -> RedDBResult<()> {
-        Err(crate::RedDBError::InvalidConfig("ASK forwarding requires a server transport".into()))
+        Err(crate::RedDBError::InvalidConfig(
+            "ASK forwarding requires a server transport".into(),
+        ))
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -4340,7 +4342,7 @@ fn latest_config_value(runtime: &RedDBRuntime, key: &str) -> Option<reddb_types:
     use crate::application::ports::RuntimeEntityPort;
 
     runtime
-        .get_kv("red.config", key)
+        .red_config_entry(key)
         .ok()
         .flatten()
         .map(|(value, _)| value)

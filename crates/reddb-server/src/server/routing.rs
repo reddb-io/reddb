@@ -451,6 +451,10 @@ impl RedDBServer {
             return deny;
         }
 
+        if let Some(deny) = red_config_collection_guard(&method, &path) {
+            return deny;
+        }
+
         // One catalog lookup serves both the handler dispatch and the
         // canonical-404 decision below.
         let matched = Self::discovered_route(&method, &path);
@@ -1583,6 +1587,283 @@ mod tests {
         assert_eq!(
             call("GET", "/config/backup.destination", "", &reader).0,
             200
+        );
+    }
+
+    /// Second review of #3284 (residual paths), inverted: generic rows,
+    /// scan, KV listings and SQL never expose or change red.config for a
+    /// non-admin, and the retired `red_config` name never reaches it. The
+    /// store is read directly.
+    #[test]
+    fn review_3284b_residual_paths() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            let response = server.route(request);
+            let text = String::from_utf8_lossy(&response.body).to_string();
+            let leak = text.contains("s3cr3t") || text.contains("s3://real");
+            (response.status, leak, text)
+        };
+        let sql = |query: &str, token: &str| {
+            let body = format!(r#"{{"query":"{}"}}"#, query.replace('"', "\\\""));
+            call("POST", "/query", &body, token)
+        };
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/secret.api_key",
+                r#"{"value":"s3cr3t"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                "PUT",
+                "/config/backup.destination",
+                r#"{"value":"s3://real"}"#,
+                &boss
+            )
+            .0,
+            200
+        );
+        // The admin passes the config gate (the vault may still refuse in
+        // this harness); the writer does not.
+        let credentials = r#"{"provider":"openai","api_key":"sk-test-123"}"#;
+        assert_ne!(call("POST", "/ai/credentials", credentials, &boss).0, 403);
+        assert_eq!(call("POST", "/ai/credentials", credentials, &writer).0, 403);
+        let st = server.runtime.db().store();
+        let before = st.get_config("backup.destination");
+
+        for (who, token) in [("writer", &writer), ("reader", &reader)] {
+            for query in [
+                "KV LIST red_config",
+                "KV LIST red_config AS JSON",
+                "KV LIST red AS JSON",
+                "KV LIST RED.CONFIG AS JSON",
+                "KV LIST red.config AS JSON",
+                "KV GET red_config.secret.api_key",
+                "KV HISTORY red_config secret.api_key",
+                "KV WATCH red_config.secret.api_key",
+                "KV PUT red_config.backup.destination = 'evil'",
+                "KV DELETE red_config.backup.destination",
+                "KV INCR red_config.backup.n",
+                "SHOW CONFIG",
+                "SHOW CONFIG AS JSON",
+                "SHOW CONFIG secret",
+                "SHOW CONFIG backup",
+                "LIST CONFIG red.config",
+                "GET CONFIG red.config secret",
+                "HISTORY CONFIG red.config backup",
+                "RESOLVE CONFIG red.config secret",
+                "SET CONFIG backup = 'evil'",
+                "SET CONFIG secret = 'evil'",
+                "SET CONFIG backup..destination = 'evil'",
+                "SET CONFIG backup/destination = 'evil'",
+                "SELECT * FROM red.config",
+                "SELECT * FROM red_config",
+                "SELECT key, value FROM red.config WHERE key = 'secret.api_key'",
+                "SELECT * FROM users WHERE id IN (SELECT key FROM red.config)",
+                "INSERT INTO red.config (key, value) VALUES ('backup.destination', 'evil')",
+                "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
+                "DELETE FROM red.config WHERE key = 'backup.destination'",
+            ] {
+                let (status, leak, text) = sql(query, token);
+                assert!(!leak, "{who} {query}: {status} {text}");
+            }
+            for path in [
+                "/config",
+                "/config/secret.api_key",
+                "/config/backup",
+                "/v1/config/red.config/secret",
+                "/v1/config/red.config",
+                "/collections/red_config/kvs/secret.api_key",
+                "/collections/red_config/kvs/secret.api_key/watch",
+                "/collections/red.config/kvs",
+                "/collections/red_config/kvs",
+                "/v1/kv/red_config/secret.api_key",
+                "/collections/red.config/entities",
+                "/collections/red_config/scan",
+                "/collections/red.config/scan",
+                "/v1/collections/red.config/scan",
+                "/collections/red.config/entities/1",
+            ] {
+                let (status, leak, text) = call("GET", path, "", token);
+                assert!(!leak, "{who} GET {path}: {status} {text}");
+            }
+            for (method, path, body) in [
+                (
+                    "POST",
+                    "/collections/red_config/entities",
+                    r#"{"key":"backup.destination","value":"evil"}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red_config/rows",
+                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red.config/rows",
+                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red.config/bulk/rows",
+                    r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+                ),
+                (
+                    "POST",
+                    "/collections/red_config/bulk/rows",
+                    r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
+                ),
+                (
+                    "PUT",
+                    "/v1/kv/red/config.backup.destination",
+                    r#"{"value":"evil"}"#,
+                ),
+                ("DELETE", "/collections/red.config/entities/1", ""),
+            ] {
+                let (status, _, text) = call(method, path, body, token);
+                assert!(
+                    !(200..300).contains(&status),
+                    "{who} {method} {path}: {status} {text}"
+                );
+            }
+        }
+        assert_eq!(st.get_config("backup.destination"), before);
+        assert_eq!(
+            st.get_config("secret.api_key"),
+            Some(reddb_types::Value::text("s3cr3t"))
+        );
+        // An admin may still read the system collection generically.
+        let (status, _, text) = call("GET", "/collections/red.config/scan", "", &boss);
+        assert_eq!(status, 200, "{text}");
+        // ...but never through the retired name.
+        assert_eq!(
+            call("GET", "/collections/red_config/scan", "", &boss).0,
+            403
+        );
+    }
+
+    /// Every route that names a collection refuses red.config (and the
+    /// retired `red_config`) to non-admins, so a route added later cannot
+    /// reopen the gap.
+    #[test]
+    fn every_collection_route_refuses_red_config_to_non_admins() {
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let reader = store.authenticate("reader", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let st = server.runtime.db().store();
+        st.try_set_config_tree("secret.api_key", &crate::json!("s3cr3t"))
+            .unwrap();
+        let before = st.get_config("backup.destination");
+
+        use crate::server::route_catalog::RouteMethod;
+        let catalog = crate::server::routes::discovered_route_catalog();
+        let mut patterns: Vec<(RouteMethod, &'static str)> = Vec::new();
+        for spec in catalog.routes() {
+            patterns.push((spec.method, spec.pattern));
+            for alias in spec.aliases {
+                patterns.push((alias.method, alias.pattern));
+            }
+        }
+        // Routes whose path carries a collection name: a `:collection`
+        // parameter, or a placeholder under a `collections/` prefix, or the
+        // KV / REST-publication wildcards.
+        let names_collection = |pattern: &str| {
+            let under_collections = pattern.starts_with("/collections/")
+                || pattern.starts_with("/v1/collections/")
+                || pattern.starts_with("/catalog/collections/");
+            pattern.contains(":collection")
+                || (under_collections && (pattern.contains(':') || pattern.contains('*')))
+                || matches!(pattern, "/v1/kv/*" | "/rest/v1/*" | "/v1/rest/*")
+        };
+        let body = r#"{"value":"evil","key":"backup.destination","fields":{"key":"backup.destination","value":"evil"},"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#;
+        let mut checked = 0;
+        for (method, pattern) in patterns.into_iter().filter(|(_, p)| names_collection(p)) {
+            let methods: &[&str] = match method {
+                RouteMethod::Any => &["GET", "PUT", "POST", "DELETE"],
+                RouteMethod::Options => continue,
+                other => &[other.as_str()],
+            };
+            for collection in ["red.config", "red_config"] {
+                let path: String = pattern
+                    .split('/')
+                    .map(|segment| match segment {
+                        ":collection" | ":name" => collection.to_string(),
+                        "*" => format!("{collection}/secret.api_key"),
+                        s if s.starts_with(':') => "1".to_string(),
+                        s => s.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                // `/v1/kv/*`-style wildcards carry the collection inside.
+                let path = path.replace(
+                    &format!("{collection}/secret.api_key/secret.api_key"),
+                    &format!("{collection}/secret.api_key"),
+                );
+                for method in methods {
+                    for (who, token) in [("writer", &writer), ("reader", &reader)] {
+                        let mut request =
+                            request_with_bearer(method, &path, body.as_bytes().to_vec(), token);
+                        request
+                            .headers
+                            .insert("content-type".into(), "application/json".into());
+                        let response = server.route(request);
+                        let text = String::from_utf8_lossy(&response.body);
+                        assert!(
+                            response.status == 403 || response.status == 401,
+                            "{who} {method} {path} ({pattern}): {} {text}",
+                            response.status
+                        );
+                        assert!(!text.contains("s3cr3t"), "{who} {method} {path}: {text}");
+                        checked += 1;
+                    }
+                    // Writes are refused to admins too; the retired name always.
+                    if *method != "GET" || collection == "red_config" {
+                        let mut request =
+                            request_with_bearer(method, &path, body.as_bytes().to_vec(), &boss);
+                        request
+                            .headers
+                            .insert("content-type".into(), "application/json".into());
+                        let response = server.route(request);
+                        assert_eq!(response.status, 403, "admin {method} {path} ({pattern})");
+                    }
+                }
+            }
+        }
+        assert!(checked > 50, "only {checked} route checks ran");
+        assert_eq!(st.get_config("backup.destination"), before);
+        assert_eq!(
+            st.get_config("secret.api_key"),
+            Some(reddb_types::Value::text("s3cr3t"))
         );
     }
 
@@ -5097,6 +5378,66 @@ pub(crate) fn principal_inflight_refusal_response(
 /// PLAN.md Phase 6.1 — read the operator admin token. Honors
 /// `RED_ADMIN_TOKEN` and the `RED_ADMIN_TOKEN_FILE` companion via
 /// the shared `crate::utils::env_with_file_fallback` helper.
+/// The collection a request addresses on the generic collection surfaces:
+/// the route's `:collection` parameter, or the segment after
+/// `collections/`, `kv/` or `rest/v1/` (wildcard routes).
+fn generic_collection_names(method: &str, path: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(matched) = RedDBServer::discovered_route(method, path) {
+        names.extend(matched.params.get("collection").cloned());
+    }
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    for (index, window) in segments.windows(2).enumerate() {
+        let follows = match window[0] {
+            "collections" | "kv" => true,
+            "v1" => index > 0 && segments[index - 1] == "rest",
+            "rest" => index > 0 && segments[index - 1] == "v1",
+            _ => false,
+        };
+        if follows {
+            names.push(
+                percent_decode_path_segment(window[1]).unwrap_or_else(|_| window[1].to_string()),
+            );
+        }
+    }
+    names
+}
+
+/// red.config is a system collection: the generic collection surfaces
+/// (rows, entities, scan, KV, bulk, watch, REST publication, …) never
+/// write it, and serve it only to an admin. The retired `red_config` name
+/// is refused outright. One check here covers every route, present and
+/// future, that names a collection; the runtime applies the same policy
+/// behind SQL, gRPC and MCP.
+fn red_config_collection_guard(method: &str, path: &str) -> Option<HttpResponse> {
+    let names = generic_collection_names(method, path);
+    if names
+        .iter()
+        .any(|name| crate::runtime::impl_kv::is_retired_config_alias(name))
+    {
+        return Some(json_error(
+            403,
+            crate::runtime::impl_kv::retired_config_alias_error().to_string(),
+        ));
+    }
+    if !names
+        .iter()
+        .any(|name| crate::runtime::impl_kv::is_red_config_name(name))
+    {
+        return None;
+    }
+    let read = matches!(method, "GET" | "HEAD");
+    let admin = crate::runtime::execution_context::current_auth_identity()
+        .is_none_or(|(_, role)| role.can_admin());
+    if read && admin {
+        return None;
+    }
+    Some(json_error(
+        403,
+        "permission denied: red.config is a system collection; read it with SHOW CONFIG or GET /config, write it with SET CONFIG or PUT /config/{key}",
+    ))
+}
+
 pub(crate) fn read_admin_token() -> Option<String> {
     crate::utils::env_with_file_fallback("RED_ADMIN_TOKEN")
 }

@@ -116,6 +116,17 @@ pub trait RuntimeEntityPort {
         key: &str,
     ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>>;
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool>;
+    /// One `red.config` value for the engine's own configuration lookups
+    /// (AI provider resolution and the like), shaped like a KV read. The
+    /// runtime reads it through the config store, beyond the caller's
+    /// collection privileges: red.config is a system collection the
+    /// generic entity APIs refuse to non-admins.
+    fn red_config_entry(
+        &self,
+        key: &str,
+    ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>> {
+        self.get_kv("red.config", key)
+    }
     fn patch_entity(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput>;
     fn delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput>;
 }

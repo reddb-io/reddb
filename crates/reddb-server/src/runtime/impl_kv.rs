@@ -96,6 +96,33 @@ impl VaultEntry {
 ///
 /// All three verbs delegate to the runtime's existing `create_kv` / `get_kv` /
 /// `delete_kv` plumbing; this struct adds the auto-create and upsert logic.
+/// The retired `red_config` spelling. It survives only where old stores are
+/// migrated (WAL and entity decoding, boot catalog rename, offline
+/// compaction); every API refuses it as reserved, so it never reaches
+/// `red.config`.
+pub(crate) fn is_retired_config_alias(collection: &str) -> bool {
+    collection
+        .trim()
+        .trim_matches('.')
+        .eq_ignore_ascii_case("red_config")
+}
+
+/// Whether `collection` names `red.config` (any case, stray dots), the
+/// retired `red_config`, or the reserved name `red`, which
+/// `KV PUT red.config.x` and `/v1/kv/red.config/x` parse into.
+pub(crate) fn is_red_config_name(collection: &str) -> bool {
+    let normalized = collection.trim().trim_matches('.').to_ascii_lowercase();
+    normalized == "red" || normalized == "red.config" || is_retired_config_alias(&normalized)
+}
+
+/// The refusal every API gives for the retired `red_config` name.
+pub(crate) fn retired_config_alias_error() -> RedDBError {
+    RedDBError::Query(
+        "collection name `red_config` is reserved (retired); configuration lives in red.config, read and written through SHOW CONFIG / SET CONFIG or the /config API"
+            .to_string(),
+    )
+}
+
 /// `red.config` holds engine configuration (backup and WAL destinations,
 /// AI egress, secret handling, IAM, login protection). It is read and
 /// written only through `SET CONFIG` / `SHOW CONFIG`, the config API
@@ -103,13 +130,7 @@ impl VaultEntry {
 /// permissions key by key; the generic KV surfaces (REST `kvs`, `/v1/kv`,
 /// `KV PUT/GET/DELETE`) would bypass them, under any spelling of the name.
 pub(crate) fn reject_red_config_kv(collection: &str) -> RedDBResult<()> {
-    let normalized = collection.trim().trim_matches('.').to_ascii_lowercase();
-    // `red` too: `KV PUT red.config.x` (and `/v1/kv/red.config/x`) parses
-    // as collection `red`, key `config.x`; `red` is a reserved name.
-    if normalized == "red"
-        || reddb_engine::storage::system_collection_names::canonical_or_self(&normalized)
-            == "red.config"
-    {
+    if is_red_config_name(collection) {
         return Err(RedDBError::Query(
             "permission denied: red.config is not a KV collection; use SET CONFIG, SHOW CONFIG or the /config API"
                 .to_string(),
@@ -2743,6 +2764,24 @@ impl RedDBRuntime {
         cmd: &reddb_rql::ast::KvCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::ast::KvCommand;
+
+        // Every KV verb names a collection; none may reach red.config,
+        // whatever branch (row or JSON listing, history, watch) it takes.
+        let collection = match cmd {
+            KvCommand::Put { collection, .. }
+            | KvCommand::InvalidateTags { collection, .. }
+            | KvCommand::Get { collection, .. }
+            | KvCommand::Reveal { collection, .. }
+            | KvCommand::Rotate { collection, .. }
+            | KvCommand::History { collection, .. }
+            | KvCommand::List { collection, .. }
+            | KvCommand::Purge { collection, .. }
+            | KvCommand::Watch { collection, .. }
+            | KvCommand::Delete { collection, .. }
+            | KvCommand::Incr { collection, .. }
+            | KvCommand::Cas { collection, .. } => collection,
+        };
+        reject_red_config_kv(collection)?;
 
         let ops = KvAtomicOps::new(self);
 

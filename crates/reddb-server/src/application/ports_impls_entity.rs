@@ -2745,6 +2745,18 @@ impl RuntimeEntityPort for RedDBRuntime {
         Ok(visible.then_some((record.value.unwrap_or(Value::Null), record.id)))
     }
 
+    fn red_config_entry(
+        &self,
+        key: &str,
+    ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>> {
+        Ok(self
+            .db()
+            .store()
+            .try_get_config(key)
+            .map_err(crate::RedDBError::from)?
+            .map(|value| (value, crate::storage::EntityId::new(0))))
+    }
+
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         crate::runtime::impl_kv::KvAtomicOps::new(self).delete(

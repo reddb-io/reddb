@@ -300,10 +300,13 @@ Reads (`SHOW CONFIG`, `GET /config`, `GET /config/{key}`, `GET`/`LIST
 CONFIG red.config`) need `config:read` under IAM, and show `<redacted>` in
 place of the values in those sensitive namespaces to anyone but an admin.
 
-`red.config` is not a KV collection: the KV surfaces (`/collections/red.config/kvs/…`
-and its `red_config` alias, `/v1/kv/red.config/…`, `KV PUT/GET/DELETE`)
-refuse it under every spelling of the name, so configuration cannot be read
-or written around these checks.
+`red.config` is a system collection, not a KV or row collection. The generic
+collection surfaces (`/collections/red.config/…` rows, entities, scan, kvs,
+bulk and watch, `/v1/kv/red.config/…`, `KV PUT/GET/LIST/DELETE`) and SQL
+(`SELECT … FROM red.config`, joins and subqueries included) never write it,
+and serve it only to an admin. The retired `red_config` name is refused
+everywhere as reserved; it is still recognized only when an old store is
+migrated on open or compacted offline.
 
 ### Resolution Order
 

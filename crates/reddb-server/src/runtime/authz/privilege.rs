@@ -228,6 +228,11 @@ impl RedDBRuntime {
         action: reddb_rql::ast::PolicyAction,
         collection: &str,
     ) -> RedDBResult<()> {
+        // The retired `red_config` must never resolve to red.config through
+        // an API, for any caller.
+        if crate::runtime::impl_kv::is_retired_config_alias(collection) {
+            return Err(crate::runtime::impl_kv::retired_config_alias_error());
+        }
         let collection =
             reddb_engine::storage::system_collection_names::canonical_or_self(collection);
         if crate::runtime::execution_context::VisitorInsert::active()
@@ -241,6 +246,21 @@ impl RedDBRuntime {
         let Some((username, role)) = current_auth_identity() else {
             return Ok(());
         };
+        // red.config is a system collection: generic entity, row, scan and
+        // SQL access would bypass the config gate (admin-only namespaces,
+        // login-protection bounds, redaction). Admins may read it; nobody
+        // writes it here (SET CONFIG and the config API are the way in).
+        if crate::runtime::impl_kv::is_red_config_name(collection) {
+            return match action {
+                reddb_rql::ast::PolicyAction::Select if role.can_admin() => Ok(()),
+                reddb_rql::ast::PolicyAction::Select => Err(RedDBError::Query(format!(
+                    "permission denied: principal=`{username}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
+                ))),
+                _ => Err(RedDBError::Query(format!(
+                    "permission denied: principal=`{username}` cannot write system collection `red.config`; use SET CONFIG or the /config API"
+                ))),
+            };
+        }
         let (action_name, allowed_by_role) = match action {
             reddb_rql::ast::PolicyAction::Select => ("select", role.can_read()),
             reddb_rql::ast::PolicyAction::Insert => ("insert", role.can_write()),
@@ -392,6 +412,27 @@ impl RedDBRuntime {
         // becomes active.
         let auth_store = self.inner.auth_store.read().clone();
         let identity = current_auth_identity();
+        // Every table the statement reads, subqueries and joins included:
+        // the retired `red_config` is refused for any caller, and the
+        // red.config system collection to anyone but an admin.
+        let table_refs = super::super::impl_core_result_cache_scopes::collect_table_refs(expr);
+        if table_refs
+            .iter()
+            .any(|table| crate::runtime::impl_kv::is_retired_config_alias(table))
+        {
+            return Err(crate::runtime::impl_kv::retired_config_alias_error().to_string());
+        }
+        if let Some((username, role)) = identity.as_ref().filter(|(_, role)| !role.can_admin()) {
+            if auth_store.is_some()
+                && table_refs
+                    .iter()
+                    .any(|table| crate::runtime::impl_kv::is_red_config_name(table))
+            {
+                return Err(format!(
+                    "permission denied: principal=`{username}` role=`{role:?}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
+                ));
+            }
+        }
         if crate::runtime::execution_context::VisitorInsert::active()
             && (identity.is_none()
                 || !auth_store
