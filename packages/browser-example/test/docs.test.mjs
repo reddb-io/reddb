@@ -1120,7 +1120,7 @@ test('Getting started leads from the hero to the browser example and local setup
     const toggle = page.locator('.article-toc summary')
     await toggle.click()
     const topics = page.getByRole('navigation', { name: 'On this page' })
-    await topics.waitFor()
+    await guide.getByRole('link', { name: 'Getting started' }).waitFor()
     assert.deepEqual(await guide.getByRole('link').allInnerTexts(), ['Getting started'])
     assert.equal(await guide.locator('[aria-current="page"]').innerText(), 'Getting started')
     const headings = await page.locator('article h2[id]').evaluateAll(nodes => nodes.map(h => [h.id, h.textContent]))
