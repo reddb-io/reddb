@@ -2096,7 +2096,8 @@ impl RedDb for GrpcRuntime {
         let runtime = self.runtime.clone();
         let prepared_registry = Arc::clone(&self.prepared_registry);
         let result = grpc_spawn_blocking(&self.runtime, move || {
-            let _identity = GrpcIdentityGuard::install(identity);
+            let auth_enabled = runtime.auth_store().is_some_and(|store| store.is_enabled());
+            let _identity = GrpcIdentityGuard::install(identity, auth_enabled);
             QueryRequestExecutor::new(&runtime, &prepared_registry).execute(request)
         })
         .await?

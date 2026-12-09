@@ -827,8 +827,20 @@ impl RedDBRuntime {
         limit: Option<usize>,
         fuzzy: bool,
     ) -> RedDBResult<DslQueryResult> {
-        let mut builder = TextSearchBuilder::new(query);
+        let started = std::time::Instant::now();
         let collection_scope = self.search_scope(collections);
+        // A scope that the caller may not search at all (e.g. only system
+        // collections for a non-admin) is empty, not "every collection":
+        // the text builder treats no collection as the whole database.
+        if collection_scope.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(DslQueryResult {
+                matches: Vec::new(),
+                scanned: 0,
+                execution_time_us: started.elapsed().as_micros() as u64,
+                explanation: "Text search: no searchable collection in scope".to_string(),
+            });
+        }
+        let mut builder = TextSearchBuilder::new(query);
 
         if let Some(collections) = collection_scope {
             for collection in collections {

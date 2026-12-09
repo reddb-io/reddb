@@ -1638,6 +1638,7 @@ mod tests {
             )],
         );
         let reader = crate::runtime::mvcc::SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("reader".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),
@@ -1674,6 +1675,7 @@ mod tests {
         assert!(handle_stream_rows(&runtime, &rows, &mut session).is_empty());
 
         let reader = crate::runtime::mvcc::SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("reader".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),

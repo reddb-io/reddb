@@ -191,6 +191,40 @@ pub fn clear_current_auth_identity() {
     CURRENT_AUTH_PRINCIPAL.with(|cell| *cell.borrow_mut() = None);
 }
 
+thread_local! {
+    /// Set by a transport for a request that presented no credentials on a
+    /// server whose auth store is enabled (`require_auth` off). Such a caller
+    /// has no identity, like an embedded call, but must never be trusted
+    /// like one.
+    static ANONYMOUS_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark or unmark the current thread's request as anonymous (see
+/// [`anonymous_request_active`]). Returns the previous mark so a guard can
+/// restore it.
+pub(crate) fn set_anonymous_request(active: bool) -> bool {
+    ANONYMOUS_REQUEST.with(|cell| cell.replace(active))
+}
+
+/// Whether the current request reached a transport without credentials
+/// while the server's auth store is enabled.
+pub(crate) fn anonymous_request_active() -> bool {
+    ANONYMOUS_REQUEST.with(std::cell::Cell::get)
+}
+
+/// Whether the caller on this thread may see and change protected data
+/// (sensitive `red.config` values, system collections) without further
+/// checks: an admin, or an embedded/internal call that carries no identity.
+/// An authenticated non-admin and an anonymous request on a server with
+/// auth enabled are not, so an anonymous caller never sees more than an
+/// authenticated non-admin.
+pub(crate) fn current_caller_is_privileged() -> bool {
+    match current_auth_identity() {
+        Some((_, role)) => role.can_admin(),
+        None => !anonymous_request_active(),
+    }
+}
+
 /// Read the current-thread auth identity. `None` when no transport
 /// installed one (embedded mode / anonymous access).
 pub(crate) fn current_auth_identity() -> Option<(String, crate::auth::Role)> {
@@ -864,16 +898,54 @@ mod tests {
         assert!(!config_key_read_allowed(
             None,
             None,
+            false,
             "red.config/red.config.aes_key"
         ));
-        assert!(!config_key_read_allowed(None, None, "red.config.aes_key"));
+        assert!(!config_key_read_allowed(
+            None,
+            None,
+            false,
+            "red.config.aes_key"
+        ));
         // Ordinary config keys pass when no store is installed (non-IAM path).
         assert!(config_key_read_allowed(
             None,
             None,
+            false,
             "red.config/ai.openrouter.default.key"
         ));
-        assert!(config_key_read_allowed(None, None, "acme.flags.beta"));
+        assert!(config_key_read_allowed(
+            None,
+            None,
+            false,
+            "acme.flags.beta"
+        ));
+    }
+
+    #[test]
+    fn anonymous_request_is_never_privileged() {
+        clear_current_auth_identity();
+        let previous = set_anonymous_request(false);
+        // Embedded/internal work carries no identity and stays trusted.
+        assert!(current_caller_is_privileged());
+        assert!(!system_collections_hidden_from_current_caller());
+        set_anonymous_request(true);
+        assert!(!current_caller_is_privileged());
+        assert!(system_collections_hidden_from_current_caller());
+        assert!(!config_key_read_allowed(
+            Some(&Arc::new(crate::auth::store::AuthStore::new(
+                crate::auth::AuthConfig::default()
+            ))),
+            None,
+            true,
+            "secret.api_key"
+        ));
+        set_current_auth_identity("boss".to_string(), crate::auth::Role::Admin);
+        assert!(current_caller_is_privileged());
+        set_current_auth_identity("writer".to_string(), crate::auth::Role::Write);
+        assert!(!current_caller_is_privileged());
+        clear_current_auth_identity();
+        set_anonymous_request(previous);
     }
 
     #[test]
@@ -970,12 +1042,20 @@ struct ConfigResolver {
     db: Arc<RedDB>,
     store: Option<Arc<crate::auth::store::AuthStore>>,
     identity: Option<(String, crate::auth::Role, Option<String>)>,
+    /// An anonymous request on a server with auth enabled (captured with
+    /// the identity, on the request thread).
+    anonymous: bool,
     values: Option<HashMap<String, Value>>,
 }
 
 impl ConfigResolver {
     fn can_read(&self, key: &str) -> bool {
-        config_key_read_allowed(self.store.as_ref(), self.identity.as_ref(), key)
+        config_key_read_allowed(
+            self.store.as_ref(),
+            self.identity.as_ref(),
+            self.anonymous,
+            key,
+        )
     }
 }
 
@@ -1009,6 +1089,7 @@ fn config_resource_target(key: &str) -> String {
 fn config_key_read_allowed(
     store: Option<&Arc<crate::auth::store::AuthStore>>,
     identity: Option<&(String, crate::auth::Role, Option<String>)>,
+    anonymous: bool,
     key: &str,
 ) -> bool {
     if is_reserved_config_key(key) {
@@ -1018,16 +1099,22 @@ fn config_key_read_allowed(
         return true;
     };
     // Sensitive namespaces (`secret.`, `backup.`, `ai.`, ...) follow the same
-    // rule as `SHOW CONFIG`/`GET /config` redaction: only an admin reads
-    // them, whatever IAM policy says.
-    if sensitive_config_hidden_from(identity.map(|(_, role, _)| *role), key) {
+    // rule as `SHOW CONFIG`/`GET /config` redaction: only an admin (or an
+    // embedded call) reads them, whatever IAM policy says. An anonymous
+    // request is never privileged.
+    let privileged = match identity {
+        Some((_, role, _)) => role.can_admin(),
+        None => !anonymous,
+    };
+    if sensitive_config_hidden(privileged, key) {
         return false;
     }
     if !store.iam_authorization_enabled() {
         return true;
     }
     let Some((username, role, tenant)) = identity else {
-        return true;
+        // Under IAM an anonymous request holds no `config:read` grant.
+        return !anonymous;
     };
     let principal = crate::auth::UserId::from_parts(tenant.as_deref(), username);
     let mut resource =
@@ -1049,20 +1136,18 @@ fn config_key_read_allowed(
 
 /// A sensitive config key (see
 /// [`super::impl_login_protection::is_sensitive_config_key`]) is hidden from
-/// an authenticated non-admin. No identity means no authenticated caller
-/// (embedded or auth disabled), which keeps reading as before.
-fn sensitive_config_hidden_from(role: Option<crate::auth::Role>, key: &str) -> bool {
+/// a caller that is not privileged (see [`current_caller_is_privileged`]).
+fn sensitive_config_hidden(privileged: bool, key: &str) -> bool {
     let bare = key.strip_prefix("red.config/").unwrap_or(key);
-    role.is_some_and(|role| !role.can_admin())
-        && super::impl_login_protection::is_sensitive_config_key(bare)
+    !privileged && super::impl_login_protection::is_sensitive_config_key(bare)
 }
 
-/// Whether the authenticated caller on this thread is barred from system
-/// collections (`red`, `red.*`, the retired `red_config`): an authenticated
-/// non-admin. Callers that fan out to worker threads must decide this on the
+/// Whether the caller on this thread is barred from system collections
+/// (`red`, `red.*`, the retired `red_config`): an authenticated non-admin or
+/// an anonymous request on a server with auth enabled. Callers that fan out to worker threads must decide this on the
 /// request thread, where the identity is installed.
 pub(crate) fn system_collections_hidden_from_current_caller() -> bool {
-    current_auth_identity().is_some_and(|(_, role)| !role.can_admin())
+    !current_caller_is_privileged()
 }
 
 /// Whether the current principal may read config `key` through the inline
@@ -1074,10 +1159,7 @@ pub(crate) fn config_read_permitted(key: &str) -> bool {
         Some(resolver) => resolver.can_read(&key),
         None => {
             !is_reserved_config_key(&key)
-                && !sensitive_config_hidden_from(
-                    current_auth_identity().map(|(_, role)| role),
-                    &key,
-                )
+                && !sensitive_config_hidden(current_caller_is_privileged(), &key)
         }
     })
 }
@@ -1113,6 +1195,7 @@ impl ConfigSnapshotGuard {
                 db,
                 store,
                 identity,
+                anonymous: anonymous_request_active(),
                 values: None,
             }))
         });
@@ -1294,6 +1377,9 @@ pub struct SnapshotBundle {
     pub auth: Option<(String, crate::auth::Role)>,
     pub auth_principal: Option<crate::auth::UserId>,
     pub tenant: Option<String>,
+    /// An anonymous request on a server with auth enabled (see
+    /// [`anonymous_request_active`]); reinstalled with the identity.
+    pub anonymous: bool,
 }
 
 /// Capture the three read-path thread-locals into a `SnapshotBundle`.
@@ -1304,6 +1390,7 @@ pub fn snapshot_bundle() -> SnapshotBundle {
         auth: current_auth_identity(),
         auth_principal: current_auth_principal(),
         tenant: CURRENT_TENANT_ID.with(|cell| cell.borrow().clone()),
+        anonymous: anonymous_request_active(),
     }
 }
 
@@ -1317,9 +1404,11 @@ pub fn with_snapshot_bundle<R>(bundle: &SnapshotBundle, f: impl FnOnce() -> R) -
         prev_auth: Option<(String, crate::auth::Role)>,
         prev_auth_principal: Option<crate::auth::UserId>,
         prev_tenant: Option<String>,
+        prev_anonymous: bool,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
+            set_anonymous_request(self.prev_anonymous);
             let snap = self.prev_snapshot.take();
             let has = snap.is_some();
             CURRENT_SNAPSHOT.with(|cell| *cell.borrow_mut() = snap);
@@ -1344,12 +1433,14 @@ pub fn with_snapshot_bundle<R>(bundle: &SnapshotBundle, f: impl FnOnce() -> R) -
         CURRENT_AUTH_IDENTITY.with(|cell| *cell.borrow_mut() = bundle.auth.clone());
         CURRENT_AUTH_PRINCIPAL.with(|cell| *cell.borrow_mut() = bundle.auth_principal.clone());
         CURRENT_TENANT_ID.with(|cell| *cell.borrow_mut() = bundle.tenant.clone());
+        let prev_anonymous = set_anonymous_request(bundle.anonymous);
 
         Guard {
             prev_snapshot,
             prev_auth,
             prev_auth_principal,
             prev_tenant,
+            prev_anonymous,
         }
     };
     f()

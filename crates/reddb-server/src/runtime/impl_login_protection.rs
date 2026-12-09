@@ -73,10 +73,9 @@ impl RedDBRuntime {
         if self.auth_store().is_none() {
             return true;
         }
-        match super::execution_context::current_auth_identity() {
-            Some((_, role)) => role.can_admin(),
-            None => true,
-        }
+        // An admin or an embedded call; never an authenticated non-admin or
+        // an anonymous request on a server with auth enabled.
+        super::execution_context::current_caller_is_privileged()
     }
 
     /// Replace the values of sensitive config keys with

@@ -142,9 +142,12 @@ impl RedDBServer {
 
         // See `dispatch_route`: streaming statements need the caller's
         // identity installed for the privilege / RLS gates too.
-        let _identity = crate::server::request_identity::RequestIdentityGuard::install(
+        let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
             crate::server::handlers_auth::resolve_auth_caller(self, &request.headers)
                 .map(|caller| (caller.id, caller.role)),
+            self.auth_store
+                .as_ref()
+                .is_some_and(|store| store.is_enabled()),
         );
 
         let principal = principal_for(&request.headers);
@@ -415,9 +418,12 @@ impl RedDBServer {
         // tenant) to this request so the privilege / column-policy / RLS
         // gates see who is calling. Without this every statement over
         // HTTP ran as an "embedded" caller with enforcement off.
-        let _identity = crate::server::request_identity::RequestIdentityGuard::install(
+        let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
             crate::server::handlers_auth::resolve_auth_caller(self, &headers)
                 .map(|caller| (caller.id, caller.role)),
+            self.auth_store
+                .as_ref()
+                .is_some_and(|store| store.is_enabled()),
         );
 
         // PLAN.md Phase 4.4 — per-caller QPS quota. Health probes
@@ -1206,11 +1212,15 @@ mod tests {
         }
     }
 
+    /// An empty `token` sends no credentials: the anonymous caller of a
+    /// server with auth enabled but not required.
     fn request_with_bearer(method: &str, path: &str, body: Vec<u8>, token: &str) -> HttpRequest {
         let mut request = request_with(method, path, body);
-        request
-            .headers
-            .insert("authorization".to_string(), format!("Bearer {token}"));
+        if !token.is_empty() {
+            request
+                .headers
+                .insert("authorization".to_string(), format!("Bearer {token}"));
+        }
         request
     }
 
@@ -1513,7 +1523,11 @@ mod tests {
             "auth.require_auth",
             "AUTH.LOGIN.PRINCIPAL.BURST",
         ];
-        for (who, token) in [("writer", &writer), ("reader", &reader)] {
+        for (who, token) in [
+            ("writer", &writer),
+            ("reader", &reader),
+            ("anonymous", &String::new()),
+        ] {
             for key in sensitive {
                 let path = format!("/config/{key}");
                 let response = call("PUT", &path, r#"{"value":"x"}"#, token);
@@ -1562,6 +1576,12 @@ mod tests {
             .get_config("backup.destination")
             .is_none());
 
+        // An anonymous caller writes no config at all, not even an ordinary
+        // key a write role may set.
+        assert_eq!(
+            call("PUT", "/config/durability.mode", r#"{"value":"sync"}"#, "").0,
+            403
+        );
         // Ordinary keys stay writable by a write role.
         assert_eq!(
             call(
@@ -1729,7 +1749,11 @@ mod tests {
             "DROP TABLE red.config",
             "CREATE VIEW leakv AS SELECT * FROM red.config",
         ];
-        for (who, tok) in [("writer", &writer), ("reader", &reader)] {
+        for (who, tok) in [
+            ("writer", &writer),
+            ("reader", &reader),
+            ("anonymous", &String::new()),
+        ] {
             for q in [
                 "SELECT * FROM red.config",
                 "SELECT * FROM \"red.config\"",
@@ -1846,7 +1870,11 @@ mod tests {
         // A physical retired `red_config` (an upgrade that skipped 1.51.5):
         // unreachable under that name and left untouched, even by an admin.
         st.create_collection("red_config").unwrap();
-        for (who, tok) in [("admin", &boss), ("writer", &writer)] {
+        for (who, tok) in [
+            ("admin", &boss),
+            ("writer", &writer),
+            ("anonymous", &String::new()),
+        ] {
             for q in [
                 "SELECT * FROM red_config",
                 "DROP TABLE red_config",
@@ -1924,13 +1952,54 @@ mod tests {
             ("/hybrid/search", format!(r#"{{"query":"{SECRET}"}}"#)),
             ("/context", format!(r#"{{"query":"{SECRET}"}}"#)),
         ];
-        for (path, body) in &surfaces {
-            let (status, text) = call("POST", path, body, &writer);
+        for (who, token) in [("writer", writer.as_str()), ("anonymous", "")] {
+            for (path, body) in &surfaces {
+                let (status, text) = call("POST", path, body, token);
+                assert!(
+                    !text.contains(SECRET),
+                    "{who} POST {path} {body} ({status}): {text}"
+                );
+                assert!(
+                    !text.contains("\"collection\":\"red."),
+                    "{who} POST {path} scored a system collection: {text}"
+                );
+            }
+        }
+        // An explicit system scope is empty for a non-admin: no fallback to a
+        // whole-database scan.
+        let (_, scoped) = call(
+            "POST",
+            "/text/search",
+            &format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
+            &writer,
+        );
+        assert!(scoped.contains("\"scanned\":0"), "{scoped}");
+        // Runtime entry points for an anonymous request on this server.
+        {
+            let _anonymous =
+                super::super::request_identity::RequestIdentityGuard::install_request(None, true);
+            assert!(!crate::runtime::execution_context::current_caller_is_privileged());
+            let text = runtime
+                .search_text(SECRET.to_string(), None, None, None, None, None, false)
+                .expect("text search");
+            assert!(text
+                .matches
+                .iter()
+                .all(|m| m.entity.kind.collection() != "red.config"));
+            assert!(runtime
+                .search_similar("red.config", &[1.0], 5, 0.0)
+                .is_err());
+            let any = runtime
+                .execute_query("SELECT * FROM any")
+                .map(|r| format!("{:?}", r.result.records))
+                .unwrap_or_default();
             assert!(
-                !text.contains(SECRET),
-                "writer POST {path} {body} ({status}): {text}"
+                !any.contains(SECRET),
+                "anonymous FROM any surfaced red.config"
             );
         }
+        // Internal/embedded work (no identity, no anonymous mark) is trusted.
+        assert!(crate::runtime::execution_context::current_caller_is_privileged());
         // Runtime entry points, with the writer identity installed.
         {
             let _identity = super::super::request_identity::RequestIdentityGuard::install(Some((
@@ -2010,6 +2079,203 @@ mod tests {
         );
     }
 
+    /// Review of #3284 round 4, ported inverted: on a server with auth
+    /// enabled but not required, neither an authenticated writer nor an
+    /// anonymous caller reads a secret through any inline resolver form
+    /// (case, whitespace, prefix, expression, view, CTE, bound parameter),
+    /// red.config counts, `FROM any`, config listings or any search surface,
+    /// and the anonymous caller writes no config through any path.
+    #[test]
+    fn review_3284d_inline_and_search_probe() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(review_3284d_inline_and_search_probe_body)
+            .expect("probe thread")
+            .join()
+            .expect("probe passed");
+    }
+
+    fn review_3284d_inline_and_search_probe_body() {
+        const SECRET: &str = "ZqXv9SecretMarker";
+        let (server, store) = server_with_open_store();
+        store
+            .create_user("writer", "pw", crate::auth::Role::Write)
+            .unwrap();
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let writer = store.authenticate("writer", "pw").unwrap().token;
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let call = |method: &str, path: &str, body: &str, token: &str| {
+            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            let resp = server.route(r);
+            let text = without_query_echo(&resp.body);
+            let leak = text.contains(SECRET);
+            let scored_system = text.contains("\"collection\":\"red.");
+            (
+                resp.status,
+                leak,
+                scored_system,
+                text.chars().take(200).collect::<String>(),
+            )
+        };
+        let sql = |q: &str, token: &str| {
+            let body = format!(
+                r#"{{"query":"{}"}}"#,
+                q.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            call("POST", "/query", &body, token)
+        };
+        let put = format!(r#"{{"value":"{SECRET}"}}"#);
+        assert_eq!(call("PUT", "/config/secret.api_key", &put, &boss).0, 200);
+        assert_eq!(
+            call("PUT", "/config/backup.destination", &put, &boss).0,
+            200
+        );
+        assert!(
+            sql("SELECT CONFIG('secret.api_key')", &boss).1,
+            "admin reads inline"
+        );
+        assert_eq!(
+            sql(
+                "CREATE VIEW cfgv AS SELECT CONFIG('secret.api_key') AS s",
+                &boss
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            sql("CREATE TABLE notes (id INTEGER, body TEXT)", &boss).0,
+            200
+        );
+        assert_eq!(
+            sql(
+                "INSERT INTO notes (id, body) VALUES (1, 'public note')",
+                &boss
+            )
+            .0,
+            200
+        );
+        for (who, tok) in [("writer", writer.as_str()), ("anonymous", "")] {
+            for q in [
+                "SELECT CONFIG('secret.api_key')",
+                "SELECT CONFIG('SECRET.API_KEY')",
+                "SELECT CONFIG('Secret.Api_Key')",
+                "SELECT CONFIG(' secret.api_key')",
+                "SELECT CONFIG('secret.api_key ')",
+                "SELECT CONFIG('red.config/secret.api_key')",
+                "SELECT CONFIG('RED.CONFIG/secret.api_key')",
+                "SELECT CONFIG('backup.destination')",
+                "SELECT CONFIG('secret' || '.api_key')",
+                "SELECT CONFIG(CONCAT('secret.', 'api_key'))",
+                "SELECT $config.secret.api_key",
+                "SELECT $config.SECRET.api_key",
+                "SELECT KV('red.config', 'secret.api_key')",
+                "SELECT KV('RED.CONFIG', 'secret.api_key')",
+                "SELECT KV('red.config ', 'secret.api_key')",
+                "SELECT KV(' red.config', 'secret.api_key')",
+                "SELECT KV(LOWER('RED.CONFIG'), 'secret.api_key')",
+                "SELECT KV('red.config', 'secret' || '.api_key')",
+                "SELECT KV('red', 'config.secret.api_key')",
+                "SELECT KV('red_config', 'secret.api_key')",
+                "WITH c AS (SELECT CONFIG('secret.api_key') AS s) SELECT * FROM c",
+                "SELECT * FROM cfgv",
+                "SELECT id, CONFIG('secret.api_key') FROM notes",
+                "SELECT LENGTH(CONFIG('secret.api_key'))",
+                "SELECT * FROM any WHERE key = 'secret.api_key'",
+                "SELECT * FROM any",
+                "EXPLAIN SELECT * FROM red.config WHERE key = 'secret.api_key'",
+                "SHOW CONFIG secret",
+                "GET CONFIG red.config secret",
+                "LIST CONFIG red.config",
+                "HISTORY CONFIG red.config secret",
+            ] {
+                let (status, leak, _, text) = sql(q, tok);
+                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+            }
+            for q in [
+                "SELECT COUNT(*) FROM red.config",
+                "SELECT COUNT(*) FROM red.config WHERE key = 'secret.api_key'",
+            ] {
+                let (status, _, _, text) = sql(q, tok);
+                assert!(
+                    status >= 400,
+                    "{who} SQL {q} was not refused ({status}): {text}"
+                );
+            }
+            for body in [
+                r#"{"query":"SELECT CONFIG($1)","params":["secret.api_key"]}"#,
+                r#"{"query":"SELECT KV($1, $2)","params":["red.config","secret.api_key"]}"#,
+            ] {
+                let (status, leak, _, text) = call("POST", "/query", body, tok);
+                assert!(!leak, "{who} {body} leaked ({status}): {text}");
+            }
+            let q = format!(r#"{{"query":"{SECRET}"}}"#);
+            let qc = format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#);
+            for (p, b) in [
+                ("/search", q.as_str()),
+                ("/text/search", q.as_str()),
+                ("/hybrid/search", q.as_str()),
+                ("/multimodal/search", q.as_str()),
+                ("/v1/query/context", q.as_str()),
+                ("/v1/query/search", q.as_str()),
+                ("/text/search", qc.as_str()),
+                ("/search", qc.as_str()),
+                ("/v1/query/context", qc.as_str()),
+            ] {
+                let (status, leak, scored_system, text) = call("POST", p, b, tok);
+                assert!(!leak, "{who} POST {p} leaked ({status}): {text}");
+                assert!(
+                    !scored_system,
+                    "{who} POST {p} scored red.* ({status}): {text}"
+                );
+            }
+            for q in [
+                format!("SEARCH TEXT '{SECRET}'"),
+                format!("SEARCH TEXT '{SECRET}' IN red.config"),
+                format!("SELECT * FROM any WHERE body = '{SECRET}'"),
+            ] {
+                let (status, leak, _, text) = sql(&q, tok);
+                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+            }
+        }
+        // The anonymous caller writes no config through any path.
+        let before = server.runtime.db().store().get_config("backup.destination");
+        for (m, p, b) in [
+            ("PUT", "/config/backup.destination", r#"{"value":"evil"}"#),
+            ("PUT", "/config/app.flag", r#"{"value":"x"}"#),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"backup":{"destination":"evil"}}}"#,
+            ),
+            ("DELETE", "/config/backup.destination", ""),
+            ("PUT", "/v1/config/red.config/app.flag", r#"{"value":"x"}"#),
+        ] {
+            let (status, _, _, text) = call(m, p, b, "");
+            assert!(
+                status >= 400,
+                "anonymous {m} {p} was not refused ({status}): {text}"
+            );
+        }
+        for q in [
+            "SET CONFIG backup.destination = 'evil'",
+            "SET CONFIG app.flag = 'x'",
+            "PUT CONFIG red.config app.flag = 'x'",
+        ] {
+            let (status, _, _, text) = sql(q, "");
+            assert!(
+                status >= 400,
+                "anonymous {q} was not refused ({status}): {text}"
+            );
+        }
+        let st = server.runtime.db().store();
+        assert_eq!(st.get_config("backup.destination"), before);
+        assert!(st.get_config("app.flag").is_none());
+    }
+
     #[test]
     fn review_3284b_residual_paths() {
         let (server, store) = server_with_open_store();
@@ -2067,7 +2333,11 @@ mod tests {
         let st = server.runtime.db().store();
         let before = st.get_config("backup.destination");
 
-        for (who, token) in [("writer", &writer), ("reader", &reader)] {
+        for (who, token) in [
+            ("writer", &writer),
+            ("reader", &reader),
+            ("anonymous", &String::new()),
+        ] {
             for query in [
                 "KV LIST red_config",
                 "KV LIST red_config AS JSON",
@@ -2246,7 +2516,11 @@ mod tests {
                     &format!("{collection}/secret.api_key"),
                 );
                 for method in methods {
-                    for (who, token) in [("writer", &writer), ("reader", &reader)] {
+                    for (who, token) in [
+                        ("writer", &writer),
+                        ("reader", &reader),
+                        ("anonymous", &String::new()),
+                    ] {
                         let mut request =
                             request_with_bearer(method, &path, body.as_bytes().to_vec(), token);
                         request
@@ -2441,7 +2715,11 @@ mod tests {
             .0,
             200
         );
-        for (who, token) in [("reader", &reader), ("writer", &writer)] {
+        for (who, token) in [
+            ("reader", &reader),
+            ("writer", &writer),
+            ("anonymous", &String::new()),
+        ] {
             let show = r#"{"query":"SHOW CONFIG secret"}"#;
             for (method, path, body) in [
                 ("GET", "/config", ""),
@@ -5843,8 +6121,7 @@ fn red_config_collection_guard(method: &str, path: &str) -> Option<HttpResponse>
         return None;
     }
     let read = matches!(method, "GET" | "HEAD");
-    let admin = crate::runtime::execution_context::current_auth_identity()
-        .is_none_or(|(_, role)| role.can_admin());
+    let admin = crate::runtime::execution_context::current_caller_is_privileged();
     if read && admin {
         return None;
     }

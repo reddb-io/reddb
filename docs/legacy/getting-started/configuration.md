@@ -311,7 +311,16 @@ and serve it only to an admin. Search (`/search`, `/text/search`,
 `/multimodal/search`, `/hybrid/search`, `/context`, similarity and IVF
 search, `SEARCH` commands, ASK retrieval and `SELECT … FROM any`) never reads
 or scores `red.config` or any other system collection (`red`, `red.*`) for a
-non-admin. The retired `red_config` name is reserved: every API refuses it
+non-admin.
+
+On a server with auth enabled but login not required (`--auth` without
+`--require-auth`), a request without credentials gets no more than an
+authenticated non-admin: sensitive values resolve to `NULL` or show
+`<redacted>`, system collections are not readable or searchable, and it writes
+no config at all. Only embedded/library use and a server with auth entirely
+off skip these checks; such a server has no access protection at all.
+
+The retired `red_config` name is reserved: every API refuses it
 and no collection can be created with it (in any case). Stores still holding
 it are covered in the offline compaction guide.
 

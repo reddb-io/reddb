@@ -244,6 +244,15 @@ impl RedDBRuntime {
             ));
         }
         let Some((username, role)) = current_auth_identity() else {
+            // An anonymous request on a server with auth enabled never
+            // reaches red.config through the generic surfaces.
+            if crate::runtime::execution_context::anonymous_request_active()
+                && crate::runtime::impl_kv::is_red_config_name(collection)
+            {
+                return Err(RedDBError::Query(
+                    "permission denied: an anonymous caller cannot access system collection `red.config`; authenticate first".into(),
+                ));
+            }
             return Ok(());
         };
         // red.config is a system collection: generic entity, row, scan and
@@ -427,17 +436,20 @@ impl RedDBRuntime {
         // admin-only namespaces and redaction), so only table reads of
         // red.config are refused here.
         let config_surface = matches!(expr, QueryExpr::ConfigCommand(_));
-        if let Some((username, role)) = identity.as_ref().filter(|(_, role)| !role.can_admin()) {
-            if auth_store.is_some()
-                && !config_surface
-                && table_refs
-                    .iter()
-                    .any(|table| crate::runtime::impl_kv::is_red_config_name(table))
-            {
-                return Err(format!(
-                    "permission denied: principal=`{username}` role=`{role:?}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
-                ));
-            }
+        if auth_store.is_some()
+            && !config_surface
+            && !crate::runtime::execution_context::current_caller_is_privileged()
+            && table_refs
+                .iter()
+                .any(|table| crate::runtime::impl_kv::is_red_config_name(table))
+        {
+            let caller = match identity.as_ref() {
+                Some((username, role)) => format!("principal=`{username}` role=`{role:?}`"),
+                None => "an anonymous caller".to_string(),
+            };
+            return Err(format!(
+                "permission denied: {caller} cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
+            ));
         }
         if crate::runtime::execution_context::VisitorInsert::active()
             && (identity.is_none()
@@ -1834,6 +1846,14 @@ impl RedDBRuntime {
             return Ok(());
         };
         let Some((username, role)) = current_auth_identity() else {
+            // Embedded calls carry no identity and stay trusted; an
+            // anonymous request on a server with auth enabled writes no
+            // config at all (an authenticated reader cannot either).
+            if crate::runtime::execution_context::anonymous_request_active() {
+                return Err(RedDBError::Query(format!(
+                    "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first"
+                )));
+            }
             return Ok(());
         };
         let tenant = current_tenant();
@@ -2411,6 +2431,7 @@ mod collection_boundary_tests {
         runtime.set_auth_store(store);
 
         let reader = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("reader".to_string(), Role::Read)),
             auth_principal: Some(principal),
@@ -2464,6 +2485,7 @@ mod collection_boundary_tests {
         runtime.set_auth_store(Arc::clone(&store));
 
         let writer = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
@@ -2481,6 +2503,7 @@ mod collection_boundary_tests {
         });
 
         let reader = SnapshotBundle {
+            anonymous: false,
             snapshot: None,
             auth: Some(("reader".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),

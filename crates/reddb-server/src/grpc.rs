@@ -418,11 +418,19 @@ struct GrpcIdentityGuard {
     previous_identity: Option<(String, crate::auth::Role)>,
     previous_principal: Option<crate::auth::UserId>,
     previous_tenant: Option<String>,
+    previous_anonymous: bool,
 }
 
 impl GrpcIdentityGuard {
-    fn install(identity: Option<(crate::auth::UserId, crate::auth::Role)>) -> Self {
+    /// `auth_enabled`: a call without identity on a server whose auth store
+    /// is enabled is an anonymous request, never trusted like an embedded
+    /// call.
+    fn install(
+        identity: Option<(crate::auth::UserId, crate::auth::Role)>,
+        auth_enabled: bool,
+    ) -> Self {
         use crate::runtime::execution_context as ctx;
+        let previous_anonymous = ctx::set_anonymous_request(identity.is_none() && auth_enabled);
         let previous_identity = ctx::current_auth_identity_for_audit();
         let previous_principal = ctx::current_auth_principal();
         let previous_tenant = ctx::current_tenant();
@@ -443,6 +451,7 @@ impl GrpcIdentityGuard {
             previous_identity,
             previous_principal,
             previous_tenant,
+            previous_anonymous,
         }
     }
 }
@@ -450,6 +459,7 @@ impl GrpcIdentityGuard {
 impl Drop for GrpcIdentityGuard {
     fn drop(&mut self) {
         use crate::runtime::execution_context as ctx;
+        ctx::set_anonymous_request(self.previous_anonymous);
         match (
             self.previous_principal.take(),
             self.previous_identity.take(),
@@ -533,7 +543,8 @@ fn execute_grpc_query_request(
     if query.trim().is_empty() {
         return Err(Status::invalid_argument("query field cannot be empty"));
     }
-    let _identity = GrpcIdentityGuard::install(identity);
+    let auth_enabled = runtime.auth_store().is_some_and(|store| store.is_enabled());
+    let _identity = GrpcIdentityGuard::install(identity, auth_enabled);
 
     let params = params
         .into_iter()

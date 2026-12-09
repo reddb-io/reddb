@@ -601,7 +601,9 @@ where
         });
         match authorization {
             Ok(context) => {
+                let anonymous = context.identity.is_none() && self.runtime.auth_store.is_enabled();
                 let bundle = crate::runtime::execution_context::SnapshotBundle {
+                    anonymous,
                     snapshot: None,
                     auth: context
                         .identity
