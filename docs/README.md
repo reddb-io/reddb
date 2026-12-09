@@ -63,7 +63,7 @@ const actions = [{
   indexName: 'YOUR_ASSIGNED_INDEX',
   pathsToMatch: discoveryPatterns,
   recordExtractor: ({ $, helpers }) => {
-    $('.reference-list, .guide-toc, .companion, .example > div').remove()
+    $('.reference-list, .companion, .example > div').remove()
     return helpers.docsearch({
       recordProps: {
         lvl0: { selectors: '.breadcrumb span:last-child', defaultValue: 'Documentation' },
