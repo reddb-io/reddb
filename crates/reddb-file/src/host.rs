@@ -165,6 +165,15 @@ impl ScratchDir {
             if !metadata.is_dir() {
                 return Err(refuse("it is not a directory"));
             }
+            if let Some(reason) = foreign_owner(metadata) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing scratch directory {}: {reason}; point REDDB_TEMP_DIR at a directory only this user can write",
+                        path.display()
+                    ),
+                ));
+            }
         }
         let resolved = |target: &Path| -> io::Result<PathBuf> {
             let absolute = std::path::absolute(target)?;
@@ -250,6 +259,26 @@ impl Drop for ScratchDir {
             SCRATCH_LIMIT.store(0, Ordering::Relaxed);
         }
     }
+}
+
+/// Another user created this directory first (a shared, world-writable
+/// `REDDB_TEMP_DIR`): its files would not be ours to trust or remove.
+#[cfg(unix)]
+fn foreign_owner(metadata: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    owner_mismatch(metadata.uid(), euid)
+}
+
+#[cfg(not(unix))]
+fn foreign_owner(_metadata: &fs::Metadata) -> Option<String> {
+    None
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn owner_mismatch(owner: u32, euid: u32) -> Option<String> {
+    (owner != euid).then(|| format!("it is owned by uid {owner}, not this process (uid {euid})"))
 }
 
 /// Create `path` (and missing parents) readable only by the owner.
@@ -373,6 +402,13 @@ mod tests {
         let err = ScratchDir::claim(&link, &data, None).expect_err("symlink");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
         assert!(target.join("reddb-agg-x").exists());
+    }
+
+    #[test]
+    fn a_directory_owned_by_another_user_is_refused() {
+        assert_eq!(owner_mismatch(1000, 1000), None);
+        let reason = owner_mismatch(0, 1000).expect("foreign owner");
+        assert!(reason.contains("uid 0"), "{reason}");
     }
 
     #[test]

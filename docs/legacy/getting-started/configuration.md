@@ -165,6 +165,41 @@ Specify `--path` to persist data to disk with WAL-based durability:
 red server --path ./data/reddb.rdb --grpc-bind 127.0.0.1:55055 --http-bind 127.0.0.1:5000
 ```
 
+#### Scratch directory and audit log
+
+A writable server keeps its working files on the data volume, in the
+support directory next to the data file (`<data>.red/`):
+
+| Path | Contents |
+|---|---|
+| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives |
+| `<data>.red/tmp/` | Scratch: aggregation spill batches, backup and WAL-archive staging, lease and snapshot staging, credential and control-record transfers |
+
+Both directories are created with mode `0700`. At startup the server locks the
+scratch directory and removes the `reddb-*` files a crashed process left
+behind. It refuses to start on a scratch directory that is a symlink, that
+contains the database, that is owned by another user, or that is not empty
+and was not created by RedDB.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `REDDB_TEMP_DIR` | unset | Put scratch on another filesystem. The server uses its own `reddb-<hash of the data path>` subdirectory, never the directory itself, so several servers can share one root. |
+| `REDDB_TEMP_MAX_BYTES` | ¼ of the free space at startup | Cap on aggregation spill. Past it the query fails instead of filling the volume the database writes to. `0` disables the cap. Backup, lease and credential staging are small transfers and are not counted. |
+| `RED_AUDIT_MAX_BYTES` | `67108864` (64 MiB) | Size at which the active audit log rotates. |
+| `RED_AUDIT_MAX_ARCHIVES` | `16` | Rotated archives kept. Each pruning writes an `audit.archive_pruned` event with the hash of the last removed event, so the remaining chain stays verifiable. `0` keeps every archive; when every event must be retained, also stream them with `RED_AUDIT_STREAM_URL`. |
+
+The slow-query log goes to stderr unless a layout tier routes it to
+`<data>.red/logs/`.
+
+On NFS, `flock` is local to each node (NFSv3 mounted with `nolock`), so two
+nodes cannot exclude each other from a shared scratch directory, and spill
+there pays network latency. Point `REDDB_TEMP_DIR` at a node-local directory,
+for example a Kubernetes `emptyDir`, and set `REDDB_TEMP_MAX_BYTES` below that
+volume's size limit.
+
+`red compact` and `red recover-paged-wal` skip `tmp/` and verify the
+`logs/` audit chain before copying it.
+
 ### Read-Only
 
 Open an existing database without writes:

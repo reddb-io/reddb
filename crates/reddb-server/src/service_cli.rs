@@ -3423,6 +3423,30 @@ mod tests {
     }
 
     #[test]
+    fn writable_server_slow_query_log_never_lands_in_the_temp_dir() {
+        let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let legacy = reddb_file::host::temp_dir()
+            .join("reddb-embedded-runtime")
+            .join(format!("slow-{}", reddb_file::host::instance_id()));
+        let legacy_existed = legacy.exists();
+        // SAFETY: env serialised by `no_auth_env_lock`.
+        unsafe { std::env::set_var("RED_SLOW_QUERY_THRESHOLD_MS", "0") };
+        let (volume, data_path) = writable_server_store(true);
+        unsafe { std::env::remove_var("RED_SLOW_QUERY_THRESHOLD_MS") };
+
+        // Every statement crossed the zero threshold; the default destination
+        // is stderr, so no slow-log file exists anywhere.
+        assert_eq!(legacy.exists(), legacy_existed);
+        let logs = reddb_file::layout::support_dir_for(&data_path).join("logs");
+        let names: Vec<_> = std::fs::read_dir(&logs)
+            .expect("logs")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("audit.log")]);
+        drop(volume);
+    }
+
+    #[test]
     fn writable_server_keeps_scratch_and_audit_log_on_the_data_volume() {
         let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let volume = tempfile::tempdir().expect("data volume");

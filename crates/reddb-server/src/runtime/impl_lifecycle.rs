@@ -636,7 +636,22 @@ impl RedDBRuntime {
                     // never writes the slow-query log as a sibling of the
                     // `.rdb`. Route to a process-unique temp dir when embedded,
                     // regardless of the data path.
-                    let fallback_dir = if embedded_single_file || options.read_only {
+                    // A server (one that owns a scratch directory) keeps even
+                    // this fallback on its data volume, beside the audit log.
+                    let server_logs = options
+                        .scratch_dir
+                        .as_ref()
+                        .and(options.data_path.as_deref())
+                        .and_then(|data_path| {
+                            reddb_file::layout::audit_log_path_in(
+                                &reddb_file::layout::support_dir_for(data_path),
+                            )
+                            .parent()
+                            .map(std::path::Path::to_path_buf)
+                        });
+                    let fallback_dir = if let Some(server_logs) = server_logs {
+                        server_logs
+                    } else if embedded_single_file || options.read_only {
                         reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
                             .join(format!("slow-{}", reddb_file::host::instance_id()))
