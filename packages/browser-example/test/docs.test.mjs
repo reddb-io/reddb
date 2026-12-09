@@ -165,7 +165,7 @@ test('directed path reference opens a shareable private graph experiment', async
     const downloads = []
     page.on('request', request => { if (/\.wasm(?:$|\?)|flight-sample.*\.gz/.test(request.url())) downloads.push(request.url()) })
     await page.goto(url)
-    await page.getByRole('link', { name: /^Reference / }).click()
+    await page.getByRole('link', { name: /^Queries / }).click()
     await page.locator('article').getByRole('link', { name: 'Directed path queries' }).click()
     await page.locator('article #empty-result').waitFor()
     assert.deepEqual(downloads, [])

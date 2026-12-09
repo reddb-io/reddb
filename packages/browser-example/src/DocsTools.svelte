@@ -20,6 +20,8 @@
 
   let { navigation, showInline }: { navigation?: Pick<ComponentProps<typeof BottomNavigation>, 'items' | 'label' | 'currentId'>
     showInline: (example?: string, value?: Result) => void } = $props()
+  const dockLinks = $derived(navigation?.items.filter(item => ['Collections', 'Queries', 'Lab'].includes(item.label)) ?? [])
+  const dockCurrent = $derived(dockLinks.find(item => item.id === navigation?.currentId)?.id ?? 'contents')
   let contentsOpen = $state(false)
   let toolsEdge: HTMLDivElement
   async function toggleConsole() {
@@ -382,9 +384,9 @@
 </div>
 {#if navigation}
   <div class="docs-dock" data-density="comfortable">
-    <BottomNavigation label={navigation.label} currentId={navigation.currentId} items={[
+    <BottomNavigation label={navigation.label} currentId={dockCurrent} items={[
       { id: 'contents', label: 'Contents', icon: List, expanded: contentsOpen, onselect: () => document.dispatchEvent(new Event('reddb:toggle-contents')) },
-      ...navigation.items.filter(item => ['Collections', 'Queries', 'Lab'].includes(item.label)),
+      ...dockLinks,
       { id: 'console', label: 'Console', icon: Terminal, expanded: consoleOpen, controls: 'docs-console-space', onselect: toggleConsole },
     ]}/>
   </div>
