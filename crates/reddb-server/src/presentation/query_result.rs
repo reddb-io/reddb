@@ -267,18 +267,41 @@ fn write_json_string(buf: &mut String, s: &str) {
 }
 
 /// Write a storage `Value` as flat JSON to a buffer (no intermediate
-/// `JsonValue`). This is the gRPC encoding, not the tagged one.
+/// `JsonValue` on the hot variants). This is the gRPC encoding, not the
+/// tagged one.
+///
+/// Exhaustive over [`Value`] so adding a new storage variant fails compilation
+/// instead of silently emitting `null` over gRPC.
 #[allow(deprecated)]
 #[inline]
 fn write_value_json(buf: &mut String, value: &Value) {
     match value {
         Value::Null => buf.push_str("null"),
         Value::Boolean(b) => buf.push_str(if *b { "true" } else { "false" }),
-        Value::Integer(n) => {
+        Value::Integer(n)
+        | Value::BigInt(n)
+        | Value::Timestamp(n)
+        | Value::TimestampMs(n)
+        | Value::Duration(n) => {
             let _ = write!(buf, "{n}");
         }
-        Value::UnsignedInteger(n) => {
+        Value::UnsignedInteger(n) | Value::Phone(n) => {
             let _ = write!(buf, "{n}");
+        }
+        Value::Date(days) => {
+            let _ = write!(buf, "{days}");
+        }
+        Value::Time(ms) => {
+            let _ = write!(buf, "{ms}");
+        }
+        Value::EnumValue(i) => {
+            let _ = write!(buf, "{i}");
+        }
+        Value::Port(p) => {
+            let _ = write!(buf, "{p}");
+        }
+        Value::PageRef(p) => {
+            let _ = write!(buf, "{p}");
         }
         Value::Float(f) => {
             if f.is_finite() {
@@ -287,13 +310,19 @@ fn write_value_json(buf: &mut String, value: &Value) {
                 buf.push_str("null");
             }
         }
+        Value::Latitude(micro) | Value::Longitude(micro) => {
+            let _ = write!(buf, "{}", *micro as f64 / 1_000_000.0);
+        }
         Value::Text(s) => write_json_string(buf, s),
-        Value::Timestamp(t) => {
-            let _ = write!(buf, "{t}");
-        }
-        Value::Duration(d) => {
-            let _ = write!(buf, "{d}");
-        }
+        Value::Email(s)
+        | Value::Url(s)
+        | Value::NodeRef(s)
+        | Value::EdgeRef(s)
+        | Value::AssetCode(s)
+        | Value::TableRef(s)
+        | Value::DecimalText(s) => write_json_string(buf, s),
+        Value::Decimal(v) => write_json_string(buf, &Value::Decimal(*v).display_string()),
+        Value::Uuid(bytes) => write_json_string(buf, &format_uuid(bytes)),
         Value::Blob(bytes) => {
             buf.push('"');
             buf.push_str(&hex::encode(bytes));
@@ -309,7 +338,55 @@ fn write_value_json(buf: &mut String, value: &Value) {
                 None => buf.push_str("null"),
             }
         }
-        _ => buf.push_str("null"),
+        Value::Array(elems) => {
+            buf.push('[');
+            for (i, elem) in elems.iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                write_value_json(buf, elem);
+            }
+            buf.push(']');
+        }
+        Value::Vector(floats) => {
+            buf.push('[');
+            for (i, f) in floats.iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                if f.is_finite() {
+                    let _ = write!(buf, "{f}");
+                } else {
+                    buf.push_str("null");
+                }
+            }
+            buf.push(']');
+        }
+        Value::Secret(_) | Value::Password(_) => buf.push_str("\"***\""),
+        Value::IpAddr(_)
+        | Value::MacAddr(_)
+        | Value::VectorRef(_, _)
+        | Value::RowRef(_, _)
+        | Value::Color(_)
+        | Value::Semver(_)
+        | Value::Cidr(_, _)
+        | Value::Ipv4(_)
+        | Value::Ipv6(_)
+        | Value::Subnet(_, _)
+        | Value::GeoPoint(_, _)
+        | Value::Country2(_)
+        | Value::Country3(_)
+        | Value::Lang2(_)
+        | Value::Lang5(_)
+        | Value::Currency(_)
+        | Value::Temperature(_)
+        | Value::Money(_)
+        | Value::ColorAlpha(_)
+        | Value::KeyRef(_)
+        | Value::DocRef(_, _)
+        | Value::Cron(_) => {
+            buf.push_str(&super::entity_json::storage_value_to_json(value).to_string_compact());
+        }
     }
 }
 
@@ -962,12 +1039,75 @@ mod tests {
                 r#"{"columns":["id","name","ts","blob","uuid","ratio","big"],"#,
                 r#""record_count":1,"selection":{"scope":"any"},"#,
                 r#""records":[{"id":7,"name":"Ada \"L\"\n","ts":1700000000,"#,
-                r#""blob":"deadbeef","uuid":null,"ratio":null,"big":null}]}"#
+                r#""blob":"deadbeef","uuid":"00112233-4455-6677-8899-aabbccddeeff","#,
+                r#""ratio":null,"big":9007199254740993}]}"#
             )
         );
         assert_eq!(reply.mode, "sql");
         assert_eq!(reply.affected_rows, 0);
         assert_eq!(reply.record_count, 1);
+    }
+
+    #[test]
+    fn grpc_result_json_preserves_bigint_and_extended_scalar_types() {
+        let result = result_with(
+            &[
+                "big", "neg_big", "ts_ms", "date", "time", "dec", "arr", "vec", "secret",
+            ],
+            vec![
+                Value::BigInt(42),
+                Value::BigInt(-9_223_372_036_854_775_808),
+                Value::TimestampMs(1_700_000_000_123),
+                Value::Date(19_723),
+                Value::Time(43_200_000),
+                Value::Decimal(123_4500),
+                Value::Array(vec![Value::BigInt(1), Value::text("two")]),
+                Value::Vector(vec![0.5, -1.25]),
+                Value::Secret(vec![1, 2, 3]),
+            ],
+        );
+        let runtime_result = RuntimeQueryResult {
+            query: "SELECT * FROM extended".into(),
+            mode: QueryMode::Sql,
+            statement: "select",
+            engine: "unified",
+            result,
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        };
+        let reply = proto_reply(runtime_result, &None, &None);
+        let parsed: JsonValue = crate::json::from_slice(reply.result_json.as_bytes())
+            .expect("gRPC result_json must be valid JSON");
+        let records = parsed["records"]
+            .as_array()
+            .expect("gRPC result_json records must be an array");
+        let row = &records[0];
+        assert_eq!(row["big"], JsonValue::Integer(42));
+        assert!(
+            reply
+                .result_json
+                .contains(r#""neg_big":-9223372036854775808"#),
+            "got {}",
+            reply.result_json
+        );
+        assert_eq!(row["ts_ms"], JsonValue::Integer(1_700_000_000_123));
+        assert_eq!(row["date"], JsonValue::Integer(19_723));
+        assert_eq!(row["time"], JsonValue::Integer(43_200_000));
+        assert_eq!(row["dec"], JsonValue::String("123.4500".to_string()));
+        assert_eq!(
+            row["arr"],
+            JsonValue::Array(vec![
+                JsonValue::Integer(1),
+                JsonValue::String("two".to_string()),
+            ])
+        );
+        assert_eq!(
+            row["vec"],
+            JsonValue::Array(vec![JsonValue::Number(0.5), JsonValue::Number(-1.25)])
+        );
+        assert_eq!(row["secret"], JsonValue::String("***".to_string()));
     }
 
     #[test]

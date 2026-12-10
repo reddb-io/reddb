@@ -195,7 +195,7 @@ pub(super) fn bind_formats(
             1 if matches!(
                 PgOid::from_u32(col.type_oid),
                 PgOid::Numeric | PgOid::Vector | PgOid::Unknown
-            ) =>
+            ) || super::arrays::pg_array_element_oid(col.type_oid).is_some() =>
             {
                 return Err(("0A000", "unsupported binary result column type"))
             }
@@ -247,6 +247,12 @@ pub(super) fn encode(
         (PgOid::Uuid, Value::Uuid(v)) => v.to_vec(),
         (PgOid::Json, Value::Json(v)) => v.clone(),
         (PgOid::Jsonb, Value::Json(v)) => [b"\x01".as_slice(), v].concat(),
+        (PgOid::Date, Value::Date(days)) => days
+            .checked_sub(10_957)
+            .ok_or_else(invalid)?
+            .to_be_bytes()
+            .to_vec(),
+        (PgOid::Time, Value::Time(ms)) => (i64::from(*ms) * 1000).to_be_bytes().to_vec(),
         (PgOid::Timestamp | PgOid::TimestampTz, value) => {
             let ms = match value {
                 Value::Timestamp(v) => v.checked_mul(1000).ok_or_else(invalid)?,

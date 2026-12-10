@@ -118,6 +118,10 @@ pub struct ServerCommandConfig {
     /// every client to present a cert that chains to a CA in this
     /// bundle (mTLS). When unset, plain server-side TLS only.
     pub http_tls_client_ca: Option<PathBuf>,
+    /// Explicit `Origin` allowlist enabling the RedWire-over-WSS upgrade
+    /// endpoint (`/redwire`, ADR 0036). Empty preserves default-deny unless
+    /// `REDDB_WS_ALLOWED_ORIGINS` / `RED_WS_ALLOWED_ORIGINS` is set.
+    pub ws_allowed_origins: Vec<String>,
     pub wire_bind_addr: Option<String>,
     pub wire_bind_explicit: bool,
     /// TLS-encrypted wire protocol bind address
@@ -2892,6 +2896,53 @@ fn apply_http_limits(
     server.with_http_limits(resolved)
 }
 
+/// Parse a comma-separated list of WebSocket `Origin` values, trimming
+/// whitespace and dropping empty entries.
+pub fn parse_ws_allowed_origins(raw: &str) -> Vec<String> {
+    let mut origins = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && !origins.iter().any(|existing| existing == trimmed) {
+            origins.push(trimmed.to_string());
+        }
+    }
+    origins
+}
+
+/// Resolve and apply the RedWire-over-WSS `Origin` allowlist (ADR 0036).
+/// Preserves default-deny (route unmounted -> 404) when neither CLI nor
+/// `REDDB_WS_ALLOWED_ORIGINS` / `RED_WS_ALLOWED_ORIGINS` specifies an origin.
+fn apply_websocket_allowed_origins(
+    server: RedDBServer,
+    config: &ServerCommandConfig,
+) -> RedDBServer {
+    let origins = if !config.ws_allowed_origins.is_empty() {
+        config
+            .ws_allowed_origins
+            .iter()
+            .flat_map(|entry| parse_ws_allowed_origins(entry))
+            .collect()
+    } else if let Some(raw) =
+        env_nonempty("REDDB_WS_ALLOWED_ORIGINS").or_else(|| env_nonempty("RED_WS_ALLOWED_ORIGINS"))
+    {
+        parse_ws_allowed_origins(&raw)
+    } else {
+        Vec::new()
+    };
+
+    if origins.is_empty() {
+        server
+    } else {
+        tracing::info!(
+            target: "reddb::ws",
+            allowed_origins = origins.len(),
+            path = reddb_wire::redwire::REDWIRE_WS_PATH,
+            "redwire websocket upgrade route enabled"
+        );
+        server.with_websocket_allowed_origins(origins)
+    }
+}
+
 /// `red server --ui` (issue #1047, ADR 0051): attach the resolved red-ui
 /// bundle directory to an HTTP server so it also serves the bundle as
 /// static assets. No-op when `--ui` is off.
@@ -3509,6 +3560,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ws_allowed_origins_parse_and_wire_with_default_deny() {
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialised by `no_auth_env_lock`.
+        unsafe {
+            std::env::remove_var("REDDB_WS_ALLOWED_ORIGINS");
+            std::env::remove_var("RED_WS_ALLOWED_ORIGINS");
+        }
+        assert_eq!(
+            parse_ws_allowed_origins(
+                " https://app.example.com , , https://admin.example.com, https://app.example.com "
+            ),
+            vec![
+                "https://app.example.com".to_string(),
+                "https://admin.example.com".to_string(),
+            ]
+        );
+
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        // Default-deny: unset config + unset env keeps allowlist empty.
+        let mut config = no_auth_test_config(true);
+        let server = apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &config);
+        assert!(server.websocket_allowed_origins().is_empty());
+
+        // Env fallback populates allowlist when CLI list is empty.
+        // SAFETY: serialised by `no_auth_env_lock`.
+        unsafe {
+            std::env::set_var(
+                "REDDB_WS_ALLOWED_ORIGINS",
+                "https://env.example.com, https://two.example.com",
+            );
+        }
+        let server = apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &config);
+        assert_eq!(
+            server.websocket_allowed_origins(),
+            &[
+                "https://env.example.com".to_string(),
+                "https://two.example.com".to_string(),
+            ]
+        );
+
+        // Explicit CLI config takes precedence over env.
+        config.ws_allowed_origins = vec!["https://cli.example.com".to_string()];
+        let server = apply_websocket_allowed_origins(RedDBServer::new(runtime), &config);
+        assert_eq!(
+            server.websocket_allowed_origins(),
+            &["https://cli.example.com".to_string()]
+        );
+
+        // SAFETY: serialised by `no_auth_env_lock`.
+        unsafe {
+            std::env::remove_var("REDDB_WS_ALLOWED_ORIGINS");
+        }
+    }
+
     fn no_auth_test_config(no_auth: bool) -> ServerCommandConfig {
         ServerCommandConfig {
             path: None,
@@ -3526,6 +3633,7 @@ mod tests {
             http_tls_cert: None,
             http_tls_key: None,
             http_tls_client_ca: None,
+            ws_allowed_origins: Vec::new(),
             wire_bind_addr: None,
             wire_bind_explicit: false,
             wire_tls_bind_addr: None,

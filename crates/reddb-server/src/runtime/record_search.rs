@@ -16,9 +16,16 @@ pub(super) use reddb_engine::query::records::{
 use reddb_rql::sql_lowering::effective_table_projections;
 
 pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
+    let prev_rcollection = record.get("rcollection").cloned();
     let val = Value::text(collection);
     record.set_arc(sys_key_rcollection(), val.clone());
-    if record.get("collection").is_none() {
+    // Keep the legacy `collection` alias aligned with `rcollection` whenever it
+    // was populated from the default envelope (e.g. a graph node's `node_type`)
+    // rather than a user-declared column/property.
+    let current_collection = record.get("collection");
+    if current_collection.is_none()
+        || (prev_rcollection.is_some() && current_collection == prev_rcollection.as_ref())
+    {
         record.set_arc(sys_key_collection(), val);
     }
 }

@@ -1676,12 +1676,33 @@ fn pg_scalar_select_param_index(sql: &str) -> Option<usize> {
     n.checked_sub(1)
 }
 
+fn skip_pg_single_quoted_string(bytes: &[u8], mut pos: usize) -> usize {
+    // Caller sits on opening `'`.
+    pos += 1;
+    while pos < bytes.len() {
+        if bytes[pos] == b'\'' {
+            pos += 1;
+            if pos < bytes.len() && bytes[pos] == b'\'' {
+                pos += 1;
+                continue;
+            }
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
 fn rewrite_pg_parameter_casts(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
     let mut cursor = 0;
     let mut pos = 0;
     while pos < bytes.len() {
+        if bytes[pos] == b'\'' {
+            pos = skip_pg_single_quoted_string(bytes, pos);
+            continue;
+        }
         if bytes[pos] != b'$' {
             pos += 1;
             continue;
@@ -1717,6 +1738,10 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
     let bytes = sql.as_bytes();
     let mut pos = 0;
     while pos < bytes.len() {
+        if bytes[pos] == b'\'' {
+            pos = skip_pg_single_quoted_string(bytes, pos);
+            continue;
+        }
         if bytes[pos] != b'$' {
             pos += 1;
             continue;
@@ -1752,6 +1777,24 @@ fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
     out
 }
 
+fn match_ascii_keyword_word(bytes: &[u8], mut pos: usize, word: &[u8]) -> Option<usize> {
+    let ws_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos == ws_start || pos + word.len() > bytes.len() {
+        return None;
+    }
+    if !bytes[pos..pos + word.len()].eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let after = pos + word.len();
+    if after < bytes.len() && (bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_') {
+        return None;
+    }
+    Some(after)
+}
+
 fn pg_parameter_cast_end(bytes: &[u8], mut pos: usize) -> usize {
     let start = pos;
     while pos < bytes.len()
@@ -1759,34 +1802,95 @@ fn pg_parameter_cast_end(bytes: &[u8], mut pos: usize) -> usize {
     {
         pos += 1;
     }
-    if pos != start && bytes[pos..].starts_with(b"[]") {
+    if pos == start {
+        return pos;
+    }
+    let head = &bytes[start..pos];
+    let short_head = head.rsplit(|b| *b == b'.').next().unwrap_or(head);
+    if short_head.eq_ignore_ascii_case(b"double") {
+        if let Some(next) = match_ascii_keyword_word(bytes, pos, b"precision") {
+            pos = next;
+        }
+    } else if short_head.eq_ignore_ascii_case(b"character") {
+        if let Some(next) = match_ascii_keyword_word(bytes, pos, b"varying") {
+            pos = next;
+        }
+    }
+    // Optional numeric type modifier such as `(255)` or `(10, 2)`.
+    if pos < bytes.len() && bytes[pos] == b'(' {
+        let mut scan = pos + 1;
+        let mut saw_digit = false;
+        let mut ok = false;
+        while scan < bytes.len() {
+            match bytes[scan] {
+                b'0'..=b'9' => {
+                    saw_digit = true;
+                    scan += 1;
+                }
+                b',' | b' ' | b'\t' => scan += 1,
+                b')' if saw_digit => {
+                    pos = scan + 1;
+                    ok = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let _ = ok;
+    }
+    // Optional `with time zone` / `without time zone` after `timestamp` or `time`.
+    if short_head.eq_ignore_ascii_case(b"timestamp") || short_head.eq_ignore_ascii_case(b"time") {
+        if let Some(after_q) = match_ascii_keyword_word(bytes, pos, b"with")
+            .or_else(|| match_ascii_keyword_word(bytes, pos, b"without"))
+        {
+            if let Some(after_time) = match_ascii_keyword_word(bytes, after_q, b"time") {
+                if let Some(after_zone) = match_ascii_keyword_word(bytes, after_time, b"zone") {
+                    pos = after_zone;
+                }
+            }
+        }
+    }
+    if bytes[pos..].starts_with(b"[]") {
         pos += 2;
     }
     pos
 }
 
 pub(super) fn pg_cast_type_oid(ty: &str) -> Option<u32> {
-    if let Some(element) = ty.strip_suffix("[]") {
+    let trimmed = ty.trim();
+    if let Some(element) = trimmed.strip_suffix("[]") {
         return super::types::pg_array_oid(pg_cast_type_oid(element)?);
     }
-    let lower = ty.to_ascii_lowercase();
-    let short = lower.rsplit('.').next().unwrap_or(lower.as_str());
+    let parsed = reddb_types::SqlTypeName::parse_declared(trimmed);
+    let normalized = parsed
+        .name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let short = normalized.rsplit('.').next().unwrap_or(normalized.as_str());
     let oid = match short {
         "bool" | "boolean" => PgOid::Bool,
-        "int2" | "smallint" => PgOid::Int2,
-        "int" | "int4" | "integer" => PgOid::Int4,
-        "int8" | "bigint" => PgOid::Int8,
+        "int2" | "smallint" | "smallserial" | "serial2" => PgOid::Int2,
+        "int" | "int4" | "integer" | "serial" | "serial4" => PgOid::Int4,
+        "int8" | "bigint" | "bigserial" | "serial8" => PgOid::Int8,
         "float4" | "real" => PgOid::Float4,
-        "float8" | "double" | "doubleprecision" => PgOid::Float8,
+        "float" | "float8" | "double" | "double precision" | "doubleprecision" => PgOid::Float8,
         "numeric" | "decimal" => PgOid::Numeric,
-        "bytea" => PgOid::Bytea,
+        "bytea" | "blob" | "bytes" => PgOid::Bytea,
         "json" => PgOid::Json,
         "jsonb" => PgOid::Jsonb,
-        "text" => PgOid::Text,
-        "varchar" | "character varying" => PgOid::Varchar,
+        "text" | "string" => PgOid::Text,
+        "varchar" | "character varying" | "char" | "character" | "bpchar" => PgOid::Varchar,
         "uuid" => PgOid::Uuid,
-        "timestamp" => PgOid::Timestamp,
-        "timestamptz" | "timestampz" => PgOid::TimestampTz,
+        "date" => PgOid::Date,
+        "time" | "time without time zone" | "time with time zone" | "timetz" => PgOid::Time,
+        "timestamp" | "timestamp without time zone" => PgOid::Timestamp,
+        "timestamptz"
+        | "timestampz"
+        | "timestamp with time zone"
+        | "timestamp_ms"
+        | "timestampms" => PgOid::TimestampTz,
         "vector" => PgOid::Vector,
         _ => return None,
     };

@@ -32,6 +32,7 @@ fn config() -> ServerCommandConfig {
         http_tls_cert: None,
         http_tls_key: None,
         http_tls_client_ca: None,
+        ws_allowed_origins: Vec::new(),
         wire_bind_addr: None,
         wire_bind_explicit: false,
         wire_tls_bind_addr: None,

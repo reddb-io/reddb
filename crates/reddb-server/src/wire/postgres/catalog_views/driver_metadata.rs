@@ -386,7 +386,7 @@ impl MetadataQuery {
             let mut radix = Value::Null;
             let mut scale = Value::Null;
             let ty = match base.as_str() {
-                "VARCHAR" => {
+                "VARCHAR" | "CHARACTER VARYING" => {
                     length = number(0);
                     declared
                         .to_string()
@@ -409,18 +409,26 @@ impl MetadataQuery {
                         .replacen("decimal", "numeric", 1)
                 }
                 "JSON" => "json".to_owned(),
-                "BIGSERIAL" => "bigint".to_owned(),
+                "BIGSERIAL" | "SERIAL8" => "bigint".to_owned(),
+                "SERIAL" | "SERIAL4" => "integer".to_owned(),
+                "SMALLSERIAL" | "SERIAL2" => "smallint".to_owned(),
                 _ => pg_data_type(&base),
             };
             let udt = match base.as_str() {
-                "VARCHAR" => "varchar",
+                "VARCHAR" | "CHARACTER VARYING" => "varchar",
+                "CHAR" | "CHARACTER" | "BPCHAR" => "bpchar",
                 "DECIMAL" | "NUMERIC" => "numeric",
                 _ => match ty.as_str() {
+                    "smallint" => "int2",
                     "integer" => "int4",
                     "bigint" => "int8",
                     "boolean" => "bool",
+                    "real" => "float4",
                     "double precision" => "float8",
+                    "timestamp without time zone" => "timestamp",
                     "timestamp with time zone" => "timestamptz",
+                    "time without time zone" => "time",
+                    "time with time zone" => "timetz",
                     other => other,
                 },
             };

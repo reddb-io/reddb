@@ -1743,13 +1743,23 @@ impl IndexStore {
         let Some(leaves) = conjuncts(filter) else {
             return Ok(None);
         };
-        let Some(rows) = self
-            .paged_btrees
-            .read()
-            .values()
-            .find(|provider| provider.collection == collection)
-            .and_then(|provider| provider.collection_rows())
-        else {
+        // Acquire the index map lock ONCE and collect matching collection
+        // providers instead of re-locking and re-ranking on every IN element.
+        let (rows, collection_providers) = {
+            let guard = self.paged_btrees.read();
+            let mut rows = None;
+            let mut providers = Vec::new();
+            for provider in guard.values() {
+                if provider.collection == collection {
+                    if rows.is_none() {
+                        rows = provider.collection_rows();
+                    }
+                    providers.push(Arc::clone(provider));
+                }
+            }
+            (rows, providers)
+        };
+        let Some(rows) = rows else {
             return Ok(None);
         };
         let rows_max = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
@@ -1764,30 +1774,90 @@ impl IndexStore {
             else {
                 continue;
             };
-            let mut ids = Vec::new();
-            let mut parts = Vec::with_capacity(values.len());
-            let mut complete = true;
-            for value in values {
-                let equal = Filter::Compare {
-                    field: field.clone(),
-                    op: CompareOp::Eq,
-                    value: value.clone(),
-                };
-                let Some(candidates) = self.paged_btree_lookup(collection, &equal)? else {
-                    complete = false;
-                    break;
-                };
-                ids.extend_from_slice(&candidates);
-                if ids.len() > rows_max {
-                    complete = false;
+            let FieldRef::TableColumn {
+                column: field_col, ..
+            } = field
+            else {
+                continue;
+            };
+            let mut matching_providers: Vec<&Arc<RuntimeBtreeIndex>> = collection_providers
+                .iter()
+                .filter(|p| {
+                    p.projection.columns.first().map(String::as_str) == Some(field_col.as_str())
+                })
+                .collect();
+            if matching_providers.is_empty() {
+                continue;
+            }
+            matching_providers.sort_by(|left, right| {
+                right
+                    .projection
+                    .columns
+                    .len()
+                    .cmp(&left.projection.columns.len())
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+            for provider in matching_providers {
+                let mut ranges = Vec::with_capacity(values.len());
+                let mut all_bound = true;
+                for value in &values {
+                    let equal = Filter::Compare {
+                        field: field.clone(),
+                        op: CompareOp::Eq,
+                        value: value.clone(),
+                    };
+                    match Range::for_index(&provider.projection.columns, &equal) {
+                        Some(range) => ranges.push(range),
+                        None => {
+                            all_bound = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_bound {
+                    continue;
+                }
+                // Sort and dedup probes in B-tree key order so adjacent leaves
+                // stay hot in L1/L2 cache and the page cache.
+                fn lower_key(r: &Range) -> &[u8] {
+                    match &r.lower {
+                        Bound::Included(bytes) | Bound::Excluded(bytes) => bytes.as_slice(),
+                        Bound::Unbounded => &[],
+                    }
+                }
+                ranges.sort_by(|a, b| lower_key(a).cmp(lower_key(b)));
+                ranges.dedup_by(|a, b| a.lower == b.lower && a.upper == b.upper);
+
+                let mut ids = Vec::new();
+                let mut parts = Vec::with_capacity(ranges.len());
+                let mut complete = true;
+                let mut any_not_selective = false;
+                for range in &ranges {
+                    let not_selective = std::cell::Cell::new(false);
+                    match provider.lookup(range, false, &not_selective, None)? {
+                        Some(candidates) => {
+                            ids.extend_from_slice(&candidates);
+                            if ids.len() > rows_max {
+                                complete = false;
+                                break;
+                            }
+                            parts.push(candidates);
+                        }
+                        None => {
+                            any_not_selective = not_selective.get();
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if complete {
+                    ids.sort_unstable();
+                    ids.dedup();
+                    return Ok(Some(HashCandidates::owned(ids, Box::new(parts))));
+                }
+                if !any_not_selective {
                     break;
                 }
-                parts.push(candidates);
-            }
-            if complete {
-                ids.sort_unstable();
-                ids.dedup();
-                return Ok(Some(HashCandidates::owned(ids, Box::new(parts))));
             }
         }
         Ok(None)

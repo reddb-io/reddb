@@ -28,7 +28,11 @@ pub enum PgOid {
     Float4 = 700,
     Float8 = 701,
     Unknown = 705,
+    BoolArray = 1000,
+    Int4Array = 1007,
     TextArray = 1009,
+    Int8Array = 1016,
+    Float8Array = 1022,
     Varchar = 1043,
     Date = 1082,
     Time = 1083,
@@ -36,6 +40,7 @@ pub enum PgOid {
     TimestampTz = 1184,
     Numeric = 1700,
     Uuid = 2950,
+    UuidArray = 2951,
     Jsonb = 3802,
     /// RedDB-reserved synthetic vector OID. PostgreSQL extension OIDs are
     /// cluster-local; RedDB uses a stable high value for wire clients that
@@ -61,7 +66,11 @@ impl PgOid {
             700 => PgOid::Float4,
             701 => PgOid::Float8,
             705 => PgOid::Unknown,
+            1000 => PgOid::BoolArray,
+            1007 => PgOid::Int4Array,
             1009 => PgOid::TextArray,
+            1016 => PgOid::Int8Array,
+            1022 => PgOid::Float8Array,
             1043 => PgOid::Varchar,
             1082 => PgOid::Date,
             1083 => PgOid::Time,
@@ -69,6 +78,7 @@ impl PgOid {
             1184 => PgOid::TimestampTz,
             1700 => PgOid::Numeric,
             2950 => PgOid::Uuid,
+            2951 => PgOid::UuidArray,
             3802 => PgOid::Jsonb,
             38000 => PgOid::Vector,
             _ => PgOid::Unknown,
@@ -86,7 +96,9 @@ impl PgOid {
             Value::BigInt(_) => PgOid::Int8,
             Value::Float(_) => PgOid::Float8,
             Value::Text(_) => PgOid::Text,
-            Value::Array(values) if super::arrays::is_text_array(values) => PgOid::TextArray,
+            Value::Array(values) => {
+                super::arrays::array_oid_for_values(values).unwrap_or(PgOid::Text)
+            }
             Value::Blob(_) => PgOid::Bytea,
             Value::Json(_) => PgOid::Jsonb,
             Value::Uuid(_) => PgOid::Uuid,
@@ -158,6 +170,21 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
         }
         PgOid::Uuid => parse_uuid_text(text).map(ParamValue::Uuid),
         PgOid::Vector => parse_vector_text(text).map(ParamValue::Vector),
+        PgOid::BoolArray => {
+            super::arrays::decode_array(PgOid::Bool.as_u32(), 0, bytes).map(ParamValue::Array)
+        }
+        PgOid::Int4Array => {
+            super::arrays::decode_array(PgOid::Int4.as_u32(), 0, bytes).map(ParamValue::Array)
+        }
+        PgOid::Int8Array => {
+            super::arrays::decode_array(PgOid::Int8.as_u32(), 0, bytes).map(ParamValue::Array)
+        }
+        PgOid::Float8Array => {
+            super::arrays::decode_array(PgOid::Float8.as_u32(), 0, bytes).map(ParamValue::Array)
+        }
+        PgOid::UuidArray => {
+            super::arrays::decode_array(PgOid::Uuid.as_u32(), 0, bytes).map(ParamValue::Array)
+        }
         PgOid::TextArray => {
             super::arrays::decode_array(PgOid::Text.as_u32(), 0, bytes).map(ParamValue::Array)
         }
@@ -195,7 +222,33 @@ fn pg_binary_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, Stri
             .map(|text| ParamValue::Text(text.to_owned()))
             .map_err(|_| "invalid UTF-8 binary text parameter".to_string()),
         PgOid::Bytea => Ok(ParamValue::Bytes(bytes.to_vec())),
-        PgOid::Json | PgOid::Jsonb => Ok(ParamValue::Json(bytes.to_vec())),
+        PgOid::Json => Ok(ParamValue::Json(bytes.to_vec())),
+        PgOid::Jsonb => match bytes.split_first() {
+            // PostgreSQL binary JSONB wire format prefixes a 0x01 version byte.
+            Some((&1, payload)) => Ok(ParamValue::Json(payload.to_vec())),
+            Some((version, _)) => Err(format!("unsupported binary jsonb version {version}")),
+            None => Err("empty binary jsonb parameter".to_string()),
+        },
+        PgOid::Date if bytes.len() == 4 => {
+            let days_since_2000 = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if matches!(days_since_2000, i32::MIN | i32::MAX) {
+                return Err("infinite dates are unsupported".to_string());
+            }
+            let unix_days = days_since_2000
+                .checked_add(10_957)
+                .ok_or_else(|| "date parameter overflow".to_string())?;
+            Ok(ParamValue::Text(Value::Date(unix_days).display_string()))
+        }
+        PgOid::Time if bytes.len() == 8 => {
+            let micros = i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            if !(0..86_400_000_000).contains(&micros) {
+                return Err("time parameter out of range".to_string());
+            }
+            let ms = (micros / 1000) as u32;
+            Ok(ParamValue::Text(Value::Time(ms).display_string()))
+        }
         PgOid::Uuid if bytes.len() == 16 => {
             let mut out = [0u8; 16];
             out.copy_from_slice(bytes);
@@ -311,10 +364,38 @@ pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
         Value::Integer(n) => Some(n.to_string().into_bytes()),
         Value::UnsignedInteger(n) => Some(n.to_string().into_bytes()),
         Value::BigInt(n) => Some(n.to_string().into_bytes()),
-        Value::Float(f) => Some(f.to_string().into_bytes()),
+        Value::Float(f) => {
+            let text = if f.is_nan() {
+                "NaN".to_string()
+            } else if f.is_infinite() {
+                if f.is_sign_positive() {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                }
+                .to_string()
+            } else {
+                f.to_string()
+            };
+            Some(text.into_bytes())
+        }
         Value::Text(s) => Some(s.as_bytes().to_vec()),
-        Value::Array(values) if super::arrays::is_text_array(values) => {
-            Some(super::arrays::encode_text_array(values))
+        Value::Array(values) => match super::arrays::encode_typed_array(values) {
+            Some(encoded) => Some(encoded),
+            None => Some(value.to_string().into_bytes()),
+        },
+        Value::Vector(floats) => {
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(2 + floats.len() * 8);
+            out.push('[');
+            for (i, f) in floats.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{f}");
+            }
+            out.push(']');
+            Some(out.into_bytes())
         }
         Value::Blob(b) => {
             // PG bytea text format: `\xHEX...`. Two chars per byte.
@@ -454,6 +535,72 @@ mod tests {
         assert_eq!(
             pg_param_to_param_value(PgOid::Vector.as_u32(), 0, Some(b"[1.0, -0.5]")).unwrap(),
             ParamValue::Vector(vec![1.0, -0.5])
+        );
+    }
+
+    #[test]
+    fn pg_binary_jsonb_date_time_and_typed_array_vector_float_wire_codecs() {
+        // Binary JSONB strips 0x01 version byte; invalid version or empty is rejected.
+        let binary_jsonb = [b"\x01".as_slice(), br#"{"ok":true}"#].concat();
+        assert_eq!(
+            pg_param_to_param_value(PgOid::Jsonb.as_u32(), 1, Some(&binary_jsonb)).unwrap(),
+            ParamValue::Json(br#"{"ok":true}"#.to_vec())
+        );
+        assert!(pg_param_to_param_value(PgOid::Jsonb.as_u32(), 1, Some(b"\x02{}")).is_err());
+        assert!(pg_param_to_param_value(PgOid::Jsonb.as_u32(), 1, Some(b"")).is_err());
+        // Binary JSON (OID 114) has no version byte prefix.
+        assert_eq!(
+            pg_param_to_param_value(PgOid::Json.as_u32(), 1, Some(br#"{"ok":true}"#)).unwrap(),
+            ParamValue::Json(br#"{"ok":true}"#.to_vec())
+        );
+
+        // Binary DATE (0 = 2000-01-01) and binary TIME (14:30:00 = 52_200_000_000 us).
+        assert_eq!(
+            pg_param_to_param_value(PgOid::Date.as_u32(), 1, Some(&0i32.to_be_bytes())).unwrap(),
+            ParamValue::Text("2000-01-01".to_string())
+        );
+        assert_eq!(
+            pg_param_to_param_value(
+                PgOid::Time.as_u32(),
+                1,
+                Some(&52_200_000_000i64.to_be_bytes())
+            )
+            .unwrap(),
+            ParamValue::Text("14:30:00".to_string())
+        );
+
+        // Non-finite floats emit PostgreSQL text literals, not Rust `inf`/`-inf`.
+        assert_eq!(
+            value_to_pg_wire_bytes(&Value::Float(f64::INFINITY)).as_deref(),
+            Some(b"Infinity".as_slice())
+        );
+        assert_eq!(
+            value_to_pg_wire_bytes(&Value::Float(f64::NEG_INFINITY)).as_deref(),
+            Some(b"-Infinity".as_slice())
+        );
+        assert_eq!(
+            value_to_pg_wire_bytes(&Value::Float(f64::NAN)).as_deref(),
+            Some(b"NaN".as_slice())
+        );
+
+        // Vector text encoding matches pgvector `[f0,f1,...]` round-trip format.
+        assert_eq!(
+            value_to_pg_wire_bytes(&Value::Vector(vec![1.0, -0.5])).as_deref(),
+            Some(b"[1,-0.5]".as_slice())
+        );
+
+        // Homogeneous non-text arrays report typed PostgreSQL array OIDs and `{...}` text.
+        let int_arr = Value::Array(vec![Value::BigInt(1), Value::Null, Value::Integer(3)]);
+        assert_eq!(PgOid::from_value(&int_arr), PgOid::Int8Array);
+        assert_eq!(
+            value_to_pg_wire_bytes(&int_arr).as_deref(),
+            Some(b"{1,NULL,3}".as_slice())
+        );
+        let bool_arr = Value::Array(vec![Value::Boolean(true), Value::Boolean(false)]);
+        assert_eq!(PgOid::from_value(&bool_arr), PgOid::BoolArray);
+        assert_eq!(
+            value_to_pg_wire_bytes(&bool_arr).as_deref(),
+            Some(b"{t,f}".as_slice())
         );
     }
 }

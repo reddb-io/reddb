@@ -442,6 +442,12 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("http-tls-key").with_description("Path to HTTPS server private key PEM"),
         FlagSchema::new("http-tls-client-ca")
             .with_description("Path to PEM CA bundle for client cert verification (mTLS)"),
+        FlagSchema::new("ws-allowed-origins").with_description(
+            "Comma-separated Origin allowlist for RedWire-over-WSS (/redwire); env REDDB_WS_ALLOWED_ORIGINS (default-deny when unset)",
+        ),
+        FlagSchema::new("ws-allowed-origin").with_description(
+            "Alias for --ws-allowed-origins (single or comma-separated Origin allowlist for /redwire)",
+        ),
         FlagSchema::new("wire-bind")
             .with_description("Explicit wire bind address (host:port or unix:///path/to/socket)"),
         FlagSchema::new("wire-tls-bind")

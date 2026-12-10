@@ -2483,6 +2483,16 @@ pub enum AlterOperation {
         column: Option<String>,
         description: String,
     },
+    /// `ALTER [COLUMN] col SET NOT NULL` / `DROP NOT NULL` (PostgreSQL DDL parity).
+    SetColumnNotNull { column: String, not_null: bool },
+    /// `ALTER [COLUMN] col SET DEFAULT <expr>` (PostgreSQL DDL parity).
+    SetColumnDefault {
+        column: String,
+        default: String,
+        default_current_timestamp: bool,
+    },
+    /// `ALTER [COLUMN] col DROP DEFAULT` (PostgreSQL DDL parity).
+    DropColumnDefault { column: String },
     /// `ATTACH PARTITION child FOR VALUES ...` (Phase 2.2 PG parity).
     ///
     /// Binds an existing child table to the parent partitioned table.

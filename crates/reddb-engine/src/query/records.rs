@@ -334,12 +334,18 @@ pub fn runtime_table_record_lean_in_collection(
     entity: UnifiedEntity,
     collection: &str,
 ) -> Option<UnifiedRecord> {
-    let is_graph = matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_));
+    let (is_graph, has_user_collection) = match &entity.data {
+        EntityData::Node(node) => (true, node.properties.contains_key("collection")),
+        EntityData::Edge(edge) => (true, edge.properties.contains_key("collection")),
+        _ => (false, false),
+    };
     let mut record = runtime_table_record_lean(entity)?;
     if is_graph {
         let col_val = Value::text(collection.to_string());
         record.set_arc(sys_key_rcollection(), col_val.clone());
-        record.set_arc_if_absent(sys_key_collection(), col_val);
+        if !has_user_collection {
+            record.set_arc(sys_key_collection(), col_val);
+        }
     }
     Some(record)
 }

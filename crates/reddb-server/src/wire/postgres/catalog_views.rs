@@ -425,15 +425,35 @@ fn collection_has_index(rows: &RedCatalogRows, collection: &str) -> bool {
 }
 
 fn pg_data_type(red_type: &str) -> String {
-    match red_type.to_ascii_uppercase().as_str() {
-        "INT" | "INTEGER" => "integer",
-        "BIGINT" => "bigint",
-        "FLOAT" | "DOUBLE" | "REAL" => "double precision",
+    let parsed = reddb_types::SqlTypeName::parse_declared(red_type);
+    let base = parsed
+        .name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    match base.as_str() {
+        "SMALLINT" | "INT2" | "SMALLSERIAL" | "SERIAL2" => "smallint",
+        "INT" | "INTEGER" | "INT4" | "SERIAL" | "SERIAL4" => "integer",
+        "BIGINT" | "INT8" | "BIGSERIAL" | "SERIAL8" => "bigint",
+        "FLOAT4" => "real",
+        "FLOAT" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => "double precision",
+        "NUMERIC" | "DECIMAL" => "numeric",
         "BOOLEAN" | "BOOL" => "boolean",
+        "BYTEA" | "BLOB" | "BYTES" => "bytea",
         "JSON" | "JSONB" => "jsonb",
         "UUID" => "uuid",
         "DATE" => "date",
-        "TIMESTAMP" | "TIMESTAMPTZ" => "timestamp with time zone",
+        "TIME" | "TIME WITHOUT TIME ZONE" => "time without time zone",
+        "TIME WITH TIME ZONE" | "TIMETZ" => "time with time zone",
+        "TIMESTAMP WITHOUT TIME ZONE" => "timestamp without time zone",
+        "TIMESTAMP"
+        | "TIMESTAMPTZ"
+        | "TIMESTAMP WITH TIME ZONE"
+        | "TIMESTAMP_MS"
+        | "TIMESTAMPMS" => "timestamp with time zone",
+        "VARCHAR" | "CHARACTER VARYING" => "character varying",
+        "CHAR" | "CHARACTER" | "BPCHAR" => "character",
         _ => "text",
     }
     .to_string()
@@ -442,14 +462,21 @@ fn pg_data_type(red_type: &str) -> String {
 pub(crate) fn pg_type_oid(red_type: &str) -> u32 {
     match pg_data_type(red_type).as_str() {
         "boolean" => 16,
+        "bytea" => 17,
         "bigint" => 20,
+        "smallint" => 21,
         "integer" => 23,
         "text" => 25,
-        "jsonb" => 3802,
+        "real" => 700,
         "double precision" => 701,
-        "uuid" => 2950,
+        "character varying" | "character" => 1043,
         "date" => 1082,
+        "time without time zone" | "time with time zone" => 1083,
+        "timestamp without time zone" => 1114,
         "timestamp with time zone" => 1184,
+        "numeric" => 1700,
+        "uuid" => 2950,
+        "jsonb" => 3802,
         _ => 25,
     }
 }

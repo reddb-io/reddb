@@ -940,3 +940,327 @@ async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
+    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let (addr, server) = start_server_with_runtime(Arc::clone(&runtime)).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
+    write_startup(&mut stream).await;
+    read_until_ready(&mut stream).await;
+
+    // 1. Laravel-style PostgreSQL migration DDL with explicit NULL, bigserial,
+    //    double precision negative default, jsonb cast default, timestamp(0) without time zone.
+    for sql in [
+        r#"CREATE TABLE laravel_items (
+            "id" bigserial not null primary key,
+            "title" varchar(255) not null,
+            "subtitle" varchar(255) null,
+            "score" double precision default -1.5,
+            "meta" jsonb not null default '[]'::jsonb,
+            "published_at" timestamp(0) without time zone null
+        )"#,
+        r#"CREATE INDEX laravel_items_pub_idx ON laravel_items USING btree (published_at DESC, id ASC)"#,
+    ] {
+        write_frontend_frame(&mut stream, b'Q', query_body(sql)).await;
+        let frames = read_until_ready(&mut stream).await;
+        assert!(
+            !frames.iter().any(|(tag, _)| *tag == b'E'),
+            "{sql} failed: {frames:?}"
+        );
+    }
+
+    // 2. Insert omitting bigserial id, score, meta; pass explicit NULL subtitle and ISO timestamp.
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body(
+            "INSERT INTO laravel_items (title, subtitle, published_at) \
+             VALUES ('alpha', NULL, '2026-12-10 06:40:00') \
+             RETURNING id, score, meta, published_at",
+        ),
+    )
+    .await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        !frames.iter().any(|(tag, _)| *tag == b'E'),
+        "insert failed: {frames:?}"
+    );
+    let rows: Vec<_> = frames
+        .iter()
+        .filter(|(tag, _)| *tag == b'D')
+        .map(|(_, body)| decode_data_row(body))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_deref(), Some(b"1".as_slice()));
+    assert_eq!(rows[0][1].as_deref(), Some(b"-1.5".as_slice()));
+    assert_eq!(rows[0][2].as_deref(), Some(b"[]".as_slice()));
+    assert_eq!(
+        rows[0][3].as_deref(),
+        Some(b"2026-12-10 06:40:00+00".as_slice())
+    );
+
+    // 3. Extended protocol: binary JSONB parameter (with 0x01 version byte) +
+    //    binary TimestampTz parameter + modifier cast `$1::varchar(255)`.
+    let binary_jsonb = [b"\x01".as_slice(), br#"{"source":"pgwire"}"#].concat();
+    // 2026-12-10 06:40:00 UTC in PG microseconds since 2000-01-01 00:00:00 UTC:
+    // (1_796_884_800 - 946_684_800) * 1_000_000 = 850_200_000_000_000
+    let pg_ts_micros = 850_200_000_000_000_i64.to_be_bytes();
+    write_frontend_frame(
+        &mut stream,
+        b'P',
+        parse_body(
+            "ins_bin",
+            "INSERT INTO laravel_items (title, meta, published_at) \
+             VALUES ($1::varchar(255), $2::jsonb, $3::timestamp(0) without time zone) \
+             RETURNING id, title, meta, published_at",
+            &[
+                PgOid::Varchar.as_u32(),
+                PgOid::Jsonb.as_u32(),
+                PgOid::TimestampTz.as_u32(),
+            ],
+        ),
+    )
+    .await;
+    write_frontend_frame(
+        &mut stream,
+        b'B',
+        bind_body(
+            "",
+            "ins_bin",
+            &[0, 1, 1],
+            &[
+                Some(b"beta".as_slice()),
+                Some(binary_jsonb.as_slice()),
+                Some(pg_ts_micros.as_slice()),
+            ],
+            &[0],
+        ),
+    )
+    .await;
+    write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
+    write_frontend_frame(&mut stream, b'S', Vec::new()).await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        !frames.iter().any(|(tag, _)| *tag == b'E'),
+        "binary jsonb/timestamp insert failed: {frames:?}"
+    );
+    let rows: Vec<_> = frames
+        .iter()
+        .filter(|(tag, _)| *tag == b'D')
+        .map(|(_, body)| decode_data_row(body))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_deref(), Some(b"2".as_slice()));
+    assert_eq!(rows[0][1].as_deref(), Some(b"beta".as_slice()));
+    assert_eq!(
+        rows[0][2].as_deref(),
+        Some(br#"{"source":"pgwire"}"#.as_slice())
+    );
+    assert_eq!(
+        rows[0][3].as_deref(),
+        Some(b"2026-12-10 06:40:00+00".as_slice())
+    );
+
+    // 4. ALTER TABLE ALTER COLUMN SET NOT NULL / DROP NOT NULL enforces contract dynamically.
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("ALTER TABLE laravel_items ALTER COLUMN subtitle SET NOT NULL"),
+    )
+    .await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        !frames.iter().any(|(tag, _)| *tag == b'E'),
+        "SET NOT NULL failed: {frames:?}"
+    );
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("INSERT INTO laravel_items (title, subtitle) VALUES ('reject_null', NULL)"),
+    )
+    .await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        frames.iter().any(|(tag, _)| *tag == b'E'),
+        "NULL insert should fail after SET NOT NULL"
+    );
+
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("ALTER TABLE laravel_items ALTER COLUMN subtitle DROP NOT NULL"),
+    )
+    .await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        !frames.iter().any(|(tag, _)| *tag == b'E'),
+        "DROP NOT NULL failed: {frames:?}"
+    );
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("INSERT INTO laravel_items (title, subtitle) VALUES ('allow_null', NULL)"),
+    )
+    .await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        !frames.iter().any(|(tag, _)| *tag == b'E'),
+        "NULL insert should succeed after DROP NOT NULL: {frames:?}"
+    );
+
+    // 5. Parameterized BETWEEN + ORDER BY + LIMIT/OFFSET pagination over PGWire.
+    // Note: row 1 got id=1, row 2 got id=2, the rejected NULL insert advanced
+    // the bigserial sequence (matching PostgreSQL non-transactional sequences),
+    // and row 3 got id=4 -> BETWEEN 1 AND 4 with LIMIT 2 OFFSET 1 returns (2, 4).
+    write_frontend_frame(
+        &mut stream,
+        b'P',
+        parse_body(
+            "page_q",
+            "SELECT id, title FROM laravel_items WHERE id BETWEEN $1 AND $2 ORDER BY id ASC LIMIT $3 OFFSET $4",
+            &[
+                PgOid::Int8.as_u32(),
+                PgOid::Int8.as_u32(),
+                PgOid::Int8.as_u32(),
+                PgOid::Int8.as_u32(),
+            ],
+        ),
+    )
+    .await;
+    write_frontend_frame(
+        &mut stream,
+        b'B',
+        bind_body(
+            "",
+            "page_q",
+            &[0],
+            &[
+                Some(b"1".as_slice()),
+                Some(b"4".as_slice()),
+                Some(b"2".as_slice()),
+                Some(b"1".as_slice()),
+            ],
+            &[0],
+        ),
+    )
+    .await;
+    write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
+    write_frontend_frame(&mut stream, b'S', Vec::new()).await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        !frames.iter().any(|(tag, _)| *tag == b'E'),
+        "pagination failed: {frames:?}"
+    );
+    let rows: Vec<_> = frames
+        .iter()
+        .filter(|(tag, _)| *tag == b'D')
+        .map(|(_, body)| decode_data_row(body))
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0].as_deref(), Some(b"2".as_slice()));
+    assert_eq!(rows[1][0].as_deref(), Some(b"4".as_slice()));
+
+    write_frontend_frame(&mut stream, b'X', Vec::new()).await;
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes() {
+    use reddb::application::{CreateNodeInput, CreateRowInput, EntityUseCases};
+    use reddb_types::Value;
+
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let uc = EntityUseCases::new(&runtime);
+    let mixed = "mixed_compat_col";
+
+    // 1. Table row in mixed collection.
+    uc.create_row(CreateRowInput {
+        collection: mixed.into(),
+        fields: vec![("title".into(), Value::text("table_item"))],
+        metadata: vec![],
+        node_links: vec![],
+        vector_links: vec![],
+    })
+    .unwrap();
+
+    // 2. Document-shaped row in mixed collection.
+    uc.create_row(CreateRowInput {
+        collection: mixed.into(),
+        fields: vec![(
+            "body".into(),
+            Value::Json(br#"{"title":"doc_item"}"#.to_vec()),
+        )],
+        metadata: vec![],
+        node_links: vec![],
+        vector_links: vec![],
+    })
+    .unwrap();
+
+    // 3. Graph node with distinct node_type (`Person`) stored inside `mixed_compat_col`.
+    uc.create_node(CreateNodeInput {
+        collection: mixed.into(),
+        label: "n1".into(),
+        node_type: Some("Person".into()),
+        properties: vec![("title".into(), Value::text("graph_item"))],
+        metadata: vec![],
+        embeddings: vec![],
+        table_links: vec![],
+        node_links: vec![],
+    })
+    .unwrap();
+
+    // 4. Graph node WITH user-declared `collection` property: user property must win!
+    uc.create_node(CreateNodeInput {
+        collection: mixed.into(),
+        label: "n2".into(),
+        node_type: Some("Person".into()),
+        properties: vec![
+            ("title".into(), Value::text("custom_prop_node")),
+            ("collection".into(), Value::text("user_custom_tag")),
+        ],
+        metadata: vec![],
+        embeddings: vec![],
+        table_links: vec![],
+        node_links: vec![],
+    })
+    .unwrap();
+
+    let by_rcollection = runtime
+        .execute_query(&format!(
+            "SELECT rcollection, collection, rkind, title FROM ANY WHERE rcollection = '{mixed}'"
+        ))
+        .expect("query by rcollection");
+    assert_eq!(by_rcollection.result.records.len(), 4);
+
+    // `WHERE collection = mixed` must include table row + document + default-envelope graph node!
+    let by_collection = runtime
+        .execute_query(&format!(
+            "SELECT rcollection, collection, rkind, title FROM ANY WHERE collection = '{mixed}'"
+        ))
+        .expect("query by collection");
+    assert_eq!(
+        by_collection.result.records.len(),
+        3,
+        "expected table + document + graph node without custom collection property, got {:?}",
+        by_collection.result.records
+    );
+    assert!(by_collection
+        .result
+        .records
+        .iter()
+        .any(|r| r.get("rkind") == Some(&Value::text("node"))));
+
+    // User-declared `collection` property on n2 stays preserved and queryable.
+    let by_custom_prop = runtime
+        .execute_query(
+            "SELECT rcollection, collection, title FROM ANY WHERE collection = 'user_custom_tag'",
+        )
+        .expect("query by user collection property");
+    assert_eq!(by_custom_prop.result.records.len(), 1);
+    assert_eq!(
+        by_custom_prop.result.records[0].get("rcollection"),
+        Some(&Value::text(mixed))
+    );
+}

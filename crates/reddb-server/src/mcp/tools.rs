@@ -114,7 +114,7 @@ fn descriptor_description(tool_name: &str, description: &str, command_id: &str) 
         .command(command_id)
         .unwrap_or_else(|| panic!("MCP tool {tool_name} maps to unknown command {command_id}"));
     format!(
-        "{description}\n\nAuthorization: Embedded/local mode runs as implicit admin because the process owns the database. Remote mode requires credentials before dispatching canonical command `{}` ({}); the remote transport verifies those credentials and enforces IAM policy.",
+        "{description}\n\nAuth: Embedded/local mode runs as implicit admin. Remote mode requires credentials for `{}` ({}).",
         command.id,
         command_auth_label(command.auth),
     )

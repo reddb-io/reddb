@@ -1184,15 +1184,21 @@ impl RedDBRuntime {
             }
         }
         for operation in &query.operations {
-            if let AlterOperation::SetDescription {
-                column: Some(name), ..
-            } = operation
-            {
+            let checked_column = match operation {
+                AlterOperation::SetDescription {
+                    column: Some(name), ..
+                }
+                | AlterOperation::SetColumnNotNull { column: name, .. }
+                | AlterOperation::SetColumnDefault { column: name, .. }
+                | AlterOperation::DropColumnDefault { column: name } => Some(name.as_str()),
+                _ => None,
+            };
+            if let Some(name) = checked_column {
                 if !existing_contract.as_ref().is_some_and(|contract| {
                     contract
                         .declared_columns
                         .iter()
-                        .any(|declared| declared.name == *name)
+                        .any(|declared| declared.name == name)
                 }) {
                     return Err(RedDBError::NotFound(format!(
                         "column '{}' not found in collection '{}'",
@@ -1243,6 +1249,19 @@ impl RedDBRuntime {
                         Some(name) => format!("column '{}' description set", name),
                         None => "collection description set".to_string(),
                     });
+                }
+                AlterOperation::SetColumnNotNull { column, not_null } => {
+                    messages.push(if *not_null {
+                        format!("column '{}' set NOT NULL", column)
+                    } else {
+                        format!("column '{}' dropped NOT NULL", column)
+                    });
+                }
+                AlterOperation::SetColumnDefault { column, .. } => {
+                    messages.push(format!("column '{}' default set", column));
+                }
+                AlterOperation::DropColumnDefault { column } => {
+                    messages.push(format!("column '{}' default dropped", column));
                 }
                 AlterOperation::AttachPartition { child, bound } => {
                     // Persist child → parent binding in red.config so the
@@ -2729,6 +2748,95 @@ fn apply_alter_operations_to_contract(
                 } else {
                     contract.description = Some(description.clone());
                     contract.description_generated = false;
+                }
+            }
+            AlterOperation::SetColumnNotNull { column, not_null } => {
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|declared| declared.name == *column)
+                {
+                    declared.not_null = *not_null;
+                }
+                if let Some(table_def) = contract.table_def.as_mut() {
+                    if let Some(col_def) = table_def
+                        .columns
+                        .iter_mut()
+                        .find(|col_def| col_def.name == *column)
+                    {
+                        col_def.nullable = !*not_null;
+                    }
+                    if *not_null {
+                        let already_present = table_def.constraints.iter().any(|c| {
+                            c.constraint_type == reddb_types::ConstraintType::NotNull
+                                && c.columns.len() == 1
+                                && c.columns[0] == *column
+                        });
+                        if !already_present {
+                            table_def.constraints.push(
+                                reddb_types::Constraint::new(
+                                    format!("not_null_{column}"),
+                                    reddb_types::ConstraintType::NotNull,
+                                )
+                                .on_columns(vec![column.clone()]),
+                            );
+                        }
+                    } else {
+                        table_def.constraints.retain(|c| {
+                            !(c.constraint_type == reddb_types::ConstraintType::NotNull
+                                && c.columns.len() == 1
+                                && c.columns[0] == *column)
+                        });
+                    }
+                }
+            }
+            AlterOperation::SetColumnDefault {
+                column,
+                default,
+                default_current_timestamp,
+            } => {
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|declared| declared.name == *column)
+                {
+                    declared.default = Some(default.clone());
+                }
+                if let Some(table_def) = contract.table_def.as_mut() {
+                    if let Some(col_def) = table_def
+                        .columns
+                        .iter_mut()
+                        .find(|col_def| col_def.name == *column)
+                    {
+                        col_def.default = Some(default.as_bytes().to_vec());
+                        if *default_current_timestamp {
+                            col_def.metadata.insert(
+                                "default_expression".to_string(),
+                                "CURRENT_TIMESTAMP".to_string(),
+                            );
+                        } else {
+                            col_def.metadata.remove("default_expression");
+                        }
+                    }
+                }
+            }
+            AlterOperation::DropColumnDefault { column } => {
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|declared| declared.name == *column)
+                {
+                    declared.default = None;
+                }
+                if let Some(table_def) = contract.table_def.as_mut() {
+                    if let Some(col_def) = table_def
+                        .columns
+                        .iter_mut()
+                        .find(|col_def| col_def.name == *column)
+                    {
+                        col_def.default = None;
+                        col_def.metadata.remove("default_expression");
+                    }
                 }
             }
             AlterOperation::AddColumn(column) => {

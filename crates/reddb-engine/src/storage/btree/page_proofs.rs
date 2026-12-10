@@ -11,13 +11,51 @@ pub(super) struct TreePageStore<P: PageStore> {
     failed: AtomicBool,
 }
 
+struct KnownDigests {
+    current: HashMap<u32, [u8; 32]>,
+    prev: HashMap<u32, [u8; 32]>,
+}
+
+impl KnownDigests {
+    fn new() -> Self {
+        Self {
+            current: HashMap::new(),
+            prev: HashMap::new(),
+        }
+    }
+
+    /// Look up a cached digest, promoting hits from the previous generation
+    /// into `current` so hot root/interior pages survive generation rotations.
+    fn get(&mut self, page_id: u32) -> Option<[u8; 32]> {
+        if let Some(&digest) = self.current.get(&page_id) {
+            return Some(digest);
+        }
+        let digest = self.prev.remove(&page_id)?;
+        self.insert(page_id, digest);
+        Some(digest)
+    }
+
+    fn insert(&mut self, page_id: u32, digest: [u8; 32]) {
+        if self.current.len() >= KNOWN_DIGESTS_GEN_MAX && !self.current.contains_key(&page_id) {
+            // O(1) 2-generation rotation: no O(N) retain scan and no cliff-wipe.
+            self.prev = std::mem::take(&mut self.current);
+        }
+        self.current.insert(page_id, digest);
+    }
+
+    fn remove(&mut self, page_id: u32) {
+        self.current.remove(&page_id);
+        self.prev.remove(&page_id);
+    }
+}
+
 struct ProofState {
     root: PageProofRoot,
     sealed: bool,
     /// Digests this state has already proven or set, by page. Without it every
     /// page access walked the four proof levels again, copying and hashing a
     /// node at each, and that was most of the cost of a tree operation.
-    known: parking_lot::Mutex<HashMap<u32, [u8; 32]>>,
+    known: parking_lot::Mutex<KnownDigests>,
     /// Entries set since the proof nodes were last written. A page rewritten
     /// many times in one generation reaches its node once, and entries that
     /// share a node rewrite it together. Empty whenever the state is sealed.
@@ -26,6 +64,8 @@ struct ProofState {
 
 /// Digests remembered per tree: its interior pages and its recent leaves.
 const KNOWN_DIGESTS_MAX: usize = 2048;
+/// Per-generation cap (`current` + `prev` stays strictly `<= KNOWN_DIGESTS_MAX`).
+const KNOWN_DIGESTS_GEN_MAX: usize = KNOWN_DIGESTS_MAX / 2;
 /// Entries held back from the proof nodes before they are written anyway.
 const PENDING_ENTRIES_MAX: usize = 4096;
 
@@ -226,7 +266,7 @@ impl ProofState {
         Self {
             root,
             sealed: true,
-            known: parking_lot::Mutex::new(HashMap::new()),
+            known: parking_lot::Mutex::new(KnownDigests::new()),
             pending: BTreeMap::new(),
         }
     }
@@ -234,8 +274,8 @@ impl ProofState {
     /// The digest the proof holds for a page: remembered, set and not yet
     /// written to its node, or read from the nodes.
     fn expected<P: PageStore>(&self, pager: &P, page_id: u32) -> Result<[u8; 32], PagerError> {
-        if let Some(digest) = self.known.lock().get(&page_id) {
-            return Ok(*digest);
+        if let Some(digest) = self.known.lock().get(page_id) {
+            return Ok(digest);
         }
         let digest = match self.pending.get(&page_id) {
             Some(digest) if *digest == [0; 32] => {
@@ -244,22 +284,7 @@ impl ProofState {
             Some(digest) => *digest,
             None => expected_digest(pager, self.root, page_id)?,
         };
-        let mut known = self.known.lock();
-        if known.len() >= KNOWN_DIGESTS_MAX {
-            // Evict a bounded quarter instead of cliff-wiping all 2,048 cached
-            // digests at once when the working set exceeds 32 MiB.
-            let target = KNOWN_DIGESTS_MAX / 4;
-            let mut removed = 0;
-            known.retain(|_, _| {
-                if removed < target {
-                    removed += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        known.insert(page_id, digest);
+        self.known.lock().insert(page_id, digest);
         Ok(digest)
     }
 
@@ -276,20 +301,8 @@ impl ProofState {
         self.begin_mutation()?;
         let known = self.known.get_mut();
         if digest == [0; 32] {
-            known.remove(&page_id);
+            known.remove(page_id);
         } else {
-            if known.len() >= KNOWN_DIGESTS_MAX {
-                let target = KNOWN_DIGESTS_MAX / 4;
-                let mut removed = 0;
-                known.retain(|_, _| {
-                    if removed < target {
-                        removed += 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
             known.insert(page_id, digest);
         }
         self.pending.insert(page_id, digest);
@@ -771,5 +784,27 @@ mod tests {
             let page = cold.read_page(id).expect("cold proof");
             assert_eq!(page.content()[0], if index % 7 == 0 { 9 } else { 0 });
         }
+    }
+
+    #[test]
+    fn two_generation_known_digests_promotes_hot_entries_and_bounds_size() {
+        let mut cache = KnownDigests::new();
+        let hot_digest = [0xAA; 32];
+        cache.insert(1, hot_digest);
+        for page_id in 2..=(KNOWN_DIGESTS_GEN_MAX as u32 + 10) {
+            cache.insert(page_id, [page_id as u8; 32]);
+        }
+        // Page 1 rolled into `prev`; reading it promotes it back into `current`.
+        assert_eq!(cache.get(1), Some(hot_digest));
+        // Push another full generation so `prev` is discarded.
+        for page_id in (KNOWN_DIGESTS_GEN_MAX as u32 + 11)..=(KNOWN_DIGESTS_MAX as u32 + 20) {
+            cache.insert(page_id, [page_id as u8; 32]);
+        }
+        // Hot page 1 survived because it was promoted; cold page 2 was evicted.
+        assert_eq!(cache.get(1), Some(hot_digest));
+        assert_eq!(cache.get(2), None);
+        assert!(cache.current.len() + cache.prev.len() <= KNOWN_DIGESTS_MAX);
+        cache.remove(1);
+        assert_eq!(cache.get(1), None);
     }
 }

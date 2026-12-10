@@ -1166,9 +1166,10 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, ParseError> {
         use reddb_types::sql_array::{ARRAY_CAST, ARRAY_CONSTRUCTOR};
 
-        let type_name = self.expect_ident_or_keyword()?;
-        let target = DataType::from_sql_name(&type_name).ok_or_else(|| {
+        let sql_type = self.parse_sql_base_type_name()?;
+        let target = DataType::from_sql_type_name(&sql_type).ok_or_else(|| {
             // Quote caller-controlled type names in wire and log diagnostics.
+            let type_name = sql_type.to_string();
             ParseError::new(
                 format!("unknown type name {type_name:?} in CAST"),
                 self.position(),
