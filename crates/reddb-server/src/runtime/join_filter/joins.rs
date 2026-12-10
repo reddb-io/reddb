@@ -748,6 +748,207 @@ pub(crate) fn execute_runtime_indexed_join(
     }
     let right_column = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
     let left_column = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
+
+    // Fast path for pure integer/bigint equijoins (the dominant SQL FK/PK join):
+    // uses flat linked-list buckets (`FastHashMap<i64, u32>` + `next: Vec<u32>`)
+    // and direct column reads without per-row `format!()` allocations, per-key
+    // `Vec<usize>` allocations, or redundant `join_condition_matches` re-checks.
+    // Preserves exact SQL NULL non-matching and mixed-type fallback semantics.
+    let mut right_pure_int = !right_records.is_empty() && right_records.len() < u32::MAX as usize;
+    let mut right_int_keys: Vec<(i64, u32)> = Vec::new();
+    if right_pure_int {
+        right_int_keys.reserve(right_records.len());
+        for (position, record) in right_records.iter().enumerate() {
+            crate::runtime::function_budget::charge(1)?;
+            match right_column.value(record) {
+                Some(Value::Null) => {}
+                Some(v) if !matches!(v, Value::Secret(_)) => {
+                    if let Some(n) = try_value_as_join_i64(v) {
+                        right_int_keys.push((n, position as u32));
+                    } else {
+                        right_pure_int = false;
+                        break;
+                    }
+                }
+                _ => {
+                    right_pure_int = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if right_pure_int {
+        let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+        let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
+            crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                right_int_keys.len(),
+                hasher,
+            );
+        let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_int_keys.len()];
+        for (pos, &(k, _)) in right_int_keys.iter().enumerate().rev() {
+            let pos_u32 = pos as u32;
+            if let Some(head) = heads.get_mut(&k) {
+                next[pos] = *head;
+                *head = pos_u32;
+            } else {
+                heads.insert(k, pos_u32);
+            }
+        }
+
+        let need_matched_right = matches!(join_type, JoinType::RightOuter | JoinType::FullOuter);
+        let mut matched_right = if need_matched_right {
+            vec![false; right_records.len()]
+        } else {
+            Vec::new()
+        };
+        let mut merger = JoinRecordMerger::new(left_query, right_table_alias.or(right_table_name));
+        let mut records = Vec::with_capacity(left_records.len());
+
+        for left_record in left_records {
+            crate::runtime::function_budget::charge(1)?;
+            let mut matched = false;
+            match left_column.value(left_record) {
+                Some(Value::Null) => {}
+                Some(v) if !matches!(v, Value::Secret(_)) => {
+                    if let Some(n) = try_value_as_join_i64(v) {
+                        if let Some(&head) = heads.get(&n) {
+                            let mut cur = head;
+                            while cur != FLAT_CHAIN_END {
+                                crate::runtime::function_budget::charge(1)?;
+                                let pos = cur as usize;
+                                let idx = right_int_keys[pos].1 as usize;
+                                matched = true;
+                                if need_matched_right {
+                                    matched_right[idx] = true;
+                                }
+                                records.push(
+                                    merger.merge(Some(left_record), Some(&right_records[idx])),
+                                );
+                                cur = next[pos];
+                            }
+                        }
+                    } else if let Some(key) = runtime_join_lookup_key(v) {
+                        if let RuntimeJoinKey::Number(bits) = key {
+                            let f = f64::from_bits(bits);
+                            if f.is_finite()
+                                && f.fract() == 0.0
+                                && f >= i64::MIN as f64
+                                && f < 9_223_372_036_854_775_808.0
+                            {
+                                let n = f as i64;
+                                if let Some(&head) = heads.get(&n) {
+                                    let mut cur = head;
+                                    while cur != FLAT_CHAIN_END {
+                                        crate::runtime::function_budget::charge(1)?;
+                                        let pos = cur as usize;
+                                        let idx = right_int_keys[pos].1 as usize;
+                                        let right_record = &right_records[idx];
+                                        if join_condition_matches(
+                                            left_record,
+                                            left_table_name,
+                                            left_table_alias,
+                                            left_join_field,
+                                            right_record,
+                                            right_table_name,
+                                            right_table_alias,
+                                            right_join_field,
+                                        ) {
+                                            matched = true;
+                                            if need_matched_right {
+                                                matched_right[idx] = true;
+                                            }
+                                            records.push(
+                                                merger.merge(Some(left_record), Some(right_record)),
+                                            );
+                                        }
+                                        cur = next[pos];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(left_val) = resolve_runtime_field(
+                        left_record,
+                        left_join_field,
+                        left_table_name,
+                        left_table_alias,
+                    ) {
+                        if let Some(n) = try_value_as_join_i64(&left_val) {
+                            if let Some(&head) = heads.get(&n) {
+                                let mut cur = head;
+                                while cur != FLAT_CHAIN_END {
+                                    crate::runtime::function_budget::charge(1)?;
+                                    let pos = cur as usize;
+                                    let idx = right_int_keys[pos].1 as usize;
+                                    let right_record = &right_records[idx];
+                                    if join_condition_matches(
+                                        left_record,
+                                        left_table_name,
+                                        left_table_alias,
+                                        left_join_field,
+                                        right_record,
+                                        right_table_name,
+                                        right_table_alias,
+                                        right_join_field,
+                                    ) {
+                                        matched = true;
+                                        if need_matched_right {
+                                            matched_right[idx] = true;
+                                        }
+                                        records.push(
+                                            merger.merge(Some(left_record), Some(right_record)),
+                                        );
+                                    }
+                                    cur = next[pos];
+                                }
+                            }
+                        } else if !left_val.is_null() {
+                            for (idx, right_record) in right_records.iter().enumerate() {
+                                crate::runtime::function_budget::charge(1)?;
+                                if join_condition_matches(
+                                    left_record,
+                                    left_table_name,
+                                    left_table_alias,
+                                    left_join_field,
+                                    right_record,
+                                    right_table_name,
+                                    right_table_alias,
+                                    right_join_field,
+                                ) {
+                                    matched = true;
+                                    if need_matched_right {
+                                        matched_right[idx] = true;
+                                    }
+                                    records.push(
+                                        merger.merge(Some(left_record), Some(right_record)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
+                records.push(merger.merge(Some(left_record), None));
+            }
+        }
+
+        if need_matched_right {
+            for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
+                crate::runtime::function_budget::charge(1)?;
+                if !matched {
+                    records.push(merger.merge(None, Some(right_record)));
+                }
+            }
+        }
+
+        return Ok(records);
+    }
+
     let mut index = match right_records.first().and_then(|r| right_column.value(r)) {
         Some(Value::RowRef(..)) => {
             IndexedBuckets::RowRefs(HashMap::with_capacity(right_records.len()))

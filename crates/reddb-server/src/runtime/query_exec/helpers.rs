@@ -21,7 +21,7 @@ pub(super) fn sealed_time_filter<'a>(
     query: &TableQuery,
     filter: &Filter,
 ) -> Option<reddb_engine::storage::metadata_codec::SealedTimeFilter<'a>> {
-    if crate::runtime::function_budget::active() {
+    if crate::runtime::function_budget::stored_function_active() {
         return None;
     }
     let alias = query.alias.as_deref().unwrap_or(&query.table);
@@ -314,7 +314,11 @@ fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Va
         Filter::Compare { field, op, value } if *op == CompareOp::Eq => match (field, value) {
             (
                 FieldRef::TableColumn { column, .. },
-                Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_) | Value::Uuid(_),
+                Value::Text(_)
+                | Value::Integer(_)
+                | Value::BigInt(_)
+                | Value::UnsignedInteger(_)
+                | Value::Uuid(_),
             ) => Some((column.as_str(), value)),
             _ => None,
         },
@@ -358,9 +362,50 @@ pub(crate) fn hash_miss_answers_filter(
             | (Some(DataType::Text), Value::Text(_))
             | (
                 Some(DataType::Integer | DataType::BigInt),
-                Value::Integer(_) | Value::UnsignedInteger(_)
+                Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_)
             )
     )
+}
+
+/// Whether "no candidates" from a HASH `IN (...)` lookup answers the filter.
+/// True only when the filter is a top-level `IN` on a declared column and every
+/// literal matches that column's declared type.
+pub(crate) fn hash_in_miss_answers_filter(
+    db: &RedDB,
+    table: &str,
+    filter: &reddb_rql::ast::Filter,
+) -> bool {
+    use reddb_rql::ast::{FieldRef, Filter};
+    use reddb_types::DataType;
+    let Filter::In {
+        field: FieldRef::TableColumn { column, .. },
+        values,
+    } = filter
+    else {
+        return false;
+    };
+    let Some(contract) = db.collection_contract_arc(table) else {
+        return false;
+    };
+    let Some(declared) = contract
+        .declared_columns
+        .iter()
+        .find(|declared| declared.name == *column)
+    else {
+        return false;
+    };
+    let resolved = reddb_types::knowledge::resolve_type_name(&declared.data_type);
+    values.iter().all(|literal| {
+        matches!(
+            (resolved, literal),
+            (Some(DataType::Uuid), Value::Uuid(_))
+                | (Some(DataType::Text), Value::Text(_))
+                | (
+                    Some(DataType::Integer | DataType::BigInt),
+                    Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_)
+                )
+        )
+    })
 }
 
 /// Extract ALL equality predicates from an AND-tree, one per indexed column.
@@ -742,7 +787,7 @@ pub(crate) fn resolve_entity_document_path(
 
 // Integer keys stay inline and text borrows the parsed value; preparing an IN
 // iterator must not allocate an unbudgeted vector of keys.
-enum HashLookupKey<'a> {
+pub(crate) enum HashLookupKey<'a> {
     Borrowed(&'a [u8]),
     Inline([u8; 8]),
 }
@@ -756,11 +801,13 @@ impl AsRef<[u8]> for HashLookupKey<'_> {
     }
 }
 
-fn hash_lookup_key(value: &Value) -> Option<HashLookupKey<'_>> {
+pub(crate) fn hash_lookup_key(value: &Value) -> Option<HashLookupKey<'_>> {
     match value {
         Value::Text(text) => Some(HashLookupKey::Borrowed(text.as_bytes())),
         Value::Uuid(bytes) => Some(HashLookupKey::Borrowed(bytes)),
-        Value::Integer(value) => Some(HashLookupKey::Inline(value.to_le_bytes())),
+        Value::Integer(value) | Value::BigInt(value) => {
+            Some(HashLookupKey::Inline(value.to_le_bytes()))
+        }
         Value::UnsignedInteger(value) => Some(HashLookupKey::Inline(value.to_le_bytes())),
         _ => None,
     }

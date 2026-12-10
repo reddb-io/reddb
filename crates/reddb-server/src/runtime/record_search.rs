@@ -70,9 +70,11 @@ pub(super) fn scan_runtime_table_source_records_limited(
     // Finite windows have already taken the bounded sequential path above.
     use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
     let entity_count = manager.count();
-    let go_parallel =
-        !crate::runtime::function_budget::active() && entity_count >= MIN_PARALLEL_ROWS;
+    let go_parallel = !crate::runtime::function_budget::stored_function_active()
+        && entity_count >= MIN_PARALLEL_ROWS;
     if go_parallel {
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        cancel.check()?;
         let schema = manager.column_schema();
         let table_name = table.to_string();
         let hydrate_store = db.store();
@@ -87,26 +89,43 @@ pub(super) fn scan_runtime_table_source_records_limited(
                 true
             },
         )?;
+        cancel.check()?;
+        let cancel_err: Arc<parking_lot::Mutex<Option<RedDBError>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let cancel_worker = cancel.clone();
+        let cancel_err_worker = Arc::clone(&cancel_err);
         let records = crate::storage::query::executors::parallel_scan::parallel_scan_default(
             &entities,
             move |chunk| {
-                chunk
-                    .iter()
-                    .filter_map(|e| {
-                        let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
-                            hydrate_store.as_ref(),
-                            e,
-                        );
-                        let mut record = runtime_table_record_from_entity_ref_with_schema(
-                            &hydrated,
-                            schema.as_ref(),
-                        )?;
+                let mut out = Vec::with_capacity(chunk.len());
+                for (idx, e) in chunk.iter().enumerate() {
+                    if cancel_worker.is_active() && (idx & 255) == 0 {
+                        if let Err(err) = cancel_worker.check() {
+                            let mut slot = cancel_err_worker.lock();
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            return out;
+                        }
+                    }
+                    let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+                        hydrate_store.as_ref(),
+                        e,
+                    );
+                    if let Some(mut record) = runtime_table_record_from_entity_ref_with_schema(
+                        &hydrated,
+                        schema.as_ref(),
+                    ) {
                         set_source_collection(&mut record, &table_name);
-                        Some(record)
-                    })
-                    .collect()
+                        out.push(record);
+                    }
+                }
+                out
             },
         );
+        if let Some(err) = cancel_err.lock().take() {
+            return Err(err);
+        }
         return Ok(records);
     }
 
@@ -1244,7 +1263,8 @@ impl<'a> JoinRecordMerger<'a> {
         let left_cols = left.columns();
         let right_cols = right.columns();
         // Check for duplicate column names or special join marker keys on left.
-        let mut seen = HashSet::with_capacity(left_cols.len() + right_cols.len());
+        let mut seen: HashMap<String, usize> =
+            HashMap::with_capacity(left_cols.len() + right_cols.len());
         let mut merged_names = Vec::with_capacity(left_cols.len() + right_cols.len());
         let mut left_indices = Vec::with_capacity(left_cols.len());
 
@@ -1256,9 +1276,13 @@ impl<'a> JoinRecordMerger<'a> {
             if k.starts_with('_') {
                 continue;
             }
-            if !seen.insert(k.to_string()) {
-                return None;
+            if let Some(&existing_pos) = seen.get(k) {
+                // Mirror UnifiedRecord::get last-occurrence-wins semantics
+                // (e.g. system `created_at` followed by user `created_at`).
+                left_indices[existing_pos] = idx;
+                continue;
             }
+            seen.insert(k.to_string(), left_indices.len());
             merged_names.push(Arc::clone(col));
             left_indices.push(idx);
         }
@@ -1269,17 +1293,18 @@ impl<'a> JoinRecordMerger<'a> {
             if k.starts_with(JOIN_ABSENT_RELATION) {
                 return None;
             }
-            if seen.contains(k) {
+            if seen.contains_key(k) {
                 if let Some(prefix) = right_prefix {
                     let prefixed = format!("{prefix}.{k}");
-                    if !seen.insert(prefixed.clone()) {
+                    if seen.contains_key(&prefixed) {
                         return None;
                     }
+                    seen.insert(prefixed.clone(), usize::MAX);
                     merged_names.push(Arc::from(prefixed));
                     right_indices.push(idx);
                 }
             } else {
-                seen.insert(k.to_string());
+                seen.insert(k.to_string(), usize::MAX);
                 merged_names.push(Arc::clone(col));
                 right_indices.push(idx);
             }
@@ -1329,24 +1354,43 @@ impl<'a> JoinRecordMerger<'a> {
             }
         }
 
-        let mut merged = UnifiedRecord::new();
+        let cap = left.map_or(0, UnifiedRecord::field_count)
+            + right.map_or(0, UnifiedRecord::field_count);
+        let mut merged = UnifiedRecord::with_capacity(cap);
 
         if let Some(left_record) = left {
-            merged = project_runtime_record(
-                left_record,
-                &self.left_projections,
-                Some(self.left_table_name),
-                Some(self.left_table_alias),
-                false,
-                false,
-            );
-            if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
-                merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
-            }
-            if self.left_table_alias.is_empty() {
+            if self.select_all_only {
+                merged.nodes = left_record.nodes.clone();
+                merged.edges = left_record.edges.clone();
+                merged.paths = left_record.paths.clone();
+                merged.vector_results = left_record.vector_results.clone();
+                let copy_absent = self.left_table_alias.is_empty();
                 for (key, value) in left_record.iter_fields() {
-                    if key.starts_with(JOIN_ABSENT_RELATION) {
-                        merged.set_arc(key.clone(), value.clone());
+                    let k: &str = key;
+                    if !k.starts_with('_')
+                        || k == JOIN_LEFT_AGGREGATE_INPUTS
+                        || (copy_absent && k.starts_with(JOIN_ABSENT_RELATION))
+                    {
+                        merged.set_arc(Arc::clone(key), value.clone());
+                    }
+                }
+            } else {
+                merged = project_runtime_record(
+                    left_record,
+                    &self.left_projections,
+                    Some(self.left_table_name),
+                    Some(self.left_table_alias),
+                    false,
+                    false,
+                );
+                if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
+                    merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
+                }
+                if self.left_table_alias.is_empty() {
+                    for (key, value) in left_record.iter_fields() {
+                        if key.starts_with(JOIN_ABSENT_RELATION) {
+                            merged.set_arc(key.clone(), value.clone());
+                        }
                     }
                 }
             }

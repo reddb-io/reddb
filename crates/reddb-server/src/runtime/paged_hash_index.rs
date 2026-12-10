@@ -304,6 +304,7 @@ fn projection_identity(
     schema: Option<&[String]>,
     uuid_keys: bool,
     uuid_columns: &[String],
+    bigint_columns: &[String],
 ) -> SecondaryIndexIdentity {
     let codec_version =
         crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
@@ -318,6 +319,10 @@ fn projection_identity(
     for (position, name) in columns.iter().enumerate() {
         if uuid_columns.contains(name) {
             digest.update(b"uuid-16");
+            digest.update((position as u64).to_le_bytes());
+        }
+        if bigint_columns.contains(name) {
+            digest.update(b"bigint-8");
             digest.update((position as u64).to_le_bytes());
         }
     }
@@ -870,17 +875,43 @@ impl RedDBRuntime {
             )
         });
         let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &index.collection);
+        let bigint_columns: Vec<String> = contract
+            .as_ref()
+            .filter(|c| c.declared_model == crate::catalog::CollectionModel::Table)
+            .map(|c| {
+                c.declared_columns
+                    .iter()
+                    .filter(|column| {
+                        reddb_types::DataType::from_sql_name(&column.data_type)
+                            .or_else(|| {
+                                reddb_types::knowledge::resolve_type_name(&column.data_type)
+                            })
+                            == Some(reddb_types::DataType::BigInt)
+                    })
+                    .map(|column| column.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let identity = projection_identity(
             &index.columns,
             schema.as_deref().map(Vec::as_slice),
             uuid_keys,
             &uuid_columns,
+            &bigint_columns,
         );
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key.
         let predecessors = earlier_schemas(schema.as_deref().map(Vec::as_slice))
             .into_iter()
-            .map(|earlier| projection_identity(&index.columns, earlier, uuid_keys, &uuid_columns))
+            .map(|earlier| {
+                projection_identity(
+                    &index.columns,
+                    earlier,
+                    uuid_keys,
+                    &uuid_columns,
+                    &bigint_columns,
+                )
+            })
             .collect();
         let projection = Arc::new(HashProjection {
             uuid_columns,
@@ -2265,6 +2296,7 @@ mod tests {
             &["email".into()],
             schema.as_deref().map(Vec::as_slice),
             false,
+            &[],
             &[],
         );
         let native = store
