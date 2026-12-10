@@ -287,20 +287,25 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
     if cols.is_empty() {
         return false;
     }
-    let mut appended = false;
+    let original_len = cols.len();
     for clause in &query.order_by {
-        if clause.expr.is_some() {
-            continue;
-        }
-        let FieldRef::TableColumn { column, .. } = &clause.field else {
-            continue;
-        };
-        if !cols.iter().any(|existing| existing == column) {
-            cols.push(column.clone());
-            appended = true;
+        if let Some(expr) = &clause.expr {
+            let mut referenced = std::collections::BTreeSet::new();
+            crate::runtime::authz::policy_columns::collect_expr_columns(
+                expr,
+                &query.table,
+                query.alias.as_deref(),
+                &mut referenced,
+            );
+            referenced.retain(|column| !cols.contains(column));
+            cols.extend(referenced);
+        } else if let FieldRef::TableColumn { column, .. } = &clause.field {
+            if !cols.contains(column) {
+                cols.push(column.clone());
+            }
         }
     }
-    appended
+    cols.len() > original_len
 }
 
 fn project_added_order_by_columns(
@@ -1207,6 +1212,9 @@ fn execute_runtime_canonical_table_query_inner(
     // ── ULTRA-FAST PATH: entity_id lookup bypasses planner entirely ──
     if !requires_runtime_projection {
         if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
+            if query.limit == Some(0) || query.offset.unwrap_or(0) > 0 {
+                return Ok(Vec::new());
+            }
             let entity =
                 resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?;
             if let Some(entity) = entity {
@@ -1777,7 +1785,7 @@ fn execute_runtime_canonical_table_query_inner(
         if let Some((column, value_bytes)) = extract_index_candidate(filter) {
             if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, &column) {
                 let generation = idx_store.indexed_mutation_generation_for(&query.table);
-                let mut entity_ids = idx_store
+                let entity_ids = idx_store
                     .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
                     .map_err(|err| {
                         RedDBError::Internal(format!("hash index lookup failed: {err}"))
@@ -1793,20 +1801,11 @@ fn execute_runtime_canonical_table_query_inner(
                     return Ok(Vec::new());
                 }
                 if !entity_ids.is_empty() {
-                    let limit = query.limit.map(|l| l as usize).unwrap_or(usize::MAX);
+                    let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
+                        .unwrap_or(usize::MAX);
 
-                    // When the hash result is much larger than LIMIT and the filter has
-                    // secondary predicates (e.g. AND(city='X', age>30)), fetching and
-                    // cloning all N candidates is wasteful — a sequential scan with
-                    // early termination visits ~limit/combined_selectivity entities and
-                    // stops, vs N entity clones.  Fall through to the fast-scan path below.
-                    //
-                    // Threshold: N > limit * 20. For LIMIT=100, N must be >2000 before
-                    // we skip; for LIMIT=usize::MAX (no LIMIT), we never skip.
-                    //
-                    // Simple equality filter (no secondary predicates): truncate candidate
-                    // list to limit instead — any limit rows from the hash set are valid
-                    // without fetching the rest.
+                    // A sequential scan may fill an unordered window sooner than
+                    // the index when many candidates also need a residual filter.
                     let is_simple_eq = matches!(
                         effective_filter.as_ref(),
                         Some(Filter::Compare {
@@ -1814,16 +1813,7 @@ fn execute_runtime_canonical_table_query_inner(
                             ..
                         })
                     );
-                    if is_simple_eq && limit < entity_ids.len() {
-                        // No secondary predicate — any N rows are valid.
-                        entity_ids.truncate(limit);
-                    } else if !is_simple_eq
-                        && limit < usize::MAX
-                        && entity_ids.len() > limit.saturating_mul(20)
-                    {
-                        // Compound filter + large candidate set: let fast scan handle it.
-                        // Drop entity_ids and fall through to for_each_entity_zoned below.
-                    } else {
+                    if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) {
                         // Compile and re-apply the FULL filter.
                         // The hash lookup extracted only one equality predicate from the AND tree
                         // (e.g. city = 'X'); secondary predicates (e.g. age > 30) would be silently
@@ -1857,7 +1847,9 @@ fn execute_runtime_canonical_table_query_inner(
                         ),
                     }
                         });
-                        let explicit_cols = extract_select_column_names(&effective_projections);
+                        let mut explicit_cols = extract_select_column_names(&effective_projections);
+                        let has_added_order_by_columns =
+                            append_order_by_columns(&mut explicit_cols, query);
                         let Some(records) = indexed_table_records(
                             db,
                             &query.table,
@@ -1878,8 +1870,17 @@ fn execute_runtime_canonical_table_query_inner(
                         else {
                             return execute_runtime_canonical_table_query_inner(db, query, None);
                         };
-                        return Ok(records);
-                    } // end else (hash batch path)
+                        return finish_ordered_index_records(
+                            db,
+                            query,
+                            &effective_projections,
+                            false,
+                            records,
+                            table_name,
+                            table_alias,
+                            has_added_order_by_columns,
+                        );
+                    }
                 }
             }
         }
@@ -2821,13 +2822,16 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 })?;
                 let table_name = context.table_name;
                 let table_alias = context.table_alias;
-                let limit = usize::try_from(context.query.limit.unwrap_or(10000)).unwrap_or(usize::MAX);
+                let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
+                    .unwrap_or(usize::MAX);
 
                 // The canonical parent still evaluates WHERE and ORDER BY
                 // before applying aliases. Keep its source fields available.
-                let select_cols = if effective_projections.iter().any(|p| {
-                    matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_)))
-                }) {
+                let select_cols = if !context.query.order_by.is_empty()
+                    || effective_projections.iter().any(|p| {
+                        matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_)))
+                    })
+                {
                     Vec::new()
                 } else {
                     extract_select_column_names(&effective_projections)
@@ -3589,6 +3593,115 @@ mod tests {
 
     fn rt() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    }
+
+    #[test]
+    fn filtered_pagination_applies_the_window_after_sorting() {
+        let runtime = rt();
+        exec(
+            &runtime,
+            "CREATE TABLE page_items (item_no INTEGER, category TEXT, sort_rank INTEGER)",
+        );
+        exec(
+            &runtime,
+            "INSERT INTO page_items (item_no, category, sort_rank) VALUES
+                (4, 'books', 2), (3, 'music', 9), (1, 'books', 3),
+                (6, 'books', 1), (5, 'books', 2), (2, 'books', 3)",
+        );
+        let run = |sql: &str, params: &[Value], expected: &[i64]| {
+            let result = runtime.execute_query_with_params(sql, params).unwrap();
+            let actual = result
+                .result
+                .records
+                .iter()
+                .map(|row| row.get("item_no").cloned().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                expected
+                    .iter()
+                    .copied()
+                    .map(Value::Integer)
+                    .collect::<Vec<_>>(),
+                "{sql}",
+            );
+        };
+
+        let books = [Value::text("books")];
+        for indexed in [false, true] {
+            if indexed {
+                exec(
+                    &runtime,
+                    "CREATE INDEX page_category ON page_items (category) USING HASH",
+                );
+            }
+            let ordered = "SELECT item_no FROM page_items WHERE category = $1
+                           ORDER BY sort_rank DESC, item_no";
+            for (window, expected) in [
+                ("LIMIT 2", &[1, 2][..]),
+                ("LIMIT 2 OFFSET 2", &[4, 5][..]),
+                ("LIMIT 2 OFFSET 4", &[6][..]),
+                ("LIMIT 2 OFFSET 5", &[][..]),
+                ("LIMIT 0 OFFSET 2", &[][..]),
+                ("OFFSET 4", &[6][..]),
+            ] {
+                run(&format!("{ordered} {window}"), &books, expected);
+            }
+            run(
+                "SELECT item_no FROM page_items WHERE category = $1
+                 AND (sort_rank < $2 OR (sort_rank = $2 AND item_no > $3))
+                 ORDER BY sort_rank DESC, item_no LIMIT 2",
+                &[Value::text("books"), Value::Integer(3), Value::Integer(1)],
+                &[2, 4],
+            );
+            run(
+                "SELECT item_no FROM page_items WHERE category = $1
+                 ORDER BY sort_rank * -1, item_no LIMIT 2 OFFSET 2",
+                &books,
+                &[4, 5],
+            );
+        }
+        let bounds = [Value::Integer(2), Value::Integer(3)];
+        for range in ["$1 AND $2", "? AND ?"] {
+            run(
+                &format!(
+                    "SELECT item_no FROM page_items WHERE sort_rank BETWEEN {range}
+                          ORDER BY item_no LIMIT 2 OFFSET 1"
+                ),
+                &bounds,
+                &[2, 4],
+            );
+        }
+        run(
+            "SELECT item_no FROM page_items WHERE sort_rank BETWEEN -1 AND $1
+             AND category = $2 ORDER BY item_no",
+            &[Value::Integer(2), Value::text("books")],
+            &[4, 5, 6],
+        );
+    }
+
+    #[test]
+    fn point_lookup_honors_empty_pagination_windows() {
+        let runtime = rt();
+        exec(&runtime, "CREATE TABLE page_point (item_no INTEGER)");
+        exec(&runtime, "INSERT INTO page_point (item_no) VALUES (10)");
+        let row = runtime
+            .execute_query("SELECT entity_id AS eid FROM page_point")
+            .unwrap();
+        let eid = row.result.records[0].get("eid").unwrap();
+        for (window, count) in [
+            ("LIMIT 1 OFFSET 0", 1),
+            ("LIMIT 1 OFFSET 1", 0),
+            ("LIMIT 0", 0),
+        ] {
+            let result = runtime
+                .execute_query_with_params(
+                    &format!("SELECT * FROM page_point WHERE entity_id = $1 {window}"),
+                    std::slice::from_ref(eid),
+                )
+                .unwrap();
+            assert_eq!(result.result.records.len(), count, "{window}");
+        }
     }
 
     #[test]

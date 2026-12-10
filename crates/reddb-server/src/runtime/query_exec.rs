@@ -217,6 +217,7 @@ fn execute_runtime_table_query_materialized_with_exists(
         && effective_having.is_none()
         && query.expand.is_none()
         && query.offset.is_none()
+        && query.limit != Some(0)
         && !effective_projections.iter().any(|p| {
             matches!(
                 p,
