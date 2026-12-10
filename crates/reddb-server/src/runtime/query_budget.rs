@@ -188,6 +188,59 @@ impl Drop for Scope<'_> {
 pub(crate) fn active() -> bool {
     CURRENT.with(|slot| slot.get().is_some())
 }
+
+/// Lightweight, thread-safe snapshot of the active request cancellation flag
+/// and query duration deadline. Fast-path executors (parallel scans, radix
+/// aggregations, direct table joins) capture this once on entry and poll it
+/// periodically inside worker threads so transport cancellation (`CancelRequest`,
+/// HTTP disconnects) and `max_query_duration` are honored without disabling
+/// multi-core / cache-resident execution in server mode.
+#[derive(Clone)]
+pub(crate) struct QueryCancellationHandle {
+    cancelled: Option<Arc<AtomicBool>>,
+    deadline: Option<(Instant, Duration)>,
+}
+
+impl QueryCancellationHandle {
+    pub(crate) fn capture() -> Self {
+        let cancelled = REQUEST_CANCEL.with(|slot| slot.borrow().clone());
+        let deadline = CURRENT.with(|slot| {
+            slot.get()
+                .and_then(|budget| budget.duration_max.map(|max| (budget.started, max)))
+        });
+        Self {
+            cancelled,
+            deadline,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.cancelled.is_some() || self.deadline.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn check(&self) -> RedDBResult<()> {
+        if let Some(flag) = &self.cancelled {
+            if flag.load(Ordering::Acquire) {
+                return Err(RedDBError::QuotaExceeded(
+                    "duration:query_cancelled:request_deadline".to_string(),
+                ));
+            }
+        }
+        if let Some((started, max)) = self.deadline {
+            let elapsed = started.elapsed();
+            if elapsed >= max {
+                return Err(RedDBError::QuotaExceeded(format!(
+                    "duration:query_ms:{}:{}",
+                    elapsed.as_millis(),
+                    max.as_millis()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 pub(crate) fn is_materialized_read(expr: &reddb_rql::ast::QueryExpr) -> bool {
     use reddb_rql::ast::QueryExpr;
     matches!(
@@ -730,5 +783,128 @@ mod tests {
             result.result.records[0].get("state"),
             Some(&reddb_types::Value::text("changed"))
         );
+    }
+
+    #[test]
+    fn direct_join_aggregate_and_parallel_group_by_honor_request_cancellation() {
+        let runtime =
+            super::super::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
+                .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE j_orgs (id BIGINT PRIMARY KEY, plan TEXT NOT NULL)")
+            .expect("create orgs");
+        runtime
+            .execute_query(
+                "CREATE TABLE j_items (id BIGINT PRIMARY KEY, org_id BIGINT, score DOUBLE PRECISION NOT NULL)",
+            )
+            .expect("create items");
+        runtime
+            .execute_query("INSERT INTO j_orgs (id, plan) VALUES (1, 'free'), (2, 'pro'), (3, 'team')")
+            .expect("seed orgs");
+        runtime
+            .execute_query(
+                "INSERT INTO j_items (id, org_id, score) VALUES \
+                 (1, 1, 20.0), (2, 1, 80.0), (3, 1, 100.0), \
+                 (4, 2, 60.0), (5, 2, 90.0), (6, NULL, 99.0)",
+            )
+            .expect("seed items");
+
+        let join_sql = "SELECT o.plan, COUNT(*) AS cnt, AVG(i.score) AS avg_score, \
+                        SUM(i.org_id) AS org_sum, MIN(i.score) AS min_s, MAX(i.score) AS max_s \
+                        FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
+                        WHERE i.score > 50.0 GROUP BY o.plan ORDER BY o.plan";
+
+        // Active uncancelled RequestCancellation must allow the fast path and match exact SQL results.
+        let cancellation = RequestCancellation::new();
+        {
+            let _scope = cancellation.install();
+            let res = runtime.execute_query(join_sql).expect("join agg");
+            assert_eq!(res.result.records.len(), 2);
+            assert_eq!(
+                res.result.records[0].get("o.plan"),
+                Some(&reddb_types::Value::text("free"))
+            );
+            assert_eq!(
+                res.result.records[0].get("cnt"),
+                Some(&reddb_types::Value::Integer(2))
+            );
+            assert_eq!(
+                res.result.records[0].get("avg_score"),
+                Some(&reddb_types::Value::Float(90.0))
+            );
+            assert_eq!(
+                res.result.records[0].get("org_sum"),
+                Some(&reddb_types::Value::Integer(2))
+            );
+            assert_eq!(
+                res.result.records[0].get("min_s"),
+                Some(&reddb_types::Value::Float(80.0))
+            );
+            assert_eq!(
+                res.result.records[0].get("max_s"),
+                Some(&reddb_types::Value::Float(100.0))
+            );
+            assert_eq!(
+                res.result.records[1].get("o.plan"),
+                Some(&reddb_types::Value::text("pro"))
+            );
+            assert_eq!(
+                res.result.records[1].get("cnt"),
+                Some(&reddb_types::Value::Integer(2))
+            );
+            assert_eq!(
+                res.result.records[1].get("avg_score"),
+                Some(&reddb_types::Value::Float(75.0))
+            );
+
+            // Empty-match grouped returns 0 rows; empty-match scalar aggregate returns 1 zero/NULL row.
+            let empty_grouped = runtime
+                .execute_query(
+                    "SELECT o.plan, COUNT(*) AS cnt FROM j_items i INNER JOIN j_orgs o \
+                     ON i.org_id = o.id WHERE i.score > 9999.0 GROUP BY o.plan",
+                )
+                .expect("empty grouped");
+            assert!(empty_grouped.result.records.is_empty());
+
+            let empty_scalar = runtime
+                .execute_query(
+                    "SELECT COUNT(*) AS cnt, AVG(i.score) AS avg_score FROM j_items i \
+                     INNER JOIN j_orgs o ON i.org_id = o.id WHERE i.score > 9999.0",
+                )
+                .expect("empty scalar");
+            assert_eq!(empty_scalar.result.records.len(), 1);
+            assert_eq!(
+                empty_scalar.result.records[0].get("cnt"),
+                Some(&reddb_types::Value::Integer(0))
+            );
+            assert_eq!(
+                empty_scalar.result.records[0].get("avg_score"),
+                Some(&reddb_types::Value::Null)
+            );
+        }
+
+        // Cancelled RequestCancellation must abort both direct join agg and parallel GROUP BY
+        // (use distinct predicates so in-memory result_blob_cache cannot short-circuit execution).
+        cancellation.cancel();
+        {
+            let _scope = cancellation.install();
+            let cancelled_join_sql = "SELECT o.plan, COUNT(*) AS cnt, AVG(i.score) AS avg_score \
+                                      FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
+                                      WHERE i.score > 49.0 GROUP BY o.plan ORDER BY o.plan";
+            let join_err = runtime
+                .execute_query(cancelled_join_sql)
+                .expect_err("cancelled join aggregate must fail");
+            assert!(
+                matches!(join_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
+                "unexpected join error: {join_err}"
+            );
+            let gb_err = runtime
+                .execute_query("SELECT org_id, COUNT(*), AVG(score) FROM j_items GROUP BY org_id")
+                .expect_err("cancelled group by must fail");
+            assert!(
+                matches!(gb_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
+                "unexpected group by error: {gb_err}"
+            );
+        }
     }
 }

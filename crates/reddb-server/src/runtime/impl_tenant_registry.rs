@@ -358,21 +358,28 @@ impl RedDBRuntime {
     /// Skipped when:
     ///   * `pk_columns` is empty or contains dotted nested paths
     ///   * `__pk_idx_{table}` already exists (idempotent on rehydrate)
-    ///   * an existing unique index already covers the exact same column set
+    ///   * an existing hash/btree index already covers the exact same column set
     pub(super) fn ensure_primary_key_index(&self, table: &str, pk_columns: &[String]) {
+        self.ensure_primary_key_index_inner(table, pk_columns, true);
+    }
+
+    fn ensure_primary_key_index_inner(&self, table: &str, pk_columns: &[String], persist: bool) {
         if pk_columns.is_empty() || pk_columns.iter().any(|c| c.contains('.')) {
             return;
         }
         let topology_lock = self.inner.index_store.collection_topology_lock(table);
-        let _topology_guard = topology_lock.write();
+        let topology_guard = topology_lock.write();
         let index_name = format!("__pk_idx_{table}");
         let registry = self.inner.index_store.list_indices(table);
         if registry.iter().any(|idx| idx.name == index_name) {
             return;
         }
         if registry.iter().any(|idx| {
-            idx.unique
-                && idx.columns.len() == pk_columns.len()
+            matches!(
+                idx.method,
+                super::index_store::IndexMethodKind::Hash
+                    | super::index_store::IndexMethodKind::BTree
+            ) && idx.columns.len() == pk_columns.len()
                 && idx
                     .columns
                     .iter()
@@ -408,6 +415,7 @@ impl RedDBRuntime {
             .collect();
 
         let columns = pk_columns.to_vec();
+        self.inner.index_store.bind_uuid_columns(table, &self.db());
         if self
             .inner
             .index_store
@@ -416,22 +424,31 @@ impl RedDBRuntime {
                 table,
                 &columns,
                 super::index_store::IndexMethodKind::Hash,
-                true,
+                // HASH postings retain superseded committed MVCC versions;
+                // snapshot-aware runtime admission enforces logical UNIQUE.
+                false,
                 &entity_fields,
             )
             .is_err()
         {
             return;
         }
-        self.inner
-            .index_store
-            .register(super::index_store::RegisteredIndex {
-                name: index_name,
-                collection: table.to_string(),
-                columns,
-                method: super::index_store::IndexMethodKind::Hash,
-                unique: true,
-            });
+        let descriptor = super::index_store::RegisteredIndex {
+            name: index_name.clone(),
+            collection: table.to_string(),
+            columns,
+            method: super::index_store::IndexMethodKind::Hash,
+            unique: true,
+        };
+        self.inner.index_store.register(descriptor.clone());
+        drop(topology_guard);
+        if persist {
+            if self.persist_runtime_index_descriptor(descriptor).is_err() {
+                let _guard = topology_lock.write();
+                self.inner.index_store.drop_index(&index_name, table);
+                return;
+            }
+        }
         self.invalidate_plan_cache();
     }
 
@@ -449,7 +466,7 @@ impl RedDBRuntime {
             if table_def.primary_key.is_empty() {
                 continue;
             }
-            self.ensure_primary_key_index(&contract.name, &table_def.primary_key);
+            self.ensure_primary_key_index_inner(&contract.name, &table_def.primary_key, false);
         }
     }
 

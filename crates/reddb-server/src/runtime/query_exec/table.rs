@@ -1888,6 +1888,159 @@ fn execute_runtime_canonical_table_query_inner(
                     }
                 }
             }
+        } else if let Filter::In {
+            field: FieldRef::TableColumn { column, .. },
+            values,
+        } = filter
+        {
+            if !values.is_empty() && values.len() <= 1024 {
+                if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, column) {
+                    if values
+                        .iter()
+                        .all(|value| super::helpers::hash_lookup_key(value).is_some())
+                    {
+                        let generation = idx_store.indexed_mutation_generation_for(&query.table);
+                        let lookup_name = idx.hash_lookup_name();
+                        let resident_ids = idx_store
+                            .hash
+                            .lookup_union_owned(
+                                &query.table,
+                                lookup_name.as_ref(),
+                                values.iter().map(|value| {
+                                    super::helpers::hash_lookup_key(value)
+                                        .expect("invariant: validated IN hash keys")
+                                }),
+                            )
+                            .map_err(|err| {
+                                RedDBError::Internal(format!("hash IN index lookup failed: {err}"))
+                            })?;
+                        let entity_ids_opt: Option<
+                            crate::storage::unified::hash_index::HashCandidates,
+                        > = match resident_ids {
+                            Some(ids) => Some(ids),
+                            None if values.len() <= 128 => {
+                                // Paged hash index: probe each distinct IN key via the
+                                // admitted per-key lookup path.
+                                let mut seen_keys =
+                                    std::collections::HashSet::with_capacity(values.len());
+                                let mut combined: Vec<EntityId> = Vec::with_capacity(values.len());
+                                for value in values {
+                                    let key = super::helpers::hash_lookup_key(value)
+                                        .expect("invariant: validated IN hash keys");
+                                    if !seen_keys.insert(key.as_ref().to_vec()) {
+                                        continue;
+                                    }
+                                    let part = idx_store
+                                        .hash_lookup(
+                                            &query.table,
+                                            lookup_name.as_ref(),
+                                            key.as_ref(),
+                                        )
+                                        .map_err(|err| {
+                                            RedDBError::Internal(format!(
+                                                "paged hash IN index lookup failed: {err}"
+                                            ))
+                                        })?;
+                                    combined.extend_from_slice(&part);
+                                }
+                                Some(combined.into())
+                            }
+                            None => None,
+                        };
+                        if let Some(mut entity_ids) = entity_ids_opt {
+                            if entity_ids.len() > 1 {
+                                let slice = entity_ids.as_mut_slice();
+                                slice.sort_unstable_by_key(|id| id.raw());
+                                let mut unique = 1usize;
+                                for i in 1..slice.len() {
+                                    if slice[i] != slice[unique - 1] {
+                                        slice[unique] = slice[i];
+                                        unique += 1;
+                                    }
+                                }
+                                entity_ids.truncate(unique);
+                            }
+                            if entity_ids.is_empty()
+                                && super::helpers::hash_in_miss_answers_filter(
+                                    db,
+                                    &query.table,
+                                    filter,
+                                )
+                                && !idx_store.indexed_mutation_active_for(&query.table)
+                                && generation
+                                    == idx_store.indexed_mutation_generation_for(&query.table)
+                            {
+                                return Ok(Vec::new());
+                            }
+                            if !entity_ids.is_empty() {
+                                if query.limit == Some(0) {
+                                    return Ok(Vec::new());
+                                }
+                                let limit =
+                                    reddb_engine::query::runtime::table_plan::table_scan_cap(query)
+                                        .unwrap_or(usize::MAX);
+                                let table_name = query.table.as_str();
+                                let table_alias = query.alias.as_deref().unwrap_or(table_name);
+                                let schema_arc = db
+                                    .store()
+                                    .get_collection(table_name)
+                                    .and_then(|m| m.column_schema());
+                                let compiled_filter = effective_filter.as_ref().map(|f| {
+                                    match schema_arc.as_ref() {
+                                        Some(schema) => super::filter_compiled::CompiledEntityFilter::compile_with_schema(
+                                            f,
+                                            table_name,
+                                            table_alias,
+                                            schema.as_ref(),
+                                        ),
+                                        None => super::filter_compiled::CompiledEntityFilter::compile(
+                                            f,
+                                            table_name,
+                                            table_alias,
+                                        ),
+                                    }
+                                });
+                                let mut explicit_cols =
+                                    extract_select_column_names(&effective_projections);
+                                let has_added_order_by_columns =
+                                    append_order_by_columns(&mut explicit_cols, query);
+                                let Some(records) = indexed_table_records(
+                                    db,
+                                    &query.table,
+                                    &entity_ids,
+                                    &explicit_cols,
+                                    limit,
+                                    |entity| {
+                                        optional_compiled_entity_filter_matches(
+                                            db,
+                                            compiled_filter.as_ref(),
+                                            entity,
+                                            effective_filter.as_ref(),
+                                            table_name,
+                                            table_alias,
+                                        )
+                                    },
+                                )?
+                                else {
+                                    return execute_runtime_canonical_table_query_inner(
+                                        db, query, None,
+                                    );
+                                };
+                                return finish_ordered_index_records(
+                                    db,
+                                    query,
+                                    &effective_projections,
+                                    false,
+                                    records,
+                                    table_name,
+                                    table_alias,
+                                    has_added_order_by_columns,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2164,7 +2317,7 @@ fn execute_runtime_canonical_table_query_inner(
                 Some(table_alias),
             )
         });
-        let use_parallel = !crate::runtime::function_budget::active()
+        let use_parallel = !crate::runtime::function_budget::stored_function_active()
             && !filter_requires_statement_context
             && explicit_limit.is_none()
             && entity_count >= crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
@@ -2185,10 +2338,19 @@ fn execute_runtime_canonical_table_query_inner(
             .as_ref()
             .and_then(|spec| super::helpers::sealed_time_filter(spec, query, filter));
         if use_parallel {
+            let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+            cancel.check()?;
+            let cancel_counter = std::sync::atomic::AtomicU64::new(0);
             let predicate_error = parking_lot::Mutex::new(None);
             let (matching, scan_stats) =
                 manager.try_scan_project_zoned_with_stats(snapshot.as_ref(), &zone_preds, time_filter, usize::MAX, |entity| {
                     (|| -> RedDBResult<Option<UnifiedRecord>> {
+                    if cancel.is_active()
+                        && (cancel_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 255)
+                            == 0
+                    {
+                        cancel.check()?;
+                    }
                     if let Some(candidates) = tag_series_candidates.as_ref() {
                         let EntityData::TimeSeries(point) = &entity.data else {
                             return Ok(None);
@@ -4901,5 +5063,62 @@ mod tests {
             "travelers",
             &payload_fields
         ));
+    }
+
+    #[test]
+    fn bigint_primary_key_uses_hash_index_for_eq_and_in_and_deduplicates() {
+        let rt = rt();
+        exec(&rt, "CREATE TABLE pk_big (id BIGINT PRIMARY KEY, label TEXT)");
+        let values = (1..=20)
+            .map(|i| format!("({i}, 'row-{i}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        exec(&rt, &format!("INSERT INTO pk_big (id, label) VALUES {values}"));
+
+        // Verify BIGINT uses the compact 8-byte hash key encoding and hits the PK hash index directly.
+        let key = super::super::helpers::hash_lookup_key(&Value::BigInt(12))
+            .expect("BIGINT must produce a hash lookup key");
+        assert_eq!(key.as_ref(), &12_i64.to_le_bytes());
+        let idx = rt
+            .index_store_ref()
+            .find_hash_index_for_column("pk_big", "id")
+            .expect("BIGINT PRIMARY KEY must register a hash index");
+        let hits = rt
+            .index_store_ref()
+            .hash_lookup("pk_big", idx.hash_lookup_name().as_ref(), key.as_ref())
+            .expect("hash lookup");
+        assert_eq!(hits.len(), 1, "BIGINT PK hash lookup must find exact row");
+
+        // Point equality hit and miss.
+        let hit = rt
+            .execute_query("SELECT id, label FROM pk_big WHERE id = 12")
+            .expect("pk eq");
+        assert_eq!(hit.result.records.len(), 1);
+        assert_eq!(hit.result.records[0].get("id"), Some(&Value::BigInt(12)));
+        assert_eq!(
+            hit.result.records[0].get("label"),
+            Some(&Value::text("row-12"))
+        );
+        let miss = rt
+            .execute_query("SELECT id, label FROM pk_big WHERE id = 999999")
+            .expect("pk eq miss");
+        assert!(miss.result.records.is_empty());
+
+        // IN lookup via hash index deduplicates repeated keys and ignores absent keys.
+        let in_hit = rt
+            .execute_query("SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id")
+            .expect("pk in");
+        let ids: Vec<_> = in_hit
+            .result
+            .records
+            .iter()
+            .filter_map(|r| r.get("id").cloned())
+            .collect();
+        assert_eq!(ids, vec![Value::BigInt(3), Value::BigInt(7), Value::BigInt(15)]);
+
+        let in_miss = rt
+            .execute_query("SELECT id FROM pk_big WHERE id IN (998, 999)")
+            .expect("pk in miss");
+        assert!(in_miss.result.records.is_empty());
     }
 }

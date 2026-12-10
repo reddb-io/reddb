@@ -568,7 +568,7 @@ fn aggregate_rows(
     if declared_schema
         && !sensitive_query
         && indexed.is_none()
-        && !crate::runtime::function_budget::active()
+        && !crate::runtime::function_budget::stored_function_active()
     {
         if let Some(result) = try_execute_parallel_single_col_numeric_aggs(db, query)? {
             return Ok(Some(result));
@@ -776,13 +776,15 @@ fn aggregate_rows(
         && effective_table_having_filter(query).is_none()
         && query.order_by.is_empty()
         && query.expand.is_none()
-        && !crate::runtime::function_budget::active()
+        && !crate::runtime::function_budget::stored_function_active()
     {
+        crate::runtime::query_budget::charge(0)?;
         if declared_table && !sensitive_query && indexed.is_none() {
             if let Some(scan) = db
                 .store()
                 .try_resident_row_count(table_name, snapshot.as_ref())
             {
+                crate::runtime::query_budget::charge(0)?;
                 reddb_engine::storage::scan_metrics::record_count(scan);
                 return finish_count((scan.matched != 0).then_some(scan.matched), None);
             }
@@ -791,6 +793,7 @@ fn aggregate_rows(
             .store()
             .try_count_from_index(table_name, snapshot.as_ref())?
         {
+            crate::runtime::query_budget::charge(0)?;
             return finish_count(Some(count), None);
         }
     }
@@ -822,7 +825,7 @@ fn aggregate_rows(
         && declared_table
         && declared_schema
         && !sensitive_query
-        && !crate::runtime::function_budget::active()
+        && !crate::runtime::function_budget::stored_function_active()
         && snapshot
             .as_ref()
             .is_none_or(|ctx| ctx.serializable_reader.is_none())
@@ -838,10 +841,26 @@ fn aggregate_rows(
         .as_ref()
         .filter(|_| scalar_count && count_projection_has_no_expiry)
     {
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        cancel.check()?;
         let snapshot = snapshot.as_ref();
+        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let cancelled_ref = &cancelled_flag;
         if let Some((counts, complete)) = manager.try_parallel_resident_count(|| {
             let mut compare = compare.clone();
+            let mut seen = 0u32;
             move |row| {
+                if cancel_ref.is_active() {
+                    seen = seen.wrapping_add(1);
+                    if (seen & 255) == 0 && cancel_ref.check().is_err() {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        return None;
+                    }
+                    if cancelled_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        return None;
+                    }
+                }
                 compare(row).map(|matched| {
                     matched
                         && crate::storage::unified::SegmentManager::scan_entity_visible(
@@ -850,12 +869,18 @@ fn aggregate_rows(
                 })
             }
         }) {
+            if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+                cancel.check()?;
+            }
             if reddb_engine::storage::scan_metrics::active() {
                 reddb_engine::storage::scan_metrics::record_count(counts);
             }
             if complete {
                 return finish_count((counts.matched != 0).then_some(counts.matched), None);
             }
+        }
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
         }
     }
     // The storage visitor is synchronous. A proof applies only to the row passed to visit.
@@ -2618,6 +2643,7 @@ impl FastNumericGroupState {
 struct FastNumericGroupAccumulator {
     groups: crate::runtime::fast_hash::FastHashMap<SingleGroupKey, FastNumericGroupState>,
     unsupported_value: bool,
+    scanned: u32,
 }
 
 /// Compact scatter entry for L1/L2 cache-resident radix-partitioned aggregation.
@@ -2632,6 +2658,7 @@ struct RadixScatterAccumulator {
     /// (just moving `Vec<RadixAggEntry>` chunk pointers).
     partitions: Vec<Vec<Vec<RadixAggEntry>>>,
     unsupported_value: bool,
+    scanned: u32,
 }
 
 impl RadixScatterAccumulator {
@@ -2639,6 +2666,7 @@ impl RadixScatterAccumulator {
         Self {
             partitions: (0..RADIX_AGG_PARTITIONS).map(|_| Vec::new()).collect(),
             unsupported_value: false,
+            scanned: 0,
         }
     }
 
@@ -2754,6 +2782,8 @@ fn try_execute_parallel_single_col_numeric_aggs(
         return Ok(None);
     };
 
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
     let use_radix =
@@ -2783,12 +2813,26 @@ fn try_execute_parallel_single_col_numeric_aggs(
         // Stage 2: each worker thread owns a disjoint slice of partitions, aggregates
         //          in one L1-hot FastHashMap (~18 KiB), and materializes columnar
         //          UnifiedRecords directly in parallel (zero intermediate Vec copy!).
+        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let cancelled_ref = &cancelled_flag;
         let scattered = manager.scan_fold_parallel_mut(
             snapshot.as_ref(),
             RadixScatterAccumulator::new,
             |local, entity| {
                 if local.unsupported_value {
                     return;
+                }
+                if cancel_ref.is_active() {
+                    local.scanned = local.scanned.wrapping_add(1);
+                    if (local.scanned & 255) == 0
+                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                            || cancel_ref.check().is_err())
+                    {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        local.unsupported_value = true;
+                        return;
+                    }
                 }
                 let Some(value_cow) = group_accessor.get_value(entity) else {
                     local.unsupported_value = true;
@@ -2830,6 +2874,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 a
             },
         );
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
         if scattered.unsupported_value {
             return Ok(None);
         }
@@ -2854,6 +2901,13 @@ fn try_execute_parallel_single_col_numeric_aggs(
                     );
                     let mut out = Vec::new();
                     for part_chunks in slice {
+                        if cancel_ref.is_active()
+                            && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                                || cancel_ref.check().is_err())
+                        {
+                            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                            return out;
+                        }
                         let total_entries: usize = part_chunks.iter().map(Vec::len).sum();
                         if total_entries == 0 {
                             continue;
@@ -2922,6 +2976,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 }
             }
         });
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
 
         crate::runtime::materialization_limit::guard(db, "aggregation", total_groups)?;
         let mut records = Vec::with_capacity(total_groups);
@@ -2944,12 +3001,26 @@ fn try_execute_parallel_single_col_numeric_aggs(
         // Stage 1 (consume): parallel workers scatter compact entries sequentially
         // into 256 radix partitions (zero random HashMap probes in DRAM, zero
         // giant HashMap merge).
+        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let cancelled_ref = &cancelled_flag;
         let scattered = manager.scan_fold_parallel_mut(
             snapshot.as_ref(),
             RadixScatterAccumulator::new,
             |local, entity| {
                 if local.unsupported_value {
                     return;
+                }
+                if cancel_ref.is_active() {
+                    local.scanned = local.scanned.wrapping_add(1);
+                    if (local.scanned & 255) == 0
+                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                            || cancel_ref.check().is_err())
+                    {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        local.unsupported_value = true;
+                        return;
+                    }
                 }
                 let Some(value_cow) = group_accessor.get_value(entity) else {
                     local.unsupported_value = true;
@@ -2991,6 +3062,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 a
             },
         );
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
         if scattered.unsupported_value {
             return Ok(None);
         }
@@ -3013,6 +3087,13 @@ fn try_execute_parallel_single_col_numeric_aggs(
                     );
                     let mut out = Vec::new();
                     for part_chunks in slice {
+                        if cancel_ref.is_active()
+                            && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                                || cancel_ref.check().is_err())
+                        {
+                            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                            return out;
+                        }
                         let total_entries: usize = part_chunks.iter().map(Vec::len).sum();
                         if total_entries == 0 {
                             continue;
@@ -3046,17 +3127,35 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 }
             }
         });
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
         results
     } else {
+        let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let cancelled_ref = &cancelled_flag;
         let acc = manager.scan_fold_parallel_mut(
             snapshot.as_ref(),
             || FastNumericGroupAccumulator {
                 groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
                 unsupported_value: false,
+                scanned: 0,
             },
             |local, entity| {
                 if local.unsupported_value {
                     return;
+                }
+                if cancel_ref.is_active() {
+                    local.scanned = local.scanned.wrapping_add(1);
+                    if (local.scanned & 255) == 0
+                        && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                            || cancel_ref.check().is_err())
+                    {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        local.unsupported_value = true;
+                        return;
+                    }
                 }
                 let Some(value_cow) = group_accessor.get_value(entity) else {
                     local.unsupported_value = true;
@@ -3101,6 +3200,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 a
             },
         );
+        if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+            cancel.check()?;
+        }
 
         if acc.unsupported_value {
             return Ok(None);

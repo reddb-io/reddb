@@ -407,10 +407,12 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 ) -> Result<(), PgWireError> {
     let (tag, payload) = encode_backend(msg);
     // Length includes the length field itself (4 bytes) + payload.
-    let length = (payload.len() + 4) as u32;
-    stream.write_all(&[tag]).await?;
-    stream.write_all(&length.to_be_bytes()).await?;
-    stream.write_all(&payload).await?;
+    let len_bytes = ((payload.len() + 4) as u32).to_be_bytes();
+    let header = [tag, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
+    stream.write_all(&header).await?;
+    if !payload.is_empty() {
+        stream.write_all(&payload).await?;
+    }
     Ok(())
 }
 
@@ -519,7 +521,12 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             (b'T', buf)
         }
         BackendMessage::DataRow(fields) => {
-            let mut buf = Vec::new();
+            let cap = 2
+                + fields
+                    .iter()
+                    .map(|f| 4 + f.as_ref().map_or(0, Vec::len))
+                    .sum::<usize>();
+            let mut buf = Vec::with_capacity(cap);
             buf.extend_from_slice(&(fields.len() as i16).to_be_bytes());
             for field in fields {
                 match field {

@@ -475,6 +475,10 @@ where
                 continue;
             }
             FrontendMessage::Startup(params) => {
+                if stream.buffer().is_empty() {
+                    let buffered = BufReader::with_capacity(8 * 1024, stream.into_inner());
+                    return run_pg_session(buffered, runtime, config, None, params, sessions).await;
+                }
                 return run_pg_session(stream, runtime, config, None, params, sessions).await;
             }
             FrontendMessage::CancelRequest { pid, key } => {
@@ -635,7 +639,7 @@ where
 }
 
 async fn run_commands<S>(
-    mut stream: S,
+    stream: S,
     runtime: Arc<RedDBRuntime>,
     auth_context: Option<PgAuthContext>,
     logical_db: Option<&str>,
@@ -643,6 +647,7 @@ async fn run_commands<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let mut stream = tokio::io::BufWriter::with_capacity(64 * 1024, stream);
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
     let prepared_registry = PreparedRegistry::new();
@@ -859,9 +864,13 @@ where
                 )
                 .await?;
             }
-            FrontendMessage::Terminate => return Ok(()),
+            FrontendMessage::Terminate => {
+                let _ = stream.flush().await;
+                return Ok(());
+            }
             FrontendMessage::Flush => {
-                // The loop flushes pending replies without sending ReadyForQuery.
+                // Flush pending replies without sending ReadyForQuery.
+                stream.flush().await?;
                 continue;
             }
             FrontendMessage::Sync => {
@@ -4932,5 +4941,44 @@ mod tests {
     fn push_pg_cstring(out: &mut Vec<u8>, value: &str) {
         out.extend_from_slice(value.as_bytes());
         out.push(0);
+    }
+
+    #[tokio::test]
+    async fn buffered_pgwire_emits_500_rows_intact() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        runtime
+            .execute_query("CREATE TABLE pg_buf_rows (id BIGINT PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        let vals = (1..=500)
+            .map(|i| format!("({i}, {})", i * 10))
+            .collect::<Vec<_>>()
+            .join(", ");
+        runtime
+            .execute_query(&format!("INSERT INTO pg_buf_rows (id, v) VALUES {vals}"))
+            .unwrap();
+
+        let (server_io, mut client) = tokio::io::duplex(256 * 1024);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            runtime,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        let mut query = b"SELECT id, v FROM pg_buf_rows ORDER BY id".to_vec();
+        query.push(0);
+        write_frontend_frame(&mut client, b'Q', query).await;
+        let frames = read_until_ready(&mut client).await;
+        let data_rows: Vec<_> = frames.iter().filter(|(tag, _)| *tag == b'D').collect();
+        assert_eq!(data_rows.len(), 500, "all 500 buffered DataRows must arrive");
+        assert!(
+            frames.iter().any(|(tag, body)| *tag == b'C' && body == b"SELECT 500\0"),
+            "CommandComplete must report SELECT 500"
+        );
+        write_frontend_frame(&mut client, b'X', Vec::new()).await;
+        server.await.unwrap().unwrap();
     }
 }

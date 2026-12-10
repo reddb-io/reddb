@@ -2865,7 +2865,7 @@ fn value_to_bytes_len(value: &Value) -> u64 {
     match value {
         Value::Text(text) => text.len() as u64,
         Value::Uuid(_) => 16,
-        Value::Integer(_) | Value::UnsignedInteger(_) | Value::Float(_) => 8,
+        Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_) | Value::Float(_) => 8,
         Value::Boolean(_) => 1,
         _ => {
             struct ByteCount(u64);
@@ -3036,7 +3036,7 @@ pub(crate) fn value_to_bytes(value: &Value) -> Vec<u8> {
     match value {
         Value::Text(s) => s.as_bytes().to_vec(),
         Value::Uuid(bytes) => bytes.to_vec(),
-        Value::Integer(n) => n.to_le_bytes().to_vec(),
+        Value::Integer(n) | Value::BigInt(n) => n.to_le_bytes().to_vec(),
         Value::UnsignedInteger(n) => n.to_le_bytes().to_vec(),
         Value::Float(n) => n.to_le_bytes().to_vec(),
         Value::Boolean(b) => vec![*b as u8],
