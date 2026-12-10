@@ -116,7 +116,7 @@ pub struct SlowQueryStore {
 impl SlowQueryStore {
     pub fn new(cap: usize) -> Arc<Self> {
         Arc::new(Self {
-            ring: Mutex::new(VecDeque::with_capacity(cap.min(1024))),
+            ring: Mutex::new(VecDeque::new()),
             cap,
         })
     }

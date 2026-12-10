@@ -1591,14 +1591,21 @@ impl RedDB {
         header.metadata_state_checksum = metadata_state_checksum;
         header.vector_artifact_page = vector_artifact_page;
         header.vector_artifact_checksum = vector_artifact_checksum;
-        self.persist_physical_metadata_record(metadata)?;
+        let will_flush_registry = publication != CatalogPublication::WithCheckpoint
+            || self.store.has_detached_native_blob_pages();
+        if will_flush_registry {
+            let (res, _) = self.store.with_deferred_paged_registry_flush(|| {
+                self.persist_physical_metadata_record(metadata)
+            });
+            res?;
+        } else {
+            self.persist_physical_metadata_record(metadata)?;
+        }
         self.store.update_physical_file_header(header)?;
         // The checkpoint caller holds the publication fence until persist()
         // seals the data roots and syncs this header. Detached blob pages need
         // the earlier durable header before they can enter reclamation.
-        if publication == CatalogPublication::WithCheckpoint
-            && !self.store.has_detached_native_blob_pages()
-        {
+        if !will_flush_registry {
             return Ok(());
         }
         self.store.flush_paged_registry()?;

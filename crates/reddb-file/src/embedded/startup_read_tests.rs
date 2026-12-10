@@ -103,7 +103,15 @@ fn validated_append_refuses_to_acknowledge_a_lost_root_write() {
         next_sequence: 1,
         ..WalScan::default()
     };
-    let attempt = append_file(&mut file, &path, &[b"lost".to_vec()], open, scan, true);
+    let attempt = append_file(
+        &mut file,
+        &path,
+        &[b"lost".to_vec()],
+        open,
+        scan,
+        true,
+        false,
+    );
     assert!(matches!(attempt, Err(RdbFileError::InvalidOperation(_))));
     let recovered = EmbeddedRdbArtifact::open(&path).expect("old root");
     assert!(EmbeddedRdbArtifact::read_wal_payloads(&recovered)

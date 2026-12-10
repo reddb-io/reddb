@@ -4,6 +4,43 @@ use super::commit::{StoreWalAction, StoreWalCaptureGuard};
 use super::*;
 
 impl UnifiedStore {
+    /// Execute a boot-time configuration seeding closure (`set_config_tree`,
+    /// `heal_critical_keys`, `apply_config_file`) inside a single captured WAL
+    /// commit instead of issuing one synchronous WAL fsync per leaf key.
+    pub(crate) fn with_batched_config_seed<T>(
+        &self,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, StoreError> {
+        if self.is_read_only() || Self::deferred_store_wal_capture_active() {
+            return Ok(f());
+        }
+        let _publication = self.vault_publication_lock.lock();
+        let session = self
+            .config
+            .embedded_wal_path
+            .as_deref()
+            .map(|path| {
+                self.embedded_commit_session
+                    .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path))
+            })
+            .or_else(|| self.embedded_commit_session.get());
+        if let Some(session) = session {
+            session
+                .check()
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        }
+        let capture = StoreWalCaptureGuard::begin(session);
+        let (out, needs_registry_flush) = self.with_deferred_paged_registry_flush(f);
+        let actions = capture.finish();
+        if !actions.actions.is_empty() {
+            self.finish_paged_write(actions.actions)?;
+        }
+        if needs_registry_flush {
+            self.flush_paged_registry()?;
+        }
+        Ok(out)
+    }
+
     /// Publish the boot-time `system.*` replacements together, retaining the
     /// prior rows for rollback if the embedded WAL publication fails.
     pub(crate) fn write_system_config_batch(

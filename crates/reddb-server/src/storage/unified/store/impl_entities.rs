@@ -1,5 +1,10 @@
 use super::*;
 
+thread_local! {
+    static DEFER_PAGED_REGISTRY_FLUSH: std::cell::Cell<(u32, bool)> =
+        const { std::cell::Cell::new((0, false)) };
+}
+
 impl UnifiedStore {
     pub(crate) fn canonical_collection(name: &str) -> &str {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
@@ -1807,8 +1812,14 @@ impl UnifiedStore {
             // Paced GC must also pace publication: otherwise grouped WAL
             // workloads can retain detached pages until a distant checkpoint.
             // Publish roots and the deferred-page ledger without re-encoding
-            // unchanged row payloads.
-            self.flush_paged_registry()?;
+            // unchanged row payloads. When an enclosing metadata write or
+            // batched config seed is about to publish the registry right after
+            // this batch, defer instead of issuing a duplicate 14-fsync flush.
+            if Self::note_deferred_paged_registry_flush() {
+                // Deferred to enclosing publisher.
+            } else if !Self::deferred_store_wal_capture_active() {
+                self.flush_paged_registry()?;
+            }
         }
         if let Some(before) = before {
             if updated_tree || self.project_resident_gc(collection, &deleted_ids)? {
@@ -1816,6 +1827,45 @@ impl UnifiedStore {
             }
         }
         Ok(deleted_ids)
+    }
+
+    pub(crate) fn with_deferred_paged_registry_flush<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
+        struct Reset {
+            prev_depth: u32,
+            prev_needed: bool,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DEFER_PAGED_REGISTRY_FLUSH.with(|s| {
+                    let (_, needed) = s.get();
+                    s.set((self.prev_depth, self.prev_needed || needed));
+                });
+            }
+        }
+        let (prev_depth, prev_needed) = DEFER_PAGED_REGISTRY_FLUSH.with(|s| {
+            let prev = s.get();
+            s.set((prev.0.saturating_add(1), false));
+            prev
+        });
+        let _guard = Reset {
+            prev_depth,
+            prev_needed,
+        };
+        let out = f();
+        let needed = DEFER_PAGED_REGISTRY_FLUSH.with(|s| s.get().1);
+        (out, needed)
+    }
+
+    fn note_deferred_paged_registry_flush() -> bool {
+        DEFER_PAGED_REGISTRY_FLUSH.with(|s| {
+            let (depth, _) = s.get();
+            if depth > 0 {
+                s.set((depth, true));
+                true
+            } else {
+                false
+            }
+        })
     }
 
     /// Set metadata for an entity

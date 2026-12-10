@@ -610,7 +610,10 @@ impl RedDBRuntime {
         if fallback {
             return None;
         }
-        if (!plan.is_unique_index || records.is_empty()) && !snap_mgr.is_idle_for_point_read() {
+        if (!plan.is_unique_index || records.is_empty())
+            && (!snap_mgr.is_idle_for_point_read()
+                || idx_store.indexed_mutation_active_for(&plan.table))
+        {
             return None;
         }
         if idx_store.indexed_mutation_generation_for(&plan.table) != gen_before {
@@ -1148,5 +1151,169 @@ mod tests {
             "serverless VACUUM FULL after UPDATE + 80% DELETE must shrink .rdb \
              (before={size_full} bytes, after={size_after} bytes)"
         );
+    }
+
+    #[test]
+    fn embedded_write_through_concurrent_point_updates_coalesce_and_survive_cold_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("embedded_concurrent_upd.rdb");
+        let opts = RedDBOptions::persistent(&db_path);
+
+        {
+            let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open embedded"));
+            rt.execute_query(
+                "CREATE TABLE emb_items (\
+                    id BIGINT PRIMARY KEY, \
+                    org_id BIGINT NOT NULL, \
+                    score DOUBLE PRECISION NOT NULL, \
+                    note TEXT NOT NULL\
+                )",
+            )
+            .expect("create");
+            rt.execute_query("CREATE INDEX emb_items_org_idx ON emb_items (org_id)")
+                .expect("idx");
+            let mut vals = Vec::with_capacity(200);
+            for i in 1..=200i64 {
+                vals.push(format!("({i}, {}, {i}.0, 'init-{i}')", (i % 10) + 1));
+            }
+            rt.execute_query(&format!(
+                "INSERT INTO emb_items (id, org_id, score, note) VALUES {}",
+                vals.join(", ")
+            ))
+            .expect("seed 200");
+
+            // 2 concurrent writers updating disjoint PK ranges + 2 concurrent readers.
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut handles = Vec::new();
+            for w in 0..2i64 {
+                let rt = Arc::clone(&rt);
+                handles.push(std::thread::spawn(move || {
+                    let start = w * 100 + 1;
+                    for id in start..(start + 100) {
+                        rt.execute_query(&format!(
+                            "UPDATE emb_items SET score = {}.5, note = 'upd-{id}' WHERE id = {id}",
+                            id * 10
+                        ))
+                        .expect("concurrent embedded point update");
+                    }
+                }));
+            }
+            let mut reader_handles = Vec::new();
+            for r in 0..2i64 {
+                let rt = Arc::clone(&rt);
+                let done = Arc::clone(&done);
+                reader_handles.push(std::thread::spawn(move || {
+                    let mut reads = 0usize;
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        let id = ((reads as i64 + r * 37) % 200) + 1;
+                        let res = rt
+                            .execute_query(&format!(
+                                "SELECT id, score, note FROM emb_items WHERE id = {id}"
+                            ))
+                            .expect("concurrent embedded point read");
+                        assert_eq!(res.result.records.len(), 1);
+                        reads += 1;
+                    }
+                    assert!(reads > 0);
+                }));
+            }
+            for h in handles {
+                h.join().expect("writer join");
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            for h in reader_handles {
+                h.join().expect("reader join");
+            }
+        }
+
+        // Cold reopen from disk (replays embedded WAL + snapshot) and verify 100% durability.
+        let rt = RedDBRuntime::with_options(opts).expect("cold reopen embedded");
+        for id in [1i64, 50, 100, 101, 150, 200] {
+            let res = rt
+                .execute_query(&format!(
+                    "SELECT score, note FROM emb_items WHERE id = {id}"
+                ))
+                .expect("verify reopened row");
+            assert_eq!(res.result.records.len(), 1);
+            assert_eq!(
+                res.result.records[0].get("score"),
+                Some(&Value::Float((id * 10) as f64 + 0.5))
+            );
+            assert_eq!(
+                res.result.records[0].get("note"),
+                Some(&Value::text(format!("upd-{id}")))
+            );
+        }
+    }
+
+    #[test]
+    fn batched_boot_seeding_preserves_configs_and_contracts_across_cold_reopen() {
+        for (label, preset) in [
+            ("embedded", None),
+            (
+                "serverless",
+                Some(crate::storage::StorageDeployPreset::Serverless),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join(format!("boot_{label}.rdb"));
+            let mut opts = RedDBOptions::persistent(&db_path);
+            if let Some(p) = preset {
+                opts = opts
+                    .with_storage_profile(p.selection())
+                    .expect("storage profile");
+            }
+            {
+                let rt = RedDBRuntime::with_options(opts.clone()).expect("fresh boot");
+                assert_eq!(
+                    rt.db().store().get_config("storage.deploy.profile"),
+                    Some(Value::text(label)),
+                    "{label}: storage.deploy.profile must reflect active profile"
+                );
+                assert!(
+                    rt.db()
+                        .store()
+                        .get_config("ai.max_embedding_inputs")
+                        .is_some(),
+                    "{label}: ai config must be seeded"
+                );
+                assert!(
+                    rt.db().store().get_config("vcs.default_branch").is_some(),
+                    "{label}: vcs config must be seeded"
+                );
+                assert!(
+                    rt.db().store().get_config("durability.mode").is_some(),
+                    "{label}: critical matrix keys must be healed"
+                );
+                for sys_col in ["red.config", "red.vault", "red.control_events"] {
+                    assert!(
+                        rt.db().collection_contract(sys_col).is_some(),
+                        "{label}: system contract {sys_col} must be persisted"
+                    );
+                }
+            }
+            // Cold reopen and verify every seeded config and contract survived durably.
+            let reopened = RedDBRuntime::with_options(opts).expect("cold reopen");
+            assert_eq!(
+                reopened.db().store().get_config("storage.deploy.profile"),
+                Some(Value::text(label))
+            );
+            assert!(reopened
+                .db()
+                .store()
+                .get_config("ai.max_embedding_inputs")
+                .is_some());
+            assert!(reopened
+                .db()
+                .store()
+                .get_config("vcs.default_branch")
+                .is_some());
+            for sys_col in ["red.config", "red.vault", "red.control_events"] {
+                assert!(
+                    reopened.db().collection_contract(sys_col).is_some(),
+                    "{label}: system contract {sys_col} must survive cold reopen"
+                );
+            }
+        }
     }
 }

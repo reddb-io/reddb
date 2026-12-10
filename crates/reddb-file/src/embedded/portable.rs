@@ -80,8 +80,16 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         }
         let result = (|| {
             let scan = scan_wal_with_file(&mut self.file, &open, open.manifest.wal_region_offset)?;
-            append_file(&mut self.file, &self.path, payloads, open, scan, true)
-                .map(|published| published.open)
+            append_file(
+                &mut self.file,
+                &self.path,
+                payloads,
+                open,
+                scan,
+                true,
+                false,
+            )
+            .map(|published| published.open)
         })();
         self.finish(result)
     }

@@ -33,7 +33,15 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
         .write(true)
         .create_new(true)
         .open(destination)?;
-    output.write_all(&header)?;
+    // Logical prefix copies are compact (EOF-terminated) and share identical
+    // record framing between V3 and V4; normalize V4 header to V3 for archive
+    // readers expecting EOF-bounded WAL files.
+    let out_header = if version == reddb_file::WAL_FILE_VERSION_V4 {
+        reddb_file::encode_wal_file_header()
+    } else {
+        header
+    };
+    output.write_all(&out_header)?;
     let mut position = header_len;
     while position < bytes.len() {
         let mut cursor = io::Cursor::new(&bytes[position..]);
@@ -598,7 +606,7 @@ impl StoreCommitCoordinator {
         config: crate::api::GroupCommitOptions,
     ) -> io::Result<Self> {
         let wal_path = wal_path.into();
-        let wal = WalWriter::open(&wal_path)?;
+        let wal = WalWriter::open_preallocated(&wal_path)?;
         let initial_durable_lsn = wal.durable_lsn();
         let initial_current_lsn = wal.current_lsn();
         let wal = Arc::new(WalMutex::new(wal));
@@ -1409,12 +1417,17 @@ impl StoreCommitCoordinator {
             let mut source = std::fs::File::open(&self.wal_path)?;
             let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
             source.read_exact(&mut header)?;
-            reddb_file::decode_wal_file_header(&header)
+            let decoded_header = reddb_file::decode_wal_file_header(&header)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            temp_file.write_all(&header)?;
-            temp_file.sync_all()?;
-            drop(temp_file);
-            let mut retained = WalWriter::open(&temporary)?;
+            let mut retained = if decoded_header.version == reddb_file::WAL_FILE_VERSION_V4 {
+                drop(temp_file);
+                WalWriter::open_preallocated(&temporary)?
+            } else {
+                temp_file.write_all(&header)?;
+                temp_file.sync_all()?;
+                drop(temp_file);
+                WalWriter::open(&temporary)?
+            };
             let mut previous = None;
             let end = wal.current_lsn();
             let mut buffer = [0u8; 64 * 1024];
@@ -3000,9 +3013,14 @@ mod tests {
                 coordinator.append_actions(&[create("after_trim")]).unwrap();
                 let next = coordinator.checkpoint_boundary();
                 coordinator.truncate_through(next, true).unwrap();
-                assert_eq!(
-                    std::fs::read(&path).unwrap(),
-                    reddb_file::encode_wal_file_header()
+                assert_eq!(WalReader::open(&path).unwrap().iter().count(), 0);
+                let after_bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    after_bytes[..reddb_file::WAL_FILE_HEADER_BYTES]
+                        == reddb_file::encode_wal_file_header_v4()
+                        && after_bytes[reddb_file::WAL_FILE_HEADER_BYTES..]
+                            .iter()
+                            .all(|&b| b == 0)
                 );
             }
         }
@@ -3799,6 +3817,7 @@ mod tests {
                 store.persist().expect("persist baseline");
             }
             let wal_path = reddb_file::layout::unified_wal_path(&path);
+            let record_end;
             {
                 let mut writer = WalWriter::open(&wal_path).expect("open WAL");
                 writer
@@ -3810,14 +3829,14 @@ mod tests {
                     })
                     .expect("append ownership intent");
                 writer.sync().expect("sync ownership intent");
+                record_end = writer.current_lsn();
             }
             if truncated {
                 let wal = std::fs::OpenOptions::new()
                     .write(true)
                     .open(&wal_path)
                     .expect("WAL");
-                let length = wal.metadata().expect("length").len();
-                wal.set_len(length - 1).expect("truncate last byte");
+                wal.set_len(record_end - 1).expect("truncate last byte");
                 wal.sync_all().expect("sync truncation");
             }
             let before = std::fs::read(&path).expect("baseline data");
@@ -3914,7 +3933,18 @@ mod tests {
         let mut store =
             UnifiedStore::with_config(UnifiedStoreConfig::default().with_durability_mode(mode));
         store.create_collection("keys").expect("collection");
-        store.set_aux_metadata(vec![42; background_bytes]);
+        // Use deterministic incompressible bytes so Zstd snapshot compression
+        // preserves the intended populated-store size (> 1 MiB WAL headroom).
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let aux: Vec<u8> = (0..background_bytes)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as u8
+            })
+            .collect();
+        store.set_aux_metadata(aux);
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
             &path,
             &store.to_binary_dump_bytes(),

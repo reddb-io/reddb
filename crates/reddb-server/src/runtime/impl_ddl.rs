@@ -425,10 +425,12 @@ impl RedDBRuntime {
             .db
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner
-            .db
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if !self.inner.db.contract_save_publishes_immediately() {
+            self.inner
+                .db
+                .persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         self.invalidate_result_cache_process_only();
         Ok(())
     }

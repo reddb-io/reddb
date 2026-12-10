@@ -110,9 +110,8 @@ impl UnifiedStore {
         if super::commit_bench::legacy_updates() {
             return false;
         }
-        self.commit.is_some()
+        (self.commit.is_some() || self.config.embedded_wal_path.is_some())
             && self.config.durability_mode == DurabilityMode::WalDurableGrouped
-            && self.config.embedded_wal_path.is_none()
             && !self.is_read_only()
             && !Self::deferred_store_wal_capture_active()
             && !self.vault_publication_lock.is_owned_by_current_thread()
@@ -121,7 +120,7 @@ impl UnifiedStore {
     pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         Self::validate_row_publication(&rows)?;
-        if self.commit.is_none()
+        if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
             || self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || self.vault_publication_lock.is_owned_by_current_thread()
         {
@@ -218,7 +217,7 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         // A reentrant caller must not wait for another thread to take its lock.
-        if self.commit.is_none()
+        if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
             || self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || self.vault_publication_lock.is_owned_by_current_thread()
         {

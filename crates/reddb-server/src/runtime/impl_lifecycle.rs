@@ -868,193 +868,202 @@ impl RedDBRuntime {
             }
         }
 
-        // Save system info to red.config on boot
+        // Save system info and seed default config to red.config in ONE atomic
+        // WAL batch instead of ~105 separate synchronous WAL fsyncs on boot.
         {
             let sys = SystemInfo::collect();
             let store = runtime.inner.db.store();
-            store.with_boot_system_info_update(|| {
-                store.set_config_tree(
-                    "system",
-                    &crate::serde_json::json!({
-                        "pid": sys.pid,
-                        "cpu_cores": sys.cpu_cores,
-                        "total_memory_bytes": sys.total_memory_bytes,
-                        "available_memory_bytes": sys.available_memory_bytes,
-                        "os": sys.os,
-                        "arch": sys.arch,
-                        "hostname": sys.hostname,
-                        "started_at": SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64
-                    }),
-                )
-            });
+            let _ = store.with_batched_config_seed(|| {
+                store.with_boot_system_info_update(|| {
+                    store.set_config_tree(
+                        "system",
+                        &crate::serde_json::json!({
+                            "pid": sys.pid,
+                            "cpu_cores": sys.cpu_cores,
+                            "total_memory_bytes": sys.total_memory_bytes,
+                            "available_memory_bytes": sys.available_memory_bytes,
+                            "os": sys.os,
+                            "arch": sys.arch,
+                            "hostname": sys.hostname,
+                            "started_at": SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as u64
+                        }),
+                    )
+                });
 
-            // Seed defaults on first boot (only if red.config is empty or missing defaults)
-            let store = runtime.inner.db.store();
-            if store
-                .get_collection("red.config")
-                .map(|m| m.query_all(|_| true).len())
-                .unwrap_or(0)
-                <= 10
-            {
-                store.set_config_tree("ai", &crate::json!({
-                    "default": crate::json!({
-                        "provider": "openai",
-                        "model": crate::ai::DEFAULT_OPENAI_PROMPT_MODEL
-                    }),
-                    "max_embedding_inputs": 256,
-                    "max_prompt_batch": 256,
-                    "timeout": crate::json!({ "connect_secs": 10, "read_secs": 90, "write_secs": 30 })
-                }));
-                store.set_config_tree(
-                    "server",
-                    &crate::json!({
-                        "max_scan_limit": 1000,
-                        "max_body_size": 1048576,
-                        "read_timeout_ms": 5000,
-                        "write_timeout_ms": 5000
-                    }),
-                );
-                store.set_config_tree(
-                    "storage",
-                    &crate::json!({
-                        "page_size": 4096,
-                        "page_cache_capacity": 100000,
-                        "auto_checkpoint_pages": 1000,
-                        "snapshot_retention": 16,
-                        "verify_checksums": true,
-                        "segment": crate::json!({
-                            "max_entities": 100000,
-                            "max_bytes": 268435456_u64,
-                            "compression_level": 6
+                // Seed defaults on first boot (only if red.config is empty or missing defaults)
+                if store
+                    .get_collection("red.config")
+                    .map(|m| m.query_all(|_| true).len())
+                    .unwrap_or(0)
+                    <= 10
+                {
+                    store.set_config_tree("ai", &crate::json!({
+                        "default": crate::json!({
+                            "provider": "openai",
+                            "model": crate::ai::DEFAULT_OPENAI_PROMPT_MODEL
                         }),
-                        "hnsw": crate::json!({ "m": 16, "ef_construction": 100, "ef_search": 50 }),
-                        "ivf": crate::json!({ "n_lists": 100, "n_probes": 10 }),
-                        "bm25": crate::json!({ "k1": 1.2, "b": 0.75 })
-                    }),
-                );
-                store.set_config_tree(
-                    "search",
-                    &crate::json!({
-                        "rag": crate::json!({
-                            "max_chunks_per_source": 10,
-                            "max_total_chunks": 25,
-                            "similarity_threshold": 0.8,
-                            "graph_depth": 2,
-                            "min_relevance": 0.3
+                        "max_embedding_inputs": 256,
+                        "max_prompt_batch": 256,
+                        "timeout": crate::json!({ "connect_secs": 10, "read_secs": 90, "write_secs": 30 })
+                    }));
+                    store.set_config_tree(
+                        "server",
+                        &crate::json!({
+                            "max_scan_limit": 1000,
+                            "max_body_size": 1048576,
+                            "read_timeout_ms": 5000,
+                            "write_timeout_ms": 5000
                         }),
-                        "fusion": crate::json!({
-                            "vector_weight": 0.5,
-                            "graph_weight": 0.3,
-                            "table_weight": 0.2,
-                            "dedup_threshold": 0.85
-                        })
-                    }),
-                );
-                store.set_config_tree(
-                    "auth",
-                    &crate::json!({
-                        "enabled": false,
-                        "session_ttl_secs": 3600,
-                        "require_auth": false
-                    }),
-                );
-                store.set_config_tree(
-                    "query",
-                    &crate::json!({
-                        "connection_pool": crate::json!({ "max_connections": 64, "max_idle": 16 }),
-                        "max_recursion_depth": 1000
-                    }),
-                );
-                store.set_config_tree(
-                    "indexes",
-                    &crate::json!({
-                        "auto_select": true,
-                        "bloom_filter": crate::json!({
-                            "enabled": true,
-                            "false_positive_rate": 0.01,
-                            "prune_on_scan": true
+                    );
+                    store.set_config_tree(
+                        "storage",
+                        &crate::json!({
+                            "page_size": 4096,
+                            "page_cache_capacity": 100000,
+                            "auto_checkpoint_pages": 1000,
+                            "snapshot_retention": 16,
+                            "verify_checksums": true,
+                            "segment": crate::json!({
+                                "max_entities": 100000,
+                                "max_bytes": 268435456_u64,
+                                "compression_level": 6
+                            }),
+                            "hnsw": crate::json!({ "m": 16, "ef_construction": 100, "ef_search": 50 }),
+                            "ivf": crate::json!({ "n_lists": 100, "n_probes": 10 }),
+                            "bm25": crate::json!({ "k1": 1.2, "b": 0.75 })
                         }),
-                        "hash": crate::json!({ "enabled": true }),
-                        "bitmap": crate::json!({ "enabled": true, "max_cardinality": 1000 }),
-                        "spatial": crate::json!({ "enabled": true })
-                    }),
-                );
-                store.set_config_tree(
-                    "probabilistic",
-                    &crate::json!({
-                        "hll_registers": 16384,
-                        "sketch_default_width": 1000,
-                        "sketch_default_depth": 5,
-                        "filter_default_capacity": 100000
-                    }),
-                );
-                store.set_config_tree(
-                    "timeseries",
-                    &crate::json!({
-                        "default_chunk_size": 1024,
-                        "compression": crate::json!({
-                            "timestamps": "delta_of_delta",
-                            "values": "gorilla_xor"
+                    );
+                    store.set_config_tree(
+                        "search",
+                        &crate::json!({
+                            "rag": crate::json!({
+                                "max_chunks_per_source": 10,
+                                "max_total_chunks": 25,
+                                "similarity_threshold": 0.8,
+                                "graph_depth": 2,
+                                "min_relevance": 0.3
+                            }),
+                            "fusion": crate::json!({
+                                "vector_weight": 0.5,
+                                "graph_weight": 0.3,
+                                "table_weight": 0.2,
+                                "dedup_threshold": 0.85
+                            })
                         }),
-                        "default_retention_days": 0
-                    }),
-                );
-                store.set_config_tree(
-                    "queue",
-                    &crate::json!({
-                        "default_max_size": 0,
-                        "default_max_attempts": 3,
-                        "visibility_timeout_ms": 30000,
-                        "consumer_idle_timeout_ms": 60000
-                    }),
-                );
-                store.set_config_tree(
-                    "backup",
-                    &crate::json!({
-                        "enabled": false,
-                        "interval_secs": 3600,
-                        "retention_count": 24,
-                        "upload": false,
-                        "backend": "local"
-                    }),
-                );
-                store.set_config_tree(
-                    "wal",
-                    &crate::json!({
-                        "archive": crate::json!({
+                    );
+                    store.set_config_tree(
+                        "auth",
+                        &crate::json!({
                             "enabled": false,
-                            "retention_hours": 168,
-                            "prefix": reddb_file::backup_wal_prefix("")
-                        })
-                    }),
-                );
-                store.set_config_tree(
-                    "cdc",
-                    &crate::json!({
-                        "enabled": true,
-                        "buffer_size": 100000
-                    }),
-                );
-                store.set_config_tree(
-                    "secret",
-                    &crate::json!({
-                        "auto_encrypt": true,
-                        "auto_decrypt": true
-                    }),
-                );
-            }
+                            "session_ttl_secs": 3600,
+                            "require_auth": false
+                        }),
+                    );
+                    store.set_config_tree(
+                        "query",
+                        &crate::json!({
+                            "connection_pool": crate::json!({ "max_connections": 64, "max_idle": 16 }),
+                            "max_recursion_depth": 1000
+                        }),
+                    );
+                    store.set_config_tree(
+                        "indexes",
+                        &crate::json!({
+                            "auto_select": true,
+                            "bloom_filter": crate::json!({
+                                "enabled": true,
+                                "false_positive_rate": 0.01,
+                                "prune_on_scan": true
+                            }),
+                            "hash": crate::json!({ "enabled": true }),
+                            "bitmap": crate::json!({ "enabled": true, "max_cardinality": 1000 }),
+                            "spatial": crate::json!({ "enabled": true })
+                        }),
+                    );
+                    store.set_config_tree(
+                        "probabilistic",
+                        &crate::json!({
+                            "hll_registers": 16384,
+                            "sketch_default_width": 1000,
+                            "sketch_default_depth": 5,
+                            "filter_default_capacity": 100000
+                        }),
+                    );
+                    store.set_config_tree(
+                        "timeseries",
+                        &crate::json!({
+                            "default_chunk_size": 1024,
+                            "compression": crate::json!({
+                                "timestamps": "delta_of_delta",
+                                "values": "gorilla_xor"
+                            }),
+                            "default_retention_days": 0
+                        }),
+                    );
+                    store.set_config_tree(
+                        "queue",
+                        &crate::json!({
+                            "default_max_size": 0,
+                            "default_max_attempts": 3,
+                            "visibility_timeout_ms": 30000,
+                            "consumer_idle_timeout_ms": 60000
+                        }),
+                    );
+                    store.set_config_tree(
+                        "backup",
+                        &crate::json!({
+                            "enabled": false,
+                            "interval_secs": 3600,
+                            "retention_count": 24,
+                            "upload": false,
+                            "backend": "local"
+                        }),
+                    );
+                    store.set_config_tree(
+                        "wal",
+                        &crate::json!({
+                            "archive": crate::json!({
+                                "enabled": false,
+                                "retention_hours": 168,
+                                "prefix": reddb_file::backup_wal_prefix("")
+                            })
+                        }),
+                    );
+                    store.set_config_tree(
+                        "cdc",
+                        &crate::json!({
+                            "enabled": true,
+                            "buffer_size": 100000
+                        }),
+                    );
+                    store.set_config_tree(
+                        "secret",
+                        &crate::json!({
+                            "auto_encrypt": true,
+                            "auto_decrypt": true
+                        }),
+                    );
+                }
 
-            // Perf-parity config matrix: heal the Tier A (critical)
-            // keys unconditionally on every boot. Idempotent — only
-            // writes the default when the key is missing. Keeps
-            // `SHOW CONFIG` showing every guarantee the operator has
-            // (durability.mode, concurrency.locking.enabled, …) even
-            // on long-running datadirs that predate the matrix.
-            crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
-            seed_storage_deploy_config(store.as_ref(), options.storage_profile);
+                // Seed the active storage profile BEFORE `heal_critical_keys`
+                // so serverless boots never write embedded defaults only to
+                // delete & rewrite 5 keys on the very next line.
+                seed_storage_deploy_config(store.as_ref(), options.storage_profile);
+                crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
+
+                // Config file overlay — mounted `/etc/reddb/config.json`
+                // (override path via REDDB_CONFIG_FILE). Writes keys with
+                // write-if-absent semantics so a later user `SET CONFIG`
+                // always wins. Missing file = silent no-op.
+                let overlay_path = crate::runtime::config_overlay::config_file_path();
+                let _ = crate::runtime::config_overlay::apply_config_file(
+                    store.as_ref(),
+                    &overlay_path,
+                );
+            });
 
             // Phase 5 — Lehman-Yao runtime flag. Read the Tier A
             // `storage.btree.lehman_yao` value from the matrix (env
@@ -1069,14 +1078,6 @@ impl RedDBRuntime {
                     "storage.btree.lehman_yao=true — lock-free concurrent descent enabled"
                 );
             }
-
-            // Config file overlay — mounted `/etc/reddb/config.json`
-            // (override path via REDDB_CONFIG_FILE). Writes keys with
-            // write-if-absent semantics so a later user `SET CONFIG`
-            // always wins. Missing file = silent no-op.
-            let overlay_path = crate::runtime::config_overlay::config_file_path();
-            let _ =
-                crate::runtime::config_overlay::apply_config_file(store.as_ref(), &overlay_path);
         }
 
         // Issue #2900 — bound `red.control_events` with the declarative
@@ -1098,25 +1099,27 @@ impl RedDBRuntime {
             }
             // Seed VCS config namespace with sensible defaults on first
             // boot, matching the pattern used by ai / storage.
-            store.set_config_tree(
-                crate::application::vcs_collections::CONFIG_NAMESPACE,
-                &crate::json!({
-                    "default_branch": "main",
-                    "author": crate::json!({
-                        "name": "reddb",
-                        "email": "reddb@localhost"
+            let _ = store.with_batched_config_seed(|| {
+                store.set_config_tree(
+                    crate::application::vcs_collections::CONFIG_NAMESPACE,
+                    &crate::json!({
+                        "default_branch": "main",
+                        "author": crate::json!({
+                            "name": "reddb",
+                            "email": "reddb@localhost"
+                        }),
+                        "protected_branches": crate::json!(["main"]),
+                        "closure": crate::json!({
+                            "enabled": true,
+                            "lazy": true
+                        }),
+                        "merge": crate::json!({
+                            "default_strategy": "auto",
+                            "fast_forward": true
+                        })
                     }),
-                    "protected_branches": crate::json!(["main"]),
-                    "closure": crate::json!({
-                        "enabled": true,
-                        "lazy": true
-                    }),
-                    "merge": crate::json!({
-                        "default_strategy": "auto",
-                        "fast_forward": true
-                    })
-                }),
-            );
+                )
+            });
         }
 
         // Migrations — create the `red.migration.definitions` / `red.migration.dependencies`
@@ -1541,7 +1544,8 @@ impl RedDBRuntime {
     }
 
     fn bootstrap_system_keyed_collections(&self) -> RedDBResult<()> {
-        let mut changed = false;
+        let mut collections_created = false;
+        let mut missing_contracts = Vec::new();
         for (name, model) in [
             ("red.config", crate::catalog::CollectionModel::Config),
             ("red.vault", crate::catalog::CollectionModel::Vault),
@@ -1555,22 +1559,27 @@ impl RedDBRuntime {
         ] {
             if self.inner.db.store().get_collection(name).is_none() {
                 self.inner.db.store().get_or_create_collection(name);
-                changed = true;
+                collections_created = true;
             }
             if self.inner.db.collection_contract(name).is_none() {
                 let contract = system_keyed_collection_contract(name, model);
                 if self.inner.db.options().read_only {
                     self.inner.db.cache_read_only_bootstrap_contract(contract);
                 } else {
-                    self.inner
-                        .db
-                        .save_collection_contract(contract)
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    missing_contracts.push(contract);
                 }
-                changed = true;
             }
         }
-        if changed {
+        let saved_contracts = !missing_contracts.is_empty();
+        if saved_contracts {
+            self.inner
+                .db
+                .save_collection_contracts_batch(missing_contracts)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        if (collections_created || saved_contracts)
+            && !(saved_contracts && self.inner.db.contract_save_publishes_immediately())
+        {
             self.inner
                 .db
                 .persist_metadata()

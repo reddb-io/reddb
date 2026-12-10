@@ -700,6 +700,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 "disk-residency format requires a disk-resident writer".into(),
             ));
         }
+        if version == current.version && required_capabilities == current.required_capabilities {
+            return Ok(());
+        }
         let _publication = self
             .superblock_publication
             .lock()

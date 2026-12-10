@@ -115,7 +115,13 @@ impl RedDBRuntime {
             return Ok(window);
         }
         db.save_collection_contract(contract)
-            .and_then(|_| db.persist_metadata())
+            .and_then(|_| {
+                if db.contract_save_publishes_immediately() {
+                    Ok(())
+                } else {
+                    db.persist_metadata()
+                }
+            })
             .map_err(|err| RedDBError::Internal(format!("{CONFIG_KEY}: {err}")))?;
         self.invalidate_result_cache();
         Ok(window)
