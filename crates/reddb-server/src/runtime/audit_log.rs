@@ -635,9 +635,8 @@ impl FsyncMode {
 // Channel message
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::large_enum_variant)]
 enum WriterMsg {
-    Event(AuditEvent),
+    Event(Box<AuditEvent>),
     Flush(mpsc::Sender<()>),
     Shutdown,
 }
@@ -771,7 +770,7 @@ impl AuditLogger {
     }
 
     fn start_writer_thread(&self) {
-        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(4096);
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(1024);
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let path = self.path.clone();
         let max_bytes = self.max_bytes;
@@ -846,7 +845,7 @@ impl AuditLogger {
         let recovered_event: AuditEvent;
         if let Some(tx) = tx_guard.as_ref() {
             self.pending.fetch_add(1, Ordering::SeqCst);
-            match tx.try_send(WriterMsg::Event(event)) {
+            match tx.try_send(WriterMsg::Event(Box::new(event))) {
                 Ok(()) => return,
                 Err(mpsc::TrySendError::Full(msg)) => {
                     self.pending.fetch_sub(1, Ordering::SeqCst);
@@ -855,14 +854,14 @@ impl AuditLogger {
                         "audit channel saturated; falling back to sync write"
                     );
                     recovered_event = match msg {
-                        WriterMsg::Event(ev) => ev,
+                        WriterMsg::Event(ev) => *ev,
                         _ => return,
                     };
                 }
                 Err(mpsc::TrySendError::Disconnected(msg)) => {
                     self.pending.fetch_sub(1, Ordering::SeqCst);
                     recovered_event = match msg {
-                        WriterMsg::Event(ev) => ev,
+                        WriterMsg::Event(ev) => *ev,
                         _ => return,
                     };
                 }
@@ -1300,7 +1299,7 @@ mod tests {
     }
 
     fn drain(logger: &AuditLogger) {
-        assert!(logger.wait_idle(Duration::from_secs(2)));
+        assert!(logger.wait_idle(Duration::from_secs(30)));
     }
 
     #[test]

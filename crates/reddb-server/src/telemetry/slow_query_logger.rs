@@ -172,7 +172,7 @@ impl SlowQueryLogger {
     ) -> Arc<Self> {
         #[cfg(not(target_family = "wasm"))]
         let (writer, guard) = NonBlockingBuilder::default()
-            .buffered_lines_limit(65_536)
+            .buffered_lines_limit(2_048)
             .lossy(true)
             .finish(sink);
 

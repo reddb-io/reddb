@@ -101,10 +101,44 @@ impl WalIterator {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
             result => result?,
         }
+        if self.format_version == reddb_file::WAL_FILE_VERSION_V4 && tag[0] == 0 {
+            return Ok(true);
+        }
         Ok(matches!(
             Type::from_u8(tag[0]),
             Some(Type::TxCommitBatch | Type::FullPageImage | Type::PageOwnership)
         ))
+    }
+
+    fn verify_zero_tail(&mut self, start_pos: u64) -> io::Result<()> {
+        self.reader.seek(SeekFrom::Start(start_pos))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = self.reader.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            if buf[..n].iter().any(|&b| b != 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-zero bytes found past preallocated WAL zero tail",
+                ));
+            }
+        }
+    }
+
+    fn is_v4_torn_tail_at(&mut self, start_pos: u64) -> io::Result<bool> {
+        self.reader.seek(SeekFrom::Start(start_pos))?;
+        let mut tail = Vec::new();
+        self.reader.read_to_end(&mut tail)?;
+        let Some(last_nonzero) = tail.iter().rposition(|&b| b != 0) else {
+            return Ok(false);
+        };
+        let mut trimmed = io::Cursor::new(&tail[..=last_nonzero]);
+        match WalRecord::read_with_format_version(&mut trimmed, reddb_file::WAL_FILE_VERSION) {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
+            _ => Ok(false),
+        }
     }
 }
 
@@ -149,8 +183,34 @@ impl Iterator for WalIterator {
                 self.position += counter.count;
                 Some(Ok((start_pos, record)))
             }
-            Ok(None) => None, // EOF
-            Err(e) => Some(Err(e)),
+            Ok(None) => {
+                // In V4 preallocated WAL files, once we hit the `0x00` tail
+                // sentinel, verify no stray non-zero corruption follows it.
+                if self.format_version == reddb_file::WAL_FILE_VERSION_V4 {
+                    if let Err(err) = self.verify_zero_tail(start_pos) {
+                        return Some(Err(err));
+                    }
+                }
+                None
+            }
+            Err(e) => {
+                // In V4 preallocated WAL files, a power-loss torn write leaves
+                // a partial frame followed by pre-zeroed bytes rather than
+                // physical EOF. Distinguish a genuine torn tail (which decodes
+                // as UnexpectedEof once trailing zeros are stripped) from
+                // bitrot / mid-log corruption (which fails closed with InvalidData).
+                if self.format_version == reddb_file::WAL_FILE_VERSION_V4
+                    && e.kind() == io::ErrorKind::InvalidData
+                {
+                    if let Ok(true) = self.is_v4_torn_tail_at(start_pos) {
+                        return Some(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("incomplete preallocated WAL tail frame at {start_pos}: {e}"),
+                        )));
+                    }
+                }
+                Some(Err(e))
+            }
         }
     }
 }

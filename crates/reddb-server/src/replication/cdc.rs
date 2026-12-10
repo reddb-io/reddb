@@ -188,7 +188,7 @@ impl CdcBuffer {
     pub fn new(max_size: usize) -> Self {
         Self {
             next_lsn: AtomicU64::new(0),
-            events: parking_lot::Mutex::new(VecDeque::with_capacity(max_size.min(10_000))),
+            events: parking_lot::Mutex::new(VecDeque::new()),
             max_size,
         }
     }

@@ -1291,6 +1291,7 @@ fn append_file(
     open: EmbeddedRdbOpen,
     wal_scan: WalScan,
     snapshot_validated: bool,
+    skip_readback: bool,
 ) -> RdbFileResult<PublishedAppend> {
     // Recovery may salvage a valid prefix, but appending after a corrupt
     // published frame would acknowledge an unreachable new commit.
@@ -1333,7 +1334,7 @@ fn append_file(
     } else {
         0
     };
-    let next_superblock = EmbeddedRdbSuperblock {
+    let mut next_superblock = EmbeddedRdbSuperblock {
         copy_index: next_copy_index,
         generation: open.selected_superblock.generation.saturating_add(1),
         wal_recovery_boundary: next_boundary,
@@ -1341,28 +1342,45 @@ fn append_file(
         checksum: 0,
         ..open.selected_superblock
     };
-    write_superblock_copy(file, &next_superblock)?;
+    let sb_checksum = write_superblock_copy_checked(file, &next_superblock)?;
     crash_inject("wal_after_superblock_write");
     file.sync_all()?;
     crash_inject("wal_after_superblock_sync");
-    // A warm append writes only WAL bytes and the alternate superblock:
-    // it does not change the snapshot. The caller either verified the bytes
-    // under the publication lock or carries a valid proof for this file.
-    // Cache misses (including unsupported platforms) retain the full
-    // checksum pass. Normal open/read/scrub always verify snapshot bytes;
-    // this reuse is not a substitute for detecting bit rot on read.
-    let next_open = EmbeddedRdbArtifact::open_inner_with_file(file, path, !snapshot_validated)?;
-    // Recovery may select an older readable root. Do not acknowledge it as
-    // this append or bind an existing snapshot proof to that other root.
-    let selected = EmbeddedRdbSuperblock {
-        checksum: 0,
-        ..next_open.selected_superblock
+    let next_open = if skip_readback && snapshot_validated {
+        next_superblock.checksum = sb_checksum;
+        let mut manifest = open.manifest;
+        manifest.wal_recovery_boundary = next_superblock.wal_recovery_boundary;
+        manifest.wal_live_bytes = next_superblock.wal_live_bytes;
+        EmbeddedRdbOpen {
+            path: open.path,
+            selected_superblock: next_superblock,
+            manifest,
+        }
+    } else {
+        // A warm append writes only WAL bytes and the alternate superblock:
+        // it does not change the snapshot. The caller either verified the bytes
+        // under the publication lock or carries a valid proof for this file.
+        // Cache misses (including unsupported platforms) retain the full
+        // checksum pass. Normal open/read/scrub always verify snapshot bytes;
+        // this reuse is not a substitute for detecting bit rot on read.
+        let next_open = EmbeddedRdbArtifact::open_inner_with_file(file, path, !snapshot_validated)?;
+        // Recovery may select an older readable root. Do not acknowledge it as
+        // this append or bind an existing snapshot proof to that other root.
+        let selected = EmbeddedRdbSuperblock {
+            checksum: 0,
+            ..next_open.selected_superblock
+        };
+        let expected = EmbeddedRdbSuperblock {
+            checksum: 0,
+            ..next_superblock
+        };
+        if snapshot_validated && selected != expected {
+            return Err(RdbFileError::InvalidOperation(
+                "published embedded WAL root did not survive read-back".into(),
+            ));
+        }
+        next_open
     };
-    if snapshot_validated && selected != next_superblock {
-        return Err(RdbFileError::InvalidOperation(
-            "published embedded WAL root did not survive read-back".into(),
-        ));
-    }
     Ok(PublishedAppend {
         open: next_open,
         #[cfg(feature = "full")]
@@ -1405,9 +1423,24 @@ fn write_superblock_copy(
     file: &mut impl VfsFile,
     superblock: &EmbeddedRdbSuperblock,
 ) -> RdbFileResult<()> {
-    let offset = superblock_offset(superblock.copy_index)?;
-    write_at(file, offset, &encode_superblock(*superblock)?)?;
+    let _ = write_superblock_copy_checked(file, superblock)?;
     Ok(())
+}
+
+fn write_superblock_copy_checked(
+    file: &mut impl VfsFile,
+    superblock: &EmbeddedRdbSuperblock,
+) -> RdbFileResult<u32> {
+    let offset = superblock_offset(superblock.copy_index)?;
+    let encoded = encode_superblock(*superblock)?;
+    let checksum_offset = encoded.len() - CHECKSUM_LEN;
+    let checksum = u32::from_le_bytes(
+        encoded[checksum_offset..]
+            .try_into()
+            .expect("superblock checksum is 4 bytes"),
+    );
+    write_at(file, offset, &encoded)?;
+    Ok(checksum)
 }
 
 #[cfg(test)]

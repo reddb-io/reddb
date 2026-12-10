@@ -471,11 +471,17 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         Err(err) => return Err(err),
     }
 
+    // In V4 preallocated WAL files, unused pre-zeroed tail space starts with
+    // `0x00` (which is never a valid MainWalRecordType discriminant).
+    if format_version == crate::wal_header::WAL_FILE_VERSION_V4 && type_buf[0] == 0 {
+        return Ok(None);
+    }
+
     let record_type = MainWalRecordType::from_u8(type_buf[0])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid record type"))?;
 
     let authority = match format_version {
-        WAL_FILE_VERSION => {
+        WAL_FILE_VERSION | crate::wal_header::WAL_FILE_VERSION_V4 => {
             let term = read_u64_tracked(reader, &mut checksum)?;
             let ownership_epoch = read_u64_tracked(reader, &mut checksum)?;
             MainWalRecordAuthority {
@@ -498,7 +504,9 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
 
     let frame = match record_type {
         MainWalRecordType::PageOwnership => {
-            if format_version != WAL_FILE_VERSION {
+            if format_version != WAL_FILE_VERSION
+                && format_version != crate::wal_header::WAL_FILE_VERSION_V4
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "page ownership record in old WAL",

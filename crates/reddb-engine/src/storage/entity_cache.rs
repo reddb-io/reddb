@@ -81,8 +81,8 @@ struct Shard {
 impl Shard {
     fn new(capacity: usize) -> Self {
         Self {
-            entries: HashMap::with_capacity(capacity),
-            order: VecDeque::with_capacity(capacity),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
             hand: 0,
             capacity,
         }
