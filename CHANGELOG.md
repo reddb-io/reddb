@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.53.0
+
+### Minor Changes
+
+- [#3308](https://github.com/reddb-io/reddb/pull/3308) [`beef4b2`](https://github.com/reddb-io/reddb/commit/beef4b2b6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Major engine performance, storage compaction, cache-residency, schema ergonomics, and crash-safe `VACUUM FULL` release:
+  - **Memory & hot-path throughput:** shrank `Value` (`48B -> 32B`), `EntityData` (`120B -> 104B`), and `UnifiedEntity` (`232B -> 216B`); eliminated FP32 copies in `TurboQuant` (`-71.6%` resident RAM, `RwLock` concurrent queries); cut guarded DWB writes to `8` `fsync`s/frame; added direct `WHERE rid IN (...)` point lookup (`0` rows scanned), streaming zero-DOM query JSON, local `CredentialRegistry` auth cache, Streamable HTTP `/mcp`, and MCP VCS sandbox tools.
+  - **On-disk compaction (backward-compatible):** added zigzag varint `BigInt` (`0xd9`), RER2/RER3 row compaction, ZSTD (`RDZ1`) compact snapshots (`>= 64 KiB`, shrinking embedded `.rdb` by `-70%` and snapshots by `-80%`), and B-tree rightmost-leaf append packing (`49.8% -> 95.2%` leaf occupancy, shrinking paged `.rdb` by `-43%` with `-57%` fewer leaves).
+  - **L1/L2 cache-resident SQL execution:** added 128-partition radix `GROUP BY` (`2.66x` faster on 150k rows / 50k groups) and fused direct-scan L1-hot radix `HASH JOIN` (`59x` faster on 25k x 25k joins).
+  - **Canonical `r*` system envelope & auto-PK unique index:** exposed `rid`, `rcollection`, `rkind`, `rtenant`, `rcreated_at`, `rupdated_at`, freeing `kind`, `collection` (including unquoted in RQL), `tenant`, `created_at`, and `updated_at` for user schemas without breaking legacy aliases; auto-created unique hash index `__pk_idx_<table>` on declared `PRIMARY KEY`s with cold-safe boot rehydration.
+  - **Crash-safe `VACUUM FULL` physical `.rdb` compaction:** added `FreeList::drain_contiguous_tail`, lowest-page-ID trunk allocation order, `Pager::truncate_trailing_free_pages` (dual-superblock atomic publication before `set_len` + `fsync`), and 2-epoch CoW repacking wired to `VACUUM FULL` (`-40.2%` physical `.rdb` shrink after 85% delete with lossless cold reopen).
+  - **Anti-gaming truth suite & CI perf gate:** added `perf_and_space_truth` (`truth_01..truth_09`), cross-platform `scripts/perf_gate.py`, and manual `.github/workflows/perf-gate.yml`.
+
+### Patch Changes
+
+- [#3307](https://github.com/reddb-io/reddb/pull/3307) [`39810aa`](https://github.com/reddb-io/reddb/commit/39810aa20) [`3d26fc7`](https://github.com/reddb-io/reddb/commit/3d26fc785) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Apply `LIMIT`/`OFFSET` pagination strictly after filtering and ordering on indexed scans, preserve signed expressions in `WHERE col BETWEEN` bounds without losing range-index literal folding, short-circuit `LIMIT 0` on hash-index lookups, and use `O(N log k)` Top-K selection with in-place offset draining.
+
+## 1.52.0
+
+### Minor Changes
+
+- [#3284](https://github.com/reddb-io/reddb/pull/3284) [`7f72423`](https://github.com/reddb-io/reddb/commit/7f72423ce) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Close every way around `red.config` permissions: require admin for sensitive config namespaces across HTTP, `PUT CONFIG`, AI credentials, and model registry; treat `red.config` as a system collection redacted for non-admins and excluded from non-admin search/inline resolvers; retire legacy `red_config` migration (`reddb_storage_retired_collection_present`) and add `red recover-paged-wal --reconcile-legacy-runtime-catalogs`.
+
+### Patch Changes
+
+- [#3281](https://github.com/reddb-io/reddb/pull/3281) [`3afc605`](https://github.com/reddb-io/reddb/commit/3afc605f8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Guard logins against brute force with per-principal SCRAM rate limiting (refunding successful exchanges), optional source bans (`REDDB_AUTH_BAN_SOURCE=on`) and progressive account/source delays (`429` + `Retry-After`), `/admin/auth/login-guard`, `reddb_auth_login_*` metrics, `auth.login_ban` ledger events, and live `SET CONFIG auth.login.*` / `auth.session_ttl_secs`.
+
+- [#3285](https://github.com/reddb-io/reddb/pull/3285) [`d4d1bcf`](https://github.com/reddb-io/reddb/commit/d4d1bcff0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep writable server scratch files (`<data>.red/tmp`) and audit logs (`<data>.red/logs/audit.log`) on the data volume instead of `/tmp`, with crash cleanup, ownership validation, `REDDB_TEMP_MAX_BYTES` cap, and `RED_AUDIT_MAX_ARCHIVES` rotation pruning (`audit.archive_pruned`).
+
 ## 1.51.5
 
 ### Patch Changes
