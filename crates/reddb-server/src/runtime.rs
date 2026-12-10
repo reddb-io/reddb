@@ -1143,6 +1143,8 @@ struct RuntimeInner {
     /// of the budget above, and the live usage they report into it.
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
+    last_accounting_fingerprint: AtomicU64,
+    accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
     indices: IndexCatalog,
     pool_config: ConnectionPoolConfig,
@@ -1172,6 +1174,8 @@ struct RuntimeInner {
     query_cache: parking_lot::RwLock<crate::storage::query::planner::cache::PlanCache>,
     fast_point_lookup_cache:
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastPointLookupCacheEntry>>,
+    fast_range_limit_cache:
+        parking_lot::RwLock<HashMap<String, impl_fast_path::FastRangeLimitCacheEntry>>,
     result_blob_cache: crate::storage::cache::BlobCache,
     result_cache_format_lock: parking_lot::Mutex<()>,
     // Serializes L2 promotion with result publication and invalidation,
@@ -1718,6 +1722,7 @@ pub mod batch_insert;
 pub mod blockchain_kind;
 mod collection_contract;
 mod collection_description_enrichment;
+mod concurrent_index;
 pub mod config_matrix;
 pub mod config_overlay;
 pub mod config_watcher;
@@ -1725,8 +1730,10 @@ pub mod continuous_materialized_view;
 mod control_event_index;
 pub mod control_events;
 pub(crate) mod control_events_retention;
+mod correlated_scalar;
 pub(crate) mod ddl;
 mod delete_publication;
+mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
 pub mod evidence_export;
@@ -1735,10 +1742,8 @@ pub(crate) mod execution_watchdog;
 mod expr_eval;
 pub(crate) mod fast_hash;
 mod graph_dsl;
-mod directed_path;
 mod graph_tvf;
 mod having_exists;
-mod correlated_scalar;
 mod health_connection;
 mod impl_audit_control;
 mod impl_backup;
@@ -1746,12 +1751,11 @@ mod impl_catalog_accessors;
 mod impl_cdc;
 mod impl_config;
 mod impl_config_secret;
-pub(crate) mod impl_login_protection;
 pub(crate) mod impl_core;
 mod impl_core_outer_scope;
 mod impl_core_result_cache_scopes;
-mod concurrent_index;
 mod impl_ddl;
+pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
 mod row_reservation;
 pub(crate) use impl_ddl::is_system_schema_name;
@@ -1766,7 +1770,6 @@ mod impl_dml_tenant;
 mod impl_dml_ttl;
 mod impl_dml_update_analysis;
 mod impl_dml_update_target;
-mod impl_sql_joined_dml;
 mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
@@ -1787,6 +1790,7 @@ mod impl_replica_loop;
 mod impl_replication_commit;
 mod impl_routing_topology;
 mod impl_runtime_index_registry;
+mod impl_sql_joined_dml;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
 mod store_forks;

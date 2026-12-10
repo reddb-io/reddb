@@ -226,6 +226,12 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     /// Physical byte length already zero-filled and `sync_all()`'d on disk
     /// (so writes with `end <= synced_vdl_len` never extend EOF or NTFS VDL).
     synced_vdl_len: u64,
+    /// Probed filesystem characteristics governing write-through, preallocation
+    /// caps, CoW avoidance, and volatile-FS sync elision.
+    fs_profile: reddb_file::FsProfile,
+    /// True if `FS_NOCOW_FL` was successfully applied on a fresh Btrfs WAL file
+    /// (or not needed because the filesystem is non-CoW).
+    fua_effective: bool,
     #[cfg(test)]
     last_sync_method: Option<WalSyncMethod>,
 }
@@ -339,25 +345,56 @@ impl<V: Vfs> WalWriter<V> {
     }
 
     fn open_impl(vfs: V, path: &Path, prefer_v4: bool) -> io::Result<Self> {
-        let mode = if prefer_v4 {
+        let fs_profile = vfs.fs_profile(path);
+        // On CoW filesystems (ZFS/APFS/ReFS), network mounts (NFS/SMB),
+        // FAT32/exFAT, and overlayfs, do not blindly open with O_DSYNC /
+        // FILE_FLAG_WRITE_THROUGH (CoW triggers write amplification; network FS
+        // turns every frame into a synchronous COMMIT RPC). On fresh Btrfs
+        // files we still attempt FS_NOCOW_FL before writing byte 0.
+        let want_write_through = prefer_v4
+            && (fs_profile.fua_write_through_safe || fs_profile.kind == reddb_file::FsKind::Btrfs);
+        let mode = if want_write_through {
             OpenMode::wal_write_through()
         } else {
             OpenMode::create_keep()
         };
         let mut raw = vfs.open(path, mode)?;
         let existing_len = raw.file_len()?;
+        let nocow_applied =
+            if existing_len == 0 && fs_profile.kind == reddb_file::FsKind::Btrfs && prefer_v4 {
+                raw.try_disable_cow()
+            } else {
+                false
+            };
+        let fua_effective =
+            (fs_profile.fua_write_through_safe || nocow_applied) && raw.is_write_through();
+        // On Btrfs where FS_NOCOW_FL could not be applied (e.g. non-empty or
+        // unprivileged/nested mount), fall back to ordinary buffered handle so
+        // O_DSYNC overwrites do not fragment the CoW extent tree.
+        if prefer_v4
+            && fs_profile.kind == reddb_file::FsKind::Btrfs
+            && !nocow_applied
+            && raw.is_write_through()
+        {
+            drop(raw);
+            raw = vfs.open(path, OpenMode::create_keep())?;
+        }
 
         let (current_lsn, preallocated_v4, synced_vdl_len) = if existing_len == 0 {
             if prefer_v4 {
                 raw.write_all(&reddb_file::encode_wal_file_header_v4())?;
                 let target = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
                 Self::zero_fill_range(&mut raw, reddb_file::WAL_FILE_HEADER_BYTES as u64, target)?;
-                raw.sync_all()?;
+                if !fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
                 raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
                 (reddb_file::WAL_FILE_HEADER_BYTES as u64, true, target)
             } else {
                 raw.write_all(&reddb_file::encode_wal_file_header())?;
-                raw.sync_all()?;
+                if !fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
                 (
                     reddb_file::WAL_FILE_HEADER_BYTES as u64,
                     false,
@@ -371,10 +408,12 @@ impl<V: Vfs> WalWriter<V> {
             let decoded = reddb_file::decode_wal_file_header(&header)?;
             if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
                 let logical_end = Self::scan_v4_logical_end(&mut raw, existing_len)?;
-                let target = existing_len.max(reddb_file::next_prealloc_wal_size(logical_end));
+                let target = existing_len.max(Self::capped_prealloc_size(&fs_profile, logical_end));
                 if target > existing_len {
                     Self::zero_fill_range(&mut raw, existing_len, target)?;
-                    raw.sync_all()?;
+                    if !fs_profile.is_volatile {
+                        raw.sync_all()?;
+                    }
                 }
                 raw.seek(SeekFrom::Start(logical_end))?;
                 (logical_end, true, target)
@@ -401,10 +440,12 @@ impl<V: Vfs> WalWriter<V> {
                 current_lsn
             },
             preallocated_to: if preallocated_v4 { synced_vdl_len } else { 0 },
-            prealloc_supported: !preallocated_v4,
+            prealloc_supported: !preallocated_v4 && fs_profile.supports_fallocate,
             prealloc_metadata_dirty: false,
             preallocated_v4,
             synced_vdl_len,
+            fs_profile,
+            fua_effective,
             #[cfg(test)]
             last_sync_method: None,
         };
@@ -414,18 +455,45 @@ impl<V: Vfs> WalWriter<V> {
         Ok(writer)
     }
 
+    /// Return the probed filesystem profile for this WAL file.
+    pub fn fs_profile(&self) -> &reddb_file::FsProfile {
+        &self.fs_profile
+    }
+
+    fn capped_prealloc_size(fs_profile: &reddb_file::FsProfile, needed_end: u64) -> u64 {
+        let base = reddb_file::next_prealloc_wal_size(needed_end);
+        let Some(cap) = fs_profile.recommended_wal_prealloc_cap else {
+            return base;
+        };
+        if needed_end <= cap {
+            cap
+        } else {
+            // On removable/FAT32 media grow in small 256 KiB increments past
+            // the cap rather than multi-megabyte synchronous zero-fills.
+            let step = cap.max(64 * 1024);
+            let rem = needed_end % step;
+            if rem == 0 {
+                needed_end
+            } else {
+                needed_end.saturating_add(step - rem)
+            }
+        }
+    }
+
     fn ensure_v4_capacity(&mut self, needed_end: u64) -> io::Result<()> {
         if !self.preallocated_v4 || needed_end <= self.synced_vdl_len {
             return Ok(());
         }
         self.file.flush()?;
-        let target = reddb_file::next_prealloc_wal_size(needed_end);
+        let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
         let old_vdl = self.synced_vdl_len;
         let resume_pos = self.current_lsn;
         {
             let raw = self.file.get_mut();
             Self::zero_fill_range(raw, old_vdl, target)?;
-            raw.sync_all()?;
+            if !self.fs_profile.is_volatile {
+                raw.sync_all()?;
+            }
             raw.seek(SeekFrom::Start(resume_pos))?;
         }
         self.synced_vdl_len = target;
@@ -615,8 +683,11 @@ impl<V: Vfs> WalWriter<V> {
     }
 
     fn next_sync_method(&self) -> WalSyncMethod {
-        if self.preallocated_v4
-            && self.file.get_ref().is_write_through()
+        if self.fs_profile.is_volatile {
+            // RAM-backed tmpfs/ramfs has no non-volatile media to flush.
+            WalSyncMethod::WriteThrough
+        } else if self.preallocated_v4
+            && self.fua_effective
             && self.current_lsn <= self.synced_vdl_len
         {
             WalSyncMethod::WriteThrough
@@ -1703,5 +1774,97 @@ mod tests {
                 WalRecord::Commit { tx_id: 1 }
             ]
         );
+    }
+
+    #[test]
+    fn v4_wal_adapts_sync_and_prealloc_to_filesystem_profile() {
+        #[derive(Clone)]
+        struct ProfiledVfs {
+            profile: reddb_file::FsProfile,
+        }
+        impl Vfs for ProfiledVfs {
+            type File = reddb_file::vfs::StdFile;
+            fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
+                StdVfs.open(path, mode)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                StdVfs.rename(from, to)
+            }
+            fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+                StdVfs.sync_dir(dir)
+            }
+            fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+                StdVfs.create_dir_all(dir)
+            }
+            fn read_dir(&self, dir: &Path) -> io::Result<Vec<reddb_file::vfs::VfsDirEntry>> {
+                StdVfs.read_dir(dir)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                StdVfs.remove_file(path)
+            }
+            fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+                StdVfs.remove_dir_all(path)
+            }
+            fn exists(&self, path: &Path) -> bool {
+                StdVfs.exists(path)
+            }
+            fn is_file(&self, path: &Path) -> bool {
+                StdVfs.is_file(path)
+            }
+            fn fs_profile(&self, _path: &Path) -> reddb_file::FsProfile {
+                self.profile.clone()
+            }
+        }
+
+        // 1. FAT32: disables write-through FUA and grows in 256 KiB steps instead
+        //    of multi-megabyte jumps.
+        {
+            let (_guard, path) = temp_wal("fs_fat32");
+            let vfs = ProfiledVfs {
+                profile: reddb_file::FsProfile::from_kind(reddb_file::FsKind::Fat32, "FAT32", 4096),
+            };
+            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open fat32");
+            assert!(!w.fua_effective, "FAT32 must not enable FUA write-through");
+            let big = WalRecord::TxCommitBatch {
+                tx_id: 1,
+                actions: vec![vec![0xAB; 300 * 1024]],
+            };
+            w.append(&big).expect("append");
+            w.sync().expect("sync");
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+            assert_eq!(
+                std::fs::metadata(&path).expect("meta").len(),
+                512 * 1024,
+                "FAT32 growth must use 256 KiB steps"
+            );
+        }
+
+        // 2. NFS & ZFS: disable FUA write-through and use explicit sync_data.
+        for (tag, kind) in [
+            ("fs_nfs", reddb_file::FsKind::Nfs),
+            ("fs_zfs", reddb_file::FsKind::Zfs),
+        ] {
+            let (_guard, path) = temp_wal(tag);
+            let vfs = ProfiledVfs {
+                profile: reddb_file::FsProfile::from_kind(kind, kind.as_str(), 4096),
+            };
+            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open");
+            assert!(!w.fua_effective, "{tag} must not enable FUA write-through");
+            w.append(&WalRecord::Begin { tx_id: 7 }).expect("append");
+            w.sync().expect("sync");
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::Data));
+        }
+
+        // 3. tmpfs: volatile RAM disk skips redundant sync barriers.
+        {
+            let (_guard, path) = temp_wal("fs_tmpfs");
+            let vfs = ProfiledVfs {
+                profile: reddb_file::FsProfile::from_kind(reddb_file::FsKind::Tmpfs, "tmpfs", 4096),
+            };
+            let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open tmpfs");
+            w.append(&WalRecord::Begin { tx_id: 9 }).expect("append");
+            w.sync().expect("sync");
+            assert_eq!(w.last_sync_method, Some(WalSyncMethod::WriteThrough));
+        }
     }
 }

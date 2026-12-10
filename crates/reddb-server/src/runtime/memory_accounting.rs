@@ -38,6 +38,32 @@ impl RedDBRuntime {
         self.refresh_memory_accounting_with_reservations(&mut reservations);
     }
 
+    /// Lock-free atomic fingerprint of every non-query storage/cache pool.
+    /// When this fingerprint is unchanged and no mutation reservation is
+    /// pending, the last exact accounting sample is guaranteed still valid.
+    #[inline]
+    pub(super) fn accounting_state_fingerprint(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let store = self.db().store();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, store.next_entity_id_snapshot());
+        mix(&mut h, self.index_store_ref().indexed_mutation_generation());
+        mix(&mut h, self.ddl_epoch());
+        mix(&mut h, store.page_cache_bytes_in_use());
+        mix(&mut h, self.result_blob_cache().ram_bytes_in_use());
+        mix(&mut h, store.wal_buffer_bytes_in_use());
+        // Never emit 0 so 0 remains the "never refreshed" sentinel.
+        if h == 0 {
+            1
+        } else {
+            h
+        }
+    }
+
     /// Caller holds the reservation mutex across sampling and publication. A
     /// completed guard cannot return headroom until this sample sees its writes;
     /// an older sampler cannot overwrite this sample after headroom is returned.
@@ -45,10 +71,12 @@ impl RedDBRuntime {
         &self,
         reservations: &mut super::memory_admission::MemoryReservations,
     ) {
+        use std::sync::atomic::Ordering;
         #[cfg(test)]
         {
             reservations.samples += 1;
         }
+        let fingerprint_before = self.accounting_state_fingerprint();
         let accounting = self.memory_accounting();
         let store = self.db().store();
 
@@ -79,5 +107,17 @@ impl RedDBRuntime {
             .map(|pool| accounting.used_bytes(*pool))
             .fold(reservations.reserved_bytes, u64::saturating_add);
         accounting.reconcile_non_query_admission(non_query);
+        self.inner
+            .accounting_has_pending_reservations
+            .store(reservations.reserved_bytes != 0, Ordering::Release);
+        let fingerprint_after = self.accounting_state_fingerprint();
+        let published = if fingerprint_before == fingerprint_after {
+            fingerprint_after
+        } else {
+            0
+        };
+        self.inner
+            .last_accounting_fingerprint
+            .store(published, Ordering::Release);
     }
 }

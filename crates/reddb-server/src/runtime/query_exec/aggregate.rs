@@ -16,9 +16,8 @@ use reddb_engine::query::planning::aggregation::{
     AggregateGroupBinding, AggregateShapeHost,
 };
 use reddb_engine::query::runtime::aggregation::{
-    aggregate_argument_key, aggregate_output_name, array_agg_order_keys, build_aggregate_group_key,
-    sum_f64_to_value, AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot,
-    SlottedAggState,
+    aggregate_argument_key, array_agg_order_keys, build_aggregate_group_key, sum_f64_to_value,
+    AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot, SlottedAggState,
 };
 pub(crate) use reddb_engine::query::runtime::aggregation::{
     base_function_name, has_aggregate_projections, is_aggregate_function,
@@ -1865,17 +1864,17 @@ mod agg_spill_codec {
                 w.write_all(value).map_err(SpillError::Io)?;
                 t += 4 + value.len();
             }
-            CanonicalKey::PairTextU64(family, left, right) => {
+            CanonicalKey::PairTextU64(family, pair) => {
                 t += w_u8(w, 7).map_err(SpillError::Io)?;
                 t += w_u8(w, family_to_tag(*family)).map_err(SpillError::Io)?;
-                t += w_str(w, left).map_err(SpillError::Io)?;
-                t += w_u64(w, *right).map_err(SpillError::Io)?;
+                t += w_str(w, &pair.0).map_err(SpillError::Io)?;
+                t += w_u64(w, pair.1).map_err(SpillError::Io)?;
             }
-            CanonicalKey::PairTextText(family, left, right) => {
+            CanonicalKey::PairTextText(family, pair) => {
                 t += w_u8(w, 8).map_err(SpillError::Io)?;
                 t += w_u8(w, family_to_tag(*family)).map_err(SpillError::Io)?;
-                t += w_str(w, left).map_err(SpillError::Io)?;
-                t += w_str(w, right).map_err(SpillError::Io)?;
+                t += w_str(w, &pair.0).map_err(SpillError::Io)?;
+                t += w_str(w, &pair.1).map_err(SpillError::Io)?;
             }
             CanonicalKey::PairU32U8(family, left, right) => {
                 t += w_u8(w, 9).map_err(SpillError::Io)?;
@@ -1948,13 +1947,19 @@ mod agg_spill_codec {
                 let family = tag_to_family(r_u8(r).map_err(SpillError::Io)?)?;
                 let left = r_str(r, budget).map_err(SpillError::Io)?;
                 let right = r_u64(r).map_err(SpillError::Io)?;
-                Ok(CanonicalKey::PairTextU64(family, left, right))
+                budget
+                    .charge_bytes(std::mem::size_of::<(String, u64)>())
+                    .map_err(SpillError::Io)?;
+                Ok(CanonicalKey::PairTextU64(family, Box::new((left, right))))
             }
             8 => {
                 let family = tag_to_family(r_u8(r).map_err(SpillError::Io)?)?;
                 let left = r_str(r, budget).map_err(SpillError::Io)?;
                 let right = r_str(r, budget).map_err(SpillError::Io)?;
-                Ok(CanonicalKey::PairTextText(family, left, right))
+                budget
+                    .charge_bytes(std::mem::size_of::<(String, String)>())
+                    .map_err(SpillError::Io)?;
+                Ok(CanonicalKey::PairTextText(family, Box::new((left, right))))
             }
             9 => {
                 let family = tag_to_family(r_u8(r).map_err(SpillError::Io)?)?;
@@ -2784,10 +2789,10 @@ fn try_execute_parallel_single_col_numeric_aggs(
 
     let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
     cancel.check()?;
+    let max_groups = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
-    let use_radix =
-        numeric_slots <= INLINE_NUMERIC_SLOTS && manager.count() >= RADIX_AGG_MIN_ROWS;
+    let use_radix = numeric_slots <= INLINE_NUMERIC_SLOTS && manager.count() >= RADIX_AGG_MIN_ROWS;
 
     // Pre-build shared columnar output schema ONCE so Stage-2 workers can
     // materialize `UnifiedRecord::with_schema` directly in parallel when
@@ -2796,7 +2801,10 @@ fn try_execute_parallel_single_col_numeric_aggs(
     let mut output_slots: Vec<usize> = Vec::with_capacity(outputs.len());
     for output in &outputs {
         let name = output.output_name();
-        if let Some(pos) = schema_names.iter().position(|existing| existing.as_ref() == name) {
+        if let Some(pos) = schema_names
+            .iter()
+            .position(|existing| existing.as_ref() == name)
+        {
             output_slots.push(pos);
         } else {
             output_slots.push(schema_names.len());
@@ -2836,11 +2844,12 @@ fn try_execute_parallel_single_col_numeric_aggs(
                     SingleGroupKey,
                     FastNumericGroupState,
                 > = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                    manager.count().min(1024),
+                    manager.count().min(max_groups).min(1024),
                     hasher,
                 );
                 let mut bail = false;
                 let mut cancel_err: Option<RedDBError> = None;
+                let mut limit_err: Option<RedDBError> = None;
                 let mut scanned = 0u32;
                 manager.scan_for_each(snapshot.as_ref(), |entity| {
                     if cancel.is_active() && (scanned & 255) == 0 {
@@ -2868,9 +2877,21 @@ fn try_execute_parallel_single_col_numeric_aggs(
                         bail = true;
                         return false;
                     };
-                    let state = map
-                        .entry(key)
-                        .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
+                    let next_len = map.len() + 1;
+                    let state = match map.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            if let Err(err) = crate::runtime::materialization_limit::check(
+                                "aggregation",
+                                next_len,
+                                max_groups,
+                            ) {
+                                limit_err = Some(err);
+                                return false;
+                            }
+                            vac.insert(FastNumericGroupState::new(numeric_slots))
+                        }
+                    };
                     state.rows += 1;
                     for &(slot, col_idx) in &agg_cols {
                         if let Some(num) = super::aggregate_value_to_f64(&row.columns[col_idx]) {
@@ -2883,8 +2904,10 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 if let Some(err) = cancel_err {
                     return Err(err);
                 }
+                if let Some(err) = limit_err {
+                    return Err(err);
+                }
                 if !bail {
-                    crate::runtime::materialization_limit::guard(db, "aggregation", map.len())?;
                     if order_by.is_none() {
                         let mut records = Vec::with_capacity(map.len());
                         for (key, state) in map {
@@ -2892,9 +2915,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
                             let mut values = vec![Value::Null; schema_len];
                             for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
                                 values[col_idx] = match output {
-                                    FastAggOutput::Group { .. } => group_val
-                                        .take()
-                                        .unwrap_or_else(|| values[col_idx].clone()),
+                                    FastAggOutput::Group { .. } => {
+                                        group_val.take().unwrap_or_else(|| values[col_idx].clone())
+                                    }
                                     FastAggOutput::CountStar { .. } => {
                                         Value::Integer(state.rows as i64)
                                     }
@@ -2933,6 +2956,14 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 }
             }
         }
+    }
+
+    // When a tight `stream.executor.max_materialized_rows` ceiling is smaller
+    // than the table size, yield to the streaming pushdown/generic executor so
+    // group admission terminates immediately at `limit + 1` instead of scanning
+    // all remaining rows in parallel first.
+    if max_groups < manager.count() {
+        return Ok(None);
     }
 
     if use_radix && order_by.is_none() {
@@ -3065,9 +3096,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
                                 outputs_ref.iter().zip(output_slots_ref.iter())
                             {
                                 values[col_idx] = match output {
-                                    FastAggOutput::Group { .. } => group_val
-                                        .take()
-                                        .unwrap_or_else(|| values[col_idx].clone()),
+                                    FastAggOutput::Group { .. } => {
+                                        group_val.take().unwrap_or_else(|| values[col_idx].clone())
+                                    }
                                     FastAggOutput::CountStar { .. } => {
                                         Value::Integer(state.rows as i64)
                                     }
@@ -3428,11 +3459,11 @@ fn build_fast_numeric_agg_output(
         return None;
     }
 
-    let (field, col_name) = projection_simple_field_arg(args)?;
+    let (field, _col_name) = projection_simple_field_arg(args)?;
     let accessor = build_fast_entity_accessor(&field, table_name, table_alias, schema_cols)?;
     let slot = *next_numeric_slot;
     *next_numeric_slot += 1;
-    let output_name = aggregate_output_name(projection, &func_name, &col_name);
+    let output_name = projection_name(projection);
     match func_name.as_str() {
         "SUM" => Some(FastAggOutput::Sum {
             output_name,
@@ -4460,7 +4491,7 @@ mod bounded_spill_decode_tests {
 
     #[test]
     fn spill_decode_shares_the_allowance_between_key_and_state() {
-        let key = vec![GroupKeyPart::Rendered("k".repeat(1400))];
+        let key = vec![GroupKeyPart::Rendered("k".repeat(1500))];
         let values = vec![Value::Array(vec![Value::Blob(vec![b'x'; 2400])])];
         let plan = CompiledAggPlan::compile(&[]).expect("empty aggregate slots");
         let group = AggregateGroup {

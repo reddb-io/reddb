@@ -607,6 +607,7 @@ impl StoreCommitCoordinator {
     ) -> io::Result<Self> {
         let wal_path = wal_path.into();
         let wal = WalWriter::open_preallocated(&wal_path)?;
+        let fs_recommended_window_ms = wal.fs_profile().recommended_group_commit_window_ms;
         let initial_durable_lsn = wal.durable_lsn();
         let initial_current_lsn = wal.current_lsn();
         let wal = Arc::new(WalMutex::new(wal));
@@ -632,6 +633,9 @@ impl StoreCommitCoordinator {
             // microsecond floor (`DEFAULT_ADAPTIVE_WINDOW_US`, override
             // via `REDDB_GROUP_COMMIT_WINDOW_US`) so a pipelined writer
             // can drop a second statement into the same drain cycle.
+            // On network filesystems (NFS/SMB) where each flush is a
+            // synchronous network RPC, widen the default window to the FS
+            // profile's recommendation so concurrent writers coalesce.
             // Explicit non-zero `window_ms` config takes precedence.
             //
             // The loop already short-circuits on
@@ -639,7 +643,13 @@ impl StoreCommitCoordinator {
             // `pending_wal_bytes >= max_wal_bytes`, so the window only
             // delays the leader when the queue is otherwise empty —
             // exactly the case we want to coalesce.
-            let window = Self::resolve_window(&config);
+            let mut effective_config = config;
+            if effective_config.window_ms == 0 {
+                if let Some(ms) = fs_recommended_window_ms {
+                    effective_config.window_ms = ms;
+                }
+            }
+            let window = Self::resolve_window(&effective_config);
             let max_statements = config.max_statements.max(1);
             let max_wal_bytes = config.max_wal_bytes.max(1);
             std::thread::spawn(move || {

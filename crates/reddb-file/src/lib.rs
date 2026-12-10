@@ -45,6 +45,7 @@ pub mod control_store;
 pub mod dst;
 pub mod embedded;
 pub mod file_format;
+pub mod fs_probe;
 pub mod graph_label_registry;
 pub mod graph_record;
 pub mod graph_store;
@@ -213,6 +214,7 @@ pub use file_format::{
     PAGE_FILE_MAGIC, PAGE_FILE_VERSION, PAGE_REQUIRED_CAPABILITIES_FILE_VERSION,
     VECTOR_BTREE_FORMAT_VERSION, VECTOR_BTREE_FORMAT_VERSION_V1, VECTOR_BTREE_FORMAT_VERSION_V2,
 };
+pub use fs_probe::{FsKind, FsProfile, FAT32_MAX_FILE_BYTES};
 pub use graph_label_registry::{
     decode_graph_label_registry_frame, encode_graph_label_registry_frame, GraphLabelRegistryEntry,
     GraphLabelRegistryFrameError, GRAPH_LABEL_REGISTRY_MAX_LABEL_LEN,

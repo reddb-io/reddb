@@ -669,6 +669,9 @@ impl RedDBRuntime {
             if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
                 return result;
             }
+            if let Some(result) = self.try_fast_literal_in_lookup(query) {
+                return result;
+            }
         }
 
         // `WITHIN TENANT '<id>' [USER '<u>'] [AS ROLE '<r>'] <stmt>` —
@@ -2440,7 +2443,12 @@ impl RedDBRuntime {
                             crate::storage::unified::store::MvccVacuumStats::default();
                         for t in &targets {
                             let cutoff_xid = self.mvcc_vacuum_cutoff_xid_for(t)?;
-                            let stats = store.vacuum_mvcc_history(t, cutoff_xid).map_err(|e| {
+                            let stats = if *full && store.pager().is_some() {
+                                store.vacuum_mvcc_history_for_full_compaction(t, cutoff_xid)
+                            } else {
+                                store.vacuum_mvcc_history(t, cutoff_xid)
+                            }
+                            .map_err(|e| {
                                 RedDBError::Internal(format!(
                                     "VACUUM MVCC history failed for {t}: {e}"
                                 ))
@@ -2453,10 +2461,14 @@ impl RedDBRuntime {
                         // The cutoff protects snapshots, not physical references.
                         // Aborted inserts can remain in this or another collection;
                         // forgetting their outcome would make them visible again.
-                        // Stats refresh covers every target (same as ANALYZE).
-                        for t in &targets {
-                            self.refresh_table_planner_stats(t);
-                        }
+                        // Stats refresh covers every target (same as ANALYZE),
+                        // batched into a single WAL commit instead of one commit
+                        // per column stat row.
+                        let _ = store.with_batched_config_seed(|| {
+                            for t in &targets {
+                                self.refresh_table_planner_stats(t);
+                            }
+                        });
                         // FULL forces durable compaction and physical file shrink:
                         // paged stores run 2-pass shadow-page compaction + tail
                         // truncation; embedded single-file stores flush a fresh

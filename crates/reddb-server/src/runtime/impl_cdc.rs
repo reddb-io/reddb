@@ -469,7 +469,7 @@ impl RedDBRuntime {
         let scanned_through = events.last().map(|event| event.lsn).unwrap_or(since_lsn);
         let visible = events
             .into_iter()
-            .filter_map(|event| event.kv)
+            .filter_map(|event| event.kv.map(|kv| *kv))
             .filter(|event| event.collection == collection && event.key == key)
             .filter(|event| crate::runtime::rls_injection::kv_watch_event_passes_rls(self, event))
             .collect();
@@ -498,7 +498,7 @@ impl RedDBRuntime {
         let scanned_through = events.last().map(|event| event.lsn).unwrap_or(since_lsn);
         let visible = events
             .into_iter()
-            .filter_map(|event| event.kv)
+            .filter_map(|event| event.kv.map(|kv| *kv))
             .filter(|event| event.collection == collection && event.key.starts_with(prefix))
             .filter(|event| crate::runtime::rls_injection::kv_watch_event_passes_rls(self, event))
             .collect();

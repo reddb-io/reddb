@@ -2969,7 +2969,14 @@ impl UnifiedStore {
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
             .unwrap_or(0);
 
-        self.persist()?;
+        // When compacting the whole database with no pending retired trees,
+        // pass 0 immediately calls `persist_checkpoint(..., Some("*"))`, which
+        // flushes every dirty collection and builds compact proof-verified
+        // trees in one epoch instead of running a separate full entry persist.
+        let need_entry_persist = target.is_some() || !self.retired_btrees.lock().is_empty();
+        if need_entry_persist {
+            self.persist()?;
+        }
         let Some(pager) = &self.pager else {
             return Ok(0);
         };
@@ -2985,9 +2992,11 @@ impl UnifiedStore {
             self.persist()?;
         }
 
-        let _ = pager
-            .consolidate_and_truncate_free_pages()
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        if need_entry_persist {
+            let _ = pager
+                .consolidate_and_truncate_free_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        }
 
         let repack_spec = target.unwrap_or("*");
         let pages_at_loop_start = pager

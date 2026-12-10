@@ -1356,7 +1356,9 @@ fn execute_runtime_canonical_table_query_inner(
         has_cross_index_candidate,
         uses_document_projection,
     ) {
-        let trace = std::env::var("REDDB_INDEX_TRACE").ok().as_deref() == Some("1");
+        static INDEX_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace = *INDEX_TRACE
+            .get_or_init(|| std::env::var("REDDB_INDEX_TRACE").ok().as_deref() == Some("1"));
         let sorted_lookup_limit = if query.order_by.is_empty() && query.offset.is_none() {
             query.limit.map(|l| l as usize)
         } else {
@@ -2651,13 +2653,11 @@ fn execute_runtime_canonical_table_query_inner(
                             {
                                 (col.as_str(), alias.clone())
                             }
-                            Projection::Field(
-                                FieldRef::TableColumn { table, column },
-                                alias,
-                            ) if !column.contains('.')
-                                && (table.is_empty()
-                                    || table == table_name
-                                    || table == table_alias) =>
+                            Projection::Field(FieldRef::TableColumn { table, column }, alias)
+                                if !column.contains('.')
+                                    && (table.is_empty()
+                                        || table == table_name
+                                        || table == table_alias) =>
                             {
                                 (
                                     column.as_str(),
@@ -5068,12 +5068,18 @@ mod tests {
     #[test]
     fn bigint_primary_key_uses_hash_index_for_eq_and_in_and_deduplicates() {
         let rt = rt();
-        exec(&rt, "CREATE TABLE pk_big (id BIGINT PRIMARY KEY, label TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE pk_big (id BIGINT PRIMARY KEY, label TEXT)",
+        );
         let values = (1..=20)
             .map(|i| format!("({i}, 'row-{i}')"))
             .collect::<Vec<_>>()
             .join(", ");
-        exec(&rt, &format!("INSERT INTO pk_big (id, label) VALUES {values}"));
+        exec(
+            &rt,
+            &format!("INSERT INTO pk_big (id, label) VALUES {values}"),
+        );
 
         // Verify BIGINT uses the compact 8-byte hash key encoding and hits the PK hash index directly.
         let key = super::super::helpers::hash_lookup_key(&Value::BigInt(12))
@@ -5106,7 +5112,9 @@ mod tests {
 
         // IN lookup via hash index deduplicates repeated keys and ignores absent keys.
         let in_hit = rt
-            .execute_query("SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id")
+            .execute_query(
+                "SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id",
+            )
             .expect("pk in");
         let ids: Vec<_> = in_hit
             .result
@@ -5114,7 +5122,10 @@ mod tests {
             .iter()
             .filter_map(|r| r.get("id").cloned())
             .collect();
-        assert_eq!(ids, vec![Value::BigInt(3), Value::BigInt(7), Value::BigInt(15)]);
+        assert_eq!(
+            ids,
+            vec![Value::BigInt(3), Value::BigInt(7), Value::BigInt(15)]
+        );
 
         let in_miss = rt
             .execute_query("SELECT id FROM pk_big WHERE id IN (998, 999)")
@@ -5159,7 +5170,10 @@ mod tests {
                 &[Value::BigInt(3), Value::Float(100.0), Value::Float(700.0)],
             )
             .expect("param page");
-        assert_eq!(param_page.result.records.len(), lit_page.result.records.len());
+        assert_eq!(
+            param_page.result.records.len(),
+            lit_page.result.records.len()
+        );
         assert!(!param_page.result.records.is_empty());
         for (a, b) in param_page
             .result

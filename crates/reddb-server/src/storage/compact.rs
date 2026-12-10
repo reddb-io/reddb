@@ -472,12 +472,52 @@ fn verify_turbo_snapshots(
     Ok(found)
 }
 
-fn wal_has_records(path: &Path) -> Result<bool> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.len() > f::WAL_FILE_HEADER_BYTES as u64),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+pub(super) fn wal_file_has_pending_records_after_header(
+    file: &mut File,
+    file_len: u64,
+    version: u8,
+) -> Result<bool> {
+    let header_len = f::WAL_FILE_HEADER_BYTES as u64;
+    if file_len <= header_len {
+        return Ok(false);
     }
+    if version < f::WAL_FILE_VERSION_V4 {
+        return Ok(true);
+    }
+    if file_len < header_len + 4 {
+        return Ok(true);
+    }
+    let mut sentinel = [0u8; 4];
+    file.read_exact(&mut sentinel)?;
+    if u32::from_le_bytes(sentinel) != 0 {
+        return Ok(true);
+    }
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(true);
+        }
+    }
+}
+
+fn wal_has_records(path: &Path) -> Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let file_len = file.metadata()?.len();
+    if file_len <= f::WAL_FILE_HEADER_BYTES as u64 {
+        return Ok(false);
+    }
+    let mut header = [0u8; f::WAL_FILE_HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    let decoded = f::decode_wal_file_header(&header)?;
+    wal_file_has_pending_records_after_header(&mut file, file_len, decoded.version)
 }
 
 fn replay_engine_wal_on_copy(pager: &Pager, path: &Path) -> Result<u64> {

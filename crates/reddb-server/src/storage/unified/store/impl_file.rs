@@ -19,6 +19,13 @@ impl UnifiedStore {
         self.resident.next_entity_id()
     }
 
+    /// Lock-free atomic snapshot of the current entity-ID counter (for
+    /// read-path memory-accounting staleness detection).
+    #[inline]
+    pub(crate) fn next_entity_id_snapshot(&self) -> u64 {
+        self.resident.next_entity_id.load(Ordering::Acquire)
+    }
+
     /// Reserve `n` contiguous global entity IDs with one fetch_add.
     /// Caller assigns `id = EntityId::new(start + i)` per entity.
     pub fn reserve_entity_ids(&self, n: u64) -> std::ops::Range<u64> {

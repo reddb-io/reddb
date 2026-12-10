@@ -27,8 +27,25 @@ enum PgCatalogView {
     PgAttribute,
 }
 
+fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
 impl PgCatalogView {
     fn detect(sql: &str) -> Option<Self> {
+        let bytes = sql.as_bytes();
+        if !contains_ascii_ignore_case(bytes, b"pg_")
+            && !contains_ascii_ignore_case(bytes, b"information_schema")
+        {
+            return None;
+        }
         let lower = sql.to_ascii_lowercase();
         if !starts_like_select(&lower) {
             return None;

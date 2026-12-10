@@ -101,13 +101,19 @@ impl Source {
             match std::fs::symlink_metadata(&wal) {
                 Ok(stat) => {
                     ensure(stat.is_file(), "WAL must be a regular file")?;
+                    let mut wal_file = File::open(&wal)?;
+                    let mut data = [0; f::WAL_FILE_HEADER_BYTES];
+                    wal_file.read_exact(&mut data)?;
+                    let decoded = f::decode_wal_file_header(&data)?;
+                    let has_pending = super::wal_file_has_pending_records_after_header(
+                        &mut wal_file,
+                        stat.len(),
+                        decoded.version,
+                    )?;
                     ensure(
-                        stat.len() == f::WAL_FILE_HEADER_BYTES as u64 || pending_supported,
+                        !has_pending || pending_supported,
                         "source WAL is not checkpointed; close/checkpoint a preserved copy first",
                     )?;
-                    let mut data = [0; f::WAL_FILE_HEADER_BYTES];
-                    File::open(wal)?.read_exact(&mut data)?;
-                    f::decode_wal_file_header(&data)?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),

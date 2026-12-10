@@ -37,8 +37,12 @@ pub fn canonical_heap_bytes(key: &reddb_types::CanonicalKey) -> usize {
     match key {
         CanonicalKey::Text(_, value) => value.len(),
         CanonicalKey::Bytes(_, value) => value.len(),
-        CanonicalKey::PairTextU64(_, value, _) => value.len(),
-        CanonicalKey::PairTextText(_, first, second) => first.len().saturating_add(second.len()),
+        CanonicalKey::PairTextU64(_, pair) => {
+            std::mem::size_of::<(String, u64)>().saturating_add(pair.0.len())
+        }
+        CanonicalKey::PairTextText(_, pair) => std::mem::size_of::<(String, String)>()
+            .saturating_add(pair.0.len())
+            .saturating_add(pair.1.len()),
         _ => 0,
     }
 }
@@ -110,9 +114,9 @@ fn scalar_heap_bytes(value: &Value) -> usize {
         Value::Text(value) => value.len(),
         Value::Blob(value) | Value::Json(value) | Value::Secret(value) => value.len(),
         Value::Vector(value) => std::mem::size_of_val(value.as_slice()),
-        Value::VectorRef(value, _)
-        | Value::RowRef(value, _)
-        | Value::DocRef(value, _) => value.len().saturating_add(2 * std::mem::size_of::<usize>()),
+        Value::VectorRef(value, _) | Value::RowRef(value, _) | Value::DocRef(value, _) => {
+            value.len().saturating_add(2 * std::mem::size_of::<usize>())
+        }
         Value::NodeRef(value)
         | Value::EdgeRef(value)
         | Value::TableRef(value)

@@ -160,6 +160,11 @@ pub trait VfsFile: Sized {
     fn is_write_through(&self) -> bool {
         false
     }
+    /// Best-effort request to disable Copy-on-Write (`FS_NOCOW_FL` on Linux
+    /// Btrfs) on a brand-new empty WAL file before writing its first bytes.
+    fn try_disable_cow(&self) -> bool {
+        false
+    }
     /// Best-effort block reservation that does not grow logical length.
     /// Flash backends must implement this when `set_len` alone does not prove
     /// that later writes in the range cannot fail solely for lack of capacity.
@@ -194,6 +199,12 @@ pub trait Vfs: Clone {
     fn exists(&self, path: &Path) -> bool;
     /// Return whether a path names a regular file.
     fn is_file(&self, path: &Path) -> bool;
+    /// Probe the filesystem hosting `path` so storage layers can adapt
+    /// preallocation, write-through FUA, CoW handling, and group-commit
+    /// coalescing to the real storage medium.
+    fn fs_profile(&self, _path: &Path) -> crate::fs_probe::FsProfile {
+        crate::fs_probe::FsProfile::unknown()
+    }
 }
 
 /// The production filesystem backend.
@@ -315,6 +326,10 @@ impl VfsFile for StdFile {
         self.write_through
     }
 
+    fn try_disable_cow(&self) -> bool {
+        crate::fs_probe::try_disable_cow_on_file(&self.file)
+    }
+
     #[cfg(target_os = "linux")]
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         use std::os::unix::io::AsRawFd;
@@ -432,6 +447,9 @@ impl Vfs for StdVfs {
         }
         #[cfg(not(windows))]
         {
+            if !crate::fs_probe::FsProfile::probe_path(dir).supports_dir_sync {
+                return Ok(());
+            }
             std::fs::File::open(dir).and_then(|directory| directory.sync_all())
         }
     }
@@ -469,5 +487,9 @@ impl Vfs for StdVfs {
 
     fn is_file(&self, path: &Path) -> bool {
         path.is_file()
+    }
+
+    fn fs_profile(&self, path: &Path) -> crate::fs_probe::FsProfile {
+        crate::fs_probe::FsProfile::probe_path(path)
     }
 }
