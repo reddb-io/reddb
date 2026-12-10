@@ -67,7 +67,7 @@ impl std::error::Error for FreeListError {}
 ///
 /// Maintains a fast in-memory list of free pages, with persistence
 /// through trunk pages.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FreeList {
     /// First trunk page ID (0 = no trunk pages)
     trunk_head: u32,
@@ -298,6 +298,17 @@ impl FreeList {
     ) -> Vec<Page> {
         let mut trunks = Vec::new();
 
+        if self.free_pages.len() > threshold {
+            // Sort ascending so trunk pops place lowest page IDs in the head
+            // trunk (allocated first after reload), naturally compacting live
+            // trees toward the front of the file.
+            let before = self.free_pages.len();
+            self.free_pages.sort_unstable();
+            self.free_pages.dedup();
+            let deduped = before - self.free_pages.len();
+            self.total_free = self.total_free.saturating_sub(deduped as u32);
+        }
+
         while self.free_pages.len() > threshold {
             // A trunk is allocator metadata, not live data. Host it in an
             // already-free page so repeated frees do not append forever.
@@ -336,6 +347,33 @@ impl FreeList {
         }
 
         Ok(reclaimed_trunks)
+    }
+
+    /// Remove any contiguous free pages at the tail `[new_page_count..current_page_count)`
+    /// down to `min_page_count`, returning the new `page_count`.
+    ///
+    /// Callers must merge all persisted trunks (`trunk_head == 0`) before calling
+    /// so every free page in the database is visible in `self.free_pages`.
+    pub fn drain_contiguous_tail(&mut self, current_page_count: u32, min_page_count: u32) -> u32 {
+        debug_assert_eq!(
+            self.trunk_head, 0,
+            "all freelist trunks must be merged before draining contiguous tail"
+        );
+        self.free_pages.sort_unstable();
+        self.free_pages.dedup();
+        self.free_pages
+            .retain(|&id| id >= min_page_count && id < current_page_count);
+
+        let mut new_count = current_page_count;
+        while new_count > min_page_count && self.free_pages.last() == Some(&(new_count - 1)) {
+            self.free_pages.pop();
+            new_count -= 1;
+        }
+        self.total_free = self.free_pages.len() as u32;
+        if new_count < current_page_count {
+            self.dirty = true;
+        }
+        new_count
     }
 }
 
@@ -413,6 +451,25 @@ mod tests {
 
         fl.allocate();
         assert!(fl.is_dirty());
+    }
+
+    #[test]
+    fn drain_contiguous_tail_reclaims_only_tail_and_preserves_interior_holes() {
+        let mut fl = FreeList::new();
+        fl.free_batch(&[99, 72, 98, 97, 70, 99, 95]);
+        let new_count = fl.drain_contiguous_tail(100, 67);
+        assert_eq!(new_count, 97, "pages 97, 98, 99 form contiguous tail");
+        assert_eq!(fl.total_free(), 3, "interior free pages 70, 72, 95 stay");
+        assert!(fl.is_dirty());
+        // Flushing remaining free pages builds trunks that pop lowest IDs first.
+        let trunks = fl.flush_to_trunks(0, || panic!("must reuse free page"));
+        assert_eq!(trunks.len(), 1);
+        let mut reloaded = FreeList::new();
+        reloaded.load_from_trunk(&trunks[0]).expect("load trunk");
+        assert_eq!(reloaded.allocate(), Some(70));
+        assert_eq!(reloaded.allocate(), Some(72));
+        assert_eq!(reloaded.allocate(), Some(95));
+        assert_eq!(reloaded.allocate(), None);
     }
 
     #[test]

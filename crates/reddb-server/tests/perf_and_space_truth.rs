@@ -1459,3 +1459,148 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         "[truth_08] r* envelope + auto-PK UUID index + radix GROUP BY (24k/8k) + radix INNER/LEFT JOIN (10k x 10k) PASSED"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9. Crash-safe VACUUM FULL physical `.rdb` tail compaction & lossless reopen
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("vacuum_full_truth.rdb");
+    let opts = RedDBOptions::persistent(&db_path)
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+        .expect("paged profile")
+        .with_auto_checkpoint(0);
+
+    let size_before: u64;
+    let size_after: u64;
+    {
+        let rt = RedDBRuntime::with_options(opts.clone()).expect("open paged db");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query(
+            "CREATE TABLE orders_vac (\
+                id BIGINT, \
+                region TEXT, \
+                payload TEXT, \
+                amount BIGINT\
+             )",
+        )
+        .expect("create orders_vac");
+        rt.execute_query("CREATE TABLE keep_tbl (id BIGINT, note TEXT)")
+            .expect("create keep_tbl");
+
+        // Seed 6,000 rows (~200 B each) so the paged B-tree spans > 80 leaf pages.
+        const TOTAL: usize = 6_000;
+        const BATCH: usize = 250;
+        for base in (0..TOTAL).step_by(BATCH) {
+            let mut sql =
+                String::from("INSERT INTO orders_vac (id, region, payload, amount) VALUES ");
+            for i in base..(base + BATCH).min(TOTAL) {
+                if i > base {
+                    sql.push(',');
+                }
+                use std::fmt::Write;
+                let _ = write!(
+                    &mut sql,
+                    "({i},'region-{}','payload-data-block-for-row-{i:06}-padding-abcdef0123456789',{})",
+                    i % 8,
+                    (i * 17) % 100_000
+                );
+            }
+            rt.execute_query(&sql).expect("seed orders_vac");
+        }
+        let mut ksql = String::from("INSERT INTO keep_tbl (id, note) VALUES ");
+        for i in 0..200usize {
+            if i > 0 {
+                ksql.push(',');
+            }
+            use std::fmt::Write;
+            let _ = write!(&mut ksql, "({i},'keep-row-{i:04}')");
+        }
+        rt.execute_query(&ksql).expect("seed keep_tbl");
+        rt.checkpoint().expect("initial checkpoint");
+
+        size_before = std::fs::metadata(&db_path)
+            .expect("stat before vacuum")
+            .len();
+
+        // Delete 85% of orders_vac (5,100 of 6,000 rows) and run VACUUM FULL.
+        rt.execute_query("DELETE FROM orders_vac WHERE id >= 900")
+            .expect("delete 85% rows");
+        let vac = rt.execute_query("VACUUM FULL").expect("VACUUM FULL");
+        assert_eq!(vac.statement_type, "vacuum");
+
+        size_after = std::fs::metadata(&db_path)
+            .expect("stat after vacuum")
+            .len();
+        let saved_pct = (1.0 - (size_after as f64 / size_before as f64)) * 100.0;
+        println!(
+            "[truth_09] paged .rdb VACUUM FULL: before={}KiB -> after={}KiB (saved {:.1}%)",
+            size_before / 1024,
+            size_after / 1024,
+            saved_pct
+        );
+        assert!(
+            size_after < size_before,
+            "VACUUM FULL must physically shrink paged .rdb on disk (before={size_before}, after={size_after})"
+        );
+        assert!(
+            saved_pct >= 20.0,
+            "expected >= 20% real on-disk shrink after deleting 85% of 6k rows + VACUUM FULL, got {saved_pct:.1}%"
+        );
+    }
+
+    // Cold reopen after physical truncation and verify 100% lossless data + post-shrink writes.
+    {
+        let rt = RedDBRuntime::with_options(opts.clone()).expect("cold reopen after VACUUM FULL");
+        let cnt_orders = rt
+            .execute_query("SELECT COUNT(*) AS n FROM orders_vac")
+            .expect("count orders_vac");
+        assert_eq!(
+            cnt_orders.result.records[0].get("n"),
+            Some(&Value::Integer(900))
+        );
+        let sample = rt
+            .execute_query("SELECT id, payload FROM orders_vac WHERE id = 42")
+            .expect("sample row 42");
+        assert_eq!(sample.result.records.len(), 1);
+        assert_eq!(
+            sample.result.records[0].get("payload"),
+            Some(&Value::text(
+                "payload-data-block-for-row-000042-padding-abcdef0123456789"
+            ))
+        );
+
+        let cnt_keep = rt
+            .execute_query("SELECT COUNT(*) AS n FROM keep_tbl")
+            .expect("count keep_tbl");
+        assert_eq!(
+            cnt_keep.result.records[0].get("n"),
+            Some(&Value::Integer(200))
+        );
+
+        // Verify post-shrink allocations + checkpoint survive a second cold reopen cleanly.
+        rt.execute_query(
+            "INSERT INTO orders_vac (id, region, payload, amount) VALUES \
+             (9001, 'r1', 'post-vacuum-1', 11), \
+             (9002, 'r2', 'post-vacuum-2', 22), \
+             (9003, 'r3', 'post-vacuum-3', 33), \
+             (9004, 'r4', 'post-vacuum-4', 44), \
+             (9005, 'r5', 'post-vacuum-5', 55)",
+        )
+        .expect("insert after vacuum shrink");
+        rt.checkpoint().expect("checkpoint after vacuum shrink");
+    }
+
+    let rt = RedDBRuntime::with_options(opts).expect("second cold reopen");
+    let final_cnt = rt
+        .execute_query("SELECT COUNT(*) AS n FROM orders_vac")
+        .expect("final count");
+    assert_eq!(
+        final_cnt.result.records[0].get("n"),
+        Some(&Value::Integer(905))
+    );
+    println!("[truth_09] Cold reopen + post-VACUUM writes verified cleanly PASSED");
+}
