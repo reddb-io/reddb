@@ -501,14 +501,52 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_between_bound(&mut self, column_target: bool) -> Result<Expr, ParseError> {
-        // Preserve the literal form for a signed number so it can use the range index.
-        if column_target
-            && self.check(&Token::Dash)
-            && matches!(self.peek_next()?, Token::Integer(_) | Token::Float(_))
-        {
-            return self.parse_value().map(Expr::lit);
+        let expr = self.parse_filter_operand_expr()?;
+        // Fold a standalone signed numeric literal (`-1`, `-2.5`) back into
+        // `Expr::Literal` so column-target `BETWEEN` keeps range-index
+        // eligibility, while still allowing full arithmetic expressions like
+        // `temp BETWEEN -2 + $1 AND $2`.
+        if column_target {
+            if let Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                operand,
+                span,
+            } = expr
+            {
+                return Ok(match *operand {
+                    Expr::Literal {
+                        value: Value::Integer(n),
+                        ..
+                    } => match n.checked_neg() {
+                        Some(neg) => Expr::Literal {
+                            value: Value::Integer(neg),
+                            span,
+                        },
+                        None => Expr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            operand: Box::new(Expr::Literal {
+                                value: Value::Integer(n),
+                                span,
+                            }),
+                            span,
+                        },
+                    },
+                    Expr::Literal {
+                        value: Value::Float(f),
+                        ..
+                    } => Expr::Literal {
+                        value: Value::Float(-f),
+                        span,
+                    },
+                    other => Expr::UnaryOp {
+                        op: UnaryOp::Neg,
+                        operand: Box::new(other),
+                        span,
+                    },
+                });
+            }
         }
-        self.parse_filter_operand_expr()
+        Ok(expr)
     }
 
     /// Parse comparison operator
@@ -930,16 +968,29 @@ mod tests {
 
     #[test]
     fn parse_between_accepts_parameters_and_signed_expression_bounds() {
-        let filter = parse("ABS(temp) BETWEEN -2 + $1 AND $2");
-        let Filter::CompareExpr {
-            lhs: Expr::Between { low, high, .. },
-            ..
-        } = filter
-        else {
-            panic!("expected expression BETWEEN with parameters");
+        for sql in [
+            "ABS(temp) BETWEEN -2 + $1 AND $2",
+            "temp BETWEEN -2 + $1 AND $2",
+        ] {
+            let filter = parse(sql);
+            let Filter::CompareExpr {
+                lhs: Expr::Between { low, high, .. },
+                ..
+            } = filter
+            else {
+                panic!("expected expression BETWEEN with parameters for {sql}");
+            };
+            assert!(matches!(*low, Expr::BinaryOp { op: BinOp::Add, .. }));
+            assert!(matches!(*high, Expr::Parameter { index: 1, .. }));
+        }
+
+        let range = parse("temp BETWEEN -1 AND 2");
+        let Filter::Between { field, low, high } = range else {
+            panic!("expected literal Filter::Between for signed numeric bounds");
         };
-        assert!(matches!(*low, Expr::BinaryOp { op: BinOp::Add, .. }));
-        assert!(matches!(*high, Expr::Parameter { index: 1, .. }));
+        assert_table_column(&field, "", "temp");
+        assert_eq!(low, Value::Integer(-1));
+        assert_eq!(high, Value::Integer(2));
     }
 
     #[test]

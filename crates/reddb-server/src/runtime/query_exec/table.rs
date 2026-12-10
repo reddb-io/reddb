@@ -347,10 +347,12 @@ fn finish_ordered_index_records(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     if !query.order_by.is_empty() && !index_order_satisfied {
         crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
-        super::super::join_filter::try_sort_records_by_order_by_with_db(
+        super::super::join_filter::try_sort_or_top_k_records_with_db(
             Some(db),
             &mut records,
             &query.order_by,
+            query.offset,
+            query.limit,
             Some(table_name),
             Some(table_alias),
         )?;
@@ -359,7 +361,7 @@ fn finish_ordered_index_records(
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset < records.len() {
-            records = records.into_iter().skip(offset).collect();
+            records.drain(..offset);
         } else {
             records.clear();
         }
@@ -1801,6 +1803,9 @@ fn execute_runtime_canonical_table_query_inner(
                     return Ok(Vec::new());
                 }
                 if !entity_ids.is_empty() {
+                    if query.limit == Some(0) {
+                        return Ok(Vec::new());
+                    }
                     let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
                         .unwrap_or(usize::MAX);
 
