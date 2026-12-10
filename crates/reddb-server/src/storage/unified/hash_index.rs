@@ -538,6 +538,26 @@ impl HashIndexManager {
         Ok(index.paged.is_none().then(|| index.get(key).to_vec()))
     }
 
+    /// Borrow resident HASH posting slice under the shared read lock without
+    /// heap-allocating a `Vec<EntityId>`. Returns `Ok(None)` when the index is paged.
+    pub(crate) fn lookup_resident_with<R>(
+        &self,
+        collection: &str,
+        name: &str,
+        key: &[u8],
+        visit: impl FnOnce(&[EntityId]) -> R,
+    ) -> Result<Option<R>, HashIndexError> {
+        let indices = self.indices.read();
+        let index = indices
+            .get(collection)
+            .and_then(|indexes| indexes.get(name))
+            .ok_or_else(|| HashIndexError::MissingIndex {
+                collection: collection.into(),
+                name: name.into(),
+            })?;
+        Ok(index.paged.is_none().then(|| visit(index.get(key))))
+    }
+
     /// Compatibility API for independently managed resident HASH indexes.
     pub fn lookup(
         &self,

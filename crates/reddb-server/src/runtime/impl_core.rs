@@ -478,6 +478,9 @@ impl RedDBRuntime {
         query: &str,
         params: &[Value],
     ) -> RedDBResult<RuntimeQueryResult> {
+        if let Some(result) = self.try_fast_param_indexed_lookup(query, params) {
+            return result;
+        }
         let parsed = self.parameterized_query_ast(query)?;
         let bound = crate::storage::query::user_params::bind(&parsed, params).map_err(|err| {
             RedDBError::Validation {
@@ -661,6 +664,9 @@ impl RedDBRuntime {
                 .in_transaction(current_connection_id())
         {
             if let Some(result) = self.try_fast_entity_lookup(query) {
+                return result;
+            }
+            if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
                 return result;
             }
         }

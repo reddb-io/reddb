@@ -5121,4 +5121,81 @@ mod tests {
             .expect("pk in miss");
         assert!(in_miss.result.records.is_empty());
     }
+
+    #[test]
+    fn parameterized_between_and_in_use_indexes_and_match_literal_results() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE page_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)",
+        )
+        .expect("create table");
+        rt.execute_query("CREATE INDEX page_items_org_score_idx ON page_items (org_id, score)")
+            .expect("create composite index");
+
+        let mut vals = Vec::new();
+        for i in 1..=600i64 {
+            let org_id = (i % 10) + 1;
+            let score = (i % 100) as f64 * 10.0 + 0.5;
+            vals.push(format!("({i}, {org_id}, {score:.1}, 'item-{i}')"));
+        }
+        rt.execute_query(&format!(
+            "INSERT INTO page_items (id, org_id, score, title) VALUES {}",
+            vals.join(", ")
+        ))
+        .expect("seed");
+
+        let lit_page = rt
+            .execute_query(
+                "SELECT id, title, score FROM page_items \
+                 WHERE org_id = 3 AND score BETWEEN 100.0 AND 700.0 \
+                 ORDER BY score DESC, id ASC LIMIT 10 OFFSET 2",
+            )
+            .expect("literal page");
+        let param_page = rt
+            .execute_query_with_params(
+                "SELECT id, title, score FROM page_items \
+                 WHERE org_id = $1 AND score BETWEEN $2 AND $3 \
+                 ORDER BY score DESC, id ASC LIMIT 10 OFFSET 2",
+                &[Value::BigInt(3), Value::Float(100.0), Value::Float(700.0)],
+            )
+            .expect("param page");
+        assert_eq!(param_page.result.records.len(), lit_page.result.records.len());
+        assert!(!param_page.result.records.is_empty());
+        for (a, b) in param_page
+            .result
+            .records
+            .iter()
+            .zip(lit_page.result.records.iter())
+        {
+            assert_eq!(a.get("id"), b.get("id"));
+            assert_eq!(a.get("score"), b.get("score"));
+        }
+
+        // NULL bound on BETWEEN must preserve SQL 3VL (returns 0 rows).
+        let null_between = rt
+            .execute_query_with_params(
+                "SELECT id FROM page_items WHERE org_id = $1 AND score BETWEEN $2 AND $3",
+                &[Value::BigInt(3), Value::Null, Value::Float(700.0)],
+            )
+            .expect("null between");
+        assert!(null_between.result.records.is_empty());
+
+        // Parameterized IN ($1, $2, $3) lowers to Filter::In and hits PK Hash index.
+        let param_in = rt
+            .execute_query_with_params(
+                "SELECT id, title FROM page_items WHERE id IN ($1, $2, $3) ORDER BY id",
+                &[Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)],
+            )
+            .expect("param in");
+        let ids: Vec<_> = param_in
+            .result
+            .records
+            .iter()
+            .filter_map(|r| r.get("id").cloned())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)]
+        );
+    }
 }

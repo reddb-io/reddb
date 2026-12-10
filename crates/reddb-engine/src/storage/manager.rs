@@ -1765,12 +1765,49 @@ impl SegmentManager {
             return Ok(deleted_ids);
         }
 
-        let deleted_set: std::collections::HashSet<EntityId> =
+        let mut deleted_set: std::collections::HashSet<EntityId> =
             deleted_ids.iter().copied().collect();
-        for &id in ids {
-            if deleted_set.contains(&id) {
-                continue;
+        let mut remaining: Vec<EntityId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !deleted_set.contains(id))
+            .collect();
+
+        // Batch-delete across sealed segments with ONE write lock per sealed
+        // segment instead of calling self.delete(id) per entity (O(1) locks
+        // instead of O(N) locks during MVCC VACUUM reclamation).
+        if !remaining.is_empty() {
+            let sealed = self.sealed.read();
+            for segment_arc in sealed.iter() {
+                if remaining.is_empty() {
+                    break;
+                }
+                let (seg_id, deleted) = {
+                    let mut seg = segment_arc.write();
+                    let seg_id = seg.id();
+                    let deleted = seg.force_delete_batch(&remaining);
+                    (seg_id, deleted)
+                };
+                if !deleted.is_empty() {
+                    {
+                        let mut entity_segment = self.entity_segment.write();
+                        for id in &deleted {
+                            entity_segment.remove(id);
+                        }
+                    }
+                    self.total_entities_atomic
+                        .fetch_sub(deleted.len() as u64, Ordering::Relaxed);
+                    for id in &deleted {
+                        self.emit(LifecycleEvent::EntityDeleted(*id, seg_id));
+                        deleted_set.insert(*id);
+                    }
+                    deleted_ids.extend(deleted);
+                    remaining.retain(|id| !deleted_set.contains(id));
+                }
             }
+        }
+
+        for id in remaining {
             if self.delete(id)? {
                 deleted_ids.push(id);
             }

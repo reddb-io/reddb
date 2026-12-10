@@ -117,11 +117,11 @@ pub(super) fn lock_delete_rows(
     }
     keys.sort_unstable();
     keys.dedup();
-    let mut locks = Vec::with_capacity(keys.len());
-    for key in keys {
-        super::query_budget::charge(1)?;
-        let previous = DEFERRED_DELETES.with(|slot| {
-            slot.borrow()
+    let held_map: std::collections::HashMap<String, Rc<super::OwnedRmwRowLockGuard>> =
+        DEFERRED_DELETES.with(|slot| {
+            let mut map = std::collections::HashMap::new();
+            for pending in slot
+                .borrow()
                 .as_ref()
                 .into_iter()
                 .flatten()
@@ -129,15 +129,17 @@ pub(super) fn lock_delete_rows(
                     pending.collection == collection
                         && Arc::ptr_eq(&pending.runtime.inner, &runtime.inner)
                 })
-                .find_map(|pending| {
-                    pending
-                        .row_locks
-                        .iter()
-                        .find(|(held, _)| held == &key)
-                        .map(|(_, guard)| Rc::clone(guard))
-                })
+            {
+                for (held, guard) in &pending.row_locks {
+                    map.entry(held.clone()).or_insert_with(|| Rc::clone(guard));
+                }
+            }
+            map
         });
-        let guard = previous.unwrap_or_else(|| {
+    let mut locks = Vec::with_capacity(keys.len());
+    for key in keys {
+        super::query_budget::charge(1)?;
+        let guard = held_map.get(&key).cloned().unwrap_or_else(|| {
             Rc::new(
                 runtime
                     .inner
