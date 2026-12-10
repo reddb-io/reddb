@@ -31,7 +31,11 @@ RUN cargo fetch --locked
 COPY src/ src/
 
 # Bookworm's loader supports packed ELF relative relocations on x86-64.
+# Thin LTO eliminates cross-CGU monomorphization bloat while keeping opt-level=3
+# runtime performance, keeping the source-built image comfortably below the
+# Artifact Size Gate ceiling.
 RUN CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
+    CARGO_PROFILE_RELEASE_LTO=thin \
     cargo build --release --locked --bin red ${REDDB_CARGO_FEATURES:+--features ${REDDB_CARGO_FEATURES}} \
     && strip /app/target/release/red \
     && mkdir -p /image/data/red /image/etc/reddb \
