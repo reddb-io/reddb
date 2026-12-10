@@ -374,6 +374,37 @@ impl EmbeddedRdbArtifact {
         Self::write_snapshot_with_wal_capacity(path, snapshot, 0)
     }
 
+    /// Crash-safely rewrite and physically compact an embedded single-file `.rdb`
+    /// (`VACUUM FULL`), shrinking expanded WAL regions and truncating dead tail bytes.
+    pub fn compact_snapshot(
+        path: impl AsRef<Path>,
+        snapshot: &[u8],
+    ) -> RdbFileResult<EmbeddedRdbOpen> {
+        let path = path.as_ref();
+        group_commit::wait_for_pending_appends(path)?;
+        let path_lock = embedded_path_lock(path);
+        let mut path_guard = path_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        path_guard.tail = None;
+        #[cfg(windows)]
+        let writer = path_guard.writer.upgrade();
+        #[cfg(windows)]
+        if let Some(writer) = &writer {
+            writer.invalidate();
+        }
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        #[cfg(windows)]
+        if let Some(writer) = &writer {
+            writer.check_identity(&file)?;
+        }
+        native_lock::lock_exclusive(&file)?;
+
+        let result = compact_snapshot_file(&mut NativeFile(&mut file), path, snapshot)?;
+        native_lock::unlock(&file)?;
+        Ok(result)
+    }
+
     pub fn read_wal_payloads(open: &EmbeddedRdbOpen) -> RdbFileResult<Vec<Vec<u8>>> {
         Ok(scan_wal(open)?.payloads)
     }
