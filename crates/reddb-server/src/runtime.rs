@@ -1731,6 +1731,7 @@ pub mod evidence_export;
 pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
 mod expr_eval;
+pub(crate) mod fast_hash;
 mod graph_dsl;
 mod directed_path;
 mod graph_tvf;

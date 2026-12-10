@@ -323,6 +323,7 @@ impl<'a> Parser<'a> {
             Token::Min => "min".to_string(),
             Token::Max => "max".to_string(),
             Token::Weight => "weight".to_string(),
+            Token::Collection => "collection".to_string(),
             other => {
                 return Err(ParseError::expected(
                     vec!["identifier"],
@@ -348,6 +349,7 @@ impl<'a> Parser<'a> {
             Token::Avg => "avg".to_string(),
             Token::Min => "min".to_string(),
             Token::Max => "max".to_string(),
+            Token::Collection => "collection".to_string(),
             // Keywords that can be type names (convert to uppercase for type matching)
             Token::Contains => "CONTAINS".to_string(),
             Token::Left => "LEFT".to_string(),

@@ -154,6 +154,31 @@ pub fn sys_key_rid() -> Arc<str> {
     Arc::clone(KEY.get_or_init(|| Arc::from("rid")))
 }
 
+pub fn sys_key_rcollection() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rcollection")))
+}
+
+pub fn sys_key_rkind() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rkind")))
+}
+
+pub fn sys_key_rtenant() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rtenant")))
+}
+
+pub fn sys_key_rcreated_at() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rcreated_at")))
+}
+
+pub fn sys_key_rupdated_at() -> Arc<str> {
+    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(KEY.get_or_init(|| Arc::from("rupdated_at")))
+}
+
 pub fn sys_key_collection() -> Arc<str> {
     static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
     Arc::clone(KEY.get_or_init(|| Arc::from("collection")))

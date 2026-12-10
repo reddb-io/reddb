@@ -166,7 +166,9 @@ try {
         @{ Key = "growing_segment_bulk_25k_p50_ms";      Label = "11  GrowingSegment 25k p50 (ms)" },
         @{ Key = "http_authed_session_p50_us";           Label = "12a HTTP auth session p50 (us)" },
         @{ Key = "http_authed_apikey_p50_us";            Label = "12b HTTP auth API key p50 (us)" },
-        @{ Key = "http_select_1000_rows_p50_ms";         Label = "15  HTTP SELECT 1k rows p50 (ms)" }
+        @{ Key = "http_select_1000_rows_p50_ms";         Label = "15  HTTP SELECT 1k rows p50 (ms)" },
+        @{ Key = "groupby_high_card_150k_p50_ms";        Label = "19  GROUP BY 150k/50k p50 (ms)" },
+        @{ Key = "hash_join_25k_p50_ms";                 Label = "20  HASH JOIN 25k x 25k p50 (ms)" }
     )
 
     foreach ($m in $latencyLowerBetter) {

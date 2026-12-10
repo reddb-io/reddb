@@ -1153,3 +1153,309 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     );
     println!("[truth_07] Live TCP /mcp + /v1/mcp RBAC, bypass defense, VCS sandbox, and instant revocation PASSED");
 }
+
+// ---------------------------------------------------------------------------
+// 8. Phase 6: L1/L2 Radix GROUP BY & HASH JOIN parity, r* envelope, auto-PK index
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
+    use std::collections::BTreeMap;
+
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable result cache");
+
+    // 8a. Canonical r* system envelope frees `kind`, `collection`, `tenant` while auto-indexing PRIMARY KEY.
+    let bad_tbl = rt.execute_query("CREATE TABLE bad_r (rkind TEXT)");
+    assert!(
+        bad_tbl.is_err(),
+        "canonical r* system field `rkind` must remain reserved in SQL tables"
+    );
+
+    rt.execute_query(
+        "CREATE TABLE orders_v2 (\
+            id UUID PRIMARY KEY, \
+            tenant TEXT NOT NULL, \
+            kind TEXT NOT NULL, \
+            collection TEXT NOT NULL, \
+            amount BIGINT\
+         )",
+    )
+    .expect("table with user tenant/kind/collection and UUID PRIMARY KEY must succeed");
+
+    // Auto-PK unique index must exist immediately after CREATE TABLE.
+    let pk_idx = rt
+        .index_store_ref()
+        .list_indices("orders_v2")
+        .into_iter()
+        .find(|idx| idx.name == "__pk_idx_orders_v2")
+        .expect("auto-generated __pk_idx_orders_v2 must exist on UUID PRIMARY KEY");
+    assert!(pk_idx.unique, "auto-PK index must be unique");
+    assert_eq!(pk_idx.columns, vec!["id".to_string()]);
+
+    let u1 = "11111111-1111-4111-8111-111111111111";
+    let u2 = "22222222-2222-4222-8222-222222222222";
+    rt.execute_query(&format!(
+        "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
+         ('{u1}', 'acme', 'subscription', 'enterprise', 100), \
+         ('{u2}', 'globex', 'one_time', 'smb', 250)"
+    ))
+    .expect("insert with UUID PK and user tenant/kind/collection");
+
+    // Duplicate UUID must be rejected.
+    let dup = rt.execute_query(&format!(
+        "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
+         ('{u1}', 'acme', 'dup', 'dup', 50)"
+    ));
+    assert!(dup.is_err(), "duplicate UUID PRIMARY KEY must be rejected");
+
+    // ON CONFLICT (id) DO UPDATE must work against the UUID PRIMARY KEY.
+    rt.execute_query(&format!(
+        "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
+         ('{u1}', 'acme', 'subscription', 'enterprise', 999) \
+         ON CONFLICT (id) DO UPDATE SET amount = 999"
+    ))
+    .expect("ON CONFLICT (id) DO UPDATE on UUID PRIMARY KEY");
+
+    // EXPLAIN point lookup on UUID PK must use index_seek.
+    let explain = rt
+        .execute_query(&format!(
+            "EXPLAIN SELECT amount FROM orders_v2 WHERE id = '{u1}'"
+        ))
+        .expect("EXPLAIN UUID PK lookup");
+    let ops: Vec<&str> = explain
+        .result
+        .records
+        .iter()
+        .filter_map(|r| match r.get("op") {
+            Some(Value::Text(s)) => Some(s.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        ops.iter().any(|op| *op == "index_seek"),
+        "UUID PRIMARY KEY lookup must use auto-created index_seek, got {ops:?}"
+    );
+
+    // User columns (`tenant`, `kind`, `collection`) must NOT be shadowed by system envelope (`r*`).
+    let q = rt
+        .execute_query(
+            "SELECT id, tenant, kind, collection, amount, rid, rkind, rcollection \
+             FROM orders_v2 ORDER BY amount",
+        )
+        .expect("select user columns alongside r* envelope");
+    assert_eq!(q.result.records.len(), 2);
+    assert_eq!(q.result.records[0].get("tenant"), Some(&Value::text("globex")));
+    assert_eq!(q.result.records[0].get("kind"), Some(&Value::text("one_time")));
+    assert_eq!(q.result.records[0].get("collection"), Some(&Value::text("smb")));
+    assert_eq!(q.result.records[0].get("rkind"), Some(&Value::text("row")));
+    assert_eq!(q.result.records[0].get("rcollection"), Some(&Value::text("orders_v2")));
+    assert!(q.result.records[0].get("rid").is_some());
+    assert_eq!(q.result.records[1].get("amount").map(ToString::to_string).as_deref(), Some("999"));
+    assert_eq!(q.result.records[1].get("tenant"), Some(&Value::text("acme")));
+    assert_eq!(q.result.records[1].get("kind"), Some(&Value::text("subscription")));
+
+    // Documents also free `kind`/`collection`/`tenant` while reserving `rkind`/`rcollection`/`rtenant`.
+    rt.execute_query("CREATE DOCUMENT docs_v2").expect("create document collection");
+    rt.execute_query(
+        r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"kind":"invoice","collection":"2026","tenant":"acme"})"#,
+    )
+    .expect("document with user kind/collection/tenant must succeed");
+    let spoof = rt.execute_query(
+        r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"rkind":"spoof"})"#,
+    );
+    assert!(spoof.is_err(), "document with reserved rkind must fail");
+
+    // 8b. High-cardinality radix-partitioned GROUP BY exact oracle verification (24k rows / 8k groups).
+    rt.execute_query("CREATE TABLE events_p6 (user_id BIGINT, amount BIGINT)")
+        .expect("create events_p6");
+    let mut oracle: BTreeMap<i64, (u64, i64)> = BTreeMap::new();
+    const TOTAL_EVENTS: usize = 24_000;
+    const GROUPS: usize = 8_000;
+    const BATCH: usize = 500;
+    for base in (0..TOTAL_EVENTS).step_by(BATCH) {
+        let end = (base + BATCH).min(TOTAL_EVENTS);
+        let mut sql = String::from("INSERT INTO events_p6 (user_id, amount) VALUES ");
+        for i in base..end {
+            if i > base {
+                sql.push(',');
+            }
+            let uid = ((i * 7919 + 17) % GROUPS) as i64;
+            let amt = ((i * 37 + 13) % 1000) as i64;
+            let entry = oracle.entry(uid).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += amt;
+            use std::fmt::Write;
+            let _ = write!(&mut sql, "({uid},{amt})");
+        }
+        rt.execute_query(&sql).expect("seed events_p6");
+    }
+
+    let grouped = rt
+        .execute_query(
+            "SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS avg_amt \
+             FROM events_p6 GROUP BY user_id",
+        )
+        .expect("radix-partitioned GROUP BY");
+    assert_eq!(
+        grouped.result.records.len(),
+        oracle.len(),
+        "radix GROUP BY must emit every distinct group"
+    );
+    let val_i64 = |v: &Value| -> Option<i64> {
+        match v {
+            Value::Integer(n) | Value::BigInt(n) => Some(*n),
+            Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
+            _ => None,
+        }
+    };
+    let val_f64 = |v: &Value| -> Option<f64> {
+        match v {
+            Value::Float(f) => Some(*f),
+            Value::Integer(n) | Value::BigInt(n) => Some(*n as f64),
+            Value::UnsignedInteger(u) => Some(*u as f64),
+            _ => None,
+        }
+    };
+    let mut seen_groups = 0usize;
+    for rec in &grouped.result.records {
+        let uid = rec
+            .get("user_id")
+            .and_then(val_i64)
+            .expect("user_id int");
+        let cnt = rec
+            .get("cnt")
+            .and_then(val_i64)
+            .expect("cnt int") as u64;
+        let total = rec
+            .get("total")
+            .and_then(val_f64)
+            .expect("total number");
+        let avg = rec
+            .get("avg_amt")
+            .and_then(val_f64)
+            .expect("avg_amt number");
+        let &(exp_cnt, exp_sum) = oracle.get(&uid).expect("unexpected group key");
+        assert_eq!(cnt, exp_cnt, "COUNT(*) mismatch for user_id={uid}");
+        assert!(
+            (total - exp_sum as f64).abs() < 1e-6,
+            "SUM mismatch for user_id={uid}: got {total}, expected {exp_sum}"
+        );
+        let exp_avg = exp_sum as f64 / exp_cnt as f64;
+        assert!(
+            (avg - exp_avg).abs() < 1e-6,
+            "AVG mismatch for user_id={uid}: got {avg}, expected {exp_avg}"
+        );
+        seen_groups += 1;
+    }
+    assert_eq!(seen_groups, GROUPS);
+
+    // 8c. Large radix-partitioned INNER JOIN & LEFT OUTER JOIN exact parity (10k x 10k).
+    // Intentionally unindexed on join key to exercise the radix-partitioned hash join directly.
+    rt.execute_query("CREATE TABLE users_p6 (id BIGINT, tier TEXT)")
+        .expect("create users_p6");
+    rt.execute_query("CREATE TABLE orders_p6 (order_id BIGINT, user_id BIGINT, amount BIGINT)")
+        .expect("create orders_p6");
+    const N_JOIN: usize = 10_000;
+    const MATCHED: usize = 9_000;
+    for base in (0..N_JOIN).step_by(BATCH) {
+        let end = (base + BATCH).min(N_JOIN);
+        let mut usql = String::from("INSERT INTO users_p6 (id, tier) VALUES ");
+        let mut osql = String::from("INSERT INTO orders_p6 (order_id, user_id, amount) VALUES ");
+        for i in base..end {
+            if i > base {
+                usql.push(',');
+                osql.push(',');
+            }
+            let tier = match i % 3 {
+                0 => "free",
+                1 => "pro",
+                _ => "enterprise",
+            };
+            let target_uid = if i < MATCHED {
+                (i * 101 + 7) % N_JOIN
+            } else {
+                999_000 + i
+            };
+            use std::fmt::Write;
+            let _ = write!(&mut usql, "({i},'{tier}')");
+            let _ = write!(&mut osql, "({i},{target_uid},{})", (i % 500) + 1);
+        }
+        rt.execute_query(&usql).expect("seed users_p6");
+        rt.execute_query(&osql).expect("seed orders_p6");
+    }
+
+    let inner = rt
+        .execute_query(
+            "SELECT o.order_id, o.user_id, u.tier, o.amount \
+             FROM orders_p6 o INNER JOIN users_p6 u ON o.user_id = u.id",
+        )
+        .expect("radix INNER JOIN");
+    assert_eq!(inner.result.records.len(), MATCHED);
+    let mut seen_orders = vec![false; MATCHED];
+    for rec in &inner.result.records {
+        let oid = rec
+            .get("order_id")
+            .or_else(|| rec.get("o.order_id"))
+            .and_then(val_i64)
+            .expect("order_id") as usize;
+        let uid = rec
+            .get("user_id")
+            .or_else(|| rec.get("o.user_id"))
+            .and_then(val_i64)
+            .expect("user_id") as usize;
+        let amt = rec
+            .get("amount")
+            .or_else(|| rec.get("o.amount"))
+            .and_then(val_i64)
+            .expect("amount") as usize;
+        let tier = match rec.get("tier").or_else(|| rec.get("u.tier")) {
+            Some(Value::Text(s)) => s.as_ref(),
+            other => panic!("expected text tier, got {other:?}"),
+        };
+        assert!(oid < MATCHED, "unexpected unmatched order_id={oid} in INNER JOIN");
+        assert!(!seen_orders[oid], "duplicate order_id={oid} in INNER JOIN");
+        seen_orders[oid] = true;
+        assert_eq!(uid, (oid * 101 + 7) % N_JOIN);
+        assert_eq!(amt, (oid % 500) + 1);
+        let exp_tier = match uid % 3 {
+            0 => "free",
+            1 => "pro",
+            _ => "enterprise",
+        };
+        assert_eq!(tier, exp_tier);
+    }
+    assert!(
+        seen_orders.iter().all(|&s| s),
+        "radix INNER JOIN missed at least one matched order"
+    );
+
+    let left = rt
+        .execute_query(
+            "SELECT o.order_id, u.tier \
+             FROM orders_p6 o LEFT JOIN users_p6 u ON o.user_id = u.id",
+        )
+        .expect("radix LEFT JOIN");
+    assert_eq!(left.result.records.len(), N_JOIN);
+    let null_tiers = left
+        .result
+        .records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.get("tier").or_else(|| r.get("u.tier")),
+                None | Some(Value::Null)
+            )
+        })
+        .count();
+    assert_eq!(
+        null_tiers,
+        N_JOIN - MATCHED,
+        "LEFT JOIN must emit exact unmatched rows with NULL right columns"
+    );
+
+    println!(
+        "[truth_08] r* envelope + auto-PK UUID index + radix GROUP BY (24k/8k) + radix INNER/LEFT JOIN (10k x 10k) PASSED"
+    );
+}

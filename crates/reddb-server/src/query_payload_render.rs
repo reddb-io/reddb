@@ -303,12 +303,17 @@ fn is_record_metadata_key(key: &str) -> bool {
     matches!(
         key,
         "rid"
+            | "rcollection"
             | "collection"
             | "red_collection"
+            | "rkind"
             | "kind"
             | "red_kind"
+            | "rtenant"
             | "tenant"
+            | "rcreated_at"
             | "created_at"
+            | "rupdated_at"
             | "updated_at"
             | "row_id"
             | "red_sequence_id"

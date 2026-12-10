@@ -53,6 +53,8 @@ struct BenchMetrics {
     http_authed_session_p50_us: Option<f64>,
     http_authed_apikey_p50_us: Option<f64>,
     http_select_1000_rows_p50_ms: Option<f64>,
+    groupby_high_card_150k_p50_ms: Option<f64>,
+    hash_join_25k_p50_ms: Option<f64>,
     // Throughput (higher is better)
     entity_cache_6t_ops_per_sec: Option<f64>,
     page_cache_6t_ops_per_sec: Option<f64>,
@@ -89,6 +91,8 @@ impl BenchMetrics {
                 "http_authed_session_p50_us": self.http_authed_session_p50_us,
                 "http_authed_apikey_p50_us": self.http_authed_apikey_p50_us,
                 "http_select_1000_rows_p50_ms": self.http_select_1000_rows_p50_ms,
+                "groupby_high_card_150k_p50_ms": self.groupby_high_card_150k_p50_ms,
+                "hash_join_25k_p50_ms": self.hash_join_25k_p50_ms,
             },
             "throughput": {
                 "entity_cache_6t_ops_per_sec": self.entity_cache_6t_ops_per_sec,
@@ -1250,6 +1254,139 @@ fn bench_dwb_checkpoint_fsyncs(metrics: &mut BenchMetrics) {
     println!("[18_dwb_checkpoint_fsyncs] guarded_dwb_fsyncs_per_frame={fsyncs}");
 }
 
+fn bench_groupby_high_cardinality(metrics: &mut BenchMetrics) {
+    // Maor Kern L1/L2 cache-locality workload: 150k rows across 50k distinct
+    // user_ids (3 rows per group, pseudorandom order so a monolithic HashMap
+    // spills L1/L2 into DRAM).
+    const ROWS: usize = 150_000;
+    const GROUPS: usize = 50_000;
+    const BATCH: usize = 500;
+    let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable cache");
+    rt.execute_query("CREATE TABLE events (user_id BIGINT, amount BIGINT)")
+        .expect("create events");
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for batch in (0..ROWS).step_by(BATCH) {
+        let end = (batch + BATCH).min(ROWS);
+        let mut sql = String::with_capacity((end - batch) * 20 + 64);
+        sql.push_str("INSERT INTO events (user_id, amount) VALUES ");
+        for i in batch..end {
+            if i > batch {
+                sql.push(',');
+            }
+            // Deterministic bijective permutation across 50k groups × 3 repeats
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let uid = if i < GROUPS {
+                ((i.wrapping_mul(2654435761)) % GROUPS) as u64
+            } else {
+                (x >> 16) % (GROUPS as u64)
+            };
+            let amt = (uid % 500) + 1;
+            use std::fmt::Write;
+            let _ = write!(sql, "({uid},{amt})");
+        }
+        rt.execute_query(&sql).expect("insert events batch");
+    }
+
+    let query = "SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total FROM events GROUP BY user_id";
+    // Warmup + exact correctness check (sum of all cnt == ROWS!)
+    let warm = rt.execute_query(query).expect("warm group by");
+    let total_rows: i64 = warm
+        .result
+        .records
+        .iter()
+        .filter_map(|r| match r.get("cnt").or_else(|| r.get("COUNT(*)")) {
+            Some(Value::Integer(n)) | Some(Value::BigInt(n)) => Some(*n),
+            Some(Value::UnsignedInteger(n)) => Some(*n as i64),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        total_rows as usize,
+        ROWS,
+        "GROUP BY total row sum mismatch (sample={:?})",
+        warm.result.records.first()
+    );
+    let group_count = warm.result.records.len();
+    assert_eq!(group_count, GROUPS, "expected all 50k distinct groups");
+
+    let mut samples = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let t0 = Instant::now();
+        let res = rt.execute_query(query).expect("group by");
+        assert_eq!(res.result.records.len(), GROUPS);
+        samples.push(t0.elapsed());
+    }
+    let (p50, p95, mean) = stats_ms(&mut samples);
+    metrics.groupby_high_card_150k_p50_ms = Some(p50);
+    println!(
+        "[19_groupby_high_card_150k] p50={p50:.2}ms p95={p95:.2}ms mean={mean:.2}ms (rows={ROWS}, groups={group_count})"
+    );
+}
+
+fn bench_hash_join_25k(metrics: &mut BenchMetrics) {
+    // Cache-locality hash join workload: 25,000 orders INNER JOIN 25,000 users
+    // on BIGINT user_id (unindexed so the runtime hash-join operator runs!).
+    const USERS: usize = 25_000;
+    const ORDERS: usize = 25_000;
+    const BATCH: usize = 500;
+    let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable cache");
+    rt.execute_query("CREATE TABLE j_users (id BIGINT, tier TEXT)")
+        .expect("create j_users");
+    rt.execute_query("CREATE TABLE j_orders (oid BIGINT, user_id BIGINT, amount BIGINT)")
+        .expect("create j_orders");
+
+    let tiers = ["free", "pro", "team", "enterprise"];
+    for batch in (0..USERS).step_by(BATCH) {
+        let end = (batch + BATCH).min(USERS);
+        let mut sql = String::with_capacity((end - batch) * 24 + 64);
+        sql.push_str("INSERT INTO j_users (id, tier) VALUES ");
+        for i in batch..end {
+            if i > batch {
+                sql.push(',');
+            }
+            use std::fmt::Write;
+            let _ = write!(sql, "({i},'{}')", tiers[i % tiers.len()]);
+        }
+        rt.execute_query(&sql).expect("insert j_users");
+    }
+    for batch in (0..ORDERS).step_by(BATCH) {
+        let end = (batch + BATCH).min(ORDERS);
+        let mut sql = String::with_capacity((end - batch) * 28 + 64);
+        sql.push_str("INSERT INTO j_orders (oid, user_id, amount) VALUES ");
+        for i in batch..end {
+            if i > batch {
+                sql.push(',');
+            }
+            let uid = (i.wrapping_mul(2654435761)) % USERS;
+            use std::fmt::Write;
+            let _ = write!(sql, "({i},{uid},{})", (i % 1000) + 10);
+        }
+        rt.execute_query(&sql).expect("insert j_orders");
+    }
+
+    let query = "SELECT j_orders.oid, j_orders.amount, j_users.tier \
+                 FROM j_orders INNER JOIN j_users ON j_orders.user_id = j_users.id";
+    let warm = rt.execute_query(query).expect("warm join");
+    assert_eq!(warm.result.records.len(), ORDERS, "join row count mismatch");
+
+    let mut samples = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let res = rt.execute_query(query).expect("hash join");
+        assert_eq!(res.result.records.len(), ORDERS);
+        samples.push(t0.elapsed());
+    }
+    let (p50, p95, mean) = stats_ms(&mut samples);
+    metrics.hash_join_25k_p50_ms = Some(p50);
+    println!(
+        "[20_hash_join_25k] p50={p50:.2}ms p95={p95:.2}ms mean={mean:.2}ms (orders={ORDERS} x users={USERS})"
+    );
+}
+
 fn main() {
     let filter = std::env::var("REDDB_BENCH_FILTER").ok();
     let mut json_out = std::env::var("REDDB_BENCH_JSON").ok();
@@ -1312,6 +1449,12 @@ fn main() {
     }
     if want("18") {
         bench_dwb_checkpoint_fsyncs(&mut metrics);
+    }
+    if want("19") {
+        bench_groupby_high_cardinality(&mut metrics);
+    }
+    if want("20") {
+        bench_hash_join_25k(&mut metrics);
     }
     if let Some(path) = json_out {
         let payload = serde_json::to_string_pretty(&metrics.to_json_value())

@@ -129,11 +129,11 @@ fn classify_field_inner(
     // `resolve_entity_field`.
     match column {
         "rid" | "entity_id" => return EntityFieldKind::SystemEntityId,
-        "created_at" => return EntityFieldKind::SystemCreatedAt,
-        "updated_at" => return EntityFieldKind::SystemUpdatedAt,
+        "rcreated_at" | "created_at" => return EntityFieldKind::SystemCreatedAt,
+        "rupdated_at" | "updated_at" => return EntityFieldKind::SystemUpdatedAt,
         "red_sequence_id" => return EntityFieldKind::SystemSequenceId,
-        "red_collection" => return EntityFieldKind::SystemCollection,
-        "red_kind" => return EntityFieldKind::SystemKind,
+        "rcollection" | "red_collection" => return EntityFieldKind::SystemCollection,
+        "rkind" | "red_kind" => return EntityFieldKind::SystemKind,
         "row_id" => return EntityFieldKind::SystemRowId,
         _ => {}
     }
@@ -994,10 +994,14 @@ fn collect_required_bloom(filter: &Filter) -> u64 {
     const SYSTEM_FIELDS: &[&str] = &[
         "rid",
         "entity_id",
+        "rcreated_at",
         "created_at",
+        "rupdated_at",
         "updated_at",
         "red_sequence_id",
+        "rcollection",
         "red_collection",
+        "rkind",
         "red_kind",
         "row_id",
     ];
