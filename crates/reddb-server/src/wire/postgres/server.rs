@@ -476,8 +476,15 @@ where
             }
             FrontendMessage::Startup(params) => {
                 if stream.buffer().is_empty() {
-                    let buffered = BufReader::with_capacity(8 * 1024, stream.into_inner());
-                    return run_pg_session(buffered, runtime, config, None, params, sessions).await;
+                    return run_pg_session(
+                        stream.into_inner(),
+                        runtime,
+                        config,
+                        None,
+                        params,
+                        sessions,
+                    )
+                    .await;
                 }
                 return run_pg_session(stream, runtime, config, None, params, sessions).await;
             }
@@ -647,7 +654,10 @@ async fn run_commands<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let mut stream = tokio::io::BufWriter::with_capacity(64 * 1024, stream);
+    let mut stream = tokio::io::BufWriter::with_capacity(
+        64 * 1024,
+        tokio::io::BufReader::with_capacity(8 * 1024, stream),
+    );
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
     let prepared_registry = PreparedRegistry::new();
@@ -656,23 +666,37 @@ where
     let notification_signal = SESSION.with(Session::notification_signal);
 
     // A TLS write may accept plaintext while its ciphertext is still buffered.
-    // Finish pending replies before waiting for the client's next message.
+    // Finish pending replies before blocking on the client's next message, but
+    // keep replies coalesced across pipelined Extended Query frames (e.g.
+    // Bind + Execute + Sync in one TCP segment) while buffered input remains.
     loop {
+        let input_buffered = !stream.get_ref().buffer().is_empty();
         let frame = if transaction_status() == TransactionStatus::Idle && !discard_until_sync {
             super::sql_session::send_notifications(&mut stream).await?;
-            stream.flush().await?;
+            if !input_buffered {
+                stream.flush().await?;
+            }
             let mut tag = [0];
-            tokio::select! {
-                read = stream.read(&mut tag) => {
-                    if read? == 0 {
-                        return Ok(());
-                    }
-                    read_frame_after_tag(&mut stream, tag[0]).await
+            if input_buffered {
+                if stream.read(&mut tag).await? == 0 {
+                    return Ok(());
                 }
-                _ = notification_signal.notified() => continue,
+                read_frame_after_tag(&mut stream, tag[0]).await
+            } else {
+                tokio::select! {
+                    read = stream.read(&mut tag) => {
+                        if read? == 0 {
+                            return Ok(());
+                        }
+                        read_frame_after_tag(&mut stream, tag[0]).await
+                    }
+                    _ = notification_signal.notified() => continue,
+                }
             }
         } else {
-            stream.flush().await?;
+            if !input_buffered {
+                stream.flush().await?;
+            }
             read_frame(&mut stream).await
         };
         let frame = match frame {
@@ -1562,6 +1586,28 @@ fn execute_pg_query_result(
 ) -> Result<crate::runtime::OwnedQueryResult, String> {
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         return result.map_err(|error| error.to_string());
+    }
+    // Fast path for Extended Query (`Parse`/`Bind`/`Execute`) single-parameter
+    // indexed point lookups: avoid cloning the prepared AST and allocating
+    // `QueryRequestExecutor` bindings when the compiled `FastPointLookupPlan`
+    // can satisfy the query directly with identical MVCC/DDL/auth/RLS guards.
+    if params.len() == 1
+        && transaction_status() != TransactionStatus::Failed
+        && locking_select(sql).is_none()
+        && pg_scalar_select_param_index(sql).is_none()
+        && prepared_registry.ddl_epoch(prepared_id) == Some(runtime.ddl_epoch())
+    {
+        let value = Value::from(params[0].clone());
+        let fast = run_runtime_blocking(|| {
+            execute_with_pg_auth_context(auth_context, || {
+                runtime
+                    .try_fast_param_indexed_lookup(sql, std::slice::from_ref(&value))
+                    .map(|res| res.and_then(|r| runtime.own_query_result(r)))
+            })
+        });
+        if let Some(res) = fast {
+            return res.map_err(|err| err.to_string());
+        }
     }
     let executor = QueryRequestExecutor::new(runtime, prepared_registry);
     let bound = executor
@@ -4973,9 +5019,15 @@ mod tests {
         write_frontend_frame(&mut client, b'Q', query).await;
         let frames = read_until_ready(&mut client).await;
         let data_rows: Vec<_> = frames.iter().filter(|(tag, _)| *tag == b'D').collect();
-        assert_eq!(data_rows.len(), 500, "all 500 buffered DataRows must arrive");
+        assert_eq!(
+            data_rows.len(),
+            500,
+            "all 500 buffered DataRows must arrive"
+        );
         assert!(
-            frames.iter().any(|(tag, body)| *tag == b'C' && body == b"SELECT 500\0"),
+            frames
+                .iter()
+                .any(|(tag, body)| *tag == b'C' && body == b"SELECT 500\0"),
             "CommandComplete must report SELECT 500"
         );
         write_frontend_frame(&mut client, b'X', Vec::new()).await;

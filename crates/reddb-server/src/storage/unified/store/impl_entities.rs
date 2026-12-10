@@ -1499,9 +1499,32 @@ impl UnifiedStore {
         &self,
         collection: &str,
         old_version: UnifiedEntity,
-        mut new_version: UnifiedEntity,
+        new_version: UnifiedEntity,
         metadata: Option<&Metadata>,
     ) -> Result<(), StoreError> {
+        if let Some((mut pending, actions)) = self.install_versioned_table_row_update_enqueued(
+            collection,
+            old_version,
+            new_version,
+            metadata,
+        )? {
+            self.complete_grouped_actions(&mut pending, &actions)?;
+        }
+        Ok(())
+    }
+
+    /// Variant of [`Self::install_versioned_table_row_update`] that returns a
+    /// pending embedded group-commit handle when `WalDurableGrouped` embedded
+    /// mode is active, allowing callers to release `vault_publication_lock`
+    /// before waiting on the WAL fsync so concurrent writers coalesce.
+    pub(crate) fn install_versioned_table_row_update_enqueued(
+        &self,
+        collection: &str,
+        old_version: UnifiedEntity,
+        mut new_version: UnifiedEntity,
+        metadata: Option<&Metadata>,
+    ) -> Result<Option<(super::commit::PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError>
+    {
         super::config_keys::validate_config_entity(collection, &new_version)?;
         let manager = self
             .get_collection(collection)
@@ -1577,15 +1600,16 @@ impl UnifiedStore {
                 })
                 .ok_or(StoreError::EntityNotFound(new_id))?,
         ];
-        self.finish_paged_write_for_projection(
-            [StoreWalAction::BulkUpsertEntityRecords {
-                collection: collection.to_string(),
-                records,
-            }],
-            true,
-        )?;
+        let actions = vec![StoreWalAction::BulkUpsertEntityRecords {
+            collection: collection.to_string(),
+            records,
+        }];
+        if let Some(pending) = self.enqueue_grouped_actions(&actions)? {
+            return Ok(Some((pending, actions)));
+        }
+        self.finish_paged_write_for_projection(actions, true)?;
 
-        Ok(())
+        Ok(None)
     }
 
     /// Batch-fetch multiple entities from the same collection in minimal lock acquisitions.

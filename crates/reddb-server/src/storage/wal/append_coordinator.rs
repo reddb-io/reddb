@@ -185,12 +185,22 @@ impl WalAppendCoordinator {
                     // queue.push hasn't completed yet). Park very
                     // briefly to give that writer a chance to land
                     // its bytes before we retake leadership.
-                    let mut guard = self.wait_lock.lock();
-                    if self.durable_lsn.load(Ordering::Acquire) >= target {
-                        return Ok(());
+                    #[cfg(windows)]
+                    {
+                        if self.durable_lsn.load(Ordering::Acquire) >= target {
+                            return Ok(());
+                        }
+                        std::thread::yield_now();
                     }
-                    self.wait_cond
-                        .wait_for(&mut guard, Duration::from_micros(50));
+                    #[cfg(not(windows))]
+                    {
+                        let mut guard = self.wait_lock.lock();
+                        if self.durable_lsn.load(Ordering::Acquire) >= target {
+                            return Ok(());
+                        }
+                        self.wait_cond
+                            .wait_for(&mut guard, Duration::from_micros(50));
+                    }
                 }
                 continue;
             }

@@ -313,6 +313,10 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     allocation_reused: std::sync::atomic::AtomicBool,
     /// A consumed trunk cannot be reused until both header fences succeed.
     allocation_fence_pending: std::sync::atomic::AtomicBool,
+    /// When set during a `VACUUM FULL` evacuation pass, `allocate_page` extends
+    /// at the tail instead of popping low freelist slots so the subsequent pass
+    /// can pack every live tree into the lowest page IDs and truncate cleanly.
+    evacuate_to_tail: std::sync::atomic::AtomicBool,
     /// Database header
     header: RwLock<DatabaseHeader>,
     /// Serialize read-select-write sequences for the superblock pair.
@@ -322,6 +326,16 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     /// Dirty flag for header
     header_dirty: Mutex<bool>,
     wal: W,
+}
+
+/// RAII guard returned by [`Pager::evacuate_to_tail_guard`]. Clears the
+/// tail-evacuation mode automatically when dropped.
+pub struct EvacuateToTailGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for EvacuateToTailGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -382,6 +396,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             ownership_mutations: parking_lot::ReentrantMutex::new(()),
             allocation_reused: std::sync::atomic::AtomicBool::new(false),
             allocation_fence_pending: std::sync::atomic::AtomicBool::new(false),
+            evacuate_to_tail: std::sync::atomic::AtomicBool::new(false),
             header: RwLock::new(DatabaseHeader::default()),
             superblock_publication: Mutex::new(()),
             config,
@@ -1176,7 +1191,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             // A previous fence can fail after loading the trunk into memory.
             // Retry it before the fast path can consume any of those pages.
             self.complete_allocation_fence()?;
-            if let Some(id) = freelist.next_in_memory_page() {
+            let evacuate = self
+                .evacuate_to_tail
+                .load(std::sync::atomic::Ordering::Acquire);
+            let next_mem = if evacuate {
+                None
+            } else {
+                freelist.next_in_memory_page()
+            };
+            if let Some(id) = next_mem {
                 self.record_ownership(|wal| wal.reserve_pages(id, 1))?;
                 let id = freelist
                     .allocate()
@@ -1184,7 +1207,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 self.allocation_reused
                     .store(true, std::sync::atomic::Ordering::Release);
                 id
-            } else if freelist.trunk_head() != 0 {
+            } else if !evacuate && freelist.trunk_head() != 0 {
                 let trunk_id = freelist.trunk_head();
 
                 let trunk = self.read_page(trunk_id).map_err(|e| match e {
@@ -1229,6 +1252,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                     freelist
                         .load_from_trunk(&trunk)
                         .map_err(|e| PagerError::InvalidDatabase(format!("Freelist: {}", e)))?;
+                    freelist.sort_lowest_first_for_allocation();
                     let mut header = self.header_write()?;
                     header.freelist_head = freelist.trunk_head();
                     *self.header_dirty_lock()? = true;
@@ -1866,7 +1890,41 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ///    `header.page_count` + `header.freelist_head` to **both** superblock slots.
     /// 4. Evict `[new_page_count..old_page_count)` from cache and shrink the file via
     ///    `set_len` + `sync_all`.
+    /// Order in-memory free pages so subsequent `allocate_page()` calls pop the
+    /// lowest page IDs first (used by `VACUUM FULL` to evacuate high pages so
+    /// `truncate_trailing_free_pages()` can physically shrink the `.rdb` file).
+    pub fn sort_in_memory_freelist_lowest_first(&self) -> Result<(), PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        let mut freelist = self.freelist_write()?;
+        freelist.sort_lowest_first_for_allocation();
+        Ok(())
+    }
+
+    /// Temporarily force new allocations to extend the file tail instead of
+    /// consuming low freelist holes, returning an RAII guard that restores
+    /// normal freelist reuse on drop.
+    pub fn evacuate_to_tail_guard(&self) -> EvacuateToTailGuard<'_> {
+        self.evacuate_to_tail
+            .store(true, std::sync::atomic::Ordering::Release);
+        EvacuateToTailGuard(&self.evacuate_to_tail)
+    }
+
+    /// Flush all dirty pages and mirror any prior allocation reuse before inspecting.
     pub fn truncate_trailing_free_pages(&self) -> Result<u32, PagerError> {
+        self.truncate_trailing_free_pages_inner(false)
+    }
+
+    /// Merge multi-trunk freelist chains into a single lowest-first trunk order
+    /// (so subsequent allocations consume the lowest free page IDs across the
+    /// whole file) and physically truncate any contiguous free tail.
+    pub fn consolidate_and_truncate_free_pages(&self) -> Result<u32, PagerError> {
+        self.truncate_trailing_free_pages_inner(true)
+    }
+
+    fn truncate_trailing_free_pages_inner(
+        &self,
+        consolidate_trunks: bool,
+    ) -> Result<u32, PagerError> {
         self.ensure_writeback_available()?;
         if self.config.read_only || self.batch_active()? {
             return Ok(0);
@@ -1888,14 +1946,22 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
             fl.clone()
         };
+        let in_memory_before = inspected.in_memory_count();
 
-        inspected
+        let reclaimed_trunks = inspected
             .merge_all_trunks(|id| self.read_page(id).ok())
-            .map_err(|e| PagerError::InvalidDatabase(format!("Freelist merge during vacuum: {e}")))?;
+            .map_err(|e| {
+                PagerError::InvalidDatabase(format!("Freelist merge during vacuum: {e}"))
+            })?;
 
         let new_page_count =
             inspected.drain_contiguous_tail(old_page_count, FIRST_ALLOCATABLE_PAGE);
-        if new_page_count >= old_page_count {
+        let exact_total_free = inspected.total_free();
+        let needs_consolidate =
+            consolidate_trunks && (reclaimed_trunks.len() > 1 || in_memory_before > 0);
+        if new_page_count >= old_page_count && !needs_consolidate {
+            self.freelist_write()?
+                .set_known_total_free(exact_total_free);
             return Ok(0);
         }
 
@@ -1948,15 +2014,17 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         }
 
-        for page_id in new_page_count..old_page_count {
-            self.cache.remove(page_id);
-        }
+        if new_page_count < old_page_count {
+            for page_id in new_page_count..old_page_count {
+                self.cache.remove(page_id);
+            }
 
-        let new_len = u64::from(new_page_count) * PAGE_SIZE as u64;
-        {
-            let file = self.file_lock()?;
-            file.set_len(new_len)?;
-            file.sync_all()?;
+            let new_len = u64::from(new_page_count) * PAGE_SIZE as u64;
+            {
+                let file = self.file_lock()?;
+                file.set_len(new_len)?;
+                file.sync_all()?;
+            }
         }
 
         Ok(old_page_count - new_page_count)

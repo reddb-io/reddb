@@ -46,6 +46,10 @@ type RowPreparation =
 struct QueueState {
     active: bool,
     requests: VecDeque<Request>,
+    /// Recent concurrent writers observed during the previous batch, mirroring
+    /// `EmbeddedGroupCommit`'s adaptive window: lone writers flush immediately
+    /// without waiting, while concurrent bursts coalesce within the window.
+    recent_writers: Option<(usize, std::time::Instant)>,
 }
 
 #[derive(Default)]
@@ -254,19 +258,40 @@ impl UnifiedStore {
                 continue;
             }
             state.active = true;
+            let started = std::time::Instant::now();
             let options = self.config.group_commit;
-            let deadline =
-                std::time::Instant::now() + StoreCommitCoordinator::resolve_window(&options);
+            let window = StoreCommitCoordinator::resolve_window(&options);
             let limit = options.max_statements.max(1);
-            while state.requests.len() < limit
+            let adaptive_sub_ms =
+                options.window_ms == 0 && window < std::time::Duration::from_millis(1);
+            let target = if adaptive_sub_ms {
+                state
+                    .recent_writers
+                    .filter(|(_, until)| started <= *until)
+                    .map_or(1, |(writers, _)| writers.min(limit))
+            } else {
+                limit
+            };
+            let deadline = started + window;
+            while state.requests.len() < target
                 && state
                     .requests
                     .iter()
                     .map(|request| request.bytes)
                     .sum::<u64>()
                     < options.max_wal_bytes
-                && std::time::Instant::now() < deadline
             {
+                let now = std::time::Instant::now();
+                let Some(remaining) = deadline.checked_duration_since(now) else {
+                    break;
+                };
+                #[cfg(windows)]
+                if remaining <= std::time::Duration::from_millis(2) {
+                    drop(state);
+                    std::thread::yield_now();
+                    state = queue.state.lock();
+                    continue;
+                }
                 queue.changed.wait_until(&mut state, deadline);
             }
             let mut requests = Vec::new();
@@ -288,6 +313,7 @@ impl UnifiedStore {
                 bytes = bytes.saturating_add(request.bytes);
                 requests.push(request);
             }
+            let drained_count = requests.len();
             drop(state);
             #[cfg(test)]
             if let Some(probe) = probe {
@@ -295,6 +321,16 @@ impl UnifiedStore {
             }
             self.publish_prepared_group(requests);
             state = queue.state.lock();
+            let now = std::time::Instant::now();
+            let writers = drained_count.saturating_add(state.requests.len());
+            state.recent_writers = if writers > 1 {
+                let hold = now
+                    .saturating_duration_since(started)
+                    .max(std::time::Duration::from_millis(5));
+                now.checked_add(hold).map(|until| (writers, until))
+            } else {
+                None
+            };
             state.active = false;
             queue.changed.notify_all();
         }

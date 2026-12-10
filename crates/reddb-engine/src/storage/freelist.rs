@@ -160,6 +160,19 @@ impl FreeList {
         self.dirty = true;
     }
 
+    /// Order in-memory free pages descending so LIFO `allocate()` (`.pop()`)
+    /// hands out the lowest page IDs first, letting `VACUUM FULL` relocate live
+    /// trees toward the front of the file and free a contiguous tail.
+    pub fn sort_lowest_first_for_allocation(&mut self) {
+        self.free_pages.sort_unstable_by(|a, b| b.cmp(a));
+    }
+
+    /// Record the exact total free page count learned by scanning persisted
+    /// trunks (e.g. after cold reopen before any trunk is popped).
+    pub(crate) fn set_known_total_free(&mut self, total_free: u32) {
+        self.total_free = total_free;
+    }
+
     /// Get count of pages in memory (not including trunk pages)
     pub fn in_memory_count(&self) -> usize {
         self.free_pages.len()
