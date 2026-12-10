@@ -1,8 +1,8 @@
 use crate::query::parameters::bind_available_parameters;
 use reddb_rql::ast::{
-    Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, JoinQuery, NodePattern,
-    NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter, QueryExpr, SelectItem,
-    TableQuery, TableSource, VectorQuery, VectorSource,
+    DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, JoinQuery,
+    NodePattern, NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter, QueryExpr,
+    SelectItem, TableQuery, TableSource, UpdateQuery, VectorQuery, VectorSource,
 };
 use reddb_rql::sql_lowering::{
     expr_to_filter, filter_to_expr, projection_from_literal, PARAMETER_PROJECTION_PREFIX,
@@ -78,6 +78,12 @@ fn parameterize_query_expr_inner(expr: &QueryExpr, next_index: &mut usize) -> Op
             query, next_index,
         )?)),
         QueryExpr::Hybrid(query) => Some(QueryExpr::Hybrid(parameterize_hybrid_query(
+            query, next_index,
+        )?)),
+        QueryExpr::Update(query) => Some(QueryExpr::Update(parameterize_update_query(
+            query, next_index,
+        )?)),
+        QueryExpr::Delete(query) => Some(QueryExpr::Delete(parameterize_delete_query(
             query, next_index,
         )?)),
         _ => None,
@@ -355,8 +361,138 @@ fn bind_query_expr_inner(expr: &QueryExpr, binds: &[Value]) -> Option<QueryExpr>
         QueryExpr::Path(query) => Some(QueryExpr::Path(bind_path_query(query, binds)?)),
         QueryExpr::Vector(query) => Some(QueryExpr::Vector(bind_vector_query(query, binds)?)),
         QueryExpr::Hybrid(query) => Some(QueryExpr::Hybrid(bind_hybrid_query(query, binds)?)),
+        QueryExpr::Update(query) => Some(QueryExpr::Update(bind_update_query(query, binds)?)),
+        QueryExpr::Delete(query) => Some(QueryExpr::Delete(bind_delete_query(query, binds)?)),
         _ => None,
     }
+}
+
+fn parameterize_update_query(query: &UpdateQuery, next_index: &mut usize) -> Option<UpdateQuery> {
+    // Only parameterize simple single-table UPDATEs without extra literal-bearing
+    // clauses (FROM, TTL, EXPIRES AT, METADATA, RETURNING, CLAIM, ORDER BY, LIMIT)
+    // so lexical literal order matches `normalize_and_extract` 1:1.
+    if query.source.is_some()
+        || query.ttl_ms.is_some()
+        || query.expires_at_ms.is_some()
+        || !query.with_metadata.is_empty()
+        || query.returning.is_some()
+        || query.claim_limit.is_some()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.assignment_exprs.is_empty()
+    {
+        return None;
+    }
+    let assignment_exprs = query
+        .assignment_exprs
+        .iter()
+        .map(|(col, expr)| (col.clone(), parameterize_expr(expr, next_index)))
+        .collect();
+    let where_expr = query
+        .where_expr
+        .as_ref()
+        .map(|expr| parameterize_expr(expr, next_index))
+        .or_else(|| {
+            query
+                .filter
+                .as_ref()
+                .map(|filter| parameterize_expr(&filter_to_expr(filter), next_index))
+        });
+    Some(UpdateQuery {
+        table: query.table.clone(),
+        source: None,
+        target: query.target,
+        assignment_exprs,
+        compound_assignment_ops: query.compound_assignment_ops.clone(),
+        assignments: Vec::new(),
+        where_expr,
+        filter: None,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        returning: None,
+        claim_limit: None,
+        claim_exact: false,
+        order_by: Vec::new(),
+        limit: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn bind_update_query(query: &UpdateQuery, binds: &[Value]) -> Option<UpdateQuery> {
+    let mut assignment_exprs = Vec::with_capacity(query.assignment_exprs.len());
+    let mut assignments = Vec::with_capacity(query.assignment_exprs.len());
+    let mut all_literal = true;
+    for (col, expr) in &query.assignment_exprs {
+        let bound = bind_expr(expr, binds)?;
+        if let Expr::Literal { value, .. } = &bound {
+            assignments.push((col.clone(), value.clone()));
+        } else {
+            all_literal = false;
+        }
+        assignment_exprs.push((col.clone(), bound));
+    }
+    if !all_literal {
+        assignments.clear();
+    }
+    let where_expr = bind_optional_expr(query.where_expr.as_ref(), binds)?;
+    let filter = where_expr.as_ref().map(expr_to_filter);
+    Some(UpdateQuery {
+        table: query.table.clone(),
+        source: None,
+        target: query.target,
+        assignment_exprs,
+        compound_assignment_ops: query.compound_assignment_ops.clone(),
+        assignments,
+        where_expr,
+        filter,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        returning: None,
+        claim_limit: None,
+        claim_exact: false,
+        order_by: Vec::new(),
+        limit: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn parameterize_delete_query(query: &DeleteQuery, next_index: &mut usize) -> Option<DeleteQuery> {
+    if query.source.is_some() || query.returning.is_some() {
+        return None;
+    }
+    let where_expr = query
+        .where_expr
+        .as_ref()
+        .map(|expr| parameterize_expr(expr, next_index))
+        .or_else(|| {
+            query
+                .filter
+                .as_ref()
+                .map(|filter| parameterize_expr(&filter_to_expr(filter), next_index))
+        });
+    Some(DeleteQuery {
+        table: query.table.clone(),
+        source: None,
+        where_expr,
+        filter: None,
+        returning: None,
+        suppress_events: query.suppress_events,
+    })
+}
+
+fn bind_delete_query(query: &DeleteQuery, binds: &[Value]) -> Option<DeleteQuery> {
+    let where_expr = bind_optional_expr(query.where_expr.as_ref(), binds)?;
+    let filter = where_expr.as_ref().map(expr_to_filter);
+    Some(DeleteQuery {
+        table: query.table.clone(),
+        source: None,
+        where_expr,
+        filter,
+        returning: None,
+        suppress_events: query.suppress_events,
+    })
 }
 
 fn parameterize_vector_query(query: &VectorQuery, next_index: &mut usize) -> Option<VectorQuery> {

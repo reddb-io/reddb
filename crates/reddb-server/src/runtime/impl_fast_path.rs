@@ -2728,4 +2728,66 @@ mod tests {
             .expect("NOT IN full sql");
         assert_eq!(not_in.result.records.len(), 46); // 50 - 1 deleted (20) - 3 excluded
     }
+
+    #[test]
+    fn wave4_update_plan_cache_hits_and_bigint_point_update_preserves_columnar() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query(
+            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
+        )
+        .expect("create table");
+        for id in 1..=20i64 {
+            rt.execute_query(&format!(
+                "INSERT INTO accounts (id, balance, note) VALUES ({id}, {}, 'n-{id}')",
+                id * 100
+            ))
+            .expect("insert");
+        }
+        // Single-row INSERTs should already be stored in columnar layout (named == None).
+        let manager = rt
+            .db()
+            .store()
+            .get_collection("accounts")
+            .expect("accounts");
+        let mut columnar_rows = 0usize;
+        manager.for_each_entity(|e| {
+            if let crate::storage::EntityData::Row(row) = &e.data {
+                if row.named.is_none() && row.schema.is_some() {
+                    columnar_rows += 1;
+                }
+            }
+            true
+        });
+        assert_eq!(columnar_rows, 20, "single-row INSERT must stay columnar");
+
+        // Repeated normalized UPDATEs with different BIGINT PK literals must populate
+        // and reuse the normalized plan cache (`PlanCache::peek` on the read-lock hot
+        // path does not mutate `hits`, so verify the normalized shape entry exists
+        // and carries `parameter_count == 2` across all 10 varying literal updates).
+        for id in 1..=10i64 {
+            rt.execute_query(&format!(
+                "UPDATE accounts SET balance = {} WHERE id = {id}",
+                id * 1000
+            ))
+            .expect("update");
+        }
+        let (shape, binds) = crate::storage::query::planner::cache_key::normalize_and_extract(
+            "UPDATE accounts SET balance = 7000 WHERE id = 7",
+        );
+        assert_eq!(binds.len(), 2);
+        let cache = rt.inner.query_cache.read();
+        let cached = cache
+            .peek(&shape)
+            .expect("normalized UPDATE shape must be cached (not bypassed as volatile)");
+        assert_eq!(cached.parameter_count, 2);
+        drop(cache);
+        let check = rt
+            .execute_query("SELECT balance FROM accounts WHERE id = 7")
+            .expect("select updated");
+        assert_eq!(check.result.records.len(), 1);
+        assert_eq!(
+            check.result.records[0].get("balance"),
+            Some(&Value::BigInt(7000))
+        );
+    }
 }

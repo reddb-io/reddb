@@ -32,6 +32,9 @@ impl CheckpointWalBatch {
         generation: u64,
     ) -> std::io::Result<(Vec<u8>, Self)> {
         let mut batch = Self::default();
+        if actions.len() > ROW_REFERENCES_MAX {
+            batch.incomplete = true;
+        }
         let bytes = reddb_file::encode_main_wal_commit_batch_with_visitor(
             tx_id,
             actions,
@@ -80,6 +83,9 @@ impl CheckpointWalBatch {
         action: &[u8],
         generation: u64,
     ) -> std::io::Result<()> {
+        if self.incomplete {
+            return Ok(());
+        }
         let batch = self;
         reddb_file::visit_store_wal_entity_records(action, |collection, offset, record| {
             if batch.incomplete {

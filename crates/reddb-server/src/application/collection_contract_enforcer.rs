@@ -394,24 +394,29 @@ mod write_adapter {
             let cold_rules: Vec<bool> = rules
                 .iter()
                 .map(|r| {
-                    has_backing
-                        && !self
-                            .runtime
-                            .has_unique_target(self.collection, &r.columns)
+                    has_backing && !self.runtime.has_unique_target(self.collection, &r.columns)
                 })
                 .collect();
 
-            let mut batch_seen: Vec<std::collections::HashMap<String, usize>> = rules
-                .iter()
-                .map(|_| std::collections::HashMap::with_capacity(rows.len()))
-                .collect();
-            let mut signatures: Vec<String> = Vec::new();
+            let check_intra_batch = rows.len() > 1;
+            let mut batch_seen: Vec<std::collections::HashMap<String, usize>> = if check_intra_batch
+            {
+                rules
+                    .iter()
+                    .map(|_| std::collections::HashMap::with_capacity(rows.len()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut signatures: Vec<String> = Vec::with_capacity(rules.len().max(1));
             let mut batch_sig_buf = String::new();
 
             for (row_index, row) in rows.iter().enumerate() {
                 for (key_index, rule) in rules.iter().enumerate() {
                     signatures.clear();
-                    batch_sig_buf.clear();
+                    if check_intra_batch {
+                        batch_sig_buf.clear();
+                    }
                     let mut skip_rule = false;
                     for (ci, column) in rule.columns.iter().enumerate() {
                         match row
@@ -433,12 +438,14 @@ mod write_adapter {
                             }
                             Some(value) => {
                                 let sig = value_signature(value);
-                                if ci > 0 {
-                                    batch_sig_buf.push('|');
+                                if check_intra_batch {
+                                    if ci > 0 {
+                                        batch_sig_buf.push('|');
+                                    }
+                                    batch_sig_buf.push_str(column);
+                                    batch_sig_buf.push('=');
+                                    batch_sig_buf.push_str(&sig);
                                 }
-                                batch_sig_buf.push_str(column);
-                                batch_sig_buf.push('=');
-                                batch_sig_buf.push_str(&sig);
                                 signatures.push(sig);
                             }
                         }
@@ -474,16 +481,18 @@ mod write_adapter {
                     {
                         return Err(row_uniqueness_error(rule, self.collection).into());
                     }
-                    if let Some(previous_index) =
-                        batch_seen[key_index].insert(batch_sig_buf.clone(), row_index)
-                    {
-                        return Err(crate::RedDBError::Query(format!(
-                            "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
-                            rule.name,
-                            self.collection,
-                            previous_index + 1,
-                            row_index + 1
-                        )));
+                    if check_intra_batch {
+                        if let Some(previous_index) =
+                            batch_seen[key_index].insert(batch_sig_buf.clone(), row_index)
+                        {
+                            return Err(crate::RedDBError::Query(format!(
+                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                rule.name,
+                                self.collection,
+                                previous_index + 1,
+                                row_index + 1
+                            )));
+                        }
                     }
                 }
             }
@@ -764,7 +773,7 @@ pub(crate) fn build_row_update_contract_plan(
     db: &crate::storage::unified::devx::RedDB,
     collection: &str,
 ) -> RedDBResult<Option<RowUpdateContractPlan>> {
-    let Some(contract) = db.collection_contract(collection) else {
+    let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(None);
     };
 

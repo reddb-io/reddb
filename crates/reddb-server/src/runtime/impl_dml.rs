@@ -232,9 +232,9 @@ impl RedDBRuntime {
             // cloning every entity in the collection via `manager.query_all`.
             if let Some(key_bytes) = super::index_store::unique_index_key(&index.columns, fields) {
                 let pocket = index.hash_lookup_name();
-                if let Ok(candidates) =
-                    self.index_store_ref()
-                        .hash_lookup(collection, &pocket, &key_bytes)
+                if let Ok(candidates) = self
+                    .index_store_ref()
+                    .hash_lookup(collection, &pocket, &key_bytes)
                 {
                     for candidate_id in candidates {
                         let Some(entity) = self.inner.db.store().get(collection, candidate_id)
@@ -2801,7 +2801,7 @@ impl RedDBRuntime {
         let Filter::Compare {
             field,
             op: CompareOp::Eq,
-            value: Value::Integer(_) | Value::UnsignedInteger(_),
+            value: Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_),
         } = &filter
         else {
             return Ok(None);
@@ -2836,6 +2836,7 @@ impl RedDBRuntime {
                             && matches!(
                                 column.data_type,
                                 reddb_types::DataType::Integer
+                                    | reddb_types::DataType::BigInt
                                     | reddb_types::DataType::UnsignedInteger
                             )
                     })

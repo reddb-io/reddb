@@ -292,11 +292,15 @@ impl<'rt> MutationEngine<'rt> {
         row: MutationRow,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
     ) -> RedDBResult<MutationResult> {
-        // Build entity — same logic as BatchBuilder::add_row
-        let mut entity = build_table_entity(
+        // Build entity directly in columnar layout when field names are unique
+        // (always true for normalized SQL table rows), avoiding a per-row
+        // HashMap allocation and preserving columnar storage for subsequent
+        // point lookups and UPDATEs.
+        let mut entity = build_table_entity_from_ref(
             self.store.as_ref(),
             &collection,
-            row.fields.clone(),
+            Arc::from(collection.as_str()),
+            &row.fields,
             &row.node_links,
             &row.vector_links,
         );
@@ -509,6 +513,55 @@ impl<'rt> MutationEngine<'rt> {
         // 25 000 heap allocations on a bench bulk.
         let table_arc: Arc<str> = Arc::from(collection.as_str());
 
+        // When every row in the batch carries the same unique column order
+        // (standard for multi-row INSERT and PGWire COPY FROM STDIN), align
+        // with the collection's authoritative `SegmentManager::column_schema()`
+        // (initializing it if empty) so every row shares ONE `Arc<Vec<String>>`
+        // without allocating per-row HashMaps.
+        let shared_schema: Option<(Arc<Vec<String>>, Option<Vec<usize>>)> =
+            rows.first().and_then(|first| {
+                let mut names = Vec::with_capacity(first.fields.len());
+                for (name, _) in &first.fields {
+                    if names.iter().any(|existing: &String| existing == name) {
+                        return None;
+                    }
+                    names.push(name.clone());
+                }
+                let uniform = rows.iter().skip(1).all(|row| {
+                    row.fields.len() == names.len()
+                        && row
+                            .fields
+                            .iter()
+                            .zip(names.iter())
+                            .all(|((k, _), expected)| k == expected)
+                });
+                if !uniform {
+                    return None;
+                }
+                let manager_schema = self.store.get_collection(&collection).and_then(|mgr| {
+                    if mgr.column_schema().is_none() {
+                        mgr.set_column_schema_if_empty(names.clone());
+                    }
+                    mgr.column_schema()
+                });
+                if let Some(existing) = manager_schema {
+                    if existing.as_slice() == names.as_slice() {
+                        return Some((existing, None));
+                    }
+                    if existing.len() == names.len() {
+                        let perm: Option<Vec<usize>> = existing
+                            .iter()
+                            .map(|col| names.iter().position(|n| n == col))
+                            .collect();
+                        if let Some(perm) = perm {
+                            return Some((existing, Some(perm)));
+                        }
+                    }
+                    return None;
+                }
+                Some((Arc::new(names), None))
+            });
+
         for row in rows {
             if has_secondary_indexes {
                 field_snapshots.push(row.fields.clone());
@@ -516,13 +569,33 @@ impl<'rt> MutationEngine<'rt> {
             if any_metadata {
                 metadata_batch.push(row.metadata);
             }
-            let mut entity = build_table_entity_shared(
-                self.store.as_ref(),
-                Arc::clone(&table_arc),
-                row.fields,
-                &row.node_links,
-                &row.vector_links,
-            );
+            let mut entity = if let Some((ref schema, ref perm)) = shared_schema {
+                let columns = if let Some(perm) = perm {
+                    let mut vals: Vec<Option<Value>> =
+                        row.fields.into_iter().map(|(_, v)| Some(v)).collect();
+                    perm.iter()
+                        .map(|&idx| vals[idx].take().unwrap_or(Value::Null))
+                        .collect()
+                } else {
+                    row.fields.into_iter().map(|(_, v)| v).collect()
+                };
+                build_table_entity_columnar(
+                    self.store.as_ref(),
+                    Arc::clone(&table_arc),
+                    Arc::clone(schema),
+                    columns,
+                    &row.node_links,
+                    &row.vector_links,
+                )
+            } else {
+                build_table_entity_shared(
+                    self.store.as_ref(),
+                    Arc::clone(&table_arc),
+                    row.fields,
+                    &row.node_links,
+                    &row.vector_links,
+                )
+            };
             entity.set_xmin(current_xid);
             self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
             entities.push(entity);
@@ -1262,6 +1335,118 @@ pub(super) fn build_table_entity(
         node_links,
         vector_links,
     )
+}
+
+/// Build a columnar `UnifiedEntity` sharing an already-built `Arc<Vec<String>>`
+/// schema without allocating a per-row `HashMap`.
+fn build_table_entity_columnar(
+    store: &UnifiedStore,
+    table: Arc<str>,
+    schema: Arc<Vec<String>>,
+    columns: Vec<Value>,
+    node_links: &[NodeRef],
+    vector_links: &[VectorRef],
+) -> UnifiedEntity {
+    let id = store.next_entity_id();
+    let kind = EntityKind::TableRow { table, row_id: 0 };
+    let mut row = RowData::new(columns);
+    row.schema = Some(schema);
+    let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
+    for node_ref in node_links {
+        entity.add_cross_ref(CrossRef::new(
+            id,
+            node_ref.node_id,
+            node_ref.collection.clone(),
+            RefType::RowToNode,
+        ));
+    }
+    for vector_ref in vector_links {
+        entity.add_cross_ref(CrossRef::new(
+            id,
+            vector_ref.vector_id,
+            vector_ref.collection.clone(),
+            RefType::RowToVector,
+        ));
+    }
+    entity
+}
+
+/// Build a single-row `UnifiedEntity` from borrowed `(name, value)` pairs.
+/// Reuses the collection's authoritative `SegmentManager::column_schema()`
+/// (initializing it if empty) so single-row INSERTs avoid allocating a per-row
+/// `HashMap` or duplicate `Arc<Vec<String>>` while keeping `Arc::ptr_eq`
+/// invariant across INSERT and UPDATE.
+fn build_table_entity_from_ref(
+    store: &UnifiedStore,
+    collection: &str,
+    table: Arc<str>,
+    fields: &[(String, Value)],
+    node_links: &[NodeRef],
+    vector_links: &[VectorRef],
+) -> UnifiedEntity {
+    let unique_names = fields
+        .iter()
+        .enumerate()
+        .all(|(idx, (name, _))| !fields[..idx].iter().any(|(prev, _)| prev == name));
+    if unique_names {
+        let manager_schema = store.get_collection(collection).and_then(|mgr| {
+            if mgr.column_schema().is_none() && !fields.is_empty() {
+                mgr.set_column_schema_if_empty(fields.iter().map(|(k, _)| k.clone()).collect());
+            }
+            mgr.column_schema()
+        });
+        if let Some(existing) = manager_schema {
+            if existing.len() == fields.len() {
+                if existing
+                    .iter()
+                    .zip(fields.iter())
+                    .all(|(col, (name, _))| col == name)
+                {
+                    let columns = fields.iter().map(|(_, v)| v.clone()).collect();
+                    return build_table_entity_columnar(
+                        store,
+                        table,
+                        existing,
+                        columns,
+                        node_links,
+                        vector_links,
+                    );
+                }
+                let mut reordered = Vec::with_capacity(existing.len());
+                let mut all_present = true;
+                for col in existing.iter() {
+                    if let Some((_, val)) = fields.iter().find(|(name, _)| name == col) {
+                        reordered.push(val.clone());
+                    } else {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if all_present {
+                    return build_table_entity_columnar(
+                        store,
+                        table,
+                        existing,
+                        reordered,
+                        node_links,
+                        vector_links,
+                    );
+                }
+            }
+        } else if !fields.is_empty() {
+            let names: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+            let columns: Vec<Value> = fields.iter().map(|(_, v)| v.clone()).collect();
+            return build_table_entity_columnar(
+                store,
+                table,
+                Arc::new(names),
+                columns,
+                node_links,
+                vector_links,
+            );
+        }
+    }
+    build_table_entity_shared(store, table, fields.to_vec(), node_links, vector_links)
 }
 
 /// Variant that takes an already-built `Arc<str>` for the collection

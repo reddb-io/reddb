@@ -219,10 +219,8 @@ impl IndexStore {
         if limit == 0 || low > high {
             return Ok(Some(Vec::new().into()));
         }
-        let mut lower = prefix.to_vec();
-        lower.push(low);
-        let mut upper = prefix.to_vec();
-        upper.push(high);
+        let lower = super::CompositeKey::from_prefix_and_tail(prefix, low);
+        let upper = super::CompositeKey::from_prefix_and_tail(prefix, high);
         let ids = index
             .entries
             .range(lower..=upper)

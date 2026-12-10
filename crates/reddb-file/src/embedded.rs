@@ -971,7 +971,18 @@ fn crash_inject(point: &str) {
     let _ = point;
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
-        if std::env::var(CRASH_INJECT_ENV).ok().as_deref() == Some(point) {
+        #[cfg(test)]
+        let configured = std::env::var(CRASH_INJECT_ENV).ok();
+        #[cfg(not(test))]
+        let configured = {
+            static CONFIGURED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            CONFIGURED
+                .get_or_init(|| std::env::var(CRASH_INJECT_ENV).ok())
+                .as_deref()
+        };
+        #[cfg(test)]
+        let configured = configured.as_deref();
+        if configured == Some(point) {
             std::process::exit(173);
         }
         if crate::buggify!(CRASH_INJECT_ENV, point) {

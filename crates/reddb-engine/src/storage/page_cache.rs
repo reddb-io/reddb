@@ -56,8 +56,9 @@ pub const MIN_CACHE_CAPACITY: usize = 1;
 struct CacheEntry {
     /// Identity of the index key owning this slot, protected with its image.
     page_id: u32,
-    /// The cached page
-    page: Page,
+    /// The cached page (heap-boxed so unoccupied/evicted slots hold 8 bytes
+    /// rather than a 16 KiB inline buffer inside the slot Vec).
+    page: Box<Page>,
     /// Pin count (page cannot be evicted while pinned)
     pin_count: usize,
     /// Whether the page is dirty (modified)
@@ -68,7 +69,7 @@ impl CacheEntry {
     fn new(page_id: u32, page: Page, dirty: bool) -> Self {
         Self {
             page_id,
-            page,
+            page: Box::new(page),
             pin_count: 0,
             dirty,
         }
@@ -323,14 +324,13 @@ impl PageCacheShard {
     /// Create a new page cache with specified capacity
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(MIN_CACHE_CAPACITY);
-        let initial_cap = capacity.min(64);
 
         Self {
             capacity,
             structure: Mutex::new(()),
-            index: RwLock::new(HashMap::with_capacity(initial_cap)),
-            fifo: Mutex::new(VecDeque::with_capacity(initial_cap)),
-            entries: RwLock::new(Vec::with_capacity(initial_cap)),
+            index: RwLock::new(HashMap::new()),
+            fifo: Mutex::new(VecDeque::new()),
+            entries: RwLock::new(Vec::new()),
             meta: ShardMeta::new(capacity),
             free_slots: Mutex::new(Vec::new()),
             hand: Mutex::new(0),
@@ -411,7 +411,7 @@ impl PageCacheShard {
             .and_then(|e| e.as_ref())
             .filter(|entry| entry.page_id == page_id)
         {
-            let page = entry.page.clone();
+            let page = entry.page.as_ref().clone();
             drop(entries);
 
             // Mark visited lock-free. Confirm the slot still tags this
@@ -462,7 +462,7 @@ impl PageCacheShard {
                 let mut entries = cache_write(&self.entries);
                 if let Some(Some(entry)) = entries.get_mut(slot) {
                     if replace_existing {
-                        entry.page = page;
+                        *entry.page = page;
                         entry.dirty |= dirty;
                     }
                 }
@@ -644,7 +644,7 @@ impl PageCacheShard {
                     // Still under the lock a hit reads through.
                     self.dirty_evictions.fetch_add(1, Ordering::SeqCst);
                 }
-                (entry.page, entry.dirty)
+                (*entry.page, entry.dirty)
             };
 
             // Release the metadata slot (tag -> empty, visited -> false).
@@ -786,7 +786,7 @@ impl PageCacheShard {
             free_slots.push(slot);
         }
 
-        entry.map(|e| e.page)
+        entry.map(|e| *e.page)
     }
 
     /// Flush all dirty pages
@@ -801,7 +801,7 @@ impl PageCacheShard {
         for (&page_id, &slot) in index.iter() {
             if let Some(Some(entry)) = entries.get(slot) {
                 if entry.dirty {
-                    dirty_pages.push((page_id, entry.page.clone()));
+                    dirty_pages.push((page_id, entry.page.as_ref().clone()));
                 }
             }
         }
@@ -832,7 +832,7 @@ impl PageCacheShard {
         if !entry.dirty {
             return None;
         }
-        let page = entry.page.clone();
+        let page = entry.page.as_ref().clone();
         entry.dirty = false;
         drop(entries);
         drop(index);
@@ -860,7 +860,7 @@ impl PageCacheShard {
             }
             if let Some(Some(entry)) = entries.get(slot) {
                 if entry.dirty {
-                    dirty_pages.push((page_id, entry.page.clone()));
+                    dirty_pages.push((page_id, entry.page.as_ref().clone()));
                 }
             }
         }
@@ -906,6 +906,7 @@ impl PageCacheShard {
 
         index.clear();
         entries.clear();
+        entries.shrink_to_fit();
         fifo.clear();
         free_slots.clear();
         self.meta.reset();

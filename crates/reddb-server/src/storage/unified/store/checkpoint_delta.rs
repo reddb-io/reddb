@@ -876,6 +876,16 @@ impl UnifiedStore {
         }
         let limit = self.checkpoint_rows_budget();
         let mut removed: Vec<(String, EntityId)> = Vec::new();
+        let total_records: usize = actions
+            .iter()
+            .map(|a| match a {
+                StoreWalAction::UpsertEntityRecord { .. } => 1,
+                StoreWalAction::BulkUpsertEntityRecords { records, .. } => records.len(),
+                _ => 0,
+            })
+            .sum();
+        let skip_row_retention =
+            total_records > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
         {
             let mut retained = self.checkpoint_durable_rows.write();
             retained
@@ -885,14 +895,18 @@ impl UnifiedStore {
             for action in actions {
                 match action {
                     StoreWalAction::UpsertEntityRecord { collection, record } => {
-                        retained.remember(&collection, record, limit)
+                        if !skip_row_retention {
+                            retained.remember(&collection, record, limit);
+                        }
                     }
                     StoreWalAction::BulkUpsertEntityRecords {
                         collection,
                         records,
                     } => {
-                        for record in records {
-                            retained.remember(&collection, record, limit);
+                        if !skip_row_retention {
+                            for record in records {
+                                retained.remember(&collection, record, limit);
+                            }
                         }
                     }
                     StoreWalAction::DeleteEntityRecord {

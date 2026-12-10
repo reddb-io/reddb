@@ -38,6 +38,22 @@ impl SegmentUniqueKey {
         self.ids_bytes += (ids.capacity() - capacity) * std::mem::size_of::<EntityId>();
     }
 
+    pub fn same_values(&self, left: &UnifiedEntity, right: &UnifiedEntity) -> bool {
+        match (&left.data, &right.data) {
+            (EntityData::Row(l), EntityData::Row(r)) => {
+                self.columns
+                    .iter()
+                    .all(|column| match (l.get_field(column), r.get_field(column)) {
+                        (Some(lv), Some(rv)) => lv == rv,
+                        (None, None) => true,
+                        _ => false,
+                    })
+            }
+            (EntityData::Row(_), _) | (_, EntityData::Row(_)) => false,
+            _ => true,
+        }
+    }
+
     pub fn candidates(&self, signatures: &[String]) -> &[EntityId] {
         self.entries
             .get(&fingerprint(signatures))

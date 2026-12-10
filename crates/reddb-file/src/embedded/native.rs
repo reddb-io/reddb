@@ -630,17 +630,38 @@ impl EmbeddedRdbArtifact {
 }
 
 fn embedded_path_lock(path: &Path) -> Arc<Mutex<EmbeddedPathState>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<EmbeddedPathState>>>>> =
-        OnceLock::new();
+    struct PathLockCache {
+        by_canonical: HashMap<PathBuf, Arc<Mutex<EmbeddedPathState>>>,
+        by_raw: HashMap<PathBuf, Arc<Mutex<EmbeddedPathState>>>,
+    }
+    static LOCKS: OnceLock<Mutex<PathLockCache>> = OnceLock::new();
+    let cache = LOCKS.get_or_init(|| {
+        Mutex::new(PathLockCache {
+            by_canonical: HashMap::new(),
+            by_raw: HashMap::new(),
+        })
+    });
+    {
+        let locks = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(lock) = locks.by_raw.get(path) {
+            return Arc::clone(lock);
+        }
+    }
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut locks = LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
+    let mut locks = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks
+    let entry = locks
+        .by_canonical
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(EmbeddedPathState::default())))
-        .clone()
+        .clone();
+    if locks.by_raw.len() < 1024 {
+        locks.by_raw.insert(path.to_path_buf(), Arc::clone(&entry));
+    }
+    entry
 }
 
 /// Scan the WAL, opening the file for reading. Callers already holding a
