@@ -1461,6 +1461,9 @@ impl IndexStore {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
+            #[cfg(windows)]
+            std::thread::yield_now();
+            #[cfg(not(windows))]
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
         true

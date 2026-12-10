@@ -1214,11 +1214,25 @@ impl RedDBRuntime {
         // keeps `body` as the single source of truth. Reflect non-body SET
         // assignments into `body` as patch operations so dotted paths update
         // nested JSON instead of becoming literal top-level keys.
-        let is_document_collection = db
+        let declared_model = db
             .collection_contract(&collection)
-            .map(|contract| contract.declared_model == crate::catalog::CollectionModel::Document)
-            .unwrap_or(false);
-        let kv_key = if row.get_field("value").is_some() || row.columns.len() >= 2 {
+            .map(|contract| contract.declared_model);
+        let is_document_collection = matches!(
+            declared_model,
+            Some(crate::catalog::CollectionModel::Document)
+        );
+        let is_table_collection =
+            matches!(declared_model, Some(crate::catalog::CollectionModel::Table));
+        // Only preserve the implicit KV `key` column on KeyValue collections or
+        // legacy schemaless KV rows — NEVER on SQL tables (`CollectionModel::Table`),
+        // where injecting a synthetic `"key"` field corrupts the row and forces
+        // columnar `RowData` (`Arc<RowSchema>`) into an unshared `HashMap`.
+        let is_kv_row = !is_table_collection
+            && !is_document_collection
+            && (matches!(declared_model, Some(crate::catalog::CollectionModel::Kv))
+                || (row.get_field("key").is_some() && row.get_field("value").is_some())
+                || (row.schema.is_none() && row.named.is_none() && row.columns.len() >= 2));
+        let kv_key = if is_kv_row {
             row.get_field("key")
                 .cloned()
                 .or_else(|| row.columns.first().cloned())
@@ -1417,7 +1431,7 @@ impl RedDBRuntime {
         // Fence the in-memory change and its WAL append together. Otherwise a
         // checkpoint can copy a new transaction's rows or truncate a concurrent
         // autocommit's WAL before those rows belong to its frozen generation.
-        let _publication = store.vault_publication_lock.lock();
+        let publication = store.vault_publication_lock.lock();
         let collection = &applied[0].collection;
         let Some(manager) = store.get_collection(collection) else {
             return Err(crate::RedDBError::NotFound(format!(
@@ -1441,6 +1455,11 @@ impl RedDBRuntime {
         // Check the whole chunk before installing its first version. An explicit
         // writer may have claimed a preimage after the UPDATE selected its targets.
         self.check_autocommit_update_predecessors(&manager, epoch, applied)?;
+        let can_defer_embedded_wait = applied.len() == 1
+            && applied[0].replaced_entity.is_some()
+            && applied[0].autocommit_update.is_some()
+            && self.current_xid().is_none()
+            && !crate::storage::UnifiedStore::deferred_store_wal_capture_active();
         for item in applied {
             if let Some(old_version) = item.replaced_entity.as_ref() {
                 let mut old_version = manager
@@ -1472,16 +1491,73 @@ impl RedDBRuntime {
                         "missing autocommit update WAL scope".into(),
                     ));
                 }
-                if let Err(error) = store.install_versioned_table_row_update(
-                    collection,
-                    old_version.clone(),
-                    item.entity.clone(),
-                    if item.persist_metadata {
-                        item.metadata.as_ref()
-                    } else {
-                        None
-                    },
-                ) {
+                let persist_outcome = if can_defer_embedded_wait {
+                    match store.install_versioned_table_row_update_enqueued(
+                        collection,
+                        old_version.clone(),
+                        item.entity.clone(),
+                        if item.persist_metadata {
+                            item.metadata.as_ref()
+                        } else {
+                            None
+                        },
+                    ) {
+                        Ok(Some((mut pending, actions))) => {
+                            // Release `vault_publication_lock` before awaiting the
+                            // embedded group-commit fsync so concurrent autocommit
+                            // writers coalesce into one durable WAL publication.
+                            drop(publication);
+                            let res = store.complete_grouped_actions(&mut pending, &actions);
+                            if let Err(error) = res {
+                                if let Some(update) = &item.autocommit_update {
+                                    let changed = manager.get_with(old_version.id, |old| {
+                                        epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch))
+                                            == update.xid
+                                    }) == Some(true);
+                                    if changed {
+                                        let topology = self
+                                            .index_store_ref()
+                                            .collection_topology_lock(collection);
+                                        if let Err(undo) = self.revive_versioned_update(
+                                            collection,
+                                            old_version.id,
+                                            item.entity.id,
+                                            update.xid,
+                                            item.replaced_entity_previous_xmax,
+                                            topology.read_recursive(),
+                                        ) {
+                                            tracing::error!(
+                                                %undo,
+                                                "failed to undo incomplete autocommit update"
+                                            );
+                                        }
+                                    }
+                                }
+                                return Err(crate::RedDBError::Internal(error.to_string()));
+                            }
+                            if let Some(update) = &item.autocommit_update {
+                                crate::runtime::mvcc_lifecycle::publish_autocommit_update(
+                                    self, item, update,
+                                );
+                            }
+                            return Ok(());
+                        }
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    store.install_versioned_table_row_update(
+                        collection,
+                        old_version.clone(),
+                        item.entity.clone(),
+                        if item.persist_metadata {
+                            item.metadata.as_ref()
+                        } else {
+                            None
+                        },
+                    )
+                };
+                if let Err(error) = persist_outcome {
                     if let Some(update) = &item.autocommit_update {
                         let changed = manager.get_with(old_version.id, |old| {
                             epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == update.xid

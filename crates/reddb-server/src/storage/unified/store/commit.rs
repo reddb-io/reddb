@@ -2010,8 +2010,13 @@ impl StoreCommitCoordinator {
         max_wal_bytes: u64,
     ) {
         let (state_lock, cond) = &*state;
+        // Observed concurrent writers from the previous drain cycle: lone
+        // writers flush immediately with zero timer stall, while concurrent
+        // bursts coalesce cleanly within `window`.
+        let mut recent_writers: Option<(usize, Instant)> = None;
+        let adaptive_sub_ms = window < Duration::from_millis(1);
         loop {
-            let target_lsn = {
+            let (target_lsn, started) = {
                 let mut guard = state_lock.lock();
 
                 while !guard.shutdown && guard.pending_target_lsn <= guard.durable_lsn {
@@ -2022,35 +2027,60 @@ impl StoreCommitCoordinator {
                     return;
                 }
 
+                let started = Instant::now();
+                let target_stmts = if adaptive_sub_ms {
+                    recent_writers
+                        .filter(|(_, until)| started <= *until)
+                        .map_or(1, |(writers, _)| writers.min(max_statements))
+                } else {
+                    max_statements
+                };
+
                 let immediate = window.is_zero()
-                    || guard.pending_statements >= max_statements
+                    || guard.pending_statements >= target_stmts
                     || guard.pending_wal_bytes >= max_wal_bytes;
 
                 if !immediate {
-                    let deadline = guard.first_pending_at.unwrap_or_else(Instant::now) + window;
-                    let now = Instant::now();
-                    if now < deadline {
+                    let deadline = guard.first_pending_at.unwrap_or(started) + window;
+                    loop {
+                        let now = Instant::now();
+                        if now >= deadline
+                            || guard.pending_statements >= target_stmts
+                            || guard.pending_wal_bytes >= max_wal_bytes
+                        {
+                            break;
+                        }
                         let timeout = deadline.saturating_duration_since(now);
+                        #[cfg(windows)]
+                        if timeout <= Duration::from_millis(2) {
+                            // Windows `Condvar::wait_for` rounds sub-ms waits up to
+                            // the 15.625 ms kernel tick. Yield briefly instead so
+                            // microsecond group-commit windows never stall 78x longer.
+                            drop(guard);
+                            std::thread::yield_now();
+                            guard = state_lock.lock();
+                            if guard.shutdown {
+                                return;
+                            }
+                            if guard.pending_target_lsn <= guard.durable_lsn {
+                                break;
+                            }
+                            continue;
+                        }
                         let _ = cond.wait_for(&mut guard, timeout);
                         if guard.shutdown {
                             return;
                         }
                         if guard.pending_target_lsn <= guard.durable_lsn {
-                            continue;
+                            break;
                         }
-                        let should_wait_again = guard.pending_statements < max_statements
-                            && guard.pending_wal_bytes < max_wal_bytes
-                            && guard
-                                .first_pending_at
-                                .map(|first| first.elapsed() < window)
-                                .unwrap_or(false);
-                        if should_wait_again {
-                            continue;
-                        }
+                    }
+                    if guard.pending_target_lsn <= guard.durable_lsn {
+                        continue;
                     }
                 }
 
-                guard.pending_target_lsn
+                (guard.pending_target_lsn, started)
             };
 
             // Drain the current epoch even when reset is waiting: outstanding
@@ -2065,6 +2095,7 @@ impl StoreCommitCoordinator {
             // starting at `wal.current_lsn()` — no gaps, no leftover
             // handling.
             let batches = queue.drain_sorted();
+            let drained_count = batches.len();
 
             let sync_result = {
                 let mut wal = wal.lock();
@@ -2109,11 +2140,24 @@ impl StoreCommitCoordinator {
             match sync_result {
                 Ok(durable_lsn) => {
                     guard.durable_lsn = durable_lsn;
-                    if !more_pending {
+                    let overlapping_writers = if more_pending {
+                        drained_count.saturating_add(guard.pending_statements.max(1))
+                    } else {
                         guard.pending_statements = 0;
                         guard.pending_wal_bytes = 0;
                         guard.first_pending_at = None;
-                    }
+                        drained_count
+                    };
+                    let now = Instant::now();
+                    recent_writers = if overlapping_writers > 1 {
+                        let hold = now
+                            .saturating_duration_since(started)
+                            .max(Duration::from_millis(5));
+                        now.checked_add(hold)
+                            .map(|until| (overlapping_writers, until))
+                    } else {
+                        None
+                    };
                     guard.last_error = None;
                     let _ = target_lsn;
                 }
@@ -2140,7 +2184,7 @@ impl Drop for StoreCommitCoordinator {
     }
 }
 
-pub(super) struct PendingResultCacheAppend {
+pub(crate) struct PendingResultCacheAppend {
     pending: crate::storage::embedded::PendingEmbeddedAppend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
@@ -2493,7 +2537,7 @@ impl UnifiedStore {
             .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))
     }
 
-    pub(super) fn complete_grouped_actions(
+    pub(crate) fn complete_grouped_actions(
         &self,
         pending: &mut PendingResultCacheAppend,
         actions: &[StoreWalAction],

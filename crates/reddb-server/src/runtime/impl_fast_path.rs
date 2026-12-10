@@ -11,7 +11,9 @@ use super::execution_context::{
 use super::impl_core::has_scope_override_active;
 use super::mvcc::current_connection_id;
 use super::*;
-use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, Filter, Projection, QueryExpr, TableSource};
+use reddb_rql::ast::{
+    BinOp, CompareOp, Expr, FieldRef, Filter, Projection, QueryExpr, TableSource,
+};
 use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 use reddb_types::{DataType, Value};
 
@@ -120,9 +122,15 @@ fn coerce_point_param<'a>(
         }
         (Some(DataType::Text), Value::Text(_)) => Some(Cow::Borrowed(param)),
         (Some(DataType::Boolean), Value::Boolean(_)) => Some(Cow::Borrowed(param)),
-        (None, Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_) | Value::Text(_) | Value::Uuid(_) | Value::Boolean(_)) => {
-            Some(Cow::Borrowed(param))
-        }
+        (
+            None,
+            Value::Integer(_)
+            | Value::BigInt(_)
+            | Value::UnsignedInteger(_)
+            | Value::Text(_)
+            | Value::Uuid(_)
+            | Value::Boolean(_),
+        ) => Some(Cow::Borrowed(param)),
         _ => None,
     }
 }
@@ -348,7 +356,10 @@ impl RedDBRuntime {
                             field: FieldRef::TableColumn { table, column },
                             ..
                         },
-                    ) if matches_table(table) && !column.contains('.') && !column.starts_with('_') => {
+                    ) if matches_table(table)
+                        && !column.contains('.')
+                        && !column.starts_with('_') =>
+                    {
                         column.clone()
                     }
                     _ => return None,
@@ -420,7 +431,9 @@ impl RedDBRuntime {
                         out_col_indices.push(si);
                     }
                 }
-                Projection::Column(col) if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') => {
+                Projection::Column(col)
+                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
+                {
                     let si = row_schema.iter().position(|c| c == col)?;
                     out_columns.push(col.clone());
                     out_schema_names.push(Arc::from(col.as_str()));
@@ -435,7 +448,9 @@ impl RedDBRuntime {
                     out_col_indices.push(si);
                 }
                 Projection::Field(FieldRef::TableColumn { table, column }, alias)
-                    if matches_table(table) && !column.contains('.') && !column.starts_with('_') =>
+                    if matches_table(table)
+                        && !column.contains('.')
+                        && !column.starts_with('_') =>
                 {
                     let si = row_schema.iter().position(|c| c == column)?;
                     let label = alias
@@ -595,7 +610,7 @@ impl RedDBRuntime {
         if fallback {
             return None;
         }
-        if records.is_empty() && !snap_mgr.is_idle_for_point_read() {
+        if (!plan.is_unique_index || records.is_empty()) && !snap_mgr.is_idle_for_point_read() {
             return None;
         }
         if idx_store.indexed_mutation_generation_for(&plan.table) != gen_before {
@@ -922,5 +937,216 @@ mod tests {
             })
             .sum();
         assert_eq!(total_cnt, 2_000);
+    }
+
+    #[test]
+    fn sql_table_update_preserves_columnar_schema_and_direct_join_fast_path() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query(
+            "CREATE TABLE upd_orgs (id BIGINT PRIMARY KEY, plan VARCHAR(32) NOT NULL)",
+        )
+        .expect("create orgs");
+        rt.execute_query(
+            "CREATE TABLE upd_items (\
+                id BIGINT PRIMARY KEY, \
+                org_id BIGINT NOT NULL, \
+                score DOUBLE PRECISION NOT NULL, \
+                title VARCHAR(128) NOT NULL\
+            )",
+        )
+        .expect("create items");
+        rt.execute_query("INSERT INTO upd_orgs (id, plan) VALUES (1, 'pro'), (2, 'enterprise')")
+            .expect("insert orgs");
+        rt.execute_query(
+            "INSERT INTO upd_items (id, org_id, score, title) VALUES \
+             (1, 1, 100.0, 'a'), (2, 1, 600.0, 'b'), (3, 2, 700.0, 'c')",
+        )
+        .expect("insert items");
+
+        // Perform SQL UPDATEs — previously `kv_key` injected a phantom `"key"`
+        // field and downgraded `RowData` from shared `Arc<RowSchema>` to `HashMap`.
+        rt.execute_query("UPDATE upd_items SET score = 800.0 WHERE id = 1")
+            .expect("update id=1");
+        rt.execute_query("UPDATE upd_items SET score = 900.0 WHERE id = 3")
+            .expect("update id=3");
+
+        let store = rt.db().store();
+        let mgr = store.get_collection("upd_items").expect("upd_items mgr");
+        let expected_schema = mgr.column_schema().expect("column schema");
+        let mut live_checked = 0usize;
+        mgr.scan_for_each(None, |entity| {
+            if entity.xmax != 0 {
+                return true;
+            }
+            let row = entity
+                .data
+                .as_row()
+                .expect("SQL table row must remain EntityData::Row after UPDATE");
+            assert!(
+                row.named.is_none(),
+                "UPDATE must not downgrade columnar RowData into row.named HashMap: {:?}",
+                row.named
+            );
+            assert!(
+                row.get_field("key").is_none(),
+                "UPDATE must not inject synthetic 'key' column into SQL table"
+            );
+            assert!(
+                row.schema
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &expected_schema)),
+                "UPDATE must preserve shared Arc<RowSchema>"
+            );
+            live_checked += 1;
+            true
+        });
+        assert_eq!(live_checked, 3);
+
+        // Updated row lookup must still hit the compiled fast path & return updated value.
+        let fast = rt
+            .try_fast_param_indexed_lookup(
+                "SELECT id, score, title FROM upd_items WHERE id = $1",
+                &[Value::BigInt(1)],
+            )
+            .expect("fast point lookup must stay eligible after UPDATE")
+            .expect("lookup ok");
+        assert_eq!(fast.result.records.len(), 1);
+        assert_eq!(
+            fast.result.records[0].get("score"),
+            Some(&Value::Float(800.0))
+        );
+
+        // Direct INNER JOIN + WHERE + GROUP BY must return exact updated aggregates.
+        let join = rt
+            .execute_query(
+                "SELECT o.plan AS plan, COUNT(*) AS cnt, AVG(i.score) AS avg_s \
+                 FROM upd_items i INNER JOIN upd_orgs o ON i.org_id = o.id \
+                 WHERE i.score > 500.0 GROUP BY o.plan",
+            )
+            .expect("join after update");
+        assert_eq!(join.result.records.len(), 2);
+        let mut by_plan = std::collections::HashMap::new();
+        for rec in &join.result.records {
+            let plan = match rec.get("plan") {
+                Some(Value::Text(s)) => s.to_string(),
+                other => panic!("unexpected plan: {other:?}"),
+            };
+            let cnt = match rec.get("cnt") {
+                Some(Value::Integer(n)) => *n,
+                Some(Value::BigInt(n)) => *n,
+                other => panic!("unexpected cnt: {other:?}"),
+            };
+            by_plan.insert(plan, cnt);
+        }
+        assert_eq!(by_plan.get("pro"), Some(&2));
+        assert_eq!(by_plan.get("enterprise"), Some(&1));
+    }
+
+    #[test]
+    fn fast_point_lookup_stays_lock_free_on_untouched_rows_under_active_writer() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE TABLE conc_pk (id BIGINT PRIMARY KEY, name TEXT)")
+            .expect("create");
+        rt.execute_query("INSERT INTO conc_pk (id, name) VALUES (1, 'one'), (2, 'two')")
+            .expect("seed");
+
+        // Warm fast path cache.
+        let sql = "SELECT id, name FROM conc_pk WHERE id = $1";
+        let warm = rt
+            .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
+            .expect("warm fast path")
+            .expect("warm ok");
+        assert_eq!(warm.result.records.len(), 1);
+
+        // Simulate an active concurrent writer XID.
+        let snap_mgr = rt.snapshot_manager();
+        let active_xid = snap_mgr.begin();
+
+        // Reading untouched row id=2 via unique PK fast path must succeed without
+        // blocking or falling back even while `active_xid` is in flight.
+        let hit = rt
+            .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
+            .expect("unique PK lookup of untouched row must stay on fast path under active writer")
+            .expect("hit ok");
+        assert_eq!(hit.result.records.len(), 1);
+        assert_eq!(hit.result.records[0].get("name"), Some(&Value::text("two")));
+
+        // `await_real_writers_of` must wake via Condvar promptly on commit.
+        let snap_mgr_bg = Arc::clone(&snap_mgr);
+        let t0 = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            snap_mgr_bg.commit(active_xid);
+        });
+        assert!(snap_mgr.await_real_writers_of("conc_pk", std::time::Duration::from_secs(2)));
+        handle.join().expect("join writer");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "Condvar wakeup took unexpectedly long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn serverless_paged_vacuum_full_after_updates_and_80pct_delete_shrinks_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("svl_vac.rdb");
+        let opts = crate::RedDBOptions::persistent(&db_path)
+            .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
+            .expect("serverless profile");
+        let rt = RedDBRuntime::with_options(opts).expect("open serverless");
+
+        rt.execute_query(
+            "CREATE TABLE sv_items (\
+                id BIGINT PRIMARY KEY, \
+                org_id BIGINT NOT NULL, \
+                score DOUBLE PRECISION NOT NULL, \
+                payload TEXT NOT NULL\
+            )",
+        )
+        .expect("create");
+        rt.execute_query("CREATE INDEX sv_items_org_score_idx ON sv_items (org_id, score)")
+            .expect("index");
+
+        for base in (1..=2_000i64).step_by(500) {
+            let mut vals = Vec::with_capacity(500);
+            for i in base..=(base + 499) {
+                vals.push(format!(
+                    "({i}, {}, {:.1}, 'payload-record-number-{i}-padding-for-multi-page-btree')",
+                    (i % 50) + 1,
+                    (i % 1000) as f64
+                ));
+            }
+            rt.execute_query(&format!(
+                "INSERT INTO sv_items (id, org_id, score, payload) VALUES {}",
+                vals.join(", ")
+            ))
+            .expect("insert 500");
+        }
+        rt.execute_query("VACUUM FULL").expect("initial compact");
+        let size_full = std::fs::metadata(&db_path).expect("meta full").len();
+
+        for i in 1..=30i64 {
+            rt.execute_query(&format!(
+                "UPDATE sv_items SET score = {}.5 WHERE id = {i}",
+                i * 10
+            ))
+            .expect("update");
+        }
+        rt.execute_query("DELETE FROM sv_items WHERE id > 400")
+            .expect("delete 80%");
+        rt.execute_query("VACUUM FULL").expect("vacuum full");
+
+        let cnt = rt
+            .execute_query("SELECT COUNT(*) AS cnt FROM sv_items")
+            .expect("count");
+        assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(400)));
+
+        let size_after = std::fs::metadata(&db_path).expect("meta after").len();
+        assert!(
+            size_after < size_full,
+            "serverless VACUUM FULL after UPDATE + 80% DELETE must shrink .rdb \
+             (before={size_full} bytes, after={size_after} bytes)"
+        );
     }
 }

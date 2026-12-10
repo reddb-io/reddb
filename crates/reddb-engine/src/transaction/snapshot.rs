@@ -125,6 +125,13 @@ pub struct SnapshotManager {
     replays_changes: std::sync::atomic::AtomicBool,
     visibility_revision: AtomicU64,
     state: parking_lot::RwLock<ManagerState>,
+    /// Count of threads currently parked in `await_real_writers_of`.
+    /// Keeps `commit()`/`rollback()` completely wait-free when nobody waits.
+    active_waiters: std::sync::atomic::AtomicUsize,
+    /// Condition variable notified on writer commit/rollback so waiters wake
+    /// in microseconds instead of sleeping on the OS timer quantum.
+    active_wait_mu: parking_lot::Mutex<u64>,
+    active_wait_cv: parking_lot::Condvar,
     /// Reservation window for the autocommit pool. A single
     /// `parking_lot::Mutex` protects two `u64`s — `next` (next xid to
     /// hand out) and `end` (exclusive upper bound). When `next == end`
@@ -243,8 +250,20 @@ impl SnapshotManager {
             replays_changes: std::sync::atomic::AtomicBool::new(false),
             visibility_revision: AtomicU64::new(0),
             state: parking_lot::RwLock::new(ManagerState::default()),
+            active_waiters: std::sync::atomic::AtomicUsize::new(0),
+            active_wait_mu: parking_lot::Mutex::new(0),
+            active_wait_cv: parking_lot::Condvar::new(),
             // Pool starts empty — first caller triggers a refill.
             autocommit_pool: parking_lot::Mutex::new(AutocommitPool::default()),
+        }
+    }
+
+    #[inline]
+    fn notify_active_waiters(&self) {
+        if self.active_waiters.load(Ordering::Acquire) > 0 {
+            let mut seq = self.active_wait_mu.lock();
+            *seq = seq.wrapping_add(1);
+            self.active_wait_cv.notify_all();
         }
     }
 
@@ -437,14 +456,32 @@ impl SnapshotManager {
                     .is_none_or(|scope| &**scope == collection)
             })
         };
+        if !pending() {
+            return true;
+        }
+        struct WaiterGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.active_waiters.fetch_add(1, Ordering::AcqRel);
+        let _guard = WaiterGuard(&self.active_waiters);
+
         let deadline = std::time::Instant::now() + wait;
-        while pending() {
+        loop {
+            let seq = *self.active_wait_mu.lock();
+            if !pending() {
+                return true;
+            }
             if std::time::Instant::now() >= deadline {
                 return false;
             }
-            std::thread::sleep(std::time::Duration::from_micros(200));
+            let mut mu = self.active_wait_mu.lock();
+            if *mu == seq {
+                let _ = self.active_wait_cv.wait_until(&mut mu, deadline);
+            }
         }
-        true
     }
 
     /// [`real_writer_began_after`](Self::real_writer_began_after) for a
@@ -550,6 +587,10 @@ impl SnapshotManager {
             ssi.committed = true;
         }
         Self::prune_serializable_state(&mut state);
+        drop(state);
+        if was_active {
+            self.notify_active_waiters();
+        }
     }
 
     /// Allocate an xid that is *born committed* — for autocommit
@@ -623,6 +664,10 @@ impl SnapshotManager {
             ssi.outgoing_rw.remove(&xid);
         }
         Self::prune_serializable_state(&mut state);
+        drop(state);
+        if was_active {
+            self.notify_active_waiters();
+        }
     }
 
     pub fn begin_serializable(&self, xid: Xid) {
@@ -778,23 +823,21 @@ impl SnapshotManager {
         self.state.read().active.contains(&xid)
     }
 
-    /// Lock-free / read-locked autocommit visibility check for point reads.
+    /// Read-locked autocommit visibility check for point reads.
     ///
-    /// Returns `Some(true)` if no active write transactions exist (and replay is
-    /// inactive) and `(xmin, xmax)` is visible; `Some(false)` if deleted/aborted;
-    /// `None` if any active transaction or replay requires a full snapshot.
+    /// Evaluates exact MVCC visibility for `(xmin, xmax)` under `state.read()`
+    /// without allocating a `Snapshot` or acquiring `state.write()`, even while
+    /// concurrent writers are active on other rows. Returns `None` only when
+    /// WAL replay mode requires a full snapshot.
     pub fn try_autocommit_point_visible(&self, xmin: Xid, xmax: Xid) -> Option<bool> {
         if self.replays_changes.load(Ordering::Acquire) {
             return None;
         }
         let state = self.state.read();
-        if !state.active.is_empty() {
-            return None;
-        }
-        if xmin != XID_NONE && state.aborted.contains(&xmin) {
+        if xmin != XID_NONE && (state.active.contains(&xmin) || state.aborted.contains(&xmin)) {
             return Some(false);
         }
-        if xmax != XID_NONE && !state.aborted.contains(&xmax) {
+        if xmax != XID_NONE && !state.active.contains(&xmax) && !state.aborted.contains(&xmax) {
             return Some(false);
         }
         Some(true)

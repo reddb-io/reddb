@@ -2981,15 +2981,19 @@ impl UnifiedStore {
         // pages freed into the freelist on checkpoint N+1 once no live superblock
         // can still reference the old root.
         if !self.retired_btrees.lock().is_empty() {
+            let _ = pager.sort_in_memory_freelist_lowest_first();
             self.persist()?;
         }
 
         let _ = pager
-            .truncate_trailing_free_pages()
+            .consolidate_and_truncate_free_pages()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
 
         let repack_spec = target.unwrap_or("*");
-        for pass in 0..2u8 {
+        let pages_at_loop_start = pager
+            .page_count()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        for pass in 0..3u8 {
             let had_free_before = pager
                 .has_free_pages()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
@@ -2999,7 +3003,29 @@ impl UnifiedStore {
             let pages_before = pager
                 .page_count()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let free_before = pager
+                .free_page_count()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let allocatable_before = pages_before
+                .saturating_sub(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
 
+            // When fewer than half of the allocatable pages are free on pass 0
+            // (e.g. a clean reopened DB or a fragmented DB with < 50% free),
+            // allocating into low free holes creates a 2-cycle where pass 1
+            // must reuse the same high slots. Evacuating pass 0 to the tail
+            // (never on pass >= 1) frees 100% of low slots so pass 1 packs
+            // every live tree at the front and truncates cleanly.
+            let evacuate_pass = pass == 0
+                && allocatable_before > 0
+                && free_before.saturating_mul(2) < allocatable_before;
+            let _evacuate_guard = evacuate_pass.then(|| pager.evacuate_to_tail_guard());
+
+            // Order in-memory free pages lowest-first so repacked live trees and
+            // the new catalog manifest relocate into the lowest free slots,
+            // freeing high-page-ID tails for physical truncation.
+            if !evacuate_pass {
+                let _ = pager.sort_in_memory_freelist_lowest_first();
+            }
             self.persist_checkpoint(
                 false,
                 None,
@@ -3008,16 +3034,59 @@ impl UnifiedStore {
                 &HashMap::new(),
             )?;
             if !self.retired_btrees.lock().is_empty() {
+                if !evacuate_pass {
+                    let _ = pager.sort_in_memory_freelist_lowest_first();
+                }
                 self.persist()?;
             }
+            drop(_evacuate_guard);
             let _ = pager
-                .truncate_trailing_free_pages()
+                .consolidate_and_truncate_free_pages()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+
+            // If the catalog manifest root itself ended up pinned at the very
+            // tail of the file while lower free pages exist, one lightweight
+            // persist relocates only the 16 KiB manifest page downward and
+            // unlocks the contiguous tail for truncation.
+            if !evacuate_pass {
+                let page_count = pager
+                    .page_count()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let manifest_page = pager
+                    .manifest_page_id()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let has_free_now = pager
+                    .has_free_pages()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                if has_free_now && manifest_page + 1 == page_count {
+                    let _ = pager.sort_in_memory_freelist_lowest_first();
+                    self.persist()?;
+                    let _ = pager
+                        .truncate_trailing_free_pages()
+                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                }
+            }
 
             let pages_after = pager
                 .page_count()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            if had_free_before && pages_after < pages_before {
+            let still_has_free = pager
+                .has_free_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let free_after = pager
+                .free_page_count()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            // Never stop right after an evacuation pass (the next pass packs
+            // the tail back down). Otherwise stop once no free pages remain,
+            // once the file shrank to/below loop start with < 25% free holes,
+            // or once a relocation pass stops reducing the page count.
+            if !evacuate_pass
+                && (!still_has_free
+                    || (pages_after <= pages_at_loop_start
+                        && pages_after < pages_before
+                        && free_after.saturating_mul(4) < pages_after)
+                    || (pass >= 1 && pages_after >= pages_before))
+            {
                 break;
             }
         }
@@ -3168,8 +3237,7 @@ impl UnifiedStore {
         let excluded = Arc::new(excluded);
         for (name, manager) in collections.iter() {
             super::checkpoint_delta::take_declined();
-            let repack =
-                repack_collection == Some(name.as_str()) || repack_collection == Some("*");
+            let repack = repack_collection == Some(name.as_str()) || repack_collection == Some("*");
             let mut version = CheckpointVersion {
                 manager: Arc::downgrade(manager),
                 segments: manager.checkpoint_revisions(),
