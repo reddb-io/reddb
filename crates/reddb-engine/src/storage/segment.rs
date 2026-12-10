@@ -2184,21 +2184,14 @@ impl GrowingSegment {
             self.use_flat = true;
         }
 
-        // Collect zone-update values per column position, not per
-        // (row, col). The old code did `col.to_string()` + HashMap
-        // probe per cell — 15 cols × 25k rows = 375K String
-        // allocations per bulk_insert call for the typed_insert bench.
-        //
-        // New shape: accumulate `Vec<Value>` per column index; after
-        // the scan, walk each non-empty column exactly once, resolve
-        // its name via the shared schema, and apply all observations
-        // under a single HashMap entry. 375K allocs → ~ncols allocs.
-        let mut columnar_zone_updates: Vec<Vec<Value>> = Vec::new();
+        // Track streaming (min, max) ColZone per column position instead of
+        // cloning every cell into `Vec<Vec<Value>>`. A 25k × 15-col batch now
+        // clones only O(log N) boundary updates instead of 375k values.
+        let mut columnar_zones: Vec<Option<ColZone>> = Vec::new();
         let mut columnar_schema: Option<std::sync::Arc<Vec<String>>> = None;
-        // Named-row fallback (non-prevalidated path) still uses the
-        // per-cell vec — these rows don't share a schema, so there's
-        // no columnar shortcut.
-        let mut named_zone_updates: Vec<(String, Value)> = Vec::new();
+        // Named-row fallback (non-prevalidated path) keeps streaming per-column
+        // zones keyed by column name when rows do not share a schema.
+        let mut named_zones: HashMap<String, ColZone> = HashMap::new();
 
         // Payload bytes for the whole batch, applied with one atomic add.
         // `bulk_insert` used to skip memory tracking entirely, which left the
@@ -2215,21 +2208,28 @@ impl GrowingSegment {
                 batch_bytes += Self::estimate_entity_size(&entity);
                 if let EntityData::Row(row) = &entity.data {
                     if row.schema.is_some() && !row.columns.is_empty() {
-                        if columnar_zone_updates.is_empty() {
-                            columnar_zone_updates = vec![Vec::with_capacity(n); row.columns.len()];
+                        if columnar_zones.is_empty() {
+                            columnar_zones = vec![None; row.columns.len()];
                             columnar_schema = row.schema.clone();
                         }
                         for (ci, val) in row.columns.iter().enumerate() {
                             if !matches!(val, Value::Null) {
-                                if let Some(bucket) = columnar_zone_updates.get_mut(ci) {
-                                    bucket.push(val.clone());
+                                if let Some(slot) = columnar_zones.get_mut(ci) {
+                                    match slot {
+                                        Some(zone) => zone.update(val),
+                                        None => *slot = Some(ColZone::new(val.clone())),
+                                    }
                                 }
                             }
                         }
                     } else {
                         for (col, val) in row.iter_fields() {
                             if !matches!(val, Value::Null) {
-                                named_zone_updates.push((col.to_string(), val.clone()));
+                                if let Some(zone) = named_zones.get_mut(col) {
+                                    zone.update(val);
+                                } else {
+                                    named_zones.insert(col.to_string(), ColZone::new(val.clone()));
+                                }
                             }
                         }
                     }
@@ -2276,7 +2276,11 @@ impl GrowingSegment {
                 if let EntityData::Row(row) = &entity.data {
                     for (col, val) in row.iter_fields() {
                         if !matches!(val, Value::Null) {
-                            named_zone_updates.push((col.to_string(), val.clone()));
+                            if let Some(zone) = named_zones.get_mut(col) {
+                                zone.update(val);
+                            } else {
+                                named_zones.insert(col.to_string(), ColZone::new(val.clone()));
+                            }
                         }
                     }
                 }
@@ -2286,46 +2290,51 @@ impl GrowingSegment {
             self.entities.extend(pairs);
         }
 
-        // Apply the accumulated zone updates.
-        // Columnar path: one `col_zones.entry` call per column (not
-        // per cell). Named-fallback path: unchanged.
-        if !columnar_zone_updates.is_empty() {
+        // Apply the accumulated streaming zone summaries.
+        if !columnar_zones.is_empty() {
             let schema = columnar_schema.as_ref();
-            for (ci, values) in columnar_zone_updates.into_iter().enumerate() {
-                if values.is_empty() {
+            for (ci, maybe_zone) in columnar_zones.into_iter().enumerate() {
+                let Some(batch_zone) = maybe_zone else {
                     continue;
-                }
+                };
                 let Some(col_name) = schema.and_then(|s| s.get(ci)) else {
                     continue;
                 };
-                // Enter the HashMap once per column. `raw_entry_mut`
-                // avoids the String::clone when the column already
-                // exists in the map — but that's nightly-only, so we
-                // pay one `clone()` per call-per-column (ncols total)
-                // instead of the old ncols×nrows.
-                let mut iter = values.into_iter();
-                if let Some(first) = iter.next() {
-                    let previous = self
-                        .col_zones
-                        .get(col_name)
-                        .map_or(0, ColZone::payload_bytes);
-                    let zone = self
-                        .col_zones
-                        .entry(col_name.clone())
-                        .and_modify(|z| z.update(&first))
-                        .or_insert_with(|| ColZone::new(first));
-                    for v in iter {
-                        zone.update(&v);
-                    }
-                    self.zone_payload_bytes = self
-                        .zone_payload_bytes
-                        .saturating_sub(previous)
-                        .saturating_add(zone.payload_bytes());
-                }
+                let previous = self
+                    .col_zones
+                    .get(col_name)
+                    .map_or(0, ColZone::payload_bytes);
+                let zone = self
+                    .col_zones
+                    .entry(col_name.clone())
+                    .and_modify(|z| {
+                        z.update(&batch_zone.min);
+                        z.update(&batch_zone.max);
+                    })
+                    .or_insert(batch_zone);
+                self.zone_payload_bytes = self
+                    .zone_payload_bytes
+                    .saturating_sub(previous)
+                    .saturating_add(zone.payload_bytes());
             }
         }
-        for (col, val) in named_zone_updates {
-            self.update_column_zone(&col, &val);
+        for (col_name, batch_zone) in named_zones {
+            let previous = self
+                .col_zones
+                .get(&col_name)
+                .map_or(0, ColZone::payload_bytes);
+            let zone = self
+                .col_zones
+                .entry(col_name)
+                .and_modify(|z| {
+                    z.update(&batch_zone.min);
+                    z.update(&batch_zone.max);
+                })
+                .or_insert(batch_zone);
+            self.zone_payload_bytes = self
+                .zone_payload_bytes
+                .saturating_sub(previous)
+                .saturating_add(zone.payload_bytes());
         }
 
         self.add_memory(batch_bytes);
@@ -2599,8 +2608,13 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn should_seal(&self, config: &SegmentConfig) -> bool {
-        // Check entity count
-        if self.entities.len() >= config.max_entities {
+        // Check entity count across both HashMap and flat-mode storage.
+        let live_entities = self.entities.len()
+            + self
+                .flat_entities
+                .len()
+                .saturating_sub(self.dead_resident_count);
+        if live_entities >= config.max_entities {
             return true;
         }
 

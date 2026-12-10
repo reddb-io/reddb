@@ -35,7 +35,7 @@
 #![allow(clippy::len_without_is_empty)] // Retain the native cache API.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
@@ -59,20 +59,22 @@ fn shard_capacity(total: usize) -> usize {
     total.div_ceil(N_SHARDS)
 }
 
-/// Per-shard bounded LRU.
+struct CachedEntry {
+    value: (String, UnifiedEntity),
+    visited: AtomicBool,
+}
+
+/// Per-shard bounded SIEVE cache.
 ///
-/// `entries` owns the values; `order` is a recency queue from oldest
-/// (front) to newest (back). On hit we move the key to the back; on miss
-/// we push and, if over capacity, pop the front.
-///
-/// We keep the implementation minimal: O(n) `retain` for the recency queue
-/// on hits is fine for our shard size (≈ 625 entries) and avoids the
-/// borrow-checker pain of a hand-rolled doubly-linked list. If we ever
-/// want true O(1), the `lru` crate is a drop-in replacement — but the
-/// hot path in #85 is the *invalidation*, not the read.
+/// `entries` owns the values plus a lock-free `AtomicBool` `visited` bit so
+/// `get()` runs under a shared **read** lock in O(1) without mutating the
+/// eviction queue or serializing concurrent readers. On capacity overflow,
+/// `insert()` sweeps `order` from `hand` (clearing `visited` on seen entries
+/// and evicting the first unvisited entry).
 struct Shard {
-    entries: HashMap<u64, (String, UnifiedEntity)>,
+    entries: HashMap<u64, CachedEntry>,
     order: VecDeque<u64>,
+    hand: usize,
     capacity: usize,
 }
 
@@ -81,34 +83,58 @@ impl Shard {
         Self {
             entries: HashMap::with_capacity(capacity),
             order: VecDeque::with_capacity(capacity),
+            hand: 0,
             capacity,
         }
     }
 
-    fn touch(&mut self, key: u64) {
-        // Move `key` to the back of the recency queue. O(n) in shard size.
-        if let Some(pos) = self.order.iter().position(|&k| k == key) {
-            self.order.remove(pos);
+    fn get_read(&self, key: u64) -> Option<(String, UnifiedEntity)> {
+        let entry = self.entries.get(&key)?;
+        if !entry.visited.load(Ordering::Relaxed) {
+            entry.visited.store(true, Ordering::Relaxed);
         }
-        self.order.push_back(key);
-    }
-
-    fn get(&mut self, key: u64) -> Option<(String, UnifiedEntity)> {
-        let value = self.entries.get(&key).cloned()?;
-        self.touch(key);
-        Some(value)
+        Some(entry.value.clone())
     }
 
     /// Insert and return the number of evicted entries (0 or 1).
     fn insert(&mut self, key: u64, value: (String, UnifiedEntity)) -> usize {
-        if self.entries.insert(key, value).is_some() {
-            self.touch(key);
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.value = value;
+            existing.visited.store(true, Ordering::Relaxed);
             return 0;
         }
+        let mut evicted = 0;
+        if self.entries.len() >= self.capacity && !self.order.is_empty() {
+            evicted = self.evict_one();
+        }
+        self.entries.insert(
+            key,
+            CachedEntry {
+                value,
+                visited: AtomicBool::new(false),
+            },
+        );
         self.order.push_back(key);
-        if self.entries.len() > self.capacity {
-            if let Some(victim) = self.order.pop_front() {
-                self.entries.remove(&victim);
+        evicted
+    }
+
+    fn evict_one(&mut self) -> usize {
+        // SIEVE sweep from `hand`: clear visited bit on visited entries, evict
+        // the first unvisited entry. At most 2 * order.len() steps.
+        while !self.order.is_empty() {
+            if self.hand >= self.order.len() {
+                self.hand = 0;
+            }
+            let candidate = self.order[self.hand];
+            let Some(entry) = self.entries.get(&candidate) else {
+                self.order.remove(self.hand);
+                continue;
+            };
+            if entry.visited.swap(false, Ordering::Relaxed) {
+                self.hand += 1;
+            } else {
+                self.order.remove(self.hand);
+                self.entries.remove(&candidate);
                 return 1;
             }
         }
@@ -119,6 +145,9 @@ impl Shard {
         if self.entries.remove(&key).is_some() {
             if let Some(pos) = self.order.iter().position(|&k| k == key) {
                 self.order.remove(pos);
+                if pos < self.hand {
+                    self.hand -= 1;
+                }
             }
             true
         } else {
@@ -130,8 +159,11 @@ impl Shard {
     where
         F: FnMut(u64, &(String, UnifiedEntity)) -> bool,
     {
-        self.entries.retain(|k, v| keep(*k, v));
+        self.entries.retain(|k, entry| keep(*k, &entry.value));
         self.order.retain(|k| self.entries.contains_key(k));
+        if self.hand >= self.order.len() {
+            self.hand = 0;
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -172,12 +204,11 @@ impl EntityCache {
 
     /// Cache lookup. Updates `hits` / `misses`.
     ///
-    /// Acquires the shard write lock on a hit (LRU touch needs it). If the
-    /// touch cost ever shows up in profiles we can split into a fast read-only
-    /// probe + deferred touch, but at shard size ≈ 625 it's not the bottleneck.
+    /// Runs under a shared shard read lock in O(1) using SIEVE's atomic
+    /// visited bit — concurrent readers never serialize on hits.
     pub fn get(&self, key: u64) -> Option<(String, UnifiedEntity)> {
-        let mut shard = self.shard_for(key).write();
-        match shard.get(key) {
+        let shard = self.shard_for(key).read();
+        match shard.get_read(key) {
             Some(v) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(v)

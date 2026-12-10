@@ -51,11 +51,12 @@ pub(crate) fn envelope_frame(
     outcome: Result<&RuntimeQueryResult, String>,
 ) -> Frame {
     match outcome {
-        Ok(result) => build_dispatch_reply_frame(
-            correlation_id,
-            MessageKind::Result,
-            json(result, &None, &None).to_string_compact().into_bytes(),
-        ),
+        Ok(result) => {
+            let mut body = String::with_capacity(256 + result.result.records.len() * 64);
+            super::query_result_json::write_runtime_query_json(result, &None, &None, &mut body)
+                .expect("writing JSON to String cannot fail");
+            build_dispatch_reply_frame(correlation_id, MessageKind::Result, body.into_bytes())
+        }
         Err(message) => build_error_frame_lossy(correlation_id, &message),
     }
 }

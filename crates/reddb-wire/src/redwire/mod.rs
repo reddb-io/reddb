@@ -43,7 +43,8 @@ pub use bulk_stream::{
     BulkStreamRowsPayload, BulkStreamStartPayload,
 };
 pub use codec::{
-    decode_frame, decode_frame_parts, encode_frame, frame_len_from_header, FrameError,
+    decode_frame, decode_frame_parts, decode_frame_parts_owned, encode_frame,
+    frame_len_from_header, FrameError,
 };
 pub use cursor::{
     decode_close_cursor_payload, decode_declare_cursor_payload, decode_fetch_payload,

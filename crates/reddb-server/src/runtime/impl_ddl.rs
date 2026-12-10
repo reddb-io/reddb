@@ -133,6 +133,11 @@ impl RedDBRuntime {
         for subscription in &contract.subscriptions {
             ensure_event_target_queue(self, &subscription.target_queue)?;
         }
+        let pk_columns = contract
+            .table_def
+            .as_ref()
+            .map(|table| table.primary_key.clone())
+            .unwrap_or_default();
         let owner = crate::runtime::impl_core::current_tenant();
         if let Some(column) = replicated_tenant_column {
             self.create_replicated_tenant_table(
@@ -194,6 +199,10 @@ impl RedDBRuntime {
                 &format!("partition.{}.column", query.name),
                 &crate::serde_json::Value::String(column.clone()),
             );
+        }
+
+        if !pk_columns.is_empty() {
+            self.ensure_primary_key_index(&query.name, &pk_columns);
         }
 
         if let Some(column) = &query.tenant_by {

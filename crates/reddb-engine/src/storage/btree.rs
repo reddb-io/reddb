@@ -920,7 +920,8 @@ fn append_leaf_cell<'a>(
 }
 
 fn can_insert_leaf(page: &Page, key: &[u8], value: &[u8]) -> bool {
-    let needed = 2 + 4 + key.len() + value.len();
+    let val_bytes = reference_dictionary::packed_insert_bytes(page, value).unwrap_or(value.len());
+    let needed = 2 + 4 + key.len() + val_bytes;
     leaf_free_bytes(page) >= needed
 }
 

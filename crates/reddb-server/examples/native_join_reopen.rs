@@ -31,9 +31,9 @@ fn fixture_value(kind: &str, large: bool, i: usize) -> Value {
         i as u64 + 1
     };
     match kind {
-        "ROWREF" => Value::RowRef(name, id),
-        "DOCREF" => Value::DocRef(name, id),
-        "VECTORREF" => Value::VectorRef(name, id),
+        "ROWREF" => Value::RowRef(name.into(), id),
+        "DOCREF" => Value::DocRef(name.into(), id),
+        "VECTORREF" => Value::VectorRef(name.into(), id),
         _ => panic!("unknown type"),
     }
 }

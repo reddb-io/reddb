@@ -352,6 +352,78 @@ fn native_store_header_and_crc_reject_bad_inputs() {
 }
 
 #[test]
+fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
+    let mut raw = encode_native_store_header(COMPACT_SNAPSHOT_VERSION);
+    for i in 0..2048u32 {
+        raw.extend_from_slice(b"RER3repeated_table_row_payload_");
+        raw.extend_from_slice(&i.to_le_bytes());
+    }
+    let expected = raw.clone();
+    let mut framed = compress_native_store_snapshot_if_smaller(raw, COMPACT_SNAPSHOT_VERSION);
+    assert!(
+        framed.len() < expected.len() / 4,
+        "repetitive compact snapshot must compress dramatically"
+    );
+    append_native_store_crc32_footer(&mut framed);
+
+    let ver = decode_native_store_header(&framed).unwrap();
+    assert_eq!(ver, COMPACT_SNAPSHOT_VERSION);
+    let decoded = native_store_payload_decoded(&framed, ver).unwrap();
+    assert_eq!(decoded.as_ref(), expected.as_slice());
+
+    // Tamper declared length (and recompute CRC) -> frame size mismatch rejected.
+    let mut bad = framed[..framed.len() - 4].to_vec();
+    bad[16..20].copy_from_slice(&999_999u32.to_le_bytes());
+    append_native_store_crc32_footer(&mut bad);
+    assert!(native_store_payload_decoded(&bad, ver).is_err());
+
+    // Small snapshots stay uncompressed zero-copy.
+    let mut small = encode_native_store_header(COMPACT_SNAPSHOT_VERSION);
+    small.extend_from_slice(b"tiny payload");
+    let small_expected = small.clone();
+    let mut small_framed =
+        compress_native_store_snapshot_if_smaller(small, COMPACT_SNAPSHOT_VERSION);
+    assert_eq!(small_framed, small_expected);
+    append_native_store_crc32_footer(&mut small_framed);
+    let small_decoded =
+        native_store_payload_decoded(&small_framed, COMPACT_SNAPSHOT_VERSION).unwrap();
+    assert!(matches!(small_decoded, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(small_decoded.as_ref(), small_expected.as_slice());
+
+    // Compact BigInt zigzag varint round-trip (tag 0xd9) across boundary values.
+    let samples = [
+        0i64,
+        1,
+        -1,
+        127,
+        -128,
+        4242,
+        -4242,
+        1_700_000_000,
+        i64::MIN,
+        i64::MAX,
+    ];
+    let mut writer = crate::native_value::StorageValueWriter::default();
+    let mut encoded = Vec::new();
+    for &n in &samples {
+        writer.write(&mut encoded, &reddb_types::Value::BigInt(n));
+    }
+    assert!(
+        encoded.len() < samples.len() * 9,
+        "small BigInts must use compact varint encoding"
+    );
+    let mut pos = 0;
+    let mut budget = crate::native_value::DecodeBudget::new(4096);
+    let mut reader =
+        crate::native_value::NativeReader::with_budget(&encoded, &mut pos, &mut budget)
+            .with_reference_names(writer.names());
+    for &n in &samples {
+        assert_eq!(reader.value().unwrap(), reddb_types::Value::BigInt(n));
+    }
+    assert_eq!(pos, encoded.len());
+}
+
+#[test]
 fn native_metadata_overflow_headers_reject_short_buffers() {
     let mut short = [0u8; METADATA_OVERFLOW_HEADER_BYTES - 1];
     assert!(encode_native_metadata_overflow_header(

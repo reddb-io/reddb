@@ -144,72 +144,45 @@ impl<'a> Parser<'a> {
         }
 
         if self.consume(&Token::Between)? {
-            if let Some(field) = lhs_field.clone() {
-                let low = self.parse_value_or_field()?;
-                self.expect(Token::And)?;
-                let high = self.parse_value_or_field()?;
-                return Ok(match (low, high) {
-                    (ValueOrField::Value(low), ValueOrField::Value(high)) => {
-                        Filter::Between { field, low, high }
-                    }
-                    (ValueOrField::Field(low_field), ValueOrField::Field(high_field)) => {
-                        Filter::And(
-                            Box::new(Filter::CompareFields {
-                                left: field.clone(),
-                                op: CompareOp::Ge,
-                                right: low_field,
-                            }),
-                            Box::new(Filter::CompareFields {
-                                left: field,
-                                op: CompareOp::Le,
-                                right: high_field,
-                            }),
-                        )
-                    }
-                    (ValueOrField::Value(low), ValueOrField::Field(high_field)) => Filter::And(
-                        Box::new(Filter::Compare {
-                            field: field.clone(),
-                            op: CompareOp::Ge,
-                            value: low,
-                        }),
-                        Box::new(Filter::CompareFields {
-                            left: field,
-                            op: CompareOp::Le,
-                            right: high_field,
-                        }),
-                    ),
-                    (ValueOrField::Field(low_field), ValueOrField::Value(high)) => Filter::And(
-                        Box::new(Filter::CompareFields {
+            let column_target = lhs_field.is_some();
+            let low = self.parse_between_bound(column_target)?;
+            self.expect(Token::And)?;
+            let high = self.parse_between_bound(column_target)?;
+            if let Some(field) = lhs_field {
+                if matches!(
+                    (&low, &high),
+                    (
+                        Expr::Column { .. },
+                        Expr::Column { .. } | Expr::Literal { .. }
+                    ) | (Expr::Literal { .. }, Expr::Column { .. })
+                ) {
+                    let compare = |op, bound| match bound {
+                        Expr::Column { field: right, .. } => Filter::CompareFields {
                             left: field.clone(),
-                            op: CompareOp::Ge,
-                            right: low_field,
-                        }),
-                        Box::new(Filter::Compare {
-                            field,
-                            op: CompareOp::Le,
-                            value: high,
-                        }),
-                    ),
-                });
+                            op,
+                            right,
+                        },
+                        Expr::Literal { value, .. } => Filter::Compare {
+                            field: field.clone(),
+                            op,
+                            value,
+                        },
+                        _ => unreachable!("checked BETWEEN bounds"),
+                    };
+                    return Ok(Filter::And(
+                        Box::new(compare(CompareOp::Ge, low)),
+                        Box::new(compare(CompareOp::Le, high)),
+                    ));
+                }
             }
 
-            let low = self.parse_filter_operand_expr()?;
-            self.expect(Token::And)?;
-            let high = self.parse_filter_operand_expr()?;
-            return Ok(Filter::CompareExpr {
-                lhs: Expr::Between {
-                    target: Box::new(lhs),
-                    low: Box::new(low),
-                    high: Box::new(high),
-                    negated: false,
-                    span: Span::synthetic(),
-                },
-                op: CompareOp::Eq,
-                rhs: Expr::Literal {
-                    value: Value::Boolean(true),
-                    span: Span::synthetic(),
-                },
-            });
+            return Ok(crate::sql_lowering::expr_to_filter(&Expr::Between {
+                target: Box::new(lhs),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated: false,
+                span: Span::synthetic(),
+            }));
         }
 
         // IN
@@ -527,23 +500,53 @@ impl<'a> Parser<'a> {
         ) || matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("AT"))
     }
 
-    /// Parse either a literal Value or a FieldRef. Used by BETWEEN
-    /// and other RHS positions that tolerate column-to-column
-    /// predicates. Decides based on the next token — literals
-    /// (Integer / Float / String / TRUE / FALSE / NULL / minus)
-    /// go through parse_value; anything else is treated as an
-    /// identifier / qualified column reference.
-    pub(super) fn parse_value_or_field(&mut self) -> Result<ValueOrField, ParseError> {
-        match self.peek() {
-            Token::Integer(_)
-            | Token::Float(_)
-            | Token::String(_)
-            | Token::True
-            | Token::False
-            | Token::Null
-            | Token::Dash => Ok(ValueOrField::Value(self.parse_value()?)),
-            _ => Ok(ValueOrField::Field(self.parse_field_ref()?)),
+    fn parse_between_bound(&mut self, column_target: bool) -> Result<Expr, ParseError> {
+        let expr = self.parse_filter_operand_expr()?;
+        // Fold a standalone signed numeric literal (`-1`, `-2.5`) back into
+        // `Expr::Literal` so column-target `BETWEEN` keeps range-index
+        // eligibility, while still allowing full arithmetic expressions like
+        // `temp BETWEEN -2 + $1 AND $2`.
+        if column_target {
+            if let Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                operand,
+                span,
+            } = expr
+            {
+                return Ok(match *operand {
+                    Expr::Literal {
+                        value: Value::Integer(n),
+                        ..
+                    } => match n.checked_neg() {
+                        Some(neg) => Expr::Literal {
+                            value: Value::Integer(neg),
+                            span,
+                        },
+                        None => Expr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            operand: Box::new(Expr::Literal {
+                                value: Value::Integer(n),
+                                span,
+                            }),
+                            span,
+                        },
+                    },
+                    Expr::Literal {
+                        value: Value::Float(f),
+                        ..
+                    } => Expr::Literal {
+                        value: Value::Float(-f),
+                        span,
+                    },
+                    other => Expr::UnaryOp {
+                        op: UnaryOp::Neg,
+                        operand: Box::new(other),
+                        span,
+                    },
+                });
+            }
         }
+        Ok(expr)
     }
 
     /// Parse comparison operator
@@ -625,14 +628,6 @@ impl<'a> Parser<'a> {
             }
         }
     }
-}
-
-/// Result of parsing an RHS that accepts either a literal value or a
-/// column reference. Temporary shim until Fase 2 introduces a proper
-/// `Expr` AST that can unify the two under one walker.
-pub(super) enum ValueOrField {
-    Value(Value),
-    Field(FieldRef),
 }
 
 /// Wrap `filter` in `Filter::Not` when `negated` is set. Used by the infix
@@ -969,6 +964,33 @@ mod tests {
         };
         assert_true_literal(&rhs);
         assert!(matches!(lhs, Expr::InList { negated: true, .. }));
+    }
+
+    #[test]
+    fn parse_between_accepts_parameters_and_signed_expression_bounds() {
+        for sql in [
+            "ABS(temp) BETWEEN -2 + $1 AND $2",
+            "temp BETWEEN -2 + $1 AND $2",
+        ] {
+            let filter = parse(sql);
+            let Filter::CompareExpr {
+                lhs: Expr::Between { low, high, .. },
+                ..
+            } = filter
+            else {
+                panic!("expected expression BETWEEN with parameters for {sql}");
+            };
+            assert!(matches!(*low, Expr::BinaryOp { op: BinOp::Add, .. }));
+            assert!(matches!(*high, Expr::Parameter { index: 1, .. }));
+        }
+
+        let range = parse("temp BETWEEN -1 AND 2");
+        let Filter::Between { field, low, high } = range else {
+            panic!("expected literal Filter::Between for signed numeric bounds");
+        };
+        assert_table_column(&field, "", "temp");
+        assert_eq!(low, Value::Integer(-1));
+        assert_eq!(high, Value::Integer(2));
     }
 
     #[test]

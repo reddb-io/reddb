@@ -2451,12 +2451,13 @@ impl RedDBRuntime {
                         for t in &targets {
                             self.refresh_table_planner_stats(t);
                         }
-                        // FULL forces a pager persist (dirty-page flush + fsync).
-                        // Regular VACUUM relies on the background writer / segment
-                        // lifecycle so the command is non-blocking.
-                        let persisted = if *full {
-                            match store.persist() {
-                                Ok(()) => true,
+                        // FULL forces a pager persist + crash-safe shadow-page
+                        // compaction and tail truncation. Regular VACUUM relies
+                        // on the background writer / segment lifecycle so the
+                        // command is non-blocking.
+                        let (persisted, reclaimed_pages) = if *full {
+                            match store.vacuum_full_compact(target.as_deref()) {
+                                Ok(pages) => (true, pages),
                                 Err(e) => {
                                     return Err(RedDBError::Internal(format!(
                                         "VACUUM FULL persist failed: {e:?}"
@@ -2464,10 +2465,21 @@ impl RedDBRuntime {
                                 }
                             }
                         } else {
-                            false
+                            (false, 0)
                         };
                         // Result cache depended on pre-vacuum state.
                         self.invalidate_result_cache();
+                        let disk_suffix = if persisted {
+                            if reclaimed_pages > 0 {
+                                format!(
+                                    " (pages flushed to disk, reclaimed_pages={reclaimed_pages})"
+                                )
+                            } else {
+                                " (pages flushed to disk)".to_string()
+                            }
+                        } else {
+                            String::new()
+                        };
                         (
                             "vacuum",
                             format!(
@@ -2481,11 +2493,7 @@ impl RedDBRuntime {
                                 vacuum_stats.reclaimed_history_versions,
                                 vacuum_stats.retained_tombstones,
                                 vacuum_stats.reclaimed_tombstones,
-                                if persisted {
-                                    " (pages flushed to disk)"
-                                } else {
-                                    ""
-                                }
+                                disk_suffix
                             ),
                         )
                     }

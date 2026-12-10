@@ -99,6 +99,19 @@ pub(crate) fn local_cas_lock_path_for(dest: &Path) -> PathBuf {
     lock_path_for(dest)
 }
 
+/// Fast `stat`-only stamp `(mtime, byte_len)` for a local control record,
+/// honoring the same [`confined_path`] boundary as `LocalBackend`.
+pub(crate) fn local_control_record_stamp(
+    key: &str,
+) -> Result<Option<(Option<std::time::SystemTime>, u64)>, BackendError> {
+    let path = confined_path(key)?;
+    match fs::metadata(&path) {
+        Ok(meta) => Ok(Some((meta.modified().ok(), meta.len()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(BackendError::Transport(e.to_string())),
+    }
+}
+
 impl RemoteBackend for LocalBackend {
     fn name(&self) -> &str {
         "local"

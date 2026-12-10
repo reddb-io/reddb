@@ -814,6 +814,15 @@ impl fmt::Display for DataType {
     }
 }
 
+/// Boxed payload for [`Value::Money`] so rare monetary values do not inflate
+/// every [`Value`] cell in rows and query results.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MoneyValue {
+    pub asset_code: String,
+    pub minor_units: i64,
+    pub scale: u8,
+}
+
 /// A typed value that can be stored in RedDB
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -850,9 +859,9 @@ pub enum Value {
     /// Graph edge reference (edge ID string)
     EdgeRef(String),
     /// Vector store reference (collection, vector ID)
-    VectorRef(String, u64),
+    VectorRef(std::sync::Arc<str>, u64),
     /// Table row reference (table name, row ID)
-    RowRef(String, u64),
+    RowRef(std::sync::Arc<str>, u64),
     /// RGB color
     Color([u8; 3]),
     /// Email (stored lowercase, validated)
@@ -908,19 +917,15 @@ pub enum Value {
     /// Exact measured temperature retaining its input unit and decimal scale.
     Temperature(crate::Temperature),
     /// Monetary amount stored as integer minor units plus explicit scale and asset code
-    Money {
-        asset_code: String,
-        minor_units: i64,
-        scale: u8,
-    },
+    Money(Box<MoneyValue>),
     /// RGBA color with alpha
     ColorAlpha([u8; 4]),
     /// Big integer (same as Integer but with distinct type for schema clarity)
     BigInt(i64),
     /// Reference to a KV pair (collection, key)
-    KeyRef(String, String),
+    KeyRef(Box<(String, String)>),
     /// Reference to a document (collection, entity_id)
-    DocRef(String, u64),
+    DocRef(std::sync::Arc<str>, u64),
     /// Reference to a table/collection by name
     TableRef(String),
     /// Reference to a physical storage page (page_id)
@@ -1019,20 +1024,16 @@ impl std::hash::Hash for Value {
             Value::Lang5(v) => v.hash(state),
             Value::Currency(v) => v.hash(state),
             Value::AssetCode(v) => v.hash(state),
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            } => {
-                asset_code.hash(state);
-                minor_units.hash(state);
-                scale.hash(state);
+            Value::Money(money) => {
+                money.asset_code.hash(state);
+                money.minor_units.hash(state);
+                money.scale.hash(state);
             }
             Value::ColorAlpha(v) => v.hash(state),
             Value::BigInt(v) => v.hash(state),
-            Value::KeyRef(c, k) => {
-                c.hash(state);
-                k.hash(state);
+            Value::KeyRef(pair) => {
+                pair.0.hash(state);
+                pair.1.hash(state);
             }
             Value::DocRef(c, id) => {
                 c.hash(state);
@@ -1054,6 +1055,22 @@ impl Value {
     #[inline]
     pub fn text(s: impl Into<std::sync::Arc<str>>) -> Self {
         Value::Text(s.into())
+    }
+
+    /// Construct a boxed [`Value::Money`] payload.
+    #[inline]
+    pub fn money(asset_code: impl Into<String>, minor_units: i64, scale: u8) -> Self {
+        Value::Money(Box::new(MoneyValue {
+            asset_code: asset_code.into(),
+            minor_units,
+            scale,
+        }))
+    }
+
+    /// Construct a boxed [`Value::KeyRef`] payload.
+    #[inline]
+    pub fn key_ref(collection: impl Into<String>, key: impl Into<String>) -> Self {
+        Value::KeyRef(Box::new((collection.into(), key.into())))
     }
 
     /// Get the data type of this value
@@ -1103,12 +1120,12 @@ impl Value {
             Value::Lang5(_) => DataType::Lang5,
             Value::Currency(_) => DataType::Currency,
             Value::AssetCode(_) => DataType::AssetCode,
-            Value::Money { .. } => DataType::Money,
+            Value::Money(_) => DataType::Money,
             Value::Temperature(_) => DataType::Temperature,
             Value::Cron(_) => DataType::Cron,
             Value::ColorAlpha(_) => DataType::ColorAlpha,
             Value::BigInt(_) => DataType::BigInt,
-            Value::KeyRef(..) => DataType::KeyRef,
+            Value::KeyRef(_) => DataType::KeyRef,
             Value::DocRef(..) => DataType::DocRef,
             Value::TableRef(..) => DataType::TableRef,
             Value::PageRef(..) => DataType::PageRef,
@@ -1322,14 +1339,14 @@ impl Value {
             Value::Lang5(c) => String::from_utf8_lossy(c).to_string(),
             Value::Currency(c) => String::from_utf8_lossy(c).to_string(),
             Value::AssetCode(code) => code.clone(),
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            } => format!("{} {}", asset_code, format_scaled_i64(*minor_units, *scale)),
+            Value::Money(money) => format!(
+                "{} {}",
+                money.asset_code,
+                format_scaled_i64(money.minor_units, money.scale)
+            ),
             Value::ColorAlpha([r, g, b, a]) => format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a),
             Value::BigInt(v) => v.to_string(),
-            Value::KeyRef(c, k) => format!("{}:{}", c, k),
+            Value::KeyRef(pair) => format!("{}:{}", pair.0, pair.1),
             Value::DocRef(c, id) => format!("{}#{}", c, id),
             Value::TableRef(t) => t.clone(),
             Value::PageRef(p) => format!("page:{}", p),
@@ -1540,19 +1557,15 @@ impl fmt::Display for Value {
             Value::Lang5(c) => write!(f, "{}", String::from_utf8_lossy(c)),
             Value::Currency(c) => write!(f, "{}", String::from_utf8_lossy(c)),
             Value::AssetCode(code) => write!(f, "{}", code),
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            } => write!(
+            Value::Money(money) => write!(
                 f,
                 "{} {}",
-                asset_code,
-                format_scaled_i64(*minor_units, *scale)
+                money.asset_code,
+                format_scaled_i64(money.minor_units, money.scale)
             ),
             Value::ColorAlpha([r, g, b, a]) => write!(f, "#{:02X}{:02X}{:02X}{:02X}", r, g, b, a),
             Value::BigInt(v) => write!(f, "{}", v),
-            Value::KeyRef(c, k) => write!(f, "key_ref:{}:{}", c, k),
+            Value::KeyRef(pair) => write!(f, "key_ref:{}:{}", pair.0, pair.1),
             Value::DocRef(c, id) => write!(f, "doc_ref:{}#{}", c, id),
             Value::TableRef(t) => write!(f, "table_ref:{}", t),
             Value::PageRef(p) => write!(f, "page_ref:{}", p),
@@ -1897,8 +1910,8 @@ mod tests {
             short_text().prop_map(Value::NodeRef),
             short_text().prop_map(Value::EdgeRef),
             (short_text(), any::<u64>())
-                .prop_map(|(collection, id)| Value::VectorRef(collection, id)),
-            (short_text(), any::<u64>()).prop_map(|(table, id)| Value::RowRef(table, id)),
+                .prop_map(|(collection, id)| Value::VectorRef(collection.into(), id)),
+            (short_text(), any::<u64>()).prop_map(|(table, id)| Value::RowRef(table.into(), id)),
             any::<[u8; 3]>().prop_map(Value::Color),
             short_text().prop_map(Value::Email),
             short_text().prop_map(Value::Url),
@@ -1924,17 +1937,14 @@ mod tests {
             any::<[u8; 3]>().prop_map(Value::Currency),
             short_text().prop_map(Value::AssetCode),
             (short_text(), any::<i64>(), 0u8..=9).prop_map(|(asset_code, minor_units, scale)| {
-                Value::Money {
-                    asset_code,
-                    minor_units,
-                    scale,
-                }
+                Value::money(asset_code, minor_units, scale)
             }),
             any::<[u8; 4]>().prop_map(Value::ColorAlpha),
             any::<i64>().prop_map(Value::BigInt),
             (short_text(), short_text())
-                .prop_map(|(collection, key)| Value::KeyRef(collection, key)),
-            (short_text(), any::<u64>()).prop_map(|(collection, id)| Value::DocRef(collection, id)),
+                .prop_map(|(collection, key)| Value::key_ref(collection, key)),
+            (short_text(), any::<u64>())
+                .prop_map(|(collection, id)| Value::DocRef(collection.into(), id)),
             short_text().prop_map(Value::TableRef),
             any::<u32>().prop_map(Value::PageRef),
             proptest::collection::vec(any::<u8>(), 0..8).prop_map(Value::Secret),
@@ -3062,8 +3072,8 @@ mod tests {
             Value::Uuid([7; 16]),
             Value::NodeRef("node".to_string()),
             Value::EdgeRef("edge".to_string()),
-            Value::VectorRef("vectors".to_string(), 8),
-            Value::RowRef("rows".to_string(), 9),
+            Value::VectorRef("vectors".into(), 8),
+            Value::RowRef("rows".into(), 9),
             Value::Color([0xAA, 0xBB, 0xCC]),
             Value::Email("a@example.com".to_string()),
             Value::Url("https://example.com".to_string()),
@@ -3090,15 +3100,11 @@ mod tests {
             Value::Lang5(*b"pt-BR"),
             Value::Currency(*b"USD"),
             Value::AssetCode("BTC".to_string()),
-            Value::Money {
-                asset_code: "USD".to_string(),
-                minor_units: -1234,
-                scale: 2,
-            },
+            Value::money("USD", -1234, 2),
             Value::ColorAlpha([1, 2, 3, 4]),
             Value::BigInt(-10),
-            Value::KeyRef("kv".to_string(), "key".to_string()),
-            Value::DocRef("docs".to_string(), 42),
+            Value::key_ref("kv", "key"),
+            Value::DocRef("docs".into(), 42),
             Value::TableRef("users".to_string()),
             Value::PageRef(99),
             Value::Secret(vec![9, 8, 7]),

@@ -47,7 +47,7 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
             let mut object = Map::new();
             object.insert(
                 "collection".to_string(),
-                JsonValue::String(collection.clone()),
+                JsonValue::String(collection.to_string()),
             );
             object.insert("id".to_string(), exact_u64_to_json(*id));
             JsonValue::Object(object)
@@ -119,33 +119,38 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::Currency(c) => JsonValue::String(String::from_utf8_lossy(c).to_string()),
         Value::AssetCode(code) => JsonValue::String(code.clone()),
         Value::Temperature(_) | Value::Cron(_) => value.to_json(),
-        Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        } => {
+        Value::Money(money) => {
             let mut object = Map::new();
             object.insert(
                 "asset_code".to_string(),
-                JsonValue::String(asset_code.clone()),
+                JsonValue::String(money.asset_code.clone()),
             );
-            object.insert("minor_units".to_string(), exact_i64_to_json(*minor_units));
-            object.insert("scale".to_string(), exact_i64_to_json(i64::from(*scale)));
+            object.insert(
+                "minor_units".to_string(),
+                exact_i64_to_json(money.minor_units),
+            );
+            object.insert(
+                "scale".to_string(),
+                exact_i64_to_json(i64::from(money.scale)),
+            );
             JsonValue::Object(object)
         }
         Value::ColorAlpha([r, g, b, a]) => {
             JsonValue::String(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a))
         }
         Value::BigInt(v) => exact_i64_to_json(*v),
-        Value::KeyRef(col, key) => {
+        Value::KeyRef(pair) => {
             let mut object = Map::new();
-            object.insert("collection".to_string(), JsonValue::String(col.clone()));
-            object.insert("key".to_string(), JsonValue::String(key.clone()));
+            object.insert("collection".to_string(), JsonValue::String(pair.0.clone()));
+            object.insert("key".to_string(), JsonValue::String(pair.1.clone()));
             JsonValue::Object(object)
         }
         Value::DocRef(col, id) => {
             let mut object = Map::new();
-            object.insert("collection".to_string(), JsonValue::String(col.clone()));
+            object.insert(
+                "collection".to_string(),
+                JsonValue::String(col.to_string()),
+            );
             object.insert("id".to_string(), exact_u64_to_json(*id));
             JsonValue::Object(object)
         }
@@ -298,12 +303,17 @@ fn is_record_metadata_key(key: &str) -> bool {
     matches!(
         key,
         "rid"
+            | "rcollection"
             | "collection"
             | "red_collection"
+            | "rkind"
             | "kind"
             | "red_kind"
+            | "rtenant"
             | "tenant"
+            | "rcreated_at"
             | "created_at"
+            | "rupdated_at"
             | "updated_at"
             | "row_id"
             | "red_sequence_id"
@@ -436,4 +446,235 @@ fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
         },
     );
     JsonValue::Object(object)
+}
+
+/// Write a storage [`Value`] directly as canonical compact JSON, matching
+/// [`storage_value_to_json`] + `write_compact_to` byte-for-byte while avoiding
+/// intermediate `JsonValue` / `BTreeMap` / `String` allocations on hot types.
+pub(crate) fn write_storage_value_json<W: std::fmt::Write + ?Sized>(
+    out: &mut W,
+    value: &Value,
+) -> std::fmt::Result {
+    use reddb_types::serde_json::{write_i64, write_quoted_string};
+
+    match value {
+        Value::Null => out.write_str("null"),
+        Value::Boolean(b) => out.write_str(if *b { "true" } else { "false" }),
+        Value::Integer(v)
+        | Value::Timestamp(v)
+        | Value::Duration(v)
+        | Value::TimestampMs(v)
+        | Value::BigInt(v) => write_exact_i64(out, *v),
+        Value::UnsignedInteger(v) | Value::Phone(v) => write_exact_u64(out, *v),
+        Value::Date(days) => write_i64(out, i64::from(*days)),
+        Value::Time(ms) => write_i64(out, i64::from(*ms)),
+        Value::EnumValue(i) => write_i64(out, i64::from(*i)),
+        Value::Port(p) => write_i64(out, i64::from(*p)),
+        Value::PageRef(p) => write_exact_u64(out, u64::from(*p)),
+        Value::Float(v) if v.is_finite() => write_json_f64(out, *v),
+        Value::Float(v) => {
+            let token = if v.is_nan() {
+                "NaN"
+            } else if v.is_sign_positive() {
+                "Infinity"
+            } else {
+                "-Infinity"
+            };
+            out.write_str("{\"$float\":\"")?;
+            out.write_str(token)?;
+            out.write_str("\"}")
+        }
+        Value::Text(s) => write_quoted_string(out, s),
+        Value::Email(s)
+        | Value::Url(s)
+        | Value::AssetCode(s)
+        | Value::TableRef(s)
+        | Value::NodeRef(s)
+        | Value::EdgeRef(s) => write_quoted_string(out, s),
+        Value::Secret(_) | Value::Password(_) => out.write_str("\"***\""),
+        Value::Array(elems) => {
+            out.write_str("[")?;
+            for (idx, elem) in elems.iter().enumerate() {
+                if idx > 0 {
+                    out.write_str(",")?;
+                }
+                write_storage_value_json(out, elem)?;
+            }
+            out.write_str("]")
+        }
+        Value::Vector(vals) => {
+            out.write_str("[")?;
+            for (idx, v) in vals.iter().enumerate() {
+                if idx > 0 {
+                    out.write_str(",")?;
+                }
+                write_json_f64(out, f64::from(*v))?;
+            }
+            out.write_str("]")
+        }
+        _ => storage_value_to_json(value).write_compact_to(out),
+    }
+}
+
+#[inline]
+fn write_exact_i64<W: std::fmt::Write + ?Sized>(out: &mut W, value: i64) -> std::fmt::Result {
+    if (-MAX_JSON_SAFE_INTEGER..=MAX_JSON_SAFE_INTEGER).contains(&value) {
+        reddb_types::serde_json::write_i64(out, value)
+    } else {
+        out.write_str("{\"$int\":\"")?;
+        reddb_types::serde_json::write_i64(out, value)?;
+        out.write_str("\"}")
+    }
+}
+
+#[inline]
+fn write_exact_u64<W: std::fmt::Write + ?Sized>(out: &mut W, value: u64) -> std::fmt::Result {
+    if value <= MAX_JSON_SAFE_INTEGER as u64 {
+        reddb_types::serde_json::write_i64(out, value as i64)
+    } else {
+        out.write_str("{\"$uint\":\"")?;
+        reddb_types::serde_json::write_u64(out, value)?;
+        out.write_str("\"}")
+    }
+}
+
+#[inline]
+fn write_json_f64<W: std::fmt::Write + ?Sized>(out: &mut W, value: f64) -> std::fmt::Result {
+    if value.fract() == 0.0 {
+        reddb_types::serde_json::write_i64(out, value as i64)
+    } else {
+        write!(out, "{value}")
+    }
+}
+
+/// Write a [`UnifiedRecord`] directly as canonical compact JSON matching
+/// [`unified_record_json`] byte-for-byte, using pre-sorted column names to
+/// avoid building a `BTreeMap` per row.
+pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
+    out: &mut W,
+    record: &UnifiedRecord,
+    columns: &[String],
+    sorted_columns: &[&str],
+) -> std::fmt::Result {
+    use reddb_types::serde_json::write_quoted_string;
+
+    // Alphabetical key order: edges, [meta], nodes, paths, values, vector_results
+    out.write_str("{\"edges\":{")?;
+    if !record.edges.is_empty() {
+        let mut keys: Vec<(&String, &MatchedEdge)> = record.edges.iter().collect();
+        keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (idx, (k, edge)) in keys.into_iter().enumerate() {
+            if idx > 0 {
+                out.write_str(",")?;
+            }
+            write_quoted_string(out, k)?;
+            out.write_str(":")?;
+            matched_edge_json(edge).write_compact_to(out)?;
+        }
+    }
+    out.write_str("}")?;
+
+    // Optional `meta` (only non-column metadata fields, sorted alphabetically)
+    let mut meta_fields: Vec<(&str, &Value)> = Vec::new();
+    for (key, value) in record.iter_fields() {
+        let k = key.as_ref();
+        if is_record_metadata_key(k) && !columns.iter().any(|c| c == k) {
+            meta_fields.push((k, value));
+        }
+    }
+    if !meta_fields.is_empty() {
+        meta_fields.sort_by(|a, b| a.0.cmp(b.0));
+        let mut dedup: Vec<(&str, &Value)> = Vec::with_capacity(meta_fields.len());
+        for pair in meta_fields {
+            if let Some(last) = dedup.last_mut() {
+                if last.0 == pair.0 {
+                    *last = pair;
+                    continue;
+                }
+            }
+            dedup.push(pair);
+        }
+        out.write_str(",\"meta\":{")?;
+        for (idx, (k, v)) in dedup.into_iter().enumerate() {
+            if idx > 0 {
+                out.write_str(",")?;
+            }
+            write_quoted_string(out, k)?;
+            out.write_str(":")?;
+            write_storage_value_json(out, v)?;
+        }
+        out.write_str("}")?;
+    }
+
+    out.write_str(",\"nodes\":{")?;
+    if !record.nodes.is_empty() {
+        let mut keys: Vec<(&String, &MatchedNode)> = record.nodes.iter().collect();
+        keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (idx, (k, node)) in keys.into_iter().enumerate() {
+            if idx > 0 {
+                out.write_str(",")?;
+            }
+            write_quoted_string(out, k)?;
+            out.write_str(":")?;
+            matched_node_json(node).write_compact_to(out)?;
+        }
+    }
+    out.write_str("},\"paths\":[")?;
+    if !record.paths.is_empty() {
+        for (idx, path) in record.paths.iter().enumerate() {
+            if idx > 0 {
+                out.write_str(",")?;
+            }
+            graph_path_json(path).write_compact_to(out)?;
+        }
+    }
+    out.write_str("],\"values\":{")?;
+    if columns.is_empty() {
+        let mut fields: Vec<(&str, &Value)> = record
+            .iter_fields()
+            .map(|(k, v)| (k.as_ref(), v))
+            .collect();
+        fields.sort_by(|a, b| a.0.cmp(b.0));
+        let mut dedup: Vec<(&str, &Value)> = Vec::with_capacity(fields.len());
+        for pair in fields {
+            if let Some(last) = dedup.last_mut() {
+                if last.0 == pair.0 {
+                    *last = pair;
+                    continue;
+                }
+            }
+            dedup.push(pair);
+        }
+        for (idx, (k, v)) in dedup.into_iter().enumerate() {
+            if idx > 0 {
+                out.write_str(",")?;
+            }
+            write_quoted_string(out, k)?;
+            out.write_str(":")?;
+            write_storage_value_json(out, v)?;
+        }
+    } else {
+        let mut first = true;
+        for &col in sorted_columns {
+            if let Some(value) = record.get(col) {
+                if !first {
+                    out.write_str(",")?;
+                }
+                first = false;
+                write_quoted_string(out, col)?;
+                out.write_str(":")?;
+                write_storage_value_json(out, value)?;
+            }
+        }
+    }
+    out.write_str("},\"vector_results\":[")?;
+    if !record.vector_results.is_empty() {
+        for (idx, vr) in record.vector_results.iter().enumerate() {
+            if idx > 0 {
+                out.write_str(",")?;
+            }
+            vector_search_result_json(vr).write_compact_to(out)?;
+        }
+    }
+    out.write_str("]}")
 }

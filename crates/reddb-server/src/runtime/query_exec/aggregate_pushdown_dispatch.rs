@@ -304,7 +304,10 @@ fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPi
         input_column.as_ref()?;
     }
 
-    let output_name = render_aggregate_label(&upper, args);
+    let output_name = name
+        .split_once(':')
+        .map(|(_, alias)| alias.to_string())
+        .unwrap_or_else(|| render_aggregate_label(&upper, args));
     Some(LoweredPiece {
         expr: AggregateExpr {
             op,

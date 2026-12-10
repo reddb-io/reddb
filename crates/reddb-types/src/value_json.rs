@@ -34,7 +34,7 @@ impl Value {
                 [
                     (
                         "collection".to_string(),
-                        JsonValue::String(collection.clone()),
+                        JsonValue::String(collection.to_string()),
                     ),
                     ("id".to_string(), exact_u64_to_json(*id)),
                 ]
@@ -43,7 +43,7 @@ impl Value {
             ),
             Value::RowRef(table, row_id) => JsonValue::Object(
                 [
-                    ("table".to_string(), JsonValue::String(table.clone())),
+                    ("table".to_string(), JsonValue::String(table.to_string())),
                     ("row_id".to_string(), exact_u64_to_json(*row_id)),
                 ]
                 .into_iter()
@@ -114,18 +114,20 @@ impl Value {
                 .into_iter()
                 .collect(),
             ),
-            Value::Money {
-                asset_code,
-                minor_units,
-                scale,
-            } => JsonValue::Object(
+            Value::Money(money) => JsonValue::Object(
                 [
                     (
                         "asset_code".to_string(),
-                        JsonValue::String(asset_code.clone()),
+                        JsonValue::String(money.asset_code.clone()),
                     ),
-                    ("minor_units".to_string(), exact_i64_to_json(*minor_units)),
-                    ("scale".to_string(), exact_i64_to_json(i64::from(*scale))),
+                    (
+                        "minor_units".to_string(),
+                        exact_i64_to_json(money.minor_units),
+                    ),
+                    (
+                        "scale".to_string(),
+                        exact_i64_to_json(i64::from(money.scale)),
+                    ),
                 ]
                 .into_iter()
                 .collect(),
@@ -134,13 +136,13 @@ impl Value {
                 JsonValue::String(format!("#{r:02X}{g:02X}{b:02X}{a:02X}"))
             }
             Value::BigInt(value) => exact_i64_to_json(*value),
-            Value::KeyRef(collection, key) => JsonValue::Object(
+            Value::KeyRef(pair) => JsonValue::Object(
                 [
                     (
                         "collection".to_string(),
-                        JsonValue::String(collection.clone()),
+                        JsonValue::String(pair.0.clone()),
                     ),
-                    ("key".to_string(), JsonValue::String(key.clone())),
+                    ("key".to_string(), JsonValue::String(pair.1.clone())),
                 ]
                 .into_iter()
                 .collect(),
@@ -149,7 +151,7 @@ impl Value {
                 [
                     (
                         "collection".to_string(),
-                        JsonValue::String(collection.clone()),
+                        JsonValue::String(collection.to_string()),
                     ),
                     ("id".to_string(), exact_u64_to_json(*id)),
                 ]
@@ -383,11 +385,7 @@ mod tests {
             ("asset code", Value::AssetCode("BTC".into()), r#""BTC""#),
             (
                 "money",
-                Value::Money {
-                    asset_code: "BRL".into(),
-                    minor_units: 12_345,
-                    scale: 2,
-                },
+                Value::money("BRL", 12_345, 2),
                 r#"{"asset_code":"BRL","minor_units":12345,"scale":2}"#,
             ),
             (
@@ -402,7 +400,7 @@ mod tests {
             ),
             (
                 "key reference",
-                Value::KeyRef("settings".into(), "theme".into()),
+                Value::key_ref("settings", "theme"),
                 r#"{"collection":"settings","key":"theme"}"#,
             ),
             (

@@ -246,7 +246,18 @@ impl ProofState {
         };
         let mut known = self.known.lock();
         if known.len() >= KNOWN_DIGESTS_MAX {
-            known.clear();
+            // Evict a bounded quarter instead of cliff-wiping all 2,048 cached
+            // digests at once when the working set exceeds 32 MiB.
+            let target = KNOWN_DIGESTS_MAX / 4;
+            let mut removed = 0;
+            known.retain(|_, _| {
+                if removed < target {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         known.insert(page_id, digest);
         Ok(digest)
@@ -268,7 +279,16 @@ impl ProofState {
             known.remove(&page_id);
         } else {
             if known.len() >= KNOWN_DIGESTS_MAX {
-                known.clear();
+                let target = KNOWN_DIGESTS_MAX / 4;
+                let mut removed = 0;
+                known.retain(|_, _| {
+                    if removed < target {
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
             known.insert(page_id, digest);
         }

@@ -68,7 +68,9 @@ pub use operator::BinOp;
 pub use table::{
     ColumnDef, Constraint, ConstraintType, IndexDef, IndexType, TableDef, TableDefError,
 };
-pub use types::{DataType, Row, SqlTypeName, TypeCategory, TypeModifier, Value, ValueError};
+pub use types::{
+    DataType, MoneyValue, Row, SqlTypeName, TypeCategory, TypeModifier, Value, ValueError,
+};
 
 pub mod temperature;
 pub use temperature::{Temperature, TemperatureUnit};

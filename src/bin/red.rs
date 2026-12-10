@@ -555,8 +555,8 @@ impl RemoteMcpServer {
         let mut writer = std::io::BufWriter::new(stdout.lock());
 
         loop {
-            let payload = match reddb::mcp::protocol::read_payload(&mut reader) {
-                Ok(Some(payload)) => payload,
+            let (payload, framing) = match reddb::mcp::protocol::read_payload_auto(&mut reader) {
+                Ok(Some(pair)) => pair,
                 Ok(None) => break,
                 Err(err) => {
                     eprintln!("red mcp: read error: {err}");
@@ -568,12 +568,18 @@ impl RemoteMcpServer {
                 Err(_) => {
                     let msg =
                         reddb::mcp::protocol::build_error_message(None, -32700, "parse error");
-                    let _ = reddb::mcp::protocol::write_message(&mut writer, &msg);
+                    let _ = reddb::mcp::protocol::write_message_with_framing(
+                        &mut writer,
+                        &msg,
+                        framing,
+                    );
                     continue;
                 }
             };
             if let Some(response) = self.handle_message(&request) {
-                if reddb::mcp::protocol::write_message(&mut writer, &response).is_err() {
+                if reddb::mcp::protocol::write_message_with_framing(&mut writer, &response, framing)
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -652,7 +658,12 @@ impl RemoteMcpServer {
     fn handle_tools_list(&self, id: Option<&reddb::json::Value>) -> String {
         let mut tools_json: Vec<reddb::json::Value> = reddb::mcp::tools::all_tools()
             .into_iter()
-            .filter(|definition| Self::supports_remote_tool(definition.name))
+            .filter(|definition| {
+                Self::supports_remote_tool(definition.name)
+                    && self
+                        .capability
+                        .permits(reddb::mcp::capability::tool_capability(definition.name))
+            })
             .map(|def| {
                 let mut obj = reddb::json::Map::new();
                 obj.insert(
@@ -664,10 +675,21 @@ impl RemoteMcpServer {
                     reddb::json::Value::String(def.descriptor_description()),
                 );
                 obj.insert("inputSchema".to_string(), def.input_schema);
+                obj.insert(
+                    "annotations".to_string(),
+                    reddb::mcp::tools::tool_annotations(def.name, self.capability),
+                );
                 reddb::json::Value::Object(obj)
             })
             .collect();
-        tools_json.push(reddb::mcp::tools::ask_descriptor());
+        if self
+            .capability
+            .permits(reddb::mcp::capability::tool_capability(
+                reddb::runtime::ai::mcp_ask_tool::TOOL_NAME,
+            ))
+        {
+            tools_json.push(reddb::mcp::tools::ask_descriptor());
+        }
 
         let mut result = reddb::json::Map::new();
         result.insert("tools".to_string(), reddb::json::Value::Array(tools_json));

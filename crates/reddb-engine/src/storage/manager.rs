@@ -2500,6 +2500,73 @@ impl SegmentManager {
         reduce(acc, sealed_acc)
     }
 
+    /// Parallel fold across growing + sealed segments using `&mut T` so `init`
+    /// is invoked once per segment rather than once per row.
+    pub fn fold_entities_parallel_mut<T, FInit, FFold, FReduce>(
+        &self,
+        init: FInit,
+        fold: FFold,
+        reduce: FReduce,
+    ) -> T
+    where
+        T: Send,
+        FInit: Fn() -> T + Send + Sync,
+        FFold: Fn(&mut T, &UnifiedEntity) + Send + Sync,
+        FReduce: Fn(T, T) -> T + Send + Sync,
+    {
+        #[cfg(not(target_arch = "wasm32"))]
+        use rayon::prelude::*;
+
+        let mut acc = init();
+        if let Some(growing_arc) = self.growing.read().as_ref() {
+            let growing = if let Some(g) = growing_arc.try_read() {
+                g
+            } else {
+                growing_arc.read()
+            };
+            growing.for_each_fast(|entity| {
+                fold(&mut acc, entity);
+                true
+            });
+        }
+
+        let segments: Vec<_> = {
+            let sealed = self.sealed.read();
+            sealed.iter().cloned().collect()
+        };
+
+        if segments.len() <= 1 {
+            for seg_arc in &segments {
+                let seg = seg_arc.read();
+                seg.for_each_fast(|entity| {
+                    fold(&mut acc, entity);
+                    true
+                });
+            }
+            return acc;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let segments = segments.into_par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let segments = segments.into_iter();
+        let partials = segments.map(|seg_arc| {
+            let mut local = init();
+            let seg = seg_arc.read();
+            seg.for_each_fast(|entity| {
+                fold(&mut local, entity);
+                true
+            });
+            local
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let sealed_acc = partials.reduce(&init, &reduce);
+        #[cfg(target_arch = "wasm32")]
+        let sealed_acc = partials.fold(init(), &reduce);
+
+        reduce(acc, sealed_acc)
+    }
+
     /// Zone-map-aware iteration across all segments.
     ///
     /// Like `for_each_entity`, but checks `zone_preds` against each segment's
@@ -3012,6 +3079,30 @@ impl SegmentManager {
                     fold(acc, entity)
                 } else {
                     acc
+                }
+            },
+            reduce,
+        )
+    }
+
+    pub fn scan_fold_parallel_mut<T, FInit, FFold, FReduce>(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        init: FInit,
+        fold: FFold,
+        reduce: FReduce,
+    ) -> T
+    where
+        T: Send,
+        FInit: Fn() -> T + Send + Sync,
+        FFold: Fn(&mut T, &UnifiedEntity) + Send + Sync,
+        FReduce: Fn(T, T) -> T + Send + Sync,
+    {
+        self.fold_entities_parallel_mut(
+            init,
+            |acc, entity| {
+                if Self::scan_entity_visible(snapshot, entity) {
+                    fold(acc, entity);
                 }
             },
             reduce,

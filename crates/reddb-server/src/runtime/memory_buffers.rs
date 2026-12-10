@@ -30,9 +30,9 @@ impl AsRef<[u8]> for OwnedQueryBuffer {
     }
 }
 
-struct QueryBufferWriter<'runtime> {
+struct QueryBufferWriter<'runtime, F> {
     runtime: &'runtime RedDBRuntime,
-    value: &'runtime crate::json::Value,
+    render: &'runtime F,
     buffer: Option<OwnedQueryBuffer>,
     limit: usize,
     error: Option<QueryBufferError>,
@@ -76,9 +76,21 @@ impl RedDBRuntime {
         &self,
         value: &crate::json::Value,
     ) -> Result<bytes::Bytes, QueryBufferError> {
+        self.serialize_query_json_with(|out| value.write_compact_to(out))
+    }
+
+    /// Stream JSON directly into an admitted query buffer without constructing
+    /// an intermediate `JsonValue` DOM tree.
+    pub(crate) fn serialize_query_json_with<F>(
+        &self,
+        render: F,
+    ) -> Result<bytes::Bytes, QueryBufferError>
+    where
+        F: Fn(&mut dyn fmt::Write) -> fmt::Result,
+    {
         let mut writer = QueryBufferWriter {
             runtime: self,
-            value,
+            render: &render,
             buffer: None,
             limit: self
                 .resource_limits()
@@ -88,7 +100,7 @@ impl RedDBRuntime {
                 .unwrap_or(usize::MAX),
             error: None,
         };
-        if value.write_compact_to(&mut writer).is_err() {
+        if render(&mut writer).is_err() {
             return Err(writer.error.expect("writer records its first failure"));
         }
         Ok(match writer.buffer {
@@ -98,7 +110,7 @@ impl RedDBRuntime {
     }
 }
 
-impl QueryBufferWriter<'_> {
+impl<F: Fn(&mut dyn fmt::Write) -> fmt::Result> QueryBufferWriter<'_, F> {
     fn grow(&mut self, needed: usize) -> Result<(), QueryBufferError> {
         let capacity = self
             .buffer
@@ -126,9 +138,7 @@ impl QueryBufferWriter<'_> {
                     length: 0,
                     limit: self.limit,
                 };
-                self.value
-                    .write_compact_to(&mut count)
-                    .map_err(|_| QueryBufferError::ResultLimit)?;
+                (self.render)(&mut count).map_err(|_| QueryBufferError::ResultLimit)?;
                 assert!(
                     count.length >= needed,
                     "full JSON includes the pending fragment"
@@ -198,7 +208,7 @@ impl fmt::Write for JsonByteCount {
     }
 }
 
-impl fmt::Write for QueryBufferWriter<'_> {
+impl<F: Fn(&mut dyn fmt::Write) -> fmt::Result> fmt::Write for QueryBufferWriter<'_, F> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         if self.error.is_some() {
             return Err(fmt::Error);
@@ -507,9 +517,10 @@ mod tests {
         let headroom =
             runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
         let value = crate::json::Value::String("x".repeat(2047));
+        let render = |out: &mut dyn fmt::Write| value.write_compact_to(out);
         let mut writer = QueryBufferWriter {
             runtime: &runtime,
-            value: &value,
+            render: &render,
             buffer: None,
             limit: usize::MAX,
             error: None,

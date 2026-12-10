@@ -250,15 +250,15 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
         }
         "MONEY" => money_from_scalar_args(host, args, source),
         "MONEY_ASSET" => match resolve_scalar_arg(args, 0, source)? {
-            Value::Money { asset_code, .. } => Some(Value::AssetCode(asset_code)),
+            Value::Money(money) => Some(Value::AssetCode(money.asset_code)),
             _ => Some(Value::Null),
         },
         "MONEY_MINOR" => match resolve_scalar_arg(args, 0, source)? {
-            Value::Money { minor_units, .. } => Some(Value::BigInt(minor_units)),
+            Value::Money(money) => Some(Value::BigInt(money.minor_units)),
             _ => Some(Value::Null),
         },
         "MONEY_SCALE" => match resolve_scalar_arg(args, 0, source)? {
-            Value::Money { scale, .. } => Some(Value::Integer(i64::from(scale))),
+            Value::Money(money) => Some(Value::Integer(i64::from(money.scale))),
             _ => Some(Value::Null),
         },
         "SUBSTRING" | "SUBSTR" => {

@@ -98,28 +98,39 @@ impl GraphAdjacencyIndex {
         label: &str,
         weight: f32,
     ) {
-        // Add to outgoing adjacency
+        // Track whether source/target are brand-new nodes in O(1) instead of
+        // rebuilding 3 HashSets over all nodes on every edge insert (O(E*V)).
+        let mut new_nodes = 0usize;
         {
             let mut outgoing = self.outgoing.write();
-            let entry = AdjacencyEntry {
+            let mut incoming = self.incoming.write();
+
+            let src_seen = outgoing.contains_key(&source_id) || incoming.contains_key(&source_id);
+            let dst_seen = source_id == target_id
+                || outgoing.contains_key(&target_id)
+                || incoming.contains_key(&target_id);
+            if !src_seen {
+                new_nodes += 1;
+            }
+            if !dst_seen {
+                new_nodes += 1;
+            }
+
+            let out_entry = AdjacencyEntry {
                 edge_id,
                 neighbor_id: target_id,
                 label: label.to_string(),
                 weight,
             };
-            outgoing.entry(source_id).or_default().push(entry);
-        }
+            outgoing.entry(source_id).or_default().push(out_entry);
 
-        // Add to incoming adjacency
-        {
-            let mut incoming = self.incoming.write();
-            let entry = AdjacencyEntry {
+            let in_entry = AdjacencyEntry {
                 edge_id,
                 neighbor_id: source_id,
                 label: label.to_string(),
                 weight,
             };
-            incoming.entry(target_id).or_default().push(entry);
+            incoming.entry(target_id).or_default().push(in_entry);
         }
 
         // Add to label index
@@ -131,14 +142,15 @@ impl GraphAdjacencyIndex {
                 .insert(edge_id);
         }
 
-        // Update counts
+        // Update counts in O(1)
         {
             let mut count = self.edge_count.write();
             *count += 1;
         }
-
-        // Update node count (track unique nodes)
-        self.update_node_count();
+        if new_nodes > 0 {
+            let mut count = self.node_count.write();
+            *count += new_nodes;
+        }
     }
 
     /// Remove an edge from the index

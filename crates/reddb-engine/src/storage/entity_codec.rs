@@ -62,17 +62,106 @@ pub fn required_file_capabilities(entity: &UnifiedEntity) -> u64 {
     }
 }
 
-/// Write entity to binary buffer
-pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_version: u32) {
-    write_entity_values(buf, entity, format_version, write_native_value)
+/// Maximum `RER2` vocabulary budget for interned table/column/property names so
+/// records remain eligible for single-byte `leaf_vocabulary` sharing in B-tree
+/// leaves and `RER3` slot deduplication in embedded snapshots.
+const COMPACT_NAME_VOCAB_BUDGET: usize = 127;
+
+fn varu32_encoded_len(n: usize) -> usize {
+    if n < 128 {
+        1
+    } else if n < 16_384 {
+        2
+    } else {
+        3
+    }
 }
 
-pub(super) fn write_entity_values(
+fn names_fit_compact_vocab<'a>(
+    extra: Option<&str>,
+    keys: impl Iterator<Item = &'a str>,
+    budget: usize,
+) -> bool {
+    let mut total = extra.map_or(0, |s| varu32_encoded_len(s.len()) + s.len());
+    let mut count = 0usize;
+    for key in keys {
+        count += 1;
+        total = total.saturating_add(varu32_encoded_len(key.len()) + key.len());
+        if total > budget {
+            return false;
+        }
+    }
+    count > 0 && total <= budget
+}
+
+/// Write entity to binary buffer
+pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_version: u32) {
+    write_entity_impl(buf, entity, format_version, None, write_native_value)
+}
+
+pub(super) fn write_entity_paged(
     buf: &mut Vec<u8>,
     entity: &UnifiedEntity,
     format_version: u32,
-    mut write_value: impl FnMut(&mut Vec<u8>, &reddb_types::Value),
+    writer: &mut reddb_file::native_value::StorageValueWriter,
 ) {
+    write_entity_impl(
+        buf,
+        entity,
+        format_version,
+        Some(writer),
+        |_, _| unreachable!("paged path writes via StorageValueWriter"),
+    )
+}
+
+fn write_entity_impl(
+    buf: &mut Vec<u8>,
+    entity: &UnifiedEntity,
+    format_version: u32,
+    mut paged_writer: Option<&mut reddb_file::native_value::StorageValueWriter>,
+    mut legacy_write_value: impl FnMut(&mut Vec<u8>, &reddb_types::Value),
+) {
+    macro_rules! write_val {
+        ($out:expr, $val:expr) => {
+            if let Some(writer) = paged_writer.as_deref_mut() {
+                writer.write($out, $val);
+            } else {
+                legacy_write_value($out, $val);
+            }
+        };
+    }
+
+    // Decide up-front whether this paged record should intern its table and
+    // column/property names into the shared RER2 vocabulary (leaving legacy
+    // binary writers and empty/positional entities completely unchanged).
+    let intern_table_row_names = paged_writer.is_some()
+        && matches!(&entity.kind, EntityKind::TableRow { .. })
+        && match &entity.data {
+            EntityData::Row(row) => {
+                let table = match &entity.kind {
+                    EntityKind::TableRow { table, .. } => persistent_name(table),
+                    _ => "",
+                };
+                if let Some(named) = &row.named {
+                    names_fit_compact_vocab(
+                        Some(table),
+                        named.keys().map(String::as_str),
+                        COMPACT_NAME_VOCAB_BUDGET,
+                    )
+                } else if let Some(schema) = &row.schema {
+                    schema.len() == row.columns.len()
+                        && names_fit_compact_vocab(
+                            Some(table),
+                            schema.iter().map(String::as_str),
+                            COMPACT_NAME_VOCAB_BUDGET,
+                        )
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+
     // Entity ID
     write_varu64(buf, entity.id.raw());
 
@@ -80,10 +169,26 @@ pub(super) fn write_entity_values(
     match &entity.kind {
         EntityKind::TableRow { table, row_id } => {
             let table = persistent_name(table);
-            buf.push(0);
-            write_varu32(buf, table.len() as u32);
-            buf.extend_from_slice(table.as_bytes());
-            write_varu64(buf, *row_id);
+            if intern_table_row_names {
+                if let Some(offset) = paged_writer
+                    .as_deref_mut()
+                    .and_then(|w| w.intern_name_bounded(table, COMPACT_NAME_VOCAB_BUDGET))
+                {
+                    buf.push(6);
+                    write_varu32(buf, offset);
+                    write_varu64(buf, *row_id);
+                } else {
+                    buf.push(0);
+                    write_varu32(buf, table.len() as u32);
+                    buf.extend_from_slice(table.as_bytes());
+                    write_varu64(buf, *row_id);
+                }
+            } else {
+                buf.push(0);
+                write_varu32(buf, table.len() as u32);
+                buf.extend_from_slice(table.as_bytes());
+                write_varu64(buf, *row_id);
+            }
         }
         EntityKind::GraphNode(ref node) => {
             buf.push(1);
@@ -136,7 +241,6 @@ pub(super) fn write_entity_values(
             {
                 // Both resident representations encode the same named record.
                 // Compaction must not lose field names on the next checkpoint.
-                buf.push(6);
                 let mut entries: Vec<_> = if let Some(named) = &row.named {
                     named
                         .iter()
@@ -151,42 +255,107 @@ pub(super) fn write_entity_values(
                         .zip(&row.columns)
                         .collect()
                 };
-                write_varu32(buf, entries.len() as u32);
                 entries.sort_by(|a, b| a.0.cmp(b.0));
-                for (key, value) in entries {
-                    write_varu32(buf, key.len() as u32);
-                    buf.extend_from_slice(key.as_bytes());
-                    write_value(buf, value);
+                let can_intern = paged_writer.as_deref().is_some_and(|w| {
+                    let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
+                    names_fit_compact_vocab(
+                        None,
+                        entries.iter().map(|(k, _)| *k),
+                        remaining,
+                    )
+                });
+                if can_intern {
+                    let writer = paged_writer.as_deref_mut().expect("checked writer");
+                    buf.push(7);
+                    write_varu32(buf, entries.len() as u32);
+                    for (key, value) in entries {
+                        let offset = writer
+                            .intern_name_bounded(key, COMPACT_NAME_VOCAB_BUDGET)
+                            .expect("pre-checked compact vocabulary budget");
+                        write_varu32(buf, offset);
+                        writer.write(buf, value);
+                    }
+                } else {
+                    buf.push(6);
+                    write_varu32(buf, entries.len() as u32);
+                    for (key, value) in entries {
+                        write_varu32(buf, key.len() as u32);
+                        buf.extend_from_slice(key.as_bytes());
+                        write_val!(buf, value);
+                    }
                 }
             } else {
                 buf.push(0);
                 write_varu32(buf, row.columns.len() as u32);
                 for col in &row.columns {
-                    write_value(buf, col);
+                    write_val!(buf, col);
                 }
             }
         }
         EntityData::Node(node) => {
-            buf.push(1);
-            write_varu32(buf, node.properties.len() as u32);
             let mut entries: Vec<_> = node.properties.iter().collect();
             entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-            for (key, value) in entries {
-                write_varu32(buf, key.len() as u32);
-                buf.extend_from_slice(key.as_bytes());
-                write_value(buf, value);
+            let can_intern = paged_writer.as_deref().is_some_and(|w| {
+                let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
+                names_fit_compact_vocab(
+                    None,
+                    entries.iter().map(|(k, _)| k.as_str()),
+                    remaining,
+                )
+            });
+            if can_intern {
+                let writer = paged_writer.as_deref_mut().expect("checked writer");
+                buf.push(8);
+                write_varu32(buf, entries.len() as u32);
+                for (key, value) in entries {
+                    let offset = writer
+                        .intern_name_bounded(key, COMPACT_NAME_VOCAB_BUDGET)
+                        .expect("pre-checked compact vocabulary budget");
+                    write_varu32(buf, offset);
+                    writer.write(buf, value);
+                }
+            } else {
+                buf.push(1);
+                write_varu32(buf, entries.len() as u32);
+                for (key, value) in entries {
+                    write_varu32(buf, key.len() as u32);
+                    buf.extend_from_slice(key.as_bytes());
+                    write_val!(buf, value);
+                }
             }
         }
         EntityData::Edge(edge) => {
-            buf.push(2);
-            buf.extend_from_slice(&edge.weight.to_le_bytes());
-            write_varu32(buf, edge.properties.len() as u32);
             let mut entries: Vec<_> = edge.properties.iter().collect();
             entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-            for (key, value) in entries {
-                write_varu32(buf, key.len() as u32);
-                buf.extend_from_slice(key.as_bytes());
-                write_value(buf, value);
+            let can_intern = paged_writer.as_deref().is_some_and(|w| {
+                let remaining = COMPACT_NAME_VOCAB_BUDGET.saturating_sub(w.names().len());
+                names_fit_compact_vocab(
+                    None,
+                    entries.iter().map(|(k, _)| k.as_str()),
+                    remaining,
+                )
+            });
+            if can_intern {
+                let writer = paged_writer.as_deref_mut().expect("checked writer");
+                buf.push(9);
+                buf.extend_from_slice(&edge.weight.to_le_bytes());
+                write_varu32(buf, entries.len() as u32);
+                for (key, value) in entries {
+                    let offset = writer
+                        .intern_name_bounded(key, COMPACT_NAME_VOCAB_BUDGET)
+                        .expect("pre-checked compact vocabulary budget");
+                    write_varu32(buf, offset);
+                    writer.write(buf, value);
+                }
+            } else {
+                buf.push(2);
+                buf.extend_from_slice(&edge.weight.to_le_bytes());
+                write_varu32(buf, entries.len() as u32);
+                for (key, value) in entries {
+                    write_varu32(buf, key.len() as u32);
+                    buf.extend_from_slice(key.as_bytes());
+                    write_val!(buf, value);
+                }
             }
         }
         EntityData::Vector(vec) => {
@@ -251,13 +420,13 @@ pub(super) fn write_entity_values(
                 for (key, value) in field_entries {
                     write_varu32(buf, key.len() as u32);
                     buf.extend_from_slice(key.as_bytes());
-                    write_value(buf, value);
+                    write_val!(buf, value);
                 }
             }
         }
         EntityData::QueueMessage(msg) => {
             buf.push(5);
-            write_value(buf, &msg.payload);
+            write_val!(buf, &msg.payload);
             write_varu64(buf, msg.enqueued_at_ns);
             write_varu32(buf, msg.attempts);
         }
@@ -402,6 +571,15 @@ pub(super) fn read_entity_from_reader(
             queue: super::system_collection_names::canonical_owned(reader.string()?),
             position: reader.variable_u64()?,
         },
+        6 => {
+            let name = reader.reference_name()?;
+            let table = super::system_collection_names::canonical_or_self(name);
+            reader.reserve_bytes(table.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
+            EntityKind::TableRow {
+                table: table.into(),
+                row_id: reader.variable_u64()?,
+            }
+        }
         tag => return Err(invalid(format!("Unknown EntityKind type: {tag}"))),
     };
     let mut data = match reader.byte()? {
@@ -450,14 +628,14 @@ pub(super) fn read_entity_from_reader(
             } else {
                 HashMap::new()
             };
-            EntityData::TimeSeries(TimeSeriesData {
+            EntityData::TimeSeries(Box::new(TimeSeriesData {
                 metric,
                 timestamp_ns,
                 value,
                 series_id,
                 tags,
                 fields,
-            })
+            }))
         }
         5 => EntityData::QueueMessage(QueueMessageData {
             payload: reader.value()?,
@@ -472,6 +650,17 @@ pub(super) fn read_entity_from_reader(
             named: Some(read_properties(reader)?),
             schema: None,
         }),
+        7 => EntityData::Row(RowData {
+            columns: Vec::new(),
+            named: Some(read_interned_properties(reader)?),
+            schema: None,
+        }),
+        8 => EntityData::Node(NodeData::with_properties(read_interned_properties(reader)?)),
+        9 => {
+            let mut edge = EdgeData::new(f32::from_le_bytes(reader.fixed()?));
+            edge.properties = read_interned_properties(reader)?;
+            EntityData::Edge(edge)
+        }
         tag => return Err(invalid(format!("Unknown EntityData type: {tag}"))),
     };
     let created_at = reader.variable_u64()?;
@@ -575,6 +764,20 @@ fn read_properties(
     let mut properties = HashMap::with_capacity(count);
     for _ in 0..count {
         properties.insert(reader.string()?, reader.value()?);
+    }
+    Ok(properties)
+}
+
+fn read_interned_properties(
+    reader: &mut NativeReader<'_, '_>,
+) -> RdbFileResult<HashMap<String, reddb_types::Value>> {
+    let count = reader.count(2)?;
+    reader.reserve_map::<String, reddb_types::Value>(count)?;
+    let mut properties = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let key = reader.reference_name()?.to_owned();
+        let value = reader.value()?;
+        properties.insert(key, value);
     }
     Ok(properties)
 }

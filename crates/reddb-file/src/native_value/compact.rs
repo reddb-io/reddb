@@ -16,7 +16,18 @@ impl StorageValueWriter {
         &self.names
     }
 
+    /// Intern a short identifier (table/column/property name) only if the
+    /// resulting record vocabulary stays within `max_vocab_bytes` (e.g. 127 B
+    /// so `RER2` leaf dictionaries and `RER3` snapshot slots stay eligible).
+    pub fn intern_name_bounded(&mut self, name: &str, max_vocab_bytes: usize) -> Option<u32> {
+        self.intern_with_limit(name, max_vocab_bytes.min(u16::MAX as usize))
+    }
+
     fn intern(&mut self, name: &str) -> Option<u32> {
+        self.intern_with_limit(name, u16::MAX as usize)
+    }
+
+    fn intern_with_limit(&mut self, name: &str, limit: usize) -> Option<u32> {
         if !self.names.is_empty() && self.names[self.first_name.clone()] == *name.as_bytes() {
             return Some(0);
         }
@@ -24,7 +35,8 @@ impl StorageValueWriter {
             return Some(*offset);
         }
         // Very large row-local vocabularies keep the established inline spelling.
-        if name.len() > u16::MAX as usize || self.names.len() + 3 + name.len() > u16::MAX as usize {
+        let len_prefix = var_len(name.len() as u64);
+        if name.len() > u16::MAX as usize || self.names.len() + len_prefix + name.len() > limit {
             return None;
         }
         let offset = self.names.len() as u32;
@@ -40,9 +52,38 @@ impl StorageValueWriter {
 
     pub fn write(&mut self, out: &mut Vec<u8>, value: &Value) {
         let (kind, name, id) = match value {
-            Value::RowRef(n, id) => (0, n, *id),
-            Value::VectorRef(n, id) => (1, n, *id),
-            Value::DocRef(n, id) => (2, n, *id),
+            Value::RowRef(n, id) => (0, n.as_ref(), *id),
+            Value::VectorRef(n, id) => (1, n.as_ref(), *id),
+            Value::DocRef(n, id) => (2, n.as_ref(), *id),
+            Value::BigInt(i) => {
+                let zigzag = ((*i as u64) << 1) ^ ((*i >> 63) as u64);
+                if var_len(zigzag) < 8 {
+                    out.push(0xd9);
+                    write_native_varu64(out, zigzag);
+                } else {
+                    write_native_value(out, value);
+                }
+                return;
+            }
+            Value::Integer(i) => {
+                let zigzag = ((*i as u64) << 1) ^ ((*i >> 63) as u64);
+                if var_len(zigzag) < 8 {
+                    out.push(0xda);
+                    write_native_varu64(out, zigzag);
+                } else {
+                    write_native_value(out, value);
+                }
+                return;
+            }
+            Value::UnsignedInteger(u) => {
+                if var_len(*u) < 8 {
+                    out.push(0xdb);
+                    write_native_varu64(out, *u);
+                } else {
+                    write_native_value(out, value);
+                }
+                return;
+            }
             Value::Array(items) => {
                 self.write_array(out, items);
                 return;
@@ -146,11 +187,17 @@ pub(super) fn read_reference(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbF
     } else {
         u64::from_le_bytes(reader.fixed()?)
     };
+    let name: std::sync::Arc<str> = name.into();
     Ok(match kind {
         0 => Value::RowRef(name, id),
         1 => Value::VectorRef(name, id),
         _ => Value::DocRef(name, id),
     })
+}
+
+pub(super) fn read_bigint(r: &mut NativeReader<'_, '_>) -> RdbFileResult<Value> {
+    let n = r.variable_u64()?;
+    Ok(Value::BigInt(((n >> 1) as i64) ^ -((n & 1) as i64)))
 }
 
 pub(super) fn read_integer(r: &mut NativeReader<'_, '_>, signed: bool) -> RdbFileResult<Value> {

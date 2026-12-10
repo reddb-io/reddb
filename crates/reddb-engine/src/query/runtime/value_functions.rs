@@ -289,15 +289,15 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         }
         "MONEY" => money_from_args(args),
         "MONEY_ASSET" => match args.first()? {
-            Value::Money { asset_code, .. } => Some(Value::AssetCode(asset_code.clone())),
+            Value::Money(money) => Some(Value::AssetCode(money.asset_code.clone())),
             _ => Some(Value::Null),
         },
         "MONEY_MINOR" => match args.first()? {
-            Value::Money { minor_units, .. } => Some(Value::BigInt(*minor_units)),
+            Value::Money(money) => Some(Value::BigInt(money.minor_units)),
             _ => Some(Value::Null),
         },
         "MONEY_SCALE" => match args.first()? {
-            Value::Money { scale, .. } => Some(Value::Integer(i64::from(*scale))),
+            Value::Money(money) => Some(Value::Integer(i64::from(money.scale))),
             _ => Some(Value::Null),
         },
         // ─────────────────────────────────────────────────────────────

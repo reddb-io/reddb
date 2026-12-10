@@ -1693,6 +1693,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(self.freelist_write()?.total_free())
     }
 
+    /// True if any free pages exist in memory or on persisted freelist trunks
+    /// (accurate even immediately after reopen before trunks are loaded).
+    pub fn has_free_pages(&self) -> Result<bool, PagerError> {
+        Ok(!self.freelist_write()?.is_empty())
+    }
+
     pub fn header(&self) -> Result<DatabaseHeader, PagerError> {
         Ok(self.header_read()?.clone())
     }
@@ -1845,6 +1851,115 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         file.sync_all()?;
 
         Ok(())
+    }
+
+    /// Crash-safe physical file shrink: reclaim contiguous free pages at the
+    /// tail `[new_page_count..old_page_count)` down to `FIRST_ALLOCATABLE_PAGE`.
+    ///
+    /// Order of durability barriers:
+    /// 1. `self.sync()` guarantees zero dirty cache pages and mirrored allocator state.
+    /// 2. Merge persisted trunks into a cloned `FreeList` and compute the contiguous
+    ///    free tail. Return `Ok(0)` immediately with zero writes if nothing is free at
+    ///    the tail.
+    /// 3. Spill remaining `< new_page_count` free pages into trunks hosted exclusively
+    ///    on `< new_page_count` pages, DWB-write them, and publish the shrunk
+    ///    `header.page_count` + `header.freelist_head` to **both** superblock slots.
+    /// 4. Evict `[new_page_count..old_page_count)` from cache and shrink the file via
+    ///    `set_len` + `sync_all`.
+    pub fn truncate_trailing_free_pages(&self) -> Result<u32, PagerError> {
+        self.ensure_writeback_available()?;
+        if self.config.read_only || self.batch_active()? {
+            return Ok(0);
+        }
+
+        // Flush all dirty pages and mirror any prior allocation reuse before inspecting.
+        self.sync()?;
+
+        let _ownership = self.lock_ownership_mutations();
+        let old_page_count = self.header_read()?.page_count;
+        if old_page_count <= FIRST_ALLOCATABLE_PAGE {
+            return Ok(0);
+        }
+
+        let mut inspected = {
+            let fl = self.freelist_write()?;
+            if fl.is_empty() {
+                return Ok(0);
+            }
+            fl.clone()
+        };
+
+        inspected
+            .merge_all_trunks(|id| self.read_page(id).ok())
+            .map_err(|e| PagerError::InvalidDatabase(format!("Freelist merge during vacuum: {e}")))?;
+
+        let new_page_count =
+            inspected.drain_contiguous_tail(old_page_count, FIRST_ALLOCATABLE_PAGE);
+        if new_page_count >= old_page_count {
+            return Ok(0);
+        }
+
+        // Spill any remaining interior free pages (< new_page_count) to trunks hosted
+        // strictly within < new_page_count (flush_to_trunks reuses those free pages).
+        let mut overflow_alloc = false;
+        let trunks = inspected.flush_to_trunks(0, || {
+            overflow_alloc = true;
+            new_page_count
+        });
+        if overflow_alloc {
+            return Err(PagerError::InvalidDatabase(
+                "freelist trunk unexpectedly extended truncated tail".into(),
+            ));
+        }
+        inspected.mark_clean();
+
+        let trunk_pairs: Vec<(u32, Page)> = trunks
+            .into_iter()
+            .map(|page| (page.page_id(), page))
+            .collect();
+        if !trunk_pairs.is_empty() {
+            self.write_dirty_page_batch(&trunk_pairs)?;
+            for (page_id, _) in &trunk_pairs {
+                self.cache.remove(*page_id);
+            }
+        }
+
+        let updated_header = {
+            let mut header = self.header_write()?;
+            header.page_count = new_page_count;
+            header.freelist_head = inspected.trunk_head();
+            *self.header_dirty_lock()? = false;
+            *self.freelist_write()? = inspected;
+            header.clone()
+        };
+
+        // Publish shrunk page_count & freelist_head durably to BOTH superblock slots
+        // before physically truncating the file.
+        {
+            let _publication = self
+                .superblock_publication
+                .lock()
+                .map_err(|_| PagerError::LockPoisoned)?;
+            for _ in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
+                self.commit_superblock_locked(|image| {
+                    reddb_file::encode_database_header(image, &updated_header)
+                        .map_err(|error| PagerError::InvalidDatabase(error.to_string()))
+                })?;
+            }
+        }
+
+        for page_id in new_page_count..old_page_count {
+            self.cache.remove(page_id);
+        }
+
+        let new_len = u64::from(new_page_count) * PAGE_SIZE as u64;
+        {
+            let file = self.file_lock()?;
+            file.set_len(new_len)?;
+            file.sync_all()?;
+        }
+
+        Ok(old_page_count - new_page_count)
     }
 
     /// Get cache statistics

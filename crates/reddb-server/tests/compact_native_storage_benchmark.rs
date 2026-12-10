@@ -37,9 +37,9 @@ fn compact_native_storage_benchmark() {
         };
         let name = format!("collection_{:016x}", j % collections);
         let typed = match ty.as_str() {
-            "ROWREF" => Value::RowRef(name, id),
-            "VECTORREF" => Value::VectorRef(name, id),
-            "DOCREF" => Value::DocRef(name, id),
+            "ROWREF" => Value::RowRef(name.into(), id),
+            "VECTORREF" => Value::VectorRef(name.into(), id),
+            "DOCREF" => Value::DocRef(name.into(), id),
             "ARRAY" => Value::Array(
                 (0..3)
                     .map(|offset| {

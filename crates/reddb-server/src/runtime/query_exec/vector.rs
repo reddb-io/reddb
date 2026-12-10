@@ -164,10 +164,25 @@ pub(crate) fn runtime_vector_matches(
         // signal instead of silently blocking or returning empty.
         // The bounded wait lets fast rebuilds satisfy the caller
         // transparently while slow ones surface as actionable errors.
-        let wait_ms = std::env::var("REDDB_TURBO_SEARCH_READY_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(500);
+        let wait_ms = {
+            #[cfg(not(test))]
+            {
+                static CACHED_WAIT_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                *CACHED_WAIT_MS.get_or_init(|| {
+                    std::env::var("REDDB_TURBO_SEARCH_READY_TIMEOUT_MS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(500)
+                })
+            }
+            #[cfg(test)]
+            {
+                std::env::var("REDDB_TURBO_SEARCH_READY_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(500)
+            }
+        };
         if !state.wait_until_ready(std::time::Duration::from_millis(wait_ms)) {
             // Fall back to a synchronous populate from the calling
             // thread. The rebuild may have raced with the wait
@@ -201,7 +216,7 @@ pub(crate) fn runtime_vector_matches(
             k.saturating_mul(RERANK_OVERFETCH).min(collection_count)
         };
         let raw = {
-            let index = state.index.lock();
+            let index = state.index.read();
             stats.approximate_distance_evaluations = index.len() as u64;
             if crate::runtime::function_budget::active() {
                 index.search_checked(

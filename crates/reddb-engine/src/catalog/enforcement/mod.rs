@@ -1007,7 +1007,7 @@ pub(crate) fn value_matches_declared_type(value: &Value, target: DataType) -> bo
             | (Value::Currency(_), DataType::Currency)
             | (Value::ColorAlpha(_), DataType::ColorAlpha)
             | (Value::BigInt(_), DataType::BigInt)
-            | (Value::KeyRef(_, _), DataType::KeyRef)
+            | (Value::KeyRef(_), DataType::KeyRef)
             | (Value::DocRef(_, _), DataType::DocRef)
             | (Value::TableRef(_), DataType::TableRef)
             | (Value::PageRef(_), DataType::PageRef)

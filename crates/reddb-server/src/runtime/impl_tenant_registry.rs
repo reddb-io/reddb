@@ -354,6 +354,105 @@ impl RedDBRuntime {
         self.invalidate_plan_cache();
     }
 
+    /// Auto-create a unique hash index backing a table's declared `PRIMARY KEY`.
+    /// Skipped when:
+    ///   * `pk_columns` is empty or contains dotted nested paths
+    ///   * `__pk_idx_{table}` already exists (idempotent on rehydrate)
+    ///   * an existing unique index already covers the exact same column set
+    pub(super) fn ensure_primary_key_index(&self, table: &str, pk_columns: &[String]) {
+        if pk_columns.is_empty() || pk_columns.iter().any(|c| c.contains('.')) {
+            return;
+        }
+        let topology_lock = self.inner.index_store.collection_topology_lock(table);
+        let _topology_guard = topology_lock.write();
+        let index_name = format!("__pk_idx_{table}");
+        let registry = self.inner.index_store.list_indices(table);
+        if registry.iter().any(|idx| idx.name == index_name) {
+            return;
+        }
+        if registry.iter().any(|idx| {
+            idx.unique
+                && idx.columns.len() == pk_columns.len()
+                && idx
+                    .columns
+                    .iter()
+                    .zip(pk_columns.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        }) {
+            return;
+        }
+
+        let store = self.inner.db.store();
+        let Some(manager) = store.get_collection(table) else {
+            return;
+        };
+        if manager.has_backing() && store.config().resident_memory_bytes_max.is_some() {
+            return;
+        }
+        let entities = manager.query_all(|_| true);
+        let entity_fields: Vec<(
+            crate::storage::unified::EntityId,
+            Vec<(String, reddb_types::Value)>,
+        )> = entities
+            .iter()
+            .map(|e| {
+                let fields = match &e.data {
+                    crate::storage::EntityData::Row(row) => row
+                        .iter_fields()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (e.id, fields)
+            })
+            .collect();
+
+        let columns = pk_columns.to_vec();
+        if self
+            .inner
+            .index_store
+            .create_index(
+                &index_name,
+                table,
+                &columns,
+                super::index_store::IndexMethodKind::Hash,
+                true,
+                &entity_fields,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.inner
+            .index_store
+            .register(super::index_store::RegisteredIndex {
+                name: index_name,
+                collection: table.to_string(),
+                columns,
+                method: super::index_store::IndexMethodKind::Hash,
+                unique: true,
+            });
+        self.invalidate_plan_cache();
+    }
+
+    /// Rehydrate auto-generated primary-key unique indexes for declared tables
+    /// on runtime open.
+    pub(crate) fn rehydrate_primary_key_indexes(&self) {
+        let contracts = self.inner.db.collection_contracts();
+        for contract in contracts {
+            if contract.declared_model != crate::catalog::CollectionModel::Table {
+                continue;
+            }
+            let Some(table_def) = &contract.table_def else {
+                continue;
+            };
+            if table_def.primary_key.is_empty() {
+                continue;
+            }
+            self.ensure_primary_key_index(&contract.name, &table_def.primary_key);
+        }
+    }
+
     /// Drop the auto-generated tenant index, if one exists. Called from
     /// `unregister_tenant_table` so DISABLE TENANCY / DROP TABLE clean up.
     fn drop_tenant_index(&self, table: &str) {

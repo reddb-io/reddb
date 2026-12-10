@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::storage::engine::distance::DistanceMetric;
 use crate::storage::engine::turboquant::extent::TurboExtent;
@@ -77,7 +77,7 @@ pub fn is_turbo(store: &UnifiedStore, collection: &str) -> bool {
 pub struct TurboCollectionState {
     pub dim: usize,
     pub metric: DistanceMetric,
-    pub index: Mutex<TurboQuantIndex>,
+    pub index: RwLock<TurboQuantIndex>,
     pub extent: Mutex<Option<TurboExtent>>,
     /// Set once the lazy rebuild from persisted vector entities has
     /// happened. Subsequent INSERT/SEARCH calls skip the scan.
@@ -113,7 +113,7 @@ impl TurboCollectionState {
         Self {
             dim,
             metric,
-            index: Mutex::new(index),
+            index: RwLock::new(index),
             extent: Mutex::new(extent),
             populated: std::sync::atomic::AtomicBool::new(false),
             ready: std::sync::atomic::AtomicBool::new(false),
@@ -199,7 +199,7 @@ impl TurboCollectionState {
         if self.populated.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut index = self.index.lock();
+        let mut index = self.index.write();
         // Double-checked: another writer may have populated while we
         // were waiting for the lock.
         if self.populated.load(Ordering::Acquire) {
@@ -240,7 +240,7 @@ impl TurboCollectionState {
             manager.try_for_each_entity(usize::MAX, |entity| {
                 if let EntityData::Vector(data) = &entity.data {
                     if data.dense.len() == self.dim {
-                        index.insert(entity.id, data.dense.clone());
+                        index.insert_slice(entity.id, &data.dense);
                     }
                 }
                 true
@@ -274,7 +274,12 @@ impl TurboCollectionState {
     /// No-op when `snapshot_path` is `None` (`StorageLayout::Minimal`
     /// or embedded mode) — preserves the single-file portability
     /// story.
-    pub fn dump_snapshot_async(self: &Arc<Self>, lsn: u64) {
+    pub fn dump_snapshot_async(
+        self: &Arc<Self>,
+        store: &Arc<UnifiedStore>,
+        collection: &str,
+        lsn: u64,
+    ) {
         let Some(path) = self.snapshot_path.lock().clone() else {
             return;
         };
@@ -287,23 +292,33 @@ impl TurboCollectionState {
             let _ = prev.join();
         }
 
-        // Capture state under the index lock — the encode/decode
-        // path uses the same lock — then drop the lock and serialize
-        // off-thread so the checkpoint completion latency is not
-        // blocked on snapshot fsync (acceptance criterion #674.5).
+        // Capture only the ordered EntityId list under the index read lock —
+        // no raw FP32 vectors live in `TurboQuantIndex` — then resolve the
+        // authoritative vectors from `store` off-thread so checkpoint latency
+        // stays non-blocking and RAM stays bounded to quantized codes.
         let dim = self.dim as u32;
-        let captured: Vec<(u64, Vec<f32>)> = {
-            let guard = self.index.lock();
-            guard
-                .iter_persisted()
-                .map(|(id, v)| (id.raw(), v.to_vec()))
-                .collect()
-        };
+        let expected_dim = self.dim;
+        let ids: Vec<EntityId> = self.index.read().persisted_ids().to_vec();
+        let store_weak = Arc::downgrade(store);
+        let collection_name = collection.to_owned();
 
         let path_for_worker = path.clone();
         let handle = std::thread::Builder::new()
             .name("turbo-snapshot-dump".to_string())
             .spawn(move || {
+                let Some(store) = store_weak.upgrade() else {
+                    return;
+                };
+                let mut captured: Vec<(u64, Vec<f32>)> = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(entity) = store.get(&collection_name, id) {
+                        if let EntityData::Vector(data) = entity.data {
+                            if data.dense.len() == expected_dim {
+                                captured.push((id.raw(), data.dense));
+                            }
+                        }
+                    }
+                }
                 if let Some(parent) = path_for_worker.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }

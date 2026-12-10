@@ -1,0 +1,45 @@
+name: Performance & Space Truth Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      strict_timing:
+        description: "Fail the workflow on >25% latency or throughput regressions (recommended only on quiet runners)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  perf-gate:
+    name: Anti-gaming truth suite & hot-path gate
+    if: github.actor != 'dependabot[bot]'
+    # Structural invariants (RAM ceilings, real .rdb bytes/row, DWB fsyncs, O(k) scan counts,
+    # radix GROUP BY/JOIN parity, VACUUM FULL shrink) are deterministic on standard GitHub runners.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-perf-gate-rust-1.91.0
+          cache-on-failure: "true"
+      - name: Run Performance & Space Truth Gate
+        run: |
+          args=()
+          if [ "${{ inputs.strict_timing }}" = "true" ]; then
+            args+=(--strict-timing)
+          fi
+          python3 scripts/perf_gate.py "${args[@]}"

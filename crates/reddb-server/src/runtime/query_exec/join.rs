@@ -161,6 +161,9 @@ pub(crate) fn execute_runtime_canonical_join_query(
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
+    if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
+        return Ok(fast);
+    }
     let db = &runtime.inner.db;
     let mut bound = query.clone();
     if !bound.group_by.is_empty() {
@@ -294,6 +297,16 @@ pub(crate) fn execute_runtime_canonical_join_node(
         "projection" => {
             let records = execute_runtime_canonical_join_child(runtime, node, query)?;
             let effective_projections = effective_join_projections(query);
+            if let Some(fast) = try_project_join_records_columnar(
+                &records,
+                &effective_projections,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            ) {
+                return Ok(fast);
+            }
             records
                 .iter()
                 .map(|record| {
@@ -1642,6 +1655,589 @@ pub(crate) fn project_runtime_join_record_with_db(
     }
 
     Ok(record)
+}
+
+/// Fused direct-scan L1/L2 cache-resident radix-partitioned integer hash join
+/// for plain `Table INNER/LEFT JOIN Table ON l.col = r.col` queries.
+///
+/// Bypasses intermediate full-row `UnifiedRecord` materialization (50k × 14 cols),
+/// full-row join merging (25k × 27 cols), and per-row HashMap re-projection by
+/// scanning both resident `SegmentManager`s directly for ONLY the join key and
+/// projected columns, partitioning into 128 L1-hot (~4–16 KiB) buckets, and
+/// probing + materializing columnar `UnifiedRecord::with_schema` outputs in
+/// parallel across CPU cores.
+fn try_execute_direct_table_radix_join(
+    runtime: &RedDBRuntime,
+    query: &JoinQuery,
+) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    if query.lateral
+        || !query.using_columns.is_empty()
+        || !matches!(query.join_type, JoinType::Inner | JoinType::LeftOuter)
+        || query.filter.is_some()
+        || effective_join_filter(query).is_some()
+        || !query.group_by.is_empty()
+        || query.having.is_some()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+        || crate::runtime::function_budget::active()
+    {
+        return Ok(None);
+    }
+
+    let (QueryExpr::Table(left_tq), QueryExpr::Table(right_tq)) =
+        (query.left.as_ref(), query.right.as_ref())
+    else {
+        return Ok(None);
+    };
+
+    let is_plain_table = |t: &TableQuery| -> bool {
+        matches!(t.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+            && !t.table.is_empty()
+            && !t.table.starts_with("red.")
+            && t.filter.is_none()
+            && t.where_expr.is_none()
+            && t.limit.is_none()
+            && t.offset.is_none()
+            && t.order_by.is_empty()
+            && t.group_by.is_empty()
+            && t.group_by_exprs.is_empty()
+            && t.having.is_none()
+            && t.having_expr.is_none()
+            && t.expand.is_none()
+            && t.as_of.is_none()
+            && t.sessionize.is_none()
+            && !t.distinct
+            && t.distinct_on.is_empty()
+            && t.grouping_sets.is_empty()
+    };
+    if !is_plain_table(left_tq) || !is_plain_table(right_tq) {
+        return Ok(None);
+    }
+
+    let db = &runtime.inner.db;
+    {
+        let rls = runtime.inner.rls_enabled_tables.read();
+        if rls.contains(&left_tq.table) || rls.contains(&right_tq.table) {
+            return Ok(None);
+        }
+    }
+    if runtime.vcs_is_versioned(&left_tq.table)?
+        || runtime.vcs_is_versioned(&right_tq.table)?
+        || db.collection_has_timed_visibility(&left_tq.table)
+        || db.collection_has_timed_visibility(&right_tq.table)
+    {
+        return Ok(None);
+    }
+
+    let Some(left_contract) = db.collection_contract_arc(&left_tq.table) else {
+        return Ok(None);
+    };
+    let Some(right_contract) = db.collection_contract_arc(&right_tq.table) else {
+        return Ok(None);
+    };
+    let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
+        c.declared_model == crate::catalog::CollectionModel::Table
+            && !c.declared_columns.is_empty()
+            && !c
+                .declared_columns
+                .iter()
+                .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
+    };
+    if !contract_clean(&left_contract) || !contract_clean(&right_contract) {
+        return Ok(None);
+    }
+
+    let store = db.store();
+    let Some(left_mgr) = store.get_collection(&left_tq.table) else {
+        return Ok(None);
+    };
+    let Some(right_mgr) = store.get_collection(&right_tq.table) else {
+        return Ok(None);
+    };
+    if left_mgr.has_backing() || right_mgr.has_backing() {
+        return Ok(None);
+    }
+    let (Some(left_schema), Some(right_schema)) =
+        (left_mgr.column_schema(), right_mgr.column_schema())
+    else {
+        return Ok(None);
+    };
+
+    let left_name = left_tq.table.as_str();
+    let left_alias = left_tq.alias.as_deref();
+    let right_name = right_tq.table.as_str();
+    let right_alias = right_tq.alias.as_deref();
+
+    let matches_side = |qualifier: &str, name: &str, alias: Option<&str>| -> bool {
+        !qualifier.is_empty() && (qualifier == name || alias == Some(qualifier))
+    };
+
+    let resolve_side_col = |field: &FieldRef| -> Option<(bool, usize)> {
+        let FieldRef::TableColumn { table, column } = field else {
+            return None;
+        };
+        if column.contains('.') {
+            return None;
+        }
+        let in_left = left_schema.iter().position(|c| c == column);
+        let in_right = right_schema.iter().position(|c| c == column);
+        if !table.is_empty() {
+            let is_l = matches_side(table, left_name, left_alias);
+            let is_r = matches_side(table, right_name, right_alias);
+            if is_l && !is_r {
+                return in_left.map(|idx| (false, idx));
+            }
+            if is_r && !is_l {
+                return in_right.map(|idx| (true, idx));
+            }
+            return None;
+        }
+        match (in_left, in_right) {
+            (Some(l), None) => Some((false, l)),
+            (None, Some(r)) => Some((true, r)),
+            _ => None,
+        }
+    };
+
+    let Some((lk_side, lk_idx)) = resolve_side_col(&query.on.left_field) else {
+        return Ok(None);
+    };
+    let Some((rk_side, rk_idx)) = resolve_side_col(&query.on.right_field) else {
+        return Ok(None);
+    };
+    let (left_key_idx, right_key_idx) = match (lk_side, rk_side) {
+        (false, true) => (lk_idx, rk_idx),
+        (true, false) => (rk_idx, lk_idx),
+        _ => return Ok(None),
+    };
+
+    let projections = effective_join_projections(query);
+    if projections.is_empty()
+        || projections
+            .iter()
+            .any(|p| matches!(p, Projection::All))
+    {
+        return Ok(None);
+    }
+
+    #[derive(Clone, Copy)]
+    enum OutSrc {
+        Left(usize),
+        Right(usize),
+    }
+
+    let mut left_needed: Vec<usize> = Vec::new();
+    let mut right_needed: Vec<usize> = Vec::new();
+    let mut out_sources: Vec<OutSrc> = Vec::with_capacity(projections.len());
+    let mut out_labels: Vec<std::sync::Arc<str>> = Vec::with_capacity(projections.len());
+
+    for proj in &projections {
+        let label = projection_name(proj);
+        let Some((is_right, col_idx)) = (match proj {
+            Projection::Field(field, _) => resolve_side_col(field),
+            Projection::Column(col) | Projection::Alias(col, _)
+                if !col.contains('.') && !col.starts_with("LIT:") =>
+            {
+                let field = FieldRef::TableColumn {
+                    table: String::new(),
+                    column: col.clone(),
+                };
+                resolve_side_col(&field)
+            }
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let src = if is_right {
+            let pos = match right_needed.iter().position(|&c| c == col_idx) {
+                Some(p) => p,
+                None => {
+                    let p = right_needed.len();
+                    right_needed.push(col_idx);
+                    p
+                }
+            };
+            OutSrc::Right(pos)
+        } else {
+            let pos = match left_needed.iter().position(|&c| c == col_idx) {
+                Some(p) => p,
+                None => {
+                    let p = left_needed.len();
+                    left_needed.push(col_idx);
+                    p
+                }
+            };
+            OutSrc::Left(pos)
+        };
+        if let Some(existing) = out_labels.iter().position(|n| n.as_ref() == label.as_str()) {
+            out_sources[existing] = src;
+        } else {
+            out_labels.push(std::sync::Arc::from(label.as_str()));
+            out_sources.push(src);
+        }
+    }
+
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+
+    const RADIX_BITS: u32 = 7;
+    const PARTITIONS: usize = 1 << RADIX_BITS;
+    const CHAIN_END: u32 = u32::MAX;
+
+    let right_count_est = right_mgr.count();
+    let left_count_est = left_mgr.count();
+    if right_count_est >= u32::MAX as usize || left_count_est >= u32::MAX as usize {
+        return Ok(None);
+    }
+
+    let right_stride = right_needed.len();
+    let mut right_vals: Vec<Value> = Vec::with_capacity(right_count_est * right_stride);
+    let r_part_cap = (right_count_est / PARTITIONS).max(16);
+    let mut right_parts: Vec<Vec<(i64, u32)>> = (0..PARTITIONS)
+        .map(|_| Vec::with_capacity(r_part_cap))
+        .collect();
+    let mut right_row_count = 0u32;
+    let mut bail = false;
+    let r_schema_len = right_schema.len();
+
+    right_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+        let Some(row) = entity.data.as_row() else {
+            bail = true;
+            return false;
+        };
+        if row.named.is_some()
+            || row.columns.len() != r_schema_len
+            || !row
+                .schema
+                .as_ref()
+                .is_some_and(|s| std::sync::Arc::ptr_eq(s, &right_schema))
+        {
+            bail = true;
+            return false;
+        }
+        let key = match &row.columns[right_key_idx] {
+            Value::Integer(n) | Value::BigInt(n) => *n,
+            Value::UnsignedInteger(u) => match i64::try_from(*u) {
+                Ok(n) => n,
+                Err(_) => {
+                    bail = true;
+                    return false;
+                }
+            },
+            _ => {
+                bail = true;
+                return false;
+            }
+        };
+        for &col in &right_needed {
+            let v = &row.columns[col];
+            if matches!(v, Value::Secret(_)) {
+                bail = true;
+                return false;
+            }
+            right_vals.push(v.clone());
+        }
+        let p = (hasher.hash_i64(key) >> (64 - RADIX_BITS)) as usize;
+        right_parts[p].push((key, right_row_count));
+        right_row_count += 1;
+        true
+    });
+    if bail {
+        return Ok(None);
+    }
+
+    let left_stride = left_needed.len();
+    let mut left_vals: Vec<Value> = Vec::with_capacity(left_count_est * left_stride);
+    let l_part_cap = (left_count_est / PARTITIONS).max(16);
+    let mut left_parts: Vec<Vec<(i64, u32)>> = (0..PARTITIONS)
+        .map(|_| Vec::with_capacity(l_part_cap))
+        .collect();
+    let mut left_row_count = 0u32;
+    let l_schema_len = left_schema.len();
+
+    left_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+        let Some(row) = entity.data.as_row() else {
+            bail = true;
+            return false;
+        };
+        if row.named.is_some()
+            || row.columns.len() != l_schema_len
+            || !row
+                .schema
+                .as_ref()
+                .is_some_and(|s| std::sync::Arc::ptr_eq(s, &left_schema))
+        {
+            bail = true;
+            return false;
+        }
+        let key = match &row.columns[left_key_idx] {
+            Value::Integer(n) | Value::BigInt(n) => *n,
+            Value::UnsignedInteger(u) => match i64::try_from(*u) {
+                Ok(n) => n,
+                Err(_) => {
+                    bail = true;
+                    return false;
+                }
+            },
+            _ => {
+                bail = true;
+                return false;
+            }
+        };
+        for &col in &left_needed {
+            let v = &row.columns[col];
+            if matches!(v, Value::Secret(_)) {
+                bail = true;
+                return false;
+            }
+            left_vals.push(v.clone());
+        }
+        let p = (hasher.hash_i64(key) >> (64 - RADIX_BITS)) as usize;
+        left_parts[p].push((key, left_row_count));
+        left_row_count += 1;
+        true
+    });
+    if bail {
+        return Ok(None);
+    }
+
+    let out_schema = std::sync::Arc::new(out_labels);
+    let out_len = out_sources.len();
+    let is_left_outer = matches!(query.join_type, JoinType::LeftOuter);
+
+    let workers = if left_row_count >= 4_096 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    } else {
+        1
+    };
+    let chunk_size = PARTITIONS.div_ceil(workers);
+    let left_vals_ref = left_vals.as_slice();
+    let right_vals_ref = right_vals.as_slice();
+    let out_sources_ref = out_sources.as_slice();
+    let out_schema_ref = &out_schema;
+
+    let mut worker_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
+    let mut total_emitted = 0usize;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for (l_chunk, r_chunk) in left_parts
+            .chunks(chunk_size)
+            .zip(right_parts.chunks(chunk_size))
+        {
+            let handle = scope.spawn(move || {
+                let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
+                    crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                        r_part_cap * 2,
+                        hasher,
+                    );
+                let mut next: Vec<u32> = Vec::with_capacity(r_part_cap * 2);
+                let est: usize = l_chunk.iter().map(Vec::len).sum();
+                let mut out = Vec::with_capacity(est);
+
+                for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
+                    if l_part.is_empty() {
+                        continue;
+                    }
+                    if r_part.is_empty() {
+                        if is_left_outer {
+                            for &(_, l_idx) in l_part {
+                                let l_base = l_idx as usize * left_stride;
+                                let mut row_vals = Vec::with_capacity(out_len);
+                                for src in out_sources_ref {
+                                    row_vals.push(match *src {
+                                        OutSrc::Left(off) => left_vals_ref[l_base + off].clone(),
+                                        OutSrc::Right(_) => Value::Null,
+                                    });
+                                }
+                                out.push(UnifiedRecord::with_schema(
+                                    std::sync::Arc::clone(out_schema_ref),
+                                    row_vals,
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+
+                    heads.clear();
+                    next.clear();
+                    next.resize(r_part.len(), CHAIN_END);
+                    for (pos, &(k, _)) in r_part.iter().enumerate().rev() {
+                        let pos_u32 = pos as u32;
+                        if let Some(head) = heads.get_mut(&k) {
+                            next[pos] = *head;
+                            *head = pos_u32;
+                        } else {
+                            heads.insert(k, pos_u32);
+                        }
+                    }
+
+                    for &(k, l_idx) in l_part {
+                        let l_base = l_idx as usize * left_stride;
+                        if let Some(&head) = heads.get(&k) {
+                            let mut cur = head;
+                            while cur != CHAIN_END {
+                                let pos = cur as usize;
+                                let r_base = r_part[pos].1 as usize * right_stride;
+                                let mut row_vals = Vec::with_capacity(out_len);
+                                for src in out_sources_ref {
+                                    row_vals.push(match *src {
+                                        OutSrc::Left(off) => left_vals_ref[l_base + off].clone(),
+                                        OutSrc::Right(off) => right_vals_ref[r_base + off].clone(),
+                                    });
+                                }
+                                out.push(UnifiedRecord::with_schema(
+                                    std::sync::Arc::clone(out_schema_ref),
+                                    row_vals,
+                                ));
+                                cur = next[pos];
+                            }
+                        } else if is_left_outer {
+                            let mut row_vals = Vec::with_capacity(out_len);
+                            for src in out_sources_ref {
+                                row_vals.push(match *src {
+                                    OutSrc::Left(off) => left_vals_ref[l_base + off].clone(),
+                                    OutSrc::Right(_) => Value::Null,
+                                });
+                            }
+                            out.push(UnifiedRecord::with_schema(
+                                std::sync::Arc::clone(out_schema_ref),
+                                row_vals,
+                            ));
+                        }
+                    }
+                }
+                out
+            });
+            handles.push(handle);
+        }
+        for handle in handles {
+            if let Ok(batch) = handle.join() {
+                total_emitted += batch.len();
+                worker_batches.push(batch);
+            }
+        }
+    });
+
+    crate::runtime::materialization_limit::guard(db, "join", total_emitted)?;
+    let mut records = Vec::with_capacity(total_emitted);
+    for mut batch in worker_batches {
+        records.append(&mut batch);
+    }
+    Ok(Some(records))
+}
+
+/// Columnar O(1) projection fast path for general join outputs whose rows share
+/// a uniform columnar schema with no overflow map or secrets.
+fn try_project_join_records_columnar(
+    records: &[UnifiedRecord],
+    projections: &[Projection],
+    left_table_name: Option<&str>,
+    left_table_alias: Option<&str>,
+    right_table_name: Option<&str>,
+    right_table_alias: Option<&str>,
+) -> Option<Vec<UnifiedRecord>> {
+    if records.is_empty()
+        || projections.is_empty()
+        || projections.iter().any(|p| matches!(p, Projection::All))
+    {
+        return None;
+    }
+    let first_cols = records[0].columns();
+    if first_cols.is_empty()
+        || records[0].overflow().is_some()
+        || !records.iter().all(|r| {
+            r.overflow().is_none()
+                && std::ptr::eq(r.columns().as_ptr(), first_cols.as_ptr())
+                && r.columns().len() == first_cols.len()
+                && r.nodes.is_empty()
+                && r.edges.is_empty()
+                && r.paths.is_empty()
+                && r.vector_results.is_empty()
+        })
+    {
+        return None;
+    }
+
+    let find_col = |name: &str| first_cols.iter().position(|c| c.as_ref() == name);
+    let mut out_names: Vec<std::sync::Arc<str>> = Vec::with_capacity(projections.len());
+    let mut src_indices: Vec<Option<usize>> = Vec::with_capacity(projections.len());
+
+    for proj in projections {
+        let label = projection_name(proj);
+        let src_idx = match proj {
+            Projection::Column(col) | Projection::Alias(col, _)
+                if !col.contains('.') && !col.starts_with("LIT:") =>
+            {
+                Some(find_col(col.as_str())?)
+            }
+            Projection::Field(FieldRef::TableColumn { table, column }, _)
+                if !column.contains('.') =>
+            {
+                if !table.is_empty() {
+                    let qualified = format!("{table}.{column}");
+                    let mut found = find_col(&qualified);
+                    if found.is_none()
+                        && (left_table_name == Some(table.as_str())
+                            || left_table_alias == Some(table.as_str()))
+                    {
+                        if let Some(alt) = left_table_alias.or(left_table_name) {
+                            found = find_col(&format!("{alt}.{column}"));
+                        }
+                        if found.is_none() {
+                            found = find_col(column.as_str());
+                        }
+                    } else if found.is_none()
+                        && (right_table_name == Some(table.as_str())
+                            || right_table_alias == Some(table.as_str()))
+                    {
+                        if let Some(alt) = right_table_alias.or(right_table_name) {
+                            found = find_col(&format!("{alt}.{column}"));
+                        }
+                        if found.is_none() {
+                            found = find_col(column.as_str());
+                        }
+                    }
+                    found
+                } else {
+                    find_col(column.as_str())
+                }
+            }
+            _ => return None,
+        };
+        if let Some(existing) = out_names.iter().position(|n| n.as_ref() == label.as_str()) {
+            src_indices[existing] = src_idx;
+        } else {
+            out_names.push(std::sync::Arc::from(label.as_str()));
+            src_indices.push(src_idx);
+        }
+    }
+
+    let out_schema = std::sync::Arc::new(out_names);
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let src_vals = rec.schema_values();
+        let mut vals = Vec::with_capacity(src_indices.len());
+        for slot in &src_indices {
+            let v = slot
+                .and_then(|idx| src_vals.get(idx))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if matches!(v, Value::Secret(_)) {
+                return None;
+            }
+            vals.push(v);
+        }
+        out.push(UnifiedRecord::with_schema(
+            std::sync::Arc::clone(&out_schema),
+            vals,
+        ));
+    }
+    Some(out)
 }
 
 pub(crate) fn evaluate_runtime_join_filter(

@@ -1732,23 +1732,12 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
-            value,
-            Value::Money {
-                asset_code: "BTC".to_string(),
-                minor_units: 125,
-                scale: 3,
-            }
-        );
+        assert_eq!(value, Value::money("BTC", 125, 3));
     }
 
     #[test]
     fn test_money_extractors() {
-        let money = Value::Money {
-            asset_code: "USDT".to_string(),
-            minor_units: 12345,
-            scale: 2,
-        };
+        let money = Value::money("USDT", 12345, 2);
         assert_eq!(
             dispatch_builtin_function("MONEY_ASSET", std::slice::from_ref(&money)).unwrap(),
             Value::AssetCode("USDT".to_string())

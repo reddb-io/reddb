@@ -70,6 +70,104 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
         .map_err(|_| "payload is not UTF-8".to_string())
 }
 
+/// Wire framing detected/used on a stdio JSON-RPC 2.0 stream.
+///
+/// Modern MCP 2024-11-05+ stdio clients (Claude Desktop/Code, Cursor, VS Code,
+/// MCP Inspector, `@modelcontextprotocol/sdk`) speak newline-delimited JSON
+/// (`NewlineDelimited`), while legacy LSP-style callers use `Content-Length`
+/// headers (`ContentLength`). Auto-detecting on input lets the server reply in
+/// the exact framing spoken by the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonRpcFraming {
+    ContentLength,
+    NewlineDelimited,
+}
+
+/// Read one JSON-RPC payload, auto-detecting newline-delimited JSON (MCP
+/// standard) vs. `Content-Length: N\r\n\r\n` headers (LSP style).
+pub fn read_payload_auto<R: BufRead>(
+    reader: &mut R,
+) -> Result<Option<(String, JsonRpcFraming)>, String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read header: {}", e))?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        let trimmed_start = trimmed.trim_start();
+        if trimmed_start.is_empty() {
+            continue;
+        }
+        if trimmed_start.starts_with('{') || trimmed_start.starts_with('[') {
+            return Ok(Some((
+                trimmed_start.to_string(),
+                JsonRpcFraming::NewlineDelimited,
+            )));
+        }
+
+        // Fall through to Content-Length header loop with the first header line already read.
+        let mut content_length: Option<usize> = None;
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("content-length:") {
+            let value = trimmed["Content-Length:".len()..].trim();
+            let length = value
+                .parse::<usize>()
+                .map_err(|_| "invalid Content-Length header".to_string())?;
+            content_length = Some(length);
+        }
+        loop {
+            line.clear();
+            let bytes = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("failed to read header: {}", e))?;
+            if bytes == 0 {
+                return Err("unexpected EOF while reading headers".to_string());
+            }
+            let hdr = line.trim_end_matches(['\n', '\r']);
+            if hdr.is_empty() {
+                break;
+            }
+            let lower = hdr.to_ascii_lowercase();
+            if lower.starts_with("content-length:") {
+                let value = hdr["Content-Length:".len()..].trim();
+                let length = value
+                    .parse::<usize>()
+                    .map_err(|_| "invalid Content-Length header".to_string())?;
+                content_length = Some(length);
+            }
+        }
+        let length = content_length.ok_or_else(|| "missing Content-Length header".to_string())?;
+        let mut buffer = vec![0u8; length];
+        reader
+            .read_exact(&mut buffer)
+            .map_err(|e| format!("failed to read payload: {}", e))?;
+        let body = String::from_utf8(buffer).map_err(|_| "payload is not UTF-8".to_string())?;
+        return Ok(Some((body, JsonRpcFraming::ContentLength)));
+    }
+}
+
+/// Write a JSON-RPC message using the specified wire framing.
+pub fn write_message_with_framing<W: Write>(
+    writer: &mut W,
+    body: &str,
+    framing: JsonRpcFraming,
+) -> Result<(), String> {
+    match framing {
+        JsonRpcFraming::ContentLength => write_message(writer, body),
+        JsonRpcFraming::NewlineDelimited => {
+            write!(writer, "{}\n", body)
+                .map_err(|e| format!("failed to write response: {}", e))?;
+            writer
+                .flush()
+                .map_err(|e| format!("failed to flush: {}", e))
+        }
+    }
+}
+
 /// Write a Content-Length framed JSON-RPC message to a writer.
 pub fn write_message<W: Write>(writer: &mut W, body: &str) -> Result<(), String> {
     write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)
@@ -340,6 +438,69 @@ mod tests {
         assert_eq!(
             msg,
             r#"{"jsonrpc":"2.0","method":"test/event","params":null}"#
+        );
+    }
+
+    #[test]
+    fn test_read_payload_auto_ndjson_and_blank_lines() {
+        let first = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        let second = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let input = format!("\n  \r\n{}\n\r\n{}\r\n", first, second);
+        let mut reader = std::io::BufReader::new(input.as_bytes());
+
+        assert_eq!(
+            read_payload_auto(&mut reader).unwrap(),
+            Some((first.to_string(), JsonRpcFraming::NewlineDelimited))
+        );
+        assert_eq!(
+            read_payload_auto(&mut reader).unwrap(),
+            Some((second.to_string(), JsonRpcFraming::NewlineDelimited))
+        );
+        assert_eq!(read_payload_auto(&mut reader).unwrap(), None);
+    }
+
+    #[test]
+    fn test_read_payload_auto_content_length_does_not_overread() {
+        use std::io::{BufReader, Read};
+
+        struct AwaitingReply;
+        impl Read for AwaitingReply {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("client is waiting for the response")
+            }
+        }
+
+        let request = b"Content-Length: 2\r\n\r\n{}";
+        let mut stream = BufReader::new(request.as_slice().chain(AwaitingReply));
+        assert_eq!(
+            read_payload_auto(&mut stream).unwrap(),
+            Some(("{}".to_string(), JsonRpcFraming::ContentLength))
+        );
+    }
+
+    #[test]
+    fn test_write_message_with_framing_roundtrip() {
+        let body = r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
+
+        let mut ndjson_buf = Vec::new();
+        write_message_with_framing(&mut ndjson_buf, body, JsonRpcFraming::NewlineDelimited)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(ndjson_buf.clone()).unwrap(),
+            format!("{body}\n")
+        );
+        let mut ndjson_reader = std::io::BufReader::new(ndjson_buf.as_slice());
+        assert_eq!(
+            read_payload_auto(&mut ndjson_reader).unwrap(),
+            Some((body.to_string(), JsonRpcFraming::NewlineDelimited))
+        );
+
+        let mut cl_buf = Vec::new();
+        write_message_with_framing(&mut cl_buf, body, JsonRpcFraming::ContentLength).unwrap();
+        let mut cl_reader = std::io::BufReader::new(cl_buf.as_slice());
+        assert_eq!(
+            read_payload_auto(&mut cl_reader).unwrap(),
+            Some((body.to_string(), JsonRpcFraming::ContentLength))
         );
     }
 }

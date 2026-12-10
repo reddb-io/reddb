@@ -269,15 +269,16 @@ impl ResidentStore {
                             && !hidden_graph_ids.contains(&r.target)
                     });
                 }
-                compact = compact
-                    || super::entity_codec::required_file_capabilities(&entity)
-                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
-                        != 0;
                 let record = super::metadata_codec::serialize_paged_entity_record(
                     &entity,
                     metadata.as_ref(),
                     fv,
                 );
+                compact = compact
+                    || record.starts_with(b"RER2")
+                    || super::entity_codec::required_file_capabilities(&entity)
+                        & reddb_file::FILE_CAPABILITY_COMPACT_VALUES
+                        != 0;
                 names.write_record(&mut records, &record);
                 count += 1;
                 true
@@ -343,6 +344,7 @@ impl ResidentStore {
             fv
         };
         buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(envelope));
+        let mut buf = reddb_file::compress_native_store_snapshot_if_smaller(buf, envelope);
         reddb_file::append_native_store_crc32_footer(&mut buf);
         buf
     }

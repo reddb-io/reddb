@@ -2948,6 +2948,59 @@ impl UnifiedStore {
         )
     }
 
+    /// Full crash-safe storage compaction for `VACUUM FULL`:
+    /// 1. Flushes any dirty state and reclaims pending retired CoW trees into
+    ///    the pager's freelist.
+    /// 2. Reclaims any immediately contiguous free tail from the `.rdb` file.
+    /// 3. If interior free holes remain below live tail pages, repacks the
+    ///    target collection (or all collections when `target` is `None`) into
+    ///    the lowest free page IDs, retires the old high tail pages, and
+    ///    physically truncates the freed tail off disk.
+    ///
+    /// Returns the total number of physical 16 KiB pages truncated from disk.
+    pub fn vacuum_full_compact(&self, target: Option<&str>) -> Result<u32, StoreError> {
+        self.persist()?;
+        let Some(pager) = &self.pager else {
+            return Ok(0);
+        };
+        if self.is_read_only() {
+            return Ok(0);
+        }
+
+        // Two-epoch retirement: a retired tree published on checkpoint N has its
+        // pages freed into the freelist on checkpoint N+1 once no live superblock
+        // can still reference the old root.
+        if !self.retired_btrees.lock().is_empty() {
+            self.persist()?;
+        }
+
+        let mut reclaimed = pager
+            .truncate_trailing_free_pages()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+
+        let has_interior_free = pager
+            .has_free_pages()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        if has_interior_free {
+            let repack_spec = target.unwrap_or("*");
+            self.persist_checkpoint(
+                false,
+                None,
+                super::checkpoint_delta::ReaderDeferral::Never,
+                Some(repack_spec),
+                &HashMap::new(),
+            )?;
+            if !self.retired_btrees.lock().is_empty() {
+                self.persist()?;
+            }
+            reclaimed += pager
+                .truncate_trailing_free_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        }
+
+        Ok(reclaimed)
+    }
+
     pub(crate) fn persist_checkpoint(
         &self,
         runtime_snapshots_durable: bool,
@@ -3088,7 +3141,8 @@ impl UnifiedStore {
         let excluded = Arc::new(excluded);
         for (name, manager) in collections.iter() {
             super::checkpoint_delta::take_declined();
-            let repack = repack_collection == Some(name.as_str());
+            let repack =
+                repack_collection == Some(name.as_str()) || repack_collection == Some("*");
             let mut version = CheckpointVersion {
                 manager: Arc::downgrade(manager),
                 segments: manager.checkpoint_revisions(),
