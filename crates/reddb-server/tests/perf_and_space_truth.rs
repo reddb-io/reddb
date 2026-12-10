@@ -204,11 +204,20 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
             .count();
         total_recall += hits_in_top20 as f64 / K as f64;
 
-        let oracle_mean_cos: f64 = exact.iter().take(K).map(|(_, c)| f64::from(*c)).sum::<f64>()
+        let oracle_mean_cos: f64 = exact
+            .iter()
+            .take(K)
+            .map(|(_, c)| f64::from(*c))
+            .sum::<f64>()
             / K as f64;
         let approx_mean_cos: f64 = approx
             .iter()
-            .map(|r| f64::from(cosine_exact(&query, &raw_vectors[(r.entity_id.raw() - 1) as usize])))
+            .map(|r| {
+                f64::from(cosine_exact(
+                    &query,
+                    &raw_vectors[(r.entity_id.raw() - 1) as usize],
+                ))
+            })
             .sum::<f64>()
             / K as f64;
         total_cosine_retention += approx_mean_cos / oracle_mean_cos.max(1e-6);
@@ -452,15 +461,24 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                 row.get("tenant_id"),
                 Some(&Value::BigInt(((i % 50) + 1) as i64))
             );
-            assert_eq!(row.get("status"), Some(&Value::text(statuses[i % statuses.len()])));
-            assert_eq!(row.get("region"), Some(&Value::text(regions[i % regions.len()])));
+            assert_eq!(
+                row.get("status"),
+                Some(&Value::text(statuses[i % statuses.len()]))
+            );
+            assert_eq!(
+                row.get("region"),
+                Some(&Value::text(regions[i % regions.len()]))
+            );
             assert_eq!(row.get("plan"), Some(&Value::text(plans[i % plans.len()])));
             assert_eq!(
                 row.get("amount_cents"),
                 Some(&Value::BigInt((1_999 + (i % 500) * 100) as i64))
             );
             assert_eq!(row.get("currency"), Some(&Value::text("USD")));
-            assert_eq!(row.get("email"), Some(&Value::text(format!("user{i}@acme.io"))));
+            assert_eq!(
+                row.get("email"),
+                Some(&Value::text(format!("user{i}@acme.io")))
+            );
             assert_eq!(
                 row.get("created_at"),
                 Some(&Value::BigInt((1_700_000_000 + i) as i64))
@@ -563,7 +581,8 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
     let schema = Arc::new(vec!["id".to_string(), "score".to_string()]);
     let batch: Vec<UnifiedEntity> = (0..10_001usize)
         .map(|i| {
-            let mut row = RowData::new(vec![Value::Integer(i as i64), Value::Float(i as f64 * 0.5)]);
+            let mut row =
+                RowData::new(vec![Value::Integer(i as i64), Value::Float(i as f64 * 0.5)]);
             row.schema = Some(Arc::clone(&schema));
             UnifiedEntity::new(
                 EntityId::new(i as u64 + 1),
@@ -679,10 +698,8 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
     let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
-    rt.execute_query(
-        "CREATE TABLE catalog (id BIGINT, title TEXT, price DOUBLE, active BOOLEAN)",
-    )
-    .expect("create catalog");
+    rt.execute_query("CREATE TABLE catalog (id BIGINT, title TEXT, price DOUBLE, active BOOLEAN)")
+        .expect("create catalog");
     for batch in (0..1_000).step_by(250) {
         let tuples = (batch..batch + 250)
             .map(|i| {
@@ -995,7 +1012,13 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
 
     // 7b. Role::Read on /v1/mcp negotiates 2025-03-26, accepts notification with 202,
     //     hides write/admin tools, allows SELECT, and blocks SQL bypasses + Vault leak.
-    let (status, body) = http_post_raw(&mut stream, &mut reader, "/v1/mcp", init_req, Some(&read_tok));
+    let (status, body) = http_post_raw(
+        &mut stream,
+        &mut reader,
+        "/v1/mcp",
+        init_req,
+        Some(&read_tok),
+    );
     assert_eq!(status, 200);
     let init_json: serde_json::Value = serde_json::from_slice(&body).expect("init json");
     assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
@@ -1065,8 +1088,13 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"reddb_config_resolve","arguments":{"key":"secret"}}}"#,
         ),
     ] {
-        let (st, resp) =
-            http_post_raw(&mut stream, &mut reader, "/v1/mcp", call_body, Some(&read_tok));
+        let (st, resp) = http_post_raw(
+            &mut stream,
+            &mut reader,
+            "/v1/mcp",
+            call_body,
+            Some(&read_tok),
+        );
         assert_eq!(st, 200);
         let j: serde_json::Value = serde_json::from_slice(&resp).expect("err json");
         let denied = !j["error"].is_null() || j["result"]["isError"] == serde_json::json!(true);
@@ -1118,8 +1146,7 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
             r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"reddb_vcs_merge","arguments":{"branch":"agent-sandbox"}}}"#,
         ),
     ] {
-        let (st, resp) =
-            http_post_raw(&mut stream, &mut reader, "/mcp", payload, Some(&write_tok));
+        let (st, resp) = http_post_raw(&mut stream, &mut reader, "/mcp", payload, Some(&write_tok));
         assert_eq!(st, 200);
         let j: serde_json::Value = serde_json::from_slice(&resp).expect("vcs json");
         assert!(
@@ -1246,25 +1273,48 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         )
         .expect("select user columns alongside r* envelope");
     assert_eq!(q.result.records.len(), 2);
-    assert_eq!(q.result.records[0].get("tenant"), Some(&Value::text("globex")));
-    assert_eq!(q.result.records[0].get("kind"), Some(&Value::text("one_time")));
-    assert_eq!(q.result.records[0].get("collection"), Some(&Value::text("smb")));
+    assert_eq!(
+        q.result.records[0].get("tenant"),
+        Some(&Value::text("globex"))
+    );
+    assert_eq!(
+        q.result.records[0].get("kind"),
+        Some(&Value::text("one_time"))
+    );
+    assert_eq!(
+        q.result.records[0].get("collection"),
+        Some(&Value::text("smb"))
+    );
     assert_eq!(q.result.records[0].get("rkind"), Some(&Value::text("row")));
-    assert_eq!(q.result.records[0].get("rcollection"), Some(&Value::text("orders_v2")));
+    assert_eq!(
+        q.result.records[0].get("rcollection"),
+        Some(&Value::text("orders_v2"))
+    );
     assert!(q.result.records[0].get("rid").is_some());
-    assert_eq!(q.result.records[1].get("amount").map(ToString::to_string).as_deref(), Some("999"));
-    assert_eq!(q.result.records[1].get("tenant"), Some(&Value::text("acme")));
-    assert_eq!(q.result.records[1].get("kind"), Some(&Value::text("subscription")));
+    assert_eq!(
+        q.result.records[1]
+            .get("amount")
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("999")
+    );
+    assert_eq!(
+        q.result.records[1].get("tenant"),
+        Some(&Value::text("acme"))
+    );
+    assert_eq!(
+        q.result.records[1].get("kind"),
+        Some(&Value::text("subscription"))
+    );
 
     // Documents also free `kind`/`collection`/`tenant` while reserving `rkind`/`rcollection`/`rtenant`.
-    rt.execute_query("CREATE DOCUMENT docs_v2").expect("create document collection");
+    rt.execute_query("CREATE DOCUMENT docs_v2")
+        .expect("create document collection");
     rt.execute_query(
         r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"kind":"invoice","collection":"2026","tenant":"acme"})"#,
     )
     .expect("document with user kind/collection/tenant must succeed");
-    let spoof = rt.execute_query(
-        r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"rkind":"spoof"})"#,
-    );
+    let spoof = rt.execute_query(r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"rkind":"spoof"})"#);
     assert!(spoof.is_err(), "document with reserved rkind must fail");
 
     // 8b. High-cardinality radix-partitioned GROUP BY exact oracle verification (24k rows / 8k groups).
@@ -1320,18 +1370,9 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     };
     let mut seen_groups = 0usize;
     for rec in &grouped.result.records {
-        let uid = rec
-            .get("user_id")
-            .and_then(val_i64)
-            .expect("user_id int");
-        let cnt = rec
-            .get("cnt")
-            .and_then(val_i64)
-            .expect("cnt int") as u64;
-        let total = rec
-            .get("total")
-            .and_then(val_f64)
-            .expect("total number");
+        let uid = rec.get("user_id").and_then(val_i64).expect("user_id int");
+        let cnt = rec.get("cnt").and_then(val_i64).expect("cnt int") as u64;
+        let total = rec.get("total").and_then(val_f64).expect("total number");
         let avg = rec
             .get("avg_amt")
             .and_then(val_f64)
@@ -1414,7 +1455,10 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
             Some(Value::Text(s)) => s.as_ref(),
             other => panic!("expected text tier, got {other:?}"),
         };
-        assert!(oid < MATCHED, "unexpected unmatched order_id={oid} in INNER JOIN");
+        assert!(
+            oid < MATCHED,
+            "unexpected unmatched order_id={oid} in INNER JOIN"
+        );
         assert!(!seen_orders[oid], "duplicate order_id={oid} in INNER JOIN");
         seen_orders[oid] = true;
         assert_eq!(uid, (oid * 101 + 7) % N_JOIN);
@@ -1622,4 +1666,71 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         Some(&Value::Integer(905))
     );
     println!("[truth_09] Cold reopen + 2-pass repack + post-VACUUM writes verified cleanly PASSED");
+
+    // Also verify VACUUM FULL succeeds and shrinks embedded single-file .rdb
+    // stores (the default `red server --path` profile) as well as in-memory DBs.
+    let mem_rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
+    mem_rt
+        .execute_query("CREATE TABLE mem_vac (id BIGINT PRIMARY KEY, body TEXT)")
+        .expect("create mem_vac");
+    mem_rt
+        .execute_query("INSERT INTO mem_vac (id, body) VALUES (1, 'a'), (2, 'b')")
+        .expect("insert mem_vac");
+    mem_rt
+        .execute_query("DELETE FROM mem_vac WHERE id = 2")
+        .expect("delete mem_vac");
+    mem_rt
+        .execute_query("VACUUM FULL")
+        .expect("VACUUM FULL must succeed on in-memory stores");
+
+    let emb_dir = tempfile::tempdir().expect("embedded tempdir");
+    let emb_path = emb_dir.path().join("embedded_vac.rdb");
+    let emb_opts = RedDBOptions::persistent(&emb_path);
+    {
+        let emb_rt = RedDBRuntime::with_options(emb_opts.clone()).expect("open embedded rt");
+        emb_rt
+            .execute_query("CREATE TABLE emb_vac (id BIGINT PRIMARY KEY, body TEXT)")
+            .expect("create emb_vac");
+        for batch in (0..4_000).step_by(200) {
+            let tuples = (batch..batch + 200)
+                .map(|i| format!("({i}, 'embedded-payload-block-row-{i:06}-padding-xyz987654321')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            emb_rt
+                .execute_query(&format!("INSERT INTO emb_vac (id, body) VALUES {tuples}"))
+                .expect("insert emb_vac");
+        }
+        emb_rt
+            .checkpoint()
+            .expect("embedded checkpoint before delete");
+        let emb_before = std::fs::metadata(&emb_path)
+            .expect("stat embedded before")
+            .len();
+        emb_rt
+            .execute_query("DELETE FROM emb_vac WHERE id >= 600")
+            .expect("delete 85% embedded");
+        emb_rt
+            .execute_query("VACUUM FULL")
+            .expect("VACUUM FULL must succeed on embedded single-file store");
+        let emb_after = std::fs::metadata(&emb_path)
+            .expect("stat embedded after")
+            .len();
+        println!(
+            "[truth_09] embedded .rdb VACUUM FULL: before={}KiB -> after={}KiB",
+            emb_before / 1024,
+            emb_after / 1024
+        );
+        assert!(
+            emb_after < emb_before,
+            "embedded single-file VACUUM FULL must shrink .rdb on disk (before={emb_before}, after={emb_after})"
+        );
+    }
+    let emb_reopen = RedDBRuntime::with_options(emb_opts).expect("reopen embedded after vacuum");
+    let emb_cnt = emb_reopen
+        .execute_query("SELECT COUNT(*) AS n FROM emb_vac")
+        .expect("count emb_vac");
+    assert_eq!(
+        emb_cnt.result.records[0].get("n"),
+        Some(&Value::Integer(600))
+    );
 }

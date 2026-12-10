@@ -2451,18 +2451,28 @@ impl RedDBRuntime {
                         for t in &targets {
                             self.refresh_table_planner_stats(t);
                         }
-                        // FULL forces a pager persist + crash-safe shadow-page
-                        // compaction and tail truncation. Regular VACUUM relies
-                        // on the background writer / segment lifecycle so the
-                        // command is non-blocking.
+                        // FULL forces durable compaction and physical file shrink:
+                        // paged stores run 2-pass shadow-page compaction + tail
+                        // truncation; embedded single-file stores flush a fresh
+                        // compact RER3 snapshot via `checkpoint()`; in-memory
+                        // stores succeed cleanly after reclaiming MVCC versions.
                         let (persisted, reclaimed_pages) = if *full {
-                            match store.vacuum_full_compact(target.as_deref()) {
-                                Ok(pages) => (true, pages),
-                                Err(e) => {
-                                    return Err(RedDBError::Internal(format!(
-                                        "VACUUM FULL persist failed: {e:?}"
-                                    )));
+                            if store.pager().is_some() {
+                                match store.vacuum_full_compact(target.as_deref()) {
+                                    Ok(pages) => (true, pages),
+                                    Err(e) => {
+                                        return Err(RedDBError::Internal(format!(
+                                            "VACUUM FULL persist failed: {e:?}"
+                                        )));
+                                    }
                                 }
+                            } else if self.inner.db.path().is_some() {
+                                if !self.inner.db.compact_embedded_snapshot()? {
+                                    self.checkpoint()?;
+                                }
+                                (true, 0)
+                            } else {
+                                (false, 0)
                             }
                         } else {
                             (false, 0)

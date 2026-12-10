@@ -1135,6 +1135,23 @@ impl RedDB {
         Ok(policies)
     }
 
+    pub(crate) fn compact_embedded_snapshot(&self) -> crate::RedDBResult<bool> {
+        if self.paged_mode
+            || self.options.read_only
+            || !embedded_single_file_selected(&self.options)
+        {
+            return Ok(false);
+        }
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        let _publication = self.store.vault_publication_lock.lock();
+        let _ = self.ec_consolidate_all();
+        let snapshot = self.store.to_binary_dump_bytes();
+        let _ = crate::storage::EmbeddedRdbArtifact::compact_snapshot(path, &snapshot)?;
+        Ok(true)
+    }
+
     pub(super) fn write_embedded_snapshot(
         &self,
         path: &Path,

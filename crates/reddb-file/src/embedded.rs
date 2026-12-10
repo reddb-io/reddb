@@ -1103,6 +1103,67 @@ fn checkpoint_file(
     snapshot: &[u8],
     min_wal_bytes: u64,
 ) -> RdbFileResult<EmbeddedRdbOpen> {
+    checkpoint_file_with_options(file, path, snapshot, min_wal_bytes, false, None)
+}
+
+/// Crash-safe physical compaction for an embedded single-file `.rdb` (`VACUUM FULL`).
+///
+/// Rewrites both superblock copies with the compact snapshot, shrinks any
+/// temporarily expanded WAL region back to `WAL_REGION_BYTES` once neither
+/// superblock references live WAL bytes, slides both copies to the front of
+/// the file without ever overwriting a referenced superblock/snapshot, and
+/// truncates the trailing dead bytes via `set_len`.
+fn compact_snapshot_file(
+    file: &mut impl VfsFile,
+    path: &Path,
+    snapshot: &[u8],
+) -> RdbFileResult<EmbeddedRdbOpen> {
+    // Pass 1: publish the compact snapshot keeping the current WAL region so
+    // any in-flight recovery against the previous superblock stays intact.
+    let mut open = checkpoint_file_with_options(file, path, snapshot, 0, true, None)?;
+    // If the fallback superblock copy still points to live WAL bytes, publish
+    // once more before shrinking `wal_region_bytes` so neither copy references
+    // bytes beyond `WAL_REGION_BYTES`.
+    let other_copy = if open.selected_superblock.copy_index == 0 {
+        1
+    } else {
+        0
+    };
+    if read_superblock_copy(file, other_copy)?.is_some_and(|sb| sb.wal_live_bytes > 0) {
+        open = checkpoint_file_with_options(file, path, snapshot, 0, true, None)?;
+    }
+
+    // Slide both superblock copies to the lowest aligned offsets past
+    // `WAL_REGION_BYTES` and truncate the file once both copies sit at the front.
+    let aligned_snap = align_up(snapshot.len() as u64, SNAPSHOT_ALIGNMENT)?;
+    let target_end = align_up(
+        open.manifest
+            .wal_region_offset
+            .saturating_add(WAL_REGION_BYTES),
+        SNAPSHOT_ALIGNMENT,
+    )?
+    .saturating_add(aligned_snap.saturating_mul(2))
+    .saturating_add(SNAPSHOT_ALIGNMENT);
+
+    for _ in 0..3 {
+        let already_compact =
+            open.manifest.wal_region_bytes <= WAL_REGION_BYTES && file.file_len()? <= target_end;
+        if already_compact {
+            break;
+        }
+        open = checkpoint_file_with_options(file, path, snapshot, 0, true, Some(WAL_REGION_BYTES))?;
+    }
+    Ok(open)
+}
+
+fn checkpoint_file_with_options(
+    file: &mut impl VfsFile,
+    path: &Path,
+    snapshot: &[u8],
+    min_wal_bytes: u64,
+    force_publish: bool,
+    target_wal_region_bytes: Option<u64>,
+) -> RdbFileResult<EmbeddedRdbOpen> {
     let (open, published) = EmbeddedRdbArtifact::open_inner_selected(file, path, true)?;
     let snapshot_checksum = crc32(snapshot);
     let unchanged = open.manifest.wal_live_bytes == 0
@@ -1116,13 +1177,24 @@ fn checkpoint_file(
             ..WalScan::default()
         },
     };
-    let checkpoint_boundary = wal_boundary_after_live_bytes(&open, wal_scan.valid_bytes)?;
-    let wal_region_bytes = grow_wal_region_bytes(open.manifest.wal_region_bytes, min_wal_bytes)?;
+    let wal_region_bytes = match target_wal_region_bytes {
+        Some(target) => target.max(WAL_REGION_BYTES),
+        None => grow_wal_region_bytes(open.manifest.wal_region_bytes, min_wal_bytes)?,
+    };
+    let checkpoint_boundary = if wal_region_bytes < open.manifest.wal_region_bytes {
+        // Shrinking an empty WAL region resets the ring cursor to the start of the region.
+        open.manifest.wal_region_offset
+    } else {
+        wal_boundary_after_live_bytes(&open, wal_scan.valid_bytes)?
+    };
     // Nothing to publish when the WAL is empty, its region need not grow,
     // and the durable image already holds exactly these bytes. A close
     // used to checkpoint the same image two or three times, each a full
     // write plus fsyncs.
-    if unchanged && wal_scan.valid_bytes == 0 && wal_region_bytes == open.manifest.wal_region_bytes
+    if !force_publish
+        && unchanged
+        && wal_scan.valid_bytes == 0
+        && wal_region_bytes == open.manifest.wal_region_bytes
     {
         return Ok(open);
     }
