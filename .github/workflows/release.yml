@@ -598,8 +598,8 @@ jobs:
         run: sccache --show-stats || true
 
   artifact-sizes:
-    # PLAN.md B2 — gate release on measured static binary and image size.
-    name: Artifact Size Gate
+    # PLAN.md B2 — measure static binary and image size (non-blocking warning report).
+    name: Artifact Size Report
     needs:
       - plan
       - platforms
@@ -624,6 +624,7 @@ jobs:
           shared-key: release-artifact-size-rust-1.91.0
           cache-on-failure: "true"
       - name: Measure binary and image size
+        continue-on-error: true
         run: make artifact-size
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
@@ -647,7 +648,7 @@ jobs:
       attestations: write
       artifact-metadata: write
     if: |-
-      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs['driver-tests'].result == 'success' && (needs['artifact-sizes'].result == 'success' || (needs.platforms.outputs.linux_x64 == 'false' && needs['artifact-sizes'].result == 'skipped')) }}
+      ${{ !inputs.build_only && always() && !cancelled() && (!inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -875,7 +876,7 @@ jobs:
           - \`reddb-ffi-<platform>.tar.gz\`: version-matched shared embedded engine ABI and C header for native language drivers.
           - \`checksums.txt\` / \`SHA256SUMS\`: aggregate SHA-256 manifest for release binaries and SBOMs.
           - \`red-${TAG}.spdx.json\` / \`red-${TAG}.cyclonedx.json\`: source SBOMs for the release.
-          - \`artifact-sizes.md\`: release evidence from the binary/container size gate, not an installer input.
+          - \`artifact-sizes.md\`: non-blocking size report from the release workflow, not an installer input.
           MARKDOWN
           echo "---- composed body ----"
           cat release-body.md

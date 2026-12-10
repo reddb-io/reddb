@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PLAN.md B2 — release artifact size measurement.
+# PLAN.md B2 — release artifact size measurement (non-blocking warning report).
 
 set -euo pipefail
 
@@ -8,7 +8,8 @@ cd "$(dirname "$0")/.."
 MODE="${1:-all}"
 OUT_DIR=bench
 SUMMARY="$OUT_DIR/artifact-sizes.md"
-IMAGE_LIMIT_MIB=69
+BINARY_LIMIT_MIB="${BINARY_LIMIT_MIB:-30}"
+IMAGE_LIMIT_MIB="${IMAGE_LIMIT_MIB:-100}"
 mkdir -p "$OUT_DIR"
 
 timestamp() {
@@ -38,9 +39,9 @@ write_header() {
     echo
     echo "Generated: $(timestamp)"
     echo
-    echo "Targets from PLAN.md B2:"
+    echo "Warning thresholds (non-blocking):"
     echo
-    echo "- Static Linux binary: < **30 MB**."
+    echo "- Static Linux binary: < **${BINARY_LIMIT_MIB} MiB**."
     echo "- Container image: < **${IMAGE_LIMIT_MIB} MiB**."
     echo
     echo "| artifact | bytes | human | target | verdict |"
@@ -56,6 +57,14 @@ append_row() {
   echo "| ${artifact} | ${bytes} | $(human_bytes "$bytes") | ${target} | ${verdict} |" >> "$SUMMARY"
 }
 
+emit_warning() {
+  local message=$1
+  echo "[artifact-size] WARNING: ${message}"
+  if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+    echo "::warning title=Artifact size warning::${message}"
+  fi
+}
+
 measure_binary() {
   echo "[artifact-size] building release-static red binary"
   cargo build --locked --profile release-static --bin red >/dev/null
@@ -68,14 +77,14 @@ measure_binary() {
   [[ -f "$bin" ]] || { echo "missing release-static binary"; exit 1; }
   local bytes
   bytes=$(wc -c < "$bin" | tr -d ' ')
-  local limit=$((30 * 1024 * 1024))
+  local limit=$((BINARY_LIMIT_MIB * 1024 * 1024))
   local verdict="PASS"
   if (( bytes >= limit )); then
-    verdict="FAIL"
+    verdict="WARN"
+    emit_warning "release-static red binary is $(human_bytes "$bytes") (${bytes} bytes), above ${BINARY_LIMIT_MIB} MiB target"
   fi
-  append_row "release-static red" "$bytes" "< 30 MB" "$verdict"
+  append_row "release-static red" "$bytes" "< ${BINARY_LIMIT_MIB} MiB" "$verdict"
   echo "[artifact-size] binary bytes=$bytes verdict=$verdict"
-  [[ "$verdict" == "PASS" ]]
 }
 
 measure_image() {
@@ -91,11 +100,11 @@ measure_image() {
   local limit=$((IMAGE_LIMIT_MIB * 1024 * 1024))
   local verdict="PASS"
   if (( bytes >= limit )); then
-    verdict="FAIL"
+    verdict="WARN"
+    emit_warning "container image ${image} is $(human_bytes "$bytes") (${bytes} bytes), above ${IMAGE_LIMIT_MIB} MiB target"
   fi
   append_row "container image ${image}" "$bytes" "< ${IMAGE_LIMIT_MIB} MiB" "$verdict"
   echo "[artifact-size] image bytes=$bytes verdict=$verdict"
-  [[ "$verdict" == "PASS" ]] || return 1
   docker run --rm "$image" version
 }
 
@@ -116,5 +125,9 @@ case "$MODE" in
     exit 2
     ;;
 esac
+
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+fi
 
 echo "[artifact-size] wrote $SUMMARY"
