@@ -14,8 +14,9 @@ use crate::application::entity::{
 };
 use crate::application::ports::entity_row_fields_snapshot;
 use crate::storage::query::unified::{
-    sys_key_collection, sys_key_created_at, sys_key_kind, sys_key_rid, sys_key_tenant,
-    sys_key_updated_at,
+    sys_key_collection, sys_key_created_at, sys_key_kind, sys_key_rcollection,
+    sys_key_rcreated_at, sys_key_rid, sys_key_rkind, sys_key_rtenant, sys_key_rupdated_at,
+    sys_key_tenant, sys_key_updated_at,
 };
 use reddb_rql::ast::ReturningItem;
 
@@ -214,15 +215,24 @@ pub(super) fn build_returning_result(
             if let Some(out) = outs.get(idx) {
                 if let Some(entity) = out.entity.as_ref() {
                     if let Some(kind) = public_returning_item_kind(entity) {
+                        let col_val = Value::text(entity.kind.collection().to_string());
+                        let kind_val = Value::text(kind.to_string());
                         values.insert(
                             Arc::clone(&sys_key_rid()),
                             Value::UnsignedInteger(out.id.raw()),
                         );
+                        values.insert(Arc::clone(&sys_key_rcollection()), col_val.clone());
+                        values.insert(Arc::clone(&sys_key_rkind()), kind_val.clone());
                         values.insert(
-                            Arc::clone(&sys_key_collection()),
-                            Value::text(entity.kind.collection().to_string()),
+                            Arc::clone(&sys_key_rcreated_at()),
+                            Value::UnsignedInteger(entity.created_at),
                         );
-                        values.insert(Arc::clone(&sys_key_kind()), Value::text(kind.to_string()));
+                        values.insert(
+                            Arc::clone(&sys_key_rupdated_at()),
+                            Value::UnsignedInteger(entity.updated_at),
+                        );
+                        values.insert(Arc::clone(&sys_key_collection()), col_val);
+                        values.insert(Arc::clone(&sys_key_kind()), kind_val);
                         values.insert(
                             Arc::clone(&sys_key_created_at()),
                             Value::UnsignedInteger(entity.created_at),
@@ -248,9 +258,14 @@ pub(super) fn build_returning_result(
         for (name, val) in snap {
             values.insert(Arc::from(name.as_str()), val.clone());
         }
+        let tenant_val = values
+            .get("tenant_id")
+            .or_else(|| values.get("tenant"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        values.insert(Arc::clone(&sys_key_rtenant()), tenant_val.clone());
         if !values.contains_key("tenant") {
-            let tenant = values.get("tenant_id").cloned().unwrap_or(Value::Null);
-            values.insert(Arc::clone(&sys_key_tenant()), tenant);
+            values.insert(Arc::clone(&sys_key_tenant()), tenant_val);
         }
         let mut rec = UnifiedRecord::default();
         // Only keep projected columns on the record.
@@ -349,7 +364,9 @@ pub(super) fn graph_insert_returning_snapshots(
         .filter_map(|id| manager.get(*id))
         .filter_map(|entity| {
             let mut record = runtime_any_record_from_entity_ref(&entity)?;
-            record.set_arc(sys_key_collection(), Value::text(collection.to_string()));
+            let col_val = Value::text(collection.to_string());
+            record.set_arc(sys_key_rcollection(), col_val.clone());
+            record.set_arc_if_absent(sys_key_collection(), col_val);
             Some(record)
         })
         .map(|record| {

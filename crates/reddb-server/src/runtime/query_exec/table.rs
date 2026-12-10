@@ -1223,6 +1223,18 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
+    // ── FAST PATH: `WHERE rid IN (...)` resolves O(k) candidates directly ──
+    if !is_universal_query_source(&query.table) {
+        if let Some(candidate_ids) =
+            super::helpers::extract_entity_ids_in_from_filter(&effective_filter)
+        {
+            if candidate_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            return execute_table_plan_with_candidates(db, query, Some(&candidate_ids));
+        }
+    }
+
     let requires_mvcc_index_fallback =
         crate::runtime::impl_core::current_snapshot_requires_index_fallback();
 
@@ -1237,7 +1249,7 @@ fn execute_runtime_canonical_table_query_inner(
                 // Keep exact WHERE, projection, ordering and pagination in the normal plan.
                 let ids = store.cron_candidates(&query.table, column, start, end);
                 if let Some(ids) = &ids {
-                    if std::env::var("REDDB_INDEX_TRACE").as_deref() == Ok("1") {
+                    if super::expression_residual::index_trace_enabled() {
                         eprintln!(
                             "cron_index_lookup table={} column={} candidates={}",
                             query.table,
@@ -2428,10 +2440,136 @@ fn execute_runtime_canonical_table_query_inner(
         if query.sessionize.is_none()
             && !matches!(effective_projections.as_slice(), [Projection::All])
         {
-            crate::runtime::retention_filter::apply(
-                &mut records,
-                db.collection_contract(query.table.as_str()).as_ref(),
-            );
+            let contract = db.collection_contract(query.table.as_str());
+            crate::runtime::retention_filter::apply(&mut records, contract.as_ref());
+            let has_secret_col = contract.as_ref().is_some_and(|c| {
+                c.declared_columns
+                    .iter()
+                    .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
+            });
+            // Columnar projection fast path: when all rows share one schema
+            // (no overflow map) and projections are plain column/field refs,
+            // build one shared `Arc<Vec<Arc<str>>>` output schema (projected
+            // columns + system envelope) and slice by O(1) index instead of
+            // allocating a HashMap and 11 Arc<str> keys per row.
+            if !has_secret_col && !records.is_empty() {
+                let first_cols = records[0].columns();
+                if !first_cols.is_empty()
+                    && records[0].overflow().is_none()
+                    && records.iter().all(|r| {
+                        r.overflow().is_none()
+                            && std::ptr::eq(r.columns().as_ptr(), first_cols.as_ptr())
+                            && r.columns().len() == first_cols.len()
+                            && r.nodes.is_empty()
+                            && r.edges.is_empty()
+                            && r.paths.is_empty()
+                            && r.vector_results.is_empty()
+                    })
+                {
+                    let mut out_names: Vec<std::sync::Arc<str>> =
+                        Vec::with_capacity(effective_projections.len() + 11);
+                    let mut src_slots: Vec<Option<usize>> =
+                        Vec::with_capacity(effective_projections.len() + 11);
+                    let mut simple_ok = true;
+                    for proj in &effective_projections {
+                        let (src_col, label): (&str, String) = match proj {
+                            Projection::Column(col)
+                                if !col.contains('.') && !col.starts_with("LIT:") =>
+                            {
+                                (col.as_str(), col.clone())
+                            }
+                            Projection::Alias(col, alias)
+                                if !col.contains('.') && !col.starts_with("LIT:") =>
+                            {
+                                (col.as_str(), alias.clone())
+                            }
+                            Projection::Field(
+                                FieldRef::TableColumn { table, column },
+                                alias,
+                            ) if !column.contains('.')
+                                && (table.is_empty()
+                                    || table == table_name
+                                    || table == table_alias) =>
+                            {
+                                (
+                                    column.as_str(),
+                                    alias.clone().unwrap_or_else(|| column.clone()),
+                                )
+                            }
+                            _ => {
+                                simple_ok = false;
+                                break;
+                            }
+                        };
+                        let Some(pos) = first_cols.iter().position(|c| c.as_ref() == src_col)
+                        else {
+                            simple_ok = false;
+                            break;
+                        };
+                        if let Some(existing) =
+                            out_names.iter().position(|n| n.as_ref() == label.as_str())
+                        {
+                            src_slots[existing] = Some(pos);
+                        } else {
+                            out_names.push(std::sync::Arc::from(label.as_str()));
+                            src_slots.push(Some(pos));
+                        }
+                    }
+                    if simple_ok {
+                        let env_keys: [std::sync::Arc<str>; 11] = [
+                            crate::storage::query::unified::sys_key_rid(),
+                            crate::storage::query::unified::sys_key_rcollection(),
+                            crate::storage::query::unified::sys_key_rkind(),
+                            crate::storage::query::unified::sys_key_rtenant(),
+                            crate::storage::query::unified::sys_key_rcreated_at(),
+                            crate::storage::query::unified::sys_key_rupdated_at(),
+                            crate::storage::query::unified::sys_key_collection(),
+                            crate::storage::query::unified::sys_key_kind(),
+                            crate::storage::query::unified::sys_key_tenant(),
+                            crate::storage::query::unified::sys_key_created_at(),
+                            crate::storage::query::unified::sys_key_updated_at(),
+                        ];
+                        for key in env_keys {
+                            if !out_names.iter().any(|n| n.as_ref() == key.as_ref()) {
+                                if let Some(pos) =
+                                    first_cols.iter().position(|c| c.as_ref() == key.as_ref())
+                                {
+                                    out_names.push(key);
+                                    src_slots.push(Some(pos));
+                                }
+                            }
+                        }
+                        let out_schema = std::sync::Arc::new(out_names);
+                        let mut projected_rows = Vec::with_capacity(records.len());
+                        let mut saw_secret = false;
+                        for record in &records {
+                            let src_vals = record.schema_values();
+                            let mut vals = Vec::with_capacity(src_slots.len());
+                            for slot in &src_slots {
+                                let v = slot
+                                    .and_then(|idx| src_vals.get(idx))
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                if matches!(v, Value::Secret(_)) {
+                                    saw_secret = true;
+                                    break;
+                                }
+                                vals.push(v);
+                            }
+                            if saw_secret {
+                                break;
+                            }
+                            projected_rows.push(UnifiedRecord::with_schema(
+                                std::sync::Arc::clone(&out_schema),
+                                vals,
+                            ));
+                        }
+                        if !saw_secret {
+                            return Ok(projected_rows);
+                        }
+                    }
+                }
+            }
             return records
                 .iter()
                 .map(|record| {
@@ -2447,16 +2585,21 @@ fn execute_runtime_canonical_table_query_inner(
                     // Keep the system envelope for wire metadata and stream
                     // resume; result.columns still describes only the SELECT.
                     for key in [
-                        "rid",
-                        "collection",
-                        "kind",
-                        "tenant",
-                        "created_at",
-                        "updated_at",
+                        crate::storage::query::unified::sys_key_rid(),
+                        crate::storage::query::unified::sys_key_rcollection(),
+                        crate::storage::query::unified::sys_key_rkind(),
+                        crate::storage::query::unified::sys_key_rtenant(),
+                        crate::storage::query::unified::sys_key_rcreated_at(),
+                        crate::storage::query::unified::sys_key_rupdated_at(),
+                        crate::storage::query::unified::sys_key_collection(),
+                        crate::storage::query::unified::sys_key_kind(),
+                        crate::storage::query::unified::sys_key_tenant(),
+                        crate::storage::query::unified::sys_key_created_at(),
+                        crate::storage::query::unified::sys_key_updated_at(),
                     ] {
-                        if projected.get(key).is_none() {
-                            if let Some(value) = record.get(key) {
-                                projected.set(key, value.clone());
+                        if projected.get(key.as_ref()).is_none() {
+                            if let Some(value) = record.get(key.as_ref()) {
+                                projected.set_arc(key, value.clone());
                             }
                         }
                     }
@@ -3273,12 +3416,17 @@ fn is_universal_runtime_field(field: &str) -> bool {
         "rid"
             | "row_id"
             | "entity_id"
+            | "rcollection"
             | "collection"
             | "red_collection"
+            | "rkind"
             | "kind"
             | "red_kind"
+            | "rtenant"
             | "tenant"
+            | "rcreated_at"
             | "created_at"
+            | "rupdated_at"
             | "updated_at"
             | "red_entity_type"
             | "red_capabilities"

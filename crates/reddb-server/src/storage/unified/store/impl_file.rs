@@ -275,14 +275,14 @@ mod aux_metadata_dump_tests {
                         series: "cpu_metrics".to_string(),
                         metric: "cpu.idle".to_string(),
                     })),
-                    EntityData::TimeSeries(crate::storage::TimeSeriesData {
+                    EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                         metric: "cpu.idle".to_string(),
                         series_id: None,
                         timestamp_ns,
                         value: 94.8,
                         tags: tags.clone(),
                         fields: HashMap::new(),
-                    }),
+                    })),
                 );
                 UnifiedStore::serialize_entity_record(&entity, None, reddb_file::STORE_VERSION_V10)
                     .len()
@@ -329,14 +329,14 @@ mod aux_metadata_dump_tests {
                             series: "cpu_metrics".to_string(),
                             metric: "cpu.idle".to_string(),
                         })),
-                        EntityData::TimeSeries(crate::storage::TimeSeriesData {
+                        EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                             metric: "cpu.idle".to_string(),
                             series_id: Some(0),
                             timestamp_ns,
                             value: 94.8,
                             tags: HashMap::new(),
                             fields: HashMap::new(),
-                        }),
+                        })),
                     );
                     UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11).len()
                 })

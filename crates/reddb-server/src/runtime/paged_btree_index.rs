@@ -1743,14 +1743,6 @@ impl IndexStore {
         let Some(leaves) = conjuncts(filter) else {
             return Ok(None);
         };
-        let Some((field, values)) = leaves.iter().find_map(|leaf| {
-            matches!(leaf, Filter::In { .. } | Filter::Or(..))
-                .then(|| equality_disjunction(leaf))
-                .flatten()
-                .filter(|(_, values)| !values.is_empty())
-        }) else {
-            return Ok(None);
-        };
         let Some(rows) = self
             .paged_btrees
             .read()
@@ -1761,26 +1753,44 @@ impl IndexStore {
             return Ok(None);
         };
         let rows_max = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
-        let mut ids = Vec::new();
-        let mut parts = Vec::with_capacity(values.len());
-        for value in values {
-            let equal = Filter::Compare {
-                field: field.clone(),
-                op: CompareOp::Eq,
-                value: value.clone(),
-            };
-            let Some(candidates) = self.paged_btree_lookup(collection, &equal)? else {
-                return Ok(None);
-            };
-            ids.extend_from_slice(&candidates);
-            if ids.len() > rows_max {
-                return Ok(None);
+        // Inspect every IN/OR conjunct so an unindexed first conjunct does not
+        // prevent a later indexed IN conjunct in the same AND from using the index.
+        for leaf in leaves {
+            if !matches!(leaf, Filter::In { .. } | Filter::Or(..)) {
+                continue;
             }
-            parts.push(candidates);
+            let Some((field, values)) =
+                equality_disjunction(leaf).filter(|(_, values)| !values.is_empty())
+            else {
+                continue;
+            };
+            let mut ids = Vec::new();
+            let mut parts = Vec::with_capacity(values.len());
+            let mut complete = true;
+            for value in values {
+                let equal = Filter::Compare {
+                    field: field.clone(),
+                    op: CompareOp::Eq,
+                    value: value.clone(),
+                };
+                let Some(candidates) = self.paged_btree_lookup(collection, &equal)? else {
+                    complete = false;
+                    break;
+                };
+                ids.extend_from_slice(&candidates);
+                if ids.len() > rows_max {
+                    complete = false;
+                    break;
+                }
+                parts.push(candidates);
+            }
+            if complete {
+                ids.sort_unstable();
+                ids.dedup();
+                return Ok(Some(HashCandidates::owned(ids, Box::new(parts))));
+            }
         }
-        ids.sort_unstable();
-        ids.dedup();
-        Ok(Some(HashCandidates::owned(ids, Box::new(parts))))
+        Ok(None)
     }
 
     /// The first `groups_max` distinct values of `column` among the rows

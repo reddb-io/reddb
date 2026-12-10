@@ -33,7 +33,7 @@ fn assert_reserved_error(message: &str, field: &str, context: &str) {
     assert!(message.contains(field), "unexpected error: {message}");
     assert!(message.contains(context), "unexpected error: {message}");
     assert!(
-        message.contains("rid, collection, kind, tenant, created_at, updated_at"),
+        message.contains("rid, rcollection, rkind, rtenant, rcreated_at, rupdated_at"),
         "unexpected error: {message}"
     );
     assert!(
@@ -62,14 +62,25 @@ fn create_document_rejects_reserved_top_level_body_fields() {
     let err = EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
             collection: "reserved_docs".to_string(),
-            body: json!({"tenant": "acme", "title": "runbook"}),
+            body: json!({"rtenant": "acme", "title": "runbook"}),
             metadata: Vec::new(),
             node_links: Vec::new(),
             vector_links: Vec::new(),
         })
         .expect_err("reserved document field should fail");
 
-    assert_reserved_error(&err.to_string(), "tenant", "document 'reserved_docs'");
+    assert_reserved_error(&err.to_string(), "rtenant", "document 'reserved_docs'");
+
+    // Unprefixed domain fields (`kind`, `collection`, `tenant`) are now free for user data.
+    EntityUseCases::new(&rt)
+        .create_document(CreateDocumentInput {
+            collection: "reserved_docs".to_string(),
+            body: json!({"tenant": "acme", "kind": "runbook", "collection": "ops", "title": "ok"}),
+            metadata: Vec::new(),
+            node_links: Vec::new(),
+            vector_links: Vec::new(),
+        })
+        .expect("unprefixed user fields should succeed in documents");
 }
 
 #[test]
@@ -79,12 +90,12 @@ fn sql_document_insert_reserved_error_names_full_envelope_and_recourse() {
         .expect("document collection should be created");
 
     let err = rt
-        .execute_query(r#"INSERT INTO sql_reserved_docs DOCUMENT VALUES ({"kind":"runbook"})"#)
+        .execute_query(r#"INSERT INTO sql_reserved_docs DOCUMENT VALUES ({"rkind":"runbook"})"#)
         .expect_err("reserved document field should fail");
 
     assert_eq!(
         err.to_string(),
-        "query error: reserved system field 'kind' cannot be used as a top-level user field in document 'sql_reserved_docs'. Reserved envelope fields are: rid, collection, kind, tenant, created_at, updated_at. Rename the field in the payload before insert or patch."
+        "query error: reserved system field 'rkind' cannot be used as a top-level user field in document 'sql_reserved_docs'. Reserved envelope fields are: rid, rcollection, rkind, rtenant, rcreated_at, rupdated_at. Rename the field in the payload before insert or patch."
     );
 }
 
@@ -111,13 +122,13 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
             payload: json!(null),
             operations: vec![PatchEntityOperation {
                 op: PatchEntityOperationType::Set,
-                path: vec!["body".to_string(), "tenant".to_string()],
+                path: vec!["body".to_string(), "rtenant".to_string()],
                 value: Some(json!("acme")),
             }],
         })
         .expect_err("reserved document patch field should fail");
 
-    assert_reserved_error(&err.to_string(), "tenant", "document 'patch_reserved_docs'");
+    assert_reserved_error(&err.to_string(), "rtenant", "document 'patch_reserved_docs'");
 }
 
 #[test]
@@ -125,21 +136,22 @@ fn graph_payloads_reject_reserved_top_level_properties() {
     let rt = runtime();
 
     let node_err = rt
-        .execute_query("INSERT INTO reserved_graph NODE (label, kind) VALUES ('host-a', 'host')")
+        .execute_query("INSERT INTO reserved_graph NODE (label, rkind) VALUES ('host-a', 'host')")
         .expect_err("reserved node property should fail");
-    assert_reserved_error(&node_err.to_string(), "kind", "node 'reserved_graph'");
+    assert_reserved_error(&node_err.to_string(), "rkind", "node 'reserved_graph'");
 
-    rt.execute_query("INSERT INTO reserved_graph NODE (label, name) VALUES ('a', 'A')")
-        .expect("source node should be created");
+    // Unprefixed `kind` is now free as a user node property.
+    rt.execute_query("INSERT INTO reserved_graph NODE (label, kind, name) VALUES ('a', 'host', 'A')")
+        .expect("source node with user kind property should be created");
     rt.execute_query("INSERT INTO reserved_graph NODE (label, name) VALUES ('b', 'B')")
         .expect("target node should be created");
     let edge_err = rt
         .execute_query(
-            "INSERT INTO reserved_graph EDGE (label, from, to, updated_at) \
+            "INSERT INTO reserved_graph EDGE (label, from, to, rupdated_at) \
              VALUES ('connects', 'a', 'b', 123)",
         )
         .expect_err("reserved edge property should fail");
-    assert_reserved_error(&edge_err.to_string(), "updated_at", "edge 'reserved_graph'");
+    assert_reserved_error(&edge_err.to_string(), "rupdated_at", "edge 'reserved_graph'");
 }
 
 #[test]
@@ -162,7 +174,7 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
     contract
         .declared_columns
         .push(reddb::physical::DeclaredColumnContract {
-            name: "collection".to_string(),
+            name: "rcollection".to_string(),
             description: None,
             description_generated: false,
             data_type: "TEXT".to_string(),
@@ -201,7 +213,7 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
         Err(err) => err,
     };
 
-    assert_reserved_error(&err.to_string(), "collection", "table 'persisted_rows'");
+    assert_reserved_error(&err.to_string(), "rcollection", "table 'persisted_rows'");
 }
 
 #[test]

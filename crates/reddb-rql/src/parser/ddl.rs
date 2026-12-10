@@ -167,9 +167,9 @@ impl<'a> Parser<'a> {
 
     fn parse_constraint_columns(&mut self) -> Result<Vec<String>, ParseError> {
         self.expect(Token::LParen)?;
-        let mut columns = vec![self.expect_ident()?];
+        let mut columns = vec![self.expect_column_ident()?];
         while self.consume(&Token::Comma)? {
-            columns.push(self.expect_ident()?);
+            columns.push(self.expect_column_ident()?);
         }
         self.expect(Token::RParen)?;
         Ok(columns)
@@ -346,7 +346,7 @@ impl<'a> Parser<'a> {
                 ));
             };
             self.expect(Token::LParen)?;
-            let column = self.expect_ident()?;
+            let column = self.expect_column_ident()?;
             self.expect(Token::RParen)?;
             Some(PartitionSpec { kind, column })
         } else {
@@ -1033,19 +1033,19 @@ impl<'a> Parser<'a> {
             } else {
                 // DROP COLUMN name (COLUMN keyword is optional)
                 let _ = self.consume(&Token::Column)?;
-                let col_name = self.expect_ident()?;
+                let col_name = self.expect_column_ident()?;
                 Ok(AlterOperation::DropColumn(col_name))
             }
         } else if self.consume(&Token::Rename)? {
             // RENAME COLUMN from TO to
             let _ = self.consume(&Token::Column)?; // COLUMN keyword is optional
-            let from = self.expect_ident()?;
+            let from = self.expect_column_ident()?;
             self.expect(Token::To)?;
-            let to = self.expect_ident()?;
+            let to = self.expect_column_ident()?;
             Ok(AlterOperation::RenameColumn { from, to })
         } else if self.consume(&Token::Alter)? {
             self.expect(Token::Column)?;
-            let column = self.expect_ident()?;
+            let column = self.expect_column_ident()?;
             self.expect(Token::Set)?;
             if !self.consume_ident_ci("DESCRIPTION")? {
                 return Err(ParseError::expected(

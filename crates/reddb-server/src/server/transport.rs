@@ -178,6 +178,18 @@ pub(crate) fn cors_header_pairs() -> Vec<(&'static str, String)> {
 /// Resolve the configured `Access-Control-Allow-Origin`, or `None` to send no
 /// CORS headers at all. See [`cors_header_pairs`].
 fn cors_allow_origin() -> Option<String> {
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        return CACHED.get_or_init(resolve_cors_allow_origin).clone();
+    }
+    #[cfg(test)]
+    {
+        resolve_cors_allow_origin()
+    }
+}
+
+fn resolve_cors_allow_origin() -> Option<String> {
     let Ok(configured) = std::env::var("RED_HTTP_CORS_ORIGINS") else {
         return Some("*".to_string());
     };

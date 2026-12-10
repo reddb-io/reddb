@@ -1207,9 +1207,13 @@ impl RedDB {
         let Some(map) = self.turbo_collections.get() else {
             return;
         };
-        let states: Vec<_> = map.lock().values().cloned().collect();
-        for state in states {
-            state.dump_snapshot_async(lsn);
+        let entries: Vec<_> = map
+            .lock()
+            .iter()
+            .map(|(collection, state)| (collection.clone(), Arc::clone(state)))
+            .collect();
+        for (collection, state) in entries {
+            state.dump_snapshot_async(&self.store, &collection, lsn);
         }
     }
 

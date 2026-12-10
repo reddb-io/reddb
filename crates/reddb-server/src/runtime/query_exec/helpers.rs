@@ -95,6 +95,49 @@ pub(crate) fn extract_entity_id_from_filter(
     }
 }
 
+/// Extract candidate `EntityId`s from `WHERE rid IN (...)` (or `entity_id IN (...)`)
+/// for O(k) direct lookup instead of a full collection scan.
+pub(crate) fn extract_entity_ids_in_from_filter(
+    filter: &Option<reddb_rql::ast::Filter>,
+) -> Option<Vec<EntityId>> {
+    use reddb_rql::ast::{FieldRef, Filter};
+    fn collect_in_ids(filter: &Filter) -> Option<Vec<EntityId>> {
+        match filter {
+            Filter::In { field, values } => {
+                let FieldRef::TableColumn { column, .. } = field else {
+                    return None;
+                };
+                if column != "rid" && column != "entity_id" {
+                    return None;
+                }
+                let mut ids = Vec::with_capacity(values.len());
+                for value in values {
+                    match value {
+                        Value::Integer(n) if *n >= 0 => ids.push(EntityId::new(*n as u64)),
+                        Value::UnsignedInteger(n) => ids.push(EntityId::new(*n)),
+                        Value::Text(s) => {
+                            if let Ok(n) = s.parse::<u64>() {
+                                ids.push(EntityId::new(n));
+                            }
+                        }
+                        Value::Null => {}
+                        // Non-numeric literal cannot match an entity_id.
+                        _ => {}
+                    }
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                Some(ids)
+            }
+            Filter::And(left, right) => {
+                collect_in_ids(left).or_else(|| collect_in_ids(right))
+            }
+            _ => None,
+        }
+    }
+    collect_in_ids(filter.as_ref()?)
+}
+
 /// Extract a bloom filter key hint from an internal-PK equality filter.
 ///
 /// The segment-level bloom only indexes RedDB's synthetic

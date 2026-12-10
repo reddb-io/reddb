@@ -735,10 +735,10 @@ fn approximate_value_size(value: &Value) -> usize {
         Value::Country3(_) | Value::Currency(_) => 3,
         Value::Lang5(_) | Value::ColorAlpha(_) => 5,
         Value::AssetCode(code) => code.len(),
-        Value::Money { asset_code, .. } => asset_code.len() + 9,
+        Value::Money(money) => money.asset_code.len() + 9,
         Value::Temperature(_) => 10,
         Value::BigInt(_) => 8,
-        Value::KeyRef(collection, key) => collection.len() + key.len(),
+        Value::KeyRef(pair) => pair.0.len() + pair.1.len(),
         Value::IpAddr(_) => 16,
         Value::Cron(value) => value.as_str().len(),
     }

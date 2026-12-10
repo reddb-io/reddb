@@ -53,18 +53,14 @@ pub fn values() -> Vec<Value> {
         Value::Currency(*b"BRL"),
         Value::ColorAlpha([1, 2, 3, 4]),
         Value::BigInt(i64::MAX),
-        Value::KeyRef("settings".into(), "theme".into()),
+        Value::key_ref("settings", "theme"),
         Value::DocRef("docs".into(), 9007199254740993),
         Value::TableRef("accounts".into()),
         Value::PageRef(u32::MAX),
         Value::Secret(vec![10, 20, 30]),
         Value::Password("fixture-hash".into()),
         Value::AssetCode("BTC".into()),
-        Value::Money {
-            asset_code: "BRL".into(),
-            minor_units: -12345,
-            scale: 2,
-        },
+        Value::money("BRL", -12345, 2),
         Value::DecimalText("12345678901234567890.000001".into()),
         Value::text("x".repeat(2047)),
         Value::text("x".repeat(2048)),
@@ -94,7 +90,7 @@ pub fn entities() -> Vec<UnifiedEntity> {
                 series: "cpu".into(),
                 metric: "load".into(),
             })),
-            EntityData::TimeSeries(TimeSeriesData {
+            EntityData::TimeSeries(Box::new(TimeSeriesData {
                 metric: "load".into(),
                 series_id: interned,
                 timestamp_ns: 123456789,
@@ -105,7 +101,7 @@ pub fn entities() -> Vec<UnifiedEntity> {
                     HashMap::from([("host".into(), "a".into())])
                 },
                 fields: HashMap::from([("max".into(), Value::Integer(9))]),
-            }),
+            })),
         )
     };
     let mut vector = UnifiedEntity::vector(EntityId::new(1028), "vectors", vec![0.1, -0.2]);

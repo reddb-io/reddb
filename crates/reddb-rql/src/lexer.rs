@@ -1142,12 +1142,18 @@ impl<'a> Lexer<'a> {
     /// Scan an identifier or keyword
     fn scan_identifier(&mut self) -> Result<Token, LexerError> {
         let start_pos = self.position();
-        let mut value = String::new();
         let max = self.max_identifier_chars;
+        // Stack buffer for short ASCII identifiers/keywords avoids both the
+        // O(L^2) `chars().count()` loop and the `to_uppercase()` heap alloc on
+        // every SQL keyword and identifier.
+        let mut stack_buf = [0u8; 32];
+        let mut stack_len = 0usize;
+        let mut heap_value: Option<String> = None;
+        let mut char_count = 0usize;
 
         while let Some(ch) = self.peek() {
             if ch.is_alphanumeric() || ch == '_' {
-                if value.chars().count() >= max {
+                if char_count >= max {
                     // Bail before pushing — every additional char is
                     // bounded work for the attacker (1 char of input
                     // = 1 byte of allocation), so refuse early.
@@ -1163,15 +1169,44 @@ impl<'a> Lexer<'a> {
                         },
                     ));
                 }
-                value.push(ch);
+                char_count += 1;
+                if let Some(ref mut s) = heap_value {
+                    s.push(ch);
+                } else if ch.is_ascii() && stack_len < stack_buf.len() {
+                    stack_buf[stack_len] = ch as u8;
+                    stack_len += 1;
+                } else {
+                    let mut s = String::with_capacity(stack_len + 16);
+                    // Safety: every byte in stack_buf[..stack_len] is ASCII.
+                    s.push_str(
+                        std::str::from_utf8(&stack_buf[..stack_len])
+                            .expect("invariant: stack_buf holds ASCII bytes"),
+                    );
+                    s.push(ch);
+                    heap_value = Some(s);
+                }
                 self.advance();
             } else {
                 break;
             }
         }
 
-        // Check for keywords (case-insensitive)
-        let token = match value.to_uppercase().as_str() {
+        // All RQL keywords are <= 16 ASCII bytes. Only tokens that fit in the
+        // 32-byte ASCII stack buffer can match a keyword — longer or non-ASCII
+        // tokens go straight to `Token::Ident` without any `to_uppercase()`.
+        if let Some(value) = heap_value {
+            return Ok(Token::Ident(value));
+        }
+
+        let mut upper_buf = [0u8; 32];
+        for i in 0..stack_len {
+            upper_buf[i] = stack_buf[i].to_ascii_uppercase();
+        }
+        let upper = std::str::from_utf8(&upper_buf[..stack_len])
+            .expect("invariant: upper_buf holds ASCII bytes");
+
+        // Check for keywords (case-insensitive, zero heap allocations)
+        let token = match upper {
             "SELECT" => Token::Select,
             "FROM" => Token::From,
             "WHERE" => Token::Where,
@@ -1356,7 +1391,11 @@ impl<'a> Lexer<'a> {
             "FOLLOWING" => Token::Following,
             "UNBOUNDED" => Token::Unbounded,
             "CURRENT" => Token::Current,
-            _ => Token::Ident(value),
+            _ => Token::Ident(
+                std::str::from_utf8(&stack_buf[..stack_len])
+                    .expect("invariant: stack_buf holds ASCII bytes")
+                    .to_owned(),
+            ),
         };
 
         Ok(token)

@@ -2521,7 +2521,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                     Err,
                 );
                 fire(InjectionPoint::BeforeIndexCommit);
-                let mut index = state.index.lock();
+                let mut index = state.index.write();
                 index.insert(id, dense.clone());
                 if let Err(error) = wal_result {
                     return Err(error.into());

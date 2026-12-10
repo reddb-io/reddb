@@ -38,14 +38,16 @@ impl RedDBServer {
                     }
                     return response;
                 }
-                let value = crate::presentation::query_result_json::runtime_query_json(
-                    &result,
-                    &entity_types,
-                    &capabilities,
-                );
                 if result.statement_type == "select" {
                     use crate::runtime::memory_buffers::QueryBufferError;
-                    return match self.runtime.serialize_query_json(&value) {
+                    return match self.runtime.serialize_query_json_with(|out| {
+                        crate::presentation::query_result_json::write_runtime_query_json(
+                            &result,
+                            &entity_types,
+                            &capabilities,
+                            out,
+                        )
+                    }) {
                         Ok(body) => HttpResponse {
                             status: 200,
                             body,
@@ -67,7 +69,20 @@ impl RedDBServer {
                 }
                 // Acknowledgements follow committed DML/DDL. Do not turn a
                 // successful write into a late memory-admission failure.
-                json_response(200, value)
+                let mut body = String::with_capacity(384);
+                crate::presentation::query_result_json::write_runtime_query_json(
+                    &result,
+                    &entity_types,
+                    &capabilities,
+                    &mut body,
+                )
+                .expect("writing JSON to String cannot fail");
+                HttpResponse {
+                    status: 200,
+                    body: body.into_bytes().into(),
+                    content_type: "application/json",
+                    extra_headers: Vec::new(),
+                }
             }
             Err(err) => {
                 if stream_ask {
@@ -2176,12 +2191,27 @@ pub(crate) fn maybe_audit_token_expired_during_lease(
 }
 
 pub(crate) fn is_stream_ask_query_body(body: &[u8]) -> bool {
+    // Fast rejection: an `ASK ... STREAM` query must contain both `ask` and
+    // `stream` (case-insensitive) somewhere in the request bytes.
+    if body.len() < 10
+        || !body.windows(3).any(|w| w.eq_ignore_ascii_case(b"ask"))
+        || !body.windows(6).any(|w| w.eq_ignore_ascii_case(b"stream"))
+    {
+        return false;
+    }
     extract_query_request(body)
         .map(|request| is_stream_ask_query(&request.query))
         .unwrap_or(false)
 }
 
 fn is_stream_ask_query(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    if bytes.len() < 10
+        || !bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"ask"))
+        || !bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"stream"))
+    {
+        return false;
+    }
     matches!(
         reddb_rql::modes::parse_multi(query),
         Ok(reddb_rql::ast::QueryExpr::Ask(ask)) if ask.stream

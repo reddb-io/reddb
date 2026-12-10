@@ -116,10 +116,10 @@ pub fn coerce(
         DataType::NodeRef => Ok(Value::NodeRef(input.to_owned())),
         DataType::EdgeRef => Ok(Value::EdgeRef(input.to_owned())),
         DataType::VectorRef => {
-            parse_scoped_ref(input, "vector:").map(|(name, id)| Value::VectorRef(name, id))
+            parse_scoped_ref(input, "vector:").map(|(name, id)| Value::VectorRef(name.into(), id))
         }
         DataType::RowRef => {
-            parse_scoped_ref(input, "row:").map(|(name, id)| Value::RowRef(name, id))
+            parse_scoped_ref(input, "row:").map(|(name, id)| Value::RowRef(name.into(), id))
         }
         DataType::DecimalText => {
             use crate::utils::json::{parse_json, JsonValue};
@@ -749,21 +749,13 @@ fn parse_money(input: &str) -> Result<Value, String> {
     if let (Ok(asset_code), Ok((minor_units, scale))) =
         (normalize_asset_code(left), parse_normalized_decimal(right))
     {
-        return Ok(Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        });
+        return Ok(Value::money(asset_code, minor_units, scale));
     }
 
     if let (Ok((minor_units, scale)), Ok(asset_code)) =
         (parse_normalized_decimal(left), normalize_asset_code(right))
     {
-        return Ok(Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        });
+        return Ok(Value::money(asset_code, minor_units, scale));
     }
 
     Err("money must combine a valid asset code and decimal amount".into())
@@ -798,7 +790,7 @@ fn parse_key_ref(input: &str) -> Result<Value, String> {
     if parts.len() != 2 {
         return Err("key ref must be 'collection:key'".into());
     }
-    Ok(Value::KeyRef(parts[0].to_string(), parts[1].to_string()))
+    Ok(Value::key_ref(parts[0], parts[1]))
 }
 
 fn parse_doc_ref(input: &str) -> Result<Value, String> {
@@ -807,7 +799,7 @@ fn parse_doc_ref(input: &str) -> Result<Value, String> {
         return Err("doc ref must be 'collection#id'".into());
     }
     let id: u64 = parts[1].parse().map_err(|_| "invalid doc id")?;
-    Ok(Value::DocRef(parts[0].to_string(), id))
+    Ok(Value::DocRef(parts[0].into(), id))
 }
 
 fn parse_ipv4_to_u32(input: &str) -> Result<u32, String> {
@@ -1659,40 +1651,19 @@ mod tests {
     #[test]
     fn test_coerce_money_asset_amount() {
         let val = coerce("BRL 10.99", DataType::Money, None).unwrap();
-        assert_eq!(
-            val,
-            Value::Money {
-                asset_code: "BRL".to_string(),
-                minor_units: 1099,
-                scale: 2,
-            }
-        );
+        assert_eq!(val, Value::money("BRL", 1099, 2));
     }
 
     #[test]
     fn test_coerce_money_amount_asset() {
         let val = coerce("0.00012345 BTC", DataType::Money, None).unwrap();
-        assert_eq!(
-            val,
-            Value::Money {
-                asset_code: "BTC".to_string(),
-                minor_units: 12345,
-                scale: 8,
-            }
-        );
+        assert_eq!(val, Value::money("BTC", 12345, 8));
     }
 
     #[test]
     fn test_coerce_money_normalizes_trailing_zeroes() {
         let val = coerce("USD:1.2300", DataType::Money, None).unwrap();
-        assert_eq!(
-            val,
-            Value::Money {
-                asset_code: "USD".to_string(),
-                minor_units: 123,
-                scale: 2,
-            }
-        );
+        assert_eq!(val, Value::money("USD", 123, 2));
     }
 
     #[test]
@@ -1700,14 +1671,7 @@ mod tests {
         let val = coerce("ETH 1.500", DataType::Money, None).unwrap();
         let bytes = val.to_bytes();
         let (recovered, _) = Value::from_bytes(&bytes).unwrap();
-        assert_eq!(
-            recovered,
-            Value::Money {
-                asset_code: "ETH".to_string(),
-                minor_units: 15,
-                scale: 1,
-            }
-        );
+        assert_eq!(recovered, Value::money("ETH", 15, 1));
         assert_eq!(recovered.display_string(), "ETH 1.5");
     }
 
@@ -1845,16 +1809,13 @@ mod tests {
     #[test]
     fn test_coerce_key_ref_valid() {
         let val = coerce("users:alice", DataType::KeyRef, None).unwrap();
-        assert_eq!(val, Value::KeyRef("users".to_string(), "alice".to_string()));
+        assert_eq!(val, Value::key_ref("users", "alice"));
     }
 
     #[test]
     fn test_coerce_key_ref_with_colon_in_key() {
         let val = coerce("cache:prefix:item", DataType::KeyRef, None).unwrap();
-        assert_eq!(
-            val,
-            Value::KeyRef("cache".to_string(), "prefix:item".to_string())
-        );
+        assert_eq!(val, Value::key_ref("cache", "prefix:item"));
     }
 
     #[test]
@@ -1867,7 +1828,7 @@ mod tests {
     #[test]
     fn test_coerce_doc_ref_valid() {
         let val = coerce("orders#42", DataType::DocRef, None).unwrap();
-        assert_eq!(val, Value::DocRef("orders".to_string(), 42));
+        assert_eq!(val, Value::DocRef("orders".into(), 42));
     }
 
     #[test]

@@ -183,8 +183,32 @@ fn decompress_stream(compressed: &[u8]) -> Result<Vec<u8>, StoreError> {
 /// but still identify distinct records with their own visibility metadata.
 #[derive(Default)]
 pub(in crate::storage) struct SealedBlockCache {
+    compressed_hash: u64,
     compressed: Vec<u8>,
     decoded: Vec<u8>,
+}
+
+#[inline]
+fn fast_compressed_fingerprint(bytes: &[u8]) -> u64 {
+    // Sample length + head/mid/tail bytes for O(1) mismatch rejection before
+    // verifying exact slice equality.
+    let len = bytes.len();
+    let mut h = (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if len >= 8 {
+        h ^= u64::from_le_bytes(bytes[..8].try_into().expect("len >= 8"));
+        h = h.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= u64::from_le_bytes(bytes[len - 8..].try_into().expect("len >= 8"));
+        let mid = len / 2;
+        if mid + 8 <= len {
+            h = h.rotate_left(17).wrapping_mul(0x94d0_49bb_1331_11eb);
+            h ^= u64::from_le_bytes(bytes[mid..mid + 8].try_into().expect("mid + 8 <= len"));
+        }
+    } else {
+        for &b in bytes {
+            h = h.wrapping_mul(0x100_0000_01b3) ^ u64::from(b);
+        }
+    }
+    h
 }
 
 impl SealedBlockCache {
@@ -196,9 +220,14 @@ impl SealedBlockCache {
         let (_, compressed) = block_parts(&frame)?;
         // A hit must satisfy the same per-record read limit as a miss.
         admit_stream(compressed, budget)?;
-        if self.decoded.is_empty() || self.compressed != compressed {
+        let fp = fast_compressed_fingerprint(compressed);
+        let hit = !self.decoded.is_empty()
+            && self.compressed_hash == fp
+            && self.compressed.as_slice() == compressed;
+        if !hit {
             self.decoded = Vec::new();
             self.decoded = decompress_stream(compressed)?;
+            self.compressed_hash = fp;
             self.compressed.clear();
             self.compressed.extend_from_slice(compressed);
         }
@@ -262,6 +291,7 @@ pub fn pack_checkpoint_records(
 ) -> Result<u64, StoreError> {
     let mut groups = Vec::<(BlockGroup, Range<usize>)>::new();
     let mut timestamps = Vec::new();
+    let mut sealed_cache = SealedBlockCache::default();
     for (index, (_, bytes)) in records.iter_mut().enumerate() {
         let Some(frame) = decode_native_entity_record_frame(bytes).map_err(decode_error)? else {
             continue;
@@ -269,8 +299,9 @@ pub fn pack_checkpoint_records(
         // A tree replacement repacks its surviving members so it does not
         // carry payloads of samples removed by retention.
         if is_sealed(&frame) {
-            let block = decompress(frame, &mut DecodeBudget::new(MAX_DECODED_BYTES))?;
-            let selected = select_record(&block, record_selector(&frame))?;
+            let selector = record_selector(&frame);
+            let block = sealed_cache.decode(frame, &mut DecodeBudget::new(MAX_DECODED_BYTES))?;
+            let selected = select_record(block, selector)?;
             // Early store recovery can copy an existing row block before
             // the runtime has loaded its grouping policy.
             if row_policy.is_none() && entity_kind(&selected) == Some(0) {

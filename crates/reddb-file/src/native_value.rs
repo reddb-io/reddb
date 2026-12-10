@@ -197,6 +197,14 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn string(&mut self) -> RdbFileResult<String> {
         String::from_utf8(self.owned_bytes()?).map_err(invalid)
     }
+    /// Read a name interned in the record's `RER2` reference vocabulary via a
+    /// varu32 byte offset, charging `DecodeBudget` identically to an inline string.
+    pub fn reference_name(&mut self) -> RdbFileResult<&'a str> {
+        let mut at = self.variable_u32()? as usize;
+        let bytes = NativeReader::new(self.reference_names, &mut at).bytes()?;
+        self.reserve_bytes(bytes.len())?;
+        std::str::from_utf8(bytes).map_err(invalid)
+    }
     pub fn value(&mut self) -> RdbFileResult<Value> {
         read_native_value_from_reader(self)
     }
@@ -268,6 +276,7 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     Ok(match tag {
         0xd0..=0xd8 => compact::read_reference(reader, tag)?,
+        0xd9 => compact::read_bigint(reader)?,
         0xda | 0xdb => compact::read_integer(reader, tag == 0xda)?,
         0xdc..=0xdf => compact::read_array(reader, tag)?,
         0 => Value::Null,
@@ -300,8 +309,8 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
         13 => Value::Uuid(reader.fixed()?),
         14 => Value::NodeRef(reader.string()?),
         15 => Value::EdgeRef(reader.string()?),
-        16 => Value::VectorRef(reader.string()?, u64::from_le_bytes(reader.fixed()?)),
-        17 => Value::RowRef(reader.string()?, u64::from_le_bytes(reader.fixed()?)),
+        16 => Value::VectorRef(reader.string()?.into(), u64::from_le_bytes(reader.fixed()?)),
+        17 => Value::RowRef(reader.string()?.into(), u64::from_le_bytes(reader.fixed()?)),
         18 => Value::Color(reader.fixed()?),
         19 => Value::Email(reader.string()?),
         20 => Value::Url(reader.string()?),
@@ -333,18 +342,19 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
         41 => Value::Currency(reader.fixed()?),
         42 => Value::ColorAlpha(reader.fixed()?),
         43 => Value::BigInt(i64::from_le_bytes(reader.fixed()?)),
-        44 => Value::KeyRef(reader.string()?, reader.string()?),
-        45 => Value::DocRef(reader.string()?, u64::from_le_bytes(reader.fixed()?)),
+        44 => Value::key_ref(reader.string()?, reader.string()?),
+        45 => Value::DocRef(reader.string()?.into(), u64::from_le_bytes(reader.fixed()?)),
         46 => Value::TableRef(reader.string()?),
         47 => Value::PageRef(u32::from_le_bytes(reader.fixed()?)),
         48 => Value::Secret(reader.owned_bytes()?),
         49 => Value::Password(reader.string()?),
         50 => Value::AssetCode(reader.string()?),
-        51 => Value::Money {
-            asset_code: reader.string()?,
-            scale: reader.byte()?,
-            minor_units: i64::from_le_bytes(reader.fixed()?),
-        },
+        51 => {
+            let asset_code = reader.string()?;
+            let scale = reader.byte()?;
+            let minor_units = i64::from_le_bytes(reader.fixed()?);
+            Value::money(asset_code, minor_units, scale)
+        }
         52 => Value::DecimalText(reader.string()?),
         53 => {
             let unit = reddb_types::TemperatureUnit::from_byte(reader.byte()?)
@@ -605,16 +615,12 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             write_varu32(buf, code.len() as u32);
             buf.extend_from_slice(code.as_bytes());
         }
-        Value::Money {
-            asset_code,
-            minor_units,
-            scale,
-        } => {
+        Value::Money(money) => {
             buf.push(51);
-            write_varu32(buf, asset_code.len() as u32);
-            buf.extend_from_slice(asset_code.as_bytes());
-            buf.push(*scale);
-            buf.extend_from_slice(&minor_units.to_le_bytes());
+            write_varu32(buf, money.asset_code.len() as u32);
+            buf.extend_from_slice(money.asset_code.as_bytes());
+            buf.push(money.scale);
+            buf.extend_from_slice(&money.minor_units.to_le_bytes());
         }
         Value::ColorAlpha(rgba) => {
             buf.push(42);
@@ -624,12 +630,12 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             buf.push(43);
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        Value::KeyRef(col, key) => {
+        Value::KeyRef(pair) => {
             buf.push(44);
-            write_varu32(buf, col.len() as u32);
-            buf.extend_from_slice(col.as_bytes());
-            write_varu32(buf, key.len() as u32);
-            buf.extend_from_slice(key.as_bytes());
+            write_varu32(buf, pair.0.len() as u32);
+            buf.extend_from_slice(pair.0.as_bytes());
+            write_varu32(buf, pair.1.len() as u32);
+            buf.extend_from_slice(pair.1.as_bytes());
         }
         Value::DocRef(col, id) => {
             buf.push(45);

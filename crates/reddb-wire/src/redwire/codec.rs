@@ -94,11 +94,36 @@ pub fn frame_len_from_header(header: &[u8; FRAME_HEADER_SIZE]) -> Result<usize, 
     Ok(length as usize)
 }
 
+fn decode_header_fields(
+    header: &[u8; FRAME_HEADER_SIZE],
+) -> Result<(usize, MessageKind, Flags, u16, u64), FrameError> {
+    let length = frame_len_from_header(header)?;
+    let kind = MessageKind::from_u8(header[4]).ok_or(FrameError::UnknownKind(header[4]))?;
+    let flag_bits = header[5];
+    const KNOWN_FLAGS: u8 = 0b0000_0011;
+    if flag_bits & !KNOWN_FLAGS != 0 {
+        return Err(FrameError::UnknownFlags(flag_bits));
+    }
+    let flags = Flags::from_bits(flag_bits);
+    if !kind.permits_flags(flags) {
+        return Err(FrameError::FlagsNotAllowedForKind {
+            kind: header[4],
+            flags: flag_bits,
+        });
+    }
+    let stream_id = u16::from_le_bytes([header[6], header[7]]);
+    let correlation_id = u64::from_le_bytes([
+        header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+        header[15],
+    ]);
+    Ok((length, kind, flags, stream_id, correlation_id))
+}
+
 pub fn decode_frame_parts(
     header: &[u8; FRAME_HEADER_SIZE],
     payload: &[u8],
 ) -> Result<Frame, FrameError> {
-    let length = frame_len_from_header(header)?;
+    let (length, kind, flags, stream_id, correlation_id) = decode_header_fields(header)?;
     let expected_payload_len = length - FRAME_HEADER_SIZE;
     if payload.len() < expected_payload_len {
         return Err(FrameError::PayloadTruncated {
@@ -106,11 +131,49 @@ pub fn decode_frame_parts(
             available: payload.len() as u32,
         });
     }
+    let on_wire = &payload[..expected_payload_len];
+    let decoded_payload = if flags.contains(Flags::COMPRESSED) {
+        decompress_bounded(on_wire, expected_payload_len)?
+    } else {
+        on_wire.to_vec()
+    };
+    Ok(Frame {
+        kind,
+        flags,
+        stream_id,
+        correlation_id,
+        payload: decoded_payload,
+    })
+}
 
-    let mut bytes = Vec::with_capacity(length);
-    bytes.extend_from_slice(header);
-    bytes.extend_from_slice(&payload[..expected_payload_len]);
-    decode_frame(&bytes).map(|(frame, _)| frame)
+/// Zero-copy-on-uncompressed variant of [`decode_frame_parts`] that takes
+/// ownership of the already-read payload buffer, avoiding two redundant
+/// allocations and copies per RedWire frame.
+pub fn decode_frame_parts_owned(
+    header: &[u8; FRAME_HEADER_SIZE],
+    mut payload: Vec<u8>,
+) -> Result<Frame, FrameError> {
+    let (length, kind, flags, stream_id, correlation_id) = decode_header_fields(header)?;
+    let expected_payload_len = length - FRAME_HEADER_SIZE;
+    if payload.len() < expected_payload_len {
+        return Err(FrameError::PayloadTruncated {
+            expected: expected_payload_len as u32,
+            available: payload.len() as u32,
+        });
+    }
+    let decoded_payload = if flags.contains(Flags::COMPRESSED) {
+        decompress_bounded(&payload[..expected_payload_len], expected_payload_len)?
+    } else {
+        payload.truncate(expected_payload_len);
+        payload
+    };
+    Ok(Frame {
+        kind,
+        flags,
+        stream_id,
+        correlation_id,
+        payload: decoded_payload,
+    })
 }
 
 pub fn encode_frame(frame: &Frame) -> Vec<u8> {
@@ -149,10 +212,25 @@ fn encode_compressed(frame: &Frame) -> Vec<u8> {
     // zstd level 1 — keeps CPU low while still cutting JSON +
     // BulkInsertBinary by 60-80%. Operators that want max ratio
     // can flip to level 3+ via `RED_REDWIRE_ZSTD_LEVEL` env.
-    let level = std::env::var("RED_REDWIRE_ZSTD_LEVEL")
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(1);
+    let level = {
+        #[cfg(not(test))]
+        {
+            static CACHED_LEVEL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+            *CACHED_LEVEL.get_or_init(|| {
+                std::env::var("RED_REDWIRE_ZSTD_LEVEL")
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(1)
+            })
+        }
+        #[cfg(test)]
+        {
+            std::env::var("RED_REDWIRE_ZSTD_LEVEL")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(1)
+        }
+    };
     let compressed = match zstd::stream::encode_all(frame.payload.as_slice(), level) {
         Ok(buf) => buf,
         Err(_) => {

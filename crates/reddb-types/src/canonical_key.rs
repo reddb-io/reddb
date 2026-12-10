@@ -197,16 +197,16 @@ impl CanonicalKey {
                 Value::ColorAlpha(out)
             }
             Self::PairTextU64(CanonicalKeyFamily::VectorRef, collection, id) => {
-                Value::VectorRef(collection, id)
+                Value::VectorRef(collection.into(), id)
             }
             Self::PairTextU64(CanonicalKeyFamily::RowRef, collection, id) => {
-                Value::RowRef(collection, id)
+                Value::RowRef(collection.into(), id)
             }
             Self::PairTextU64(CanonicalKeyFamily::DocRef, collection, id) => {
-                Value::DocRef(collection, id)
+                Value::DocRef(collection.into(), id)
             }
             Self::PairTextText(CanonicalKeyFamily::KeyRef, collection, key) => {
-                Value::KeyRef(collection, key)
+                Value::key_ref(collection, key)
             }
             Self::PairU32U8(CanonicalKeyFamily::Cidr, ip, prefix) => Value::Cidr(ip, prefix),
             Self::PairU32U32(CanonicalKeyFamily::Subnet, ip, mask) => Value::Subnet(ip, mask),
@@ -291,12 +291,12 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
         )),
         Value::VectorRef(collection, id) => Some(CanonicalKey::PairTextU64(
             CanonicalKeyFamily::VectorRef,
-            collection.clone(),
+            collection.to_string(),
             *id,
         )),
         Value::RowRef(collection, id) => Some(CanonicalKey::PairTextU64(
             CanonicalKeyFamily::RowRef,
-            collection.clone(),
+            collection.to_string(),
             *id,
         )),
         Value::Color(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Color, v.to_vec())),
@@ -373,20 +373,20 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
             CanonicalKeyFamily::Text,
             Arc::from(v.as_str()),
         )),
-        Value::Money { .. } | Value::Temperature(_) | Value::Cron(_) => None,
+        Value::Money(_) | Value::Temperature(_) | Value::Cron(_) => None,
         Value::ColorAlpha(v) => Some(CanonicalKey::Bytes(
             CanonicalKeyFamily::ColorAlpha,
             v.to_vec(),
         )),
         Value::BigInt(v) => Some(CanonicalKey::Signed(CanonicalKeyFamily::BigInt, *v)),
-        Value::KeyRef(collection, key) => Some(CanonicalKey::PairTextText(
+        Value::KeyRef(pair) => Some(CanonicalKey::PairTextText(
             CanonicalKeyFamily::KeyRef,
-            collection.clone(),
-            key.clone(),
+            pair.0.clone(),
+            pair.1.clone(),
         )),
         Value::DocRef(collection, id) => Some(CanonicalKey::PairTextU64(
             CanonicalKeyFamily::DocRef,
-            collection.clone(),
+            collection.to_string(),
             *id,
         )),
         Value::TableRef(v) => Some(CanonicalKey::Text(
@@ -478,11 +478,11 @@ mod tests {
                 CanonicalKeyFamily::EdgeRef,
             ),
             (
-                Value::VectorRef("vecs".to_string(), 9),
+                Value::VectorRef("vecs".into(), 9),
                 CanonicalKeyFamily::VectorRef,
             ),
             (
-                Value::RowRef("rows".to_string(), 10),
+                Value::RowRef("rows".into(), 10),
                 CanonicalKeyFamily::RowRef,
             ),
             (Value::Color([0xAA, 0xBB, 0xCC]), CanonicalKeyFamily::Color),
@@ -529,11 +529,11 @@ mod tests {
                 CanonicalKeyFamily::ColorAlpha,
             ),
             (
-                Value::KeyRef("kv".to_string(), "key".to_string()),
+                Value::key_ref("kv", "key"),
                 CanonicalKeyFamily::KeyRef,
             ),
             (
-                Value::DocRef("docs".to_string(), 42),
+                Value::DocRef("docs".into(), 42),
                 CanonicalKeyFamily::DocRef,
             ),
             (
@@ -622,11 +622,7 @@ mod tests {
             Value::Float(f64::INFINITY),
             Value::Vector(vec![1.0, 2.0]),
             Value::Array(vec![Value::Integer(1)]),
-            Value::Money {
-                asset_code: "USD".to_string(),
-                minor_units: 100,
-                scale: 2,
-            },
+            Value::money("USD", 100, 2),
             Value::Secret(vec![1, 2, 3]),
         ];
 

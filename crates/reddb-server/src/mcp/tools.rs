@@ -43,7 +43,70 @@ pub fn ask_descriptor() -> JsonValue {
         panic!("reddb.ask descriptor is an object");
     };
     object.insert("description".to_string(), JsonValue::String(decorated));
+    object.insert(
+        "annotations".to_string(),
+        tool_annotations(
+            crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
+            crate::mcp::capability::McpCapability::ReadOnly,
+        ),
+    );
     descriptor
+}
+
+/// Build standard MCP tool annotations (`readOnlyHint`, `destructiveHint`,
+/// `idempotentHint`, `openWorldHint`) so AI clients can safely auto-approve
+/// read-only introspection tools and gate destructive mutations.
+pub fn tool_annotations(
+    tool_name: &str,
+    session_capability: crate::mcp::capability::McpCapability,
+) -> JsonValue {
+    use crate::mcp::capability::{tool_capability, McpCapability};
+
+    let (read_only, destructive, idempotent, open_world) = match tool_name {
+        "reddb_query" => {
+            if session_capability == McpCapability::ReadOnly {
+                (true, false, true, false)
+            } else {
+                (false, true, false, false)
+            }
+        }
+        "reddb.ask" => (true, false, false, true),
+        "reddb_drop_collection" | "reddb_delete" | "reddb_update" | "reddb_kv_invalidate_tags" => {
+            (false, true, false, false)
+        }
+        "reddb_kv_set" | "reddb_config_put" => (false, false, true, false),
+        "reddb_insert_row"
+        | "reddb_insert_node"
+        | "reddb_insert_edge"
+        | "reddb_insert_vector"
+        | "reddb_insert_document"
+        | "reddb_create_collection"
+        | "reddb_vcs_branch_create"
+        | "reddb_vcs_checkpoint"
+        | "reddb_vcs_merge" => (false, false, false, false),
+        "reddb_vcs_checkout" => (false, false, true, false),
+        "reddb_config_resolve"
+        | "reddb_vault_get"
+        | "reddb_vault_reveal"
+        | "reddb_vault_unseal"
+        | "reddb_auth_list_users" => (true, false, true, false),
+        "reddb_vault_put"
+        | "reddb_auth_bootstrap"
+        | "reddb_auth_create_user"
+        | "reddb_auth_login"
+        | "reddb_auth_create_api_key" => (false, false, false, false),
+        _ => match tool_capability(tool_name) {
+            McpCapability::ReadOnly => (true, false, true, false),
+            McpCapability::Write | McpCapability::Admin => (false, true, false, false),
+        },
+    };
+
+    let mut ann = Map::new();
+    ann.insert("readOnlyHint".to_string(), JsonValue::Bool(read_only));
+    ann.insert("destructiveHint".to_string(), JsonValue::Bool(destructive));
+    ann.insert("idempotentHint".to_string(), JsonValue::Bool(idempotent));
+    ann.insert("openWorldHint".to_string(), JsonValue::Bool(open_world));
+    JsonValue::Object(ann)
 }
 
 fn descriptor_description(tool_name: &str, description: &str, command_id: &str) -> String {
@@ -710,7 +773,13 @@ pub fn all_tools() -> Vec<ToolDef> {
                     (
                         "where_filter",
                         string_field(
-                            "Optional SQL WHERE clause (e.g., \"age > 21\")",
+                            "SQL WHERE clause (e.g., \"age > 21\"). Required unless allow_all is true.",
+                        ),
+                    ),
+                    (
+                        "allow_all",
+                        boolean_field(
+                            "Set true to intentionally update every entity in the collection when where_filter is omitted.",
                         ),
                     ),
                 ],
@@ -886,6 +955,88 @@ pub fn all_tools() -> Vec<ToolDef> {
                     "Connection URI to explain, e.g. memory://, file:///data.rdb, reds://host, grpc://host, or https://host",
                 )],
                 vec!["uri"],
+            ),
+        },
+        // VCS sandbox tools: Git-style branching, checkpoints, and merges so
+        // AI agents can safely isolate and verify schema or data changes.
+        ToolDef {
+            name: "reddb_vcs_status",
+            command_id: "query.execute",
+            description: "Inspect the current VCS working-set status (HEAD ref, commit hash, detached flag, staged/working change counts, and unresolved merge conflicts).",
+            input_schema: schema(vec![], vec![]),
+        },
+        ToolDef {
+            name: "reddb_vcs_branches",
+            command_id: "query.execute",
+            description: "List all VCS branches (`refs/heads/*`) with their target commit hashes and protection status.",
+            input_schema: schema(vec![], vec![]),
+        },
+        ToolDef {
+            name: "reddb_vcs_branch_create",
+            command_id: "query.execute",
+            description: "Create a new VCS branch to isolate agent experiments or migrations before merging.",
+            input_schema: schema_with_nested(
+                vec![
+                    ("name", string_field("Branch name to create (e.g. 'agent-experiment')")),
+                    (
+                        "from",
+                        string_field("Optional base ref or commit hash (defaults to current HEAD)"),
+                    ),
+                ],
+                vec!["name"],
+            ),
+        },
+        ToolDef {
+            name: "reddb_vcs_checkout",
+            command_id: "query.execute",
+            description: "Switch the current working set to a branch, tag, or commit hash.",
+            input_schema: schema_with_nested(
+                vec![
+                    (
+                        "target",
+                        string_field("Branch name, `refs/tags/<tag>`, or commit hash to check out"),
+                    ),
+                    (
+                        "force",
+                        boolean_field("Force checkout even with uncommitted working-set changes (default false)"),
+                    ),
+                ],
+                vec!["target"],
+            ),
+        },
+        ToolDef {
+            name: "reddb_vcs_checkpoint",
+            command_id: "query.execute",
+            description: "Create a VCS checkpoint commit recording the current working set.",
+            input_schema: schema_with_nested(
+                vec![
+                    ("message", string_field("Commit / checkpoint message")),
+                    (
+                        "author",
+                        string_field("Optional author name (default 'reddb-mcp')"),
+                    ),
+                    (
+                        "allow_empty",
+                        boolean_field("Allow creating a checkpoint when no changes are staged (default false)"),
+                    ),
+                ],
+                vec!["message"],
+            ),
+        },
+        ToolDef {
+            name: "reddb_vcs_merge",
+            command_id: "query.execute",
+            description: "Merge a source branch or commit into the current HEAD. Defaults to `abort_on_conflict: true` so conflicting merges fail cleanly without leaving partial state.",
+            input_schema: schema_with_nested(
+                vec![
+                    ("branch", string_field("Source branch name or commit hash to merge into HEAD")),
+                    ("message", string_field("Optional custom merge commit message")),
+                    (
+                        "abort_on_conflict",
+                        boolean_field("Abort cleanly on merge conflict instead of leaving conflict shadow docs (default true)"),
+                    ),
+                ],
+                vec!["branch"],
             ),
         },
     ]);

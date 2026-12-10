@@ -1372,14 +1372,14 @@ mod hydration_tests {
                     metric: "cpu".into(),
                 },
             )),
-            EntityData::TimeSeries(crate::storage::unified::entity::TimeSeriesData {
+            EntityData::TimeSeries(Box::new(crate::storage::unified::entity::TimeSeriesData {
                 metric: "cpu".into(),
                 series_id: Some(42),
                 timestamp_ns: 1,
                 value: 7.0,
                 tags: HashMap::new(),
                 fields: HashMap::new(),
-            }),
+            })),
         );
         let hydrated = hydrate_timeseries_entity_ref(&store, &point);
         assert!(matches!(hydrated, std::borrow::Cow::Owned(_)));

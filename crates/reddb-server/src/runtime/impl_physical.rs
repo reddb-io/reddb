@@ -501,16 +501,18 @@ impl RedDBRuntime {
                             metric: key.metric.clone(),
                         },
                     )),
-                    crate::storage::EntityData::TimeSeries(crate::storage::TimeSeriesData {
-                        metric: key.metric,
-                        timestamp_ns: key.bucket_ns,
-                        value: accumulator.value(&policy.aggregation),
-                        tags,
-                        // Rollup outputs keep tags inline; they do not intern
-                        // through the series dictionary.
-                        series_id: None,
-                        fields: std::collections::HashMap::new(),
-                    }),
+                    crate::storage::EntityData::TimeSeries(Box::new(
+                        crate::storage::TimeSeriesData {
+                            metric: key.metric,
+                            timestamp_ns: key.bucket_ns,
+                            value: accumulator.value(&policy.aggregation),
+                            tags,
+                            // Rollup outputs keep tags inline; they do not intern
+                            // through the series dictionary.
+                            series_id: None,
+                            fields: std::collections::HashMap::new(),
+                        },
+                    )),
                 );
                 store
                     .insert_auto(&rollup_collection, entity)

@@ -840,6 +840,9 @@ impl RedDBRuntime {
         // tables declared via `TENANT BY (col)` survive restart. Each
         // entry re-registers the auto-policy and flips RLS on again.
         runtime.rehydrate_tenant_tables()?;
+        // Auto-index declared table PRIMARY KEY columns so O(1) point
+        // lookups, unique admission, and ON CONFLICT work out of the box.
+        runtime.rehydrate_primary_key_indexes();
         // Issue #593 slice 9a — replay persisted materialized-view
         // descriptors so `CREATE MATERIALIZED VIEW v AS …` survives a
         // restart. Runs after the system-keyed collections bootstrap

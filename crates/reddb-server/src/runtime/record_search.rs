@@ -1,5 +1,7 @@
 use super::*;
-use crate::storage::query::unified::{sys_key_collection, sys_key_created_at, sys_key_updated_at};
+use crate::storage::query::unified::{
+    sys_key_collection, sys_key_created_at, sys_key_rcollection, sys_key_updated_at,
+};
 pub(super) use reddb_engine::query::records::{
     apply_runtime_identity_hints, fill_document_body_fields, runtime_any_record_from_entity,
     runtime_any_record_from_entity_ref, runtime_documentish_value,
@@ -14,8 +16,10 @@ pub(super) use reddb_engine::query::records::{
 use reddb_rql::sql_lowering::effective_table_projections;
 
 pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
-    if !matches!(record.get("collection"), Some(Value::Text(name)) if name.as_ref() == collection) {
-        record.set_arc(sys_key_collection(), Value::text(collection));
+    let val = Value::text(collection);
+    record.set_arc(sys_key_rcollection(), val.clone());
+    if record.get("collection").is_none() {
+        record.set_arc(sys_key_collection(), val);
     }
 }
 
@@ -1175,75 +1179,224 @@ pub(super) const JOIN_LEFT_AGGREGATE_INPUTS: &str = "_\0join_left_aggregate_inpu
 pub(super) const JOIN_RIGHT_AGGREGATE_INPUTS: &str = "_\0join_right_aggregate_inputs";
 pub(super) const JOIN_ABSENT_RELATION: &str = "_\0join_absent_relation:";
 
+/// Reusable join record merger that avoids recomputing `effective_table_projections`,
+/// formatting `{right_prefix}.{col}` strings on every row, and allocating per-row
+/// `HashMap`s when both sides are columnar SQL records sharing a schema.
+pub(super) struct JoinRecordMerger<'a> {
+    left_table_name: &'a str,
+    left_table_alias: &'a str,
+    right_prefix: Option<&'a str>,
+    left_projections: Vec<Projection>,
+    select_all_only: bool,
+    prefixed_cache: HashMap<Arc<str>, Arc<str>>,
+    columnar_plan: Option<ColumnarJoinPlan>,
+}
+
+struct ColumnarJoinPlan {
+    left_schema_ptr: (*const Arc<str>, usize),
+    right_schema_ptr: (*const Arc<str>, usize),
+    merged_schema: Arc<Vec<Arc<str>>>,
+    left_indices: Vec<usize>,
+    right_indices: Vec<usize>,
+}
+
+impl<'a> JoinRecordMerger<'a> {
+    pub(super) fn new(left_query: &'a TableQuery, right_prefix: Option<&'a str>) -> Self {
+        let left_table_name = left_query.table.as_str();
+        let left_table_alias = left_query.alias.as_deref().unwrap_or(left_table_name);
+        let left_projections = effective_table_projections(left_query);
+        let select_all_only = left_projections.is_empty()
+            || (left_projections.len() == 1 && matches!(left_projections[0], Projection::All));
+        Self {
+            left_table_name,
+            left_table_alias,
+            right_prefix,
+            left_projections,
+            select_all_only,
+            prefixed_cache: HashMap::new(),
+            columnar_plan: None,
+        }
+    }
+
+    #[inline]
+    fn can_use_columnar(record: &UnifiedRecord) -> bool {
+        record.overflow().is_none()
+            && !record.columns().is_empty()
+            && record.columns().len() == record.schema_values().len()
+            && record.nodes.is_empty()
+            && record.edges.is_empty()
+            && record.paths.is_empty()
+            && record.vector_results.is_empty()
+    }
+
+    fn build_columnar_plan(
+        left: &UnifiedRecord,
+        right: &UnifiedRecord,
+        right_prefix: Option<&str>,
+    ) -> Option<ColumnarJoinPlan> {
+        let left_cols = left.columns();
+        let right_cols = right.columns();
+        // Check for duplicate column names or special join marker keys on left.
+        let mut seen = HashSet::with_capacity(left_cols.len() + right_cols.len());
+        let mut merged_names = Vec::with_capacity(left_cols.len() + right_cols.len());
+        let mut left_indices = Vec::with_capacity(left_cols.len());
+
+        for (idx, col) in left_cols.iter().enumerate() {
+            let k: &str = col;
+            if k == JOIN_LEFT_AGGREGATE_INPUTS || k.starts_with(JOIN_ABSENT_RELATION) {
+                return None;
+            }
+            if k.starts_with('_') {
+                continue;
+            }
+            if !seen.insert(k.to_string()) {
+                return None;
+            }
+            merged_names.push(Arc::clone(col));
+            left_indices.push(idx);
+        }
+
+        let mut right_indices = Vec::with_capacity(right_cols.len());
+        for (idx, col) in right_cols.iter().enumerate() {
+            let k: &str = col;
+            if k.starts_with(JOIN_ABSENT_RELATION) {
+                return None;
+            }
+            if seen.contains(k) {
+                if let Some(prefix) = right_prefix {
+                    let prefixed = format!("{prefix}.{k}");
+                    if !seen.insert(prefixed.clone()) {
+                        return None;
+                    }
+                    merged_names.push(Arc::from(prefixed));
+                    right_indices.push(idx);
+                }
+            } else {
+                seen.insert(k.to_string());
+                merged_names.push(Arc::clone(col));
+                right_indices.push(idx);
+            }
+        }
+
+        Some(ColumnarJoinPlan {
+            left_schema_ptr: (left_cols.as_ptr(), left_cols.len()),
+            right_schema_ptr: (right_cols.as_ptr(), right_cols.len()),
+            merged_schema: Arc::new(merged_names),
+            left_indices,
+            right_indices,
+        })
+    }
+
+    #[inline]
+    pub(super) fn merge(
+        &mut self,
+        left: Option<&UnifiedRecord>,
+        right: Option<&UnifiedRecord>,
+    ) -> UnifiedRecord {
+        if self.select_all_only {
+            if let (Some(l), Some(r)) = (left, right) {
+                if Self::can_use_columnar(l) && Self::can_use_columnar(r) {
+                    let l_ptr = (l.columns().as_ptr(), l.columns().len());
+                    let r_ptr = (r.columns().as_ptr(), r.columns().len());
+                    let hit = self
+                        .columnar_plan
+                        .as_ref()
+                        .is_some_and(|p| p.left_schema_ptr == l_ptr && p.right_schema_ptr == r_ptr);
+                    if !hit {
+                        self.columnar_plan = Self::build_columnar_plan(l, r, self.right_prefix);
+                    }
+                    if let Some(plan) = self.columnar_plan.as_ref() {
+                        let l_vals = l.schema_values();
+                        let r_vals = r.schema_values();
+                        let mut values =
+                            Vec::with_capacity(plan.left_indices.len() + plan.right_indices.len());
+                        for &i in &plan.left_indices {
+                            values.push(l_vals[i].clone());
+                        }
+                        for &j in &plan.right_indices {
+                            values.push(r_vals[j].clone());
+                        }
+                        return UnifiedRecord::with_schema(Arc::clone(&plan.merged_schema), values);
+                    }
+                }
+            }
+        }
+
+        let mut merged = UnifiedRecord::new();
+
+        if let Some(left_record) = left {
+            merged = project_runtime_record(
+                left_record,
+                &self.left_projections,
+                Some(self.left_table_name),
+                Some(self.left_table_alias),
+                false,
+                false,
+            );
+            if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
+                merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
+            }
+            if self.left_table_alias.is_empty() {
+                for (key, value) in left_record.iter_fields() {
+                    if key.starts_with(JOIN_ABSENT_RELATION) {
+                        merged.set_arc(key.clone(), value.clone());
+                    }
+                }
+            }
+        } else if !self.left_table_alias.is_empty() {
+            merged.set(
+                &format!("{JOIN_ABSENT_RELATION}{}", self.left_table_alias),
+                Value::Null,
+            );
+        }
+
+        if let Some(right_record) = right {
+            for (key, value) in right_record.iter_fields() {
+                let key_str: &str = key;
+                if key_str.starts_with(JOIN_ABSENT_RELATION) {
+                    merged.set_arc(Arc::clone(key), value.clone());
+                } else if merged.contains_column(key_str) {
+                    if let Some(prefix) = self.right_prefix {
+                        let prefixed = self
+                            .prefixed_cache
+                            .entry(Arc::clone(key))
+                            .or_insert_with(|| Arc::from(format!("{prefix}.{key_str}")));
+                        merged.set_arc(Arc::clone(prefixed), value.clone());
+                    }
+                } else {
+                    merged.set_arc(Arc::clone(key), value.clone());
+                }
+            }
+
+            for (alias, node) in &right_record.nodes {
+                merged.nodes.insert(alias.clone(), node.clone());
+            }
+            for (alias, edge) in &right_record.edges {
+                merged.edges.insert(alias.clone(), edge.clone());
+            }
+            if !right_record.paths.is_empty() {
+                merged.paths.extend(right_record.paths.iter().cloned());
+            }
+            if !right_record.vector_results.is_empty() {
+                merged
+                    .vector_results
+                    .extend(right_record.vector_results.iter().cloned());
+            }
+        } else if let Some(prefix) = self.right_prefix {
+            merged.set(&format!("{JOIN_ABSENT_RELATION}{prefix}"), Value::Null);
+        }
+
+        merged
+    }
+}
+
 pub(super) fn merge_join_records(
     left: Option<&UnifiedRecord>,
     right: Option<&UnifiedRecord>,
     left_query: &TableQuery,
     right_prefix: Option<&str>,
 ) -> UnifiedRecord {
-    let left_table_name = left_query.table.as_str();
-    let left_table_alias = left_query.alias.as_deref().unwrap_or(left_table_name);
-    let mut merged = UnifiedRecord::new();
-
-    if let Some(left_record) = left {
-        merged = project_runtime_record(
-            left_record,
-            &effective_table_projections(left_query),
-            Some(left_table_name),
-            Some(left_table_alias),
-            false,
-            false,
-        );
-        if let Some(inputs) = left_record.get(JOIN_LEFT_AGGREGATE_INPUTS) {
-            merged.set(JOIN_LEFT_AGGREGATE_INPUTS, inputs.clone());
-        }
-        if left_table_alias.is_empty() {
-            for (key, value) in left_record.iter_fields() {
-                if key.starts_with(JOIN_ABSENT_RELATION) {
-                    merged.set_arc(key.clone(), value.clone());
-                }
-            }
-        }
-    } else if !left_table_alias.is_empty() {
-        merged.set(
-            &format!("{JOIN_ABSENT_RELATION}{left_table_alias}"),
-            Value::Null,
-        );
-    }
-
-    if let Some(right_record) = right {
-        let pairs: Vec<(std::sync::Arc<str>, Value)> = right_record
-            .iter_fields()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (key, value) in pairs {
-            let key_str: &str = &key;
-            if key_str.starts_with(JOIN_ABSENT_RELATION) {
-                merged.set_arc(key, value);
-            } else if merged.contains_column(key_str) {
-                if let Some(prefix) = right_prefix {
-                    merged.set_arc(std::sync::Arc::from(format!("{prefix}.{key_str}")), value);
-                }
-            } else {
-                merged.set_arc(key, value);
-            }
-        }
-
-        for (alias, node) in &right_record.nodes {
-            merged.nodes.insert(alias.clone(), node.clone());
-        }
-        for (alias, edge) in &right_record.edges {
-            merged.edges.insert(alias.clone(), edge.clone());
-        }
-        merged.paths.extend(right_record.paths.clone());
-        merged
-            .vector_results
-            .extend(right_record.vector_results.clone());
-    } else if let Some(prefix) = right_prefix {
-        merged.set(&format!("{JOIN_ABSENT_RELATION}{prefix}"), Value::Null);
-    }
-
-    merged
+    JoinRecordMerger::new(left_query, right_prefix).merge(left, right)
 }
 
 pub(super) fn join_condition_matches(

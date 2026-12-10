@@ -27,6 +27,18 @@ use super::super::index_store::IndexStore;
 use super::*;
 use crate::storage::unified::hash_index::HashCandidates;
 
+pub(crate) fn index_trace_enabled() -> bool {
+    #[cfg(not(test))]
+    {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE.get_or_init(|| std::env::var("REDDB_INDEX_TRACE").as_deref() == Ok("1"))
+    }
+    #[cfg(test)]
+    {
+        std::env::var("REDDB_INDEX_TRACE").as_deref() == Ok("1")
+    }
+}
+
 thread_local! {
     /// Reads this thread answered from index candidates under an expression
     /// residual.
@@ -188,7 +200,7 @@ pub(super) fn candidates(
             }
         }
     }
-    if std::env::var("REDDB_INDEX_TRACE").as_deref() == Ok("1") {
+    if index_trace_enabled() {
         eprintln!(
             "expression_residual_lookup table={table} filter={lookup:?} candidates={:?}",
             ids.as_ref().map(|ids| ids.len())

@@ -134,17 +134,23 @@ impl RedDBServer {
             return Ok(true);
         }
 
-        if !self.is_authorized(&request.method, &request_path, &request.headers) {
-            json_error(401, "unauthorized").write_to(writer)?;
-            writer.flush()?;
-            return Ok(true);
-        }
+        let resolved_caller = match self.authorize_and_resolve_caller(
+            &request.method,
+            &request_path,
+            &request.headers,
+        ) {
+            Ok(caller) => caller,
+            Err(()) => {
+                json_error(401, "unauthorized").write_to(writer)?;
+                writer.flush()?;
+                return Ok(true);
+            }
+        };
 
         // See `dispatch_route`: streaming statements need the caller's
         // identity installed for the privilege / RLS gates too.
         let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
-            crate::server::handlers_auth::resolve_auth_caller(self, &request.headers)
-                .map(|caller| (caller.id, caller.role)),
+            resolved_caller.map(|caller| (caller.id, caller.role)),
             self.auth_store
                 .as_ref()
                 .is_some_and(|store| store.is_enabled()),
@@ -410,17 +416,17 @@ impl RedDBServer {
             return json_error(404, "not found on this listener");
         }
 
-        if !self.is_authorized(&method, &path, &headers) {
-            return json_error(401, "unauthorized");
-        }
+        let resolved_caller = match self.authorize_and_resolve_caller(&method, &path, &headers) {
+            Ok(caller) => caller,
+            Err(()) => return json_error(401, "unauthorized"),
+        };
 
         // Scope the runtime's thread-local identity (principal, role,
         // tenant) to this request so the privilege / column-policy / RLS
-        // gates see who is calling. Without this every statement over
-        // HTTP ran as an "embedded" caller with enforcement off.
+        // gates see who is calling. Reuses the caller resolved during
+        // authorization instead of validating the bearer/JWT a second time.
         let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
-            crate::server::handlers_auth::resolve_auth_caller(self, &headers)
-                .map(|caller| (caller.id, caller.role)),
+            resolved_caller.map(|caller| (caller.id, caller.role)),
             self.auth_store
                 .as_ref()
                 .is_some_and(|store| store.is_enabled()),
@@ -755,10 +761,19 @@ impl RedDBServer {
     /// nominally would only cost a per-request principal hash and context
     /// build whose result is discarded.
     fn is_authorized(&self, method: &str, path: &str, headers: &BTreeMap<String, String>) -> bool {
-        // Set when the matched route is an operator (`AdminToken`) route and
-        // no `RED_ADMIN_TOKEN` is configured: instead of staying open, the
-        // route falls through to the user-auth chain below and additionally
-        // demands an admin-role bearer.
+        self.authorize_and_resolve_caller(method, path, headers)
+            .is_ok()
+    }
+
+    /// Authorize an HTTP request and return the resolved `AuthCaller` in a
+    /// single pass, avoiding duplicate JWT signature verification or
+    /// `AuthStore` lookups on every authenticated request.
+    fn authorize_and_resolve_caller(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Option<crate::server::handlers_auth::AuthCaller>, ()> {
         let mut admin_role_required = false;
         let mut bearer_required = false;
         if let Some(matched) = Self::discovered_route(method, path) {
@@ -766,14 +781,10 @@ impl RedDBServer {
                 matched.spec.auth,
                 route_catalog::RouteAuth::Public | route_catalog::RouteAuth::OptionalUser
             ) {
-                return true;
+                return Ok(crate::server::handlers_auth::resolve_auth_caller(
+                    self, headers,
+                ));
             }
-            // Operator read surfaces (`ops:*` capabilities: replication and
-            // cluster status, topology) never answer an anonymous caller,
-            // even when the store runs with `require_auth = false` — that
-            // flag opens the data plane, not the operator plane. The
-            // capability itself is enforced by the IAM policy middleware
-            // when policies are installed.
             if matches!(
                 matched.spec.auth,
                 route_catalog::RouteAuth::OpsCapability(_)
@@ -786,28 +797,24 @@ impl RedDBServer {
                         .get("authorization")
                         .and_then(|v| v.strip_prefix("Bearer "))
                         .unwrap_or("");
-                    return crate::crypto::constant_time_eq(
+                    return if crate::crypto::constant_time_eq(
                         presented.as_bytes(),
                         expected.as_bytes(),
-                    );
+                    ) {
+                        Ok(crate::server::handlers_auth::resolve_auth_caller(
+                            self, headers,
+                        ))
+                    } else {
+                        Err(())
+                    };
                 }
                 if path.starts_with("/v1/_admin/") {
-                    return false;
+                    return Err(());
                 }
                 admin_role_required = true;
             }
         }
 
-        // `red server --ui` (#1047, ADR 0051) — the served bundle is inert
-        // static assets with no embedded credential, so they are public by
-        // design even on an authed database: the browser loads them and
-        // then authenticates against the RedWire data endpoint. Only a
-        // `GET` that resolves to a *real file* in the bundle bypasses auth,
-        // so an authenticated API route is never accidentally opened (it
-        // has no matching file). The 401-vs-asset decision is made here,
-        // before dispatch, to keep the gate in lock-step with `route`.
-        // Operator surfaces (`/admin/*`, `/v1/_admin/*`, `/metrics`) are
-        // excluded so a bundle file can never relax the admin-token gate.
         if method == "GET"
             && !path.starts_with("/admin/")
             && !path.starts_with("/v1/_admin/")
@@ -815,18 +822,13 @@ impl RedDBServer {
         {
             if let Some(ui_dir) = self.ui_dir() {
                 if crate::server::ui_static::bundle_asset_exists(ui_dir, path) {
-                    return true;
+                    return Ok(crate::server::handlers_auth::resolve_auth_caller(
+                        self, headers,
+                    ));
                 }
             }
         }
 
-        // PLAN.md Phase 6.1 — operator endpoints (/admin/*, /metrics)
-        // are gated by a separate `RED_ADMIN_TOKEN` independent of
-        // the application auth store. When the env var (or its
-        // `_FILE` companion) is unset, the endpoints stay open so
-        // dev installs and dashboards keep working; once set, every
-        // hit needs `Authorization: Bearer <token>` with a
-        // constant-time match.
         let requires_admin_token = path.starts_with("/v1/_admin/");
         let is_admin_surface =
             path.starts_with("/admin/") || requires_admin_token || path == "/metrics";
@@ -837,24 +839,18 @@ impl RedDBServer {
                     .and_then(|v| v.strip_prefix("Bearer "))
                     .unwrap_or("");
                 if !crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
-                    return false;
+                    return Err(());
                 }
-                // Admin token matches — bypass the rest of the auth
-                // chain. Operators want /admin/* to keep working when
-                // the user-auth backend is down for maintenance.
-                return true;
+                return Ok(crate::server::handlers_auth::resolve_auth_caller(
+                    self, headers,
+                ));
             }
             if requires_admin_token {
-                return false;
+                return Err(());
             }
-            // No operator token configured: `/admin/*` and `/metrics` are
-            // only reachable by an admin-role bearer (or when the user auth
-            // store itself is absent / disabled, i.e. an explicitly
-            // unauthenticated dev install).
             admin_role_required = true;
         }
 
-        // Public endpoints that never require authentication.
         if matches!(
             (method, path),
             ("GET", "/health")
@@ -868,77 +864,128 @@ impl RedDBServer {
                 | ("GET", "/ready/serverless/repair")
                 | ("POST", "/auth/login")
                 | ("POST", "/auth/bootstrap")
-                // Browser credential layer (issue #936): login takes a
-                // password, refresh/logout authenticate via the HttpOnly
-                // refresh cookie — none of them carry a bearer token, so
-                // they must bypass the bearer gate (they enforce their
-                // own credentials inside the handler).
                 | ("POST", "/auth/browser/login")
                 | ("POST", "/auth/browser/refresh")
                 | ("POST", "/auth/browser/logout")
-                // #752 — feature/capability discovery. Both levels are
-                // unauthenticated: the UI must be able to discover what
-                // the server offers (and what an *anonymous* caller may
-                // do) before holding a token. `/auth/capabilities`
-                // upgrades its answer when a valid bearer is presented.
                 | ("GET", "/capabilities")
                 | ("GET", "/auth/capabilities")
         ) {
-            return true;
+            return Ok(crate::server::handlers_auth::resolve_auth_caller(
+                self, headers,
+            ));
         }
 
         let auth_store = self.auth_store.as_deref();
         let oauth_enabled = self.runtime.oauth_validator().is_some();
-        // Only the collection POST handler may resolve an unauthenticated
-        // publication. A supplied credential always takes the normal auth path.
         if super::rest::visitor_insert_candidate(method, path, headers) {
-            return true;
+            return Ok(None);
         }
         let local_auth_enabled = auth_store.is_some_and(|store| store.is_enabled());
         if !local_auth_enabled && !oauth_enabled {
-            return true;
+            return Ok(None);
         }
 
-        // Extract bearer token from Authorization header. JWT-shaped
-        // tokens are routed through the configured OAuthValidator
-        // first; fallback to AuthStore lookup for opaque API keys /
-        // session tokens.
         let token = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "));
 
         match token {
             Some(tok) => {
-                let role = match resolve_bearer_role(tok, &self.runtime, auth_store) {
-                    BearerOutcome::Valid(role) => role,
-                    BearerOutcome::Invalid => return false,
-                    BearerOutcome::NoMatch => return false,
+                let caller = match resolve_bearer_caller(tok, &self.runtime, auth_store) {
+                    BearerCallerOutcome::Valid(caller) => caller,
+                    BearerCallerOutcome::Invalid | BearerCallerOutcome::NoMatch => {
+                        return Err(());
+                    }
                 };
-                // Read-only principals can inspect permissions and end their own session.
                 let is_self_probe =
                     matches!((method, path), ("POST", "/auth/can" | "/auth/logout"));
                 let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
-                if admin_role_required {
-                    role.can_admin()
-                } else if is_self_probe || path.starts_with("/rest/v1/") {
-                    // REST checks mutation capability after resolving a session, so a
-                    // valid read-only caller receives 403 on writes and can use GET.
-                    role.can_read()
+                let allowed = if admin_role_required {
+                    caller.role.can_admin()
+                } else if is_self_probe || path == "/mcp" || path.starts_with("/rest/v1/") {
+                    caller.role.can_read()
                 } else if is_write {
-                    role.can_write()
+                    caller.role.can_write()
                 } else {
-                    role.can_read()
+                    caller.role.can_read()
+                };
+                if allowed {
+                    Ok(Some(caller))
+                } else {
+                    Err(())
                 }
             }
             None => {
-                // No token: allow only if require_auth is false, and never
-                // for operator routes (those need an admin bearer when no
-                // `RED_ADMIN_TOKEN` is configured).
-                !admin_role_required
+                if !admin_role_required
                     && !bearer_required
                     && !oauth_enabled
                     && auth_store.is_some_and(|store| !store.config().require_auth)
+                {
+                    Ok(None)
+                } else {
+                    Err(())
+                }
             }
+        }
+    }
+}
+
+enum BearerCallerOutcome {
+    Valid(crate::server::handlers_auth::AuthCaller),
+    Invalid,
+    NoMatch,
+}
+
+fn resolve_bearer_caller(
+    token: &str,
+    runtime: &crate::runtime::RedDBRuntime,
+    auth_store: Option<&crate::auth::store::AuthStore>,
+) -> BearerCallerOutcome {
+    let token_fp = token_fingerprint(token);
+    if looks_like_jwt(token) {
+        if let Some(validator) = runtime.oauth_validator() {
+            match crate::wire::redwire::auth::validate_oauth_jwt_full(&validator, token) {
+                Ok((tenant, username, role)) => {
+                    tracing::info!(
+                        target: "reddb::http_auth",
+                        method = "oauth_jwt",
+                        user = %reddb_wire::audit_safe_log_field(&username),
+                        token_sha256 = %token_fp,
+                        "JWT accepted"
+                    );
+                    return BearerCallerOutcome::Valid(crate::server::handlers_auth::AuthCaller {
+                        id: crate::auth::UserId::from_parts(tenant.as_deref(), &username),
+                        role,
+                    });
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        target: "reddb::http_auth",
+                        method = "oauth_jwt",
+                        token_sha256 = %token_fp,
+                        reason = %reddb_wire::audit_safe_log_field(&reason),
+                        "JWT rejected"
+                    );
+                    return BearerCallerOutcome::Invalid;
+                }
+            }
+        }
+    }
+    let Some(auth_store) = auth_store else {
+        return BearerCallerOutcome::NoMatch;
+    };
+    match auth_store.validate_token_full(token) {
+        Some((id, role)) => {
+            BearerCallerOutcome::Valid(crate::server::handlers_auth::AuthCaller { id, role })
+        }
+        None => {
+            tracing::debug!(
+                target: "reddb::http_auth",
+                method = "bearer",
+                token_sha256 = %token_fp,
+                "bearer token unknown"
+            );
+            BearerCallerOutcome::NoMatch
         }
     }
 }

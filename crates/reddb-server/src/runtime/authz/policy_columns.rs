@@ -256,7 +256,7 @@ pub(crate) fn push_returning_policy_column(columns: &mut Vec<String>, column: &s
 pub(crate) fn returning_public_envelope_column(column: &str) -> bool {
     matches!(
         column.to_ascii_lowercase().as_str(),
-        "rid" | "collection" | "kind" | "tenant" | "created_at" | "updated_at"
+        "rid" | "rcollection" | "rkind" | "rtenant" | "rcreated_at" | "rupdated_at"
     )
 }
 

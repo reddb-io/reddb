@@ -191,36 +191,66 @@ impl RedDBRuntime {
         let Some(manager) = self.inner.db.store().get_collection(collection) else {
             return Ok(None);
         };
+        let check_entity = |entity: UnifiedEntity,
+                            columns: &[String],
+                            proposed_key: &[Value]|
+         -> RedDBResult<Option<EntityId>> {
+            let Some(record) = runtime_any_record_from_entity_ref(&entity) else {
+                return Ok(None);
+            };
+            let existing_fields = record
+                .iter_fields()
+                .map(|(name, value)| (name.as_ref().to_string(), value.clone()))
+                .collect::<Vec<_>>();
+            if self.snapshot_manager().is_aborted(entity.xmin) {
+                self.index_store_ref()
+                    .index_entity_delete(collection, entity.id, &existing_fields)
+                    .map_err(RedDBError::Internal)?;
+                return Ok(None);
+            }
+            if conflict_index_key(&existing_fields, columns)
+                .is_some_and(|existing_key| existing_key.as_slice() == proposed_key)
+            {
+                let conflicting_xid = entity.xmin;
+                if self.snapshot_manager().is_active(conflicting_xid)
+                    && !self.own_transaction_xids().contains(&conflicting_xid)
+                {
+                    return Err(RedDBError::Query(format!(
+                        "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
+                    )));
+                }
+                return Ok(Some(entity.id));
+            }
+            Ok(None)
+        };
+
         for index in indexes {
             let Some(proposed_key) = conflict_index_key(fields, &index.columns) else {
                 continue;
             };
-            for entity in manager.query_all(|_| true) {
-                let Some(record) = runtime_any_record_from_entity_ref(&entity) else {
-                    continue;
-                };
-                let existing_fields = record
-                    .iter_fields()
-                    .map(|(name, value)| (name.as_ref().to_string(), value.clone()))
-                    .collect::<Vec<_>>();
-                if self.snapshot_manager().is_aborted(entity.xmin) {
+            // O(1) unique-index hash pocket lookup instead of scanning and
+            // cloning every entity in the collection via `manager.query_all`.
+            if let Some(key_bytes) = super::index_store::unique_index_key(&index.columns, fields) {
+                let pocket = index.hash_lookup_name();
+                if let Ok(candidates) =
                     self.index_store_ref()
-                        .index_entity_delete(collection, entity.id, &existing_fields)
-                        .map_err(RedDBError::Internal)?;
+                        .hash_lookup(collection, &pocket, &key_bytes)
+                {
+                    for candidate_id in candidates {
+                        let Some(entity) = self.inner.db.store().get(collection, candidate_id)
+                        else {
+                            continue;
+                        };
+                        if let Some(hit) = check_entity(entity, &index.columns, &proposed_key)? {
+                            return Ok(Some(hit));
+                        }
+                    }
                     continue;
                 }
-                if conflict_index_key(&existing_fields, &index.columns)
-                    .is_some_and(|existing_key| existing_key == proposed_key)
-                {
-                    let conflicting_xid = entity.xmin;
-                    if self.snapshot_manager().is_active(conflicting_xid)
-                        && !self.own_transaction_xids().contains(&conflicting_xid)
-                    {
-                        return Err(RedDBError::Query(format!(
-                            "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
-                        )));
-                    }
-                    return Ok(Some(entity.id));
+            }
+            for entity in manager.query_all(|_| true) {
+                if let Some(hit) = check_entity(entity, &index.columns, &proposed_key)? {
+                    return Ok(Some(hit));
                 }
             }
         }
@@ -2460,14 +2490,14 @@ impl RedDBRuntime {
                 series: collection.to_string(),
                 metric: metric.clone(),
             })),
-            EntityData::TimeSeries(crate::storage::TimeSeriesData {
+            EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                 metric,
                 series_id: Some(series_id),
                 timestamp_ns,
                 value,
                 tags: HashMap::new(),
                 fields: fields.into_iter().collect(),
-            }),
+            })),
         );
         if !crate::runtime::rls_injection::entity_passes_rls_action(
             self,

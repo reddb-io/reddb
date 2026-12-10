@@ -3536,7 +3536,7 @@ mod tests {
             Value::Boolean(true),
             Value::text("ação\n\""),
             Value::Blob(vec![0, 127, 255]),
-            Value::RowRef("rows".to_string(), 42),
+            Value::RowRef("rows".into(), 42),
             Value::Array(vec![Value::text("nested"), Value::Integer(3)]),
         ] {
             assert_eq!(

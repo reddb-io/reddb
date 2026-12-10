@@ -29,7 +29,11 @@ fn indexed_docref_join_preserves_duplicates_and_mixed_operands() {
     );
 }
 
-fn check_reference_join(kind: &str, reference: fn(String, u64) -> Value, equivalent: Value) {
+fn check_reference_join(
+    kind: &str,
+    reference: fn(std::sync::Arc<str>, u64) -> Value,
+    equivalent: Value,
+) {
     let max = u64::MAX;
     for mixed_side in [None, Some("lhs"), Some("rhs")] {
         let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();

@@ -26,7 +26,9 @@ pub trait SnapshotVisitor {
 /// time. Empty collections and the optional legacy tails retain native behavior.
 pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Result<u32, String> {
     let version = reddb_file::decode_native_store_header(bytes).map_err(|err| err.to_string())?;
-    let bytes = reddb_file::native_store_payload(bytes, version).map_err(|err| err.to_string())?;
+    let payload = reddb_file::native_store_payload_decoded(bytes, version)
+        .map_err(|err| err.to_string())?;
+    let bytes = payload.as_ref();
     let mut position = 8;
     let count = reddb_file::decode_native_dump_count(bytes, &mut position)
         .map_err(|err| err.to_string())?;
