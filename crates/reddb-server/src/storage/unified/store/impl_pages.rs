@@ -2952,13 +2952,23 @@ impl UnifiedStore {
     /// 1. Flushes any dirty state and reclaims pending retired CoW trees into
     ///    the pager's freelist.
     /// 2. Reclaims any immediately contiguous free tail from the `.rdb` file.
-    /// 3. If interior free holes remain below live tail pages, repacks the
-    ///    target collection (or all collections when `target` is `None`) into
-    ///    the lowest free page IDs, retires the old high tail pages, and
-    ///    physically truncates the freed tail off disk.
+    /// 3. Performs an explicit repacking checkpoint for `target` (or `"*"` for
+    ///    all collections) even when the freelist starts empty—so upgrading a
+    ///    legacy `.rdb` with ~50%-full B-tree leaves rewrites them into dense
+    ///    95%-packed leaves—and if interior holes remain below newly written
+    ///    high pages, runs a second pass to relocate live trees into the lowest
+    ///    free page IDs before truncating the freed tail off disk.
     ///
-    /// Returns the total number of physical 16 KiB pages truncated from disk.
+    /// Returns the net number of physical 16 KiB pages truncated from disk.
     pub fn vacuum_full_compact(&self, target: Option<&str>) -> Result<u32, StoreError> {
+        let pages_at_entry = self
+            .pager
+            .as_ref()
+            .map(|p| p.page_count())
+            .transpose()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+            .unwrap_or(0);
+
         self.persist()?;
         let Some(pager) = &self.pager else {
             return Ok(0);
@@ -2974,15 +2984,22 @@ impl UnifiedStore {
             self.persist()?;
         }
 
-        let mut reclaimed = pager
+        let _ = pager
             .truncate_trailing_free_pages()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
 
-        let has_interior_free = pager
-            .has_free_pages()
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        if has_interior_free {
-            let repack_spec = target.unwrap_or("*");
+        let repack_spec = target.unwrap_or("*");
+        for pass in 0..2u8 {
+            let had_free_before = pager
+                .has_free_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            if pass > 0 && !had_free_before {
+                break;
+            }
+            let pages_before = pager
+                .page_count()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+
             self.persist_checkpoint(
                 false,
                 None,
@@ -2993,12 +3010,22 @@ impl UnifiedStore {
             if !self.retired_btrees.lock().is_empty() {
                 self.persist()?;
             }
-            reclaimed += pager
+            let _ = pager
                 .truncate_trailing_free_pages()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+
+            let pages_after = pager
+                .page_count()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            if had_free_before && pages_after < pages_before {
+                break;
+            }
         }
 
-        Ok(reclaimed)
+        let final_pages = pager
+            .page_count()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        Ok(pages_at_entry.saturating_sub(final_pages))
     }
 
     pub(crate) fn persist_checkpoint(

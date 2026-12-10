@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.1
+
+### Patch Changes
+
+- Enable `CARGO_PROFILE_RELEASE_LTO=thin` in the source `Dockerfile` build so the release container image stays comfortably below the 69 MiB Artifact Size Gate while preserving `opt-level = 3` runtime throughput.
+- Make `VACUUM FULL` always execute an explicit repacking pass (and a second relocation pass when interior holes open) even on clean/0-freelist legacy `.rdb` files upgraded from `<= 1.52.0`, so a single `VACUUM FULL;` compacts legacy ~50%-full B-tree leaves into dense 95%-packed dictionary leaves and truncates reclaimed tail pages in place; return exact net physical pages reclaimed.
+- Add `docs/release/v1.53.1.md` documenting in-place upgrade, one-way format markers (`0xd9` BigInt varint, `RER3`, `RDZ1` ZSTD snapshots), and post-upgrade `VACUUM FULL` guidance.
+
 ## 1.53.0
 
 ### Minor Changes

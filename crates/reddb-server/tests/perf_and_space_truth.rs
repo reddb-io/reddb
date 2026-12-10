@@ -1581,6 +1581,25 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
             Some(&Value::Integer(200))
         );
 
+        // Verify a second VACUUM FULL on a clean (0-freelist) reopened database
+        // exercises the unconditional 2-pass repack path without bloating disk.
+        let vac2 = rt
+            .execute_query("VACUUM FULL")
+            .expect("second VACUUM FULL on clean reopened db");
+        assert_eq!(vac2.statement_type, "vacuum");
+        let size_after_vac2 = std::fs::metadata(&db_path)
+            .expect("stat after second vacuum")
+            .len();
+        assert!(
+            size_after_vac2 <= size_after + 64 * 1024,
+            "second VACUUM FULL on already-compact DB must not bloat file (first={size_after}, second={size_after_vac2})"
+        );
+        println!(
+            "[truth_09] 2nd VACUUM FULL (clean reopen, 2-pass repack): {}KiB -> {}KiB",
+            size_after / 1024,
+            size_after_vac2 / 1024
+        );
+
         // Verify post-shrink allocations + checkpoint survive a second cold reopen cleanly.
         rt.execute_query(
             "INSERT INTO orders_vac (id, region, payload, amount) VALUES \
@@ -1602,5 +1621,5 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         final_cnt.result.records[0].get("n"),
         Some(&Value::Integer(905))
     );
-    println!("[truth_09] Cold reopen + post-VACUUM writes verified cleanly PASSED");
+    println!("[truth_09] Cold reopen + 2-pass repack + post-VACUUM writes verified cleanly PASSED");
 }
