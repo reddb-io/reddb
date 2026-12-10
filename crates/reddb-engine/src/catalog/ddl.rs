@@ -202,13 +202,30 @@ fn build_table_def_from_create_table(
 pub fn column_def_from_ddl(column: &CreateColumnDef) -> Result<reddb_types::ColumnDef, String> {
     let data_type = resolve_declared_data_type(&column.data_type).map_err(|err| err.to_string())?;
     let mut column_def = reddb_types::ColumnDef::new(column.name.clone(), data_type);
-    if column.not_null {
+    let upper_type = column.data_type.to_ascii_uppercase();
+    let is_serial = matches!(
+        upper_type.as_str(),
+        "SMALLSERIAL" | "SERIAL2" | "SERIAL" | "SERIAL4" | "BIGSERIAL" | "SERIAL8"
+    );
+    if column.not_null || is_serial {
         column_def = column_def.not_null();
     }
     if let Some(identity) = column.identity {
         if !matches!(
-            column.data_type.to_ascii_uppercase().as_str(),
-            "SMALLINT" | "INT2" | "INT" | "INT4" | "INTEGER" | "INT8" | "BIGINT"
+            upper_type.as_str(),
+            "SMALLINT"
+                | "INT2"
+                | "SMALLSERIAL"
+                | "SERIAL2"
+                | "INT"
+                | "INT4"
+                | "INTEGER"
+                | "SERIAL"
+                | "SERIAL4"
+                | "INT8"
+                | "BIGINT"
+                | "BIGSERIAL"
+                | "SERIAL8"
         ) {
             return Err("identity columns require SMALLINT, INTEGER or BIGINT".into());
         }
@@ -220,6 +237,8 @@ pub fn column_def_from_ddl(column: &CreateColumnDef) -> Result<reddb_types::Colu
                 IdentityGeneration::ByDefault => "BY DEFAULT",
             },
         );
+    } else if is_serial && column.default.is_none() && column.generated.is_none() {
+        column_def = column_def.with_metadata("identity_generation", "BY DEFAULT");
     }
     if column.default_current_timestamp {
         if !matches!(

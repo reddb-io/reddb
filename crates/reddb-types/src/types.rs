@@ -127,7 +127,13 @@ fn parse_sql_type_name(input: &str) -> Option<SqlTypeName> {
     let close = input.rfind(')');
     match (open, close) {
         (Some(open), Some(close)) if close > open => {
-            let name = input[..open].trim();
+            let prefix = input[..open].trim();
+            let suffix = input[close + 1..].trim();
+            let name = if suffix.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix} {suffix}")
+            };
             let inner = &input[open + 1..close];
             let modifiers = split_type_modifiers(inner)
                 .into_iter()
@@ -553,20 +559,25 @@ impl DataType {
         let n = sql_type.base_name();
         Some(match n.as_str() {
             "BOOL" | "BOOLEAN" => DataType::Boolean,
-            "INT" | "INTEGER" | "INT4" | "SERIAL" => DataType::Integer,
-            "INT2" | "SMALLINT" => DataType::Integer,
-            "INT8" | "BIGINT" | "BIGINT_SIGNED" | "BIGSERIAL" => DataType::BigInt,
+            "INT" | "INTEGER" | "INT4" | "SERIAL" | "SERIAL4" => DataType::Integer,
+            "INT2" | "SMALLINT" | "SMALLSERIAL" | "SERIAL2" => DataType::Integer,
+            "INT8" | "BIGINT" | "BIGINT_SIGNED" | "BIGSERIAL" | "SERIAL8" => DataType::BigInt,
             "UINT" | "UNSIGNED" | "UNSIGNED_INTEGER" | "UNSIGNED INTEGER" => {
                 DataType::UnsignedInteger
             }
-            "FLOAT" | "DOUBLE" | "REAL" | "FLOAT8" => DataType::Float,
-            "TEXT" | "STRING" | "VARCHAR" | "CHAR" => DataType::Text,
+            "FLOAT" | "FLOAT4" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT8" => {
+                DataType::Float
+            }
+            "TEXT" | "STRING" | "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING"
+            | "BPCHAR" => DataType::Text,
             "BLOB" | "BYTES" | "BYTEA" => DataType::Blob,
-            "TIMESTAMP" => DataType::Timestamp,
-            "TIMESTAMPTZ" | "TIMESTAMPMS" | "TIMESTAMP_MS" => DataType::TimestampMs,
+            "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => DataType::Timestamp,
+            "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" | "TIMESTAMPMS" | "TIMESTAMP_MS" => {
+                DataType::TimestampMs
+            }
             "DURATION" | "INTERVAL" => DataType::Duration,
             "DATE" => DataType::Date,
-            "TIME" => DataType::Time,
+            "TIME" | "TIME WITHOUT TIME ZONE" | "TIME WITH TIME ZONE" | "TIMETZ" => DataType::Time,
             "DECIMAL" | "NUMERIC" => DataType::Decimal,
             "JSON" | "JSONB" => DataType::Json,
             "UUID" => DataType::Uuid,
@@ -1180,7 +1191,7 @@ impl Value {
     /// Try to convert to i64
     pub fn as_integer(&self) -> Option<i64> {
         match self {
-            Value::Integer(v) => Some(*v),
+            Value::Integer(v) | Value::BigInt(v) => Some(*v),
             Value::UnsignedInteger(v) => {
                 if *v <= i64::MAX as u64 {
                     Some(*v as i64)
@@ -1198,7 +1209,7 @@ impl Value {
     pub fn as_float(&self) -> Option<f64> {
         match self {
             Value::Float(v) => Some(*v),
-            Value::Integer(v) => Some(*v as f64),
+            Value::Integer(v) | Value::BigInt(v) => Some(*v as f64),
             Value::UnsignedInteger(v) => Some(*v as f64),
             _ => None,
         }

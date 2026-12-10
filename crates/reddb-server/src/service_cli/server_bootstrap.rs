@@ -742,6 +742,7 @@ fn serve_transport(
             let http_server =
                 build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
             let http_server = apply_http_limits(http_server, config, runtime);
+            let http_server = apply_websocket_allowed_origins(http_server, config);
             let http_server = apply_ui_bundle(http_server, config)?;
             let grpc_server = RedDBGrpcServer::with_options(
                 runtime.clone(),
@@ -780,6 +781,7 @@ fn serve_transport(
                 readiness.clone(),
             );
             let server = apply_http_limits(server, config, runtime);
+            let server = apply_websocket_allowed_origins(server, config);
             let server = apply_ui_bundle(server, config)?;
             Ok(Box::pin(async move {
                 tracing::info!(transport = "http", bind = %bind_addr, "listener online");
@@ -796,6 +798,7 @@ fn serve_transport(
         ) => {
             let server = build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
             let server = apply_http_limits(server, config, runtime);
+            let server = apply_websocket_allowed_origins(server, config);
             Ok(Box::pin(async move {
                 tracing::info!(
                     transport = "https",

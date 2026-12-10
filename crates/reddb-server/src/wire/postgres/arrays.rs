@@ -32,6 +32,89 @@ pub(super) fn is_text_array(values: &[Value]) -> bool {
         .all(|value| matches!(value, Value::Text(_) | Value::Null))
 }
 
+/// Infer the PostgreSQL array type OID for a homogeneous `Value::Array`.
+/// Preserves `TextArray` for empty and all-text/null arrays.
+pub(super) fn array_oid_for_values(values: &[Value]) -> Option<PgOid> {
+    if is_text_array(values) {
+        return Some(PgOid::TextArray);
+    }
+    if values.iter().all(|v| {
+        matches!(
+            v,
+            Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_) | Value::Null
+        )
+    }) {
+        return Some(PgOid::Int8Array);
+    }
+    if values
+        .iter()
+        .all(|v| matches!(v, Value::Boolean(_) | Value::Null))
+    {
+        return Some(PgOid::BoolArray);
+    }
+    if values
+        .iter()
+        .all(|v| matches!(v, Value::Float(_) | Value::Null))
+    {
+        return Some(PgOid::Float8Array);
+    }
+    if values
+        .iter()
+        .all(|v| matches!(v, Value::Uuid(_) | Value::Null))
+    {
+        return Some(PgOid::UuidArray);
+    }
+    None
+}
+
+/// Encode a homogeneous `Value::Array` in PostgreSQL `{elem1,elem2}` text
+/// wire format (`NULL` unquoted for SQL null elements).
+pub(super) fn encode_typed_array(values: &[Value]) -> Option<Vec<u8>> {
+    if is_text_array(values) {
+        return Some(encode_text_array(values));
+    }
+    let _oid = array_oid_for_values(values)?;
+    let mut text = String::from("{");
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        match value {
+            Value::Null => text.push_str("NULL"),
+            Value::Boolean(b) => text.push(if *b { 't' } else { 'f' }),
+            Value::Integer(n) | Value::BigInt(n) => {
+                use std::fmt::Write as _;
+                let _ = write!(text, "{n}");
+            }
+            Value::UnsignedInteger(n) => {
+                use std::fmt::Write as _;
+                let _ = write!(text, "{n}");
+            }
+            Value::Float(f) => {
+                if f.is_nan() {
+                    text.push_str("NaN");
+                } else if f.is_infinite() {
+                    text.push_str(if f.is_sign_positive() {
+                        "Infinity"
+                    } else {
+                        "-Infinity"
+                    });
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(text, "{f}");
+                }
+            }
+            Value::Uuid(_) => {
+                use std::fmt::Write as _;
+                let _ = write!(text, "{value}");
+            }
+            _ => return None,
+        }
+    }
+    text.push('}');
+    Some(text.into_bytes())
+}
+
 pub(super) fn encode_text_array(values: &[Value]) -> Vec<u8> {
     let mut text = String::from("{");
     for (index, value) in values.iter().enumerate() {

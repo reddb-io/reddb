@@ -4932,6 +4932,13 @@ fn build_server_config(
                 .filter(|v| !v.trim().is_empty())
         })
         .map(PathBuf::from);
+    let ws_allowed_origins = flag_string(flags, "ws-allowed-origins")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| flag_string(flags, "ws-allowed-origin").filter(|v| !v.trim().is_empty()))
+        .or_else(|| env_string("REDDB_WS_ALLOWED_ORIGINS"))
+        .or_else(|| env_string("RED_WS_ALLOWED_ORIGINS"))
+        .map(|raw| reddb::service_cli::parse_ws_allowed_origins(&raw))
+        .unwrap_or_default();
 
     let http_limits_cli = build_http_limits_cli_input(flags)?;
     let bootstrap = build_bootstrap_config(flags)?;
@@ -4952,6 +4959,7 @@ fn build_server_config(
         http_tls_cert,
         http_tls_key,
         http_tls_client_ca,
+        ws_allowed_origins,
         wire_bind_addr,
         wire_bind_explicit: explicit_wire_bind_from_flag.is_some()
             || explicit_wire_bind_from_env.is_some(),
@@ -7669,6 +7677,34 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert_eq!(
             config.ui_dir.as_deref(),
             Some(std::path::Path::new("/srv/red-ui/dist"))
+        );
+    }
+
+    #[test]
+    fn build_server_config_threads_ws_allowed_origins() {
+        let _lock = env_lock().lock().unwrap();
+        let _guard = EnvGuard::clear(&[
+            "REDDB_BIND_ADDR",
+            "REDDB_GRPC_BIND_ADDR",
+            "REDDB_HTTP_BIND_ADDR",
+            "REDDB_WIRE_BIND_ADDR",
+            "REDDB_WS_ALLOWED_ORIGINS",
+            "RED_WS_ALLOWED_ORIGINS",
+        ]);
+        let default_cfg = build_server_config(&HashMap::new(), None).unwrap();
+        assert!(default_cfg.ws_allowed_origins.is_empty());
+
+        let flags = HashMap::from([(
+            "ws-allowed-origins".to_string(),
+            str_flag("https://app.example.com, https://admin.example.com"),
+        )]);
+        let cfg = build_server_config(&flags, None).unwrap();
+        assert_eq!(
+            cfg.ws_allowed_origins,
+            vec![
+                "https://app.example.com".to_string(),
+                "https://admin.example.com".to_string(),
+            ]
         );
     }
 

@@ -848,6 +848,25 @@ fn normalize_contract_value(
     if value_matches_declared_type(&value, target) {
         return Ok(value);
     }
+    // Preserve epoch unit conversions directly so TIMESTAMP(0) WITHOUT TIME ZONE
+    // (seconds) and TIMESTAMPTZ (milliseconds) never suffer 1000x drift.
+    match (target, &value) {
+        (DataType::Timestamp, Value::TimestampMs(ms)) => {
+            return Ok(Value::Timestamp(ms.div_euclid(1000)));
+        }
+        (DataType::TimestampMs, Value::Timestamp(secs)) => {
+            return secs
+                .checked_mul(1000)
+                .map(Value::TimestampMs)
+                .ok_or_else(|| {
+                    ContractError::Query(format!(
+                        "timestamp overflow coercing column '{}' in collection '{}' to '{}'",
+                        column.name, collection, column.data_type_name
+                    ))
+                });
+        }
+        _ => {}
+    }
 
     let Some(raw) = value_to_coercion_input(&value) else {
         return Err(ContractError::Query(format!(
@@ -900,6 +919,19 @@ fn column_default_value(
             Value::TimestampMs(default_time_ms)
         }));
     }
+    if column.data_type == DataType::Json {
+        // DDL defaults such as `DEFAULT '[]'::jsonb` or `DEFAULT '{}'` are stored
+        // as JSON text strings on the column definition; validate strict JSON and
+        // materialize as `Value::Json` without relaxing ADR 0067 for runtime inserts.
+        reddb_types::serde_json::from_slice::<reddb_types::serde_json::Value>(default.as_bytes())
+            .map_err(|err| {
+            ContractError::Query(format!(
+                "invalid JSON default for column '{}' in collection '{}': {}",
+                column.name, collection, err
+            ))
+        })?;
+        return Ok(Some(Value::Json(default.as_bytes().to_vec())));
+    }
     coerce_contract_literal(collection, &column.name, column, default).map(Some)
 }
 
@@ -921,12 +953,17 @@ fn coerce_contract_literal(
              literal (e.g. `{{\"k\": \"v\"}}`) or `JSON_PARSE(<expr>)`; a bare string is not \
              coerced to JSON (ADR 0067)"
         ))),
-        DataType::Timestamp => raw.parse::<i64>().map(Value::Timestamp).map_err(|err| {
-            ContractError::Query(format!(
-                "failed to coerce column '{}' in collection '{}' to '{}': {}",
-                column_name, collection, column.data_type_name, err
-            ))
-        }),
+        DataType::Timestamp => match raw.parse::<i64>() {
+            Ok(secs) => Ok(Value::Timestamp(secs)),
+            Err(_) => match coerce_schema_value(raw, DataType::TimestampMs, None) {
+                Ok(Value::TimestampMs(ms)) => Ok(Value::Timestamp(ms.div_euclid(1000))),
+                Ok(other) => Ok(other),
+                Err(err) => Err(ContractError::Query(format!(
+                    "failed to coerce column '{}' in collection '{}' to '{}': {}",
+                    column_name, collection, column.data_type_name, err
+                ))),
+            },
+        },
         DataType::Duration => raw.parse::<i64>().map(Value::Duration).map_err(|err| {
             ContractError::Query(format!(
                 "failed to coerce column '{}' in collection '{}' to '{}': {}",
