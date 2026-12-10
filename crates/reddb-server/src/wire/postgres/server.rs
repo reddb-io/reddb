@@ -1588,23 +1588,39 @@ fn execute_pg_query_result(
         return result.map_err(|error| error.to_string());
     }
     // Fast path for Extended Query (`Parse`/`Bind`/`Execute`) single-parameter
-    // indexed point lookups: avoid cloning the prepared AST and allocating
-    // `QueryRequestExecutor` bindings when the compiled `FastPointLookupPlan`
-    // can satisfy the query directly with identical MVCC/DDL/auth/RLS guards.
-    if params.len() == 1
+    // indexed point lookups and 3-parameter composite range+LIMIT pagination:
+    // avoid cloning the prepared AST and allocating `QueryRequestExecutor`
+    // bindings when the compiled plan can satisfy the query directly with
+    // identical MVCC/DDL/auth/RLS guards.
+    if matches!(params.len(), 1 | 3)
         && transaction_status() != TransactionStatus::Failed
         && locking_select(sql).is_none()
         && pg_scalar_select_param_index(sql).is_none()
         && prepared_registry.ddl_epoch(prepared_id) == Some(runtime.ddl_epoch())
     {
-        let value = Value::from(params[0].clone());
-        let fast = run_runtime_blocking(|| {
-            execute_with_pg_auth_context(auth_context, || {
-                runtime
-                    .try_fast_param_indexed_lookup(sql, std::slice::from_ref(&value))
-                    .map(|res| res.and_then(|r| runtime.own_query_result(r)))
+        let fast = if params.len() == 1 {
+            let value = Value::from(params[0].clone());
+            run_runtime_blocking(|| {
+                execute_with_pg_auth_context(auth_context, || {
+                    runtime
+                        .try_fast_param_indexed_lookup(sql, std::slice::from_ref(&value))
+                        .map(|res| res.and_then(|r| runtime.own_query_result(r)))
+                })
             })
-        });
+        } else {
+            let values = [
+                Value::from(params[0].clone()),
+                Value::from(params[1].clone()),
+                Value::from(params[2].clone()),
+            ];
+            run_runtime_blocking(|| {
+                execute_with_pg_auth_context(auth_context, || {
+                    runtime
+                        .try_fast_param_range_limit_lookup(sql, &values)
+                        .map(|res| res.and_then(|r| runtime.own_query_result(r)))
+                })
+            })
+        };
         if let Some(res) = fast {
             return res.map_err(|err| err.to_string());
         }

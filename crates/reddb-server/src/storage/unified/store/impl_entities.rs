@@ -1447,6 +1447,28 @@ impl UnifiedStore {
         collection: &str,
         cutoff_xid: u64,
     ) -> Result<MvccVacuumStats, StoreError> {
+        self.vacuum_mvcc_history_inner(collection, cutoff_xid, false)
+    }
+
+    /// Reclaim dead MVCC history immediately prior to `VACUUM FULL` paged
+    /// compaction. Still removes the dead versions from `SegmentManager` and
+    /// logs `DeleteEntityRecord`s durably to the WAL, but skips per-key
+    /// mutations on the old paged B-tree that `vacuum_full_compact` is about to
+    /// rebuild from scratch.
+    pub(crate) fn vacuum_mvcc_history_for_full_compaction(
+        &self,
+        collection: &str,
+        cutoff_xid: u64,
+    ) -> Result<MvccVacuumStats, StoreError> {
+        self.vacuum_mvcc_history_inner(collection, cutoff_xid, self.pager.is_some())
+    }
+
+    fn vacuum_mvcc_history_inner(
+        &self,
+        collection: &str,
+        cutoff_xid: u64,
+        defer_paged_btree_rebuild: bool,
+    ) -> Result<MvccVacuumStats, StoreError> {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
@@ -1495,7 +1517,11 @@ impl UnifiedStore {
         });
 
         if !reclaim_ids.is_empty() {
-            self.delete_batch(collection, &reclaim_ids)?;
+            if defer_paged_btree_rebuild {
+                self.delete_batch_deferring_paged_btree(collection, &reclaim_ids)?;
+            } else {
+                self.delete_batch(collection, &reclaim_ids)?;
+            }
         }
         Ok(stats)
     }
@@ -1740,6 +1766,24 @@ impl UnifiedStore {
         ids: &[EntityId],
         between_walks: Option<std::time::Duration>,
     ) -> Result<Vec<EntityId>, StoreError> {
+        self.delete_batch_inner(collection, ids, between_walks, false)
+    }
+
+    fn delete_batch_deferring_paged_btree(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+    ) -> Result<Vec<EntityId>, StoreError> {
+        self.delete_batch_inner(collection, ids, None, true)
+    }
+
+    fn delete_batch_inner(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        between_walks: Option<std::time::Duration>,
+        defer_paged_btree_rebuild: bool,
+    ) -> Result<Vec<EntityId>, StoreError> {
         let collection = Self::canonical_collection(collection);
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -1771,7 +1815,11 @@ impl UnifiedStore {
 
         let mut registry_dirty = false;
         let mut updated_tree = false;
-        if self.pager.is_some() && !self.is_read_only() && !self.immutable_paged_base()? {
+        if !defer_paged_btree_rebuild
+            && self.pager.is_some()
+            && !self.is_read_only()
+            && !self.immutable_paged_base()?
+        {
             let btree_indices = self.btree_indices.read();
             if let Some(btree) = btree_indices.get(collection) {
                 updated_tree = true;
@@ -1821,9 +1869,11 @@ impl UnifiedStore {
                 self.flush_paged_registry()?;
             }
         }
-        if let Some(before) = before {
-            if updated_tree || self.project_resident_gc(collection, &deleted_ids)? {
-                self.note_paged_delete(collection, &manager, &before, &deleted_ids);
+        if !defer_paged_btree_rebuild {
+            if let Some(before) = before {
+                if updated_tree || self.project_resident_gc(collection, &deleted_ids)? {
+                    self.note_paged_delete(collection, &manager, &before, &deleted_ids);
+                }
             }
         }
         Ok(deleted_ids)

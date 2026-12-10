@@ -81,8 +81,8 @@ pub enum CanonicalKey {
     /// `TEXT` column stops paying N allocations per scan.
     Text(CanonicalKeyFamily, Arc<str>),
     Bytes(CanonicalKeyFamily, Vec<u8>),
-    PairTextU64(CanonicalKeyFamily, String, u64),
-    PairTextText(CanonicalKeyFamily, String, String),
+    PairTextU64(CanonicalKeyFamily, Box<(String, u64)>),
+    PairTextText(CanonicalKeyFamily, Box<(String, String)>),
     PairU32U8(CanonicalKeyFamily, u32, u8),
     PairU32U32(CanonicalKeyFamily, u32, u32),
     PairI32I32(CanonicalKeyFamily, i32, i32),
@@ -98,8 +98,8 @@ impl CanonicalKey {
             Self::Float(_) => CanonicalKeyFamily::Float,
             Self::Text(family, _) => *family,
             Self::Bytes(family, _) => *family,
-            Self::PairTextU64(family, _, _) => *family,
-            Self::PairTextText(family, _, _) => *family,
+            Self::PairTextU64(family, _) => *family,
+            Self::PairTextText(family, _) => *family,
             Self::PairU32U8(family, _, _) => *family,
             Self::PairU32U32(family, _, _) => *family,
             Self::PairI32I32(family, _, _) => *family,
@@ -196,16 +196,20 @@ impl CanonicalKey {
                 out.copy_from_slice(&v[..4]);
                 Value::ColorAlpha(out)
             }
-            Self::PairTextU64(CanonicalKeyFamily::VectorRef, collection, id) => {
+            Self::PairTextU64(CanonicalKeyFamily::VectorRef, pair) => {
+                let (collection, id) = *pair;
                 Value::VectorRef(collection.into(), id)
             }
-            Self::PairTextU64(CanonicalKeyFamily::RowRef, collection, id) => {
+            Self::PairTextU64(CanonicalKeyFamily::RowRef, pair) => {
+                let (collection, id) = *pair;
                 Value::RowRef(collection.into(), id)
             }
-            Self::PairTextU64(CanonicalKeyFamily::DocRef, collection, id) => {
+            Self::PairTextU64(CanonicalKeyFamily::DocRef, pair) => {
+                let (collection, id) = *pair;
                 Value::DocRef(collection.into(), id)
             }
-            Self::PairTextText(CanonicalKeyFamily::KeyRef, collection, key) => {
+            Self::PairTextText(CanonicalKeyFamily::KeyRef, pair) => {
+                let (collection, key) = *pair;
                 Value::key_ref(collection, key)
             }
             Self::PairU32U8(CanonicalKeyFamily::Cidr, ip, prefix) => Value::Cidr(ip, prefix),
@@ -232,11 +236,11 @@ impl Ord for CanonicalKey {
             }
             (Self::Text(_, left), Self::Text(_, right)) => left.cmp(right),
             (Self::Bytes(_, left), Self::Bytes(_, right)) => left.cmp(right),
-            (Self::PairTextU64(_, l_text, l_num), Self::PairTextU64(_, r_text, r_num)) => {
-                l_text.cmp(r_text).then_with(|| l_num.cmp(r_num))
+            (Self::PairTextU64(_, l), Self::PairTextU64(_, r)) => {
+                l.0.cmp(&r.0).then_with(|| l.1.cmp(&r.1))
             }
-            (Self::PairTextText(_, l1, l2), Self::PairTextText(_, r1, r2)) => {
-                l1.cmp(r1).then_with(|| l2.cmp(r2))
+            (Self::PairTextText(_, l), Self::PairTextText(_, r)) => {
+                l.0.cmp(&r.0).then_with(|| l.1.cmp(&r.1))
             }
             (Self::PairU32U8(_, l1, l2), Self::PairU32U8(_, r1, r2)) => {
                 l1.cmp(r1).then_with(|| l2.cmp(r2))
@@ -291,13 +295,11 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
         )),
         Value::VectorRef(collection, id) => Some(CanonicalKey::PairTextU64(
             CanonicalKeyFamily::VectorRef,
-            collection.to_string(),
-            *id,
+            Box::new((collection.to_string(), *id)),
         )),
         Value::RowRef(collection, id) => Some(CanonicalKey::PairTextU64(
             CanonicalKeyFamily::RowRef,
-            collection.to_string(),
-            *id,
+            Box::new((collection.to_string(), *id)),
         )),
         Value::Color(v) => Some(CanonicalKey::Bytes(CanonicalKeyFamily::Color, v.to_vec())),
         Value::Email(v) => Some(CanonicalKey::Text(
@@ -381,13 +383,11 @@ pub fn value_to_canonical_key(value: &Value) -> Option<CanonicalKey> {
         Value::BigInt(v) => Some(CanonicalKey::Signed(CanonicalKeyFamily::BigInt, *v)),
         Value::KeyRef(pair) => Some(CanonicalKey::PairTextText(
             CanonicalKeyFamily::KeyRef,
-            pair.0.clone(),
-            pair.1.clone(),
+            Box::new((pair.0.clone(), pair.1.clone())),
         )),
         Value::DocRef(collection, id) => Some(CanonicalKey::PairTextU64(
             CanonicalKeyFamily::DocRef,
-            collection.to_string(),
-            *id,
+            Box::new((collection.to_string(), *id)),
         )),
         Value::TableRef(v) => Some(CanonicalKey::Text(
             CanonicalKeyFamily::TableRef,
@@ -481,10 +481,7 @@ mod tests {
                 Value::VectorRef("vecs".into(), 9),
                 CanonicalKeyFamily::VectorRef,
             ),
-            (
-                Value::RowRef("rows".into(), 10),
-                CanonicalKeyFamily::RowRef,
-            ),
+            (Value::RowRef("rows".into(), 10), CanonicalKeyFamily::RowRef),
             (Value::Color([0xAA, 0xBB, 0xCC]), CanonicalKeyFamily::Color),
             (
                 Value::Email("a@example.com".to_string()),
@@ -528,14 +525,8 @@ mod tests {
                 Value::ColorAlpha([0xAA, 0xBB, 0xCC, 0xDD]),
                 CanonicalKeyFamily::ColorAlpha,
             ),
-            (
-                Value::key_ref("kv", "key"),
-                CanonicalKeyFamily::KeyRef,
-            ),
-            (
-                Value::DocRef("docs".into(), 42),
-                CanonicalKeyFamily::DocRef,
-            ),
+            (Value::key_ref("kv", "key"), CanonicalKeyFamily::KeyRef),
+            (Value::DocRef("docs".into(), 42), CanonicalKeyFamily::DocRef),
             (
                 Value::TableRef("users".to_string()),
                 CanonicalKeyFamily::TableRef,
@@ -596,13 +587,15 @@ mod tests {
             CanonicalKey::Bytes(CanonicalKeyFamily::Lang5, b"pt-BR".to_vec()),
             CanonicalKey::Bytes(CanonicalKeyFamily::Currency, b"USD".to_vec()),
             CanonicalKey::Bytes(CanonicalKeyFamily::ColorAlpha, vec![1, 2, 3, 4]),
-            CanonicalKey::PairTextU64(CanonicalKeyFamily::VectorRef, "v".to_string(), 1),
-            CanonicalKey::PairTextU64(CanonicalKeyFamily::RowRef, "r".to_string(), 2),
-            CanonicalKey::PairTextU64(CanonicalKeyFamily::DocRef, "d".to_string(), 3),
+            CanonicalKey::PairTextU64(
+                CanonicalKeyFamily::VectorRef,
+                Box::new(("v".to_string(), 1)),
+            ),
+            CanonicalKey::PairTextU64(CanonicalKeyFamily::RowRef, Box::new(("r".to_string(), 2))),
+            CanonicalKey::PairTextU64(CanonicalKeyFamily::DocRef, Box::new(("d".to_string(), 3))),
             CanonicalKey::PairTextText(
                 CanonicalKeyFamily::KeyRef,
-                "kv".to_string(),
-                "key".to_string(),
+                Box::new(("kv".to_string(), "key".to_string())),
             ),
             CanonicalKey::PairU32U8(CanonicalKeyFamily::Cidr, 10 << 24, 8),
             CanonicalKey::PairU32U32(CanonicalKeyFamily::Subnet, 10 << 24, 0xff000000),
@@ -634,18 +627,19 @@ mod tests {
     #[test]
     fn pair_key_ordering_uses_secondary_components() {
         assert!(
-            CanonicalKey::PairTextU64(CanonicalKeyFamily::RowRef, "a".to_string(), 1)
-                < CanonicalKey::PairTextU64(CanonicalKeyFamily::RowRef, "a".to_string(), 2)
+            CanonicalKey::PairTextU64(CanonicalKeyFamily::RowRef, Box::new(("a".to_string(), 1)),)
+                < CanonicalKey::PairTextU64(
+                    CanonicalKeyFamily::RowRef,
+                    Box::new(("a".to_string(), 2)),
+                )
         );
         assert!(
             CanonicalKey::PairTextText(
                 CanonicalKeyFamily::KeyRef,
-                "a".to_string(),
-                "a".to_string()
+                Box::new(("a".to_string(), "a".to_string())),
             ) < CanonicalKey::PairTextText(
                 CanonicalKeyFamily::KeyRef,
-                "a".to_string(),
-                "b".to_string()
+                Box::new(("a".to_string(), "b".to_string())),
             )
         );
         assert!(

@@ -413,6 +413,8 @@ impl RedDBRuntime {
                 memory_reservations: parking_lot::Mutex::new(
                     super::memory_admission::MemoryReservations::default(),
                 ),
+                last_accounting_fingerprint: AtomicU64::new(0),
+                accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),
                 indices: IndexCatalog::register_default_vector_graph(
                     options.has_capability(crate::api::Capability::Table),
@@ -443,6 +445,7 @@ impl RedDBRuntime {
                     crate::storage::query::planner::cache::PlanCache::new(1000),
                 ),
                 fast_point_lookup_cache: parking_lot::RwLock::new(HashMap::new()),
+                fast_range_limit_cache: parking_lot::RwLock::new(HashMap::new()),
                 result_blob_cache,
                 result_cache_format_lock: parking_lot::Mutex::new(()),
                 result_blob_promotion: parking_lot::Mutex::new(()),
@@ -762,6 +765,26 @@ impl RedDBRuntime {
             .inner
             .lifecycle
             .set_wal_replay_ready_at_ms(storage_ready_ms);
+
+        if options.mode.is_persistent() {
+            if let Some(data_path) = options.data_path.as_deref() {
+                let fs_profile = reddb_file::FsProfile::probe_path(data_path);
+                tracing::info!(
+                    target: "reddb::storage::fs",
+                    path = %data_path.display(),
+                    fs = %fs_profile.summary(),
+                    "probed backing filesystem"
+                );
+                for warning in fs_profile.diagnostic_warnings() {
+                    tracing::warn!(
+                        target: "reddb::storage::fs",
+                        path = %data_path.display(),
+                        fs = %fs_profile.kind,
+                        "{warning}"
+                    );
+                }
+            }
+        }
 
         let inherited_replication_lsn = if runtime.inner.db.replication.is_some() {
             let promotion_lsn = runtime

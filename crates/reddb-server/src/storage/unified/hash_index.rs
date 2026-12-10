@@ -558,6 +558,36 @@ impl HashIndexManager {
         Ok(index.paged.is_none().then(|| visit(index.get(key))))
     }
 
+    /// Probe multiple resident HASH keys in a single read-lock acquisition and
+    /// single pass (no recount pass, no heap allocation). Returns `Ok(None)`
+    /// when the index is paged.
+    pub(crate) fn lookup_resident_many_with<'a>(
+        &self,
+        collection: &str,
+        name: &str,
+        keys: impl IntoIterator<Item = &'a [u8]>,
+        mut visit: impl FnMut(&[EntityId]),
+    ) -> Result<Option<()>, HashIndexError> {
+        let indices = self.indices.read();
+        let index = indices
+            .get(collection)
+            .and_then(|indexes| indexes.get(name))
+            .ok_or_else(|| HashIndexError::MissingIndex {
+                collection: collection.into(),
+                name: name.into(),
+            })?;
+        if index.paged.is_some() {
+            return Ok(None);
+        }
+        for key in keys {
+            let slice = index.get(key);
+            if !slice.is_empty() {
+                visit(slice);
+            }
+        }
+        Ok(Some(()))
+    }
+
     /// Compatibility API for independently managed resident HASH indexes.
     pub fn lookup(
         &self,

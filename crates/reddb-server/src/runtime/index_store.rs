@@ -45,8 +45,10 @@ fn canonical_key_bytes(key: &CanonicalKey) -> usize {
     let heap = match key {
         CanonicalKey::Text(_, text) => text.len(),
         CanonicalKey::Bytes(_, bytes) => bytes.len(),
-        CanonicalKey::PairTextU64(_, text, _) => text.len(),
-        CanonicalKey::PairTextText(_, left, right) => left.len() + right.len(),
+        CanonicalKey::PairTextU64(_, pair) => std::mem::size_of::<(String, u64)>() + pair.0.len(),
+        CanonicalKey::PairTextText(_, pair) => {
+            std::mem::size_of::<(String, String)>() + pair.0.len() + pair.1.len()
+        }
         CanonicalKey::Null
         | CanonicalKey::Boolean(_)
         | CanonicalKey::Signed(_, _)
@@ -535,6 +537,63 @@ impl SortedCompositeIndex {
         }
         out
     }
+
+    /// Copy a bounded window of `EntityId`s from a composite prefix + range
+    /// scan (either ascending or descending via `.rev()`) into `dst` without
+    /// scanning past `skip + dst.len()`. Returns `(copied, exhausted)`.
+    pub fn prefix_range_window(
+        &self,
+        prefix: &[CanonicalKey],
+        low: CanonicalKey,
+        high: CanonicalKey,
+        descending: bool,
+        skip: usize,
+        dst: &mut [EntityId],
+    ) -> (usize, bool) {
+        if dst.is_empty() || low > high {
+            return (0, true);
+        }
+        let mut low_key = Vec::with_capacity(prefix.len() + 1);
+        low_key.extend_from_slice(prefix);
+        low_key.push(low);
+        let mut high_key = Vec::with_capacity(prefix.len() + 1);
+        high_key.extend_from_slice(prefix);
+        high_key.push(high);
+
+        let mut skipped = 0usize;
+        let mut copied = 0usize;
+        let range = self.entries.range(low_key..=high_key);
+        if descending {
+            for (_, ids) in range.rev() {
+                for &id in ids.iter().rev() {
+                    if skipped < skip {
+                        skipped += 1;
+                        continue;
+                    }
+                    if copied >= dst.len() {
+                        return (copied, false);
+                    }
+                    dst[copied] = id;
+                    copied += 1;
+                }
+            }
+        } else {
+            for (_, ids) in range {
+                for &id in ids {
+                    if skipped < skip {
+                        skipped += 1;
+                        continue;
+                    }
+                    if copied >= dst.len() {
+                        return (copied, false);
+                    }
+                    dst[copied] = id;
+                    copied += 1;
+                }
+            }
+        }
+        (copied, true)
+    }
 }
 
 /// Manages sorted column indices per (collection, column).
@@ -615,6 +674,25 @@ impl SortedIndexManager {
         let guard = read_unpoisoned(&self.composite);
         let idx = guard.get(&(collection.to_string(), columns.to_vec()))?;
         Some(idx.prefix_range(prefix, low, high, limit))
+    }
+
+    /// Bounded window composite prefix + range lookup supporting reverse
+    /// (`DESC`) scans without copying the full matching range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_prefix_range_window(
+        &self,
+        collection: &str,
+        columns: &[String],
+        prefix: &[CanonicalKey],
+        low: CanonicalKey,
+        high: CanonicalKey,
+        descending: bool,
+        skip: usize,
+        dst: &mut [EntityId],
+    ) -> Option<(usize, bool)> {
+        let guard = read_unpoisoned(&self.composite);
+        let idx = guard.get(&(collection.to_string(), columns.to_vec()))?;
+        Some(idx.prefix_range_window(prefix, low, high, descending, skip, dst))
     }
 
     /// Composite exact prefix lookup.
@@ -1483,6 +1561,16 @@ impl IndexStore {
                 .get(*key)
                 .is_some_and(|state| state.active.load(Ordering::SeqCst) != 0)
         })
+    }
+
+    /// Whether any insert is currently in its index-publication window on
+    /// `collection` (fast lock-free-on-miss check for multi-row fast reads).
+    pub(crate) fn has_pending_insert_publications(&self, collection: &str) -> bool {
+        let Some(state) = self.collection_mutations.read().get(collection).cloned() else {
+            return false;
+        };
+        let pending = !state.inserting.lock().is_empty();
+        pending
     }
 
     /// Changes whenever a mutation of `collection` starts or finishes.

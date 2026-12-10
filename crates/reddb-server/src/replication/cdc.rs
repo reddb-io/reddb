@@ -44,9 +44,9 @@ pub struct ChangeEvent {
     /// Downstream CDC consumers can use this to skip replaying
     /// updates that touched columns they don't care about.
     pub changed_columns: Option<Vec<String>>,
-    /// Optional KV-specific payload for WATCH subscribers. Existing CDC
-    /// consumers can ignore this field and continue using the generic shape.
-    pub kv: Option<KvWatchEvent>,
+    /// Optional KV-specific payload for WATCH subscribers. Boxed so non-KV
+    /// table/graph/vector events do not carry 144 bytes of inline KV fields.
+    pub kv: Option<Box<KvWatchEvent>>,
 }
 
 impl ChangeEvent {
@@ -344,7 +344,7 @@ impl CdcBuffer {
             entity_id,
             entity_kind: "kv".to_string(),
             changed_columns: Some(vec!["value".to_string()]),
-            kv: Some(kv),
+            kv: Some(Box::new(kv)),
         };
 
         let mut events = self.events.lock();

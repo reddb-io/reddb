@@ -175,6 +175,36 @@ impl crate::RedDBRuntime {
         self.try_reserve_query_buffer_from_sample(bytes)
     }
 
+    /// Lock-free fast path for small materialized read results (`<= 64 KiB`)
+    /// when no storage/index/cache/DDL state has changed since the last exact
+    /// accounting sample and no mutation reservations are pending. Falls back
+    /// to a full [`Self::try_reserve_query_buffer`] refresh whenever anything
+    /// changed or headroom is tight.
+    pub(super) fn try_reserve_query_buffer_for_result(
+        &self,
+        bytes: usize,
+    ) -> Option<QueryBufferReservation> {
+        use std::sync::atomic::Ordering;
+        const SMALL_RESULT_FAST_MAX_BYTES: usize = 64 * 1024;
+        if bytes <= SMALL_RESULT_FAST_MAX_BYTES
+            && !self
+                .inner
+                .accounting_has_pending_reservations
+                .load(Ordering::Acquire)
+        {
+            let cached = self
+                .inner
+                .last_accounting_fingerprint
+                .load(Ordering::Acquire);
+            if cached != 0 && cached == self.accounting_state_fingerprint() {
+                if let Some(reservation) = self.try_reserve_query_buffer_from_sample(bytes) {
+                    return Some(reservation);
+                }
+            }
+        }
+        self.try_reserve_query_buffer(bytes)
+    }
+
     /// For storage callbacks after their caller has sampled outside the scan.
     /// The ledger includes all concurrent query owners and mutation reservations;
     /// it never waits for storage or the sampler/publication mutex.
@@ -394,6 +424,9 @@ impl crate::RedDBRuntime {
             return None;
         }
         reservations.reserved_bytes += growth_bytes;
+        self.inner
+            .accounting_has_pending_reservations
+            .store(true, std::sync::atomic::Ordering::Release);
         Some(MemoryReservation {
             reservations: &self.inner.memory_reservations,
             bytes: growth_bytes,

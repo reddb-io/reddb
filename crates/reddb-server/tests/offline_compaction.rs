@@ -1041,6 +1041,7 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
             .unwrap();
     }
     let wal = reddb_file::unified_wal_path(&source);
+    let record_end;
     {
         let mut writer = WalWriter::open(&wal).unwrap();
         writer.append(&WalRecord::Begin { tx_id: 999 }).unwrap();
@@ -1059,6 +1060,7 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
             })
             .unwrap();
         writer.sync().unwrap();
+        record_end = writer.current_lsn() as usize;
     }
     let source_image = std::fs::read(&source).unwrap();
     let wal_image = std::fs::read(&wal).unwrap();
@@ -1082,8 +1084,7 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
             );
         }
     }
-    let mut truncated = wal_image.clone();
-    truncated.pop();
+    let truncated = wal_image[..record_end - 1].to_vec();
     std::fs::write(&wal, &truncated).unwrap();
     let failed = directory.path().join("truncated");
     assert!(recover_paged_wal(&source, &failed).is_err());
@@ -1091,8 +1092,7 @@ fn recover_pending_wal_on_copy_preserves_source_and_committed_records() {
     assert_eq!(std::fs::read(&source).unwrap(), source_image);
     assert_eq!(std::fs::read(&wal).unwrap(), truncated);
     let mut corrupt = wal_image.clone();
-    let last = corrupt.len() - 1;
-    corrupt[last] ^= 1;
+    corrupt[record_end - 1] ^= 1;
     std::fs::write(&wal, &corrupt).unwrap();
     let failed = directory.path().join("corrupt-wal");
     assert!(recover_paged_wal(&source, &failed).is_err());
