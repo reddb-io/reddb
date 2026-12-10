@@ -1688,12 +1688,25 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(())
     }
 
+    /// True when no dirty pages, dirty header, dirty freelist, or un-mirrored
+    /// allocation reuse remain pending on disk.
+    fn is_clean_on_disk(&self) -> Result<bool, PagerError> {
+        Ok(self.cache.dirty_page_ids(1).is_empty()
+            && !*self.header_dirty_lock()?
+            && !self.freelist_write()?.is_dirty()
+            && !self
+                .allocation_reused
+                .load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Persist the current allocator in both fallback copies during recovery.
     /// The caller must exclude allocation until journal completion is durable.
     pub fn sync_recovered_allocator(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let result = (|| {
-            self.sync()?;
+            if !self.is_clean_on_disk()? {
+                self.sync()?;
+            }
             let _publication = self
                 .superblock_publication
                 .lock()
@@ -1754,10 +1767,17 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
     /// Flush all dirty pages to disk
     pub fn flush(&self) -> Result<(), PagerError> {
+        let _ = self.flush_returning_synced()?;
+        Ok(())
+    }
+
+    /// Flush all dirty pages to disk, returning `true` iff a `file.sync_all()`
+    /// barrier already ran after the final write in this flush.
+    fn flush_returning_synced(&self) -> Result<bool, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
         if self.config.read_only {
-            return Ok(());
+            return Ok(false);
         }
 
         // Persist freelist to trunk pages when dirty
@@ -1779,13 +1799,43 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         };
 
+        let mut synced_after_writes = false;
+        let batch_active = self.batch_active()?;
         let mut dirty_pages = Vec::new();
-        for trunk in trunks {
-            let page_id = trunk.page_id();
-            if let Some(evicted) = self.cache.insert_dirty(page_id, trunk) {
-                // Trunk publication can evict dirty data. Keep it in the same
-                // WAL-first, double-write-protected batch as resident pages.
-                dirty_pages.push((evicted.page_id(), evicted));
+        if !trunks.is_empty() && !batch_active {
+            // Every page ID popped from `freelist.free_pages` (or freshly
+            // appended beyond `header.page_count`) was already detached &
+            // fenced out of both live superblocks before entering `free_pages`.
+            // Therefore no live superblock `freelist_head` points to any of
+            // these brand-new trunk pages until `write_header()` runs below:
+            // writing them straight home + `sync_all()` has zero torn-write
+            // hazard and avoids an 8-fsync guarded DWB frame per checkpoint
+            // as well as cache eviction of hot data pages.
+            let write_res = (|| -> Result<(), PagerError> {
+                let mut file = self.file_lock()?;
+                for trunk in &trunks {
+                    pager_io::write_page(&mut *file, trunk.page_id(), trunk)?;
+                }
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                self.writeback_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(err);
+            }
+            for trunk in trunks {
+                self.cache.remove(trunk.page_id());
+            }
+            synced_after_writes = true;
+        } else {
+            for trunk in trunks {
+                let page_id = trunk.page_id();
+                if let Some(evicted) = self.cache.insert_dirty(page_id, trunk) {
+                    // Trunk publication can evict dirty data. Keep it in the same
+                    // WAL-first, double-write-protected batch as resident pages.
+                    dirty_pages.push((evicted.page_id(), evicted));
+                }
             }
         }
 
@@ -1793,6 +1843,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         // 256 images plus one DWB frame uses about 5 MiB, independently of
         // the dirty cache size. Publish the header only after every batch.
         const FLUSH_BATCH_PAGES: usize = 256;
+        if !dirty_pages.is_empty() {
+            synced_after_writes = false;
+        }
         for batch in dirty_pages.chunks(FLUSH_BATCH_PAGES) {
             self.write_dirty_page_batch(batch)?;
         }
@@ -1806,6 +1859,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         // Physical order also avoids arbitrary seeks among each batch's homes.
         let mut page_ids = self.cache.dirty_page_ids(usize::MAX);
         page_ids.sort_unstable();
+        if !page_ids.is_empty() {
+            synced_after_writes = false;
+        }
         if self.bounded_writeback()? {
             for id in page_ids {
                 if let Some(page) = self.cache.flush_dirty_page(id) {
@@ -1819,12 +1875,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         }
 
-        // Write header if dirty
-        if !self.batch_active()? && *self.header_dirty_lock()? {
+        // Write header if dirty (`commit_superblock` calls `file.sync_all()`).
+        if !batch_active && *self.header_dirty_lock()? {
             self.write_header()?;
+            synced_after_writes = true;
         }
 
-        Ok(())
+        Ok(synced_after_writes)
     }
 
     fn write_dirty_page_batch(&self, pages: &[(u32, Page)]) -> Result<(), PagerError> {
@@ -1858,7 +1915,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// Sync file to disk (fsync)
     pub fn sync(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
-        self.flush()?;
+        let mut synced = self.flush_returning_synced()?;
 
         if self
             .allocation_reused
@@ -1872,10 +1929,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                     .store(true, std::sync::atomic::Ordering::Release);
                 return Err(error);
             }
+            synced = true;
         }
 
-        let file = self.file_lock()?;
-        file.sync_all()?;
+        if !synced {
+            let file = self.file_lock()?;
+            file.sync_all()?;
+        }
 
         Ok(())
     }
@@ -1934,7 +1994,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         // Flush all dirty pages and mirror any prior allocation reuse before inspecting.
-        self.sync()?;
+        if !self.is_clean_on_disk()? {
+            self.sync()?;
+        }
 
         let _ownership = self.lock_ownership_mutations();
         let old_page_count = self.header_read()?.page_count;
@@ -1969,9 +2031,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         // Spill any remaining interior free pages (< new_page_count) to trunks hosted
-        // strictly within < new_page_count (flush_to_trunks reuses those free pages).
+        // strictly within < new_page_count, preferring pages NOT in `reclaimed_trunks`
+        // so live superblock trunks are never overwritten in place unless unavoidable.
         let mut overflow_alloc = false;
-        let trunks = inspected.flush_to_trunks(0, || {
+        let trunks = inspected.flush_to_trunks_avoiding(0, &reclaimed_trunks, || {
             overflow_alloc = true;
             new_page_count
         });
@@ -1987,7 +2050,30 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .map(|page| (page.page_id(), page))
             .collect();
         if !trunk_pairs.is_empty() {
-            self.write_dirty_page_batch(&trunk_pairs)?;
+            let overwrites_live_trunk = trunk_pairs
+                .iter()
+                .any(|(id, _)| reclaimed_trunks.contains(id));
+            if !overwrites_live_trunk {
+                // None of these new trunk pages are referenced by either live
+                // superblock's `freelist_head` until the superblock pair commits
+                // below: direct home write + `sync_all()` is crash-safe without
+                // an 8-fsync guarded DWB frame.
+                let write_res = (|| -> Result<(), PagerError> {
+                    let mut file = self.file_lock()?;
+                    for (page_id, page) in &trunk_pairs {
+                        pager_io::write_page(&mut *file, *page_id, page)?;
+                    }
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    self.writeback_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return Err(err);
+                }
+            } else {
+                self.write_dirty_page_batch(&trunk_pairs)?;
+            }
             for (page_id, _) in &trunk_pairs {
                 self.cache.remove(*page_id);
             }

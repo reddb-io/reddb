@@ -975,7 +975,16 @@ impl GrowingSegment {
         entity: &UnifiedEntity,
     ) -> Result<UpdateIndexSnapshot, SegmentError> {
         self.mark_checkpoint_entity_dirty(entity.id);
-        self.invalidate_unique_key_lookup();
+        let invalidate_unique = {
+            let indexes = self.unique_key_lookup.read();
+            !indexes.is_empty()
+                && !self
+                    .get(entity.id)
+                    .is_some_and(|old| indexes.iter().all(|index| index.same_values(old, entity)))
+        };
+        if invalidate_unique {
+            self.invalidate_unique_key_lookup();
+        }
         if self.get(entity.id).is_some_and(|old| {
             SegmentKeyLookup::key(old) != SegmentKeyLookup::key(entity)
                 || SegmentKeyLookup::queue_dedup(old) != SegmentKeyLookup::queue_dedup(entity)
@@ -3470,6 +3479,44 @@ mod tests {
         );
         assert!(segment.force_delete(EntityId::new(4)));
         assert_eq!(primary_key_probe(&segment, Value::Integer(41), None), None);
+    }
+
+    #[test]
+    fn unique_key_lookup_survives_mvcc_xmax_update() {
+        let mut segment = GrowingSegment::new(1, "keys");
+        segment
+            .bulk_insert(vec![
+                primary_key_row(1, Value::Integer(10)),
+                primary_key_row(2, Value::Integer(20)),
+            ])
+            .expect("bulk rows");
+        assert_eq!(
+            primary_key_probe(&segment, Value::Integer(10), None),
+            Some(EntityId::new(1))
+        );
+        let bytes_before = segment.unique_key_lookup_bytes.load(Ordering::Relaxed);
+        assert!(bytes_before > 0);
+
+        // MVCC UPDATE marks `xmax` on the old version without changing its
+        // unique columns: the cached lookup must remain intact.
+        let mut retired = primary_key_row(1, Value::Integer(10));
+        retired.xmax = 42;
+        segment.update_hot(retired, &[]).expect("mvcc xmax update");
+        assert_eq!(
+            segment.unique_key_lookup_bytes.load(Ordering::Relaxed),
+            bytes_before
+        );
+        // Live probe filters out the retired version via `reserves_key`.
+        assert_eq!(
+            segment.find_unique_key_conflict(
+                &[vec!["primary".into()]],
+                0,
+                &[format!("{:?}", Value::Integer(10))],
+                None,
+                &|entity| entity.xmax == 0,
+            ),
+            None
+        );
     }
 
     #[test]

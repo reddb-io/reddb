@@ -307,6 +307,18 @@ impl FreeList {
     pub fn flush_to_trunks(
         &mut self,
         threshold: usize,
+        allocate_page: impl FnMut() -> u32,
+    ) -> Vec<Page> {
+        self.flush_to_trunks_avoiding(threshold, &[], allocate_page)
+    }
+
+    /// Flush excess free pages to trunk pages while preferring host page IDs
+    /// not listed in `avoid` (e.g., live trunk pages still named by the
+    /// currently published superblocks before consolidation finishes).
+    pub fn flush_to_trunks_avoiding(
+        &mut self,
+        threshold: usize,
+        avoid: &[u32],
         mut allocate_page: impl FnMut() -> u32,
     ) -> Vec<Page> {
         let mut trunks = Vec::new();
@@ -324,8 +336,21 @@ impl FreeList {
 
         while self.free_pages.len() > threshold {
             // A trunk is allocator metadata, not live data. Host it in an
-            // already-free page so repeated frees do not append forever.
-            let trunk_page_id = if let Some(id) = self.free_pages.pop() {
+            // already-free page so repeated frees do not append forever,
+            // preferring a non-`avoid` free page so consolidation never needs
+            // to overwrite a still-live trunk page in place.
+            let trunk_page_id = if !avoid.is_empty() {
+                if let Some(pos) = self.free_pages.iter().rposition(|id| !avoid.contains(id)) {
+                    let id = self.free_pages.remove(pos);
+                    self.total_free = self.total_free.saturating_sub(1);
+                    id
+                } else if let Some(id) = self.free_pages.pop() {
+                    self.total_free = self.total_free.saturating_sub(1);
+                    id
+                } else {
+                    allocate_page()
+                }
+            } else if let Some(id) = self.free_pages.pop() {
                 self.total_free = self.total_free.saturating_sub(1);
                 id
             } else {

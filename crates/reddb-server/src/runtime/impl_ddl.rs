@@ -2019,70 +2019,78 @@ impl RedDBRuntime {
         // branch returned an empty field list, so `CREATE INDEX` built
         // a zero-entity index over HTTP-inserted data even though the
         // data was queryable via `SELECT`.
-        let index_fields = |e: &crate::storage::UnifiedEntity| -> Vec<(String, Value)> {
+        // Project only the root columns referenced by the index while streaming
+        // through the segment arena — avoids cloning all full `UnifiedEntity`
+        // rows and all non-indexed columns into transient peak allocations.
+        let root_columns: Vec<&str> = query
+            .columns
+            .iter()
+            .map(|col| col.split('.').next().unwrap_or(col.as_str()))
+            .collect();
+        let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &query.table);
+        let project_index_fields = |e: &crate::storage::UnifiedEntity| -> Vec<(String, Value)> {
+            let mut out = Vec::with_capacity(root_columns.len());
+            let mut push_field = |name: &str, value: &Value| {
+                let mut value = value.clone();
+                if let Some(uuid) =
+                    super::index_store::legacy_index_uuid(&uuid_columns, name, &value)
+                {
+                    value = uuid;
+                }
+                out.push((name.to_string(), value));
+            };
             match &e.data {
                 crate::storage::EntityData::Row(row) => {
-                    if let Some(ref named) = row.named {
-                        named.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                    } else if let Some(ref schema) = row.schema {
-                        // Columnar layout — pair each column
-                        // with its positional name from the
-                        // shared schema Arc.
-                        schema
-                            .iter()
-                            .zip(row.columns.iter())
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect()
-                    } else {
-                        Vec::new()
+                    for &col in &root_columns {
+                        if let Some(value) = row.get_field(col) {
+                            push_field(col, value);
+                        }
                     }
                 }
-                crate::storage::EntityData::Node(node) => node
-                    .properties
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                crate::storage::EntityData::TimeSeries(ts) => ts
-                    .fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
-        let entities = manager.query_all(|_| true);
-        let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =
-            entities.iter().map(|e| (e.id, index_fields(e))).collect();
-
-        let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &query.table);
-        for (_, fields) in &mut entity_fields {
-            for (name, value) in fields {
-                if let Some(uuid) =
-                    super::index_store::legacy_index_uuid(&uuid_columns, name, value)
-                {
-                    *value = uuid;
+                crate::storage::EntityData::Node(node) => {
+                    for &col in &root_columns {
+                        if let Some(value) = node.properties.get(col) {
+                            push_field(col, value);
+                        }
+                    }
                 }
+                crate::storage::EntityData::TimeSeries(ts) => {
+                    for &col in &root_columns {
+                        if let Some(value) = ts.fields.get(col) {
+                            push_field(col, value);
+                        }
+                    }
+                }
+                _ => {}
             }
-        }
-        if query.unique
+            out
+        };
+
+        let filter_unique_live = query.unique
             && matches!(
                 method_kind,
                 super::index_store::IndexMethodKind::Hash
                     | super::index_store::IndexMethodKind::BTree
-            )
-        {
+            );
+        let snapshots = self.snapshot_manager();
+        let own_xids = self.own_transaction_xids();
+        let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =
+            Vec::new();
+        manager.for_each_entity(|e| {
+            if filter_unique_live && !snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids) {
+                return true;
+            }
+            entity_fields.push((e.id, project_index_fields(e)));
+            true
+        });
+
+        if filter_unique_live {
             // Only live rows reserve a key: the dead versions of an updated or
             // deleted row share its key but are not duplicates. This is DDL
             // only — reopening must still rebuild an index over data that an
             // older release let duplicate.
-            let snapshots = self.snapshot_manager();
-            let own_xids = self.own_transaction_xids();
-            let mut live = entities.iter().map(|entity| {
-                snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids)
-            });
-            entity_fields.retain(|_| live.next().unwrap_or(false));
             let duplicate = if manager.has_backing() {
-                // `entities` holds the rows in memory; a row that was
+                // `entity_fields` holds the rows in memory; a row that was
                 // checkpointed is on disk. A table whose duplicates had been
                 // checkpointed got its unique index, over the duplicates.
                 // One digest a row stays in memory for the scan.
@@ -2095,7 +2103,7 @@ impl RedDBRuntime {
                         }
                         let Some(key) = super::index_store::unique_index_key(
                             &query.columns,
-                            &index_fields(entity),
+                            &project_index_fields(entity),
                         ) else {
                             return true;
                         };
@@ -2124,15 +2132,11 @@ impl RedDBRuntime {
             }
         }
 
-        let index_growth_rows = entity_fields
-            .iter()
-            .map(|(_, fields)| fields.clone())
-            .collect::<Vec<_>>();
         let _reservation = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::IndexMemory,
             &format!("create index {}", query.name),
-            crate::runtime::memory_admission::estimate_index_growth(
-                &index_growth_rows,
+            crate::runtime::memory_admission::estimate_index_growth_for_entities(
+                &entity_fields,
                 &query.columns,
             ),
         )?;
@@ -2150,19 +2154,15 @@ impl RedDBRuntime {
                 &entity_fields,
             )
             .map_err(RedDBError::Internal)?;
+        let total_count = entity_fields.len();
+        drop(entity_fields);
 
-        let analyzed = crate::storage::query::planner::stats_catalog::analyze_entity_fields(
-            &query.table,
-            &entity_fields,
-        );
-        crate::storage::query::planner::stats_catalog::persist_table_stats(&store, &analyzed);
-        self.finish_create_index(
-            raw_query,
-            query,
-            method_kind,
-            indexed_count,
-            entity_fields.len(),
-        )
+        if let Some(analyzed) =
+            crate::storage::query::planner::stats_catalog::analyze_collection(&store, &query.table)
+        {
+            crate::storage::query::planner::stats_catalog::persist_table_stats(&store, &analyzed);
+        }
+        self.finish_create_index(raw_query, query, method_kind, indexed_count, total_count)
     }
 
     fn finish_create_index(

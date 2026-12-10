@@ -143,6 +143,9 @@ async fn acquire_pg_execution(
     use crate::transport::execution_admission::ExecutionAdmissionError;
 
     let admission = runtime.execution_admission();
+    if let Some(permit) = admission.try_acquire_classified(latency_sensitive) {
+        return Ok(permit);
+    }
     match tokio::time::timeout(
         runtime.execution_queue_timeout(),
         admission.acquire_classified(latency_sensitive),

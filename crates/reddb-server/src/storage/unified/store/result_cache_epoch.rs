@@ -516,7 +516,15 @@ impl UnifiedStore {
         entity.data = Self::result_cache_epoch_data(next, fenced);
         let action =
             StoreWalAction::upsert_entity(CACHE_COLLECTION, &entity, None, self.format_version());
-        self.apply_replayed_action(&action, true)?;
+        if self.immutable_paged_base().unwrap_or(false) {
+            if let Some(manager) = self.get_collection(CACHE_COLLECTION) {
+                manager.update(entity)?;
+            } else {
+                self.apply_replayed_action(&action, true)?;
+            }
+        } else {
+            self.apply_replayed_action(&action, true)?;
+        }
         let mut changed = HashSet::new();
         let scoped = actions.iter().all(|action| {
             let collection = match action {

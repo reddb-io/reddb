@@ -258,6 +258,7 @@ struct CommitState {
     pending_statements: usize,
     pending_wal_bytes: u64,
     first_pending_at: Option<Instant>,
+    flushing: bool,
     shutdown: bool,
     last_error: Option<String>,
 }
@@ -270,6 +271,7 @@ impl CommitState {
             pending_statements: 0,
             pending_wal_bytes: 0,
             first_pending_at: None,
+            flushing: false,
             shutdown: false,
             last_error: None,
         }
@@ -402,6 +404,7 @@ pub(super) struct CheckpointWalBoundary {
 pub(crate) struct StoreCommitCoordinator {
     mode: DurabilityMode,
     config: crate::api::GroupCommitOptions,
+    window: Duration,
     wal_path: PathBuf,
     wal: Arc<WalMutex>,
     /// Lock-free front door for writers. Populated alongside
@@ -618,6 +621,14 @@ impl StoreCommitCoordinator {
         ));
         let fsync_count = Arc::new(AtomicU64::new(0));
 
+        let mut effective_config = config;
+        if effective_config.window_ms == 0 {
+            if let Some(ms) = fs_recommended_window_ms {
+                effective_config.window_ms = ms;
+            }
+        }
+        let window = Self::resolve_window(&effective_config);
+
         if matches!(
             mode,
             DurabilityMode::WalDurableGrouped | DurabilityMode::Async
@@ -643,13 +654,6 @@ impl StoreCommitCoordinator {
             // `pending_wal_bytes >= max_wal_bytes`, so the window only
             // delays the leader when the queue is otherwise empty —
             // exactly the case we want to coalesce.
-            let mut effective_config = config;
-            if effective_config.window_ms == 0 {
-                if let Some(ms) = fs_recommended_window_ms {
-                    effective_config.window_ms = ms;
-                }
-            }
-            let window = Self::resolve_window(&effective_config);
             let max_statements = config.max_statements.max(1);
             let max_wal_bytes = config.max_wal_bytes.max(1);
             std::thread::spawn(move || {
@@ -665,9 +669,11 @@ impl StoreCommitCoordinator {
             });
         }
 
+        let wal_starts_empty = initial_current_lsn == reddb_file::WAL_FILE_HEADER_BYTES as u64;
         Ok(Self {
             mode,
             config,
+            window,
             wal_path,
             wal,
             queue,
@@ -677,9 +683,13 @@ impl StoreCommitCoordinator {
             deferred_ownership: parking_lot::Mutex::new(None),
             ownership_bytes: AtomicU64::new(0),
             ownership_last_epoch: AtomicU64::new(0),
-            ownership_wal_state: AtomicU8::new(0),
-            ownership_validated: parking_lot::Mutex::new(None),
-            runtime_wal_state: AtomicU8::new(0),
+            ownership_wal_state: AtomicU8::new(if wal_starts_empty { 1 } else { 0 }),
+            ownership_validated: parking_lot::Mutex::new(if wal_starts_empty {
+                Some((0, initial_current_lsn, 0))
+            } else {
+                None
+            }),
+            runtime_wal_state: AtomicU8::new(if wal_starts_empty { 1 } else { 0 }),
             archive_tap: parking_lot::Mutex::new(None),
         })
     }
@@ -777,10 +787,21 @@ impl StoreCommitCoordinator {
     ///   3. `DEFAULT_ADAPTIVE_WINDOW_US` — adaptive floor for the
     ///      historical zero-default. Set the env var to 0 to opt out.
     pub(super) fn resolve_window(config: &crate::api::GroupCommitOptions) -> Duration {
-        if let Ok(raw) = std::env::var("REDDB_GROUP_COMMIT_WINDOW_US") {
-            if let Ok(parsed) = raw.parse::<u64>() {
-                return Duration::from_micros(parsed);
-            }
+        #[cfg(test)]
+        let env_override = std::env::var("REDDB_GROUP_COMMIT_WINDOW_US")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok());
+        #[cfg(not(test))]
+        let env_override = {
+            static ENV_WINDOW_US: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            *ENV_WINDOW_US.get_or_init(|| {
+                std::env::var("REDDB_GROUP_COMMIT_WINDOW_US")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+            })
+        };
+        if let Some(parsed) = env_override {
+            return Duration::from_micros(parsed);
         }
         if config.window_ms != 0 {
             return Duration::from_millis(config.window_ms);
@@ -1109,15 +1130,29 @@ impl StoreCommitCoordinator {
         let _epoch = self.queue.epoch.read();
         // Set before writing: a failed or uncertain append must never allow
         // checkpoint truncation to discard the ownership journal.
-        self.ownership_wal_state.store(2, Ordering::Release);
+        let prev_ownership_state = self.ownership_wal_state.swap(2, Ordering::AcqRel);
         let length = bytes.len() as u64;
+        let generation = self.wal_generation.load(Ordering::Acquire);
         if matches!(self.mode, DurabilityMode::Strict) {
             let start = self.wal.lock().append_bytes(&bytes)?;
+            if prev_ownership_state == 1 {
+                let mut validated = self.ownership_validated.lock();
+                if matches!(*validated, Some((g, _, 0)) if g == generation) {
+                    *validated = Some((generation, start, 0));
+                }
+            }
             self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
             return self.sync_wal(Some(start + length));
         }
 
         let target = self.queue.enqueue(bytes);
+        if prev_ownership_state == 1 {
+            let start = target.saturating_sub(length);
+            let mut validated = self.ownership_validated.lock();
+            if matches!(*validated, Some((g, _, 0)) if g == generation) {
+                *validated = Some((generation, start, 0));
+            }
+        }
         self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
         let (state_lock, cond) = &*self.state;
         let mut state = state_lock.lock();
@@ -1351,6 +1386,8 @@ impl StoreCommitCoordinator {
         } else {
             wal.truncate()?;
             self.runtime_wal_state.store(1, Ordering::Release);
+            let new_gen = self.wal_generation.load(Ordering::Acquire);
+            *self.ownership_validated.lock() = Some((new_gen, wal.current_lsn(), 0));
         }
         let durable = wal.durable_lsn();
         let current = wal.current_lsn();
@@ -1985,6 +2022,12 @@ impl StoreCommitCoordinator {
                 let wait_started = probe.map(|_| Instant::now());
                 let (state_lock, cond) = &*self.state;
                 let mut state = state_lock.lock();
+                if let Some(err) = state.last_error.clone() {
+                    return Err(io::Error::other(err));
+                }
+                if state.durable_lsn >= target_lsn {
+                    return Ok(());
+                }
                 state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
                 state.pending_statements = state.pending_statements.saturating_add(1);
                 if ready {
@@ -1994,7 +2037,75 @@ impl StoreCommitCoordinator {
                 }
                 state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
                 state.first_pending_at.get_or_insert_with(Instant::now);
-                cond.notify_all();
+
+                // Leader-in-thread direct flush: when the batch is already
+                // formed (`ready`) or group-commit window is zero and no flush
+                // is currently in flight, drain and sync directly on the
+                // caller thread to avoid two OS thread wakeups per commit.
+                if (ready || self.window.is_zero()) && !state.flushing && !state.shutdown {
+                    state.flushing = true;
+                    drop(state);
+
+                    let _epoch = self.queue.epoch.read_recursive();
+                    let batches = self.queue.drain_sorted();
+                    let sync_result = if batches.is_empty() {
+                        Ok(self.wal.lock().durable_lsn())
+                    } else {
+                        let mut wal = self.wal.lock();
+                        let mut write_err: Option<io::Error> = None;
+                        for (_lsn, bytes) in batches {
+                            if let Err(e) = wal.append_bytes(&bytes) {
+                                write_err = Some(e);
+                                break;
+                            }
+                        }
+                        match write_err {
+                            Some(e) => Err(e),
+                            None => {
+                                #[cfg(test)]
+                                let started = probe.map(|_| Instant::now());
+                                wal.sync().map(|_| {
+                                    #[cfg(test)]
+                                    if let (Some(probe), Some(started)) = (probe, started) {
+                                        probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
+                                        super::commit_bench::add_elapsed(
+                                            &probe.wal_sync_ns,
+                                            started,
+                                        );
+                                    }
+                                    self.fsync_count.fetch_add(1, Ordering::Relaxed);
+                                    wal.durable_lsn()
+                                })
+                            }
+                        }
+                    };
+                    let more_pending = self.queue.has_pending();
+
+                    state = state_lock.lock();
+                    state.flushing = false;
+                    match sync_result {
+                        Ok(durable_lsn) => {
+                            state.durable_lsn = durable_lsn;
+                            if !more_pending {
+                                state.pending_statements = 0;
+                                state.pending_wal_bytes = 0;
+                                state.first_pending_at = None;
+                            }
+                            state.last_error = None;
+                            cond.notify_all();
+                            if state.durable_lsn >= target_lsn {
+                                return Ok(());
+                            }
+                        }
+                        Err(err) => {
+                            state.last_error = Some(format!("WAL failed; reopen required: {err}"));
+                            cond.notify_all();
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    cond.notify_all();
+                }
 
                 loop {
                     if let Some(err) = state.last_error.clone() {
@@ -2042,7 +2153,9 @@ impl StoreCommitCoordinator {
             let (target_lsn, started) = {
                 let mut guard = state_lock.lock();
 
-                while !guard.shutdown && guard.pending_target_lsn <= guard.durable_lsn {
+                while !guard.shutdown
+                    && (guard.flushing || guard.pending_target_lsn <= guard.durable_lsn)
+                {
                     cond.wait(&mut guard);
                 }
 
@@ -2098,11 +2211,15 @@ impl StoreCommitCoordinator {
                             break;
                         }
                     }
-                    if guard.pending_target_lsn <= guard.durable_lsn {
+                    if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
                         continue;
                     }
                 }
 
+                if guard.flushing {
+                    continue;
+                }
+                guard.flushing = true;
                 (guard.pending_target_lsn, started)
             };
 
@@ -2160,6 +2277,7 @@ impl StoreCommitCoordinator {
             let more_pending = queue.has_pending();
 
             let mut guard = state_lock.lock();
+            guard.flushing = false;
             match sync_result {
                 Ok(durable_lsn) => {
                     guard.durable_lsn = durable_lsn;

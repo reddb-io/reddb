@@ -323,6 +323,7 @@ pub(super) struct StatementExecutionFrame {
     cache_data_epoch: Option<u64>,
     cache_revision: u64,
     is_volatile_query: bool,
+    has_volatile_plan: bool,
     cache_safe: bool,
     /// Effective tenant captured at frame-build time after WITHIN /
     /// SET LOCAL TENANT / SET TENANT resolution. Stored on the frame
@@ -532,11 +533,16 @@ impl StatementExecutionFrame {
             || graph_insert_xid.is_some()
             || branch.is_some()
             || hidden_writers_only;
+        let has_volatile_plan = match identity_source {
+            StatementIdentity::Text(_) | StatementIdentity::UncachedText(_) => {
+                query_has_volatile_builtin(query) || query_is_ask_statement(query)
+            }
+            StatementIdentity::Expr(_) => true,
+        };
         let (cache_key, is_volatile_query) = match identity_source {
-            StatementIdentity::Text(_) if uses_result_cache => (
-                result_cache_key(query),
-                query_has_volatile_builtin(query) || query_is_ask_statement(query),
-            ),
+            StatementIdentity::Text(_) if uses_result_cache => {
+                (result_cache_key(query), has_volatile_plan)
+            }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from
             // or written to, and `is_volatile_query` is set so
@@ -600,6 +606,7 @@ impl StatementExecutionFrame {
             cache_data_epoch,
             cache_revision,
             is_volatile_query,
+            has_volatile_plan,
             cache_safe,
             effective_scope,
             identity,
@@ -790,7 +797,7 @@ impl StatementExecutionFrame {
         // optimized plan drops the live `$config` resolution, so a later
         // `SET CONFIG` would be ignored and the query would serve a stale value.
         // Re-parse fresh every time so the resolver runs against current state.
-        let bypass_plan_cache = is_insert || self.is_volatile_query;
+        let bypass_plan_cache = is_insert || self.has_volatile_plan;
 
         // Fused normalize+extract: one byte-scan produces both the
         // cache_key AND the literal bindings. Saves a second Lexer

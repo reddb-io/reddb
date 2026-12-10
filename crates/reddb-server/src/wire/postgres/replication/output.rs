@@ -343,9 +343,7 @@ pub(in crate::wire::postgres) async fn start<S: AsyncRead + AsyncWrite + Unpin>(
         let mut ack = slot.confirmed;
         loop {
             match read_frame(&mut reader).await? {
-                FrontendMessage::Unknown { tag: b'd', payload }
-                    if payload.len() == 34 && payload[0] == b'r' =>
-                {
+                FrontendMessage::CopyData(payload) if payload.len() == 34 && payload[0] == b'r' => {
                     let flush =
                         u64::from_be_bytes(payload[9..17].try_into().unwrap()).saturating_sub(1);
                     if flush > delivered.load(Ordering::Acquire) {
@@ -356,9 +354,7 @@ pub(in crate::wire::postgres) async fn start<S: AsyncRead + AsyncWrite + Unpin>(
                         ack = flush;
                     }
                 }
-                FrontendMessage::Unknown { tag: b'c', payload } if payload.is_empty() => {
-                    return Ok(())
-                }
+                FrontendMessage::CopyDone => return Ok(()),
                 FrontendMessage::Terminate => return Err(PgWireError::Eof),
                 _ => return Err(invalid("unexpected logical replication feedback")),
             }

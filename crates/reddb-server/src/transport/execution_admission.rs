@@ -107,6 +107,25 @@ impl ExecutionAdmission {
         self.acquire_inner(true).await
     }
 
+    pub(crate) fn try_acquire_classified(
+        &self,
+        latency_sensitive: bool,
+    ) -> Option<ExecutionPermit> {
+        let bulk_permit = if latency_sensitive {
+            None
+        } else if let Some(semaphore) = &self.inner.bulk_semaphore {
+            Some(Arc::clone(semaphore).try_acquire_owned().ok()?)
+        } else {
+            None
+        };
+        let permit = Arc::clone(&self.inner.semaphore).try_acquire_owned().ok()?;
+        Some(ExecutionPermit {
+            _permit: permit,
+            _bulk_permit: bulk_permit,
+            wait: Duration::ZERO,
+        })
+    }
+
     pub(crate) async fn acquire_classified(
         &self,
         latency_sensitive: bool,

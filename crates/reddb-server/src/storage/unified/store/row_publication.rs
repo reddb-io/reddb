@@ -157,21 +157,18 @@ impl UnifiedStore {
     }
 
     fn row_publication_bytes(&self, rows: &RowPublication) -> Result<u64, StoreError> {
+        let estimate_entity =
+            |collection: &str, entity: &UnifiedEntity, has_metadata: bool| -> u64 {
+                (crate::storage::unified::memory_size::entity_bytes(entity) as u64)
+                    .saturating_add(collection.len() as u64)
+                    .saturating_add(if has_metadata { 128 } else { 64 })
+            };
         let mut bytes = rows
             .inserts
             .iter()
             .chain(&rows.replacements)
             .fold(0u64, |sum, (collection, entity, metadata)| {
-                sum.saturating_add(
-                    StoreWalAction::upsert_entity(
-                        collection,
-                        entity,
-                        metadata.as_ref(),
-                        self.format_version(),
-                    )
-                    .encode()
-                    .len() as u64,
-                )
+                sum.saturating_add(estimate_entity(collection, entity, metadata.is_some()))
             })
             .saturating_add(
                 rows.deletes
@@ -180,25 +177,17 @@ impl UnifiedStore {
                     .sum::<u64>(),
             );
         if let Some(update) = &rows.versioned_update {
-            let metadata =
-                self.try_get_metadata(&update.collection, update.previous.id, usize::MAX)?;
-            for (entity, metadata) in [
-                (&update.previous, metadata.as_ref()),
-                (
-                    &update.replacement,
-                    update.metadata.as_ref().or(metadata.as_ref()),
-                ),
-            ] {
-                let size = StoreWalAction::upsert_entity(
+            bytes = bytes
+                .saturating_add(estimate_entity(
                     &update.collection,
-                    entity,
-                    metadata,
-                    self.format_version(),
-                )
-                .encode()
-                .len() as u64;
-                bytes = bytes.saturating_add(size);
-            }
+                    &update.previous,
+                    update.metadata.is_some(),
+                ))
+                .saturating_add(estimate_entity(
+                    &update.collection,
+                    &update.replacement,
+                    update.metadata.is_some(),
+                ));
         }
         Ok(bytes)
     }
@@ -523,16 +512,7 @@ impl UnifiedStore {
                     )));
                 }
                 let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
-                before.push((
-                    collection.clone(),
-                    id,
-                    StoreWalAction::upsert_entity(
-                        collection,
-                        &entity,
-                        metadata.as_ref(),
-                        self.format_version(),
-                    ),
-                ));
+                before.push((collection.clone(), id, entity, metadata));
             }
         }
         let capture = StoreWalCaptureGuard::begin(session);
@@ -624,7 +604,13 @@ impl UnifiedStore {
                     true,
                 )?;
             }
-            for (collection, id, action) in before {
+            for (collection, id, entity, metadata) in before {
+                let action = StoreWalAction::upsert_entity(
+                    &collection,
+                    &entity,
+                    metadata.as_ref(),
+                    self.format_version(),
+                );
                 self.apply_replayed_action(
                     &StoreWalAction::DeleteEntityRecord {
                         collection: collection.clone(),

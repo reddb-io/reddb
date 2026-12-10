@@ -146,8 +146,9 @@ impl CachedPlan {
 /// picks the entry with the smallest stamp, which is the exact same victim the
 /// old front-of-`Vec` policy would have chosen for any given access sequence.
 pub struct PlanCache {
-    /// Cached plans by key
-    entries: HashMap<String, CachedPlan>,
+    /// Cached plans by key (boxed so the hash table holds 8-byte pointers
+    /// instead of ~2 KiB inline `QueryPlan` ASTs per bucket).
+    entries: HashMap<String, Box<CachedPlan>>,
     /// Monotonic recency clock; larger means more recently used.
     clock: u64,
     /// Maximum cache size
@@ -168,7 +169,7 @@ impl PlanCache {
     pub fn new(capacity: usize) -> Self {
         debug_assert!(capacity > 0, "plan cache capacity must be positive");
         Self {
-            entries: HashMap::with_capacity(capacity),
+            entries: HashMap::new(),
             clock: 0,
             capacity,
             ttl: Duration::from_secs(3600), // 1 hour default TTL
@@ -201,7 +202,7 @@ impl PlanCache {
         if entry.needs_replan() || entry.is_expired(self.ttl) {
             return None;
         }
-        Some(entry)
+        Some(entry.as_ref())
     }
 
     /// Get a cached plan by key
@@ -238,7 +239,7 @@ impl PlanCache {
             entry.lru_seq = seq;
         }
         self.hits += 1;
-        self.entries.get(key)
+        self.entries.get(key).map(|entry| entry.as_ref())
     }
 
     /// Insert a plan into the cache
@@ -255,12 +256,12 @@ impl PlanCache {
 
         // Insert new entry, stamped as most-recently-used.
         plan.lru_seq = self.next_seq();
-        self.entries.insert(key, plan);
+        self.entries.insert(key, Box::new(plan));
     }
 
     /// Remove an entry from the cache
     pub fn remove(&mut self, key: &str) -> Option<CachedPlan> {
-        self.entries.remove(key)
+        self.entries.remove(key).map(|entry| *entry)
     }
 
     /// Invalidate entries matching a predicate

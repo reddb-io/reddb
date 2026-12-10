@@ -1215,7 +1215,7 @@ impl RedDBRuntime {
         // assignments into `body` as patch operations so dotted paths update
         // nested JSON instead of becoming literal top-level keys.
         let declared_model = db
-            .collection_contract(&collection)
+            .collection_contract_arc(&collection)
             .map(|contract| contract.declared_model);
         let is_document_collection = matches!(
             declared_model,

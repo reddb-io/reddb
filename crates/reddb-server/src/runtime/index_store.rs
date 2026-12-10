@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::storage::unified::bitmap_index::BitmapIndexManager;
 use crate::storage::unified::entity::EntityId;
-use crate::storage::unified::hash_index::{HashIndexConfig, HashIndexManager};
+use crate::storage::unified::hash_index::{CompactPostings, HashIndexConfig, HashIndexManager};
 use reddb_types::{value_to_canonical_key, CanonicalKey, CanonicalKeyFamily, Value};
 
 pub(crate) mod candidates;
@@ -78,8 +78,8 @@ fn btree_entry_bytes<'a>(
 /// because BTree seeks are exact on the canonical key. Range scans are only
 /// enabled when every indexed value for the column belongs to the same family.
 pub struct SortedColumnIndex {
-    /// Sorted entries: canonical key → entity IDs
-    entries: BTreeMap<CanonicalKey, Vec<EntityId>>,
+    /// Sorted entries: canonical key → compact posting list
+    entries: BTreeMap<CanonicalKey, CompactPostings>,
     entry_memory_bytes: usize,
     /// Family seen in this index. Mixed families keep exact lookup safe but
     /// disable range pushdown.
@@ -286,7 +286,7 @@ impl SortedColumnIndex {
         let mut result = Vec::with_capacity(limit.min(sorted_vals.len() * 4));
         'outer: for key in &sorted_vals {
             if let Some(ids) = self.entries.get(key) {
-                for &id in ids {
+                for &id in ids.iter() {
                     result.push(id);
                     if result.len() >= limit {
                         break 'outer;
@@ -312,7 +312,7 @@ impl SortedColumnIndex {
         let mut result = Vec::with_capacity(limit.min(sorted_vals.len() * 4));
         'outer: for key in &sorted_vals {
             if let Some(ids) = self.entries.get(key) {
-                for &id in ids {
+                for &id in ids.iter() {
                     if filter_set.contains(&id.raw()) {
                         result.push(id);
                         if result.len() >= limit {
@@ -363,7 +363,7 @@ impl SortedColumnIndex {
     {
         let mut result = Vec::new();
         for ids in self.entries.range(range).map(|(_, ids)| ids) {
-            result.extend_from_slice(ids);
+            result.extend_from_slice(ids.as_slice());
         }
         result
     }
@@ -374,7 +374,7 @@ impl SortedColumnIndex {
     {
         let mut result = Vec::with_capacity(limit.min(512));
         'outer: for ids in self.entries.range(range).map(|(_, ids)| ids) {
-            for &id in ids {
+            for &id in ids.iter() {
                 result.push(id);
                 if result.len() >= limit {
                     break 'outer;
@@ -406,7 +406,7 @@ impl SortedColumnIndex {
         }
         let mut result = Vec::new();
         'outer: for ids in self.entries.range(range).map(|(_, ids)| ids) {
-            for &id in ids {
+            for &id in ids.iter() {
                 if filter_set.contains(&id.raw()) {
                     result.push(id);
                     if result.len() >= limit {
@@ -419,16 +419,102 @@ impl SortedColumnIndex {
     }
 }
 
+/// Compact composite key for [`SortedCompositeIndex`].
+///
+/// Two-column composite indexes (the overwhelmingly common case, e.g.
+/// `(account_id, created_at)`) store both `CanonicalKey` elements inline with
+/// zero heap allocation per indexed row; other arities (including 1-column
+/// prefix seeks) use an exact-sized `Box<[CanonicalKey]>`.
+#[derive(Debug, Clone)]
+enum CompositeKey {
+    Pair([CanonicalKey; 2]),
+    Many(Box<[CanonicalKey]>),
+}
+
+impl CompositeKey {
+    #[inline]
+    fn from_vec(mut keys: Vec<CanonicalKey>) -> Self {
+        if keys.len() == 2 {
+            let second = keys.pop().expect("len == 2");
+            let first = keys.pop().expect("len == 2");
+            Self::Pair([first, second])
+        } else {
+            Self::Many(keys.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn from_prefix_and_tail(prefix: &[CanonicalKey], tail: CanonicalKey) -> Self {
+        if prefix.len() == 1 {
+            Self::Pair([prefix[0].clone(), tail])
+        } else {
+            let mut key = Vec::with_capacity(prefix.len() + 1);
+            key.extend_from_slice(prefix);
+            key.push(tail);
+            Self::from_vec(key)
+        }
+    }
+
+    #[inline]
+    fn from_slice(keys: &[CanonicalKey]) -> Self {
+        if keys.len() == 2 {
+            Self::Pair([keys[0].clone(), keys[1].clone()])
+        } else {
+            Self::Many(keys.to_vec().into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[CanonicalKey] {
+        match self {
+            Self::Pair(pair) => pair.as_slice(),
+            Self::Many(slice) => slice,
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> std::slice::Iter<'_, CanonicalKey> {
+        self.as_slice().iter()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl PartialEq for CompositeKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for CompositeKey {}
+
+impl PartialOrd for CompositeKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompositeKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
 /// In-memory sorted index over a TUPLE of canonical keys — the composite
 /// index used to accelerate `WHERE col_a = X AND col_b > Y LIMIT N` style
 /// queries where a single-column index would force a post-filter scan.
 ///
-/// Ordering is the lexicographic ordering of the underlying `Vec<CanonicalKey>`
-/// (Rust's derived `Ord` on `Vec` compares element-by-element), which
+/// Ordering is lexicographic over the key tuple (`&[CanonicalKey]`), which
 /// matches how PostgreSQL's multi-column B-tree behaves for prefix-seek
 /// + trailing-range queries.
 pub struct SortedCompositeIndex {
-    entries: BTreeMap<Vec<CanonicalKey>, Vec<EntityId>>,
+    entries: BTreeMap<CompositeKey, CompactPostings>,
     entry_memory_bytes: usize,
 }
 
@@ -441,6 +527,10 @@ impl SortedCompositeIndex {
     }
 
     pub fn insert(&mut self, key: Vec<CanonicalKey>, entity_id: EntityId) {
+        self.insert_key(CompositeKey::from_vec(key), entity_id);
+    }
+
+    fn insert_key(&mut self, key: CompositeKey, entity_id: EntityId) {
         let entry = self.entries.entry(key);
         if let std::collections::btree_map::Entry::Vacant(ref entry) = entry {
             self.entry_memory_bytes += btree_entry_bytes(entry.key().iter(), 0);
@@ -453,23 +543,47 @@ impl SortedCompositeIndex {
         self.entries.values().map(|v| v.len()).sum()
     }
 
+    fn extract_composite_key(
+        columns: &[String],
+        fields: &[(String, Value)],
+    ) -> Option<CompositeKey> {
+        if columns.len() == 2 {
+            let v0 = fields
+                .iter()
+                .find(|(name, _)| name == &columns[0])
+                .map(|(_, v)| v)?;
+            let CanonicalizedValue::Exact(k0) = classify_sorted_value(v0) else {
+                return None;
+            };
+            let v1 = fields
+                .iter()
+                .find(|(name, _)| name == &columns[1])
+                .map(|(_, v)| v)?;
+            let CanonicalizedValue::Exact(k1) = classify_sorted_value(v1) else {
+                return None;
+            };
+            return Some(CompositeKey::Pair([k0, k1]));
+        }
+        let mut tuple = Vec::with_capacity(columns.len());
+        for column in columns {
+            let (_, value) = fields.iter().find(|(name, _)| name == column)?;
+            let CanonicalizedValue::Exact(key) = classify_sorted_value(value) else {
+                return None;
+            };
+            tuple.push(key);
+        }
+        Some(CompositeKey::from_vec(tuple))
+    }
+
     fn insert_fields(
         &mut self,
         columns: &[String],
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) {
-        let mut tuple = Vec::with_capacity(columns.len());
-        for column in columns {
-            let Some((_, value)) = fields.iter().find(|(name, _)| name == column) else {
-                return;
-            };
-            let CanonicalizedValue::Exact(key) = classify_sorted_value(value) else {
-                return;
-            };
-            tuple.push(key);
+        if let Some(key) = Self::extract_composite_key(columns, fields) {
+            self.insert_key(key, entity_id);
         }
-        self.insert(tuple, entity_id);
     }
 
     /// Approximate resident bytes (ADR 0073 §2). Every column of the composite
@@ -495,14 +609,12 @@ impl SortedCompositeIndex {
         if limit == 0 {
             return Vec::new();
         }
-        let mut low_key = prefix.to_vec();
-        low_key.push(low);
-        let mut high_key = prefix.to_vec();
-        high_key.push(high);
+        let low_key = CompositeKey::from_prefix_and_tail(prefix, low);
+        let high_key = CompositeKey::from_prefix_and_tail(prefix, high);
         let mut out = Vec::with_capacity(limit.min(128));
         for (_, ids) in self.entries.range(low_key..=high_key) {
-            for id in ids {
-                out.push(*id);
+            for &id in ids.iter() {
+                out.push(id);
                 if out.len() >= limit {
                     return out;
                 }
@@ -519,17 +631,15 @@ impl SortedCompositeIndex {
         if limit == 0 || prefix.is_empty() {
             return Vec::new();
         }
-        // Low = prefix itself; high = prefix with one extra component that
-        // is guaranteed to be > than any "same-prefix" key. We use the
-        // half-open upper bound trick with BTreeMap::range(low..upper).
-        let low = prefix.to_vec();
+        let low = CompositeKey::from_slice(prefix);
         let mut out = Vec::with_capacity(limit.min(128));
-        for (k, ids) in self.entries.range(low.clone()..) {
-            if k.len() < prefix.len() || &k[..prefix.len()] != prefix {
+        for (k, ids) in self.entries.range(low..) {
+            let slice = k.as_slice();
+            if slice.len() < prefix.len() || &slice[..prefix.len()] != prefix {
                 break;
             }
-            for id in ids {
-                out.push(*id);
+            for &id in ids.iter() {
+                out.push(id);
                 if out.len() >= limit {
                     return out;
                 }
@@ -553,12 +663,8 @@ impl SortedCompositeIndex {
         if dst.is_empty() || low > high {
             return (0, true);
         }
-        let mut low_key = Vec::with_capacity(prefix.len() + 1);
-        low_key.extend_from_slice(prefix);
-        low_key.push(low);
-        let mut high_key = Vec::with_capacity(prefix.len() + 1);
-        high_key.extend_from_slice(prefix);
-        high_key.push(high);
+        let low_key = CompositeKey::from_prefix_and_tail(prefix, low);
+        let high_key = CompositeKey::from_prefix_and_tail(prefix, high);
 
         let mut skipped = 0usize;
         let mut copied = 0usize;
@@ -579,7 +685,7 @@ impl SortedCompositeIndex {
             }
         } else {
             for (_, ids) in range {
-                for &id in ids {
+                for &id in ids.iter() {
                     if skipped < skip {
                         skipped += 1;
                         continue;
@@ -635,21 +741,11 @@ impl SortedIndexManager {
     ) -> usize {
         let mut index = SortedCompositeIndex::new();
         let mut count = 0;
-        'entity: for (eid, fields) in entities {
-            let mut tuple: Vec<CanonicalKey> = Vec::with_capacity(columns.len());
-            for col in columns {
-                let found = fields.iter().find(|(name, _)| name == col);
-                let key = match found {
-                    Some((_, val)) => match classify_sorted_value(val) {
-                        CanonicalizedValue::Exact(k) => k,
-                        CanonicalizedValue::Unsupported => continue 'entity,
-                    },
-                    None => continue 'entity,
-                };
-                tuple.push(key);
+        for (eid, fields) in entities {
+            if let Some(key) = SortedCompositeIndex::extract_composite_key(columns, fields) {
+                index.insert_key(key, *eid);
+                count += 1;
             }
-            index.insert(tuple, *eid);
-            count += 1;
         }
         write_unpoisoned(&self.composite).insert((collection.to_string(), columns.to_vec()), index);
         count
@@ -719,22 +815,8 @@ impl SortedIndexManager {
         old_fields: &[(String, Value)],
         new_fields: &[(String, Value)],
     ) {
-        let build_tuple = |fields: &[(String, Value)]| -> Option<Vec<CanonicalKey>> {
-            let mut tuple = Vec::with_capacity(columns.len());
-            for col in columns {
-                let val = fields
-                    .iter()
-                    .find(|(name, _)| name == col)
-                    .map(|(_, v)| v)?;
-                match classify_sorted_value(val) {
-                    CanonicalizedValue::Exact(k) => tuple.push(k),
-                    CanonicalizedValue::Unsupported => return None,
-                }
-            }
-            Some(tuple)
-        };
-        let old_tuple = build_tuple(old_fields);
-        let new_tuple = build_tuple(new_fields);
+        let old_tuple = SortedCompositeIndex::extract_composite_key(columns, old_fields);
+        let new_tuple = SortedCompositeIndex::extract_composite_key(columns, new_fields);
         if old_tuple == new_tuple {
             return;
         }
@@ -755,7 +837,7 @@ impl SortedIndexManager {
             }
         }
         if let Some(new) = new_tuple {
-            idx.insert(new, entity_id);
+            idx.insert_key(new, entity_id);
         }
     }
 

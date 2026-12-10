@@ -229,6 +229,10 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     /// Probed filesystem characteristics governing write-through, preallocation
     /// caps, CoW avoidance, and volatile-FS sync elision.
     fs_profile: reddb_file::FsProfile,
+    /// VFS handle and path retained for buffered zero-fill extensions on V4
+    /// write-through WALs without issuing dozens of synchronous FUA writes.
+    vfs: V,
+    path: std::path::PathBuf,
     /// True if `FS_NOCOW_FL` was successfully applied on a fresh Btrfs WAL file
     /// (or not needed because the filesystem is non-CoW).
     fua_effective: bool,
@@ -272,7 +276,7 @@ impl<V: Vfs> WalWriter<V> {
             return Ok(());
         }
         raw.seek(SeekFrom::Start(start))?;
-        let zeros = [0u8; 64 * 1024];
+        let zeros = [0u8; 256 * 1024];
         let mut remaining = end - start;
         while remaining > 0 {
             let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
@@ -445,6 +449,8 @@ impl<V: Vfs> WalWriter<V> {
             preallocated_v4,
             synced_vdl_len,
             fs_profile,
+            vfs,
+            path: path.to_path_buf(),
             fua_effective,
             #[cfg(test)]
             last_sync_method: None,
@@ -488,11 +494,33 @@ impl<V: Vfs> WalWriter<V> {
         let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
         let old_vdl = self.synced_vdl_len;
         let resume_pos = self.current_lsn;
+        let growth = target.saturating_sub(old_vdl);
+        let zeroed_buffered = if self.file.get_ref().is_write_through() && growth > 64 * 1024 {
+            // Avoid issuing dozens of sequential synchronous FUA writes to
+            // zero-extend a multi-MiB V4 growth step: write zeros through a
+            // buffered handle into the page cache and flush durably once via
+            // `sync_all()` below (identical crash-safety before `synced_vdl_len`
+            // advances).
+            match self.vfs.open(&self.path, OpenMode::create_keep()) {
+                Ok(mut buffered) => {
+                    Self::zero_fill_range(&mut buffered, old_vdl, target)?;
+                    if !self.fs_profile.is_volatile {
+                        buffered.sync_all()?;
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
         {
             let raw = self.file.get_mut();
-            Self::zero_fill_range(raw, old_vdl, target)?;
-            if !self.fs_profile.is_volatile {
-                raw.sync_all()?;
+            if !zeroed_buffered {
+                Self::zero_fill_range(raw, old_vdl, target)?;
+                if !self.fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
             }
             raw.seek(SeekFrom::Start(resume_pos))?;
         }

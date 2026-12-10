@@ -165,10 +165,182 @@ pub(crate) struct JoinHashCandidates {
     pub(crate) _reservation: Box<dyn Send + Sync>,
 }
 
+/// Compact posting list for resident hash and sorted secondary indexes.
+///
+/// Unique and single-match keys store their single `EntityId` inline (16 bytes
+/// total, zero heap allocation) instead of allocating a `Vec<EntityId>` (24 B
+/// inline + 32–48 B heap block per unique key).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum CompactPostings {
+    #[default]
+    Empty,
+    One(EntityId),
+    Many(Box<Vec<EntityId>>),
+}
+
+impl CompactPostings {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[EntityId] {
+        match self {
+            Self::Empty => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, EntityId> {
+        self.as_slice().iter()
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, target: &EntityId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(id) => id == target,
+            Self::Many(ids) => ids.contains(target),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, id: EntityId) {
+        match self {
+            Self::Empty => *self = Self::One(id),
+            Self::One(existing) => {
+                let first = *existing;
+                *self = Self::Many(Box::new(vec![first, id]));
+            }
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove_first(&mut self, target: EntityId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => {
+                if *existing == target {
+                    *self = Self::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(ids) => {
+                if let Some(pos) = ids.iter().position(|id| *id == target) {
+                    ids.swap_remove(pos);
+                    match ids.len() {
+                        0 => *self = Self::Empty,
+                        1 => *self = Self::One(ids[0]),
+                        _ => {}
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&EntityId) -> bool,
+    {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if !keep(existing) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(ids) => {
+                ids.retain(keep);
+                match ids.len() {
+                    0 => *self = Self::Empty,
+                    1 => *self = Self::One(ids[0]),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Inline-small byte key for `HashIndex` (24 bytes, same stack footprint as
+/// `Vec<u8>`, zero heap allocation for every key ≤ 22 bytes — covering all
+/// integer, bigint, float, timestamp, UUID and short-text PKs).
+#[derive(Debug, Clone)]
+enum InlineIndexKey {
+    Inline { len: u8, bytes: [u8; 22] },
+    Heap(Box<[u8]>),
+}
+
+impl InlineIndexKey {
+    #[inline]
+    fn from_vec(key: Vec<u8>) -> Self {
+        if key.len() <= 22 {
+            let mut bytes = [0u8; 22];
+            bytes[..key.len()].copy_from_slice(&key);
+            Self::Inline {
+                len: key.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(key.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(boxed) => boxed,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for InlineIndexKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for InlineIndexKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for InlineIndexKey {}
+
+impl std::hash::Hash for InlineIndexKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
 /// A single hash index on one or more columns
 pub struct HashIndex {
     /// Maps key bytes → set of entity IDs
-    entries: HashMap<Vec<u8>, Vec<EntityId>>,
+    entries: HashMap<InlineIndexKey, CompactPostings>,
     paged: Option<Arc<dyn PagedHashIndex>>,
     /// Whether this index enforces uniqueness
     pub unique: bool,
@@ -197,7 +369,10 @@ impl HashIndex {
             return Ok(());
         }
         let key_bytes = key.len();
-        let entry = self.entries.entry(key).or_default();
+        let entry = self
+            .entries
+            .entry(InlineIndexKey::from_vec(key))
+            .or_default();
         if self.unique && !entry.is_empty() {
             return Err(HashIndexError::DuplicateKey);
         }
@@ -220,8 +395,7 @@ impl HashIndex {
     /// Remove a specific entity ID from a key.
     pub fn remove(&mut self, key: &[u8], entity_id: EntityId) -> bool {
         if let Some(ids) = self.entries.get_mut(key) {
-            if let Some(pos) = ids.iter().position(|id| *id == entity_id) {
-                ids.swap_remove(pos);
+            if ids.remove_first(entity_id) {
                 self.key_count -= 1;
                 self.entry_memory_bytes -= std::mem::size_of::<EntityId>();
                 if ids.is_empty() {
@@ -237,8 +411,7 @@ impl HashIndex {
     /// Remove all entries for an entity ID (slower — scans all keys).
     pub fn remove_entity(&mut self, entity_id: EntityId) {
         self.entries.retain(|key, ids| {
-            if let Some(pos) = ids.iter().position(|id| *id == entity_id) {
-                ids.swap_remove(pos);
+            if ids.remove_first(entity_id) {
                 self.key_count -= 1;
                 self.entry_memory_bytes -= std::mem::size_of::<EntityId>();
             }

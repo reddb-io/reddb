@@ -517,21 +517,34 @@ pub(crate) fn estimate_timeseries_point_growth(
 }
 
 pub(crate) fn estimate_index_growth(rows: &[Vec<(String, Value)>], columns: &[String]) -> u64 {
-    rows.iter()
-        .map(|fields| {
-            INDEX_ENTRY_BYTES.saturating_add(
-                columns
-                    .iter()
-                    .filter_map(|column| {
-                        fields
-                            .iter()
-                            .find(|(name, _)| name == column)
-                            .map(|(_, value)| estimate_value_bytes(value))
-                    })
-                    .fold(0, u64::saturating_add),
-            )
-        })
-        .fold(0, u64::saturating_add)
+    estimate_index_growth_iter(rows.iter().map(Vec::as_slice), columns)
+}
+
+pub(crate) fn estimate_index_growth_for_entities(
+    rows: &[(crate::storage::unified::EntityId, Vec<(String, Value)>)],
+    columns: &[String],
+) -> u64 {
+    estimate_index_growth_iter(rows.iter().map(|(_, fields)| fields.as_slice()), columns)
+}
+
+fn estimate_index_growth_iter<'a>(
+    rows: impl Iterator<Item = &'a [(String, Value)]>,
+    columns: &[String],
+) -> u64 {
+    rows.map(|fields| {
+        INDEX_ENTRY_BYTES.saturating_add(
+            columns
+                .iter()
+                .filter_map(|column| {
+                    fields
+                        .iter()
+                        .find(|(name, _)| name == column)
+                        .map(|(_, value)| estimate_value_bytes(value))
+                })
+                .fold(0, u64::saturating_add),
+        )
+    })
+    .fold(0, u64::saturating_add)
 }
 
 fn estimate_value_bytes(value: &Value) -> u64 {

@@ -1811,12 +1811,25 @@ impl UnifiedStore {
         ) {
             pager_config.double_write = false;
         }
+        let existed_before = path.exists();
         let pager_open_started = std::time::Instant::now();
-        let pager = Pager::open(path, pager_config)
+        let pager = Pager::open(path, pager_config.clone())
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         pager
             .enable_deferred_reclamation()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        // Brand-new paged stores start with proof-verified immutable bases from
+        // row #1 so bulk/OLTP inserts go straight through the durable WAL
+        // instead of mutating a throwaway unverified B-tree in PageCache that
+        // would later trigger an 80-fsync guarded DWB flush on first checkpoint.
+        if !existed_before && !pager_config.read_only && pager_config.double_write {
+            pager
+                .fence_required_capabilities(
+                    reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
+                        | reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION,
+                )
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        }
         trace_startup_phase(path, "paged_pager_open", pager_open_started);
 
         let header = pager
@@ -2969,11 +2982,16 @@ impl UnifiedStore {
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
             .unwrap_or(0);
 
-        // When compacting the whole database with no pending retired trees,
-        // pass 0 immediately calls `persist_checkpoint(..., Some("*"))`, which
-        // flushes every dirty collection and builds compact proof-verified
-        // trees in one epoch instead of running a separate full entry persist.
-        let need_entry_persist = target.is_some() || !self.retired_btrees.lock().is_empty();
+        // When compacting the whole database with no pending unpublished retired
+        // trees, pass 0 immediately calls `persist_checkpoint(..., Some("*"))`,
+        // which flushes every dirty collection, reclaims any already-published
+        // retired trees, and builds compact proof-verified trees in one epoch.
+        let need_entry_persist = target.is_some()
+            || self
+                .retired_btrees
+                .lock()
+                .iter()
+                .any(|entry| !entry.published);
         if need_entry_persist {
             self.persist()?;
         }
@@ -3259,6 +3277,16 @@ impl UnifiedStore {
                 has_unprojected_rows: false,
                 publication_deferral: None,
             };
+            if manager.count() == 0
+                && !manager.has_backing()
+                && btree_indices
+                    .get(name)
+                    .is_none_or(|tree| tree.root_page_id() == 0)
+            {
+                collection_roots.push((name.clone(), 0));
+                checkpoint_versions.insert(name.clone(), version);
+                continue;
+            }
             if let (Some(previous), Some(tree)) = (
                 previous_versions.get(name).filter(|_| !repack),
                 btree_indices

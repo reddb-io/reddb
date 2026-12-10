@@ -433,7 +433,14 @@ impl RedDBRuntime {
                     .as_millis(),
                 probabilistic: super::probabilistic_store::ProbabilisticStore::new(),
                 index_store: super::index_store::IndexStore::new(),
-                cdc: crate::replication::cdc::CdcBuffer::new(100_000),
+                cdc: crate::replication::cdc::CdcBuffer::new(
+                    match options.storage_profile.deploy_profile {
+                        crate::storage::DeployProfile::Embedded
+                        | crate::storage::DeployProfile::Serverless => 4_096,
+                        crate::storage::DeployProfile::PrimaryReplica
+                        | crate::storage::DeployProfile::Cluster => 100_000,
+                    },
+                ),
                 checkpoint_projection_stats: super::CheckpointProjectionStats::default(),
                 scrub_state: parking_lot::Mutex::new(super::ScrubRuntimeState::default()),
                 checkpoint_columnar_emission_budget_chunks: options

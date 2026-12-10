@@ -1,30 +1,383 @@
-//! CSV transfer over PG-wire. Filesystem COPY keeps its existing native syntax.
+//! Streaming `COPY ... FROM STDIN` and `COPY (...) TO STDOUT` over PGWire.
+//!
+//! Supports PostgreSQL `FORMAT text` (default, tab-delimited with `\N` NULLs
+//! and standard backslash escapes) and `FORMAT csv` (RFC-4180 / PG quoting,
+//! custom `DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE`, `ENCODING`), both
+//! modern parenthesized `WITH (...)` / `(...)` syntax and legacy `psql` syntax.
+//! Filesystem `COPY` keeps its existing native SQL handler.
+
 use super::protocol::{read_frame, write_frame, BackendMessage, FrontendMessage, PgWireError};
 use super::server::{
     classify_sqlstate, execute_with_pg_auth_context, run_runtime_blocking, send_error,
     PgAuthContext,
 };
 use super::types::value_to_pg_wire_bytes;
+use crate::application::entity::{CreateRowInput, CreateRowsBatchInput};
 use crate::runtime::RedDBRuntime;
 use reddb_rql::ast::{InsertEntityType, InsertQuery, QueryExpr};
 use reddb_rql::{Lexer, Token};
-use reddb_types::Value;
+use reddb_types::{DataType, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_IMPORT_CELLS: usize = 100_000;
+/// Upper bound on streamed payload bytes for a single COPY FROM STDIN call
+/// (128 MiB). Memory admission still bounds live resident memory below the
+/// server budget.
+const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
 
-enum CopyCommand<'a> {
-    Import { table: String, columns: Vec<String> },
-    Export(&'a str),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyFormat {
+    Text,
+    Csv,
 }
 
-fn identifier(token: &Token) -> Option<String> {
-    match token {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopyOptions {
+    format: CopyFormat,
+    delimiter: u8,
+    null_string: String,
+    header: bool,
+    quote: u8,
+    escape: u8,
+}
+
+impl CopyOptions {
+    fn defaults_for(format: CopyFormat) -> Self {
+        match format {
+            CopyFormat::Text => Self {
+                format,
+                delimiter: b'\t',
+                null_string: "\\N".to_string(),
+                header: false,
+                quote: b'"',
+                escape: b'"',
+            },
+            CopyFormat::Csv => Self {
+                format,
+                delimiter: b',',
+                null_string: String::new(),
+                header: false,
+                quote: b'"',
+                escape: b'"',
+            },
+        }
+    }
+}
+
+enum CopyCommand<'a> {
+    Import {
+        table: String,
+        columns: Vec<String>,
+        options: CopyOptions,
+    },
+    Export {
+        query: &'a str,
+        options: CopyOptions,
+    },
+}
+
+fn identifier(sql: &str, spanned: &reddb_rql::lexer::Spanned) -> Option<String> {
+    match &spanned.token {
         Token::Ident(name) => Some(name.to_ascii_lowercase()),
         Token::QuotedIdent(name) => Some(name.clone()),
+        Token::String(_)
+        | Token::Integer(_)
+        | Token::Float(_)
+        | Token::Comma
+        | Token::LParen
+        | Token::RParen
+        | Token::Dot
+        | Token::Eof => None,
+        _ => {
+            let start = spanned.start.offset as usize;
+            let end = spanned.end.offset as usize;
+            let raw = sql.get(start..end)?;
+            let mut chars = raw.chars();
+            let first = chars.next()?;
+            if (first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                Some(raw.to_ascii_lowercase())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn keyword_or_ident(sql: &str, spanned: &reddb_rql::lexer::Spanned) -> Option<String> {
+    identifier(sql, spanned).map(|s| s.to_ascii_lowercase())
+}
+
+fn single_ascii_byte(value: &str, option: &'static str) -> Result<u8, &'static str> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 1 || bytes[0] == b'\r' || bytes[0] == b'\n' || bytes[0] == 0 {
+        return Err(option);
+    }
+    Ok(bytes[0])
+}
+
+fn parse_bool_option(token: &Token) -> Option<bool> {
+    match token {
+        Token::True => Some(true),
+        Token::False => Some(false),
+        Token::Integer(1) => Some(true),
+        Token::Integer(0) => Some(false),
+        Token::Ident(s) | Token::String(s) => match s.to_ascii_lowercase().as_str() {
+            "true" | "t" | "on" | "1" | "yes" => Some(true),
+            "false" | "f" | "off" | "0" | "no" => Some(false),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+fn parse_copy_options(
+    sql: &str,
+    tokens: &[reddb_rql::lexer::Spanned],
+) -> Result<CopyOptions, &'static str> {
+    let mut format = CopyFormat::Text;
+    let mut delimiter: Option<u8> = None;
+    let mut null_string: Option<String> = None;
+    let mut header = false;
+    let mut quote: Option<u8> = None;
+    let mut escape: Option<u8> = None;
+
+    if tokens.is_empty() {
+        return Ok(CopyOptions::defaults_for(CopyFormat::Text));
+    }
+
+    let mut slice = tokens;
+    if slice.first().is_some_and(|t| t.token == Token::With) {
+        slice = &slice[1..];
+        if slice.is_empty() {
+            return Err("COPY WITH requires options");
+        }
+    }
+
+    if slice.first().is_some_and(|t| t.token == Token::LParen) {
+        let [_, inner @ .., close] = slice else {
+            return Err("unterminated COPY option list");
+        };
+        if close.token != Token::RParen {
+            return Err("unterminated COPY option list");
+        }
+        let mut idx = 0;
+        while idx < inner.len() {
+            let name = keyword_or_ident(sql, &inner[idx]).ok_or("invalid COPY option name")?;
+            idx += 1;
+            match name.as_str() {
+                "format" => {
+                    let val = inner
+                        .get(idx)
+                        .and_then(|t| match &t.token {
+                            Token::String(s) => Some(s.to_ascii_lowercase()),
+                            _ => keyword_or_ident(sql, t),
+                        })
+                        .ok_or("COPY FORMAT requires text or csv")?;
+                    idx += 1;
+                    format = match val.as_str() {
+                        "text" => CopyFormat::Text,
+                        "csv" => CopyFormat::Csv,
+                        "binary" => return Err("COPY FORMAT binary is not supported"),
+                        _ => return Err("unsupported COPY FORMAT"),
+                    };
+                }
+                "delimiter" => {
+                    let Token::String(ref s) = inner
+                        .get(idx)
+                        .ok_or("COPY DELIMITER requires a string")?
+                        .token
+                    else {
+                        return Err("COPY DELIMITER requires a single-character string");
+                    };
+                    idx += 1;
+                    delimiter = Some(single_ascii_byte(
+                        s.as_str(),
+                        "COPY DELIMITER must be a single ASCII character",
+                    )?);
+                }
+                "null" => {
+                    let Token::String(ref s) =
+                        inner.get(idx).ok_or("COPY NULL requires a string")?.token
+                    else {
+                        return Err("COPY NULL requires a string literal");
+                    };
+                    idx += 1;
+                    null_string = Some(s.clone());
+                }
+                "header" => {
+                    if let Some(tok) = inner.get(idx) {
+                        if tok.token == Token::Comma {
+                            header = true;
+                        } else if let Some(flag) = parse_bool_option(&tok.token) {
+                            header = flag;
+                            idx += 1;
+                        } else {
+                            return Err("COPY HEADER requires a boolean value");
+                        }
+                    } else {
+                        header = true;
+                    }
+                }
+                "quote" => {
+                    let Token::String(ref s) =
+                        inner.get(idx).ok_or("COPY QUOTE requires a string")?.token
+                    else {
+                        return Err("COPY QUOTE requires a single-character string");
+                    };
+                    idx += 1;
+                    quote = Some(single_ascii_byte(
+                        s.as_str(),
+                        "COPY QUOTE must be a single ASCII character",
+                    )?);
+                }
+                "escape" => {
+                    let Token::String(ref s) =
+                        inner.get(idx).ok_or("COPY ESCAPE requires a string")?.token
+                    else {
+                        return Err("COPY ESCAPE requires a single-character string");
+                    };
+                    idx += 1;
+                    escape = Some(single_ascii_byte(
+                        s.as_str(),
+                        "COPY ESCAPE must be a single ASCII character",
+                    )?);
+                }
+                "encoding" => {
+                    let Token::String(ref s) = inner
+                        .get(idx)
+                        .ok_or("COPY ENCODING requires a string")?
+                        .token
+                    else {
+                        return Err("COPY ENCODING requires a string literal");
+                    };
+                    idx += 1;
+                    let enc = s.to_ascii_lowercase();
+                    if enc != "utf8" && enc != "utf-8" {
+                        return Err("COPY ENCODING currently supports only UTF8");
+                    }
+                }
+                _ => return Err("unsupported COPY option"),
+            }
+            if idx < inner.len() {
+                if inner[idx].token != Token::Comma {
+                    return Err("expected comma between COPY options");
+                }
+                idx += 1;
+                if idx == inner.len() {
+                    return Err("trailing comma in COPY options");
+                }
+            }
+        }
+    } else {
+        // Legacy PostgreSQL syntax: `[CSV] [HEADER] [DELIMITER [AS] 'c'] [NULL [AS] 's'] ...`
+        let mut idx = 0;
+        while idx < slice.len() {
+            let name = keyword_or_ident(sql, &slice[idx]).ok_or("invalid legacy COPY option")?;
+            idx += 1;
+            match name.as_str() {
+                "csv" => format = CopyFormat::Csv,
+                "binary" => return Err("COPY FORMAT binary is not supported"),
+                "header" => header = true,
+                "delimiter" => {
+                    if slice.get(idx).is_some_and(|t| t.token == Token::As) {
+                        idx += 1;
+                    }
+                    let Token::String(ref s) = slice
+                        .get(idx)
+                        .ok_or("COPY DELIMITER requires a string")?
+                        .token
+                    else {
+                        return Err("COPY DELIMITER requires a single-character string");
+                    };
+                    idx += 1;
+                    delimiter = Some(single_ascii_byte(
+                        s.as_str(),
+                        "COPY DELIMITER must be a single ASCII character",
+                    )?);
+                }
+                "null" => {
+                    if slice.get(idx).is_some_and(|t| t.token == Token::As) {
+                        idx += 1;
+                    }
+                    let Token::String(ref s) =
+                        slice.get(idx).ok_or("COPY NULL requires a string")?.token
+                    else {
+                        return Err("COPY NULL requires a string literal");
+                    };
+                    idx += 1;
+                    null_string = Some(s.clone());
+                }
+                "quote" => {
+                    if slice.get(idx).is_some_and(|t| t.token == Token::As) {
+                        idx += 1;
+                    }
+                    let Token::String(ref s) =
+                        slice.get(idx).ok_or("COPY QUOTE requires a string")?.token
+                    else {
+                        return Err("COPY QUOTE requires a single-character string");
+                    };
+                    idx += 1;
+                    quote = Some(single_ascii_byte(
+                        s.as_str(),
+                        "COPY QUOTE must be a single ASCII character",
+                    )?);
+                }
+                "escape" => {
+                    if slice.get(idx).is_some_and(|t| t.token == Token::As) {
+                        idx += 1;
+                    }
+                    let Token::String(ref s) =
+                        slice.get(idx).ok_or("COPY ESCAPE requires a string")?.token
+                    else {
+                        return Err("COPY ESCAPE requires a single-character string");
+                    };
+                    idx += 1;
+                    escape = Some(single_ascii_byte(
+                        s.as_str(),
+                        "COPY ESCAPE must be a single ASCII character",
+                    )?);
+                }
+                "encoding" => {
+                    let Token::String(ref s) = slice
+                        .get(idx)
+                        .ok_or("COPY ENCODING requires a string")?
+                        .token
+                    else {
+                        return Err("COPY ENCODING requires a string literal");
+                    };
+                    idx += 1;
+                    let enc = s.to_ascii_lowercase();
+                    if enc != "utf8" && enc != "utf-8" {
+                        return Err("COPY ENCODING currently supports only UTF8");
+                    }
+                }
+                _ => return Err("unsupported COPY option"),
+            }
+        }
+    }
+
+    if format == CopyFormat::Text && (quote.is_some() || escape.is_some()) {
+        return Err("COPY QUOTE and ESCAPE require FORMAT csv");
+    }
+    let mut opts = CopyOptions::defaults_for(format);
+    if let Some(d) = delimiter {
+        opts.delimiter = d;
+    }
+    if let Some(n) = null_string {
+        opts.null_string = n;
+    }
+    opts.header = header;
+    if let Some(q) = quote {
+        opts.quote = q;
+        opts.escape = escape.unwrap_or(q);
+    } else if let Some(e) = escape {
+        opts.escape = e;
+    }
+    if opts.format == CopyFormat::Csv && opts.delimiter == opts.quote {
+        return Err("COPY DELIMITER and QUOTE cannot be the same character");
+    }
+    Ok(opts)
 }
 
 fn parse(sql: &str) -> Option<Result<CopyCommand<'_>, &'static str>> {
@@ -43,17 +396,7 @@ fn parse(sql: &str) -> Option<Result<CopyCommand<'_>, &'static str>> {
         .iter()
         .rposition(|t| marker("stdout", &t.token) || marker("stdin", &t.token))?;
     let result = (|| {
-        let [with, open, format, csv, close] = &tokens[last + 1..] else {
-            return Err("PG-wire COPY currently requires WITH (FORMAT csv)");
-        };
-        if with.token != Token::With
-            || open.token != Token::LParen
-            || format.token != Token::Format
-            || !marker("csv", &csv.token)
-            || close.token != Token::RParen
-        {
-            return Err("PG-wire COPY currently requires WITH (FORMAT csv)");
-        }
+        let options = parse_copy_options(sql, &tokens[last + 1..])?;
         let [_, target @ .., direction] = &tokens[..last] else {
             return Err("expected a COPY source or target");
         };
@@ -61,8 +404,20 @@ fn parse(sql: &str) -> Option<Result<CopyCommand<'_>, &'static str>> {
             if direction.token != Token::From {
                 return Err("COPY STDIN requires FROM");
             }
-            let (table, rest) = target.split_first().ok_or("expected a COPY table")?;
-            let table = identifier(&table.token).ok_or("unsupported COPY table name")?;
+            let (table, rest) = if target.len() >= 3 && target[1].token == Token::Dot {
+                let schema = identifier(sql, &target[0]).ok_or("unsupported COPY schema name")?;
+                let tbl = identifier(sql, &target[2]).ok_or("unsupported COPY table name")?;
+                let resolved = if schema.eq_ignore_ascii_case("public") {
+                    tbl
+                } else {
+                    format!("{schema}.{tbl}")
+                };
+                (resolved, &target[3..])
+            } else {
+                let (first, rest) = target.split_first().ok_or("expected a COPY table")?;
+                let tbl = identifier(sql, first).ok_or("unsupported COPY table name")?;
+                (tbl, rest)
+            };
             let mut columns = Vec::new();
             if !rest.is_empty() {
                 let [open, list @ .., close] = rest else {
@@ -77,13 +432,17 @@ fn parse(sql: &str) -> Option<Result<CopyCommand<'_>, &'static str>> {
                 }
                 for (i, token) in list.iter().enumerate() {
                     if i % 2 == 0 {
-                        columns.push(identifier(&token.token).ok_or("invalid COPY column name")?);
+                        columns.push(identifier(sql, token).ok_or("invalid COPY column name")?);
                     } else if token.token != Token::Comma {
                         return Err("invalid COPY column list");
                     }
                 }
             }
-            Ok(CopyCommand::Import { table, columns })
+            Ok(CopyCommand::Import {
+                table,
+                columns,
+                options,
+            })
         } else {
             let [open, first, .., close] = target else {
                 return Err("COPY TO STDOUT requires a parenthesized SELECT");
@@ -96,7 +455,10 @@ fn parse(sql: &str) -> Option<Result<CopyCommand<'_>, &'static str>> {
                 return Err("COPY TO STDOUT requires a parenthesized SELECT");
             }
             let query = &sql[first.start.offset as usize..close.start.offset as usize];
-            Ok(CopyCommand::Export(query.trim_end()))
+            Ok(CopyCommand::Export {
+                query: query.trim_end(),
+                options,
+            })
         }
     })();
     Some(result)
@@ -111,12 +473,511 @@ pub(super) async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     match parse(sql) {
         None => return Ok(false),
         Some(Err(message)) => send_error(stream, "0A000", message).await?,
-        Some(Ok(CopyCommand::Import { table, columns })) => {
-            import(stream, runtime, auth, table, columns).await?
+        Some(Ok(CopyCommand::Import {
+            table,
+            columns,
+            options,
+        })) => import(stream, runtime, auth, table, columns, options).await?,
+        Some(Ok(CopyCommand::Export { query, options })) => {
+            export(stream, runtime, auth, query, options).await?
         }
-        Some(Ok(CopyCommand::Export(query))) => export(stream, runtime, auth, query).await?,
     }
     Ok(true)
+}
+
+/// Convert a single parsed COPY cell directly into the column's declared
+/// `Value` type when possible so batch ingestion skips intermediate `String`
+/// allocations and SQL coercion for hot numeric/boolean columns.
+fn coerce_copy_cell(raw: String, target_type: Option<DataType>) -> Result<Value, String> {
+    let Some(dt) = target_type else {
+        return Ok(Value::text(raw));
+    };
+    match dt {
+        DataType::BigInt => raw
+            .trim()
+            .parse::<i64>()
+            .map(Value::BigInt)
+            .map_err(|_| format!("invalid input syntax for type bigint: {raw:?}")),
+        DataType::Integer => raw
+            .trim()
+            .parse::<i64>()
+            .map(Value::Integer)
+            .map_err(|_| format!("invalid input syntax for type integer: {raw:?}")),
+        DataType::UnsignedInteger => raw
+            .trim()
+            .parse::<u64>()
+            .map(Value::UnsignedInteger)
+            .map_err(|_| format!("invalid input syntax for type unsigned integer: {raw:?}")),
+        DataType::Float => raw
+            .trim()
+            .parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| format!("invalid input syntax for type double precision: {raw:?}")),
+        DataType::Boolean => match raw.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "y" | "yes" | "on" | "1" => Ok(Value::Boolean(true)),
+            "f" | "false" | "n" | "no" | "off" | "0" => Ok(Value::Boolean(false)),
+            _ => Err(format!("invalid input syntax for type boolean: {raw:?}")),
+        },
+        DataType::Text => Ok(Value::text(raw)),
+        _ => Ok(Value::text(raw)),
+    }
+}
+
+/// Unescape a single PostgreSQL `FORMAT text` field.
+fn unescape_pg_text_field(raw: &str) -> Result<String, &'static str> {
+    if !raw.as_bytes().contains(&b'\\') {
+        return Ok(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return Err("unterminated escape sequence in COPY text data");
+        }
+        match bytes[i] {
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0C);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0B);
+                i += 1;
+            }
+            b'0'..=b'7' => {
+                let mut val: u16 = 0;
+                let mut digits = 0;
+                while i < bytes.len() && digits < 3 && (b'0'..=b'7').contains(&bytes[i]) {
+                    val = val * 8 + u16::from(bytes[i] - b'0');
+                    i += 1;
+                    digits += 1;
+                }
+                if val == 0 || val > 255 {
+                    return Err("invalid octal escape in COPY text data");
+                }
+                out.push(val as u8);
+            }
+            b'x' => {
+                i += 1;
+                let mut val: u8 = 0;
+                let mut digits = 0;
+                while i < bytes.len() && digits < 2 {
+                    let digit = match bytes[i] {
+                        b'0'..=b'9' => bytes[i] - b'0',
+                        b'a'..=b'f' => bytes[i] - b'a' + 10,
+                        b'A'..=b'F' => bytes[i] - b'A' + 10,
+                        _ => break,
+                    };
+                    val = val * 16 + digit;
+                    i += 1;
+                    digits += 1;
+                }
+                if digits == 0 || val == 0 {
+                    return Err("invalid hex escape in COPY text data");
+                }
+                out.push(val);
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "COPY text escape produced invalid UTF-8")
+}
+
+/// Incremental streaming decoder for `COPY ... FROM STDIN` (`text` and `csv`).
+struct StreamingCopyDecoder {
+    options: CopyOptions,
+    column_names: Vec<String>,
+    column_types: Vec<Option<DataType>>,
+    table: String,
+    carry: Vec<u8>,
+    header_pending: bool,
+    eof_marker_seen: bool,
+    total_bytes: usize,
+    rows: Vec<CreateRowInput>,
+}
+
+impl StreamingCopyDecoder {
+    fn new(
+        table: String,
+        column_names: Vec<String>,
+        column_types: Vec<Option<DataType>>,
+        options: CopyOptions,
+    ) -> Self {
+        let header_pending = options.header;
+        Self {
+            options,
+            column_names,
+            column_types,
+            table,
+            carry: Vec::new(),
+            header_pending,
+            eof_marker_seen: false,
+            total_bytes: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), (&'static str, String)> {
+        if self.eof_marker_seen || chunk.is_empty() {
+            return Ok(());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        if self.total_bytes > MAX_IMPORT_BYTES {
+            return Err(("54000", "COPY exceeds the input byte limit".into()));
+        }
+        if chunk.contains(&0) {
+            return Err(("22021", "COPY data includes a zero byte".into()));
+        }
+        self.carry.extend_from_slice(chunk);
+        match self.options.format {
+            CopyFormat::Text => self.drain_text_lines(false),
+            CopyFormat::Csv => self.drain_csv_records(false),
+        }
+    }
+
+    fn finish(mut self) -> Result<Vec<CreateRowInput>, (&'static str, String)> {
+        if !self.eof_marker_seen && !self.carry.is_empty() {
+            match self.options.format {
+                CopyFormat::Text => self.drain_text_lines(true)?,
+                CopyFormat::Csv => self.drain_csv_records(true)?,
+            }
+        }
+        Ok(self.rows)
+    }
+
+    fn push_parsed_fields(
+        &mut self,
+        values: Vec<Option<String>>,
+    ) -> Result<(), (&'static str, String)> {
+        if values.len() < self.column_names.len() {
+            return Err(("22P04", "missing data for a COPY column".into()));
+        }
+        if values.len() > self.column_names.len() {
+            return Err(("22P04", "extra data after last expected column".into()));
+        }
+        if self.header_pending {
+            self.header_pending = false;
+            return Ok(());
+        }
+        let mut fields = Vec::with_capacity(self.column_names.len());
+        for ((name, target_type), cell) in self
+            .column_names
+            .iter()
+            .zip(self.column_types.iter().copied())
+            .zip(values)
+        {
+            let val = match cell {
+                None => Value::Null,
+                Some(raw) => coerce_copy_cell(raw, target_type).map_err(|msg| ("22P02", msg))?,
+            };
+            fields.push((name.clone(), val));
+        }
+        self.rows.push(CreateRowInput {
+            collection: self.table.clone(),
+            fields,
+            metadata: Vec::new(),
+            node_links: Vec::new(),
+            vector_links: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn drain_text_lines(&mut self, eof: bool) -> Result<(), (&'static str, String)> {
+        let mut consumed = 0usize;
+        let delim = self.options.delimiter;
+        let expected_cols = self.column_names.len();
+
+        loop {
+            let remaining = &self.carry[consumed..];
+            if remaining.is_empty() {
+                break;
+            }
+            let newline_pos = remaining.iter().position(|&b| b == b'\n');
+            let (line_bytes, advance) = match newline_pos {
+                Some(pos) => {
+                    let end = if pos > 0 && remaining[pos - 1] == b'\r' {
+                        pos - 1
+                    } else {
+                        pos
+                    };
+                    (&remaining[..end], pos + 1)
+                }
+                None if eof => {
+                    let end = if remaining.last() == Some(&b'\r') {
+                        remaining.len() - 1
+                    } else {
+                        remaining.len()
+                    };
+                    (&remaining[..end], remaining.len())
+                }
+                None => break,
+            };
+
+            if line_bytes == b"\\." {
+                self.eof_marker_seen = true;
+                self.carry.clear();
+                return Ok(());
+            }
+
+            let line = std::str::from_utf8(line_bytes)
+                .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
+            let mut parsed = Vec::with_capacity(expected_cols);
+            for raw_field in line.split(delim as char) {
+                if raw_field == self.options.null_string {
+                    parsed.push(None);
+                } else {
+                    let unescaped = unescape_pg_text_field(raw_field)
+                        .map_err(|msg| ("22P04", msg.to_string()))?;
+                    parsed.push(Some(unescaped));
+                }
+            }
+            consumed += advance;
+            self.push_parsed_fields(parsed)?;
+        }
+
+        if consumed > 0 {
+            self.carry.drain(..consumed);
+        }
+        Ok(())
+    }
+
+    fn drain_csv_records(&mut self, eof: bool) -> Result<(), (&'static str, String)> {
+        let delim = self.options.delimiter;
+        let quote = self.options.quote;
+        let escape = self.options.escape;
+        let expected_cols = self.column_names.len();
+        let mut consumed = 0usize;
+
+        while consumed < self.carry.len() {
+            let slice = &self.carry[consumed..];
+            // Legacy `\.` end-of-data marker at start of an unquoted record.
+            if slice.starts_with(b"\\.") {
+                match slice.get(2) {
+                    None if eof => {
+                        self.eof_marker_seen = true;
+                        self.carry.clear();
+                        return Ok(());
+                    }
+                    Some(b'\n') => {
+                        self.eof_marker_seen = true;
+                        self.carry.clear();
+                        return Ok(());
+                    }
+                    Some(b'\r') => match slice.get(3) {
+                        Some(b'\n') => {
+                            self.eof_marker_seen = true;
+                            self.carry.clear();
+                            return Ok(());
+                        }
+                        None if !eof => break,
+                        _ => {
+                            self.eof_marker_seen = true;
+                            self.carry.clear();
+                            return Ok(());
+                        }
+                    },
+                    None => break,
+                    _ => {}
+                }
+            }
+
+            // Try to parse one complete CSV record starting at `slice[0]`.
+            let mut pos = 0usize;
+            let mut fields: Vec<Option<String>> = Vec::with_capacity(expected_cols);
+            let mut record_complete = false;
+
+            loop {
+                if pos < slice.len() && slice[pos] == quote {
+                    pos += 1;
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut closed = false;
+                    while pos < slice.len() {
+                        let b = slice[pos];
+                        if escape == quote {
+                            if b == quote {
+                                if pos + 1 >= slice.len() {
+                                    if eof {
+                                        pos += 1;
+                                        closed = true;
+                                        break;
+                                    } else {
+                                        // Need next byte to disambiguate `""` vs end-of-field.
+                                        break;
+                                    }
+                                }
+                                if slice[pos + 1] == quote {
+                                    buf.push(quote);
+                                    pos += 2;
+                                    continue;
+                                }
+                                pos += 1;
+                                closed = true;
+                                break;
+                            }
+                            buf.push(b);
+                            pos += 1;
+                        } else {
+                            if b == escape {
+                                if pos + 1 >= slice.len() {
+                                    if eof {
+                                        return Err((
+                                            "22P04",
+                                            "unterminated quoted CSV field".into(),
+                                        ));
+                                    }
+                                    break;
+                                }
+                                buf.push(slice[pos + 1]);
+                                pos += 2;
+                                continue;
+                            }
+                            if b == quote {
+                                pos += 1;
+                                closed = true;
+                                break;
+                            }
+                            buf.push(b);
+                            pos += 1;
+                        }
+                    }
+                    if !closed {
+                        if eof {
+                            return Err(("22P04", "unterminated quoted CSV field".into()));
+                        }
+                        break;
+                    }
+                    let text = String::from_utf8(buf)
+                        .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
+                    fields.push(Some(text));
+
+                    if pos >= slice.len() {
+                        if eof {
+                            record_complete = true;
+                        }
+                        break;
+                    }
+                    match slice[pos] {
+                        b if b == delim => {
+                            pos += 1;
+                            if pos >= slice.len() && !eof {
+                                break;
+                            }
+                            continue;
+                        }
+                        b'\n' => {
+                            pos += 1;
+                            record_complete = true;
+                            break;
+                        }
+                        b'\r' => {
+                            if pos + 1 >= slice.len() {
+                                if eof {
+                                    pos += 1;
+                                    record_complete = true;
+                                }
+                                break;
+                            }
+                            pos += if slice[pos + 1] == b'\n' { 2 } else { 1 };
+                            record_complete = true;
+                            break;
+                        }
+                        _ => {
+                            return Err(("22P04", "unexpected data after quoted CSV field".into()));
+                        }
+                    }
+                } else {
+                    let start = pos;
+                    while pos < slice.len()
+                        && slice[pos] != delim
+                        && slice[pos] != b'\n'
+                        && slice[pos] != b'\r'
+                    {
+                        if slice[pos] == quote {
+                            return Err(("22P04", "unexpected quote in CSV field".into()));
+                        }
+                        pos += 1;
+                    }
+                    if pos >= slice.len() && !eof {
+                        break;
+                    }
+                    let text = std::str::from_utf8(&slice[start..pos])
+                        .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
+                    if text == self.options.null_string {
+                        fields.push(None);
+                    } else {
+                        fields.push(Some(text.to_string()));
+                    }
+                    if pos >= slice.len() {
+                        record_complete = true;
+                        break;
+                    }
+                    match slice[pos] {
+                        b if b == delim => {
+                            pos += 1;
+                            if pos >= slice.len() && !eof {
+                                break;
+                            }
+                            continue;
+                        }
+                        b'\n' => {
+                            pos += 1;
+                            record_complete = true;
+                            break;
+                        }
+                        b'\r' => {
+                            if pos + 1 >= slice.len() {
+                                if eof {
+                                    pos += 1;
+                                    record_complete = true;
+                                }
+                                break;
+                            }
+                            pos += if slice[pos + 1] == b'\n' { 2 } else { 1 };
+                            record_complete = true;
+                            break;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+
+            if !record_complete {
+                break;
+            }
+            consumed += pos;
+            self.push_parsed_fields(fields)?;
+        }
+
+        if consumed > 0 {
+            self.carry.drain(..consumed);
+        }
+        Ok(())
+    }
 }
 
 async fn import<S: AsyncRead + AsyncWrite + Unpin>(
@@ -125,6 +986,7 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
     auth: Option<&PgAuthContext>,
     table: String,
     columns: Vec<String>,
+    options: CopyOptions,
 ) -> Result<(), PgWireError> {
     use crate::RedDBError;
     if runtime.check_transaction_write().is_err() {
@@ -135,7 +997,7 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await;
     }
-    let insert = execute_with_pg_auth_context(auth, || {
+    let validated = execute_with_pg_auth_context(auth, || {
         let contract = runtime
             .db()
             .collection_contract_arc(&table)
@@ -151,16 +1013,39 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
             columns
         };
         let mut seen = std::collections::HashSet::new();
+        let mut column_types = Vec::with_capacity(columns.len());
         for column in &columns {
-            if !seen.insert(column) || !contract.declared_columns.iter().any(|c| &c.name == column)
-            {
+            if !seen.insert(column) {
                 return Err(RedDBError::Query(format!("invalid COPY column {column:?}")));
             }
+            let Some(declared) = contract.declared_columns.iter().find(|c| &c.name == column)
+            else {
+                return Err(RedDBError::Query(format!("invalid COPY column {column:?}")));
+            };
+            let declared_base = declared
+                .sql_type
+                .as_ref()
+                .map(|t| t.base_name())
+                .unwrap_or_else(|| declared.data_type.to_ascii_uppercase());
+            let target_type = match declared_base.as_str() {
+                "BIGINT" | "INT8" | "BIGSERIAL" => Some(DataType::BigInt),
+                "INTEGER" | "INT" | "INT4" | "SMALLINT" | "INT2" | "SERIAL" => {
+                    Some(DataType::Integer)
+                }
+                "UNSIGNED" | "UINT64" | "UNSIGNED INTEGER" => Some(DataType::UnsignedInteger),
+                "FLOAT" | "FLOAT4" | "FLOAT8" | "REAL" | "DOUBLE" | "DOUBLE PRECISION" => {
+                    Some(DataType::Float)
+                }
+                "BOOLEAN" | "BOOL" => Some(DataType::Boolean),
+                "TEXT" | "STRING" => Some(DataType::Text),
+                _ => None,
+            };
+            column_types.push(target_type);
         }
         let insert = InsertQuery {
-            table,
+            table: table.clone(),
             entity_type: InsertEntityType::Row,
-            columns,
+            columns: columns.clone(),
             values: Vec::new(),
             value_exprs: Vec::new(),
             source: None,
@@ -173,138 +1058,109 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
             suppress_events: false,
         };
         runtime
-            .check_query_privilege(&QueryExpr::Insert(insert.clone()))
+            .check_query_privilege(&QueryExpr::Insert(insert))
             .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
-        Ok::<_, RedDBError>(insert)
+        Ok::<_, RedDBError>((columns, column_types))
     });
-    let mut insert = match insert {
-        Ok(insert) => insert,
+    let (column_names, column_types) = match validated {
+        Ok(pair) => pair,
         Err(error) => {
             return send_error(
                 stream,
                 classify_sqlstate(&error.to_string()),
                 &error.to_string(),
             )
-            .await
+            .await;
         }
     };
-    let count = u16::try_from(insert.columns.len())
+
+    let count = u16::try_from(column_names.len())
         .map_err(|_| PgWireError::Protocol("too many COPY columns".into()))?;
     write_frame(stream, &BackendMessage::CopyIn(count)).await?;
     stream.flush().await?;
-    let mut bytes = Vec::new();
-    let mut oversized = false;
+
+    let mut decoder = StreamingCopyDecoder::new(table.clone(), column_names, column_types, options);
+    let mut stream_error: Option<(&'static str, String)> = None;
+
     loop {
         match read_frame(stream).await? {
-            FrontendMessage::Unknown { tag: b'd', payload } => {
-                if bytes.len() + payload.len() > MAX_IMPORT_BYTES {
-                    oversized = true;
-                    bytes.clear();
-                } else if !oversized {
-                    bytes.extend(payload);
+            FrontendMessage::CopyData(payload) => {
+                if stream_error.is_none() {
+                    if let Err(err) = decoder.push_chunk(&payload) {
+                        decoder.rows.clear();
+                        decoder.carry.clear();
+                        stream_error = Some(err);
+                    }
                 }
             }
-            FrontendMessage::Unknown { tag: b'c', payload } if payload.is_empty() => break,
-            FrontendMessage::Unknown { tag: b'f', .. } => {
-                return send_error(stream, "57014", "COPY canceled by client").await;
+            FrontendMessage::CopyDone => break,
+            FrontendMessage::CopyFail(reason) => {
+                let msg = if reason.is_empty() {
+                    "COPY canceled by client".to_string()
+                } else {
+                    format!("COPY canceled by client: {reason}")
+                };
+                return send_error(stream, "57014", &msg).await;
             }
             FrontendMessage::Flush | FrontendMessage::Sync => {}
             FrontendMessage::Terminate => return Err(PgWireError::Eof),
             _ => {
                 return Err(PgWireError::Protocol(
                     "unexpected message during COPY FROM STDIN".into(),
-                ))
+                ));
             }
         }
     }
-    if oversized {
-        return send_error(stream, "54000", "COPY exceeds the input byte limit").await;
+
+    if let Some((sqlstate, message)) = stream_error {
+        return send_error(stream, sqlstate, &message).await;
     }
-    insert.values = match decode_rows(&bytes, usize::from(count)) {
+
+    let rows = match decoder.finish() {
         Ok(rows) => rows,
-        Err(message) => return send_error(stream, "22P04", message).await,
+        Err((sqlstate, message)) => return send_error(stream, sqlstate, &message).await,
     };
-    let rows = insert.values.len();
-    if rows != 0 {
+
+    let inserted = if rows.is_empty() {
+        0
+    } else {
+        let batch = CreateRowsBatchInput {
+            collection: table,
+            rows,
+            suppress_events: false,
+        };
         let result = run_runtime_blocking(|| {
-            execute_with_pg_auth_context(auth, || {
-                runtime.execute_query_expr(QueryExpr::Insert(insert))
-            })
+            execute_with_pg_auth_context(auth, || runtime.create_rows_batch_count(batch))
         });
-        if let Err(error) = result {
-            let message = error.to_string();
-            return send_error(stream, classify_sqlstate(&message), &message).await;
+        match result {
+            Ok(n) => n,
+            Err(error) => {
+                let message = error.to_string();
+                return send_error(stream, classify_sqlstate(&message), &message).await;
+            }
         }
-    }
+    };
+
     write_frame(
         stream,
-        &BackendMessage::CommandComplete(format!("COPY {rows}")),
+        &BackendMessage::CommandComplete(format!("COPY {inserted}")),
     )
     .await
 }
 
-fn decode_rows(bytes: &[u8], columns: usize) -> Result<Vec<Vec<Value>>, &'static str> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "COPY data is not UTF-8")?;
-    if text.contains('\0') {
-        return Err("COPY data includes a zero byte");
-    }
-    let mut input = text.chars().peekable();
-    let mut rows = Vec::new();
-    while input.peek().is_some() {
-        // Older psql versions can send the marker in a CopyData frame.
-        // It is special only outside quotes and at the start of a record.
-        let mut marker = input.clone();
-        if marker.next() == Some('\\')
-            && marker.next() == Some('.')
-            && matches!(marker.next(), None | Some('\r' | '\n'))
-        {
-            break;
-        }
-        if rows.len() >= MAX_IMPORT_CELLS / columns {
-            return Err("COPY exceeds the input cell limit");
-        }
-        let mut row = Vec::new();
-        loop {
-            let mut field = String::new();
-            let quoted = input.next_if_eq(&'"').is_some();
-            if quoted {
-                loop {
-                    match input.next() {
-                        Some('"') if input.next_if_eq(&'"').is_none() => break,
-                        Some(c) => field.push(c),
-                        None => return Err("unterminated quoted CSV field"),
-                    }
-                }
-            } else {
-                while let Some(c) = input.next_if(|c| !matches!(c, ',' | '\r' | '\n')) {
-                    if c == '"' {
-                        return Err("unexpected quote in CSV field");
-                    }
-                    field.push(c);
-                }
-            }
-            row.push(if !quoted && field.is_empty() {
-                Value::Null
-            } else {
-                Value::text(field)
-            });
-            match input.next() {
-                Some(',') if row.len() < columns => continue,
-                Some(',') => return Err("extra data after last expected column"),
-                Some('\r') => {
-                    input.next_if_eq(&'\n');
-                }
-                Some('\n') | None => {}
-                _ => return Err("unexpected data after quoted CSV field"),
-            }
-            if row.len() != columns {
-                return Err("missing data for a COPY column");
-            }
-            rows.push(row);
-            break;
+fn escape_pg_text_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    for &b in bytes {
+        match b {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0C => out.extend_from_slice(b"\\f"),
+            0x0B => out.extend_from_slice(b"\\v"),
+            _ => out.push(b),
         }
     }
-    Ok(rows)
 }
 
 async fn export<S: AsyncWrite + Unpin>(
@@ -312,6 +1168,7 @@ async fn export<S: AsyncWrite + Unpin>(
     runtime: &RedDBRuntime,
     auth: Option<&PgAuthContext>,
     query: &str,
+    options: CopyOptions,
 ) -> Result<(), PgWireError> {
     let result = run_runtime_blocking(|| {
         execute_with_pg_auth_context(auth, || {
@@ -330,29 +1187,59 @@ async fn export<S: AsyncWrite + Unpin>(
     let count = u16::try_from(result.result.columns.len())
         .map_err(|_| PgWireError::Protocol("too many COPY columns".into()))?;
     write_frame(stream, &BackendMessage::CopyOut(count)).await?;
+    if options.header {
+        let mut header_line = Vec::new();
+        for (i, name) in result.result.columns.iter().enumerate() {
+            if i != 0 {
+                header_line.push(options.delimiter);
+            }
+            header_line.extend_from_slice(name.as_bytes());
+        }
+        header_line.push(b'\n');
+        write_frame(stream, &BackendMessage::CopyData(header_line)).await?;
+    }
     for row in &result.result.records {
         let mut line = Vec::new();
         for (i, name) in result.result.columns.iter().enumerate() {
             if i != 0 {
-                line.push(b',');
+                line.push(options.delimiter);
             }
-            if let Some(bytes) = row.get(name).and_then(value_to_pg_wire_bytes) {
-                let quote = bytes.is_empty()
-                    || bytes == b"\\."
-                    || bytes
-                        .iter()
-                        .any(|c| matches!(c, b'"' | b',' | b'\r' | b'\n'));
-                if quote {
-                    line.push(b'"');
-                    for byte in bytes {
-                        if byte == b'"' {
-                            line.push(b'"');
+            match options.format {
+                CopyFormat::Csv => {
+                    if let Some(bytes) = row.get(name).and_then(value_to_pg_wire_bytes) {
+                        let quote_byte = options.quote;
+                        let escape_byte = options.escape;
+                        let needs_quote = bytes.is_empty()
+                            || bytes == b"\\."
+                            || bytes == options.null_string.as_bytes()
+                            || bytes.iter().any(|&c| {
+                                c == quote_byte
+                                    || c == options.delimiter
+                                    || c == b'\r'
+                                    || c == b'\n'
+                            });
+                        if needs_quote {
+                            line.push(quote_byte);
+                            for byte in bytes {
+                                if byte == quote_byte || byte == escape_byte {
+                                    line.push(escape_byte);
+                                }
+                                line.push(byte);
+                            }
+                            line.push(quote_byte);
+                        } else {
+                            line.extend(bytes);
                         }
-                        line.push(byte);
+                    } else {
+                        line.extend_from_slice(options.null_string.as_bytes());
                     }
-                    line.push(b'"');
-                } else {
-                    line.extend(bytes);
+                }
+                CopyFormat::Text => {
+                    if let Some(bytes) = row.get(name).and_then(value_to_pg_wire_bytes) {
+                        escape_pg_text_bytes(&bytes, &mut line);
+                    } else {
+                        line.extend_from_slice(options.null_string.as_bytes());
+                    }
                 }
             }
         }
@@ -371,10 +1258,33 @@ async fn export<S: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
 
+    fn decode_with(
+        chunks: &[&[u8]],
+        cols: &[(&str, Option<DataType>)],
+        options: CopyOptions,
+    ) -> Result<Vec<Vec<Value>>, (&'static str, String)> {
+        let names = cols.iter().map(|(n, _)| (*n).to_string()).collect();
+        let types = cols.iter().map(|(_, t)| *t).collect();
+        let mut dec = StreamingCopyDecoder::new("t".into(), names, types, options);
+        for chunk in chunks {
+            dec.push_chunk(chunk)?;
+        }
+        Ok(dec
+            .finish()?
+            .into_iter()
+            .map(|r| r.fields.into_iter().map(|(_, v)| v).collect())
+            .collect())
+    }
+
     #[test]
     fn csv_keeps_null_empty_and_multiline_values_distinct() {
-        let rows =
-            decode_rows(b"1,,\"\"\r\n2,\"a,b\nnext\",\"quoted\"\" text\"\n", 3).expect("valid CSV");
+        let cols = [("a", None), ("b", None), ("c", None)];
+        let rows = decode_with(
+            &[b"1,,\"\"\r\n2,\"a,b\nnext\",\"quoted\"\" text\"\n"],
+            &cols,
+            CopyOptions::defaults_for(CopyFormat::Csv),
+        )
+        .expect("valid CSV");
         assert_eq!(rows[0], [Value::text("1"), Value::Null, Value::text("")]);
         assert_eq!(
             rows[1],
@@ -385,10 +1295,239 @@ mod tests {
             ]
         );
         assert_eq!(
-            decode_rows(b"\"\\.\"\n\\.\n", 1).expect("quoted data and a legacy end marker"),
+            decode_with(
+                &[b"\"\\.\"\n\\.\n"],
+                &[("a", None)],
+                CopyOptions::defaults_for(CopyFormat::Csv)
+            )
+            .expect("quoted data and legacy end marker"),
             vec![vec![Value::text("\\.")]],
         );
-        assert!(decode_rows(b"1,2,3", 2).is_err());
-        assert!(decode_rows(b"1,\"unterminated", 2).is_err());
+        assert!(decode_with(
+            &[b"1,2,3"],
+            &[("a", None), ("b", None)],
+            CopyOptions::defaults_for(CopyFormat::Csv)
+        )
+        .is_err());
+        assert!(decode_with(
+            &[b"1,\"unterminated"],
+            &[("a", None), ("b", None)],
+            CopyOptions::defaults_for(CopyFormat::Csv)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn text_format_decodes_escapes_nulls_types_and_split_frames() {
+        let cols = [
+            ("id", Some(DataType::BigInt)),
+            ("label", Some(DataType::Text)),
+            ("active", Some(DataType::Boolean)),
+            ("note", Some(DataType::Text)),
+        ];
+        // Split right in the middle of a row, escape sequence, and `\N` NULL.
+        let chunks: &[&[u8]] = &[
+            b"42\thello\\tworld\\n",
+            b"line2\tt\t\\N\n99\tback\\\\slash\tf\t\\x41\\102\n\\.\n",
+        ];
+        let rows = decode_with(chunks, &cols, CopyOptions::defaults_for(CopyFormat::Text))
+            .expect("valid text COPY");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            vec![
+                Value::BigInt(42),
+                Value::text("hello\tworld\nline2"),
+                Value::Boolean(true),
+                Value::Null,
+            ]
+        );
+        assert_eq!(
+            rows[1],
+            vec![
+                Value::BigInt(99),
+                Value::text("back\\slash"),
+                Value::Boolean(false),
+                Value::text("AB"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parser_accepts_text_default_csv_with_header_and_legacy_syntax() {
+        let Some(Ok(CopyCommand::Import {
+            table,
+            columns,
+            options,
+        })) = parse("COPY public.ledger (id, amount) FROM STDIN;")
+        else {
+            panic!("expected default text COPY");
+        };
+        assert_eq!(table, "ledger");
+        assert_eq!(columns, vec!["id", "amount"]);
+        assert_eq!(options.format, CopyFormat::Text);
+        assert_eq!(options.delimiter, b'\t');
+        assert_eq!(options.null_string, "\\N");
+
+        let Some(Ok(CopyCommand::Import { options, .. })) =
+            parse("COPY ledger FROM STDIN (FORMAT csv, HEADER true, DELIMITER ';', NULL 'NULL')")
+        else {
+            panic!("expected CSV COPY with parenthesized options");
+        };
+        assert_eq!(options.format, CopyFormat::Csv);
+        assert!(options.header);
+        assert_eq!(options.delimiter, b';');
+        assert_eq!(options.null_string, "NULL");
+
+        let Some(Ok(CopyCommand::Import { options, .. })) =
+            parse("COPY ledger FROM STDIN WITH CSV HEADER DELIMITER '|' NULL 'NA'")
+        else {
+            panic!("expected legacy CSV COPY");
+        };
+        assert_eq!(options.format, CopyFormat::Csv);
+        assert!(options.header);
+        assert_eq!(options.delimiter, b'|');
+        assert_eq!(options.null_string, "NA");
+
+        assert!(matches!(
+            parse("COPY ledger FROM STDIN WITH (FORMAT binary)"),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn csv_header_and_split_quoted_chunks_stream_cleanly() {
+        let cols = [
+            ("id", Some(DataType::Integer)),
+            ("body", Some(DataType::Text)),
+        ];
+        let mut opts = CopyOptions::defaults_for(CopyFormat::Csv);
+        opts.header = true;
+        let chunks: &[&[u8]] = &[b"id,body\r\n1,\"hel", b"lo\"\"w", b"orld\"\r\n2,plain\n"];
+        let rows = decode_with(chunks, &cols, opts).expect("valid split CSV");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            vec![Value::Integer(1), Value::text("hello\"world")]
+        );
+        assert_eq!(rows[1], vec![Value::Integer(2), Value::text("plain")]);
+    }
+
+    async fn write_client_frame<W: AsyncWrite + Unpin>(stream: &mut W, tag: u8, payload: &[u8]) {
+        let len = u32::try_from(payload.len() + 4).unwrap().to_be_bytes();
+        stream.write_all(&[tag]).await.unwrap();
+        stream.write_all(&len).await.unwrap();
+        stream.write_all(payload).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read_backend_tag_and_body<R: AsyncRead + Unpin>(stream: &mut R) -> (u8, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await.unwrap();
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).await.unwrap();
+        (header[0], body)
+    }
+
+    #[tokio::test]
+    async fn pgwire_copy_from_stdin_text_csv_copyfail_and_error_drain() {
+        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        rt.execute_query(
+            "CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)",
+        )
+        .expect("create table");
+
+        // 1. Default FORMAT text with split frames + NULLs + escapes.
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let rt_clone = std::sync::Arc::clone(&rt);
+        let handle_task = tokio::spawn(async move {
+            handle(
+                &mut server,
+                &rt_clone,
+                None,
+                "COPY public.ledger (id, label, active) FROM STDIN;",
+            )
+            .await
+        });
+        let (tag, _) = read_backend_tag_and_body(&mut client).await;
+        assert_eq!(tag, b'G', "server must send CopyInResponse");
+        write_client_frame(&mut client, b'd', b"1\talpha\\t1\tt\n2\tbe").await;
+        write_client_frame(&mut client, b'd', b"ta\t\\N\n").await;
+        write_client_frame(&mut client, b'c', b"").await;
+        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        assert_eq!(tag, b'C');
+        assert_eq!(&body, b"COPY 2\0");
+        assert!(handle_task.await.unwrap().unwrap());
+
+        // 2. FORMAT csv with HEADER true.
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let rt_clone = std::sync::Arc::clone(&rt);
+        let handle_task = tokio::spawn(async move {
+            handle(
+                &mut server,
+                &rt_clone,
+                None,
+                "COPY ledger FROM STDIN WITH (FORMAT csv, HEADER true)",
+            )
+            .await
+        });
+        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
+        write_client_frame(&mut client, b'd', b"id,label,active\n3,\"gamma,3\",false\n").await;
+        write_client_frame(&mut client, b'c', b"").await;
+        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        assert_eq!(tag, b'C');
+        assert_eq!(&body, b"COPY 1\0");
+        assert!(handle_task.await.unwrap().unwrap());
+
+        // 3. CopyFail must roll back atomically (0 rows added).
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let rt_clone = std::sync::Arc::clone(&rt);
+        let handle_task = tokio::spawn(async move {
+            handle(&mut server, &rt_clone, None, "COPY ledger FROM STDIN").await
+        });
+        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
+        write_client_frame(&mut client, b'd', b"99\tshould_abort\tt\n").await;
+        write_client_frame(&mut client, b'f', b"client aborted\0").await;
+        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        assert_eq!(tag, b'E', "CopyFail must yield ErrorResponse");
+        assert!(String::from_utf8_lossy(&body).contains("57014"));
+        assert!(handle_task.await.unwrap().unwrap());
+
+        // 4. Mid-stream parse error must drain trailing CopyData until CopyDone
+        //    and leave 0 rows inserted from the failed COPY.
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let rt_clone = std::sync::Arc::clone(&rt);
+        let handle_task = tokio::spawn(async move {
+            handle(&mut server, &rt_clone, None, "COPY ledger FROM STDIN").await
+        });
+        assert_eq!(read_backend_tag_and_body(&mut client).await.0, b'G');
+        write_client_frame(&mut client, b'd', b"100\tvalid_row\tt\n101\tmissing_col\n").await;
+        write_client_frame(&mut client, b'd', b"102\ttrailing_after_err\tf\n").await;
+        write_client_frame(&mut client, b'c', b"").await;
+        let (tag, body) = read_backend_tag_and_body(&mut client).await;
+        assert_eq!(
+            tag, b'E',
+            "malformed row must yield ErrorResponse after drain"
+        );
+        assert!(String::from_utf8_lossy(&body).contains("22P04"));
+        assert!(handle_task.await.unwrap().unwrap());
+
+        // Verify only the 3 rows from the two successful COPYs exist.
+        let res = rt
+            .execute_query("SELECT id, label, active FROM ledger ORDER BY id ASC")
+            .expect("select after copy");
+        assert_eq!(res.result.records.len(), 3);
+        assert_eq!(res.result.records[0].get("id"), Some(&Value::BigInt(1)));
+        assert_eq!(
+            res.result.records[0].get("label"),
+            Some(&Value::text("alpha\t1"))
+        );
+        assert_eq!(res.result.records[1].get("active"), Some(&Value::Null));
+        assert_eq!(
+            res.result.records[2].get("label"),
+            Some(&Value::text("gamma,3"))
+        );
     }
 }
