@@ -442,6 +442,7 @@ impl RedDBRuntime {
                 query_cache: parking_lot::RwLock::new(
                     crate::storage::query::planner::cache::PlanCache::new(1000),
                 ),
+                fast_point_lookup_cache: parking_lot::RwLock::new(HashMap::new()),
                 result_blob_cache,
                 result_cache_format_lock: parking_lot::Mutex::new(()),
                 result_blob_promotion: parking_lot::Mutex::new(()),

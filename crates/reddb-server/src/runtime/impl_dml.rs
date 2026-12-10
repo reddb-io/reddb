@@ -987,6 +987,8 @@ impl RedDBRuntime {
             // the loser observes the advanced tip and gets 409 with the new
             // tip so it can retry.
             let chain_mode = crate::runtime::blockchain_kind::try_is_chain(&store, &query.table)?;
+            let signed_mode =
+                crate::runtime::signed_writes_kind::try_is_signed(&store, &query.table)?;
             let _chain_lock_arc: Option<Arc<super::RmwRowLock>> = if chain_mode {
                 Some(self.inner.rmw_locks.lock_for(&query.table, "__chain__"))
             } else {
@@ -1370,7 +1372,7 @@ impl RedDBRuntime {
                 // composition is owned by issue #526; we keep #522 to the
                 // non-chain path and let chain_mode collections punt to that
                 // slice rather than half-wire it here.
-                if crate::runtime::signed_writes_kind::try_is_signed(&store, &query.table)? {
+                if signed_mode {
                     let (pk_col, sig_col, residual) =
                         crate::runtime::signed_writes_kind::split_signature_fields(fields);
                     let payload = crate::runtime::blockchain_kind::canonical_payload(&residual);
@@ -1410,7 +1412,9 @@ impl RedDBRuntime {
                 if let Some(snaps) = returning_snapshots.as_mut() {
                     snaps.push(fields.clone());
                 }
-                accepted_row_fields.push(fields.clone());
+                if query.on_conflict.is_some() {
+                    accepted_row_fields.push(fields.clone());
+                }
                 rows.push(CreateRowInput {
                     collection: query.table.clone(),
                     fields,
@@ -1430,24 +1434,34 @@ impl RedDBRuntime {
                     contract.enforce_row_uniqueness(&row.fields, None)?;
                 }
             }
+            let returning = select_returning.as_deref().or(query.returning.as_deref());
             let batch = CreateRowsBatchInput {
                 collection: query.table.clone(),
                 rows,
                 suppress_events: query.suppress_events,
             };
+            let needs_outputs = returning.is_some() || query.auto_embed.is_some();
             let outputs = if select_conflict.is_some()
                 || query
                     .on_conflict
                     .as_ref()
                     .is_some_and(|clause| clause.target.is_none())
             {
-                self.create_rows_batch_prevalidated_with_outputs(batch)?
+                let out = self.create_rows_batch_prevalidated_with_outputs(batch)?;
+                inserted_count += out.len() as u64;
+                Some(out)
+            } else if needs_outputs {
+                let out = self.create_rows_batch(batch)?;
+                inserted_count += out.len() as u64;
+                Some(out)
             } else {
-                self.create_rows_batch(batch)?
+                inserted_count += self.create_rows_batch_count(batch)? as u64;
+                None
             };
-            inserted_count += outputs.len() as u64;
             if query.auto_embed.is_some() {
-                auto_embed_ids.extend(outputs.iter().map(|output| output.id));
+                if let Some(ref outputs) = outputs {
+                    auto_embed_ids.extend(outputs.iter().map(|output| output.id));
+                }
             }
 
             // Chain mode: commit the new tip to the in-memory cache only after
@@ -1485,10 +1499,11 @@ impl RedDBRuntime {
                 }
             }
 
-            let returning = select_returning.as_deref().or(query.returning.as_deref());
-            if let (Some(items), Some(snaps)) = (returning, returning_snapshots.take()) {
-                let snaps = row_insert_returning_snapshots(&outputs, snaps);
-                let mut result = build_returning_result(items, &snaps, Some(&outputs));
+            if let (Some(items), Some(snaps), Some(outputs)) =
+                (returning, returning_snapshots.take(), outputs.as_ref())
+            {
+                let snaps = row_insert_returning_snapshots(outputs, snaps);
+                let mut result = build_returning_result(items, &snaps, Some(outputs));
                 result
                     .records
                     .splice(0..0, conflict_returning_records.drain(..));

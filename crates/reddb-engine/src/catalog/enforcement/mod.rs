@@ -295,6 +295,169 @@ pub fn normalize_row_fields_for_contract_at(
     )
 }
 
+/// Precomputed per-batch INSERT normalizer that hoists schema resolution,
+/// declared/generated column lookup sets, and timestamps out of the per-row loop.
+pub struct InsertNormalizer<'a> {
+    contract: &'a CollectionContract,
+    collection: &'a str,
+    resolved_columns: Vec<ResolvedColumnRule>,
+    declared_names: std::collections::HashSet<String>,
+    generated_names: std::collections::HashSet<String>,
+    now_ms: u64,
+    default_time_ms: i64,
+}
+
+impl<'a> InsertNormalizer<'a> {
+    pub fn new(
+        contract: &'a CollectionContract,
+        collection: &'a str,
+        now_ms: u64,
+        default_time_ms: i64,
+    ) -> ContractResult<Option<Self>> {
+        if contract.declared_model != crate::catalog::CollectionModel::Table
+            || (contract.declared_columns.is_empty()
+                && contract
+                    .table_def
+                    .as_ref()
+                    .map(|table| table.columns.is_empty())
+                    .unwrap_or(true))
+        {
+            return Ok(None);
+        }
+        let resolved_columns = resolved_contract_columns(contract)?;
+        let declared_names = resolved_columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let generated_names = contract
+            .declared_columns
+            .iter()
+            .filter(|c| c.generated.is_some())
+            .map(|c| c.name.clone())
+            .collect();
+        Ok(Some(Self {
+            contract,
+            collection,
+            resolved_columns,
+            declared_names,
+            generated_names,
+            now_ms,
+            default_time_ms,
+        }))
+    }
+
+    pub fn normalize(
+        &self,
+        mut fields: Vec<(String, Value)>,
+    ) -> ContractResult<Vec<(String, Value)>> {
+        if self.contract.timestamps_enabled {
+            for (name, _) in &fields {
+                if name == "created_at" || name == "updated_at" {
+                    return Err(ContractError::Query(format!(
+                        "collection '{}' manages '{}' automatically — do not set it in INSERT",
+                        self.collection, name
+                    )));
+                }
+            }
+        }
+
+        // Fast path: incoming row columns already match declared order 1:1 with
+        // no managed timestamps or generated columns — normalize in place with
+        // zero BTreeMap/Vec/String allocations.
+        if !self.contract.timestamps_enabled
+            && self.generated_names.is_empty()
+            && fields.len() == self.resolved_columns.len()
+            && fields
+                .iter()
+                .zip(&self.resolved_columns)
+                .all(|((name, _), col)| name == &col.name)
+        {
+            for ((_, slot), column) in fields.iter_mut().zip(&self.resolved_columns) {
+                let raw = std::mem::replace(slot, Value::Null);
+                *slot = normalize_contract_value(self.collection, column, raw)?;
+            }
+            expressions::apply_contract_expressions(
+                self.contract,
+                &self.resolved_columns,
+                &mut fields,
+            )?;
+            return Ok(fields);
+        }
+
+        if matches!(self.contract.schema_mode, crate::catalog::SchemaMode::Strict) {
+            let unknown_fields: Vec<&str> = fields
+                .iter()
+                .filter(|(name, _)| !self.declared_names.contains(name.as_str()))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if !unknown_fields.is_empty() {
+                return Err(ContractError::Query(format!(
+                    "collection '{}' is strict and does not allow undeclared fields: {}",
+                    self.collection,
+                    unknown_fields.join(", ")
+                )));
+            }
+        }
+
+        let mut provided: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::with_capacity(fields.len());
+        let mut extras: Vec<(String, Value)> = Vec::new();
+        for (name, value) in fields {
+            if self.declared_names.contains(name.as_str()) {
+                provided.insert(name, value);
+            } else {
+                extras.push((name, value));
+            }
+        }
+
+        let mut normalized = Vec::with_capacity(self.resolved_columns.len() + extras.len());
+        for column in &self.resolved_columns {
+            if self.generated_names.contains(column.name.as_str()) {
+                provided.remove(&column.name);
+                continue;
+            }
+            match provided.remove(&column.name) {
+                Some(value) => {
+                    normalized.push((
+                        column.name.clone(),
+                        normalize_contract_value(self.collection, column, value)?,
+                    ));
+                }
+                None => {
+                    if self.contract.timestamps_enabled
+                        && (column.name == "created_at" || column.name == "updated_at")
+                    {
+                        normalized.push((column.name.clone(), Value::UnsignedInteger(self.now_ms)));
+                        continue;
+                    }
+                    if let Some(value) = column_default_value(
+                        self.contract,
+                        self.collection,
+                        column,
+                        self.default_time_ms,
+                    )? {
+                        normalized.push((column.name.clone(), value));
+                    } else if column.not_null {
+                        return Err(ContractError::Query(format!(
+                            "missing required column '{}' for collection '{}'",
+                            column.name, self.collection
+                        )));
+                    } else if matches!(column.name.as_str(), "created_at" | "updated_at") {
+                        normalized.push((column.name.clone(), Value::Null));
+                    }
+                }
+            }
+        }
+        normalized.extend(extras);
+        expressions::apply_contract_expressions(
+            self.contract,
+            &self.resolved_columns,
+            &mut normalized,
+        )?;
+        Ok(normalized)
+    }
+}
+
 pub fn normalize_row_fields_for_contract_with_default_time(
     contract: &CollectionContract,
     collection: &str,
@@ -596,13 +759,16 @@ pub fn enforce_row_batch_uniqueness_for_contract(
     for rule in &rules {
         let mut seen = std::collections::HashMap::<String, usize>::new();
         for (row_index, fields) in rows.iter().enumerate() {
-            let input_fields: std::collections::BTreeMap<String, Value> =
-                fields.iter().cloned().collect();
-            let mut signatures = Vec::new();
+            let mut signatures = Vec::with_capacity(rule.columns.len());
             let mut skip_rule = false;
 
             for column in &rule.columns {
-                match input_fields.get(column) {
+                match fields
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == column)
+                    .map(|(_, value)| value)
+                {
                     Some(Value::Null) | None if rule.primary_key => {
                         return Err(ContractError::Query(format!(
                             "primary key '{}' in collection '{}' requires non-null column '{}'",

@@ -1164,47 +1164,83 @@ impl GrowingSegment {
         true
     }
 
+    fn tombstone_flat_entity_deferred(&mut self, idx: usize, id: EntityId) -> bool {
+        if !self.record_tombstone(id) {
+            return false;
+        }
+        if let Some(index) = self.key_lookup.as_mut() {
+            index.remove(&self.flat_entities[idx]);
+        }
+        if let Some(index) = self.graph_read_index.get_mut() {
+            index.remove(&self.flat_entities[idx]);
+            self.graph_read_index_bytes
+                .store(index.memory_bytes(), Ordering::Relaxed);
+        }
+        self.row_count.remove(&self.flat_entities[idx]);
+        let size = Self::estimate_entity_size(&self.flat_entities[idx]) as u64;
+        self.dead_entity_bytes += size;
+        self.dead_resident_count += 1;
+        self.metadata.remove_all(id);
+        true
+    }
+
+    fn remove_hashmap_entity_deferred(&mut self, id: EntityId) -> bool {
+        let Some(entity) = self.entities.remove(&id) else {
+            return false;
+        };
+        self.release_memory(Self::estimate_entity_size(&entity));
+        self.unindex_entity(&entity);
+        self.metadata.remove_all(id);
+        self.record_tombstone(id);
+        true
+    }
+
     pub fn delete_batch(&mut self, ids: &[EntityId]) -> Result<Vec<EntityId>, SegmentError> {
         if !self.state.is_writable() {
             return Err(SegmentError::NotWritable);
         }
+        Ok(self.force_delete_batch(ids))
+    }
+
+    /// Batch-delete entities regardless of seal state (used by MVCC VACUUM
+    /// reclamation on sealed segments). Calls `invalidate_unique_key_lookup()`
+    /// and `publish_count()` once per batch instead of per entity.
+    pub fn force_delete_batch(&mut self, ids: &[EntityId]) -> Vec<EntityId> {
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-
         let mut deleted_ids = Vec::with_capacity(ids.len());
-
         if self.use_flat {
             for &id in ids {
                 let raw = id.raw();
                 if raw < self.base_entity_id {
-                    if self.remove_hashmap_entity(id) {
+                    if self.remove_hashmap_entity_deferred(id) {
                         deleted_ids.push(id);
                     }
                     continue;
                 }
                 let idx = (raw - self.base_entity_id) as usize;
                 if idx < self.flat_entities.len() && self.flat_entities[idx].id == id {
-                    if self.tombstone_flat_entity(idx, id) {
+                    if self.tombstone_flat_entity_deferred(idx, id) {
                         deleted_ids.push(id);
                     }
-                } else if self.remove_hashmap_entity(id) {
+                } else if self.remove_hashmap_entity_deferred(id) {
                     deleted_ids.push(id);
                 }
             }
         } else {
             for &id in ids {
-                if self.remove_hashmap_entity(id) {
+                if self.remove_hashmap_entity_deferred(id) {
                     deleted_ids.push(id);
                 }
             }
         }
-
         if !deleted_ids.is_empty() {
+            self.invalidate_unique_key_lookup();
+            self.publish_count();
             self.last_write_at = current_unix_secs();
         }
-
-        Ok(deleted_ids)
+        deleted_ids
     }
 
     /// Update memory estimate

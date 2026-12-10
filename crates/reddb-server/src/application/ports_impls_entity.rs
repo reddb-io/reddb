@@ -2183,80 +2183,8 @@ impl RuntimeEntityPort for RedDBRuntime {
         &self,
         input: CreateRowsBatchInput,
     ) -> RedDBResult<Vec<CreateEntityOutput>> {
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&input.collection)?
-            || self.needs_constraint_publication(&input.collection))
-        .then(|| branch_store.vault_publication_lock.lock());
-        let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
-            self,
-            &input.collection,
-        );
-        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-        if input.rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.check_batch_size(input.rows.len())?;
-        self.check_db_size()?;
-
-        let db = self.db();
-        let collection = input.collection;
-        let suppress_events = input.suppress_events;
-        let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::Table)?;
-
-        let mut prepared_rows = Vec::with_capacity(input.rows.len());
-        let mut uniqueness_rows = Vec::with_capacity(input.rows.len());
-        for row in input.rows {
-            if row.collection != collection {
-                return Err(crate::RedDBError::Query(format!(
-                    "batch row collection mismatch: expected '{}', got '{}'",
-                    collection, row.collection
-                )));
-            }
-
-            let mut metadata = row.metadata;
-            contract.apply_default_ttl(&mut metadata);
-            let fields = contract.normalize_insert_fields(row.fields)?;
-            contract.enforce_row_uniqueness(&fields, None)?;
-            uniqueness_rows.push(fields.clone());
-            prepared_rows.push((fields, metadata, row.node_links, row.vector_links));
-        }
-
-        contract.enforce_batch_uniqueness(&uniqueness_rows)?;
-
-        // Route through MutationEngine: single bulk_insert + one CDC batch
-        // instead of N separate cdc_emit() calls (each acquires a write lock).
-        let engine = {
-            let e = self.mutation_engine();
-            if suppress_events {
-                e.with_suppress_events()
-            } else {
-                e
-            }
-        };
-        let mutation_rows: Vec<crate::runtime::mutation::MutationRow> = prepared_rows
-            .into_iter()
-            .map(|(fields, metadata, node_links, vector_links)| {
-                crate::runtime::mutation::MutationRow {
-                    fields,
-                    metadata,
-                    node_links,
-                    vector_links,
-                }
-            })
-            .collect();
-
-        let result = engine.apply(collection.clone(), mutation_rows)?;
-
-        let store = db.store();
-        Ok(result
-            .ids
-            .into_iter()
-            .map(|id| CreateEntityOutput {
-                id,
-                entity: store.get(&collection, id),
-            })
-            .collect())
+        let (_, outputs) = self.create_rows_batch_internal(input, true)?;
+        Ok(outputs)
     }
 
     fn create_rows_batch_prevalidated_columnar(
@@ -2939,5 +2867,90 @@ impl RuntimeEntityPort for RedDBRuntime {
             deleted,
             id: input.id,
         })
+    }
+}
+
+impl RedDBRuntime {
+    /// Insert a batch of table rows with full contract normalization and
+    /// uniqueness validation without re-fetching every persisted `UnifiedEntity`
+    /// back from storage when the caller has no `RETURNING` or auto-embed consumer.
+    pub(crate) fn create_rows_batch_count(
+        &self,
+        input: CreateRowsBatchInput,
+    ) -> RedDBResult<usize> {
+        let (count, _) = self.create_rows_batch_internal(input, false)?;
+        Ok(count)
+    }
+
+    fn create_rows_batch_internal(
+        &self,
+        input: CreateRowsBatchInput,
+        fetch_entities: bool,
+    ) -> RedDBResult<(usize, Vec<CreateEntityOutput>)> {
+        let branch_store = self.db().store();
+        let _branch_publication = (self.vcs_is_versioned(&input.collection)?
+            || self.needs_constraint_publication(&input.collection))
+        .then(|| branch_store.vault_publication_lock.lock());
+        let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
+            self,
+            &input.collection,
+        );
+        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        if input.rows.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        self.check_batch_size(input.rows.len())?;
+        self.check_db_size()?;
+
+        let db = self.db();
+        let collection = input.collection;
+        let suppress_events = input.suppress_events;
+        let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
+        contract.ensure_model(crate::catalog::CollectionModel::Table)?;
+
+        let mut mutation_rows: Vec<crate::runtime::mutation::MutationRow> =
+            Vec::with_capacity(input.rows.len());
+        for row in input.rows {
+            if row.collection != collection {
+                return Err(crate::RedDBError::Query(format!(
+                    "batch row collection mismatch: expected '{}', got '{}'",
+                    collection, row.collection
+                )));
+            }
+            mutation_rows.push(crate::runtime::mutation::MutationRow {
+                fields: row.fields,
+                metadata: row.metadata,
+                node_links: row.node_links,
+                vector_links: row.vector_links,
+            });
+        }
+
+        contract.normalize_and_check_insert_batch(&mut mutation_rows)?;
+
+        let engine = {
+            let e = self.mutation_engine();
+            if suppress_events {
+                e.with_suppress_events()
+            } else {
+                e
+            }
+        };
+        let result = engine.apply(collection.clone(), mutation_rows)?;
+        let count = result.ids.len();
+
+        if !fetch_entities {
+            return Ok((count, Vec::new()));
+        }
+
+        let store = db.store();
+        let outputs = result
+            .ids
+            .into_iter()
+            .map(|id| CreateEntityOutput {
+                id,
+                entity: store.get(&collection, id),
+            })
+            .collect();
+        Ok((count, outputs))
     }
 }

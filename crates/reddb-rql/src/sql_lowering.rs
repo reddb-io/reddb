@@ -1602,33 +1602,92 @@ fn serialize_value_json(value: &Value) -> String {
 }
 
 fn try_specialized_compare_filter(lhs: &Expr, op: BinOp, rhs: &Expr) -> Option<Filter> {
-    if let (
-        Expr::FunctionCall { name, args, .. },
-        BinOp::Eq,
-        Expr::Literal {
-            value: Value::Boolean(true),
-            ..
-        },
-    ) = (lhs, op, rhs)
-    {
-        if name.eq_ignore_ascii_case("LIKE") {
-            if matches!(
-                args.as_slice(),
-                [
-                    _,
-                    Expr::Literal {
-                        value: Value::Null,
-                        ..
-                    }
-                ]
-            ) {
-                return Some(Filter::CompareExpr {
-                    lhs: Expr::lit(Value::Null),
-                    op: CompareOp::Eq,
-                    rhs: Expr::lit(Value::Boolean(true)),
-                });
+    if matches!(
+        (op, rhs),
+        (
+            BinOp::Eq,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                ..
             }
-            return string_predicate_from_function_call(name, args);
+        )
+    ) {
+        match lhs {
+            Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("LIKE") => {
+                if matches!(
+                    args.as_slice(),
+                    [
+                        _,
+                        Expr::Literal {
+                            value: Value::Null,
+                            ..
+                        }
+                    ]
+                ) {
+                    return Some(Filter::CompareExpr {
+                        lhs: Expr::lit(Value::Null),
+                        op: CompareOp::Eq,
+                        rhs: Expr::lit(Value::Boolean(true)),
+                    });
+                }
+                return string_predicate_from_function_call(name, args);
+            }
+            // Parameterized `col BETWEEN $1 AND $2` and `col IN ($1, $2)` are
+            // carried through the parser as `CompareExpr(Expr::Between / InList, =, TRUE)`
+            // so `filter_to_expr` emits `BinaryOp(Eq, Expr::Between / InList, TRUE)`.
+            // Once parameter binding substitutes concrete non-null literals, unwrap
+            // back to typed `Filter::Between` / `Filter::In` / `Filter::IsNull` so
+            // B-Tree, composite, Hash-IN, and compiled entity filters all fire.
+            Expr::Between {
+                target,
+                low,
+                high,
+                negated: false,
+                ..
+            } => {
+                if let (Expr::Column { field, .. }, Some(low), Some(high)) = (
+                    target.as_ref(),
+                    literal_expr_value(low),
+                    literal_expr_value(high),
+                ) {
+                    if !low.is_null() && !high.is_null() {
+                        return Some(Filter::Between {
+                            field: field.clone(),
+                            low,
+                            high,
+                        });
+                    }
+                }
+            }
+            Expr::InList {
+                target,
+                values,
+                negated: false,
+                ..
+            } => {
+                if let (Expr::Column { field, .. }, Some(values)) =
+                    (target.as_ref(), all_literal_values(values))
+                {
+                    if !values.iter().any(Value::is_null) {
+                        return Some(Filter::In {
+                            field: field.clone(),
+                            values,
+                        });
+                    }
+                }
+            }
+            Expr::IsNull {
+                operand, negated, ..
+            } => {
+                if let Expr::Column { field, .. } = operand.as_ref() {
+                    return Some(if *negated {
+                        Filter::IsNotNull(field.clone())
+                    } else {
+                        Filter::IsNull(field.clone())
+                    });
+                }
+            }
+            _ => {}
         }
     }
     let op = binop_to_compare_op(op);
@@ -2562,5 +2621,77 @@ mod tests {
             vec![Projection::Column("LIT:invalid".into())],
         ))
         .is_none());
+    }
+
+    #[test]
+    fn bound_between_and_in_wrapped_with_eq_true_lower_to_typed_filters() {
+        let wrapped_between = bin(
+            BinOp::Eq,
+            Expr::Between {
+                target: Box::new(col("score")),
+                low: Box::new(lit(Value::Float(10.0))),
+                high: Box::new(lit(Value::Float(90.0))),
+                negated: false,
+                span: Span::synthetic(),
+            },
+            lit(Value::Boolean(true)),
+        );
+        assert_eq!(
+            expr_to_filter(&wrapped_between),
+            Filter::Between {
+                field: field("score"),
+                low: Value::Float(10.0),
+                high: Value::Float(90.0),
+            }
+        );
+
+        let wrapped_null_between = bin(
+            BinOp::Eq,
+            Expr::Between {
+                target: Box::new(col("score")),
+                low: Box::new(lit(Value::Null)),
+                high: Box::new(lit(Value::Float(90.0))),
+                negated: false,
+                span: Span::synthetic(),
+            },
+            lit(Value::Boolean(true)),
+        );
+        assert!(matches!(
+            expr_to_filter(&wrapped_null_between),
+            Filter::CompareExpr { .. }
+        ));
+
+        let wrapped_in = bin(
+            BinOp::Eq,
+            Expr::InList {
+                target: Box::new(col("id")),
+                values: vec![lit(Value::BigInt(1)), lit(Value::BigInt(2))],
+                negated: false,
+                span: Span::synthetic(),
+            },
+            lit(Value::Boolean(true)),
+        );
+        assert_eq!(
+            expr_to_filter(&wrapped_in),
+            Filter::In {
+                field: field("id"),
+                values: vec![Value::BigInt(1), Value::BigInt(2)],
+            }
+        );
+
+        let wrapped_null_in = bin(
+            BinOp::Eq,
+            Expr::InList {
+                target: Box::new(col("id")),
+                values: vec![lit(Value::BigInt(1)), lit(Value::Null)],
+                negated: false,
+                span: Span::synthetic(),
+            },
+            lit(Value::Boolean(true)),
+        );
+        assert!(matches!(
+            expr_to_filter(&wrapped_null_in),
+            Filter::CompareExpr { .. }
+        ));
     }
 }

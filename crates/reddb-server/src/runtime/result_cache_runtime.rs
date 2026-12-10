@@ -778,7 +778,11 @@ impl RedDBRuntime {
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return;
         };
-        let _promotion = self.inner.result_blob_promotion.lock();
+        // Non-blocking: foreground reads must never stall behind an in-progress
+        // background L2 promotion fsync.
+        let Some(_promotion) = self.inner.result_blob_promotion.try_lock() else {
+            return;
+        };
         let mut cache = self.inner.result_blob_entries.write();
         if cache.3 != revision
             || self.inner.db.store().result_cache_epoch() != Some(entry.data_epoch)

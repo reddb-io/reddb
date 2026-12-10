@@ -778,6 +778,33 @@ impl SnapshotManager {
         self.state.read().active.contains(&xid)
     }
 
+    /// Lock-free / read-locked autocommit visibility check for point reads.
+    ///
+    /// Returns `Some(true)` if no active write transactions exist (and replay is
+    /// inactive) and `(xmin, xmax)` is visible; `Some(false)` if deleted/aborted;
+    /// `None` if any active transaction or replay requires a full snapshot.
+    pub fn try_autocommit_point_visible(&self, xmin: Xid, xmax: Xid) -> Option<bool> {
+        if self.replays_changes.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self.state.read();
+        if !state.active.is_empty() {
+            return None;
+        }
+        if xmin != XID_NONE && state.aborted.contains(&xmin) {
+            return Some(false);
+        }
+        if xmax != XID_NONE && !state.aborted.contains(&xmax) {
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    /// Returns `true` iff no active writers exist and replay is inactive.
+    pub fn is_idle_for_point_read(&self) -> bool {
+        !self.replays_changes.load(Ordering::Acquire) && self.state.read().active.is_empty()
+    }
+
     pub fn record_contested_predecessor(&self, row: EntityId, epoch: Option<u64>, writer: Xid) {
         let mut state = self.state.write();
         if state.active.contains(&writer) {

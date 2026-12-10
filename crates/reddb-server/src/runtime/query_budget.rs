@@ -116,7 +116,7 @@ fn request_cancellation_installed() -> bool {
     REQUEST_CANCEL.with(|slot| slot.borrow().is_some())
 }
 
-fn request_cancelled() -> bool {
+pub(super) fn request_cancelled() -> bool {
     REQUEST_CANCEL.with(|slot| {
         slot.borrow()
             .as_ref()

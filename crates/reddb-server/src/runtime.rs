@@ -1170,6 +1170,8 @@ struct RuntimeInner {
     sealed_series: parking_lot::RwLock<HashMap<String, sealed_timeseries::CachedSealedSeries>>,
     backup_scheduler: crate::replication::scheduler::BackupScheduler,
     query_cache: parking_lot::RwLock<crate::storage::query::planner::cache::PlanCache>,
+    fast_point_lookup_cache:
+        parking_lot::RwLock<HashMap<String, impl_fast_path::FastPointLookupCacheEntry>>,
     result_blob_cache: crate::storage::cache::BlobCache,
     result_cache_format_lock: parking_lot::Mutex<()>,
     // Serializes L2 promotion with result publication and invalidation,
