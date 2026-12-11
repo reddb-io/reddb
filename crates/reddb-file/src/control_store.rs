@@ -12,6 +12,312 @@ pub const DEFAULT_FILE_TERM: u64 = 1;
 pub const LAST_VOTE_TEMP_EXTENSION: &str = "lastvote.tmp";
 pub const TERM_TEMP_EXTENSION: &str = "term.tmp";
 pub const WATERMARK_TEMP_EXTENSION: &str = "watermark.tmp";
+pub const CONTROL_PLANE_LOG_TEMP_EXTENSION: &str = "cplog.tmp";
+
+/// Closed tag discriminant for entries stored in [`FileControlPlaneLog`]
+/// (ADR 0052: only control-plane metadata, never user data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DurableControlPlaneKind {
+    MembershipChange = 1,
+    OwnershipTransition = 2,
+    LeaderConfiguration = 3,
+}
+
+impl DurableControlPlaneKind {
+    pub fn from_u8(raw: u8) -> RdbFileResult<Self> {
+        match raw {
+            1 => Ok(Self::MembershipChange),
+            2 => Ok(Self::OwnershipTransition),
+            3 => Ok(Self::LeaderConfiguration),
+            other => Err(RdbFileError::InvalidOperation(format!(
+                "invalid control-plane entry kind: {other}"
+            ))),
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One durable entry in the supervisor control-plane consensus log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurableControlPlaneEntry {
+    pub index: u64,
+    pub term: u64,
+    pub kind: DurableControlPlaneKind,
+    pub payload: Vec<u8>,
+}
+
+/// Complete durable snapshot of the supervisor control-plane log.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DurableControlPlaneLogState {
+    pub commit_index: u64,
+    pub entries: Vec<DurableControlPlaneEntry>,
+}
+
+impl DurableControlPlaneLogState {
+    pub fn last_index(&self) -> u64 {
+        self.entries.last().map(|e| e.index).unwrap_or(0)
+    }
+
+    pub fn last_term(&self) -> u64 {
+        self.entries.last().map(|e| e.term).unwrap_or(0)
+    }
+
+    pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
+        let mut entries_json = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            let mut obj = serde_json::Map::new();
+            obj.insert("index".to_string(), JsonValue::Number(entry.index.into()));
+            obj.insert("term".to_string(), JsonValue::Number(entry.term.into()));
+            obj.insert(
+                "kind".to_string(),
+                JsonValue::Number((entry.kind.as_u8() as u64).into()),
+            );
+            obj.insert(
+                "payload_hex".to_string(),
+                JsonValue::String(encode_hex(&entry.payload)),
+            );
+            entries_json.push(JsonValue::Object(obj));
+        }
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "commit_index".to_string(),
+            JsonValue::Number(self.commit_index.into()),
+        );
+        root.insert("entries".to_string(), JsonValue::Array(entries_json));
+        serde_json::to_vec(&JsonValue::Object(root)).map_err(|err| {
+            RdbFileError::InvalidOperation(format!("serialize control-plane log: {err}"))
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
+        let value: JsonValue = serde_json::from_slice(bytes).map_err(|err| {
+            RdbFileError::InvalidOperation(format!("parse control-plane log: {err}"))
+        })?;
+        let obj = value.as_object().ok_or_else(|| {
+            RdbFileError::InvalidOperation("control-plane log must be a JSON object".into())
+        })?;
+        let commit_index = obj
+            .get("commit_index")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| {
+                RdbFileError::InvalidOperation("control-plane log missing commit_index".into())
+            })?;
+        let raw_entries = obj
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| {
+                RdbFileError::InvalidOperation("control-plane log missing entries array".into())
+            })?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for raw in raw_entries {
+            let e = raw.as_object().ok_or_else(|| {
+                RdbFileError::InvalidOperation("control-plane entry must be a JSON object".into())
+            })?;
+            let index = e.get("index").and_then(JsonValue::as_u64).ok_or_else(|| {
+                RdbFileError::InvalidOperation("control-plane entry missing index".into())
+            })?;
+            let term = e.get("term").and_then(JsonValue::as_u64).ok_or_else(|| {
+                RdbFileError::InvalidOperation("control-plane entry missing term".into())
+            })?;
+            let kind_u64 = e.get("kind").and_then(JsonValue::as_u64).ok_or_else(|| {
+                RdbFileError::InvalidOperation("control-plane entry missing kind".into())
+            })?;
+            let kind = DurableControlPlaneKind::from_u8(u8::try_from(kind_u64).map_err(|_| {
+                RdbFileError::InvalidOperation(format!(
+                    "control-plane entry kind out of range: {kind_u64}"
+                ))
+            })?)?;
+            let payload_hex = e
+                .get("payload_hex")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    RdbFileError::InvalidOperation("control-plane entry missing payload_hex".into())
+                })?;
+            let payload = decode_hex(payload_hex)?;
+            entries.push(DurableControlPlaneEntry {
+                index,
+                term,
+                kind,
+                payload,
+            });
+        }
+        Ok(Self {
+            commit_index,
+            entries,
+        })
+    }
+}
+
+/// Durable, crash-safe file-backed control-plane consensus log.
+///
+/// Every mutation serializes through a mutex and atomically writes
+/// temp-file -> `sync_all` -> rename -> parent-dir sync, matching
+/// [`FileTermStore`] and [`FileLastVoteStore`].
+pub struct FileControlPlaneLog {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileControlPlaneLog {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn load_state(&self) -> RdbFileResult<DurableControlPlaneLogState> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_unlocked()
+    }
+
+    fn load_unlocked(&self) -> RdbFileResult<DurableControlPlaneLogState> {
+        match fs::read(&self.path) {
+            Ok(bytes) => DurableControlPlaneLogState::decode(&bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(DurableControlPlaneLogState::default())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn persist_unlocked(&self, state: &DurableControlPlaneLogState) -> RdbFileResult<()> {
+        let bytes = state.encode()?;
+        write_bytes_atomically(&self.path, CONTROL_PLANE_LOG_TEMP_EXTENSION, &bytes)
+    }
+
+    /// Append a new entry with the next monotonic 1-based index and sync to disk.
+    pub fn append(
+        &self,
+        term: u64,
+        kind: DurableControlPlaneKind,
+        payload: Vec<u8>,
+    ) -> RdbFileResult<DurableControlPlaneEntry> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.load_unlocked()?;
+        let index = state.last_index().saturating_add(1);
+        let entry = DurableControlPlaneEntry {
+            index,
+            term,
+            kind,
+            payload,
+        };
+        state.entries.push(entry.clone());
+        self.persist_unlocked(&state)?;
+        Ok(entry)
+    }
+
+    /// Replicate entries from a leader starting after `prev_log_index` (idempotent
+    /// on matching `(index, term)`, truncating any conflicting uncommitted suffix)
+    /// and advance `commit_index` monotonically.
+    pub fn replicate_entries(
+        &self,
+        incoming: &[DurableControlPlaneEntry],
+        leader_commit: u64,
+    ) -> RdbFileResult<DurableControlPlaneLogState> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.load_unlocked()?;
+        let mut changed = false;
+
+        for entry in incoming {
+            if entry.index == 0 {
+                return Err(RdbFileError::InvalidOperation(
+                    "control-plane log indices are 1-based".into(),
+                ));
+            }
+            if let Some(pos) = state.entries.iter().position(|e| e.index == entry.index) {
+                if state.entries[pos].term != entry.term
+                    || state.entries[pos].kind != entry.kind
+                    || state.entries[pos].payload != entry.payload
+                {
+                    if entry.index <= state.commit_index {
+                        return Err(RdbFileError::InvalidOperation(format!(
+                            "cannot overwrite committed control-plane entry at index {}",
+                            entry.index
+                        )));
+                    }
+                    state.entries.truncate(pos);
+                    state.entries.push(entry.clone());
+                    changed = true;
+                }
+            } else {
+                let expected = state.last_index().saturating_add(1);
+                if entry.index == expected {
+                    state.entries.push(entry.clone());
+                    changed = true;
+                }
+            }
+        }
+
+        let bounded_commit = leader_commit.min(state.last_index());
+        if bounded_commit > state.commit_index {
+            state.commit_index = bounded_commit;
+            changed = true;
+        }
+
+        if changed {
+            self.persist_unlocked(&state)?;
+        }
+        Ok(state)
+    }
+
+    /// Advance `commit_index` monotonically up to `target_index` (capped at `last_index`).
+    pub fn advance_commit_index(&self, target_index: u64) -> RdbFileResult<u64> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.load_unlocked()?;
+        let bounded = target_index.min(state.last_index());
+        if bounded > state.commit_index {
+            state.commit_index = bounded;
+            self.persist_unlocked(&state)?;
+        }
+        Ok(state.commit_index)
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(raw: &str) -> RdbFileResult<Vec<u8>> {
+    if !raw.len().is_multiple_of(2) {
+        return Err(RdbFileError::InvalidOperation(
+            "control-plane payload_hex must have even length".into(),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> RdbFileResult<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(RdbFileError::InvalidOperation(
+            "invalid hex character in control-plane payload".into(),
+        )),
+    }
+}
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -366,5 +672,64 @@ mod tests {
 
         let _ = fs::remove_file(term_path);
         let _ = fs::remove_file(vote_path);
+    }
+
+    #[test]
+    fn control_plane_log_appends_replicates_and_protects_committed_entries() {
+        let path = temp_path("cplog");
+        let log = FileControlPlaneLog::new(&path);
+        assert_eq!(
+            log.load_state().expect("empty state"),
+            DurableControlPlaneLogState::default()
+        );
+
+        let e1 = log
+            .append(
+                1,
+                DurableControlPlaneKind::LeaderConfiguration,
+                b"leader=node-1".to_vec(),
+            )
+            .expect("append e1");
+        assert_eq!(e1.index, 1);
+        let e2 = log
+            .append(
+                1,
+                DurableControlPlaneKind::OwnershipTransition,
+                b"range=0,owner=node-1".to_vec(),
+            )
+            .expect("append e2");
+        assert_eq!(e2.index, 2);
+        assert_eq!(log.advance_commit_index(1).expect("commit 1"), 1);
+
+        // Uncommitted entry at index 2 can be replaced by a higher-term leader.
+        let replacement = DurableControlPlaneEntry {
+            index: 2,
+            term: 2,
+            kind: DurableControlPlaneKind::MembershipChange,
+            payload: b"admit=node-3".to_vec(),
+        };
+        let state = log
+            .replicate_entries(&[e1.clone(), replacement.clone()], 2)
+            .expect("replicate higher term suffix");
+        assert_eq!(state.commit_index, 2);
+        assert_eq!(state.entries, vec![e1.clone(), replacement]);
+
+        // Committed entry at index 1 must never be overwritten.
+        let conflicting_committed = DurableControlPlaneEntry {
+            index: 1,
+            term: 9,
+            kind: DurableControlPlaneKind::LeaderConfiguration,
+            payload: b"evil".to_vec(),
+        };
+        assert!(log.replicate_entries(&[conflicting_committed], 2).is_err());
+
+        // Survives reopen cleanly.
+        let reopened = FileControlPlaneLog::new(&path)
+            .load_state()
+            .expect("reopen");
+        assert_eq!(reopened.commit_index, 2);
+        assert_eq!(reopened.entries.len(), 2);
+
+        let _ = fs::remove_file(path);
     }
 }

@@ -74,6 +74,9 @@ mod entity_ops;
 mod ingress_connection;
 mod input_support;
 pub(crate) mod scan_json;
+pub mod supervisor_service;
+
+pub use supervisor_service::{GrpcSupervisorService, WitnessGrpcServer};
 
 use self::catalog_dispatch::*;
 use self::control_support::*;
@@ -178,6 +181,9 @@ pub struct RedDBGrpcServer {
     /// Build externally via `crate::auth::OAuthValidator::with_verifier`
     /// and attach with [`Self::with_oauth_validator`].
     oauth_validator: Option<Arc<crate::auth::OAuthValidator>>,
+    /// Optional control-plane supervisor mounted alongside `RedDbServer` on
+    /// the same gRPC listener (`reddb.supervisor.v1.RedDbSupervisor`).
+    supervisor: Option<Arc<crate::replication::supervisor::SupervisorNode>>,
 }
 
 impl RedDBGrpcServer {
@@ -227,7 +233,23 @@ impl RedDBGrpcServer {
             auth_store,
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
+            supervisor: None,
         }
+    }
+
+    /// Attach a live [`crate::replication::supervisor::SupervisorNode`] so this
+    /// gRPC listener also mounts `reddb.supervisor.v1.RedDbSupervisor` and runs
+    /// the background heartbeat/election/lease loop.
+    pub fn with_supervisor(
+        mut self,
+        supervisor: Arc<crate::replication::supervisor::SupervisorNode>,
+    ) -> Self {
+        self.supervisor = Some(supervisor);
+        self
+    }
+
+    pub fn supervisor(&self) -> Option<&Arc<crate::replication::supervisor::SupervisorNode>> {
+        self.supervisor.as_ref()
     }
 
     /// Attach an externally-constructed OAuth/OIDC JWT validator. Once
@@ -317,10 +339,19 @@ impl RedDBGrpcServer {
                 _connection: telemetry.accept(ConnectionTransport::Grpc),
             })
         });
-        builder
-            .add_service(Self::configured_service(self.grpc_runtime()))
-            .serve_with_incoming(incoming)
-            .await?;
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.start_background_loop(&tokio::runtime::Handle::current());
+            builder
+                .add_service(Self::configured_service(self.grpc_runtime()))
+                .add_service(GrpcSupervisorService::new(Arc::clone(supervisor)).into_server())
+                .serve_with_incoming(incoming)
+                .await?;
+        } else {
+            builder
+                .add_service(Self::configured_service(self.grpc_runtime()))
+                .serve_with_incoming(incoming)
+                .await?;
+        }
         Ok(())
     }
 

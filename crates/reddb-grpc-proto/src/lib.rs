@@ -27,6 +27,11 @@
 
 tonic::include_proto!("reddb.v1");
 
+/// Generated control-plane supervisor gRPC types (`reddb.supervisor.v1`).
+pub mod supervisor {
+    tonic::include_proto!("reddb.supervisor.v1");
+}
+
 /// The exact Tonic runtime used by the generated stubs and their public types.
 pub use tonic;
 
