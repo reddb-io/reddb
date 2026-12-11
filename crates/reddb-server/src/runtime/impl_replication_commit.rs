@@ -406,6 +406,7 @@ impl RedDBRuntime {
             CommitPolicy::AckN(n) if n > u32::from(u16::MAX) => Err(RedDBError::InvalidConfig(
                 "ack_n exceeds the supported replica quorum size".into(),
             )),
+            _ if self.cluster_coordinator().is_some() => Ok(()),
             _ if self.primary_replication().is_none() => Err(RedDBError::InvalidConfig(
                 "synchronous commit policy requires a replication primary".into(),
             )),

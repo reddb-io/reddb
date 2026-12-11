@@ -69,6 +69,9 @@ mod e2e_cli_primary_replica;
 #[path = "replication/e2e_cli_supervisor_failover.rs"]
 mod e2e_cli_supervisor_failover;
 
+#[path = "replication/e2e_cli_sharded_cluster.rs"]
+mod e2e_cli_sharded_cluster;
+
 #[path = "replication/e2e_replica_readonly.rs"]
 mod e2e_replica_readonly;
 

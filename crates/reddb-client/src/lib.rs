@@ -51,6 +51,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod bookmark_routing;
+pub mod cluster_client;
 pub mod connect;
 pub mod connector;
 pub mod error;
@@ -88,6 +89,7 @@ pub use types::{
 // bin's REPL launcher, the `red_client` bin) import these paths
 // directly.
 pub use bookmark_routing::{CausalReadOptions, QueryOptions, ReadConsistency};
+pub use cluster_client::ClusterHttpClient;
 pub use connector::{
     repl, BulkCreateStatus, CreatedEntity, HealthStatus, OperationStatus, QueryResponse,
     RedDBClient,

@@ -8,6 +8,8 @@ use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
     RedDbSupervisor, RedDbSupervisorServer,
 };
 use reddb_grpc_proto::supervisor::{
+    ClusterDdlSyncReply, ClusterDdlSyncRequest, ClusterForwardReply, ClusterForwardRequest,
+    ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply, ClusterTopologyRequest,
     SupervisorControlPlaneProposal, SupervisorControlPlaneReply, SupervisorHeartbeatReply,
     SupervisorHeartbeatRequest, SupervisorSignalFrame, SupervisorSignalReply,
     SupervisorStatusReply, SupervisorStatusRequest, SupervisorSwitchoverReply,
@@ -36,6 +38,12 @@ impl GrpcSupervisorService {
             .max_decoding_message_size(max_message)
             .max_encoding_message_size(max_message)
     }
+    fn ensure_running(&self) -> Result<(), Status> {
+        if self.node.is_stopped() {
+            return Err(Status::unavailable("supervisor node stopped"));
+        }
+        Ok(())
+    }
 }
 
 #[tonic::async_trait]
@@ -44,6 +52,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         &self,
         request: Request<SupervisorVoteRequest>,
     ) -> Result<Response<SupervisorVoteReply>, Status> {
+        self.ensure_running()?;
         if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
             return Err(Status::permission_denied(err));
         }
@@ -59,6 +68,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         &self,
         request: Request<SupervisorHeartbeatRequest>,
     ) -> Result<Response<SupervisorHeartbeatReply>, Status> {
+        self.ensure_running()?;
         if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
             return Err(Status::permission_denied(err));
         }
@@ -85,6 +95,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         &self,
         request: Request<SupervisorControlPlaneProposal>,
     ) -> Result<Response<SupervisorControlPlaneReply>, Status> {
+        self.ensure_running()?;
         if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
             return Err(Status::permission_denied(err));
         }
@@ -117,6 +128,81 @@ impl RedDbSupervisor for GrpcSupervisorService {
             return Err(Status::permission_denied(err));
         }
         Ok(Response::new(self.node.handle_status()))
+    }
+
+    async fn get_cluster_topology(
+        &self,
+        request: Request<ClusterTopologyRequest>,
+    ) -> Result<Response<ClusterTopologyReply>, Status> {
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        Ok(Response::new(coord.build_topology_reply(&req.collection)))
+    }
+
+    async fn forward_query(
+        &self,
+        request: Request<ClusterForwardRequest>,
+    ) -> Result<Response<ClusterForwardReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_forward_query(req))
+            .await
+            .map_err(|err| Status::internal(format!("forward_query task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn replicate_range_batch(
+        &self,
+        request: Request<ClusterRangeBatchRequest>,
+    ) -> Result<Response<ClusterRangeBatchReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_replicate_range_batch(req))
+            .await
+            .map_err(|err| Status::internal(format!("replicate_range_batch task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn replicate_range_ddl(
+        &self,
+        request: Request<ClusterDdlSyncRequest>,
+    ) -> Result<Response<ClusterDdlSyncReply>, Status> {
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_replicate_range_ddl(req))
+            .await
+            .map_err(|err| Status::internal(format!("replicate_range_ddl task failed: {err}")))?;
+        Ok(Response::new(reply))
     }
 }
 

@@ -118,6 +118,32 @@ impl RedDBServer {
                 if matches!(&err, RedDBError::CommitUncertain { .. }) {
                     return json_error(504, err.to_string());
                 }
+                if let RedDBError::MovedRedirect(moved) = &err {
+                    let encoded_bytes = reddb_wire::encode_moved_redirect(moved);
+                    let encoded_str = String::from_utf8(encoded_bytes).unwrap_or_default();
+                    let moved_val =
+                        crate::json::from_str(&encoded_str).unwrap_or(crate::json::Value::Null);
+                    let mut object = crate::json::Map::new();
+                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
+                    object.insert(
+                        "code".to_string(),
+                        crate::json::Value::String(reddb_wire::MOVED_CODE.to_string()),
+                    );
+                    object.insert(
+                        "error".to_string(),
+                        crate::json_field::SerializedJsonField::tainted(&err.to_string()),
+                    );
+                    object.insert("moved".to_string(), moved_val);
+                    let mut response = json_response(421, crate::json::Value::Object(object));
+                    if let Ok(header_val) =
+                        crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
+                            &encoded_str,
+                        )
+                    {
+                        response.extra_headers.push(("X-RedDB-Moved", header_val));
+                    }
+                    return response;
+                }
                 // Issue #769 — an aggregating executor blew its
                 // materialization ceiling. Emit a structured envelope so
                 // the client can branch on the code and read which limit
@@ -1920,6 +1946,7 @@ pub(crate) fn ndjson_error_code(err: &crate::api::RedDBError) -> &'static str {
     use crate::api::RedDBError::*;
     match err {
         CommitUncertain { .. } => "commit_uncertain",
+        MovedRedirect(_) => "moved",
         NotFound(_) => "not_found",
         ReadOnly(_) => "read_only",
         InvalidConfig(_) => "invalid_config",

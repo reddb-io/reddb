@@ -544,12 +544,20 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
             stability: RouteStability::Stable,
             middlewares: STANDARD_MIDDLEWARE,
         },
-        &[RouteEntry::new(
-            "client.topology",
-            RouteMethod::Get,
-            "/v1/topology",
-            client_topology,
-        )],
+        &[
+            RouteEntry::new(
+                "client.topology",
+                RouteMethod::Get,
+                "/v1/topology",
+                client_topology,
+            ),
+            RouteEntry::new(
+                "client.cluster.topology",
+                RouteMethod::Get,
+                "/cluster/topology",
+                client_cluster_topology,
+            ),
+        ],
     );
     registry.routes(ADMIN_MUTATION, ADMIN_MUTATION_ROUTES);
     registry.routes(
@@ -596,6 +604,35 @@ fn client_topology(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpR
         crate::json::from_str(&value.to_string())
             .expect("invariant: topology JSON is valid server JSON"),
     ))
+}
+
+fn client_cluster_topology(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let collection = req
+        .query
+        .get("collection")
+        .map(String::as_str)
+        .unwrap_or("");
+    if let Some(coord) = server.runtime.cluster_coordinator() {
+        return Some(json_response(200, coord.topology_json(collection)));
+    }
+    let mut root = crate::json::Map::new();
+    root.insert(
+        "cluster_id".into(),
+        crate::json::Value::String("standalone".to_string()),
+    );
+    root.insert(
+        "node_id".into(),
+        crate::json::Value::String(server.runtime.node_id()),
+    );
+    root.insert(
+        "slot_count".into(),
+        crate::json::Value::Integer(i64::from(crate::cluster::PRODUCTION_HASH_SLOT_COUNT)),
+    );
+    root.insert("supervisor_term".into(), crate::json::Value::Integer(1));
+    root.insert("catalog_version".into(), crate::json::Value::Integer(0));
+    root.insert("peers".into(), crate::json::Value::Array(Vec::new()));
+    root.insert("ranges".into(), crate::json::Value::Array(Vec::new()));
+    Some(json_response(200, crate::json::Value::Object(root)))
 }
 
 fn admin_drain(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {

@@ -1626,6 +1626,12 @@ struct RuntimeInner {
     integrity_tombstones:
         parking_lot::Mutex<Vec<crate::runtime::integrity_tombstone::TombstoneRange>>,
     integrity_tombstones_state: std::sync::atomic::AtomicU8,
+    /// Fast-path atomic gate (`false` in standalone / primary-replica) so
+    /// non-clustered queries skip the cluster-coordinator read lock entirely.
+    has_cluster_coordinator: std::sync::atomic::AtomicBool,
+    /// Optional live multi-writer sharded cluster coordinator (Phase C).
+    cluster_coordinator:
+        parking_lot::RwLock<Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>>>,
     /// Exclusive claim on `RedDBOptions::scratch_dir`; released last.
     _scratch_dir: Option<reddb_file::host::ScratchDir>,
 }
@@ -1703,6 +1709,33 @@ impl RedDBRuntime {
                 .execution_queue_timeout_ms
                 .load(AtomicOrdering::Acquire),
         )
+    }
+
+    /// Attach a live sharded cluster coordinator to this runtime (Phase C).
+    pub fn attach_cluster_coordinator(
+        &self,
+        coordinator: Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>,
+    ) {
+        *self.inner.cluster_coordinator.write() = Some(coordinator);
+        self.inner
+            .has_cluster_coordinator
+            .store(true, AtomicOrdering::Release);
+    }
+
+    /// Return the attached live sharded cluster coordinator, if running in
+    /// multi-writer cluster mode.
+    #[inline]
+    pub fn cluster_coordinator(
+        &self,
+    ) -> Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>> {
+        if !self
+            .inner
+            .has_cluster_coordinator
+            .load(AtomicOrdering::Acquire)
+        {
+            return None;
+        }
+        self.inner.cluster_coordinator.read().clone()
     }
 }
 

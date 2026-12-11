@@ -36,6 +36,12 @@ impl UnifiedStore {
         self.resident.register_entity_id(id)
     }
 
+    /// Assign a 16-bit node prefix (`1..=65535`) so concurrent cluster writers
+    /// allocate globally collision-free `EntityId`s.
+    pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
+        self.resident.set_cluster_entity_id_prefix(node_tag);
+    }
+
     /// Load store from binary file
     ///
     /// Binary dump framing is defined by `reddb_file::native_store`.

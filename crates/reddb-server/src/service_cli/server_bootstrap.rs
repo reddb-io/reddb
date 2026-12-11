@@ -722,17 +722,97 @@ fn build_shared_grpc_server(
         },
         context.auth_store.clone(),
     );
-    Some(attach_env_supervisor(grpc, &context.runtime, &bind_addr))
+    let http_addr = transports
+        .iter()
+        .find(|bound| bound.descriptor.kind == TransportKind::Http)
+        .map(|bound| format!("http://{}", bound.descriptor.bind_addr))
+        .unwrap_or_default();
+    let wire_addr = transports
+        .iter()
+        .find(|bound| bound.descriptor.kind == TransportKind::Wire)
+        .map(|bound| bound.descriptor.bind_addr.clone())
+        .unwrap_or_default();
+    Some(attach_env_supervisor(
+        grpc,
+        &context.runtime,
+        &bind_addr,
+        &http_addr,
+        &wire_addr,
+    ))
 }
 
 fn attach_env_supervisor(
     grpc: RedDBGrpcServer,
     runtime: &RedDBRuntime,
     bind_addr: &str,
+    http_addr: &str,
+    redwire_addr: &str,
 ) -> RedDBGrpcServer {
     let default_node_id = runtime.node_id();
     let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
+
+    // Phase C: Sharded multi-writer cluster mode (`REDDB_TOPOLOGY=cluster` or
+    // `REDDB_CLUSTER_PEERS` configured).
+    match crate::cluster::ClusterConfig::from_env(
+        &default_node_id,
+        &default_advertise,
+        http_addr,
+        redwire_addr,
+    ) {
+        Ok(Some(cluster_cfg)) => {
+            let sup_peers: Vec<_> = cluster_cfg
+                .peers
+                .iter()
+                .map(crate::cluster::ClusterPeerInfo::to_supervisor_peer)
+                .collect();
+            let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                cluster_cfg.node_id.clone(),
+                cluster_cfg.grpc_advertise_addr.clone(),
+                sup_peers,
+                profile,
+            )
+            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            if let Ok(Some(env_sup)) = crate::replication::supervisor::SupervisorConfig::from_env(
+                &cluster_cfg.node_id,
+                &cluster_cfg.grpc_advertise_addr,
+                profile,
+                true,
+            ) {
+                sup_cfg.heartbeat_interval_ms = env_sup.heartbeat_interval_ms;
+                sup_cfg.election_timeout_base_ms = env_sup.election_timeout_base_ms;
+                sup_cfg.election_timeout_jitter_ms = env_sup.election_timeout_jitter_ms;
+                sup_cfg.lease_window_ms = env_sup.lease_window_ms;
+                sup_cfg.lease_safety_margin_ms = env_sup.lease_safety_margin_ms;
+                sup_cfg.shared_secret = env_sup.shared_secret;
+            }
+            let supervisor =
+                crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg);
+            let coordinator = crate::cluster::LiveClusterCoordinator::new(
+                cluster_cfg,
+                Arc::clone(&supervisor),
+            );
+            coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current());
+            tracing::info!(
+                target: "reddb::cluster",
+                node_id = %coordinator.node_id(),
+                cluster_id = %coordinator.cluster_id(),
+                peers = coordinator.config().peers.len(),
+                rf = coordinator.config().replication_factor,
+                "sharded multi-writer cluster coordinator attached"
+            );
+            return grpc.with_supervisor(supervisor);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::error!(
+                target: "reddb::cluster",
+                error = %err,
+                "invalid cluster environment configuration; cluster coordinator disabled"
+            );
+        }
+    }
+
     match crate::replication::supervisor::SupervisorConfig::from_env(
         &default_node_id,
         &default_advertise,
@@ -869,6 +949,8 @@ fn serve_transport(
                     auth_store.clone(),
                 ),
                 runtime,
+                &bind_addr,
+                &format!("http://{bind_addr}"),
                 &bind_addr,
             );
             let wire_runtime = Arc::new(runtime.clone());

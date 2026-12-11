@@ -10,10 +10,10 @@
 //! with [`RuntimeProfile::Witness`] and mount ONLY `RedDbSupervisorServer` —
 //! never booting [`RedDBRuntime`], a pager, or a `.rdb` database file.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -23,6 +23,8 @@ use reddb_file::{
 };
 use reddb_grpc_proto::supervisor::red_db_supervisor_client::RedDbSupervisorClient;
 use reddb_grpc_proto::supervisor::{
+    ClusterDdlSyncReply, ClusterDdlSyncRequest, ClusterForwardReply, ClusterForwardRequest,
+    ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterTopologyReply, ClusterTopologyRequest,
     SupervisorControlPlaneEntry, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
     SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
     SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
@@ -85,6 +87,19 @@ impl SupervisorPeer {
     }
 }
 
+/// Operating mode of a [`SupervisorNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SupervisorMode {
+    /// Classic single-writer Primary ↔ Replica HA topology where the elected
+    /// supervisor leader promotes/demotes the local `RedDBRuntime` globally.
+    #[default]
+    PrimaryReplica,
+    /// Multi-writer sharded cluster topology where every data member writes its
+    /// own hash-slot ranges concurrently while the Supervisor leader coordinates
+    /// the replicated `ShardOwnershipCatalog`, leases, and per-range failover.
+    ShardedCluster,
+}
+
 /// Configuration for the live [`SupervisorNode`] and background [`SupervisorLoop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorConfig {
@@ -114,6 +129,8 @@ pub struct SupervisorConfig {
     /// Optional shared bearer token required on inbound/outbound supervisor
     /// RPCs. When `None`, runs without bearer enforcement (dev / `--no-auth`).
     pub shared_secret: Option<String>,
+    /// Operating mode (`PrimaryReplica` vs `ShardedCluster`).
+    pub mode: SupervisorMode,
 }
 
 impl SupervisorConfig {
@@ -141,6 +158,7 @@ impl SupervisorConfig {
             lease_safety_margin_ms,
             self_fence_on_quorum_loss: true,
             shared_secret: None,
+            mode: SupervisorMode::PrimaryReplica,
         }
     }
 
@@ -196,6 +214,11 @@ impl SupervisorConfig {
 
     pub fn with_shared_secret(mut self, secret: impl Into<String>) -> Self {
         self.shared_secret = Some(secret.into());
+        self
+    }
+
+    pub fn with_mode(mut self, mode: SupervisorMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -321,9 +344,13 @@ enum SupervisorProfileInner {
 struct SupervisorTracker {
     leader_id: Option<String>,
     leader_addr: Option<String>,
+    is_control_leader: bool,
     last_leader_contact: Instant,
     lease_deadline: Option<Instant>,
+    cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
+    peer_last_seen: HashMap<String, Instant>,
+    peer_range_watermarks: HashMap<(String, String, u64), (u64, u64)>,
     election_round: u64,
     commit_watermark_cache: u64,
     ownership_epoch: u64,
@@ -336,9 +363,17 @@ pub struct SupervisorNode {
     config: SupervisorConfig,
     profile: SupervisorProfileInner,
     tracker: Mutex<SupervisorTracker>,
+    /// Optional weak reference to the attached live sharded cluster coordinator
+    /// (weak to prevent a reference cycle since `LiveClusterCoordinator` owns
+    /// `Arc<SupervisorNode>`).
+    cluster_coordinator: Mutex<Option<Weak<crate::cluster::LiveClusterCoordinator>>>,
     /// Persistent multiplexed HTTP/2 client channels per peer address so
     /// heartbeats and votes avoid per-RPC TCP/HTTP2 handshake overhead.
     peer_channels: Mutex<HashMap<String, tonic::transport::Channel>>,
+    /// In-memory mirror of `control_log.commit_index` so hot-path cluster
+    /// queries skip disk I/O (`FileControlPlaneLog::load_state`) whenever no
+    /// new control-plane entry has been committed.
+    cached_cp_commit_index: AtomicU64,
     outbound_auth: ReplicaRequestAuth,
     shutdown: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -379,14 +414,62 @@ impl SupervisorNode {
             }
         }
         let persisted_wm = watermark_store.load_file().unwrap_or(0);
-        let initial_leader = match runtime.replication_role() {
-            ReplicationRole::Primary => (
-                Some(config.node_id.clone()),
-                Some(config.advertise_addr.clone()),
-            ),
-            ReplicationRole::Replica { primary_addr } => (None, Some(primary_addr)),
-            ReplicationRole::Standalone => (None, None),
+        let initial_cp_commit_index = control_log
+            .load_state()
+            .map(|s| s.commit_index)
+            .unwrap_or(0);
+        let (initial_leader_id, initial_leader_addr, is_control_leader) =
+            if config.mode == SupervisorMode::ShardedCluster {
+                // Deterministic initial Supervisor leader at bootstrap: lowest
+                // lexicographic data `node_id`. Higher-term heartbeats or Raft
+                // elections immediately supersede this if a cluster is already live.
+                let mut data_ids: Vec<&str> = config
+                    .peers
+                    .iter()
+                    .filter(|p| matches!(p.kind, MemberKind::Data))
+                    .map(|p| p.id.as_str())
+                    .collect();
+                data_ids.push(config.node_id.as_str());
+                data_ids.sort_unstable();
+                data_ids.dedup();
+                let lowest = data_ids.first().copied().unwrap_or(config.node_id.as_str());
+                if lowest == config.node_id.as_str() {
+                    (
+                        Some(config.node_id.clone()),
+                        Some(config.advertise_addr.clone()),
+                        true,
+                    )
+                } else {
+                    let seed_addr = config
+                        .peers
+                        .iter()
+                        .find(|p| p.id == lowest)
+                        .map(|p| p.addr.clone());
+                    (Some(lowest.to_string()), seed_addr, false)
+                }
+            } else {
+                match runtime.replication_role() {
+                    ReplicationRole::Primary => (
+                        Some(config.node_id.clone()),
+                        Some(config.advertise_addr.clone()),
+                        true,
+                    ),
+                    ReplicationRole::Replica { primary_addr } => (None, Some(primary_addr), false),
+                    ReplicationRole::Standalone => (None, None, false),
+                }
+            };
+        let now = Instant::now();
+        let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster {
+            Some(now + Duration::from_millis(config.lease_window_ms.max(config.lease_safety_margin_ms)))
+        } else {
+            None
         };
+        let mut initial_peer_seen = HashMap::new();
+        for peer in &config.peers {
+            if peer.id != config.node_id {
+                initial_peer_seen.insert(peer.id.clone(), now);
+            }
+        }
         let outbound_auth = ReplicaRequestAuth::from_env().unwrap_or_default();
 
         Arc::new(Self {
@@ -399,17 +482,23 @@ impl SupervisorNode {
                 control_log,
             },
             tracker: Mutex::new(SupervisorTracker {
-                leader_id: initial_leader.0,
-                leader_addr: initial_leader.1,
-                last_leader_contact: Instant::now(),
+                leader_id: initial_leader_id,
+                leader_addr: initial_leader_addr,
+                is_control_leader,
+                last_leader_contact: now,
                 lease_deadline: None,
+                cluster_lease_deadline: initial_cluster_lease,
                 peers_reachable: 0,
+                peer_last_seen: initial_peer_seen,
+                peer_range_watermarks: HashMap::new(),
                 election_round: 0,
                 commit_watermark_cache: persisted_wm,
                 ownership_epoch: 1,
                 received_signals: VecDeque::with_capacity(64),
             }),
+            cluster_coordinator: Mutex::new(None),
             peer_channels: Mutex::new(HashMap::new()),
+            cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
@@ -447,6 +536,10 @@ impl SupervisorNode {
             let _ = term_store.persist_file(vote_term);
         }
         let persisted_wm = watermark_store.load_file().unwrap_or(0);
+        let initial_cp_commit_index = control_log
+            .load_state()
+            .map(|s| s.commit_index)
+            .unwrap_or(0);
         let outbound_auth = ReplicaRequestAuth::from_env().unwrap_or_default();
 
         Ok(Arc::new(Self {
@@ -460,15 +553,21 @@ impl SupervisorNode {
             tracker: Mutex::new(SupervisorTracker {
                 leader_id: None,
                 leader_addr: None,
+                is_control_leader: false,
                 last_leader_contact: Instant::now(),
                 lease_deadline: None,
+                cluster_lease_deadline: None,
                 peers_reachable: 0,
+                peer_last_seen: HashMap::new(),
+                peer_range_watermarks: HashMap::new(),
                 election_round: 0,
                 commit_watermark_cache: persisted_wm,
                 ownership_epoch: 0,
                 received_signals: VecDeque::with_capacity(64),
             }),
+            cluster_coordinator: Mutex::new(None),
             peer_channels: Mutex::new(HashMap::new()),
+            cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
@@ -493,6 +592,123 @@ impl SupervisorNode {
 
     pub fn boots_data_plane(&self) -> bool {
         self.profile().boots_data_plane()
+    }
+
+    pub fn attach_cluster_coordinator(
+        &self,
+        coordinator: &Arc<crate::cluster::LiveClusterCoordinator>,
+    ) {
+        *self.cluster_coordinator.lock() = Some(Arc::downgrade(coordinator));
+    }
+
+    pub fn cluster_coordinator(&self) -> Option<Arc<crate::cluster::LiveClusterCoordinator>> {
+        self.cluster_coordinator
+            .lock()
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    pub fn is_control_leader(&self) -> bool {
+        match &self.profile {
+            SupervisorProfileInner::Data { runtime, .. } => {
+                if self.config.mode == SupervisorMode::ShardedCluster {
+                    self.tracker.lock().is_control_leader
+                } else {
+                    matches!(runtime.replication_role(), ReplicationRole::Primary)
+                }
+            }
+            SupervisorProfileInner::Witness { .. } => false,
+        }
+    }
+
+    pub fn leader_id(&self) -> Option<String> {
+        self.tracker.lock().leader_id.clone()
+    }
+
+    pub fn leader_addr(&self) -> Option<String> {
+        self.tracker.lock().leader_addr.clone()
+    }
+
+    pub fn has_valid_cluster_lease(&self) -> bool {
+        if self.config.peers.is_empty() || !self.config.self_fence_on_quorum_loss {
+            return true;
+        }
+        self.tracker
+            .lock()
+            .cluster_lease_deadline
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    pub fn peer_range_watermarks(&self) -> HashMap<(String, String, u64), (u64, u64)> {
+        self.tracker.lock().peer_range_watermarks.clone()
+    }
+
+    pub fn recently_seen_peers(&self, max_age: Duration) -> HashSet<String> {
+        let now = Instant::now();
+        self.tracker
+            .lock()
+            .peer_last_seen
+            .iter()
+            .filter(|(_, seen)| now.saturating_duration_since(**seen) <= max_age)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Lock-free cached `FileControlPlaneLog` commit index for hot-path
+    /// freshness checks (zero disk I/O when no new entry has committed).
+    pub fn cached_control_plane_commit_index(&self) -> u64 {
+        self.cached_cp_commit_index.load(Ordering::Acquire)
+    }
+
+    pub fn control_log_entries(&self) -> Result<(u64, Vec<DurableControlPlaneEntry>), String> {
+        let state = self
+            .control_log()
+            .load_state()
+            .map_err(|err| err.to_string())?;
+        self.cached_cp_commit_index
+            .fetch_max(state.commit_index, Ordering::AcqRel);
+        Ok((state.commit_index, state.entries))
+    }
+
+    /// Propose a control-plane entry to the current Supervisor leader (handling
+    /// locally if this node IS the leader, or forwarding to `leader_addr` over
+    /// the pooled HTTP/2 channel otherwise).
+    pub async fn propose_to_leader(
+        self: &Arc<Self>,
+        kind: DurableControlPlaneKind,
+        payload: Vec<u8>,
+    ) -> Result<SupervisorControlPlaneReply, String> {
+        let proposal = SupervisorControlPlaneProposal {
+            kind: u32::from(kind.as_u8()),
+            payload,
+        };
+        if self.is_control_leader() {
+            return Ok(self.handle_propose_control_plane_entry(proposal).await);
+        }
+        let timeout = Duration::from_millis(3_000);
+        let mut target_addr = self.leader_addr().unwrap_or_default();
+        if target_addr.is_empty() {
+            // Try any remote data peer if leader_addr isn't learned yet.
+            target_addr = self
+                .config
+                .remote_peers()
+                .into_iter()
+                .find(|p| matches!(p.kind, MemberKind::Data))
+                .map(|p| p.addr)
+                .unwrap_or_default();
+        }
+        if target_addr.is_empty() {
+            return Err("no supervisor leader reachable".into());
+        }
+        let reply = self
+            .send_propose_control_plane_rpc(&target_addr, proposal.clone(), timeout)
+            .await?;
+        if !reply.committed && !reply.leader_addr.is_empty() && reply.leader_addr != target_addr {
+            return self
+                .send_propose_control_plane_rpc(&reply.leader_addr, proposal, timeout)
+                .await;
+        }
+        Ok(reply)
     }
 
     pub fn current_term(&self) -> u64 {
@@ -723,21 +939,40 @@ impl SupervisorNode {
         // peers can never disrupt an actively-heartbeating primary.
         if req.dry_run {
             let leader_alive = match &self.profile {
-                SupervisorProfileInner::Data { runtime, .. } => match runtime.replication_role() {
-                    ReplicationRole::Primary => {
-                        !runtime.write_gate().is_read_only()
-                            && (self.config.peers.is_empty()
-                                || !self.config.self_fence_on_quorum_loss
-                                || runtime.supervisor_lease_remaining_ms() > 0)
-                    }
-                    ReplicationRole::Replica { .. } => {
+                SupervisorProfileInner::Data { runtime, .. } => {
+                    if self.config.mode == SupervisorMode::ShardedCluster {
                         let tracker = self.tracker.lock();
-                        tracker.leader_id.is_some()
-                            && tracker.last_leader_contact.elapsed()
-                                < Duration::from_millis(self.config.election_timeout_base_ms)
+                        if tracker.is_control_leader {
+                            self.config.peers.is_empty()
+                                || !self.config.self_fence_on_quorum_loss
+                                || tracker
+                                    .cluster_lease_deadline
+                                    .is_some_and(|d| Instant::now() < d)
+                        } else {
+                            tracker.leader_id.is_some()
+                                && tracker.last_leader_contact.elapsed()
+                                    < Duration::from_millis(self.config.election_timeout_base_ms)
+                        }
+                    } else {
+                        match runtime.replication_role() {
+                            ReplicationRole::Primary => {
+                                !runtime.write_gate().is_read_only()
+                                    && (self.config.peers.is_empty()
+                                        || !self.config.self_fence_on_quorum_loss
+                                        || runtime.supervisor_lease_remaining_ms() > 0)
+                            }
+                            ReplicationRole::Replica { .. } => {
+                                let tracker = self.tracker.lock();
+                                tracker.leader_id.is_some()
+                                    && tracker.last_leader_contact.elapsed()
+                                        < Duration::from_millis(
+                                            self.config.election_timeout_base_ms,
+                                        )
+                            }
+                            ReplicationRole::Standalone => false,
+                        }
                     }
-                    ReplicationRole::Standalone => false,
-                },
+                }
                 SupervisorProfileInner::Witness { .. } => {
                     let tracker = self.tracker.lock();
                     tracker.leader_id.is_some()
@@ -854,6 +1089,7 @@ impl SupervisorNode {
                 peer_id: self.config.node_id.clone(),
                 known_leader_id,
                 known_leader_addr,
+                peer_range_watermarks: Vec::new(),
             };
         }
 
@@ -875,11 +1111,25 @@ impl SupervisorNode {
                 }
             }
         }
-        let cp_last_index = self
+        let cp_last_index = match self
             .control_log()
             .replicate_entries(&cp_entries, req.control_plane_commit_index)
-            .map(|s| s.last_index())
-            .unwrap_or(0);
+        {
+            Ok(state) => {
+                self.cached_cp_commit_index
+                    .fetch_max(state.commit_index, Ordering::AcqRel);
+                state.last_index()
+            }
+            Err(_) => 0,
+        };
+
+        // Materialize newly committed cluster catalog updates immediately.
+        let peer_range_watermarks = if let Some(coord) = self.cluster_coordinator() {
+            coord.sync_from_control_log(self.control_log());
+            coord.local_range_watermarks_proto()
+        } else {
+            Vec::new()
+        };
 
         // Update leader contact & lease tracking.
         let now = Instant::now();
@@ -887,41 +1137,51 @@ impl SupervisorNode {
             let mut tracker = self.tracker.lock();
             tracker.last_leader_contact = now;
             if !req.leader_id.is_empty() {
+                if req.leader_id != self.config.node_id {
+                    tracker.is_control_leader = false;
+                }
                 tracker.leader_id = Some(req.leader_id.clone());
             }
             if !req.leader_addr.is_empty() {
                 tracker.leader_addr = Some(req.leader_addr.clone());
             }
             if req.lease_duration_ms > 0 {
-                tracker.lease_deadline = Some(now + Duration::from_millis(req.lease_duration_ms));
+                let deadline = now + Duration::from_millis(req.lease_duration_ms);
+                tracker.lease_deadline = Some(deadline);
+                if self.config.mode == SupervisorMode::ShardedCluster {
+                    tracker.cluster_lease_deadline = Some(deadline);
+                }
             }
         }
 
-        // On data nodes: auto-demote a stale primary OR auto-repoint a surviving
-        // replica when a new leader takes over in-process without restart!
-        if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
-            if !req.leader_addr.is_empty() && req.leader_id != self.config.node_id {
-                match runtime.replication_role() {
-                    ReplicationRole::Primary => {
-                        if req.term > local_term {
-                            tracing::warn!(
-                                target: "reddb::replication::supervisor",
-                                old_term = local_term,
-                                new_term = req.term,
-                                new_leader = %req.leader_id,
-                                new_leader_addr = %req.leader_addr,
-                                "heartbeat from higher-term leader received on primary; auto-demoting in-process"
-                            );
-                            let _ = runtime
-                                .demote_to_replica_in_process(req.leader_addr.clone(), req.term);
+        // On PrimaryReplica data nodes: auto-demote a stale primary OR
+        // auto-repoint a surviving replica without restart. ShardedCluster
+        // members remain active multi-writers for their owned ranges.
+        if self.config.mode == SupervisorMode::PrimaryReplica {
+            if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
+                if !req.leader_addr.is_empty() && req.leader_id != self.config.node_id {
+                    match runtime.replication_role() {
+                        ReplicationRole::Primary => {
+                            if req.term > local_term {
+                                tracing::warn!(
+                                    target: "reddb::replication::supervisor",
+                                    old_term = local_term,
+                                    new_term = req.term,
+                                    new_leader = %req.leader_id,
+                                    new_leader_addr = %req.leader_addr,
+                                    "heartbeat from higher-term leader received on primary; auto-demoting in-process"
+                                );
+                                let _ = runtime
+                                    .demote_to_replica_in_process(req.leader_addr.clone(), req.term);
+                            }
                         }
-                    }
-                    ReplicationRole::Replica { primary_addr } => {
-                        if primary_addr != req.leader_addr {
-                            let _ = runtime.repoint_replica_primary(req.leader_addr.clone());
+                        ReplicationRole::Replica { primary_addr } => {
+                            if primary_addr != req.leader_addr {
+                                let _ = runtime.repoint_replica_primary(req.leader_addr.clone());
+                            }
                         }
+                        ReplicationRole::Standalone => {}
                     }
-                    ReplicationRole::Standalone => {}
                 }
             }
         }
@@ -935,6 +1195,7 @@ impl SupervisorNode {
             peer_id: self.config.node_id.clone(),
             known_leader_id: req.leader_id,
             known_leader_addr: req.leader_addr,
+            peer_range_watermarks,
         }
     }
 
@@ -979,7 +1240,7 @@ impl SupervisorNode {
         self: &Arc<Self>,
         req: SupervisorControlPlaneProposal,
     ) -> SupervisorControlPlaneReply {
-        let SupervisorProfileInner::Data { runtime, .. } = &self.profile else {
+        let SupervisorProfileInner::Data { .. } = &self.profile else {
             let tracker = self.tracker.lock();
             return SupervisorControlPlaneReply {
                 committed: false,
@@ -991,7 +1252,7 @@ impl SupervisorNode {
             };
         };
 
-        if !matches!(runtime.replication_role(), ReplicationRole::Primary) {
+        if !self.is_control_leader() {
             let tracker = self.tracker.lock();
             return SupervisorControlPlaneReply {
                 committed: false,
@@ -1039,7 +1300,13 @@ impl SupervisorNode {
         let acks = self.broadcast_heartbeat_once().await;
         let needed = quorum_threshold(&self.voting_members());
         if acks >= needed {
-            let _ = self.control_log().advance_commit_index(entry.index);
+            if self.control_log().advance_commit_index(entry.index).is_ok() {
+                self.cached_cp_commit_index
+                    .fetch_max(entry.index, Ordering::AcqRel);
+            }
+            if let Some(coord) = self.cluster_coordinator() {
+                coord.sync_from_control_log(self.control_log());
+            }
             // Send one follow-up heartbeat so followers observe the committed index promptly.
             let _ = self.broadcast_heartbeat_once().await;
             SupervisorControlPlaneReply {
@@ -1314,6 +1581,10 @@ impl SupervisorNode {
         }
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
     async fn run_supervisor_loop(self: Arc<Self>) {
         let interval = Duration::from_millis(self.config.heartbeat_interval_ms.max(10));
         let mut last_seen_applied_lsn = self.local_applied_lsn();
@@ -1323,79 +1594,145 @@ impl SupervisorNode {
             let SupervisorProfileInner::Data { runtime, .. } = &self.profile else {
                 break;
             };
-            match runtime.replication_role() {
-                ReplicationRole::Primary => {
+            if self.config.mode == SupervisorMode::ShardedCluster {
+                if self.is_control_leader() {
                     let acks = self.broadcast_heartbeat_once().await;
                     let needed = quorum_threshold(&self.voting_members());
                     let now = Instant::now();
                     if acks >= needed {
                         let deadline =
                             now + Duration::from_millis(self.config.lease_safety_margin_ms);
-                        if self.config.self_fence_on_quorum_loss {
-                            runtime.renew_supervisor_lease(deadline);
+                        {
+                            let mut tracker = self.tracker.lock();
+                            tracker.lease_deadline = Some(deadline);
+                            tracker.cluster_lease_deadline = Some(deadline);
+                            tracker.leader_id = Some(self.config.node_id.clone());
+                            tracker.leader_addr = Some(self.config.advertise_addr.clone());
                         }
-                        let mut tracker = self.tracker.lock();
-                        tracker.lease_deadline = Some(deadline);
-                        tracker.leader_id = Some(self.config.node_id.clone());
-                        tracker.leader_addr = Some(self.config.advertise_addr.clone());
-                    } else if self.config.self_fence_on_quorum_loss {
-                        let expired = self
-                            .tracker
-                            .lock()
-                            .lease_deadline
-                            .map(|d| now >= d)
-                            .unwrap_or(true);
-                        if expired {
-                            tracing::warn!(
-                                target: "reddb::replication::supervisor",
-                                acks,
-                                needed,
-                                "primary lost quorum beyond lease safety margin; self-fencing writes"
-                            );
-                            runtime.fence_supervisor_lease_loss();
+                        // Check for unreachable data members and trigger automatic
+                        // per-range hot-mirror failover.
+                        if let Some(coord) = self.cluster_coordinator() {
+                            let threshold =
+                                Duration::from_millis(coord.config().failover_unreachable_ms);
+                            let dead_peers: Vec<String> = {
+                                let tracker = self.tracker.lock();
+                                self.config
+                                    .remote_peers()
+                                    .into_iter()
+                                    .filter(|p| matches!(p.kind, MemberKind::Data))
+                                    .filter(|p| {
+                                        tracker
+                                            .peer_last_seen
+                                            .get(&p.id)
+                                            .map(|seen| {
+                                                now.saturating_duration_since(*seen) >= threshold
+                                            })
+                                            .unwrap_or(true)
+                                    })
+                                    .map(|p| p.id)
+                                    .collect()
+                            };
+                            for dead_id in dead_peers {
+                                let _ = coord.failover_unreachable_member(&dead_id).await;
+                            }
                         }
                     }
-                }
-                ReplicationRole::Replica { .. } => {
-                    let applied = self.local_applied_lsn();
-                    if applied > last_seen_applied_lsn {
-                        last_seen_applied_lsn = applied;
-                        self.tracker.lock().last_leader_contact = Instant::now();
-                    }
+                } else {
                     let elapsed = self.tracker.lock().last_leader_contact.elapsed();
                     if elapsed >= current_election_timeout {
                         let outcome = self.run_election_round().await;
                         match outcome {
-                            ElectionOutcome::Elected {
-                                term,
-                                votes,
-                                needed,
-                            } => {
+                            ElectionOutcome::Elected { term, .. } => {
                                 tracing::info!(
                                     target: "reddb::replication::supervisor",
                                     node_id = %self.config.node_id,
                                     term,
-                                    votes,
-                                    needed,
-                                    "automatic failover election won; promoted to primary in-process"
+                                    "cluster supervisor leader elected"
                                 );
-                                // Broadcast immediately so surviving replicas re-point right away.
                                 let _ = self.broadcast_heartbeat_once().await;
                             }
-                            other => {
-                                tracing::debug!(
-                                    target: "reddb::replication::supervisor",
-                                    node_id = %self.config.node_id,
-                                    outcome = ?other,
-                                    "election round did not elect leader; backing off with fresh jitter"
-                                );
+                            _ => {
                                 self.tracker.lock().last_leader_contact = Instant::now();
                                 current_election_timeout = self.next_election_timeout();
                             }
                         }
                     }
                 }
-                ReplicationRole::Standalone => {}
+            } else {
+                match runtime.replication_role() {
+                    ReplicationRole::Primary => {
+                        let acks = self.broadcast_heartbeat_once().await;
+                        let needed = quorum_threshold(&self.voting_members());
+                        let now = Instant::now();
+                        if acks >= needed {
+                            let deadline =
+                                now + Duration::from_millis(self.config.lease_safety_margin_ms);
+                            if self.config.self_fence_on_quorum_loss {
+                                runtime.renew_supervisor_lease(deadline);
+                            }
+                            let mut tracker = self.tracker.lock();
+                            tracker.lease_deadline = Some(deadline);
+                            tracker.leader_id = Some(self.config.node_id.clone());
+                            tracker.leader_addr = Some(self.config.advertise_addr.clone());
+                        } else if self.config.self_fence_on_quorum_loss {
+                            let expired = self
+                                .tracker
+                                .lock()
+                                .lease_deadline
+                                .map(|d| now >= d)
+                                .unwrap_or(true);
+                            if expired {
+                                tracing::warn!(
+                                    target: "reddb::replication::supervisor",
+                                    acks,
+                                    needed,
+                                    "primary lost quorum beyond lease safety margin; self-fencing writes"
+                                );
+                                runtime.fence_supervisor_lease_loss();
+                            }
+                        }
+                    }
+                    ReplicationRole::Replica { .. } => {
+                        let applied = self.local_applied_lsn();
+                        if applied > last_seen_applied_lsn {
+                            last_seen_applied_lsn = applied;
+                            self.tracker.lock().last_leader_contact = Instant::now();
+                        }
+                        let elapsed = self.tracker.lock().last_leader_contact.elapsed();
+                        if elapsed >= current_election_timeout {
+                            let outcome = self.run_election_round().await;
+                            match outcome {
+                                ElectionOutcome::Elected {
+                                    term,
+                                    votes,
+                                    needed,
+                                } => {
+                                    tracing::info!(
+                                        target: "reddb::replication::supervisor",
+                                        node_id = %self.config.node_id,
+                                        term,
+                                        votes,
+                                        needed,
+                                        "automatic failover election won; promoted to primary in-process"
+                                    );
+                                    // Broadcast immediately so surviving replicas re-point right away.
+                                    let _ = self.broadcast_heartbeat_once().await;
+                                }
+                                other => {
+                                    tracing::debug!(
+                                        target: "reddb::replication::supervisor",
+                                        node_id = %self.config.node_id,
+                                        outcome = ?other,
+                                        "election round did not elect leader; backing off with fresh jitter"
+                                    );
+                                    self.tracker.lock().last_leader_contact = Instant::now();
+                                    current_election_timeout = self.next_election_timeout();
+                                }
+                            }
+                        }
+                    }
+                    ReplicationRole::Standalone => {}
+                }
             }
 
             tokio::select! {
@@ -1499,22 +1836,41 @@ impl SupervisorNode {
                     None => break,
                 }
             };
-            if let Ok((_peer, Ok(reply))) = joined {
+            if let Ok((peer, Ok(reply))) = joined {
                 reachable += 1;
+                {
+                    let mut tracker = self.tracker.lock();
+                    let responder_id = if reply.peer_id.is_empty() {
+                        peer.id.clone()
+                    } else {
+                        reply.peer_id.clone()
+                    };
+                    tracker.peer_last_seen.insert(responder_id.clone(), Instant::now());
+                    for wm in &reply.peer_range_watermarks {
+                        tracker.peer_range_watermarks.insert(
+                            (responder_id.clone(), wm.collection.clone(), wm.range_id),
+                            (wm.applied_term, wm.applied_lsn),
+                        );
+                    }
+                }
                 if reply.accepted {
                     acks += 1;
-                    // Renew the primary writer lease the instant majority acks
+                    // Renew the primary/cluster lease the instant majority acks
                     // arrive — never wait for a dead peer's TCP connect timeout
                     // to finish before extending the lease.
                     if !lease_renewed_early && acks >= needed {
                         lease_renewed_early = true;
                         post_quorum_deadline = Some(Instant::now() + quorum_grace);
-                        if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
+                        let deadline = Instant::now()
+                            + Duration::from_millis(self.config.lease_safety_margin_ms);
+                        if self.config.mode == SupervisorMode::ShardedCluster {
+                            let mut tracker = self.tracker.lock();
+                            tracker.lease_deadline = Some(deadline);
+                            tracker.cluster_lease_deadline = Some(deadline);
+                        } else if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
                             if matches!(runtime.replication_role(), ReplicationRole::Primary)
                                 && self.config.self_fence_on_quorum_loss
                             {
-                                let deadline = Instant::now()
-                                    + Duration::from_millis(self.config.lease_safety_margin_ms);
                                 runtime.renew_supervisor_lease(deadline);
                                 self.tracker.lock().lease_deadline = Some(deadline);
                             }
@@ -1533,7 +1889,13 @@ impl SupervisorNode {
 
         if let Some((new_term, new_leader_addr)) = higher_term {
             let _ = self.adopt_term(new_term);
-            if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
+            if self.config.mode == SupervisorMode::ShardedCluster {
+                let mut tracker = self.tracker.lock();
+                tracker.is_control_leader = false;
+                if !new_leader_addr.is_empty() {
+                    tracker.leader_addr = Some(new_leader_addr);
+                }
+            } else if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
                 if matches!(runtime.replication_role(), ReplicationRole::Primary) {
                     if !new_leader_addr.is_empty() {
                         let _ = runtime.demote_to_replica_in_process(new_leader_addr, new_term);
@@ -1667,6 +2029,132 @@ impl SupervisorNode {
             Err(_) => {
                 self.evict_peer_channel(addr);
                 Err("switchover timeout".to_string())
+            }
+        }
+    }
+
+    async fn send_propose_control_plane_rpc(
+        &self,
+        addr: &str,
+        req: SupervisorControlPlaneProposal,
+        timeout: Duration,
+    ) -> Result<SupervisorControlPlaneReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.propose_control_plane_entry(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("propose_control_plane timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn send_forward_query_rpc(
+        &self,
+        addr: &str,
+        req: ClusterForwardRequest,
+        timeout: Duration,
+    ) -> Result<ClusterForwardReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("forward_query timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn send_replicate_range_batch_rpc(
+        &self,
+        addr: &str,
+        req: ClusterRangeBatchRequest,
+        timeout: Duration,
+    ) -> Result<ClusterRangeBatchReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.replicate_range_batch(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("replicate_range_batch timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn send_replicate_range_ddl_rpc(
+        &self,
+        addr: &str,
+        req: ClusterDdlSyncRequest,
+        timeout: Duration,
+    ) -> Result<ClusterDdlSyncReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.replicate_range_ddl(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("replicate_range_ddl timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn send_get_cluster_topology_rpc(
+        &self,
+        addr: &str,
+        req: ClusterTopologyRequest,
+        timeout: Duration,
+    ) -> Result<ClusterTopologyReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.get_cluster_topology(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                self.evict_peer_channel(addr);
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("get_cluster_topology timeout".to_string())
             }
         }
     }
@@ -1836,6 +2324,33 @@ impl ElectionTransport for GrpcElectionTransport {
         // write gate already holds an active lease (zero post-election race).
         let deadline =
             Instant::now() + Duration::from_millis(self.node.config.lease_safety_margin_ms);
+        if self.node.config.mode == SupervisorMode::ShardedCluster {
+            let _ = self.node.adopt_term(new_term);
+            let payload = format!(
+                "term={};leader={};addr={}",
+                new_term, self.node.config.node_id, self.node.config.advertise_addr
+            )
+            .into_bytes();
+            let _ = control_log.append(
+                new_term,
+                DurableControlPlaneKind::LeaderConfiguration,
+                payload,
+            );
+            let now = Instant::now();
+            let mut tracker = self.node.tracker.lock();
+            tracker.is_control_leader = true;
+            tracker.leader_id = Some(self.node.config.node_id.clone());
+            tracker.leader_addr = Some(self.node.config.advertise_addr.clone());
+            tracker.lease_deadline = Some(deadline);
+            tracker.cluster_lease_deadline = Some(deadline);
+            tracker.ownership_epoch = tracker.ownership_epoch.saturating_add(1);
+            // Reset peer timestamps so the newly elected leader gives healthy
+            // peers one heartbeat round while quickly detecting any crashed peer.
+            for peer in self.node.config.remote_peers() {
+                tracker.peer_last_seen.entry(peer.id).or_insert(now);
+            }
+            return;
+        }
         if self.node.config.self_fence_on_quorum_loss {
             runtime.renew_supervisor_lease(deadline);
         }

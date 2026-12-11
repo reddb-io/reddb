@@ -1943,6 +1943,9 @@ fn run_query(runtime: &RedDBRuntime, prepared: &PreparedRegistry, frame: &Frame)
     };
     let result =
         QueryRequestExecutor::new(runtime, prepared).execute(QueryRequest::sql(sql, Vec::new()));
+    if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
+        return reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved);
+    }
     crate::presentation::query_result::summary_frame(
         frame.correlation_id,
         result
@@ -1976,6 +1979,9 @@ fn run_query_with_params(
         query = query.with_commit_policy(policy);
     }
     let result = QueryRequestExecutor::new(runtime, prepared).execute(query);
+    if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
+        return reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved);
+    }
     crate::presentation::query_result::envelope_frame(
         frame.correlation_id,
         result

@@ -927,6 +927,11 @@ pub enum RedDBError {
         lsn: u64,
         detail: String,
     },
+    /// Stale-ownership / non-owner cluster redirect (`MOVED`). Carries the
+    /// structured [`reddb_wire::MovedRedirect`] payload so HTTP (421), RedWire
+    /// (`MessageKind::MovedRedirect` 0x31), and gRPC (`FAILED_PRECONDITION` +
+    /// `x-reddb-moved` metadata) all emit canonical typed redirects.
+    MovedRedirect(reddb_wire::MovedRedirect),
     InvalidOperation(String),
     Engine(String),
     Catalog(String),
@@ -988,6 +993,16 @@ impl fmt::Display for RedDBError {
             Self::ReadOnly(msg) => write!(f, "read-only violation: {msg}"),
             Self::CommitUncertain { lsn, detail } => write!(f,
                 "commit_uncertain: commit policy timed out at lsn {lsn}: {detail}; local commit is durable; replica durability is unconfirmed"),
+            Self::MovedRedirect(moved) => write!(
+                f,
+                "MOVED {}/{} to {} (epoch={}, version={}, reason={})",
+                moved.collection,
+                moved.range_id,
+                moved.owner_addr,
+                moved.ownership_epoch,
+                moved.catalog_version,
+                moved.reason
+            ),
             Self::InvalidOperation(msg) => write!(f, "INVALID_OPERATION: {msg}"),
             Self::Engine(msg) => write!(f, "engine error: {msg}"),
             Self::Catalog(msg) => write!(f, "catalog error: {msg}"),
