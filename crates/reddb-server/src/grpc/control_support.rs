@@ -206,6 +206,25 @@ pub(crate) fn to_status(err: crate::api::RedDBError) -> Status {
         error @ crate::api::RedDBError::CommitUncertain { .. } => {
             Status::deadline_exceeded(error.to_string())
         }
+        crate::api::RedDBError::MovedRedirect(moved) => {
+            let msg = format!(
+                "MOVED {}/{} to {} (epoch={}, version={}, reason={})",
+                moved.collection,
+                moved.range_id,
+                moved.owner_addr,
+                moved.ownership_epoch,
+                moved.catalog_version,
+                moved.reason
+            );
+            let encoded = reddb_wire::encode_moved_redirect(&moved);
+            let mut meta = tonic::metadata::MetadataMap::new();
+            if let Ok(json_str) = std::str::from_utf8(&encoded) {
+                if let Ok(val) = tonic::metadata::MetadataValue::try_from(json_str) {
+                    meta.insert("x-reddb-moved", val);
+                }
+            }
+            Status::with_metadata(tonic::Code::FailedPrecondition, msg, meta)
+        }
         crate::api::RedDBError::Query(msg) if msg.starts_with("ask_primary_sync_unavailable:") => {
             Status::unavailable(msg)
         }

@@ -32,6 +32,23 @@ service RedDbSupervisor {
   // Lightweight supervisor health and topology state probe (supported on both
   // Data nodes and Witness nodes).
   rpc SupervisorStatus(SupervisorStatusRequest) returns (SupervisorStatusReply);
+
+  // Sharded multi-writer cluster topology snapshot (ShardOwnershipCatalog
+  // projection + cluster peer directory).
+  rpc GetClusterTopology(ClusterTopologyRequest) returns (ClusterTopologyReply);
+
+  // Bounded internal forwarding of a safe single-key point op or a single-owner
+  // scatter-gather read leg to the range owner (ADR 0037 / PRD #987).
+  rpc ForwardQuery(ClusterForwardRequest) returns (ClusterForwardReply);
+
+  // Per-range hot-mirror replication of range-authority-stamped ChangeRecords
+  // from range owner to its HotMirror replicas (enforced by RangeAuthority
+  // term + ownership_epoch fencing at the apply boundary).
+  rpc ReplicateRangeBatch(ClusterRangeBatchRequest) returns (ClusterRangeBatchReply);
+
+  // Idempotent DDL schema synchronization across cluster data members so every
+  // range owner and hot-mirror has the collection schema contract installed.
+  rpc ReplicateRangeDdl(ClusterDdlSyncRequest) returns (ClusterDdlSyncReply);
 }
 
 message SupervisorVoteRequest {
@@ -72,6 +89,14 @@ message SupervisorHeartbeatRequest {
   uint64 leader_head_lsn = 8;
 }
 
+message RangeWatermark {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 applied_term = 3;
+  uint64 applied_lsn = 4;
+  uint64 applied_epoch = 5;
+}
+
 message SupervisorHeartbeatReply {
   bool accepted = 1;
   uint64 peer_term = 2;
@@ -81,6 +106,7 @@ message SupervisorHeartbeatReply {
   string peer_id = 6;
   string known_leader_id = 7;
   string known_leader_addr = 8;
+  repeated RangeWatermark peer_range_watermarks = 9;
 }
 
 message SupervisorSignalMessage {
@@ -159,4 +185,106 @@ message SupervisorStatusReply {
   uint64 control_plane_commit_index = 10;
   uint32 peers_reachable = 11;
   bool lease_valid = 12;
+}
+
+message ClusterPeerEndpoint {
+  string node_id = 1;
+  string grpc_addr = 2;
+  string http_addr = 3;
+  string redwire_addr = 4;
+  bool is_witness = 5;
+}
+
+message ClusterTopologyRange {
+  string collection = 1;
+  uint64 range_id = 2;
+  // "hash" or "ordered"
+  string shard_key_mode = 3;
+  uint32 slot_start = 4;
+  uint32 slot_end = 5;
+  string owner_id = 6;
+  string owner_grpc_addr = 7;
+  string owner_http_addr = 8;
+  string owner_redwire_addr = 9;
+  repeated string hot_mirror_replicas = 10;
+  uint64 ownership_epoch = 11;
+  uint64 catalog_version = 12;
+  string shard_column = 13;
+}
+
+message ClusterTopologyRequest {
+  // Optional filter to a single collection; empty returns all collections.
+  string collection = 1;
+}
+
+message ClusterTopologyReply {
+  string cluster_id = 1;
+  uint64 supervisor_term = 2;
+  uint64 catalog_version = 3;
+  string supervisor_leader_id = 4;
+  string supervisor_leader_addr = 5;
+  repeated ClusterPeerEndpoint peers = 6;
+  repeated ClusterTopologyRange ranges = 7;
+}
+
+message ClusterForwardRequest {
+  string sql = 1;
+  // Optional JSON-encoded array of parameter values.
+  bytes params_json = 2;
+  // Optional CommitPolicy name ("local", "quorum", "ack_n:1", "all").
+  string commit_policy = 3;
+  uint32 hop = 4;
+  string collection = 5;
+  uint64 expected_range_id = 6;
+  uint64 expected_epoch = 7;
+  // When true, execute locally across this node's owned ranges only (used for
+  // bounded scatter-gather read legs; never forwards further).
+  bool local_only = 8;
+  // Optional caller principal for audit/context propagation.
+  string principal = 9;
+  string tenant = 10;
+}
+
+message ClusterForwardReply {
+  bool ok = 1;
+  string statement_type = 2;
+  uint64 affected = 3;
+  // JSON-encoded array of row objects (`Vec<Map<String, Value>>`).
+  bytes rows_json = 4;
+  string bookmark = 5;
+  string error = 6;
+  // When non-empty, JSON-encoded `reddb_wire::MovedRedirect` indicating the
+  // target range moved to another owner/epoch.
+  bytes moved_json = 7;
+  // Owned range ids that contributed to this reply (for scatter-gather trace).
+  repeated uint64 served_ranges = 8;
+}
+
+message ClusterRangeBatchRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 term = 3;
+  uint64 ownership_epoch = 4;
+  string owner_id = 5;
+  // Wire JSON-encoded `reddb_wire::replication::ChangeRecord` payloads.
+  repeated bytes change_records_json = 6;
+}
+
+message ClusterRangeBatchReply {
+  bool accepted = 1;
+  uint64 range_applied_lsn = 2;
+  bool fenced = 3;
+  string error = 4;
+}
+
+message ClusterDdlSyncRequest {
+  string collection = 1;
+  string sql = 2;
+  string shard_column = 3;
+  string origin_node_id = 4;
+}
+
+message ClusterDdlSyncReply {
+  bool ok = 1;
+  string error = 2;
 }

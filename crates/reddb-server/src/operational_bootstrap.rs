@@ -205,8 +205,9 @@ fn parse_process_role(raw: Option<&str>) -> Result<Option<OperationalNodeRole>, 
             "primary" => Ok(OperationalNodeRole::Primary),
             "replica" => Ok(OperationalNodeRole::Replica),
             "witness" => Ok(OperationalNodeRole::Witness),
+            "cluster-member" => Ok(OperationalNodeRole::ClusterMember),
             _ => Err(format!(
-                "process role {value:?} is not recognised (expected standalone, primary, replica, or witness)"
+                "process role {value:?} is not recognised (expected standalone, primary, replica, witness, or cluster-member)"
             )),
         })
         .transpose()

@@ -62,13 +62,16 @@ impl SchemaParser {
         while i < tokens.len() {
             match &tokens[i] {
                 Token::LongFlag { name, value } => {
-                    // Handle --no-<name> boolean negation.
-                    if let Some(base) = name.strip_prefix("no-") {
-                        if let Some(schema) = long_map.get(base) {
-                            if schema.value_type == ValueType::Bool {
-                                flags.insert(base.to_string(), FlagValue::Bool(false));
-                                i += 1;
-                                continue;
+                    // Handle --no-<name> boolean negation ONLY when no explicit
+                    // `no-<name>` flag (e.g. `--no-auth`) is declared in the schema.
+                    if !long_map.contains_key(name.as_str()) {
+                        if let Some(base) = name.strip_prefix("no-") {
+                            if let Some(schema) = long_map.get(base) {
+                                if schema.value_type == ValueType::Bool {
+                                    flags.insert(base.to_string(), FlagValue::Bool(false));
+                                    i += 1;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -672,5 +675,20 @@ mod tests {
             Some(&FlagValue::Str("json".to_string()))
         );
         assert_eq!(result.flags.get("no-color"), Some(&FlagValue::Bool(true)));
+    }
+
+    #[test]
+    fn explicit_no_prefixed_flag_wins_over_boolean_negation() {
+        let parser = SchemaParser::new(vec![
+            FlagSchema::boolean("auth"),
+            FlagSchema::boolean("no-auth"),
+            FlagSchema::boolean("verbose"),
+        ]);
+        let tokens = tokenize(&args(&["--no-auth", "--no-verbose"]));
+        let result = parser.parse(&tokens);
+
+        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        assert_eq!(result.flags.get("no-auth"), Some(&FlagValue::Bool(true)));
+        assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(false)));
     }
 }

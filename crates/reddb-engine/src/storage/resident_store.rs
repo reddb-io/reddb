@@ -39,6 +39,11 @@ pub struct ResidentStore {
     /// Global entity ID counter
     #[doc(hidden)]
     pub next_entity_id: AtomicU64,
+    /// Optional 16-bit node namespace prefix (`prefix << 48`) for multi-writer
+    /// sharded clusters so concurrent writers on different nodes allocate
+    /// globally disjoint `EntityId`s (`0` in standalone / primary-replica).
+    #[doc(hidden)]
+    pub entity_id_node_prefix: AtomicU64,
     /// Collections by name
     #[doc(hidden)]
     pub collections: RwLock<HashMap<String, Arc<SegmentManager>>>,
@@ -76,6 +81,7 @@ impl ResidentStore {
             foreign_keys_required: AtomicBool::new(false),
             unindex_cross_refs_fast_path: AtomicU64::new(0),
             next_entity_id: AtomicU64::new(1),
+            entity_id_node_prefix: AtomicU64::new(0),
             collections: RwLock::new(HashMap::new()),
             cross_refs: RwLock::new(HashMap::new()),
             reverse_refs: RwLock::new(HashMap::new()),
@@ -86,17 +92,48 @@ impl ResidentStore {
         }
     }
 
+    /// Configure a non-zero 16-bit cluster node prefix (`1..=65535`) so this
+    /// node allocates globally collision-free `EntityId`s (`(tag << 48) | seq`).
+    pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
+        self.entity_id_node_prefix
+            .store(u64::from(node_tag), Ordering::Release);
+    }
+
     pub fn next_entity_id(&self) -> EntityId {
-        EntityId::new(self.next_entity_id.fetch_add(1, Ordering::SeqCst))
+        let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
+        let seq = self.next_entity_id.fetch_add(1, Ordering::SeqCst);
+        if prefix == 0 {
+            EntityId::new(seq)
+        } else {
+            EntityId::new((prefix << 48) | (seq & 0x0000_FFFF_FFFF_FFFF))
+        }
     }
 
     pub fn reserve_entity_ids(&self, n: u64) -> std::ops::Range<u64> {
+        let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
         let start = self.next_entity_id.fetch_add(n, Ordering::SeqCst);
-        start..start + n
+        if prefix == 0 {
+            start..start + n
+        } else {
+            let base = (prefix << 48) | (start & 0x0000_FFFF_FFFF_FFFF);
+            base..base.saturating_add(n)
+        }
     }
 
     pub fn register_entity_id(&self, id: EntityId) {
-        let candidate = id.raw().saturating_add(1);
+        let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
+        let raw = id.raw();
+        if prefix != 0 && (raw >> 48) != prefix {
+            // Replicated entity from a remote cluster owner: never advance
+            // this node's local sequence namespace.
+            return;
+        }
+        let local_raw = if prefix == 0 {
+            raw
+        } else {
+            raw & 0x0000_FFFF_FFFF_FFFF
+        };
+        let candidate = local_raw.saturating_add(1);
         let mut current = self.next_entity_id.load(Ordering::SeqCst);
         while candidate > current {
             match self.next_entity_id.compare_exchange(

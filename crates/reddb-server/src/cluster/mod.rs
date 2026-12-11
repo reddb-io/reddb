@@ -9,6 +9,7 @@ pub mod drain;
 pub mod hot_mirror_failover;
 pub mod identity;
 pub mod join;
+pub mod live_coordinator;
 pub mod membership;
 pub mod move_range;
 pub mod ownership;
@@ -63,6 +64,10 @@ pub use identity::{
     ClusterVoterIdentity, NodeIdentity, NodeIdentityError, ReplicationPeerIdentity,
 };
 pub use join::{ControlPlaneSnapshot, JoinGrant, JoinRejection, JoinRequest, SeedAuthority};
+pub use live_coordinator::{
+    parse_cluster_peers, ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo,
+    LiveClusterCoordinator, WireRangeOwnership,
+};
 pub use membership::{
     AdmissionOutcome, BaselineAssessment, ClusterId, ClusterIdError, ClusterMember, MemberKind,
     MemberState, MembershipCatalog, RESILIENT_DATA_MEMBER_BASELINE,

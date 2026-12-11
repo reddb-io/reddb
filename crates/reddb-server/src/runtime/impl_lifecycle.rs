@@ -757,6 +757,8 @@ impl RedDBRuntime {
                 chain_integrity_broken: parking_lot::Mutex::new(HashMap::new()),
                 integrity_tombstones: parking_lot::Mutex::new(Vec::new()),
                 integrity_tombstones_state: std::sync::atomic::AtomicU8::new(0),
+                has_cluster_coordinator: std::sync::atomic::AtomicBool::new(false),
+                cluster_coordinator: parking_lot::RwLock::new(None),
                 _scratch_dir: scratch_dir,
             }),
         };

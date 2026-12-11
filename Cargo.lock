@@ -2934,6 +2934,7 @@ name = "reddb-io-client"
 version = "1.54.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "csv",
  "futures-util",
  "getrandom 0.4.3",

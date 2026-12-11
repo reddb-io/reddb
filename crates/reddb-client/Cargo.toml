@@ -78,6 +78,8 @@ reddb-server = { workspace = true, optional = true }
 # The RedWire adapter supplies a CSPRNG nonce to reddb-wire's sans-I/O
 # SCRAM client driver.
 getrandom = "0.4"
+# Shared 16,384 hash-slot function for smart cluster routing (`RoutingCache`).
+blake3 = "1"
 
 # TLS / mTLS for the RedWire client. Pulled in only by the
 # `redwire-tls` feature.
