@@ -2019,17 +2019,16 @@ impl RedDBRuntime {
         // branch returned an empty field list, so `CREATE INDEX` built
         // a zero-entity index over HTTP-inserted data even though the
         // data was queryable via `SELECT`.
-        // Project only the root columns referenced by the index while streaming
+        // Project only the columns referenced by the index while streaming
         // through the segment arena — avoids cloning all full `UnifiedEntity`
-        // rows and all non-indexed columns into transient peak allocations.
-        let root_columns: Vec<&str> = query
-            .columns
-            .iter()
-            .map(|col| col.split('.').next().unwrap_or(col.as_str()))
-            .collect();
+        // rows and all non-indexed columns (including full document `body`
+        // blobs) into transient peak allocations. Resolve through
+        // `index_field_value_from` so single-source Document fields inside
+        // `body` (both bare like `score` and dotted like `body.score` /
+        // `service.tier`) and nested JSON columns are projected faithfully.
         let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &query.table);
         let project_index_fields = |e: &crate::storage::UnifiedEntity| -> Vec<(String, Value)> {
-            let mut out = Vec::with_capacity(root_columns.len());
+            let mut out = Vec::with_capacity(query.columns.len());
             let mut push_field = |name: &str, value: &Value| {
                 let mut value = value.clone();
                 if let Some(uuid) =
@@ -2041,23 +2040,35 @@ impl RedDBRuntime {
             };
             match &e.data {
                 crate::storage::EntityData::Row(row) => {
-                    for &col in &root_columns {
-                        if let Some(value) = row.get_field(col) {
-                            push_field(col, value);
+                    for col in &query.columns {
+                        if let Some(value) =
+                            super::index_store::index_field_value_from(col, |name| {
+                                row.get_field(name)
+                            })
+                        {
+                            push_field(col, value.as_ref());
                         }
                     }
                 }
                 crate::storage::EntityData::Node(node) => {
-                    for &col in &root_columns {
-                        if let Some(value) = node.properties.get(col) {
-                            push_field(col, value);
+                    for col in &query.columns {
+                        if let Some(value) =
+                            super::index_store::index_field_value_from(col, |name| {
+                                node.properties.get(name)
+                            })
+                        {
+                            push_field(col, value.as_ref());
                         }
                     }
                 }
                 crate::storage::EntityData::TimeSeries(ts) => {
-                    for &col in &root_columns {
-                        if let Some(value) = ts.fields.get(col) {
-                            push_field(col, value);
+                    for col in &query.columns {
+                        if let Some(value) =
+                            super::index_store::index_field_value_from(col, |name| {
+                                ts.fields.get(name)
+                            })
+                        {
+                            push_field(col, value.as_ref());
                         }
                     }
                 }

@@ -829,7 +829,21 @@ impl<V: Vfs> WalWriter<V> {
                 };
                 let rest_end = clear_end.min(final_vdl);
                 if rest_end > first_end {
-                    Self::zero_fill_range(raw, first_end, rest_end)?;
+                    let zeroed_buffered =
+                        if raw.is_write_through() && rest_end - first_end > 64 * 1024 {
+                            match self.vfs.open(&self.path, OpenMode::create_keep()) {
+                                Ok(mut buffered) => {
+                                    Self::zero_fill_range(&mut buffered, first_end, rest_end)?;
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        } else {
+                            false
+                        };
+                    if !zeroed_buffered {
+                        Self::zero_fill_range(raw, first_end, rest_end)?;
+                    }
                 }
                 if shrink_after_burst {
                     raw.set_len(final_vdl)?;

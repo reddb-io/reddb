@@ -270,6 +270,11 @@ pub struct RedDBOptions {
     /// `None` uses `REDDB_TEMP_DIR`, else the system temp dir. A server sets
     /// it on its data volume.
     pub scratch_dir: Option<PathBuf>,
+    /// Maximum number of change events retained in the in-memory CDC ring
+    /// buffer. `None` checks `REDDB_CDC_BUFFER_CAPACITY`, falling back to
+    /// 16,384 for `Embedded`/`Serverless` profiles and 100,000 for
+    /// `PrimaryReplica`/`Cluster`.
+    pub cdc_buffer_capacity: Option<usize>,
 }
 
 impl fmt::Debug for RedDBOptions {
@@ -312,6 +317,7 @@ impl fmt::Debug for RedDBOptions {
             .field("memory_budget_bytes", &self.memory_budget_bytes)
             .field("bounded_disk_residency", &self.bounded_disk_residency)
             .field("scratch_dir", &self.scratch_dir)
+            .field("cdc_buffer_capacity", &self.cdc_buffer_capacity)
             .finish()
     }
 }
@@ -353,6 +359,7 @@ impl Clone for RedDBOptions {
             memory_budget_bytes: self.memory_budget_bytes,
             bounded_disk_residency: self.bounded_disk_residency,
             scratch_dir: self.scratch_dir.clone(),
+            cdc_buffer_capacity: self.cdc_buffer_capacity,
         }
     }
 }
@@ -402,6 +409,7 @@ impl Default for RedDBOptions {
             memory_budget_bytes: None,
             bounded_disk_residency: false,
             scratch_dir: None,
+            cdc_buffer_capacity: None,
         }
     }
 }
@@ -418,7 +426,9 @@ pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
 impl RedDBOptions {
     /// Whether the process opted into anonymous access at boot.
     pub(crate) fn no_auth_active(&self) -> bool {
-        self.metadata.get(NO_AUTH_META).is_some_and(|value| value == "true")
+        self.metadata
+            .get(NO_AUTH_META)
+            .is_some_and(|value| value == "true")
     }
 
     pub fn persistent<P: Into<PathBuf>>(path: P) -> Self {
@@ -577,6 +587,11 @@ impl RedDBOptions {
 
     pub fn with_export_retention(mut self, limit: usize) -> Self {
         self.export_retention = limit.max(1);
+        self
+    }
+
+    pub fn with_cdc_buffer_capacity(mut self, capacity: usize) -> Self {
+        self.cdc_buffer_capacity = Some(capacity);
         self
     }
 

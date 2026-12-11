@@ -437,6 +437,12 @@ impl RedDBRuntime {
         self.inner.cdc.current_lsn()
     }
 
+    /// Configured maximum number of change events retained in the in-memory CDC
+    /// ring buffer.
+    pub fn cdc_buffer_capacity(&self) -> usize {
+        self.inner.cdc.max_size()
+    }
+
     /// Published logical commit frontier; standalone instances retain their
     /// local event cursor. Request-specific receipts are handled separately.
     pub fn replication_commit_lsn(&self) -> u64 {

@@ -2,7 +2,7 @@ use crate::query::parameters::bind_available_parameters;
 use reddb_rql::ast::{
     DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, JoinQuery,
     NodePattern, NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter, QueryExpr,
-    SelectItem, TableQuery, TableSource, UpdateQuery, VectorQuery, VectorSource,
+    SelectItem, TableQuery, TableSource, UnaryOp, UpdateQuery, VectorQuery, VectorSource,
 };
 use reddb_rql::sql_lowering::{
     expr_to_filter, filter_to_expr, projection_from_literal, PARAMETER_PROJECTION_PREFIX,
@@ -236,8 +236,31 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
         Expr::Literal { value, span } => {
             let index = *next_index;
             *next_index += 1;
-            let _ = value;
-            Expr::Parameter { index, span: *span }
+            let param = Expr::Parameter { index, span: *span };
+            // `normalize_cache_key` / `normalize_and_extract` keep unary `-` in
+            // the cache key (`-?`) and bind only the unsigned positive literal.
+            // Parsers that fold `-5` into `Expr::Literal(-5)` (such as
+            // `parse_filter` and `parse_between_bound`) would otherwise lose the
+            // minus sign on warm plan-cache hits and bind `+9` for `-9`.
+            let folded_negative = matches!(
+                value,
+                Value::Integer(n) if *n < 0
+            ) || matches!(
+                value,
+                Value::BigInt(n) if *n < 0
+            ) || matches!(
+                value,
+                Value::Float(f) if f.is_sign_negative()
+            );
+            if folded_negative {
+                Expr::UnaryOp {
+                    op: UnaryOp::Neg,
+                    operand: Box::new(param),
+                    span: *span,
+                }
+            } else {
+                param
+            }
         }
         Expr::Column { .. } | Expr::Parameter { .. } => expr.clone(),
         Expr::BinaryOp { op, lhs, rhs, span } => Expr::BinaryOp {
@@ -1565,11 +1588,49 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
             rhs: Box::new(bind_expr(rhs, binds)?),
             span: *span,
         }),
-        Expr::UnaryOp { op, operand, span } => Some(Expr::UnaryOp {
-            op: *op,
-            operand: Box::new(bind_expr(operand, binds)?),
-            span: *span,
-        }),
+        Expr::UnaryOp { op, operand, span } => {
+            let bound_operand = bind_expr(operand, binds)?;
+            if *op == UnaryOp::Neg {
+                if let Expr::Literal { value, .. } = &bound_operand {
+                    match value {
+                        Value::Integer(n) => {
+                            if let Some(neg) = n.checked_neg() {
+                                return Some(Expr::Literal {
+                                    value: Value::Integer(neg),
+                                    span: *span,
+                                });
+                            }
+                        }
+                        Value::BigInt(n) => {
+                            if let Some(neg) = n.checked_neg() {
+                                return Some(Expr::Literal {
+                                    value: Value::BigInt(neg),
+                                    span: *span,
+                                });
+                            }
+                        }
+                        Value::UnsignedInteger(n) if *n == i64::MIN.unsigned_abs() => {
+                            return Some(Expr::Literal {
+                                value: Value::Integer(i64::MIN),
+                                span: *span,
+                            });
+                        }
+                        Value::Float(f) => {
+                            return Some(Expr::Literal {
+                                value: Value::Float(-f),
+                                span: *span,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(Expr::UnaryOp {
+                op: *op,
+                operand: Box::new(bound_operand),
+                span: *span,
+            })
+        }
         Expr::Cast {
             inner,
             target,
@@ -1745,6 +1806,46 @@ mod tests {
         assert_eq!(
             bound_table.columns,
             vec![Projection::Column("LIT:42".into())]
+        );
+    }
+
+    #[test]
+    fn folded_negative_literals_preserve_sign_on_rebind() {
+        let update = parse_multi("UPDATE ledger SET delta = -5 WHERE amount = -10").unwrap();
+        let prepared = parameterize_query_expr(&update).expect("parameterize update");
+        assert_eq!(prepared.parameter_count, 2);
+        // `normalize_and_extract` leaves `-` in the cache key (`-?`) and binds
+        // positive magnitudes `[9, 25]`.
+        let rebound = bind_parameterized_query(
+            &prepared.shape,
+            &[Value::Integer(9), Value::Integer(25)],
+            prepared.parameter_count,
+        )
+        .expect("rebind update");
+        let QueryExpr::Update(bound) = rebound else {
+            panic!("expected update query");
+        };
+        assert_eq!(
+            bound.assignments,
+            vec![("delta".to_string(), Value::Integer(-9))]
+        );
+        assert_eq!(
+            bound.where_expr,
+            Some(Expr::BinaryOp {
+                op: BinOp::Eq,
+                lhs: Box::new(Expr::Column {
+                    field: FieldRef::TableColumn {
+                        table: String::new(),
+                        column: "amount".to_string(),
+                    },
+                    span: reddb_rql::ast::Span::synthetic(),
+                }),
+                rhs: Box::new(Expr::Literal {
+                    value: Value::Integer(-25),
+                    span: reddb_rql::ast::Span::synthetic(),
+                }),
+                span: reddb_rql::ast::Span::synthetic(),
+            })
         );
     }
 }

@@ -244,6 +244,22 @@ impl RedDBRuntime {
             })
     }
 
+    pub(crate) fn enforce_unique_fields(
+        &self,
+        collection: &str,
+        fields: &[(String, Value)],
+    ) -> RedDBResult<()> {
+        for index in self.index_store_ref().unique_indexes(collection) {
+            let Some(key) = self.index_key(&index, fields) else {
+                continue;
+            };
+            if self.unique_key_conflict(&index, &key, None)?.is_some() {
+                return Err(duplicate_key_error(&index, collection));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn enforce_unique_rows(
         &self,
         collection: &str,

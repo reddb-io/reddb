@@ -43,3 +43,5 @@ jobs:
         run: |
           python -m unittest discover -s .github/scripts -p test_dead_code_ratchet.py -v
           python .github/scripts/dead-code-ratchet.py
+      - name: Verify performance gate contract
+        run: python -m unittest discover -s scripts -p test_perf_gate.py -v
