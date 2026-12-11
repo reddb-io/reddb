@@ -899,10 +899,18 @@ impl RedDBServer {
                 };
                 let is_self_probe =
                     matches!((method, path), ("POST", "/auth/can" | "/auth/logout"));
+                let is_promql_read_post = matches!(
+                    (method, path),
+                    ("POST", "/api/v1/query" | "/api/v1/query_range")
+                );
                 let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
                 let allowed = if admin_role_required {
                     caller.role.can_admin()
-                } else if is_self_probe || path == "/mcp" || path.starts_with("/rest/v1/") {
+                } else if is_self_probe
+                    || is_promql_read_post
+                    || path == "/mcp"
+                    || path.starts_with("/rest/v1/")
+                {
                     caller.role.can_read()
                 } else if is_write {
                     caller.role.can_write()

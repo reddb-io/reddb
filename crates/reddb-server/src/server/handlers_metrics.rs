@@ -174,6 +174,71 @@ struct PromQueryRange {
 struct MetricsRequestScope {
     tenant: String,
     namespace: String,
+    allowed_collections: Option<HashSet<String>>,
+}
+
+impl MetricsRequestScope {
+    fn allows_collection(&self, name: &str) -> bool {
+        self.allowed_collections
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(name))
+    }
+
+    fn with_allowed_collections(mut self, allowed_collections: Option<HashSet<String>>) -> Self {
+        self.allowed_collections = allowed_collections;
+        self
+    }
+}
+
+fn evaluate_metrics_collection_access(
+    auth_store: &crate::auth::AuthStore,
+    policy_refs: &[&crate::auth::policies::Policy],
+    action: &str,
+    scope_decision: &crate::auth::policies::Decision,
+    tenant: &str,
+    collection: &str,
+    ctx: &crate::auth::policies::EvalContext,
+    role: crate::auth::Role,
+) -> bool {
+    use crate::auth::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
+    use crate::auth::policies::{evaluate, Decision, ResourceRef};
+
+    if matches!(scope_decision, Decision::Deny { .. }) {
+        return false;
+    }
+
+    let mut allowed = matches!(
+        scope_decision,
+        Decision::Allow { .. } | Decision::AdminBypass
+    );
+
+    let candidates: &[(&str, &str)] = if collection == tenant {
+        &[("table", collection), ("collection", collection)]
+    } else {
+        &[
+            ("metrics", collection),
+            ("table", collection),
+            ("collection", collection),
+        ]
+    };
+
+    for &(kind, name) in candidates {
+        let resource = ResourceRef::new(kind, name).with_tenant(tenant.to_string());
+        match evaluate(policy_refs, action, &resource, ctx) {
+            Decision::Deny { .. } => return false,
+            Decision::Allow { .. } | Decision::AdminBypass => allowed = true,
+            Decision::DefaultDeny => {}
+        }
+    }
+
+    if allowed {
+        true
+    } else {
+        match auth_store.enforcement_mode() {
+            PolicyEnforcementMode::LegacyRbac => legacy_rbac_decision(role, action),
+            PolicyEnforcementMode::PolicyOnly => false,
+        }
+    }
 }
 
 impl RedDBServer {
@@ -181,15 +246,18 @@ impl RedDBServer {
         &self,
         headers: &BTreeMap<String, String>,
         default_namespace: &str,
-    ) -> RedDBResult<MetricsRequestScope> {
+    ) -> RedDBResult<(
+        MetricsRequestScope,
+        Option<super::handlers_auth::AuthCaller>,
+    )> {
         let requested_tenant = headers
             .get("x-reddb-tenant")
             .filter(|value| !value.trim().is_empty())
             .map(|value| value.trim().to_string());
         let caller = super::handlers_auth::resolve_auth_caller(self, headers);
-        let tenant = match caller {
+        let tenant = match caller.as_ref() {
             Some(caller) if caller.id.tenant.is_some() => {
-                let credential_tenant = caller.id.tenant.expect("checked tenant");
+                let credential_tenant = caller.id.tenant.clone().expect("checked tenant");
                 if requested_tenant
                     .as_deref()
                     .is_some_and(|tenant| tenant != credential_tenant)
@@ -238,7 +306,227 @@ impl RedDBServer {
             .filter(|value| !value.trim().is_empty())
             .map(|value| value.trim().to_string())
             .unwrap_or_else(|| default_namespace.to_string());
-        Ok(MetricsRequestScope { tenant, namespace })
+        Ok((
+            MetricsRequestScope {
+                tenant,
+                namespace,
+                allowed_collections: None,
+            },
+            caller,
+        ))
+    }
+
+    fn authorize_metrics_read(
+        &self,
+        caller: Option<&super::handlers_auth::AuthCaller>,
+        scope: &MetricsRequestScope,
+    ) -> RedDBResult<Option<HashSet<String>>> {
+        use crate::auth::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
+        use crate::auth::policies::{evaluate, Decision, ResourceRef};
+
+        if crate::runtime::execution_context::VisitorInsert::active() {
+            return Err(RedDBError::ReadOnly(
+                "visitor operation denied by IAM policy".to_string(),
+            ));
+        }
+
+        let Some(auth_store) = self.auth_store.as_ref() else {
+            return Ok(None);
+        };
+        let Some(caller) = caller else {
+            if auth_store.is_enabled() && auth_store.config().require_auth {
+                return Err(RedDBError::ReadOnly(
+                    "authentication required for metrics query".to_string(),
+                ));
+            }
+            return Ok(None);
+        };
+        if !caller.role.can_read() {
+            return Err(RedDBError::ReadOnly(format!(
+                "principal=`{}` role=`{:?}` cannot select metrics",
+                caller.id, caller.role
+            )));
+        }
+
+        let policies = auth_store.effective_policies(&caller.id);
+        let policy_refs: Vec<&crate::auth::policies::Policy> =
+            policies.iter().map(AsRef::as_ref).collect();
+        let ctx = auth_store.eval_context_for_principal(
+            &caller.id,
+            caller.role,
+            Some(scope.tenant.clone()),
+        );
+        let scope_resource =
+            ResourceRef::new("metrics", &scope.tenant).with_tenant(scope.tenant.clone());
+        let scope_decision = evaluate(&policy_refs, "select", &scope_resource, &ctx);
+        if matches!(scope_decision, Decision::Deny { .. }) {
+            return Err(RedDBError::ReadOnly(format!(
+                "policy denied select on metrics:{}",
+                scope.tenant
+            )));
+        }
+
+        let metrics_collections: Vec<String> = self
+            .runtime
+            .db()
+            .collection_contracts()
+            .into_iter()
+            .filter(|contract| contract.declared_model == CollectionModel::Metrics)
+            .map(|contract| contract.name)
+            .collect();
+
+        if metrics_collections.is_empty() {
+            let allowed = match scope_decision {
+                Decision::Allow { .. } | Decision::AdminBypass => true,
+                Decision::Deny { .. } => false,
+                Decision::DefaultDeny => match auth_store.enforcement_mode() {
+                    PolicyEnforcementMode::LegacyRbac => {
+                        legacy_rbac_decision(caller.role, "select")
+                    }
+                    PolicyEnforcementMode::PolicyOnly => false,
+                },
+            };
+            return if allowed {
+                Ok(Some(HashSet::new()))
+            } else {
+                Err(RedDBError::ReadOnly(format!(
+                    "policy denied select on metrics:{}",
+                    scope.tenant
+                )))
+            };
+        }
+
+        let mut allowed = HashSet::new();
+        for collection in metrics_collections {
+            if evaluate_metrics_collection_access(
+                auth_store,
+                &policy_refs,
+                "select",
+                &scope_decision,
+                &scope.tenant,
+                &collection,
+                &ctx,
+                caller.role,
+            ) {
+                allowed.insert(collection);
+            }
+        }
+        if allowed.is_empty() {
+            return Err(RedDBError::ReadOnly(format!(
+                "policy denied select on metrics:{}",
+                scope.tenant
+            )));
+        }
+        Ok(Some(allowed))
+    }
+
+    fn authorize_metrics_write_scope(
+        &self,
+        caller: Option<&super::handlers_auth::AuthCaller>,
+        scope: &MetricsRequestScope,
+    ) -> RedDBResult<()> {
+        use crate::auth::policies::{evaluate, Decision, ResourceRef};
+
+        if crate::runtime::execution_context::VisitorInsert::active() {
+            return Err(RedDBError::ReadOnly(
+                "visitor operation denied by IAM policy".to_string(),
+            ));
+        }
+
+        let Some(auth_store) = self.auth_store.as_ref() else {
+            return Ok(());
+        };
+        let Some(caller) = caller else {
+            if auth_store.is_enabled() && auth_store.config().require_auth {
+                return Err(RedDBError::ReadOnly(
+                    "authentication required for metrics write".to_string(),
+                ));
+            }
+            return Ok(());
+        };
+        if !caller.role.can_write() {
+            return Err(RedDBError::ReadOnly(format!(
+                "principal=`{}` role=`{:?}` cannot insert metrics",
+                caller.id, caller.role
+            )));
+        }
+
+        let policies = auth_store.effective_policies(&caller.id);
+        let policy_refs: Vec<&crate::auth::policies::Policy> =
+            policies.iter().map(AsRef::as_ref).collect();
+        let ctx = auth_store.eval_context_for_principal(
+            &caller.id,
+            caller.role,
+            Some(scope.tenant.clone()),
+        );
+        let scope_resource =
+            ResourceRef::new("metrics", &scope.tenant).with_tenant(scope.tenant.clone());
+        if matches!(
+            evaluate(&policy_refs, "insert", &scope_resource, &ctx),
+            Decision::Deny { .. }
+        ) {
+            return Err(RedDBError::ReadOnly(format!(
+                "policy denied insert on metrics:{}",
+                scope.tenant
+            )));
+        }
+        Ok(())
+    }
+
+    fn authorize_metrics_write_collection(
+        &self,
+        caller: Option<&super::handlers_auth::AuthCaller>,
+        scope: &MetricsRequestScope,
+        collection: &str,
+    ) -> RedDBResult<()> {
+        use crate::auth::policies::{evaluate, ResourceRef};
+
+        let Some(auth_store) = self.auth_store.as_ref() else {
+            return Ok(());
+        };
+        let Some(caller) = caller else {
+            if auth_store.is_enabled() && auth_store.config().require_auth {
+                return Err(RedDBError::ReadOnly(
+                    "authentication required for metrics write".to_string(),
+                ));
+            }
+            return Ok(());
+        };
+        if !caller.role.can_write() {
+            return Err(RedDBError::ReadOnly(format!(
+                "principal=`{}` role=`{:?}` cannot insert into metrics collection `{collection}`",
+                caller.id, caller.role
+            )));
+        }
+
+        let policies = auth_store.effective_policies(&caller.id);
+        let policy_refs: Vec<&crate::auth::policies::Policy> =
+            policies.iter().map(AsRef::as_ref).collect();
+        let ctx = auth_store.eval_context_for_principal(
+            &caller.id,
+            caller.role,
+            Some(scope.tenant.clone()),
+        );
+        let scope_resource =
+            ResourceRef::new("metrics", &scope.tenant).with_tenant(scope.tenant.clone());
+        let scope_decision = evaluate(&policy_refs, "insert", &scope_resource, &ctx);
+        if evaluate_metrics_collection_access(
+            auth_store,
+            &policy_refs,
+            "insert",
+            &scope_decision,
+            &scope.tenant,
+            collection,
+            &ctx,
+            caller.role,
+        ) {
+            Ok(())
+        } else {
+            Err(RedDBError::ReadOnly(format!(
+                "policy denied insert on metrics collection `{collection}` for tenant `{}`",
+                scope.tenant
+            )))
+        }
     }
 
     pub(crate) fn handle_prometheus_query(
@@ -247,10 +535,15 @@ impl RedDBServer {
         query: &BTreeMap<String, String>,
         body: Option<Vec<u8>>,
     ) -> HttpResponse {
-        let scope = match self.metrics_request_scope(headers, "default") {
-            Ok(scope) => scope,
+        let (scope, caller) = match self.metrics_request_scope(headers, "default") {
+            Ok(pair) => pair,
             Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
         };
+        let allowed_collections = match self.authorize_metrics_read(caller.as_ref(), &scope) {
+            Ok(allowed) => allowed,
+            Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
+        };
+        let scope = scope.with_allowed_collections(allowed_collections);
         self.runtime
             .record_metrics_tenant_activity(&scope.tenant, &scope.namespace, "query");
         let raw_query = match prometheus_query_param(query, body.as_deref()) {
@@ -283,10 +576,15 @@ impl RedDBServer {
         query: &BTreeMap<String, String>,
         body: Option<Vec<u8>>,
     ) -> HttpResponse {
-        let scope = match self.metrics_request_scope(headers, "default") {
-            Ok(scope) => scope,
+        let (scope, caller) = match self.metrics_request_scope(headers, "default") {
+            Ok(pair) => pair,
             Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
         };
+        let allowed_collections = match self.authorize_metrics_read(caller.as_ref(), &scope) {
+            Ok(allowed) => allowed,
+            Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
+        };
+        let scope = scope.with_allowed_collections(allowed_collections);
         self.runtime
             .record_metrics_tenant_activity(&scope.tenant, &scope.namespace, "query_range");
         let raw_query = match prometheus_required_param(query, body.as_deref(), "query") {
@@ -346,9 +644,12 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: &[u8],
     ) -> RedDBResult<()> {
+        let (mut scope, caller) = self.metrics_request_scope(headers, "default")?;
+        self.authorize_metrics_write_scope(caller.as_ref(), &scope)?;
         validate_remote_write_headers(headers)?;
         let policy = self.runtime.validated_request_commit_policy(None)?;
         let collection = resolve_metrics_collection(&self.runtime, query)?;
+        self.authorize_metrics_write_collection(caller.as_ref(), &scope, &collection)?;
         let contract = self
             .runtime
             .db()
@@ -359,8 +660,15 @@ impl RedDBServer {
                 "collection '{collection}' is not a metrics collection"
             )));
         }
-        let default_namespace = contract.metrics_namespace.as_deref().unwrap_or("default");
-        let scope = self.metrics_request_scope(headers, default_namespace)?;
+        if headers
+            .get("x-reddb-namespace")
+            .filter(|value| !value.trim().is_empty())
+            .is_none()
+        {
+            if let Some(default_namespace) = contract.metrics_namespace.as_deref() {
+                scope.namespace = default_namespace.to_string();
+            }
+        }
 
         let decoded = snap::raw::Decoder::new()
             .decompress_vec(body)
@@ -512,7 +820,10 @@ impl RedDBServer {
             .db()
             .collection_contracts()
             .into_iter()
-            .filter(|contract| contract.declared_model == CollectionModel::Metrics)
+            .filter(|contract| {
+                contract.declared_model == CollectionModel::Metrics
+                    && scope.allows_collection(&contract.name)
+            })
         {
             for_each_visible_metrics_point(
                 &self.runtime,
@@ -568,7 +879,10 @@ impl RedDBServer {
             .db()
             .collection_contracts()
             .into_iter()
-            .filter(|contract| contract.declared_model == CollectionModel::Metrics)
+            .filter(|contract| {
+                contract.declared_model == CollectionModel::Metrics
+                    && scope.allows_collection(&contract.name)
+            })
         {
             let sources = if self.runtime.vcs_is_versioned(&contract.name)? {
                 vec![MetricsRangeSource {
@@ -843,7 +1157,10 @@ impl RedDBServer {
             .db()
             .collection_contracts()
             .into_iter()
-            .filter(|contract| contract.declared_model == CollectionModel::Metrics)
+            .filter(|contract| {
+                contract.declared_model == CollectionModel::Metrics
+                    && scope.allows_collection(&contract.name)
+            })
         {
             for_each_visible_metrics_point(
                 &self.runtime,
@@ -2020,6 +2337,7 @@ fn prometheus_scalar_response(value: f64) -> HttpResponse {
 fn prometheus_query_error_response(err: RedDBError) -> HttpResponse {
     match err {
         RedDBError::Query(message) => prometheus_error_response(422, "bad_data", message),
+        RedDBError::ReadOnly(message) => prometheus_error_response(403, "forbidden", message),
         other => prometheus_error_response(500, "internal", other.to_string()),
     }
 }
@@ -2717,7 +3035,7 @@ mod tenant_scope_tests {
         let (server, key) = server_with_key(Some("acme"), "collector", Role::Admin);
         let mut headers = BTreeMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
 
-        let scope = server
+        let (scope, _) = server
             .metrics_request_scope(&headers, "default")
             .expect("credential tenant");
         assert_eq!(scope.tenant, "acme");
@@ -2730,6 +3048,7 @@ mod tenant_scope_tests {
             server
                 .metrics_request_scope(&headers, "default")
                 .expect("matching header")
+                .0
                 .tenant,
             "acme"
         );
@@ -2746,8 +3065,770 @@ mod tenant_scope_tests {
             server
                 .metrics_request_scope(&headers, "default")
                 .expect("legacy admin selector")
+                .0
                 .tenant,
             "acme"
         );
+    }
+
+    fn remote_write_payload(metric: &str, value: f64, ts_ms: i64) -> Vec<u8> {
+        let req = PromWriteRequest {
+            timeseries: vec![PromTimeSeries {
+                labels: vec![
+                    PromLabel {
+                        name: "__name__".to_string(),
+                        value: metric.to_string(),
+                    },
+                    PromLabel {
+                        name: "job".to_string(),
+                        value: "app".to_string(),
+                    },
+                ],
+                samples: vec![PromSample {
+                    value,
+                    timestamp: ts_ms,
+                }],
+                histograms: Vec::new(),
+            }],
+        };
+        let encoded = req.encode_to_vec();
+        snap::raw::Encoder::new()
+            .compress_vec(&encoded)
+            .expect("snappy compress")
+    }
+
+    fn remote_write_request(
+        collection: &str,
+        bearer: &str,
+        tenant: Option<&str>,
+        metric: &str,
+        value: f64,
+        ts_ms: i64,
+    ) -> HttpRequest {
+        let mut headers = BTreeMap::from([
+            ("authorization".to_string(), format!("Bearer {bearer}")),
+            ("content-encoding".to_string(), "snappy".to_string()),
+            (
+                "content-type".to_string(),
+                "application/x-protobuf".to_string(),
+            ),
+            (
+                "x-prometheus-remote-write-version".to_string(),
+                "0.1.0".to_string(),
+            ),
+        ]);
+        if let Some(t) = tenant {
+            headers.insert("x-reddb-tenant".to_string(), t.to_string());
+        }
+        HttpRequest {
+            method: "POST".to_string(),
+            path: "/api/v1/write".to_string(),
+            query: BTreeMap::from([("collection".to_string(), collection.to_string())]),
+            headers,
+            body: remote_write_payload(metric, value, ts_ms),
+        }
+    }
+
+    fn promql_request(
+        method: &str,
+        path: &str,
+        bearer: &str,
+        tenant: Option<&str>,
+        query: BTreeMap<String, String>,
+        body: Vec<u8>,
+    ) -> HttpRequest {
+        let mut headers =
+            BTreeMap::from([("authorization".to_string(), format!("Bearer {bearer}"))]);
+        if let Some(t) = tenant {
+            headers.insert("x-reddb-tenant".to_string(), t.to_string());
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query,
+            headers,
+            body,
+        }
+    }
+
+    fn server_with_metrics_and_auth(
+        enforcement_mode: crate::auth::enforcement_mode::PolicyEnforcementMode,
+    ) -> (RedDBServer, Arc<AuthStore>, String) {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE METRICS m RETENTION 7 d")
+            .expect("create metrics m");
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        store.set_enforcement_mode(enforcement_mode);
+        store
+            .create_user_in_tenant(None, "admin", "pw", Role::Admin)
+            .expect("admin user");
+        let admin_key = store
+            .create_api_key_in_tenant(None, "admin", "admin-key", Role::Admin)
+            .expect("admin key")
+            .key;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{"id":"admin-all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+                )
+                .expect("admin policy"),
+            )
+            .expect("put admin policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("admin")),
+                "admin-all",
+            )
+            .expect("attach admin policy");
+        runtime.set_auth_store(Arc::clone(&store));
+        (
+            RedDBServer::new(runtime).with_auth(store.clone()),
+            store,
+            admin_key,
+        )
+    }
+
+    #[test]
+    fn issue_3286_promql_enforces_iam_select_deny_across_tenants_and_default() {
+        let (server, store, admin_key) = server_with_metrics_and_auth(
+            crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac,
+        );
+
+        // Seed metrics in tenant A, tenant B, and default tenant as admin.
+        for (tenant, val) in [(Some("A"), 11.0), (Some("B"), 22.0), (None, 33.0)] {
+            let res = server.route(remote_write_request(
+                "m",
+                &admin_key,
+                tenant,
+                "up",
+                val,
+                1_700_000_060_000,
+            ));
+            assert_eq!(res.status, 204, "admin seed write failed: {:?}", res.body);
+        }
+
+        // Exact #3286 principal: role=write, tenant=None, allow metrics:cross-tenant + insert,
+        // explicit deny select/update/delete on table:* and metrics:*.
+        store
+            .create_user_in_tenant(None, "w", "pw", Role::Write)
+            .expect("writer user");
+        let w_key = store
+            .create_api_key_in_tenant(None, "w", "ingest", Role::Write)
+            .expect("writer key")
+            .key;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{
+                        "id":"write-only-ingestor",
+                        "version":1,
+                        "statements":[
+                            {
+                                "effect":"allow",
+                                "actions":["metrics:cross-tenant","insert"],
+                                "resources":["metrics:*","table:m","database:*"]
+                            },
+                            {
+                                "effect":"deny",
+                                "actions":["select","update","delete"],
+                                "resources":["table:*","metrics:*"]
+                            }
+                        ]
+                    }"#,
+                )
+                .expect("policy"),
+            )
+            .expect("put policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("w")),
+                "write-only-ingestor",
+            )
+            .expect("attach policy");
+
+        // 1. remote_write MUST still succeed (204) for tenant A and default.
+        let write_a = server.route(remote_write_request(
+            "m",
+            &w_key,
+            Some("A"),
+            "up",
+            12.0,
+            1_700_000_120_000,
+        ));
+        assert_eq!(
+            write_a.status, 204,
+            "write-only key must still write to tenant A"
+        );
+        let write_default = server.route(remote_write_request(
+            "m",
+            &w_key,
+            None,
+            "up",
+            34.0,
+            1_700_000_120_000,
+        ));
+        assert_eq!(
+            write_default.status, 204,
+            "write-only key must still write to default"
+        );
+
+        // 2. SQL SELECT MUST be denied (403).
+        let sql_res = server.route(HttpRequest {
+            method: "POST".to_string(),
+            path: "/query".to_string(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::from([
+                ("authorization".to_string(), format!("Bearer {w_key}")),
+                ("content-type".to_string(), "application/json".to_string()),
+                ("x-reddb-tenant".to_string(), "A".to_string()),
+            ]),
+            body: br#"{"query":"SELECT metric FROM m LIMIT 1"}"#.to_vec(),
+        });
+        assert_eq!(sql_res.status, 403, "SQL SELECT must be denied");
+
+        // 3. EVERY PromQL instant & range query (GET/POST, /api/v1 & /prometheus/api/v1,
+        // with x-reddb-tenant: A, with x-reddb-tenant: B, and without header) MUST return 403.
+        let instant_query = BTreeMap::from([("query".to_string(), "up".to_string())]);
+        let range_query = BTreeMap::from([
+            ("query".to_string(), "up".to_string()),
+            ("start".to_string(), "1700000000".to_string()),
+            ("end".to_string(), "1700000180".to_string()),
+            ("step".to_string(), "60".to_string()),
+        ]);
+        for tenant in [Some("A"), Some("B"), None] {
+            for path in ["/api/v1/query", "/prometheus/api/v1/query"] {
+                let get_res = server.route(promql_request(
+                    "GET",
+                    path,
+                    &w_key,
+                    tenant,
+                    instant_query.clone(),
+                    Vec::new(),
+                ));
+                assert_eq!(
+                    get_res.status,
+                    403,
+                    "GET {path} tenant={tenant:?} must be denied: {}",
+                    String::from_utf8_lossy(&get_res.body)
+                );
+                assert!(
+                    String::from_utf8_lossy(&get_res.body).contains("\"forbidden\""),
+                    "expected forbidden errorType on GET {path}"
+                );
+
+                let post_res = server.route(promql_request(
+                    "POST",
+                    path,
+                    &w_key,
+                    tenant,
+                    BTreeMap::new(),
+                    b"query=up".to_vec(),
+                ));
+                assert_eq!(
+                    post_res.status, 403,
+                    "POST {path} tenant={tenant:?} must be denied"
+                );
+            }
+            for path in ["/api/v1/query_range", "/prometheus/api/v1/query_range"] {
+                let get_res = server.route(promql_request(
+                    "GET",
+                    path,
+                    &w_key,
+                    tenant,
+                    range_query.clone(),
+                    Vec::new(),
+                ));
+                assert_eq!(
+                    get_res.status, 403,
+                    "GET {path} tenant={tenant:?} must be denied"
+                );
+                let post_res = server.route(promql_request(
+                    "POST",
+                    path,
+                    &w_key,
+                    tenant,
+                    BTreeMap::new(),
+                    b"query=up&start=1700000000&end=1700000180&step=60".to_vec(),
+                ));
+                assert_eq!(
+                    post_res.status, 403,
+                    "POST {path} tenant={tenant:?} must be denied"
+                );
+            }
+            // Even scalar PromQL queries must be blocked when select on metrics is denied.
+            let scalar_res = server.route(promql_request(
+                "GET",
+                "/api/v1/query",
+                &w_key,
+                tenant,
+                BTreeMap::from([("query".to_string(), "1".to_string())]),
+                Vec::new(),
+            ));
+            assert_eq!(scalar_res.status, 403, "scalar PromQL query must be denied");
+        }
+    }
+
+    #[test]
+    fn issue_3286_policy_only_mode_denies_promql_without_explicit_deny() {
+        let (server, store, admin_key) = server_with_metrics_and_auth(
+            crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
+        );
+        let seed = server.route(remote_write_request(
+            "m",
+            &admin_key,
+            Some("A"),
+            "up",
+            1.0,
+            1_700_000_060_000,
+        ));
+        assert_eq!(seed.status, 204);
+
+        // Policy grants ONLY metrics:cross-tenant + insert, NO explicit deny statement.
+        store
+            .create_user_in_tenant(None, "ingestor", "pw", Role::Write)
+            .expect("ingestor");
+        let key = store
+            .create_api_key_in_tenant(None, "ingestor", "k", Role::Write)
+            .expect("key")
+            .key;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{
+                        "id":"insert-only",
+                        "version":1,
+                        "statements":[
+                            {
+                                "effect":"allow",
+                                "actions":["metrics:cross-tenant","insert"],
+                                "resources":["metrics:*","table:m"]
+                            }
+                        ]
+                    }"#,
+                )
+                .expect("policy"),
+            )
+            .expect("put policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("ingestor")),
+                "insert-only",
+            )
+            .expect("attach");
+
+        assert_eq!(
+            server
+                .route(remote_write_request(
+                    "m",
+                    &key,
+                    Some("A"),
+                    "up",
+                    2.0,
+                    1_700_000_120_000,
+                ))
+                .status,
+            204
+        );
+        for tenant in [Some("A"), None] {
+            let q = server.route(promql_request(
+                "GET",
+                "/api/v1/query",
+                &key,
+                tenant,
+                BTreeMap::from([("query".to_string(), "up".to_string())]),
+                Vec::new(),
+            ));
+            assert_eq!(
+                q.status, 403,
+                "PolicyOnly must default-deny PromQL select (tenant={tenant:?})"
+            );
+            let qr = server.route(promql_request(
+                "GET",
+                "/api/v1/query_range",
+                &key,
+                tenant,
+                BTreeMap::from([
+                    ("query".to_string(), "up".to_string()),
+                    ("start".to_string(), "1700000000".to_string()),
+                    ("end".to_string(), "1700000180".to_string()),
+                    ("step".to_string(), "60".to_string()),
+                ]),
+                Vec::new(),
+            ));
+            assert_eq!(
+                qr.status, 403,
+                "PolicyOnly must default-deny PromQL query_range (tenant={tenant:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_3286_table_scoped_policy_blocks_and_filters_metrics_collections() {
+        let (server, store, admin_key) = server_with_metrics_and_auth(
+            crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
+        );
+        server
+            .runtime
+            .execute_query("CREATE METRICS m_secret RETENTION 7 d")
+            .expect("create m_secret");
+
+        assert_eq!(
+            server
+                .route(remote_write_request(
+                    "m",
+                    &admin_key,
+                    Some("A"),
+                    "pub_metric",
+                    7.0,
+                    1_700_000_060_000,
+                ))
+                .status,
+            204
+        );
+        assert_eq!(
+            server
+                .route(remote_write_request(
+                    "m_secret",
+                    &admin_key,
+                    Some("A"),
+                    "sec_metric",
+                    99.0,
+                    1_700_000_060_000,
+                ))
+                .status,
+            204
+        );
+
+        // User 1: denies select on table:* (without naming metrics:* in the deny).
+        store
+            .create_user_in_tenant(None, "deny_tables", "pw", Role::Write)
+            .expect("user");
+        let deny_key = store
+            .create_api_key_in_tenant(None, "deny_tables", "k", Role::Write)
+            .expect("key")
+            .key;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{
+                        "id":"deny-table-select",
+                        "version":1,
+                        "statements":[
+                            {"effect":"allow","actions":["metrics:cross-tenant","select"],"resources":["metrics:*"]},
+                            {"effect":"deny","actions":["select"],"resources":["table:*"]}
+                        ]
+                    }"#,
+                )
+                .expect("policy"),
+            )
+            .expect("put policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(
+                    "deny_tables",
+                )),
+                "deny-table-select",
+            )
+            .expect("attach");
+        let res = server.route(promql_request(
+            "GET",
+            "/api/v1/query",
+            &deny_key,
+            Some("A"),
+            BTreeMap::from([("query".to_string(), "pub_metric".to_string())]),
+            Vec::new(),
+        ));
+        assert_eq!(
+            res.status, 403,
+            "deny select on table:* must block PromQL even when metrics:* is allowed"
+        );
+
+        // User 2: allowed to read m, explicitly denied on m_secret.
+        store
+            .create_user_in_tenant(None, "partial_reader", "pw", Role::Read)
+            .expect("partial");
+        let partial_key = store
+            .create_api_key_in_tenant(None, "partial_reader", "k", Role::Read)
+            .expect("key")
+            .key;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{
+                        "id":"partial-metrics-read",
+                        "version":1,
+                        "statements":[
+                            {"effect":"allow","actions":["metrics:cross-tenant","select"],"resources":["metrics:*","table:m"]},
+                            {"effect":"deny","actions":["select"],"resources":["table:m_secret"]}
+                        ]
+                    }"#,
+                )
+                .expect("policy"),
+            )
+            .expect("put policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(
+                    "partial_reader",
+                )),
+                "partial-metrics-read",
+            )
+            .expect("attach");
+
+        let pub_res = server.route(promql_request(
+            "GET",
+            "/api/v1/query",
+            &partial_key,
+            Some("A"),
+            BTreeMap::from([("query".to_string(), "pub_metric".to_string())]),
+            Vec::new(),
+        ));
+        assert_eq!(pub_res.status, 200);
+        let pub_body = String::from_utf8_lossy(&pub_res.body);
+        assert!(
+            pub_body.contains("\"pub_metric\""),
+            "expected pub_metric: {pub_body}"
+        );
+
+        let sec_res = server.route(promql_request(
+            "GET",
+            "/api/v1/query",
+            &partial_key,
+            Some("A"),
+            BTreeMap::from([("query".to_string(), "sec_metric".to_string())]),
+            Vec::new(),
+        ));
+        assert_eq!(sec_res.status, 200);
+        let sec_body = String::from_utf8_lossy(&sec_res.body);
+        assert!(
+            !sec_body.contains("sec_metric") && !sec_body.contains("99"),
+            "denied collection m_secret must never leak into PromQL results: {sec_body}"
+        );
+    }
+
+    #[test]
+    fn issue_3286_reader_role_and_remote_write_iam_enforcement() {
+        let (server, store, admin_key) = server_with_metrics_and_auth(
+            crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac,
+        );
+        assert_eq!(
+            server
+                .route(remote_write_request(
+                    "m",
+                    &admin_key,
+                    Some("A"),
+                    "up",
+                    101.0,
+                    1_700_000_060_000,
+                ))
+                .status,
+            204
+        );
+        assert_eq!(
+            server
+                .route(remote_write_request(
+                    "m",
+                    &admin_key,
+                    Some("B"),
+                    "up",
+                    202.0,
+                    1_700_000_060_000,
+                ))
+                .status,
+            204
+        );
+
+        // Tenant-scoped Read user in A: GET & POST PromQL succeed for A only; B denied; write denied.
+        store
+            .create_user_in_tenant(Some("A"), "alice", "pw", Role::Read)
+            .expect("alice");
+        let alice_key = store
+            .create_api_key_in_tenant(Some("A"), "alice", "read", Role::Read)
+            .expect("key")
+            .key;
+
+        let get_a = server.route(promql_request(
+            "GET",
+            "/api/v1/query",
+            &alice_key,
+            None,
+            BTreeMap::from([("query".to_string(), "up".to_string())]),
+            Vec::new(),
+        ));
+        assert_eq!(get_a.status, 200);
+        let body_a = String::from_utf8_lossy(&get_a.body);
+        assert!(
+            body_a.contains("\"101\"") && !body_a.contains("\"202\""),
+            "{body_a}"
+        );
+
+        // Form POST /api/v1/query and /api/v1/query_range must work for Role::Read callers.
+        let post_a = server.route(promql_request(
+            "POST",
+            "/api/v1/query",
+            &alice_key,
+            None,
+            BTreeMap::new(),
+            b"query=up".to_vec(),
+        ));
+        assert_eq!(
+            post_a.status, 200,
+            "POST /api/v1/query must work for Role::Read"
+        );
+        let post_range = server.route(promql_request(
+            "POST",
+            "/api/v1/query_range",
+            &alice_key,
+            None,
+            BTreeMap::new(),
+            b"query=up&start=1700000000&end=1700000120&step=60".to_vec(),
+        ));
+        assert_eq!(
+            post_range.status, 200,
+            "POST /api/v1/query_range must work for Role::Read"
+        );
+
+        // Tenant A credential trying to read tenant B is rejected (403).
+        let cross_b = server.route(promql_request(
+            "GET",
+            "/api/v1/query",
+            &alice_key,
+            Some("B"),
+            BTreeMap::from([("query".to_string(), "up".to_string())]),
+            Vec::new(),
+        ));
+        assert_eq!(cross_b.status, 403);
+
+        // Read role cannot remote_write via HTTP (401) or direct handler (403).
+        let write_http = server.route(remote_write_request(
+            "m",
+            &alice_key,
+            Some("A"),
+            "up",
+            303.0,
+            1_700_000_120_000,
+        ));
+        assert!(write_http.status == 401 || write_http.status == 403);
+        let direct_write = server.handle_prometheus_remote_write(
+            &BTreeMap::from([("collection".to_string(), "m".to_string())]),
+            &BTreeMap::from([
+                ("authorization".to_string(), format!("Bearer {alice_key}")),
+                ("content-encoding".to_string(), "snappy".to_string()),
+                (
+                    "content-type".to_string(),
+                    "application/x-protobuf".to_string(),
+                ),
+                (
+                    "x-prometheus-remote-write-version".to_string(),
+                    "0.1.0".to_string(),
+                ),
+            ]),
+            remote_write_payload("up", 303.0, 1_700_000_120_000),
+        );
+        assert_eq!(direct_write.status, 403);
+
+        // Write role with explicit IAM deny on insert MUST get 403 on remote_write.
+        store
+            .create_user_in_tenant(Some("A"), "blocked_writer", "pw", Role::Write)
+            .expect("blocked_writer");
+        let blocked_key = store
+            .create_api_key_in_tenant(Some("A"), "blocked_writer", "w", Role::Write)
+            .expect("key")
+            .key;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{
+                        "id":"deny-insert-m",
+                        "version":1,
+                        "statements":[
+                            {"effect":"deny","actions":["insert"],"resources":["table:m"]}
+                        ]
+                    }"#,
+                )
+                .expect("policy"),
+            )
+            .expect("put policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::scoped(
+                    "A",
+                    "blocked_writer",
+                )),
+                "deny-insert-m",
+            )
+            .expect("attach");
+        let denied_write = server.route(remote_write_request(
+            "m",
+            &blocked_key,
+            Some("A"),
+            "up",
+            404.0,
+            1_700_000_180_000,
+        ));
+        assert_eq!(
+            denied_write.status, 403,
+            "IAM deny insert on table:m must block remote_write"
+        );
+
+        // Platform cross-tenant reader with metrics:cross-tenant + select reads A and B separately.
+        store
+            .create_user_in_tenant(None, "cross_reader", "pw", Role::Read)
+            .expect("cross_reader");
+        let cross_key = store
+            .create_api_key_in_tenant(None, "cross_reader", "r", Role::Read)
+            .expect("key")
+            .key;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{
+                        "id":"allow-cross-metrics-read",
+                        "version":1,
+                        "statements":[
+                            {"effect":"allow","actions":["metrics:cross-tenant","select"],"resources":["metrics:*"]}
+                        ]
+                    }"#,
+                )
+                .expect("policy"),
+            )
+            .expect("put policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(
+                    "cross_reader",
+                )),
+                "allow-cross-metrics-read",
+            )
+            .expect("attach");
+
+        let cross_a = server.route(promql_request(
+            "GET",
+            "/api/v1/query",
+            &cross_key,
+            Some("A"),
+            BTreeMap::from([("query".to_string(), "up".to_string())]),
+            Vec::new(),
+        ));
+        assert_eq!(cross_a.status, 200);
+        let cross_a_body = String::from_utf8_lossy(&cross_a.body);
+        assert!(cross_a_body.contains("\"101\"") && !cross_a_body.contains("\"202\""));
+
+        let cross_b = server.route(promql_request(
+            "GET",
+            "/api/v1/query",
+            &cross_key,
+            Some("B"),
+            BTreeMap::from([("query".to_string(), "up".to_string())]),
+            Vec::new(),
+        ));
+        assert_eq!(cross_b.status, 200);
+        let cross_b_body = String::from_utf8_lossy(&cross_b.body);
+        assert!(cross_b_body.contains("\"202\"") && !cross_b_body.contains("\"101\""));
     }
 }
