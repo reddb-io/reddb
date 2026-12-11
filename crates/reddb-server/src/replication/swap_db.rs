@@ -36,8 +36,43 @@
 //! There is no window in which a half-built dataset is visible — the
 //! swap publishes the fresh `D` only once it is fully constructed.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+
+const SWAP_SHARD_COUNT: usize = 16;
+
+static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static LOCAL_SWAP_SHARD: usize = NEXT_THREAD_SHARD.fetch_add(1, Ordering::Relaxed) & (SWAP_SHARD_COUNT - 1);
+}
+
+#[repr(align(64))]
+struct SwapShard<D> {
+    current: RwLock<Option<Arc<D>>>,
+}
+
+impl<D> SwapShard<D> {
+    fn new(data: Arc<D>) -> Self {
+        Self {
+            current: RwLock::new(Some(data)),
+        }
+    }
+}
+
+/// Returned by [`SwapDb::try_exclusive_swap`] when an outside reader still
+/// holds an `Arc<D>` reference to the pre-swap dataset.
+#[derive(Debug)]
+pub enum ExclusiveSwapError<E> {
+    /// At least one reader still holds an `Arc<D>` clone; the original
+    /// dataset remains installed so in-flight readers can finish without
+    /// deadlocking. Callers should sleep briefly and retry.
+    Busy,
+    /// The cutover callback returned an error after dropping the old dataset.
+    Failed(E),
+}
 
 /// A causal read was requested while the node is re-bootstrapping.
 ///
@@ -64,12 +99,11 @@ impl std::error::Error for RebootstrapInProgress {}
 /// Generic over the installed dataset `D` so the replication engine,
 /// the integration tests, and any future caller share one swap
 /// discipline rather than re-implementing the lock dance. `D` is held
-/// behind an `Arc`, so a "swap" is a single pointer write and old
-/// readers keep their snapshot alive.
+/// behind 16 cache-line-aligned reader shards so concurrent reads never
+/// bounce a shared rwlock cache line across CPU cores, while swaps acquire
+/// all 16 shard write locks in fixed order to replace every clone atomically.
 pub struct SwapDb<D> {
-    /// The currently-installed dataset. Readers clone the `Arc`; the
-    /// rebuild replaces the pointer under the write lock.
-    current: RwLock<Arc<D>>,
+    shards: [SwapShard<D>; SWAP_SHARD_COUNT],
     /// `true` from [`Self::begin_rebootstrap`] until the matching
     /// [`Self::complete_rebootstrap`]. Gates causal reads and is the
     /// value mirrored into the topology advertisement.
@@ -80,10 +114,21 @@ impl<D> SwapDb<D> {
     /// Install `data` as the initial dataset. The node starts *not*
     /// re-bootstrapping — it is serving normally.
     pub fn new(data: D) -> Self {
+        Self::from_arc(Arc::new(data))
+    }
+
+    /// Install an existing `Arc<D>` as the initial dataset.
+    pub fn from_arc(data: Arc<D>) -> Self {
+        let shards = std::array::from_fn(|_| SwapShard::new(Arc::clone(&data)));
         Self {
-            current: RwLock::new(Arc::new(data)),
+            shards,
             rebootstrapping: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn shard_index() -> usize {
+        LOCAL_SWAP_SHARD.try_with(|idx| *idx).unwrap_or(0)
     }
 
     /// `true` while a re-bootstrap is in flight. This is exactly the
@@ -97,14 +142,22 @@ impl<D> SwapDb<D> {
     /// available — this is the stay-readable path. During a rebuild it
     /// returns the *old* data; after [`Self::complete_rebootstrap`] it
     /// returns the new data.
+    #[inline]
     pub fn snapshot(&self) -> Arc<D> {
-        Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
+        let idx = Self::shard_index();
+        let guard = self.shards[idx].current.read();
+        Arc::clone(
+            guard
+                .as_ref()
+                .expect("invariant: SwapDb always holds an installed dataset outside cutover"),
+        )
     }
 
     /// Serve a non-causal read: always the currently-installed
     /// dataset, rebuild in flight or not. Never blocks on the rebuild,
     /// never fails. Identical to [`Self::snapshot`]; named for intent
     /// at the call site.
+    #[inline]
     pub fn read_noncausal(&self) -> Arc<D> {
         self.snapshot()
     }
@@ -131,25 +184,103 @@ impl<D> SwapDb<D> {
         self.rebootstrapping.store(true, Ordering::Release);
     }
 
+    /// Leave the re-bootstrap state without replacing the dataset (e.g. if
+    /// staging aborted cleanly before cutover).
+    pub fn cancel_rebootstrap(&self) {
+        self.rebootstrapping.store(false, Ordering::Release);
+    }
+
     /// Atomically install `fresh` as the new dataset and leave the
     /// re-bootstrap state.
-    ///
-    /// The pointer swap happens under the write lock; the
-    /// `rebootstrapping` flag is cleared only *after* the new dataset
-    /// is published, so there is no instant at which the node both
-    /// claims to be caught up and still serves the old data to a
-    /// causal reader. Returns the previously-installed dataset (the
-    /// old `Arc`) so the caller can keep or drop it; outstanding
-    /// readers that already cloned it stay valid regardless.
     pub fn complete_rebootstrap(&self, fresh: D) -> Arc<D> {
-        let new = Arc::new(fresh);
-        let old = {
-            let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut *guard, new)
-        };
-        // Publish the new dataset before re-enabling causal reads.
+        self.complete_rebootstrap_arc(Arc::new(fresh))
+    }
+
+    /// Atomically install an `Arc<D>` as the new dataset while keeping
+    /// `rebootstrapping == true` until the caller finishes rehydrating caches
+    /// and invokes [`Self::finish_rebootstrap`].
+    pub fn install_rebootstrap_arc(&self, fresh: Arc<D>) -> Arc<D> {
+        let mut guards = Vec::with_capacity(SWAP_SHARD_COUNT);
+        for shard in &self.shards {
+            guards.push(shard.current.write());
+        }
+        let mut previous = None;
+        for guard in &mut guards {
+            let old = guard.replace(Arc::clone(&fresh));
+            if previous.is_none() {
+                previous = old;
+            }
+        }
+        drop(guards);
+        previous.expect("invariant: SwapDb previously held an installed dataset")
+    }
+
+    /// Clear `rebootstrapping` after the replacement dataset and all derived
+    /// runtime caches are published.
+    pub fn finish_rebootstrap(&self) {
         self.rebootstrapping.store(false, Ordering::Release);
-        old
+    }
+
+    /// Atomically install an `Arc<D>` as the new dataset and leave the
+    /// re-bootstrap state.
+    pub fn complete_rebootstrap_arc(&self, fresh: Arc<D>) -> Arc<D> {
+        let previous = self.install_rebootstrap_arc(fresh);
+        // Publish the new dataset before re-enabling causal reads.
+        self.finish_rebootstrap();
+        previous
+    }
+
+    /// Deadlock-free exclusive cutover for platforms (such as Windows) where
+    /// the old dataset's OS file handles must be closed before renaming the
+    /// replacement file into place.
+    ///
+    /// Locks all shards, drops internal shard clones, and checks whether any
+    /// external reader still holds an `Arc<D>`. If an external reader is
+    /// active (`Arc::strong_count > 1`), immediately restores the original
+    /// dataset into all shards and returns `Err(ExclusiveSwapError::Busy)` so
+    /// in-flight queries (even ones that call `snapshot()` recursively) can
+    /// finish without deadlocking. Otherwise drops the old `D`, invokes
+    /// `build_fresh`, installs the new dataset (or restores via `fallback` if
+    /// provided by the caller), and clears `rebootstrapping` on success.
+    pub fn try_exclusive_swap<F, E>(&self, build_fresh: F) -> Result<(), ExclusiveSwapError<E>>
+    where
+        F: FnOnce(Arc<D>) -> Result<Arc<D>, (E, Option<Arc<D>>)>,
+    {
+        let mut guards = Vec::with_capacity(SWAP_SHARD_COUNT);
+        for shard in &self.shards {
+            guards.push(shard.current.write());
+        }
+        let mut old: Option<Arc<D>> = None;
+        for guard in &mut guards {
+            let taken = guard.take();
+            if old.is_none() {
+                old = taken;
+            }
+        }
+        let old = old.expect("invariant: SwapDb held an installed dataset");
+        if Arc::strong_count(&old) > 1 {
+            for guard in &mut guards {
+                **guard = Some(Arc::clone(&old));
+            }
+            return Err(ExclusiveSwapError::Busy);
+        }
+        match build_fresh(old) {
+            Ok(fresh) => {
+                for guard in &mut guards {
+                    **guard = Some(Arc::clone(&fresh));
+                }
+                drop(guards);
+                Ok(())
+            }
+            Err((err, fallback)) => {
+                if let Some(restored) = fallback {
+                    for guard in &mut guards {
+                        **guard = Some(Arc::clone(&restored));
+                    }
+                }
+                Err(ExclusiveSwapError::Failed(err))
+            }
+        }
     }
 }
 

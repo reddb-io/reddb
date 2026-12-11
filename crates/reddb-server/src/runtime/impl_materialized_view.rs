@@ -26,7 +26,7 @@ impl RedDBRuntime {
         // `queue_pending_gauge` in #527: the live store is the source
         // of truth, the cache slot only carries last-refresh telemetry
         // (timing, error, refresh cadence).
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let mut entries = self.inner.materialized_views.read().metadata();
         for entry in &mut entries {
             if let Some(manager) = store.get_collection(&entry.name) {
@@ -82,7 +82,7 @@ impl RedDBRuntime {
             return;
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let mut collections = store.list_collections();
         collections.sort();
         if let Some(next) = self.inner.retention_sweeper.read().next_collection() {
@@ -92,7 +92,7 @@ impl RedDBRuntime {
         }
         let mut remaining = batch_size;
         for (index, name) in collections.iter().enumerate() {
-            let Some(contract) = self.inner.db.collection_contract(name) else {
+            let Some(contract) = self.inner.db.snapshot().collection_contract(name) else {
                 continue;
             };
             let Some(retention_ms) = contract.retention_duration_ms else {
@@ -258,7 +258,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn sweep_individual_ttl_tick_at(&self, batch_size: usize, now_ms: u64) -> u64 {
-        if batch_size == 0 || self.inner.db.is_replica_role() {
+        if batch_size == 0 || self.inner.db.snapshot().is_replica_role() {
             return 0;
         }
         if self
@@ -268,7 +268,7 @@ impl RedDBRuntime {
             return 0;
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let batch_size = if store.config().resident_memory_bytes_max.is_some() {
             batch_size.min(super::retention_sweeper::DISK_RESIDENT_SWEEPER_BATCH)
         } else {

@@ -10,7 +10,7 @@ impl RedDBRuntime {
         collection: &str,
         fields: &[(String, reddb_types::Value)],
     ) -> RedDBResult<Option<Vec<(String, String)>>> {
-        if self.db().replication.is_none() {
+        if self.primary_replication().is_none() {
             return Ok(None);
         }
         let Some(contract) = self.db().collection_contract_arc(collection) else {
@@ -48,7 +48,7 @@ impl RedDBRuntime {
         entity_id: u64,
     ) -> Option<reddb_wire::replication::ChangeRecordJsonValue> {
         self.inner
-            .db
+            .db.snapshot()
             .store()
             .get_metadata(collection, EntityId::new(entity_id))
             .map(|metadata| server_json_to_wire_json(metadata_to_json(&metadata)))
@@ -72,8 +72,8 @@ impl RedDBRuntime {
             .emit(operation, collection, entity_id, entity_kind);
 
         // Append to logical WAL replication buffer (if primary mode)
-        if self.inner.db.replication.is_some() {
-            let store = self.inner.db.store();
+        if self.primary_replication().is_some() {
+            let store = self.inner.db.snapshot().store();
             let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
                 None
             } else {
@@ -137,14 +137,14 @@ impl RedDBRuntime {
             entity_kind,
             ids.iter().map(|id| id.raw()),
         );
-        if self.inner.db.replication.is_none() {
+        if self.primary_replication().is_none() {
             return Ok(lsns);
         }
 
         // Batch all logical WAL records for this statement into a single
         // outbox + `.redwal` + `LogicalWalSpool` commit instead of paying
         // per-row fsyncs across multi-row INSERT / DELETE / COPY statements.
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let format_version = store.format_version();
         let term = self.current_replication_term();
         let timestamp = SystemTime::now()
@@ -232,8 +232,8 @@ impl RedDBRuntime {
         self.invalidate_result_cache_for_table(collection);
 
         // Append to logical WAL replication buffer (if primary mode)
-        if self.inner.db.replication.is_some() {
-            let store = self.inner.db.store();
+        if self.primary_replication().is_some() {
+            let store = self.inner.db.snapshot().store();
             let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
                 None
             } else {
@@ -391,8 +391,8 @@ impl RedDBRuntime {
             changed_columns,
         );
 
-        if self.inner.db.replication.is_some() {
-            let store = self.inner.db.store();
+        if self.primary_replication().is_some() {
+            let store = self.inner.db.snapshot().store();
             let record = ChangeRecord {
                 term: self.current_replication_term(),
                 lsn,
@@ -428,10 +428,6 @@ impl RedDBRuntime {
         Ok(lsn)
     }
 
-    pub(crate) fn current_replication_term(&self) -> u64 {
-        self.inner.db.options().replication.term
-    }
-
     pub(crate) fn cdc_emit_prebuilt_batch<'a, I>(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -458,7 +454,7 @@ impl RedDBRuntime {
             self.invalidate_result_cache();
         }
 
-        if self.inner.db.replication.is_none() {
+        if self.primary_replication().is_none() {
             for (collection, entity, metadata) in items {
                 self.cdc_emit_prebuilt(
                     operation,
@@ -472,7 +468,7 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let format_version = store.format_version();
         let term = self.current_replication_term();
         let timestamp = SystemTime::now()
@@ -537,7 +533,7 @@ impl RedDBRuntime {
     /// Published logical commit frontier; standalone instances retain their
     /// local event cursor. Request-specific receipts are handled separately.
     pub fn replication_commit_lsn(&self) -> u64 {
-        if self.inner.db.replication.is_some() {
+        if self.primary_replication().is_some() {
             self.primary_logical_head_lsn()
         } else {
             self.cdc_current_lsn()

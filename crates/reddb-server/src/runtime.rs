@@ -333,6 +333,11 @@ pub(crate) struct KvTagIndex {
 }
 
 impl KvTagIndex {
+    pub(crate) fn clear(&self) {
+        self.tag_to_entries.write().clear();
+        self.key_to_tags.write().clear();
+    }
+
     pub(crate) fn replace(&self, collection: &str, key: &str, id: EntityId, tags: &[String]) {
         let entry_key = (collection.to_string(), key.to_string());
         let new_tags: BTreeSet<String> = tags
@@ -1222,7 +1227,7 @@ impl ScrubRuntimeState {
 
 struct RuntimeInner {
     functions: parking_lot::RwLock<function_catalog::FunctionCatalog>,
-    db: Arc<RedDB>,
+    db: crate::replication::swap_db::SwapDb<RedDB>,
     layout: PhysicalLayout,
     embedded_single_file: bool,
     /// The one memory budget this process runs under (ADR 0073 §1),
@@ -1489,6 +1494,7 @@ struct RuntimeInner {
     /// `control_event_config`.
     control_event_ledger:
         parking_lot::RwLock<Arc<dyn crate::runtime::control_events::ControlEventLedger>>,
+    runtime_ledger: Arc<crate::runtime::control_events::RuntimeLedger>,
     control_event_config: crate::runtime::control_events::ControlEventConfig,
     /// Data-plane query audit stream. Kept separate from the Control
     /// Event Ledger so scoped query metadata cannot be confused with
@@ -1522,6 +1528,7 @@ struct RuntimeInner {
         parking_lot::Mutex<Option<impl_replica_loop::ReplicaReplayWatermark>>,
         parking_lot::Condvar,
     )>,
+    replication_state: impl_failover::RuntimeReplicationState,
     /// PLAN.md Phase 4.4 — per-caller QPS quotas. Disabled (no-op)
     /// when `RED_MAX_QPS_PER_CALLER` is unset.
     quota_bucket: crate::runtime::quota_bucket::QuotaBucket,
@@ -1869,6 +1876,8 @@ mod impl_dml_update_target;
 mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
+mod impl_failover;
+pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 mod impl_graph;
 mod impl_graph_commands;

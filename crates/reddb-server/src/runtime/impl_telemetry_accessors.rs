@@ -42,7 +42,7 @@ impl RedDBRuntime {
         self.refresh_replication_flow_control();
         self.inner.write_gate.check(kind)?;
         self.inner
-            .db
+            .db.snapshot()
             .store()
             .ensure_pager_writeback_available()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
@@ -232,7 +232,7 @@ impl RedDBRuntime {
     /// Walks `red.queue.meta` live so the gauge cannot drift from
     /// the source of truth.
     pub fn queue_pending_counts(&self) -> Vec<((String, String), u64)> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         crate::runtime::impl_queue::pending_counts_by_group(store.as_ref())
             .into_iter()
             .collect()
@@ -287,7 +287,8 @@ impl RedDBRuntime {
         if limit == 0 {
             return Ok(());
         }
-        let Some(path) = self.inner.db.path() else {
+        let db = self.db();
+        let Some(path) = db.path() else {
             return Ok(());
         };
         let current = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -346,6 +347,7 @@ impl RedDBRuntime {
         // Periodic maintenance can checkpoint too. Drain it before the final
         // flush so no worker can append a fresh ownership epoch after this
         // method has reported a closed, checkpointed source to its caller.
+        self.stop_replica_loop();
         if let Some(background_tasks) = &self.background_tasks {
             background_tasks.shutdown();
         }
@@ -355,10 +357,10 @@ impl RedDBRuntime {
         // disk before exit so a future restore has the latest tail.
         // The remote upload is gated separately so a lost-lease writer
         // doesn't clobber the new holder's state on its way out.
-        if let Some(repl) = self.inner.db.replication.as_ref() {
+        if let Some(repl) = self.primary_replication() {
             repl.flush_dirty_slots();
         }
-        let flush_res = self.inner.db.flush_local_only();
+        let flush_res = self.db().flush_local_only();
         report.flushed_wal = flush_res.is_ok();
         report.final_checkpoint = flush_res.is_ok();
         if let Err(err) = &flush_res {
@@ -416,7 +418,7 @@ impl RedDBRuntime {
         // backend is configured — `trigger_backup()` returns Err
         // anyway in that case, but logging it as a shutdown failure
         // would be misleading on a standalone (no-backend) runtime.
-        if backup_on_shutdown && self.inner.db.remote_backend.is_some() {
+        if backup_on_shutdown && self.inner.db.snapshot().remote_backend.is_some() {
             // The trigger_backup gate now reads `WriteKind::Backup`,
             // which a replica/read_only instance refuses. That's
             // intentional — replicas don't drive backups; only the

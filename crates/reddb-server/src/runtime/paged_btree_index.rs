@@ -810,7 +810,7 @@ impl RuntimeBtreeIndex {
         let contract = self
             .runtime
             .upgrade()
-            .and_then(|inner| inner.db.collection_contract(&self.collection));
+            .and_then(|inner| inner.db.snapshot().collection_contract(&self.collection));
         range.supports_order(&self.projection.columns, order_by, |column| {
             contract.as_ref().is_some_and(|contract| {
                 contract.declared_columns.iter().any(|declared| {

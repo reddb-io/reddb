@@ -486,11 +486,11 @@ pub fn text_search_bm25_scoped(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
 
     runtime
         .inner
-        .db
+        .db.snapshot()
         .store()
         .context_index()
         .search_bm25(question, top_k, Some(&allowed))
@@ -774,7 +774,7 @@ pub fn match_schema(
             // default for AI commands.
             runtime
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .list_collections()
                 .into_iter()
@@ -871,7 +871,7 @@ pub fn vector_search_scoped(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
     for collection in &candidates.collections {
         match super::authorized_search::AuthorizedSearch::execute_similar(
             runtime,
@@ -1010,7 +1010,7 @@ pub fn graph_search_scoped(
 /// `None` as "Stage 3 yielded zero hits" and continues.
 fn embed_question(runtime: &RedDBRuntime, question: &str) -> Option<Vec<f32>> {
     let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
-        match runtime.inner.db.get_kv("red.config", key) {
+        match runtime.inner.db.snapshot().get_kv("red.config", key) {
             Some((Value::Text(value), _)) => Ok(Some(value.to_string())),
             Some(_) => Ok(None),
             None => Ok(None),
@@ -1058,7 +1058,7 @@ pub fn filter_values(
         return Vec::new();
     }
     let visible = scope.visible_collections();
-    let store = runtime.inner.db.store();
+    let store = runtime.inner.db.snapshot().store();
     let mut out: Vec<FilteredRow> = Vec::new();
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
@@ -1565,7 +1565,7 @@ mod tests {
         assert_eq!(hits.len(), 1, "RLS should hide the globex hit: {hits:?}");
         let entity = rt
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get(
                 "docs",
@@ -1903,7 +1903,7 @@ mod tests {
     // the global `tracing` subscriber).
 
     fn write_config(rt: &RedDBRuntime, key: &str, value: &str) {
-        let store = rt.inner.db.store();
+        let store = rt.inner.db.snapshot().store();
         store.set_config_tree(key, &crate::serde_json::Value::String(value.to_string()));
     }
 

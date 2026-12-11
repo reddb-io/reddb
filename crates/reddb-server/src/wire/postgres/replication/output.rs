@@ -264,7 +264,9 @@ pub(in crate::wire::postgres) async fn start<S: AsyncRead + AsyncWrite + Unpin>(
         return send_error(stream, "42501", "permission denied to stream publication").await;
     }
     let db = runtime.db();
-    let primary = db.replication.as_ref().expect("startup checked primary");
+    let primary = runtime
+        .primary_replication()
+        .expect("startup checked primary");
     let catalog = super::super::server::run_runtime_blocking(|| {
         db.load_or_bootstrap_physical_metadata(false)
             .map_err(|e| e.to_string())

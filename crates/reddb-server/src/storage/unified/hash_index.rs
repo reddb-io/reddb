@@ -761,6 +761,12 @@ impl HashIndexManager {
         }
     }
 
+    pub(crate) fn clear(&self) {
+        self.indices.write().clear();
+        self.has_paged
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
     /// Create a new manager
     pub fn new() -> Self {
         Self {

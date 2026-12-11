@@ -138,10 +138,7 @@ impl RedDBRuntime {
     /// changes consumes exactly one LSN. Its receipt can be included in that
     /// same transaction before the outbox is written.
     pub(crate) fn next_logical_transaction_lsn(&self) -> RedDBResult<Option<u64>> {
-        self.inner
-            .db
-            .replication
-            .as_ref()
+        self.primary_replication()
             .map(|_| {
                 assert!(self
                     .db()
@@ -188,10 +185,10 @@ impl RedDBRuntime {
             }
             return Ok(());
         }
-        if self.inner.db.replication.is_none() {
+        if self.primary_replication().is_none() {
             return Ok(());
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         let _publication = self.inner.logical_publication.lock();
         self.persist_logical_outbox(records, 0, DeferredStoreWalActions::default())?;
@@ -212,7 +209,7 @@ impl RedDBRuntime {
     }
 
     fn capture_publication(&self, record: &mut ChangeRecord) {
-        if self.db().replication.is_none() || record.collection.is_empty() {
+        if self.primary_replication().is_none() || record.collection.is_empty() {
             return;
         }
         let Some(contract) = self.db().collection_contract_arc(&record.collection) else {
@@ -253,10 +250,10 @@ impl RedDBRuntime {
                 .or_default()
                 .push(xid, record);
         }
-        if self.inner.db.replication.is_none() {
+        if self.primary_replication().is_none() {
             return Ok(());
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         let _publication = self.inner.logical_publication.lock();
         // This path also retains already-running autocommits when an earlier
@@ -311,7 +308,7 @@ impl RedDBRuntime {
         connection_id: u64,
         actions: DeferredStoreWalActions,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let pending = self
             .inner
             .pending_logical_records
@@ -337,7 +334,7 @@ impl RedDBRuntime {
             .map(|(xid, record)| (*xid, record.collection.clone(), record.entity_id))
             .collect();
         let mut records: Vec<_> = retained.into_iter().map(|(_, record)| record).collect();
-        if self.inner.db.replication.is_some() {
+        if self.primary_replication().is_some() {
             for (collection, id, xid, _, _) in self
                 .inner
                 .pending_tombstones
@@ -393,7 +390,7 @@ impl RedDBRuntime {
         outbox_xid: u64,
         mut actions: DeferredStoreWalActions,
     ) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         if records.is_empty() {
             return store
@@ -471,7 +468,7 @@ impl RedDBRuntime {
         // the SAME `.rdb` WAL write so steady-state commits do not pay an
         // extra synchronous `store.delete(OUTBOX_COLLECTION, previous)` fsync.
         let mut retired_deletes = Vec::new();
-        if let Some(primary) = &self.inner.db.replication {
+        if let Some(primary) = self.primary_replication() {
             let published_head = primary.current_logical_lsn();
             if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
                 let _ = manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
@@ -594,7 +591,7 @@ impl RedDBRuntime {
                 operation.as_wire_str()
             )));
         }
-        crate::replication::logical::validate_catalog_create(&self.inner.db, &record)?;
+        crate::replication::logical::validate_catalog_create(&self.inner.db.snapshot(), &record)?;
         // DDL takes effect immediately. Persist its intent under the caller's
         // storage fence before changing the catalog or exposing the logical LSN.
         // Older replicas reject the unknown member inside this known envelope.
@@ -606,13 +603,13 @@ impl RedDBRuntime {
         self.recover_transactional_replication()?;
         if self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get_collection(&record.collection)
             .is_none()
         {
             // An earlier open transaction can temporarily block publication.
-            crate::replication::logical::apply_catalog_create(&self.inner.db, &record)?;
+            crate::replication::logical::apply_catalog_create(&self.inner.db.snapshot(), &record)?;
         }
         Ok(())
     }
@@ -621,7 +618,7 @@ impl RedDBRuntime {
         &self,
         records: impl Iterator<Item = DurableLogicalRecord>,
     ) -> RedDBResult<()> {
-        let Some(primary) = &self.inner.db.replication else {
+        let Some(primary) = self.primary_replication() else {
             return Ok(());
         };
         let head = primary.current_logical_lsn();
@@ -643,7 +640,7 @@ impl RedDBRuntime {
                 if record.lsn > primary.current_logical_lsn() {
                     use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
                     LogicalChangeApplier::apply_record(
-                        &self.inner.db,
+                        &self.inner.db.snapshot(),
                         catalog,
                         ApplyMode::Restore,
                     )?;
@@ -664,10 +661,10 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn recover_transactional_replication(&self) -> RedDBResult<()> {
-        if self.inner.db.replication.is_none() {
+        if self.primary_replication().is_none() {
             return Ok(());
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         let _publication = self.inner.logical_publication.lock();
         let Some(manager) = store.get_collection(OUTBOX_COLLECTION) else {
@@ -816,7 +813,7 @@ mod receipt_tests {
             db.collection_contract_arc("items").unwrap().pg_publications,
             ["p"]
         );
-        let primary = db.replication.as_ref().unwrap();
+        let primary = rt.primary_replication().unwrap();
         let spool = primary.logical_wal_spool.as_ref().unwrap();
         let mut keys = Vec::new();
         let mut private_changes = 0;

@@ -396,13 +396,13 @@ impl RedDBRuntime {
             start,
             end,
         };
-        self.inner.db.store().enable_result_cache_ranges();
+        self.inner.db.snapshot().store().enable_result_cache_ranges();
         Some(range)
     }
 
     fn invalidate_result_cache_during_wal_capture(&self) {
         DEFERRED_CACHE_INVALIDATION.with(|pending| pending.set(true));
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
         let mut entries = self.inner.result_blob_entries.write();
@@ -442,7 +442,7 @@ impl RedDBRuntime {
     }
 
     fn ensure_result_cache_format(&self) -> Option<u64> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if crate::storage::UnifiedStore::deferred_store_wal_capture_active() {
             return None;
         }
@@ -451,7 +451,7 @@ impl RedDBRuntime {
         if store.result_cache_format_fenced() {
             return store.result_cache_read_epoch();
         }
-        if self.inner.db.path().is_some() && store.is_read_only() {
+        if self.inner.db.snapshot().path().is_some() && store.is_read_only() {
             return None;
         }
         {
@@ -466,7 +466,7 @@ impl RedDBRuntime {
             }
         }
         store.ensure_result_cache_epoch().ok()?;
-        if self.inner.db.path().is_some() {
+        if self.inner.db.snapshot().path().is_some() {
             if let Some(pager) = store.pager() {
                 let required_version = if store.config().resident_memory_bytes_max.is_some() {
                     reddb_file::file_format::PAGE_RESULT_CACHE_DISK_FILE_VERSION
@@ -497,7 +497,7 @@ impl RedDBRuntime {
 
     pub(super) fn result_cache_snapshot(&self) -> (Option<u64>, u64) {
         let epoch = if self.result_cache_enabled() {
-            let store = self.inner.db.store();
+            let store = self.inner.db.snapshot().store();
             if store.result_cache_format_fenced() {
                 store.result_cache_read_epoch()
             } else {
@@ -562,7 +562,7 @@ impl RedDBRuntime {
     }
 
     fn result_cache_entry_reusable(&self, entry: &RuntimeResultCacheEntry) -> bool {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let runtime_table_entry = matches!(
             entry.result.engine,
             "runtime-table" | "runtime-table-rls" | "runtime-join" | "runtime-join-rls"
@@ -570,7 +570,7 @@ impl RedDBRuntime {
         if entry
             .scopes
             .iter()
-            .any(|scope| self.inner.db.collection_has_timed_visibility(scope))
+            .any(|scope| self.inner.db.snapshot().collection_has_timed_visibility(scope))
         {
             return false;
         }
@@ -637,7 +637,7 @@ impl RedDBRuntime {
         }
 
         let (result, scopes, data_epoch) = decode_result_cache_payload(hit.value())?;
-        if data_epoch != epoch || self.inner.db.store().result_cache_epoch() != Some(epoch) {
+        if data_epoch != epoch || self.inner.db.snapshot().store().result_cache_epoch() != Some(epoch) {
             return None;
         }
         let new_entry = RuntimeResultCacheEntry {
@@ -683,7 +683,7 @@ impl RedDBRuntime {
     // promotion runs at a time, and it does not hold the result-map lock
     // during L2 I/O. Invalidation and foreground puts take the same gate.
     pub(super) fn promote_volatile_result_cache_entry(&self) {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return;
         };
@@ -771,7 +771,7 @@ impl RedDBRuntime {
         entry: RuntimeResultCacheEntry,
         revision: u64,
     ) {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         // Caching a result is optional. Every cacheable statement comes here:
         // one that finds a publication or a long index read in progress goes
         // without its cache entry instead of queueing behind it.
@@ -785,7 +785,7 @@ impl RedDBRuntime {
         };
         let mut cache = self.inner.result_blob_entries.write();
         if cache.3 != revision
-            || self.inner.db.store().result_cache_epoch() != Some(entry.data_epoch)
+            || self.inner.db.snapshot().store().result_cache_epoch() != Some(entry.data_epoch)
         {
             return;
         }
@@ -847,7 +847,7 @@ impl RedDBRuntime {
             self.invalidate_result_cache_during_wal_capture();
             return;
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
         let mut blob_entries = self.inner.result_blob_entries.write();
@@ -855,7 +855,7 @@ impl RedDBRuntime {
         blob_entries.1.clear();
         blob_entries.4.clear();
         blob_entries.5 = None;
-        if let Some(epoch) = self.inner.db.store().result_cache_epoch() {
+        if let Some(epoch) = self.inner.db.snapshot().store().result_cache_epoch() {
             blob_entries.6 = epoch;
         }
         blob_entries.2 = self.invalidate_blob_result_namespace();
@@ -894,7 +894,7 @@ impl RedDBRuntime {
             self.invalidate_result_cache_during_wal_capture();
             return;
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
         {

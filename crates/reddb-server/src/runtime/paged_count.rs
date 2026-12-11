@@ -25,7 +25,7 @@ impl super::RedDBRuntime {
                     std::thread::park_timeout(delay);
                     if stopped.load(Ordering::Acquire) { break; }
                     let Some(inner) = weak.upgrade() else { break };
-                    let store = inner.db.store();
+                    let store = inner.db.snapshot().store();
                     delay = std::time::Duration::from_millis(1);
                     if build.is_none() {
                         for collection in store.list_collections() {

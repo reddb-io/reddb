@@ -531,7 +531,11 @@ impl RedDB {
         if let ReplicationRole::Replica { primary_addr } = &options.replication.role {
             let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()?;
             let local_path = options.resolved_path(reddb_file::default_database_path());
-            if !local_path.exists() {
+            let is_ephemeral = options
+                .metadata
+                .get(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
+                .is_some_and(|v| v == "true");
+            if options.replica_loop_enabled && !local_path.exists() {
                 let replica_id = request_auth
                     .principal()
                     .map(str::to_string)
@@ -547,6 +551,10 @@ impl RedDB {
                         .map_err(|_| "authenticated replica snapshot bootstrap failed")?
                         .ok_or("authenticated replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
+                } else if is_ephemeral {
+                    if let Ok(Some(snapshot_lsn)) = snapshot {
+                        replica_bootstrap = Some((snapshot_lsn, replica_id));
+                    }
                 } else {
                     let snapshot_lsn = snapshot?.ok_or("replica snapshot was unavailable")?;
                     replica_bootstrap = Some((snapshot_lsn, replica_id));

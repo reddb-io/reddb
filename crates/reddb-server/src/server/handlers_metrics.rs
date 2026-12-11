@@ -678,8 +678,7 @@ impl RedDBServer {
         let store = self.runtime.db().store();
         let publication = self
             .runtime
-            .db()
-            .replication
+            .primary_replication()
             .is_some()
             .then(|| store.vault_publication_lock.lock());
         let replication_lsn = self.runtime.next_logical_transaction_lsn()?;

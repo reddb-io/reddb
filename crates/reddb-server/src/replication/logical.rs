@@ -9,7 +9,7 @@ use crate::replication::cdc::{
     change_record_from_entity, wire_json_to_server_json, ChangeOperation, ChangeRecord,
     RangeAdmitError, RangeAuthority,
 };
-use crate::replication::fence::{FenceVerdict, MemoryTermStore, TermFence};
+use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
 use reddb_engine::storage::store_wal::StoreWalAction;
@@ -495,7 +495,7 @@ impl std::error::Error for BookmarkWaitError {}
 /// detected explicitly.
 pub struct LogicalChangeApplier {
     last_applied_term: AtomicU64,
-    term_fence: TermFence<MemoryTermStore>,
+    term_fence: TermFence<crate::replication::fence::SharedTermStore>,
     last_applied_lsn: AtomicU64,
     received_frontier_lsn: AtomicU64,
     last_payload_hash: Mutex<Option<[u8; 32]>>,
@@ -537,9 +537,24 @@ impl LogicalChangeApplier {
         starting_term: u64,
         metrics: std::sync::Arc<ReplicaApplyMetrics>,
     ) -> Self {
+        Self::with_watermark_and_term_store(
+            starting_lsn,
+            starting_term,
+            crate::replication::fence::SharedTermStore::memory(starting_term),
+            metrics,
+        )
+    }
+
+    pub(crate) fn with_watermark_and_term_store(
+        starting_lsn: u64,
+        starting_term: u64,
+        term_store: crate::replication::fence::SharedTermStore,
+        metrics: std::sync::Arc<ReplicaApplyMetrics>,
+    ) -> Self {
+        let effective_term = starting_term.max(term_store.cached_term());
         Self {
-            last_applied_term: AtomicU64::new(starting_term),
-            term_fence: TermFence::new(MemoryTermStore::seeded(starting_term)),
+            last_applied_term: AtomicU64::new(effective_term),
+            term_fence: TermFence::new(term_store),
             last_applied_lsn: AtomicU64::new(starting_lsn),
             received_frontier_lsn: AtomicU64::new(starting_lsn),
             last_payload_hash: Mutex::new(None),

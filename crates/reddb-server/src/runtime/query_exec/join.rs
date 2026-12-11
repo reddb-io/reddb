@@ -40,7 +40,7 @@ pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<UnifiedResult> {
-    let using_layout = join_using_layout(&runtime.inner.db, query)?;
+    let using_layout = join_using_layout(&runtime.inner.db.snapshot(), query)?;
     let records = execute_runtime_canonical_join_query(runtime, query)?;
     let effective_projections = effective_join_projections(query);
     if let Some(layout) = using_layout {
@@ -167,7 +167,8 @@ pub(crate) fn execute_runtime_canonical_join_query(
     if let Some(fast) = try_execute_direct_table_join_aggregate(runtime, query)? {
         return Ok(fast);
     }
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let mut bound = query.clone();
     if !bound.group_by.is_empty() {
         // Every column of a base relation is determined by its full primary
@@ -224,7 +225,8 @@ pub(crate) fn execute_runtime_canonical_join_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let (left_table_name, left_table_alias, right_table_name, right_table_alias) =
         runtime_join_table_context(query);
 
@@ -1234,7 +1236,7 @@ pub(crate) fn execute_runtime_canonical_join_base(
                 &join_aggregate_fields(&arguments, &query.group_by, &output),
                 &query.group_by,
                 &output,
-                &runtime.inner.db,
+                &runtime.inner.db.snapshot(),
                 [
                     (&mut left_records, left_table_name, left_table_alias),
                     (&mut right_records, right_table_name, right_table_alias),
@@ -1718,7 +1720,8 @@ fn try_execute_direct_table_radix_join(
         return Ok(None);
     }
 
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     {
         let rls = runtime.inner.rls_enabled_tables.read();
         if rls.contains(&left_tq.table) || rls.contains(&right_tq.table) {
@@ -2227,7 +2230,8 @@ fn try_execute_direct_table_join_aggregate(
         return Ok(None);
     }
 
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     {
         let rls = runtime.inner.rls_enabled_tables.read();
         if rls.contains(&left_tq.table) || rls.contains(&right_tq.table) {

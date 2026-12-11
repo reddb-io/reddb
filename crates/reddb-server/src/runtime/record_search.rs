@@ -525,7 +525,8 @@ pub(super) fn resolve_runtime_vector_source(
     runtime: &RedDBRuntime,
     source: &VectorSource,
 ) -> RedDBResult<Vec<f32>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     match source {
         VectorSource::Literal(vector) => Ok(vector.clone()),
         VectorSource::Reference {
@@ -557,7 +558,8 @@ pub(super) fn resolve_runtime_vector_source(
 }
 
 fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<Vec<f32>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
         match db.get_kv("red.config", key) {
             Some((Value::Text(value), _)) => Ok(Some(value.to_string())),
@@ -637,7 +639,7 @@ fn execute_runtime_vector_subquery_records(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     match expr {
         QueryExpr::Graph(_) | QueryExpr::Path(_) => {
-            let plan = CanonicalPlanner::new(&runtime.inner.db).build(expr);
+            let plan = CanonicalPlanner::new(&runtime.inner.db.snapshot()).build(expr);
             execute_runtime_canonical_expr_node(runtime, &plan.root, expr)
         }
         QueryExpr::Table(_) | QueryExpr::Join(_) | QueryExpr::Vector(_) | QueryExpr::Hybrid(_) => {
@@ -728,7 +730,8 @@ fn runtime_vector_entity_by_id(
     runtime: &RedDBRuntime,
     vector_id: u64,
 ) -> RedDBResult<Option<Vec<f32>>> {
-    let db = &runtime.inner.db;
+    let db_guard = runtime.inner.db.snapshot();
+    let db = db_guard.as_ref();
     let Some(entity) = db.get(EntityId::new(vector_id)) else {
         return Ok(None);
     };

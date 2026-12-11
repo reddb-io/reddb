@@ -361,7 +361,7 @@ impl RedDBRuntime {
             return Ok(None);
         };
         // A real collection literally named `g.communities` always wins.
-        if self.inner.db.store().get_collection(full).is_some() {
+        if self.inner.db.snapshot().store().get_collection(full).is_some() {
             return Ok(None);
         }
         let graph_name = &full[..dot];
@@ -370,7 +370,7 @@ impl RedDBRuntime {
             return Ok(None);
         };
 
-        let contracts = self.inner.db.collection_contracts();
+        let contracts = self.inner.db.snapshot().collection_contracts();
         let Some(contract) = contracts.iter().find(|c| c.name == graph_name) else {
             return Ok(None);
         };
@@ -744,7 +744,7 @@ impl RedDBRuntime {
         use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
         use std::collections::{HashMap, HashSet};
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let snap_ctx = capture_current_snapshot();
         let role = current_auth_identity().map(|(_, r)| r.as_str().to_string());
 

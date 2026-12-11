@@ -163,8 +163,8 @@ pub use column_block::{
     COLUMN_BLOCK_DIR_ENTRY_LEN, COLUMN_BLOCK_FOOTER_LEN, COLUMN_BLOCK_HEADER_LEN,
 };
 pub use control_store::{
-    DurableLastVote, FileLastVoteStore, FileTermStore, DEFAULT_FILE_TERM, LAST_VOTE_TEMP_EXTENSION,
-    TERM_TEMP_EXTENSION,
+    DurableLastVote, FileLastVoteStore, FileTermStore, FileWatermarkStore, DEFAULT_FILE_TERM,
+    LAST_VOTE_TEMP_EXTENSION, TERM_TEMP_EXTENSION, WATERMARK_TEMP_EXTENSION,
 };
 #[cfg(feature = "full")]
 pub use dst::{FaultClass, FaultDecision, FaultRecord, SimulationContext};

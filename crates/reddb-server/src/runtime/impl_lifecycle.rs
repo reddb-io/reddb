@@ -164,14 +164,14 @@ impl RedDBRuntime {
     }
 
     pub fn flush(&self) -> RedDBResult<()> {
-        if let Some(repl) = self.inner.db.replication.as_ref() {
+        if let Some(repl) = self.primary_replication() {
             repl.flush_dirty_slots();
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let publication = store.vault_publication_lock.lock();
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         self.inner
-            .db
+            .db.snapshot()
             .flush_local_only()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let deferred = store.checkpoint_deferred_rows();
@@ -319,12 +319,15 @@ impl RedDBRuntime {
             }
             (None, _) => None,
         };
-        let db = Arc::new(RedDB::open_with_options(&options).map_err(|err| {
+        let mut raw_db = RedDB::open_with_options(&options).map_err(|err| {
             match err.downcast::<crate::storage::StoreError>() {
                 Ok(store_err) => RedDBError::from(*store_err),
                 Err(err) => RedDBError::Internal(err.to_string()),
             }
-        })?);
+        })?;
+        let initial_primary = raw_db.replication.take();
+        let initial_quorum = raw_db.quorum.take();
+        let db = Arc::new(raw_db);
         let env_config_overrides = crate::runtime::config_overlay::collect_env_overrides();
         // Query results are disposable. Do not create a second persistent
         // database outside the .rdb and its WAL for the cache.
@@ -397,13 +400,28 @@ impl RedDBRuntime {
             .unwrap_or(0);
 
         let no_auth_boot = options.no_auth_active();
+        let replication_state = super::impl_failover::RuntimeReplicationState::new(
+            &options,
+            initial_primary,
+            initial_quorum,
+        )?;
+        let write_gate = Arc::new(crate::runtime::write_gate::WriteGate::from_options(
+            &options,
+        ));
+        write_gate.sync_primary_replica_term(replication_state.term_store.cached_term());
+        let runtime_ledger = Arc::new(crate::runtime::control_events::RuntimeLedger::new(
+            db.store(),
+        ));
+        let control_event_ledger: Arc<dyn crate::runtime::control_events::ControlEventLedger> =
+            Arc::clone(&runtime_ledger)
+                as Arc<dyn crate::runtime::control_events::ControlEventLedger>;
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
                 functions: parking_lot::RwLock::new(
                     super::function_catalog::FunctionCatalog::load(&db)?,
                 ),
-                db: db.clone(),
+                db: crate::replication::swap_db::SwapDb::from_arc(Arc::clone(&db)),
                 layout: PhysicalLayout::from_options(&options),
                 embedded_single_file,
                 memory_budget,
@@ -548,9 +566,7 @@ impl RedDBRuntime {
                 pending_queue_wakes: parking_lot::RwLock::new(HashMap::new()),
                 tenant_tables: parking_lot::RwLock::new(HashMap::new()),
                 ddl_epoch: std::sync::atomic::AtomicU64::new(0),
-                write_gate: Arc::new(crate::runtime::write_gate::WriteGate::from_options(
-                    &options,
-                )),
+                write_gate,
                 lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
@@ -618,9 +634,8 @@ impl RedDBRuntime {
                         ))
                     }
                 },
-                control_event_ledger: parking_lot::RwLock::new(Arc::new(
-                    crate::runtime::control_events::RuntimeLedger::new(db.store()),
-                )),
+                control_event_ledger: parking_lot::RwLock::new(control_event_ledger),
+                runtime_ledger,
                 control_event_config: options.control_events,
                 query_audit: Arc::new(crate::runtime::query_audit::QueryAuditStream::new(
                     db.store(),
@@ -639,6 +654,7 @@ impl RedDBRuntime {
                     parking_lot::Mutex::new(None),
                     parking_lot::Condvar::new(),
                 )),
+                replication_state,
                 quota_bucket: crate::runtime::quota_bucket::QuotaBucket::from_env(),
                 schema_vocabulary: parking_lot::RwLock::new(
                     crate::runtime::schema_vocabulary::SchemaVocabulary::new(),
@@ -807,7 +823,8 @@ impl RedDBRuntime {
             }
         }
 
-        let inherited_replication_lsn = if runtime.inner.db.replication.is_some() {
+        let primary_repl = runtime.primary_replication();
+        let inherited_replication_lsn = if primary_repl.is_some() {
             let promotion_lsn = runtime
                 .primary_replica_timeline_history()?
                 .and_then(|history| history.entries.last().map(|entry| entry.fork_lsn))
@@ -818,10 +835,7 @@ impl RedDBRuntime {
         } else {
             0
         };
-        let restored_cdc_lsn = runtime
-            .inner
-            .db
-            .replication
+        let restored_cdc_lsn = primary_repl
             .as_ref()
             .map(|repl| {
                 repl.logical_wal_spool
@@ -841,14 +855,14 @@ impl RedDBRuntime {
         runtime.rehydrate_vcs_snapshot_pins()?;
         assert!(runtime
             .inner
-            .db
+            .db.snapshot()
             .runtime
             .set(super::WeakRuntime(Arc::downgrade(&runtime.inner)))
             .is_ok());
         assert!(
             runtime
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .snapshot_manager
                 .set(runtime.snapshot_manager())
@@ -894,7 +908,7 @@ impl RedDBRuntime {
         // and before the API opens.
         runtime.rehydrate_materialized_view_descriptors()?;
         runtime.recover_store_forks()?;
-        if let Some(repl) = &runtime.inner.db.replication {
+        if let Some(repl) = runtime.primary_replication() {
             repl.wal_buffer.set_current_lsn(restored_cdc_lsn);
             if let Some(spool) = &repl.logical_wal_spool {
                 spool.restore_lsn_floor(restored_cdc_lsn);
@@ -916,7 +930,7 @@ impl RedDBRuntime {
         // WAL batch instead of ~105 separate synchronous WAL fsyncs on boot.
         {
             let sys = SystemInfo::collect();
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             let _ = store.with_boot_system_info_update(|| {
                 store.with_batched_config_seed(|| {
                     store.set_config_tree(
@@ -1137,7 +1151,7 @@ impl RedDBRuntime {
         // collections on first boot. Idempotent: `get_or_create_collection`
         // is a no-op if the collection already exists.
         {
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             for name in crate::application::vcs_collections::ALL {
                 let _ = store.get_or_create_collection(*name);
             }
@@ -1169,7 +1183,7 @@ impl RedDBRuntime {
         // Migrations — create the `red.migration.definitions` / `red.migration.dependencies`
         // system collections on first boot. Idempotent.
         {
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             for name in crate::application::migration_collections::ALL {
                 let _ = store.get_or_create_collection(*name);
             }
@@ -1256,7 +1270,7 @@ impl RedDBRuntime {
                                 break;
                             };
                             if last_work.elapsed() >= work_interval {
-                                let _stats = inner.db.store().context_index().stats();
+                                let _stats = inner.db.snapshot().store().context_index().stats();
                                 last_work = std::time::Instant::now();
                             }
                             let rt = RedDBRuntime {
@@ -1309,7 +1323,7 @@ impl RedDBRuntime {
 
         // Start backup scheduler if enabled via red.config
         {
-            let store = runtime.inner.db.store();
+            let store = runtime.inner.db.snapshot().store();
             let mut backup_enabled = false;
             let mut backup_interval = 3600u64;
 
@@ -1352,38 +1366,39 @@ impl RedDBRuntime {
             runtime
                 .inner
                 .ec_registry
-                .load_from_config_store(runtime.inner.db.store().as_ref());
-            if !runtime.inner.db.options().read_only
+                .load_from_config_store(runtime.inner.db.snapshot().store().as_ref());
+            if !runtime.inner.db.snapshot().options().read_only
                 && !runtime.inner.ec_registry.async_configs().is_empty()
             {
                 runtime.inner.ec_worker.start(
                     Arc::clone(&runtime.inner.ec_registry),
-                    Arc::clone(&runtime.inner.db.store()),
+                    Arc::clone(&runtime.inner.db.snapshot().store()),
                 );
             }
         }
 
         #[cfg(not(target_family = "wasm"))]
-        if let (true, crate::replication::ReplicationRole::Replica { primary_addr }) = (
-            runtime.inner.db.options().replica_loop_enabled
-                && !runtime.inner.db.options().read_only,
-            runtime.inner.db.options().replication.role.clone(),
-        ) {
-            let inner = Arc::clone(&runtime.inner);
+        {
+            let weak_for_shutdown = Arc::downgrade(&runtime.inner);
             runtime
                 .background_tasks
                 .as_ref()
                 .expect("foreground runtime")
-                .spawn_cancellable(
-                    std::thread::Builder::new().name("reddb-replica".into()),
-                    move |stopped, shutdown_notify| {
+                .register_shutdown_hook(move || {
+                    if let Some(inner) = weak_for_shutdown.upgrade() {
                         let rt = RedDBRuntime {
                             background_tasks: None,
                             inner,
                         };
-                        rt.run_replica_loop(primary_addr, stopped, shutdown_notify);
-                    },
-                );
+                        rt.stop_replica_loop();
+                    }
+                });
+            if let (true, crate::replication::ReplicationRole::Replica { primary_addr }) = (
+                runtime.db().options().replica_loop_enabled && !runtime.db().options().read_only,
+                runtime.replication_role(),
+            ) {
+                runtime.start_replica_loop(primary_addr);
+            }
         }
 
         // PLAN.md Phase 1 — Lifecycle Contract. Mark Ready once every
@@ -1452,7 +1467,10 @@ impl RedDBRuntime {
         // there is no half-finished mutation state to clean up). The
         // tick interval is intentionally longer than the MV scheduler
         // (500ms) because retention is order-of-seconds at minimum.
-        if !runtime.write_gate().is_read_only() {
+        // Always spawn the retention sweeper (skips ticks while read-only) so
+        // a node booted as Replica and later hot-promoted to Primary runs
+        // retention sweeps without requiring a process restart.
+        {
             let weak_inner = Arc::downgrade(&runtime.inner);
             runtime
                 .background_tasks
@@ -1472,6 +1490,9 @@ impl RedDBRuntime {
                             background_tasks: None,
                             inner,
                         };
+                        if rt.write_gate().is_read_only() {
+                            continue;
+                        }
                         rt.sweep_retention_tick(
                             crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH,
                         );
@@ -1489,7 +1510,7 @@ impl RedDBRuntime {
         // the allocator, leaving databases already past the floor untouched.
         runtime
             .inner
-            .db
+            .db.snapshot()
             .store()
             .register_entity_id(crate::storage::EntityId::new(
                 crate::storage::FIRST_USER_ENTITY_ID - 1,
@@ -1498,8 +1519,8 @@ impl RedDBRuntime {
         Ok(runtime)
     }
 
-    fn rehydrate_snapshot_xid_floor(&self) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+    pub(super) fn rehydrate_snapshot_xid_floor(&self) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
         let snapshot_manager = self.inner.transaction_state.snapshot_manager();
         let base_high_water_mark = store.startup_xid_high_water_mark();
         let mut high_water_mark = base_high_water_mark.unwrap_or(0);
@@ -1544,15 +1565,15 @@ impl RedDBRuntime {
     /// cheap — the body change does not invalidate already-buffered
     /// rows. Until 9c lands the backing is always empty anyway.
     pub(crate) fn ensure_materialized_view_backing(&self, name: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let mut changed = false;
         if store.get_collection(name).is_none() {
             store.get_or_create_collection(name);
             changed = true;
         }
-        if self.inner.db.collection_contract(name).is_none() {
+        if self.inner.db.snapshot().collection_contract(name).is_none() {
             self.inner
-                .db
+                .db.snapshot()
                 .save_collection_contract(system_keyed_collection_contract(
                     name,
                     crate::catalog::CollectionModel::Table,
@@ -1562,7 +1583,7 @@ impl RedDBRuntime {
         }
         if changed {
             self.inner
-                .db
+                .db.snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -1574,7 +1595,7 @@ impl RedDBRuntime {
     /// the collection was never created (e.g. a `DROP MATERIALIZED
     /// VIEW IF EXISTS v` against an unknown name).
     pub(crate) fn drop_materialized_view_backing(&self, name: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection(name).is_none() {
             return Ok(());
         }
@@ -1583,21 +1604,21 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // The contract may have been dropped already (DROP TABLE path)
         // — ignore "not found" errors by checking presence first.
-        if self.inner.db.collection_contract(name).is_some() {
+        if self.inner.db.snapshot().collection_contract(name).is_some() {
             self.inner
-                .db
+                .db.snapshot()
                 .remove_collection_contract(name)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.invalidate_result_cache();
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
     }
 
-    fn bootstrap_system_keyed_collections(&self) -> RedDBResult<()> {
+    pub(super) fn bootstrap_system_keyed_collections(&self) -> RedDBResult<()> {
         let mut collections_created = false;
         let mut missing_contracts = Vec::new();
         for (name, model) in [
@@ -1611,14 +1632,14 @@ impl RedDBRuntime {
                 crate::catalog::CollectionModel::Config,
             ),
         ] {
-            if self.inner.db.store().get_collection(name).is_none() {
-                self.inner.db.store().get_or_create_collection(name);
+            if self.inner.db.snapshot().store().get_collection(name).is_none() {
+                self.inner.db.snapshot().store().get_or_create_collection(name);
                 collections_created = true;
             }
-            if self.inner.db.collection_contract(name).is_none() {
+            if self.inner.db.snapshot().collection_contract(name).is_none() {
                 let contract = system_keyed_collection_contract(name, model);
-                if self.inner.db.options().read_only {
-                    self.inner.db.cache_read_only_bootstrap_contract(contract);
+                if self.inner.db.snapshot().options().read_only {
+                    self.inner.db.snapshot().cache_read_only_bootstrap_contract(contract);
                 } else {
                     missing_contracts.push(contract);
                 }
@@ -1627,15 +1648,15 @@ impl RedDBRuntime {
         let saved_contracts = !missing_contracts.is_empty();
         if saved_contracts {
             self.inner
-                .db
+                .db.snapshot()
                 .save_collection_contracts_batch(missing_contracts)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         if (collections_created || saved_contracts)
-            && !(saved_contracts && self.inner.db.contract_save_publishes_immediately())
+            && !(saved_contracts && self.inner.db.snapshot().contract_save_publishes_immediately())
         {
             self.inner
-                .db
+                .db.snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -1643,7 +1664,7 @@ impl RedDBRuntime {
     }
 
     pub fn db(&self) -> Arc<RedDB> {
-        Arc::clone(&self.inner.db)
+        self.inner.db.read_noncausal()
     }
 
     /// Direct access to the runtime's secondary-index store.
@@ -1667,7 +1688,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn schema_vocabulary_sync_descriptions(&self, collection: &str) {
-        let Some(contract) = self.inner.db.collection_contract(collection) else {
+        let Some(contract) = self.inner.db.snapshot().collection_contract(collection) else {
             return;
         };
         let columns = contract
@@ -1713,8 +1734,8 @@ impl RedDBRuntime {
         &self,
     ) -> Option<Arc<crate::auth::credential_registry::CredentialRegistry>> {
         crate::auth::credential_registry::CredentialRegistry::persistent(
-            self.inner.db.options(),
-            self.inner.db.path(),
+            self.inner.db.snapshot().options(),
+            self.inner.db.snapshot().path(),
         )
         .map(Arc::new)
     }

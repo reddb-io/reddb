@@ -305,19 +305,20 @@ async fn prepare_wal_pull(
     open: reddb_wire::replication::WalStreamOpen,
     routing_endpoints: Option<reddb_wire::routing::RoutingEndpoints>,
 ) -> Result<PreparedWalPull, Status> {
-    let primary =
-        grpc.runtime.db().replication.clone().ok_or_else(|| {
-            Status::failed_precondition("this instance is not a replication primary")
-        })?;
+    let primary = grpc.runtime.primary_replication().ok_or_else(|| {
+        Status::failed_precondition("this instance is not a replication primary")
+    })?;
     let handshake = crate::replication::StreamHandshake::new(
         open.replica_id.as_deref().unwrap_or("<anonymous>"),
         open.term,
     );
-    let fence = crate::replication::TermFence::new(crate::replication::MemoryTermStore::seeded(
-        grpc.runtime.current_replication_term(),
-    ));
-    match fence
-        .admit_stream_handshake(&handshake)
+    match grpc
+        .runtime
+        .term_fence()
+        .classify(
+            crate::replication::FenceBoundary::Handshake,
+            handshake.term,
+        )
         .map_err(|err| crate::grpc::control_support::internal_status(&err))?
     {
         crate::replication::FenceVerdict::Fenced(err) => {
@@ -3134,8 +3135,8 @@ impl RedDb for GrpcRuntime {
             addr: self.runtime.config_string("grpc.advertise_addr", ""),
             region: self.runtime.db().options().replication.region.clone(),
         };
-        let db = self.runtime.db();
-        let (replicas, current_lsn, epoch) = match db.replication.as_ref() {
+        let primary_repl = self.runtime.primary_replication();
+        let (replicas, current_lsn, epoch) = match primary_repl.as_ref() {
             Some(repl) => (
                 repl.replica_snapshots(),
                 repl.wal_buffer.current_lsn(),
@@ -3165,8 +3166,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let db = self.runtime.db();
-        let role = &db.options().replication.role;
+        let role = self.runtime.replication_role();
         let mut map = crate::json::Map::new();
         map.insert(
             "current_term".into(),
@@ -3192,7 +3192,7 @@ impl RedDb for GrpcRuntime {
                     "partial_resync_count".into(),
                     JsonValue::Number(self.runtime.replication_partial_resync_count() as f64),
                 );
-                if let Some(ref repl) = db.replication {
+                if let Some(repl) = self.runtime.primary_replication() {
                     let lsn = repl
                         .logical_wal_spool
                         .as_ref()
@@ -3489,6 +3489,14 @@ impl RedDb for GrpcRuntime {
                         if tx.is_closed() {
                             return;
                         }
+                        if primary.is_demoted() {
+                            let _ = tx
+                                .send(Err(Status::failed_precondition(
+                                    "replication primary demoted",
+                                )))
+                                .await;
+                            return;
+                        }
                         if runtime.current_replication_term() != open_term {
                             let _ = tx
                                 .send(Err(Status::failed_precondition(format!(
@@ -3583,8 +3591,7 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let db = self.runtime.db();
-        let repl = db.replication.as_ref().ok_or_else(|| {
+        let repl = self.runtime.primary_replication().ok_or_else(|| {
             Status::failed_precondition("this instance is not a replication primary")
         })?;
 
@@ -3596,11 +3603,13 @@ impl RedDb for GrpcRuntime {
             open.replica_id.as_deref().unwrap_or("<anonymous>"),
             open.term,
         );
-        let fence = crate::replication::TermFence::new(
-            crate::replication::MemoryTermStore::seeded(self.runtime.current_replication_term()),
-        );
-        match fence
-            .admit_stream_handshake(&handshake)
+        match self
+            .runtime
+            .term_fence()
+            .classify(
+                crate::replication::FenceBoundary::Handshake,
+                handshake.term,
+            )
             .map_err(|err| crate::grpc::control_support::internal_status(&err))?
         {
             crate::replication::FenceVerdict::Fenced(err) => {
@@ -3705,7 +3714,7 @@ impl RedDb for GrpcRuntime {
         // falling back to the durable spool only when lagging beyond RAM.
         let records = read_wal_records_fast_or_blocking(
             &self.runtime,
-            repl,
+            &repl,
             since_lsn,
             max_count,
             usize::MAX,
@@ -3778,8 +3787,7 @@ impl RedDb for GrpcRuntime {
         } else {
             None
         };
-        let db = self.runtime.db();
-        let primary = db.replication.clone().ok_or_else(|| {
+        let primary = self.runtime.primary_replication().ok_or_else(|| {
             Status::failed_precondition("this instance is not a replication primary")
         })?;
 
@@ -3856,7 +3864,7 @@ impl RedDb for GrpcRuntime {
             snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-token")?;
         let resumed_snapshot_transfer = requested_snapshot_token.is_some();
         let db = self.runtime.db();
-        let repl = db.replication.clone().ok_or_else(|| {
+        let repl = self.runtime.primary_replication().ok_or_else(|| {
             Status::failed_precondition("this instance is not a replication primary")
         })?;
         let runtime = self.runtime.clone();
@@ -4094,7 +4102,7 @@ impl RedDb for GrpcRuntime {
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         if !matches!(
-            self.runtime.db().options().replication.role,
+            self.runtime.replication_role(),
             crate::replication::ReplicationRole::Primary
         ) {
             return Err(Status::failed_precondition(
@@ -4654,8 +4662,9 @@ mod tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary runtime");
-        let db = runtime.db();
-        let primary = db.replication.as_ref().expect("primary replication");
+        let primary = runtime
+            .primary_replication()
+            .expect("primary replication");
         for (lsn, data) in records {
             primary.append_logical_record(*lsn, data.clone());
         }
@@ -4682,8 +4691,7 @@ mod tests {
         let service = grpc_primary_with_wal(&[]);
         let queries = service.runtime.configure_execution_admission(2, 0, 100);
         let _writer = queries.acquire().await.expect("writer admission");
-        let db = service.runtime.db();
-        let primary = db.replication.as_ref().expect("primary");
+        let primary = service.runtime.primary_replication().expect("primary");
         let mut request = wal_stream_request(1024);
         request.await_data = true;
         request.await_timeout_ms = 5_000;
@@ -4782,8 +4790,9 @@ mod tests {
             crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(1),
         ))
         .expect("primary runtime");
-        let db = runtime.db();
-        let primary = db.replication.as_ref().expect("primary replication");
+        let primary = runtime
+            .primary_replication()
+            .expect("primary replication");
         primary.ensure_replica_registered("binary-stream-test", 0);
         for lsn in 1..=3 {
             primary.append_logical_record(
@@ -4885,9 +4894,7 @@ mod tests {
         let service = grpc_primary_with_wal(&[(1, vec![0x11; 32])]);
         let primary = service
             .runtime
-            .db()
-            .replication
-            .clone()
+            .primary_replication()
             .expect("primary replication");
         let mut request = wal_stream_request(4096);
         request.await_data = true;

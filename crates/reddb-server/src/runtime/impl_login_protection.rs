@@ -166,7 +166,7 @@ impl RedDBRuntime {
         let Some(auth_store) = self.auth_store() else {
             return;
         };
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let resolved = crate::auth::login_config::resolve(
             |name| std::env::var(name).ok(),
             |key| store.get_config(key),
@@ -181,7 +181,7 @@ impl RedDBRuntime {
         if let Some(auth_store) = self.auth_store() {
             return auth_store.login_settings().as_ref().clone();
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         crate::auth::login_config::resolve(
             |name| std::env::var(name).ok(),
             |key| store.get_config(key),

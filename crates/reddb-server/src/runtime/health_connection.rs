@@ -2,7 +2,7 @@ use super::*;
 
 impl HealthProvider for RedDBRuntime {
     fn health(&self) -> HealthReport {
-        self.health_with_runtime_diagnostics(self.inner.db.health())
+        self.health_with_runtime_diagnostics(self.inner.db.snapshot().health())
     }
 }
 
@@ -11,7 +11,7 @@ impl RedDBRuntime {
         &self,
         catalog: &crate::catalog::CatalogModelSnapshot,
     ) -> HealthReport {
-        self.health_with_runtime_diagnostics(self.inner.db.health_from_catalog(catalog))
+        self.health_with_runtime_diagnostics(self.inner.db.snapshot().health_from_catalog(catalog))
     }
 
     fn health_with_runtime_diagnostics(&self, mut report: HealthReport) -> HealthReport {
@@ -26,7 +26,7 @@ impl RedDBRuntime {
             (pool.active, pool.idle.len())
         };
         let (readiness_for_query, readiness_for_write, readiness_for_repair) =
-            self.inner.db.readiness_flags_from_health(&report);
+            self.inner.db.snapshot().readiness_flags_from_health(&report);
         report = report.with_diagnostic(
             "runtime.mode",
             if self.inner.layout.is_persistent() {
@@ -54,7 +54,7 @@ impl RuntimeConnection {
     }
 
     pub fn db(&self) -> Arc<RedDB> {
-        Arc::clone(&self.inner.db)
+        self.inner.db.read_noncausal()
     }
 
     pub fn scan_collection(

@@ -10,7 +10,7 @@ use super::*;
 
 impl RedDBRuntime {
     pub(super) fn forget_dropped_table_rls(&self, table: &str) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if self.tenant_column(table).is_some() {
             store.try_set_config_tree(
                 &format!("tenant_tables.{table}.column"),
@@ -45,7 +45,7 @@ impl RedDBRuntime {
     pub(crate) fn rehydrate_tenant_tables(&self) -> RedDBResult<()> {
         use reddb_types::Value;
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection("red.config") else {
             return Ok(());
         };
@@ -115,7 +115,7 @@ impl RedDBRuntime {
     /// skipped with a `SchemaCorruption` operator event so a single
     /// bad entry does not block startup.
     pub(crate) fn rehydrate_materialized_view_descriptors(&self) -> RedDBResult<()> {
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let descriptors = crate::runtime::continuous_materialized_view::load_all(store.as_ref())?;
         for descriptor in descriptors {
             let parsed = match reddb_rql::parser::parse(&descriptor.source_sql) {
@@ -184,8 +184,8 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn rehydrate_declared_column_schemas(&self) {
-        let store = self.inner.db.store();
-        for contract in self.inner.db.collection_contracts() {
+        let store = self.inner.db.snapshot().store();
+        for contract in self.inner.db.snapshot().collection_contracts() {
             let columns: Vec<String> = contract
                 .declared_columns
                 .iter()
@@ -290,7 +290,7 @@ impl RedDBRuntime {
             return;
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(table) else {
             return;
         };
@@ -389,7 +389,7 @@ impl RedDBRuntime {
             return;
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(table) else {
             return;
         };
@@ -455,7 +455,7 @@ impl RedDBRuntime {
     /// Rehydrate auto-generated primary-key unique indexes for declared tables
     /// on runtime open.
     pub(crate) fn rehydrate_primary_key_indexes(&self) {
-        let contracts = self.inner.db.collection_contracts();
+        let contracts = self.inner.db.snapshot().collection_contracts();
         for contract in contracts {
             if contract.declared_model != crate::catalog::CollectionModel::Table {
                 continue;
@@ -518,7 +518,7 @@ impl RedDBRuntime {
         {
             return;
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if let Some(stats) =
             crate::storage::query::planner::stats_catalog::analyze_collection(store.as_ref(), table)
         {

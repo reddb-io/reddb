@@ -220,6 +220,67 @@ impl TermStore for FileTermStore {
     }
 }
 
+/// Thread-safe, cloneable [`TermStore`] wrapper backed by either
+/// [`FileTermStore`] (persistent deployments) or [`MemoryTermStore`]
+/// (in-memory deployments). Reads hit an atomic cache (zero disk I/O on the
+/// hot WAL/gRPC path); writes durably persist to the backing store before
+/// updating the cache.
+#[derive(Clone)]
+pub struct SharedTermStore {
+    backing: std::sync::Arc<dyn TermStore + Send + Sync>,
+    cached: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    persist_lock: std::sync::Arc<parking_lot::Mutex<()>>,
+}
+
+impl SharedTermStore {
+    pub fn from_store<S: TermStore + Send + Sync + 'static>(
+        store: S,
+        min_term: u64,
+    ) -> Result<Self, TermStoreError> {
+        let loaded = store.load()?;
+        let effective = loaded.max(min_term);
+        if effective > loaded {
+            store.persist(effective)?;
+        }
+        Ok(Self {
+            backing: std::sync::Arc::new(store),
+            cached: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(effective)),
+            persist_lock: std::sync::Arc::new(parking_lot::Mutex::new(())),
+        })
+    }
+
+    pub fn memory(term: u64) -> Self {
+        Self {
+            backing: std::sync::Arc::new(MemoryTermStore::seeded(term)),
+            cached: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(term)),
+            persist_lock: std::sync::Arc::new(parking_lot::Mutex::new(())),
+        }
+    }
+
+    #[inline]
+    pub fn cached_term(&self) -> u64 {
+        self.cached.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl TermStore for SharedTermStore {
+    fn load(&self) -> Result<u64, TermStoreError> {
+        Ok(self.cached.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn persist(&self, term: u64) -> Result<(), TermStoreError> {
+        let _guard = self.persist_lock.lock();
+        let current = self.cached.load(std::sync::atomic::Ordering::Acquire);
+        if term <= current {
+            return Ok(());
+        }
+        self.backing.persist(term)?;
+        self.cached
+            .fetch_max(term, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+}
+
 /// The stale-term fence. Wraps a durable [`TermStore`] and applies the term
 /// rule at the apply and handshake boundaries.
 pub struct TermFence<S: TermStore> {

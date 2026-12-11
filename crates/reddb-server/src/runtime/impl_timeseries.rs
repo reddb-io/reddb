@@ -34,7 +34,7 @@ impl RedDBRuntime {
             )?;
         }
 
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let exists = store.get_collection(&query.name).is_some();
         if exists {
             if query.if_not_exists {
@@ -54,7 +54,7 @@ impl RedDBRuntime {
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
         if let Some(ttl_ms) = query.retention_ms {
             self.inner
-                .db
+                .db.snapshot()
                 .set_collection_default_ttl_ms(&query.name, ttl_ms);
         }
         // CREATE HYPERTABLE declares the collection as a Table so
@@ -68,7 +68,7 @@ impl RedDBRuntime {
             timeseries_collection_contract(query)
         };
         self.inner
-            .db
+            .db.snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Issue #747 — record per-collection tenant ownership when an
@@ -107,11 +107,11 @@ impl RedDBRuntime {
                 spec
             }
         };
-        self.inner.db.hypertables().register(spec);
+        self.inner.db.snapshot().hypertables().register(spec);
 
         self.invalidate_result_cache();
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
         // Issue #120 — surface timeseries / hypertable in the
@@ -162,7 +162,7 @@ impl RedDBRuntime {
         query: &DropTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
@@ -183,7 +183,7 @@ impl RedDBRuntime {
         }
         let actual = crate::runtime::ddl::polymorphic_resolver::resolve(
             &query.name,
-            &self.inner.db.catalog_model_snapshot(),
+            &self.inner.db.snapshot().catalog_model_snapshot(),
         )?;
         if actual != crate::catalog::CollectionModel::TimeSeries
             && actual != crate::catalog::CollectionModel::Table
@@ -197,13 +197,13 @@ impl RedDBRuntime {
         // Remove from the hypertable registry before dropping the
         // underlying collection — the registry lookup is cheap and
         // staying consistent is the point of having a separate call.
-        let _ = self.inner.db.hypertables().unregister(&query.name);
+        let _ = self.inner.db.snapshot().hypertables().unregister(&query.name);
         store
             .drop_collection(&query.name)
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
-        self.inner.db.clear_collection_default_ttl_ms(&query.name);
+        self.inner.db.snapshot().clear_collection_default_ttl_ms(&query.name);
         self.inner
-            .db
+            .db.snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_timeseries_metadata(store.as_ref(), &query.name);
@@ -211,7 +211,7 @@ impl RedDBRuntime {
         remove_timeseries_tag_index(store.as_ref(), &query.name);
         self.invalidate_result_cache();
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
         // Issue #120 — invalidate the schema-vocabulary entry for the
@@ -254,7 +254,7 @@ impl RedDBRuntime {
 
         let mut remaining = max_chunks;
         let mut sealed = 0usize;
-        for collection in self.inner.db.hypertables().names() {
+        for collection in self.inner.db.snapshot().hypertables().names() {
             if remaining == 0 {
                 break;
             }
@@ -277,15 +277,16 @@ impl RedDBRuntime {
 
         let analytical = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract(collection)
             .and_then(|c| c.analytical_storage.clone());
-        let registry = self.inner.db.hypertables();
+        let db = self.db();
+        let registry = db.hypertables();
         let Some(spec) = registry.get(collection) else {
             return Ok(SealHypertableChunksOutcome::default());
         };
         let time_col = spec.time_column.clone();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(SealHypertableChunksOutcome::default());
         };
@@ -342,7 +343,7 @@ impl RedDBRuntime {
                 crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) => {
                     let page = self
                         .inner
-                        .db
+                        .db.snapshot()
                         .write_column_block_page(&bytes)
                         .map_err(|err| {
                             RedDBError::Internal(format!("columnar page write failed: {err}"))
@@ -361,7 +362,7 @@ impl RedDBRuntime {
         }
         if changed {
             self.inner
-                .db
+                .db.snapshot()
                 .persist_metadata()
                 .map_err(|e| RedDBError::Internal(e.to_string()))?;
         }
@@ -373,7 +374,7 @@ impl RedDBRuntime {
     /// the columnar arm fired without exposing the registry's chunk type.
     pub fn columnar_chunk_count(&self, collection: &str) -> usize {
         self.inner
-            .db
+            .db.snapshot()
             .hypertables()
             .show_chunks(collection)
             .iter()
@@ -400,7 +401,7 @@ impl RedDBRuntime {
             hypertable: collection.to_string(),
             start_ns: chunk_start_ns,
         };
-        let bytes = self.inner.db.hypertables().columnar_block(&id)?;
+        let bytes = self.inner.db.snapshot().hypertables().columnar_block(&id)?;
         let scan =
             crate::storage::timeseries::chunk::query_column_block_range(&bytes, start_ns, end_ns)
                 .ok()?;
@@ -426,7 +427,7 @@ impl RedDBRuntime {
             hypertable: collection.to_string(),
             start_ns: chunk_start_ns,
         };
-        let bytes = self.inner.db.hypertables().columnar_block(&id)?;
+        let bytes = self.inner.db.snapshot().hypertables().columnar_block(&id)?;
         crate::storage::timeseries::chunk::query_column_block_range(&bytes, start_ns, end_ns).ok()
     }
 
@@ -443,7 +444,7 @@ impl RedDBRuntime {
             hypertable: collection.to_string(),
             start_ns: chunk_start_ns,
         };
-        let bytes = self.inner.db.hypertables().columnar_block(&id)?;
+        let bytes = self.inner.db.snapshot().hypertables().columnar_block(&id)?;
         crate::storage::timeseries::chunk::query_column_block_value_eq(&bytes, target).ok()
     }
 
@@ -477,7 +478,8 @@ impl RedDBRuntime {
             peek_column_block_version, COLUMN_BLOCK_VERSION_V1,
         };
 
-        let registry = self.inner.db.hypertables();
+        let db = self.db();
+        let registry = db.hypertables();
         let spec = registry.get(collection);
 
         // Shared column blocks have no branch lineage or MVCC stamps. Read
@@ -506,7 +508,7 @@ impl RedDBRuntime {
             return Ok(Vec::new());
         };
         let time_col = spec.time_column.clone();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let mut out: Vec<(u64, f64)> = Vec::new();
         for meta in registry.show_chunks(collection) {
             // Skip chunks whose observed window cannot intersect the query.

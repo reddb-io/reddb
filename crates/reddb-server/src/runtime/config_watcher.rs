@@ -40,14 +40,23 @@ const HOT_RELOAD_WHITELIST: &[&str] = &[
 /// Background watcher that hot-reloads the server config file on change.
 pub struct ConfigWatcher {
     path: PathBuf,
-    store: Arc<UnifiedStore>,
+    store_provider: Arc<dyn Fn() -> Arc<UnifiedStore> + Send + Sync>,
 }
 
 impl ConfigWatcher {
     pub fn new(path: impl Into<PathBuf>, store: Arc<UnifiedStore>) -> Self {
+        Self::with_store_provider(path, move || Arc::clone(&store))
+    }
+
+    /// Build a watcher that fetches the active store dynamically on each reload
+    /// so it never pins a pre-swap `UnifiedStore` across online rebootstrap.
+    pub fn with_store_provider<F>(path: impl Into<PathBuf>, provider: F) -> Self
+    where
+        F: Fn() -> Arc<UnifiedStore> + Send + Sync + 'static,
+    {
         Self {
             path: path.into(),
-            store,
+            store_provider: Arc::new(provider),
         }
     }
 
@@ -56,20 +65,20 @@ impl ConfigWatcher {
     pub fn spawn(self) -> std::thread::JoinHandle<()> {
         std::thread::Builder::new()
             .name("reddb-config-watcher".into())
-            .spawn(move || run(self.path, self.store))
+            .spawn(move || run(self.path, self.store_provider))
             .expect("config watcher thread spawn")
     }
 }
 
-fn run(path: PathBuf, store: Arc<UnifiedStore>) {
+fn run(path: PathBuf, store_provider: Arc<dyn Fn() -> Arc<UnifiedStore> + Send + Sync>) {
     #[cfg(target_os = "linux")]
     {
-        if run_inotify(&path, &store) {
+        if run_inotify(&path, &*store_provider) {
             return;
         }
         // inotify_init1 or inotify_add_watch failed — fall through to poll.
     }
-    run_poll(&path, &store);
+    run_poll(&path, &*store_provider);
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +86,10 @@ fn run(path: PathBuf, store: Arc<UnifiedStore>) {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-fn run_inotify(path: &std::path::Path, store: &UnifiedStore) -> bool {
+fn run_inotify(
+    path: &std::path::Path,
+    store_provider: &(dyn Fn() -> Arc<UnifiedStore> + Send + Sync),
+) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -145,7 +157,8 @@ fn run_inotify(path: &std::path::Path, store: &UnifiedStore) -> bool {
                     .unwrap_or(name_bytes.len());
                 let name = std::ffi::OsStr::from_bytes(&name_bytes[..nul]);
                 if name == file_name.as_os_str() {
-                    apply_hot_reload(path, store);
+                    let store = store_provider();
+                    apply_hot_reload(path, &store);
                 }
             }
             offset = name_end;
@@ -160,7 +173,10 @@ fn run_inotify(path: &std::path::Path, store: &UnifiedStore) -> bool {
 // Polling fallback (non-Linux or when inotify is unavailable)
 // ---------------------------------------------------------------------------
 
-fn run_poll(path: &std::path::Path, store: &UnifiedStore) {
+fn run_poll(
+    path: &std::path::Path,
+    store_provider: &(dyn Fn() -> Arc<UnifiedStore> + Send + Sync),
+) {
     let mut last_mtime: Option<std::time::SystemTime> = None;
     loop {
         std::thread::sleep(POLL_INTERVAL);
@@ -168,7 +184,8 @@ fn run_poll(path: &std::path::Path, store: &UnifiedStore) {
         if mtime.is_some() && mtime != last_mtime {
             if last_mtime.is_some() {
                 // Only reload on actual changes, not the first observation.
-                apply_hot_reload(path, store);
+                let store = store_provider();
+                apply_hot_reload(path, &store);
             }
             last_mtime = mtime;
         }

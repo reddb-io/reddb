@@ -270,7 +270,7 @@ impl<'a> KvAtomicOps<'a> {
         };
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _rmw_guard = rmw_lock.lock();
-        let vault_store = self.runtime.inner.db.store();
+        let vault_store = self.runtime.inner.db.snapshot().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let _vault_guard =
             (vault_model || versioned).then(|| vault_store.vault_publication_lock.lock());
@@ -596,7 +596,7 @@ impl<'a> KvAtomicOps<'a> {
 
         let found = self.get_entry(model, collection, key)?;
         if let Some((value, id)) = found {
-            let store = self.runtime.inner.db.store();
+            let store = self.runtime.inner.db.snapshot().store();
             let deleted = store
                 .delete(collection, id)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -626,7 +626,7 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         id: crate::storage::EntityId,
     ) -> RedDBResult<()> {
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         let deleted = store
             .delete(collection, id)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -647,7 +647,7 @@ impl<'a> KvAtomicOps<'a> {
         entity: crate::storage::UnifiedEntity,
         xid: crate::storage::transaction::snapshot::Xid,
     ) -> RedDBResult<()> {
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(());
@@ -684,7 +684,7 @@ impl<'a> KvAtomicOps<'a> {
         mut entity: crate::storage::UnifiedEntity,
         xid: crate::storage::transaction::snapshot::Xid,
     ) -> RedDBResult<()> {
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(());
         };
@@ -711,7 +711,7 @@ impl<'a> KvAtomicOps<'a> {
         let Some(metadata) =
             self.runtime
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .try_get_metadata(collection, entity.id, usize::MAX)?
         else {
@@ -739,7 +739,7 @@ impl<'a> KvAtomicOps<'a> {
             None => self
                 .runtime
                 .inner
-                .db
+                .db.snapshot()
                 .store()
                 .try_get_metadata(collection, id, usize::MAX)?
                 .as_ref()
@@ -768,7 +768,7 @@ impl<'a> KvAtomicOps<'a> {
         }
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         if model == crate::catalog::CollectionModel::Kv
-            && self.runtime.inner.db.replication.is_some()
+            && self.runtime.primary_replication().is_some()
             && !self
                 .runtime
                 .db()
@@ -837,7 +837,7 @@ impl<'a> KvAtomicOps<'a> {
         // INCR silently made an expiring key permanent and cleared its tags.
         // Carry both forward unless the caller asked to change them.
         let resident_id = existing.as_ref().map(|(_, id)| *id).filter(|_| {
-            !self.runtime.inner.db.options().mode.is_persistent()
+            !self.runtime.inner.db.snapshot().options().mode.is_persistent()
                 && !versioned
                 && !history_store
                     .get_collection(collection)
@@ -944,7 +944,7 @@ impl<'a> KvAtomicOps<'a> {
         // Replication and subscription payloads can read the row by RID
         // after publication. They need the scalar path to see each version.
         if !super::kv_write::atomic_available(self.runtime, collection)?
-            || db.replication.is_some()
+            || self.runtime.primary_replication().is_some()
             || self.runtime.is_rls_enabled(collection)
             || self.runtime.tenant_column(collection).is_some()
             || !self
@@ -1176,7 +1176,7 @@ impl<'a> KvAtomicOps<'a> {
         if tags.is_empty() {
             return Ok(0);
         }
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         let versioned = self.is_versioned_collection(CollectionModel::Kv, collection)?;
         let entries = if let Some(manager) = store
             .get_collection(collection)
@@ -1275,7 +1275,7 @@ impl<'a> KvAtomicOps<'a> {
     /// Read authoritative tags, propagating cold storage errors to the caller.
     pub fn try_tags_for_key(&self, collection: &str, key: &str) -> RedDBResult<Vec<String>> {
         reject_red_config_kv(collection)?;
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         if !self.is_versioned_collection(CollectionModel::Kv, collection)?
             && !store
                 .get_collection(collection)
@@ -1324,7 +1324,7 @@ impl<'a> KvAtomicOps<'a> {
         model: crate::catalog::CollectionModel,
         collection: &str,
     ) -> RedDBResult<()> {
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         if store.get_collection(collection).is_some() {
             return self.ensure_declared_model(model, collection);
         }
@@ -1347,7 +1347,7 @@ impl<'a> KvAtomicOps<'a> {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.runtime
             .inner
-            .db
+            .db.snapshot()
             .save_collection_contract(kv_collection_contract(collection))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
@@ -1399,7 +1399,7 @@ impl<'a> KvAtomicOps<'a> {
         entries_max: usize,
     ) -> RedDBResult<Vec<(String, crate::storage::UnifiedEntity)>> {
         self.ensure_declared_model(crate::catalog::CollectionModel::Kv, collection)?;
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(Vec::new());
         };
@@ -1499,7 +1499,7 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<()> {
         self.record_vault_read(collection, Some(key))?;
         self.ensure_declared_model(crate::catalog::CollectionModel::Vault, collection)?;
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         let manager = store.get_collection(collection);
         let snapshot = self.runtime.vault_read_snapshot()?;
         let creation_only = include_superseded && self.runtime.vcs_is_versioned(collection)?;
@@ -1567,7 +1567,7 @@ impl<'a> KvAtomicOps<'a> {
         // Listing protects the tenant's collection, including absent keys.
         self.record_vault_read(collection, None)?;
         self.ensure_declared_model(crate::catalog::CollectionModel::Vault, collection)?;
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         let manager = store.get_collection(collection);
         let snapshot = self.runtime.vault_read_snapshot()?;
         let _publication = manager
@@ -1684,7 +1684,7 @@ impl<'a> KvAtomicOps<'a> {
         let lock_key = format!("vault/{}/{}", self.tenant.as_deref().unwrap_or(""), key);
         let lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _guard = lock.lock();
-        let vault_store = self.runtime.inner.db.store();
+        let vault_store = self.runtime.inner.db.snapshot().store();
         let _vault_guard = vault_store.vault_publication_lock.lock();
         let _snapshot_guard = super::execution_context::CurrentSnapshotGuard::install(
             self.runtime.vault_write_snapshot()?,
@@ -1736,7 +1736,7 @@ impl<'a> KvAtomicOps<'a> {
         let mut row = crate::storage::RowData::new(Vec::new());
         row.named = Some(Box::new(fields.into_iter().collect()));
         let entity = crate::storage::UnifiedEntity::new(
-            self.runtime.inner.db.store().next_entity_id(),
+            self.runtime.inner.db.snapshot().store().next_entity_id(),
             crate::storage::EntityKind::TableRow {
                 table: std::sync::Arc::from(collection),
                 row_id: 0,
@@ -1762,14 +1762,14 @@ impl<'a> KvAtomicOps<'a> {
         let lock_key = format!("vault/{}/{}", self.tenant.as_deref().unwrap_or(""), key);
         let lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _guard = lock.lock();
-        let vault_store = self.runtime.inner.db.store();
+        let vault_store = self.runtime.inner.db.snapshot().store();
         let _vault_guard = vault_store.vault_publication_lock.lock();
         let _snapshot_guard = super::execution_context::CurrentSnapshotGuard::install(
             self.runtime.vault_write_snapshot()?,
         );
         self.ensure_declared_model(crate::catalog::CollectionModel::Vault, collection)?;
         let versions = self.vault_versions(collection, key)?;
-        let store = self.runtime.inner.db.store();
+        let store = self.runtime.inner.db.snapshot().store();
         let mut purged = 0usize;
         for entry in versions {
             if store
@@ -1806,12 +1806,12 @@ impl RedDBRuntime {
     /// Offline dump records retain the native encrypted values, tenant markers,
     /// versions and metadata. They are never formatted as query results.
     pub fn export_vault_collection_records(&self, collection: &str) -> RedDBResult<Vec<String>> {
-        let vault_store = self.inner.db.store();
+        let vault_store = self.inner.db.snapshot().store();
         let _vault_guard = vault_store.vault_publication_lock.lock();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let contract = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.into()))?;
         if contract.declared_model != CollectionModel::Vault {
@@ -1847,13 +1847,13 @@ impl RedDBRuntime {
         format_version: u32,
     ) -> RedDBResult<usize> {
         self.reject_vault_transaction()?;
-        let vault_store = self.inner.db.store();
+        let vault_store = self.inner.db.snapshot().store();
         let _vault_guard = vault_store.vault_publication_lock.lock();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if collection.is_empty() || (collection.starts_with("red.") && collection != "red.vault") {
             return Err(RedDBError::Query("invalid vault import collection".into()));
         }
-        if let Some(contract) = self.inner.db.collection_contract(collection) {
+        if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {
             if contract.declared_model != CollectionModel::Vault {
                 return Err(RedDBError::Query(
                     "cannot restore vault records into another collection model".into(),
@@ -1927,11 +1927,11 @@ impl RedDBRuntime {
         let mut contract = kv_collection_contract(collection);
         contract.declared_model = CollectionModel::Vault;
         self.inner
-            .db
+            .db.snapshot()
             .save_collection_contract(contract)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         self.inner
-            .db
+            .db.snapshot()
             .persist_metadata()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         let count = decoded.len();
@@ -1967,7 +1967,7 @@ impl RedDBRuntime {
         self.provision_default_vault_key()?;
         let lock = self.inner.rmw_locks.lock_for("red.vault", "initialize");
         let _guard = lock.lock();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         if store.get_collection("red.vault").is_none() {
             store
                 .create_collection("red.vault")
@@ -1975,11 +1975,11 @@ impl RedDBRuntime {
             let mut contract = kv_collection_contract("red.vault");
             contract.declared_model = CollectionModel::Vault;
             self.inner
-                .db
+                .db.snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             self.inner
-                .db
+                .db.snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -2134,10 +2134,10 @@ impl RedDBRuntime {
             "status".into(),
         ]);
         let mut default_keys = std::collections::HashSet::new();
-        for collection in self.inner.db.store().list_collections() {
+        for collection in self.inner.db.snapshot().store().list_collections() {
             let model = self
                 .inner
-                .db
+                .db.snapshot()
                 .collection_contract(&collection)
                 .map(|contract| contract.declared_model);
             if model != Some(CollectionModel::Vault) {
@@ -2273,7 +2273,7 @@ impl RedDBRuntime {
             usize::try_from(self.memory_accounting().budget().resolved_bytes).unwrap_or(usize::MAX);
         let limit_bytes = self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get_collection(collection)
             .and_then(|manager| manager.backing_read_bytes_max())
@@ -5003,7 +5003,7 @@ mod tests {
             .expect("key still present");
         let metadata = r
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get_metadata("kv_default", entity.id)
             .expect("kv entry carries metadata");
@@ -5057,7 +5057,7 @@ mod tests {
             .expect("key still present");
         let metadata = r
             .inner
-            .db
+            .db.snapshot()
             .store()
             .get_metadata("kv_default", entity.id)
             .expect("kv entry carries metadata");

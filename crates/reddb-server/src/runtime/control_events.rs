@@ -307,13 +307,26 @@ impl ControlEventConfig {
 /// unified entity API. The collection is created on construction if
 /// it doesn't already exist (idempotent across re-opens).
 pub struct RuntimeLedger {
-    store: Arc<UnifiedStore>,
+    store: parking_lot::RwLock<Option<Arc<UnifiedStore>>>,
 }
 
 impl RuntimeLedger {
     pub fn new(store: Arc<UnifiedStore>) -> Self {
         let _ = store.get_or_create_collection(CONTROL_EVENTS_COLLECTION);
-        Self { store }
+        Self {
+            store: parking_lot::RwLock::new(Some(store)),
+        }
+    }
+
+    /// Release the pinned store reference before a Windows database-file swap.
+    pub fn detach_store(&self) {
+        *self.store.write() = None;
+    }
+
+    /// Rebind to a freshly swapped [`UnifiedStore`] after online rebootstrap.
+    pub fn rebind_store(&self, store: Arc<UnifiedStore>) {
+        let _ = store.get_or_create_collection(CONTROL_EVENTS_COLLECTION);
+        *self.store.write() = Some(store);
     }
 }
 
@@ -402,7 +415,12 @@ impl ControlEventLedger for RuntimeLedger {
                 schema: None,
             }),
         );
-        self.store
+        let store = self
+            .store
+            .read()
+            .clone()
+            .ok_or_else(|| ControlEventError::Persistence("store swapping".into()))?;
+        store
             .insert_auto(CONTROL_EVENTS_COLLECTION, entity)
             .map_err(|e| ControlEventError::Persistence(e.to_string()))?;
         Ok(EventId(id))

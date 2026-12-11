@@ -87,7 +87,7 @@ impl RedDBRuntime {
         self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
             .inner
-            .db
+            .db.snapshot()
             .collection_contract_arc(collection)
             .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
         if !contract.append_only
@@ -144,15 +144,15 @@ impl RedDBRuntime {
             None,
         )?;
         Ok(Some(
-            self.inner.db.store().checkpoint_deferred_collections(),
+            self.inner.db.snapshot().store().checkpoint_deferred_collections(),
         ))
     }
 
     /// Whether this store's checkpoints may ever defer a collection a reader
     /// holds: not when a snapshot of the data file follows them.
     pub(super) fn reader_deferral_available(&self) -> bool {
-        self.inner.db.remote_backend.is_none()
-            && self.inner.db.remote_backend_atomic.is_none()
+        self.inner.db.snapshot().remote_backend.is_none()
+            && self.inner.db.snapshot().remote_backend_atomic.is_none()
             && self.serverless_wal_archive().is_none()
             && self.lease_lifecycle().is_none()
     }
@@ -171,7 +171,7 @@ impl RedDBRuntime {
         self.seal_hypertable_chunks_for_checkpoint(
             self.inner.checkpoint_columnar_emission_budget_chunks,
         )?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let staging_budget =
             (self.memory_accounting().budget().resolved_bytes / 16).min(32 * 1024 * 1024) as usize;
         // A copy is staged in durable batches so that other statements commit
@@ -233,7 +233,7 @@ impl RedDBRuntime {
         self.persist_probabilistic_snapshots()?;
         let checkpoint_lsn = self.replication_commit_lsn();
         self.inner
-            .db
+            .db.snapshot()
             .flush_local_after_runtime_snapshots(
                 prepared.as_ref(),
                 deferral,
@@ -241,7 +241,7 @@ impl RedDBRuntime {
                 || {
                     // Rows the checkpoint deferred keep their resident index
                     // entries: their postings were not published.
-                    let deferred = self.inner.db.store().checkpoint_deferred_rows();
+                    let deferred = self.inner.db.snapshot().store().checkpoint_deferred_rows();
                     let retired_btrees = btree_checkpoint.publish(&deferred);
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.replayed_names.lock().clear();
@@ -280,7 +280,7 @@ impl RedDBRuntime {
     /// require a `NotRequired` or `Held` lease state. Local checkpoints can
     /// still finish when this guard returns `RedDBError::ReadOnly`.
     pub(crate) fn assert_remote_write_allowed(&self, action: &str) -> RedDBResult<()> {
-        if self.inner.db.remote_backend.is_none() {
+        if self.inner.db.snapshot().remote_backend.is_none() {
             return Ok(());
         }
         if matches!(
@@ -314,7 +314,7 @@ impl RedDBRuntime {
             return archive.publish_generation(self);
         }
         if let Some(lifecycle) = self.lease_lifecycle() {
-            let store = self.inner.db.store();
+            let store = self.inner.db.snapshot().store();
             // Other snapshot entrypoints already hold this reentrant lock.
             // Keep a consistent publication -> lease transition lock order.
             let _publication = store.vault_publication_lock.lock();
@@ -322,9 +322,9 @@ impl RedDBRuntime {
                 return Ok(());
             }
         }
-        if self.inner.db.is_paged()
-            && self.inner.db.remote_backend.is_some()
-            && self.inner.db.remote_key.is_some()
+        if self.inner.db.snapshot().is_paged()
+            && self.inner.db.snapshot().remote_backend.is_some()
+            && self.inner.db.snapshot().remote_key.is_some()
         {
             // Native writers hold a lifetime file lock. Copy through the
             // pager's own handle before handing the checkpoint to a backend.
@@ -332,12 +332,12 @@ impl RedDBRuntime {
             self.assert_remote_write_allowed("checkpoint upload")?;
             return self
                 .inner
-                .db
+                .db.snapshot()
                 .upload_checkpoint_to_remote_backend(snapshot.path())
                 .map_err(|err| RedDBError::Engine(err.to_string()));
         }
         self.inner
-            .db
+            .db.snapshot()
             .upload_to_remote_backend()
             .map_err(|err| RedDBError::Engine(err.to_string()))
     }
@@ -347,7 +347,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<reddb_file::ServerlessWriterLeaseTempFile> {
         use reddb_file::VfsFile;
         use std::io::Write;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.checkpoint_local()?;
         let snapshot = reddb_file::ServerlessWriterLeaseTempFile::new("snapshot-payload");
@@ -371,7 +371,8 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         } else {
-            let path = self.inner.db.path().ok_or_else(|| {
+            let db = self.db();
+            let path = db.path().ok_or_else(|| {
                 RedDBError::InvalidOperation(
                     "serverless snapshots require persistent local storage".into(),
                 )
@@ -384,7 +385,7 @@ impl RedDBRuntime {
 
     pub fn run_maintenance(&self) -> RedDBResult<()> {
         self.inner
-            .db
+            .db.snapshot()
             .run_maintenance()
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -398,7 +399,7 @@ impl RedDBRuntime {
         use reddb_rql::ast::PolicyAction;
 
         self.check_collection_privilege(PolicyAction::Select, collection)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.to_string()))?;
@@ -450,7 +451,7 @@ impl RedDBRuntime {
         action: reddb_rql::ast::PolicyAction,
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.check_collection_privilege(action, collection)?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(None);
         };
@@ -501,7 +502,7 @@ impl RedDBRuntime {
             return Ok((context, retention));
         }
         let connection_id = super::impl_core::current_connection_id();
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let uses_vcs = self.vcs_has_versioned_collections()?;
         let _publication = uses_vcs.then(|| store.vault_publication_lock.lock());
         let (snapshot, retention) = state.retained_current_snapshot(connection_id);
@@ -531,7 +532,7 @@ impl RedDBRuntime {
     }
 
     pub fn catalog(&self) -> CatalogModelSnapshot {
-        self.inner.db.catalog_model_snapshot()
+        self.inner.db.snapshot().catalog_model_snapshot()
     }
 
     /// Fallible catalog for disk-resident databases. The decode workspace shares
@@ -539,7 +540,7 @@ impl RedDBRuntime {
     pub fn try_catalog(&self) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
@@ -563,7 +564,7 @@ impl RedDBRuntime {
                         .saturating_add(1),
                 }
             })?;
-        Ok(self.inner.db.try_catalog_model_snapshot(read_bytes)?)
+        Ok(self.inner.db.snapshot().try_catalog_model_snapshot(read_bytes)?)
     }
 
     /// Fallible catalog inventory, optionally scoped to known collection
@@ -577,13 +578,13 @@ impl RedDBRuntime {
     ) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
-            .db
+            .db.snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
             .is_none()
         {
-            return Ok(self.inner.db.try_catalog_model_snapshot_for_collections(
+            return Ok(self.inner.db.snapshot().try_catalog_model_snapshot_for_collections(
                 collection_names,
                 observe_legacy_payloads,
                 usize::MAX,
@@ -605,7 +606,7 @@ impl RedDBRuntime {
                         .saturating_add(1),
                 }
             })?;
-        Ok(self.inner.db.try_catalog_model_snapshot_for_collections(
+        Ok(self.inner.db.snapshot().try_catalog_model_snapshot_for_collections(
             collection_names,
             observe_legacy_payloads,
             read_bytes,
@@ -613,7 +614,7 @@ impl RedDBRuntime {
     }
 
     pub fn catalog_consistency_report(&self) -> crate::catalog::CatalogConsistencyReport {
-        self.inner.db.catalog_consistency_report()
+        self.inner.db.snapshot().catalog_consistency_report()
     }
 
     pub fn catalog_attention_summary(&self) -> CatalogAttentionSummary {
@@ -642,9 +643,9 @@ impl RedDBRuntime {
             active_connections: pool.active,
             idle_connections: pool.idle.len(),
             total_checkouts: pool.total_checkouts,
-            paged_mode: self.inner.db.is_paged(),
+            paged_mode: self.inner.db.snapshot().is_paged(),
             started_at_unix_ms: self.inner.started_at_unix_ms,
-            store: self.inner.db.stats(),
+            store: self.inner.db.snapshot().stats(),
             system: SystemInfo::collect(),
             result_blob_cache: self.inner.result_blob_cache.stats(),
             kv: self.inner.kv_stats.snapshot(),

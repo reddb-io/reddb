@@ -389,7 +389,7 @@ impl RedDBRuntime {
         }
         if tables.iter().any(|table| {
             self.inner
-                .db
+                .db.snapshot()
                 .collection_contract(table)
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::Vault

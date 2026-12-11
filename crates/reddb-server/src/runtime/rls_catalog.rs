@@ -45,7 +45,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let encoded = ::serde_json::to_string(definitions)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         store.try_set_storage_metadata(
             &definitions_key(table),
             &crate::serde_json::Value::String(encoded),
@@ -82,7 +82,7 @@ impl RedDBRuntime {
                 "row policy differs from its defining SQL".into(),
             ));
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut definitions = self.stored_rls_definitions(&policy.table)?;
         definitions.insert(policy.name.clone(), sql.to_owned());
@@ -97,7 +97,7 @@ impl RedDBRuntime {
 
     pub(super) fn remove_rls_policy(&self, table: &str, name: &str) -> RedDBResult<bool> {
         self.check_rls_ddl()?;
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut definitions = self.stored_rls_definitions(table)?;
         if definitions.remove(name).is_none() {
@@ -118,7 +118,7 @@ impl RedDBRuntime {
         if !self.inner.rls_requires_policy.read().contains(table) {
             return Ok(());
         }
-        let store = self.inner.db.store();
+        let store = self.inner.db.snapshot().store();
         store.try_set_storage_metadata(&definitions_key(table), &crate::serde_json::Value::Null)?;
         store.sync_control_metadata()?;
         self.inner
